@@ -594,6 +594,12 @@ from outside while the tunnel was open, at the end of its connection or of the
 process. A tunnel that is open when its connection ends reports `cut` or
 `client_abort`, whichever its task met first.
 
+The `tcp tunnel established` line, at `info`, carries `attempts` after
+`connect_ms`: how many of the target's addresses the connect started, the one
+that accepted included. A value above one means an earlier address failed or
+had not answered within `CONNECT_ATTEMPT_DELAY` of its start. The `udp session
+established` line has no such field.
+
 Log lines carry a syslog priority when systemd is reading them, so journald's own
 severity filter works rather than needing a text search. The reason a start
 failed is filed at `err` the same way:

@@ -877,11 +877,8 @@ pub(crate) struct Walk<T> {
     pub(crate) waited: Duration,
     /// Every address the walk knew of by the end, in the order it tries them.
     pub(crate) addresses: Vec<std::net::SocketAddr>,
-    /// How many addresses the walk started an attempt on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the established line reads it next")
-    )]
+    /// How many addresses the walk started an attempt on. The TCP tunnel
+    /// prints it as `attempts` on its established line.
     pub(crate) attempts: usize,
 }
 
