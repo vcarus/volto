@@ -120,7 +120,7 @@ cargo test --locked --test it_policy               # authentication / ACL / quot
 cargo test --locked --test it_stress -- --ignored  # heavy load tier
 ```
 
-Integration tests assert on-wire behaviour — status codes, response headers, the actual bytes on the control stream — rather than internal state. Because that suite has volto on both ends, CI also runs a cross-implementation job against three independent clients, Go's [masque-go](https://github.com/quic-go/masque-go) (CONNECT-UDP, with and without ECH), Python's [aioquic](https://github.com/aiortc/aioquic) (CONNECT and CONNECT-UDP) and [sing-box](https://github.com/SagerNet/sing-box) (both, through its SOCKS5 inbound, with and without ECH); see [tests/interop](tests/interop) and [Testing](docs/architecture.md#testing).
+Integration tests assert on-wire behaviour — status codes, response headers, the actual bytes on the control stream — rather than internal state. Because that suite has volto on both ends, CI also runs a cross-implementation job against four independent clients, Go's [masque-go](https://github.com/quic-go/masque-go) (CONNECT-UDP, with and without ECH), Python's [aioquic](https://github.com/aiortc/aioquic) (CONNECT and CONNECT-UDP), [sing-box](https://github.com/SagerNet/sing-box) (both, through its SOCKS5 inbound, with and without ECH) and [curl](https://curl.se) built with its experimental HTTP/3 proxy support (both); see [tests/interop](tests/interop) and [Testing](docs/architecture.md#testing).
 
 ## License
 

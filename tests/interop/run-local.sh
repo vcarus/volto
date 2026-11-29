@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the three cross-implementation interop suites (masque-go, then
-# aioquic, then sing-box) against a locally built volto, mirroring the
+# Runs the four cross-implementation interop suites (masque-go, then
+# aioquic, then sing-box, then curl) against a locally built volto, mirroring the
 # `interop` job in .github/workflows/ci.yml step for step so a local pass
 # predicts a CI pass.
 # The certificate, the configuration and the readiness wait are not mirrored
@@ -22,8 +22,14 @@
 # sing-box release and builds it from source on its first test. A cold build
 # takes minutes; Go's build cache makes the next one take seconds.
 #
+# The curl suite (curl/) drives a curl that curl/build.sh builds from pinned
+# sources into target/interop-local/curl, with OpenSSL, nghttp3 and ngtcp2
+# under it. A cold build takes several minutes; after it the script finds its
+# own stamp and builds nothing until a pin moves.
+#
 # Needs: go (version per singbox/go.mod, which asks for the newer Go of the two
-# modules), python3, openssl. Exits non-zero on the
+# modules), python3, openssl, and for the curl build a C compiler, make, perl,
+# cmake and git. Exits non-zero on the
 # first failing suite, and finishes by handing the server log to
 # `./serve.sh check`, which holds it to the two permitted warnings the ops
 # runbook allows (the private-networks notice from this config, and the 407 the
@@ -111,9 +117,15 @@ fi
 # timeout covers a cold build of sing-box as well as the tests.
 (cd "$ROOT/tests/interop/singbox" && go test -v -count=1 -timeout 600s ./...)
 
+# curl, built by curl/build.sh on the first run and when a pin moves. The
+# suite needs only the Python standard library, so it runs on the system
+# python3 and not in the virtualenv above.
+"$ROOT/tests/interop/curl/build.sh" "$WORK/curl"
+VOLTO_CURL="$WORK/curl/bin/curl" python3 "$ROOT/tests/interop/curl/interop_test.py"
+
 # The ops runbook's final step, automated, from the fixture the CI job calls
 # too.
 "$ROOT/tests/interop/serve.sh" check "$WORK/server.log"
 "$ROOT/tests/interop/serve.sh" check "$WORK/server-ech.log"
 
-echo "interop: all three suites green"
+echo "interop: all four suites green"
