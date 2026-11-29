@@ -2566,6 +2566,46 @@ mod tests {
             }
         }
 
+        /// The other family's answer starts nothing while
+        /// [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in flight, although the
+        /// delay since the last start has long passed.
+        ///
+        /// Four preferred addresses that never answer are in flight from
+        /// 750 ms. The other family's lookup, running since resolution,
+        /// answers at 2 s. Its address joins the list and is not started:
+        /// the bound holds at every moment the walk looks, not only when the
+        /// delay ends.
+        #[tokio::test(start_paused = true)]
+        async fn the_other_familys_answer_starts_nothing_beside_four_in_flight() {
+            let lab = Lab::new(
+                Answer::Addresses(
+                    ms(0),
+                    vec!["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"],
+                ),
+                Answer::Addresses(ms(2_000), vec!["2001:db8::1"]),
+                Answer::Never,
+            );
+
+            let (walk, _) = lab
+                .tcp(IpFamilyPreference::Ipv4, Some(ms(10_000)), |_| Dial::Silent)
+                .await;
+
+            assert_eq!(
+                lab.dialled(),
+                vec![
+                    (at("192.0.2.1"), ms(0)),
+                    (at("192.0.2.2"), ms(250)),
+                    (at("192.0.2.3"), ms(500)),
+                    (at("192.0.2.4"), ms(750)),
+                ]
+            );
+            assert_eq!(walk.attempts, MAX_ATTEMPTS_IN_FLIGHT);
+            assert_eq!(walk.addresses.len(), 5, "the answer joined the list");
+            let failure = walk.result.expect_err("nothing answers");
+            assert_eq!(failure.error.kind(), std::io::ErrorKind::TimedOut);
+            assert_eq!(failure.next_hop, Some(at("192.0.2.4")));
+        }
+
         /// `waited` is the time the walk spent on the other family's lookup
         /// with no attempt in flight, and no other time. The lookup runs
         /// beside both preferred attempts, from 0 to 400 ms, and that is not
@@ -3101,6 +3141,45 @@ mod tests {
                     (at("192.0.2.1"), ms(0)),
                     (at("192.0.2.2"), ms(1_000)),
                     (at("192.0.2.3"), ms(1_500)),
+                ]
+            );
+            assert_eq!(lab.spares.most(), 1);
+            assert_eq!(lab.spares.held(), 0);
+        }
+
+        /// The slot of an attempt that has just failed serves the address
+        /// that starts in its place, so that address starts at the failure
+        /// even when the source has no other slot to grant.
+        ///
+        /// One slot in all. The second address takes it at 250 ms and refuses
+        /// at 300 ms, with the first still silent. The third starts at
+        /// 300 ms on the slot the walk already holds. Asking the source
+        /// again would be refused, and the third would wait for the next
+        /// delay, 550 ms.
+        #[tokio::test(start_paused = true)]
+        async fn a_failed_attempts_slot_serves_the_address_that_replaces_it() {
+            let lab = new_lab();
+            lab.spares.set_cap(1);
+
+            let walk = lab
+                .walk(
+                    &["192.0.2.1", "192.0.2.2", "192.0.2.3"],
+                    Some(ms(10_000)),
+                    |address| match address.ip().to_string().as_str() {
+                        "192.0.2.1" => Dial::Silent,
+                        "192.0.2.2" => Dial::Refuses(ms(50)),
+                        _ => Dial::Connects(ms(0)),
+                    },
+                )
+                .await;
+
+            assert_eq!(reached(&walk), at("192.0.2.3"));
+            assert_eq!(
+                lab.dialled(),
+                vec![
+                    (at("192.0.2.1"), ms(0)),
+                    (at("192.0.2.2"), ms(250)),
+                    (at("192.0.2.3"), ms(300)),
                 ]
             );
             assert_eq!(lab.spares.most(), 1);
