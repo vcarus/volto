@@ -92,6 +92,7 @@
 //! which runs only after the gathered write has completed.
 
 use std::io::{self, IoSlice};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -428,23 +429,119 @@ async fn relay(authority: &str, stream: Stream, tcp: TcpStream, ctx: &Context) {
     // not yet waiting. The sender lives here, outliving both pumps.
     let state = watch::Sender::new(State::Running);
 
+    // Declared after the channel, so it is dropped before it and can still
+    // read the channel's last value.
+    let mut record = Record {
+        remote: ctx.remote,
+        stream_id,
+        authority,
+        started: tokio::time::Instant::now(),
+        state: &state,
+        to_target: AtomicU64::new(0),
+        to_client: AtomicU64::new(0),
+        joined: false,
+    };
+
     tokio::join!(
-        client_to_target(reader, tcp_write, &state, ctx.stall_budget),
-        target_to_client(writer, tcp_read, &state, ctx.stall_budget),
+        client_to_target(
+            reader,
+            tcp_write,
+            &state,
+            ctx.stall_budget,
+            &record.to_target
+        ),
+        target_to_client(
+            writer,
+            tcp_read,
+            &state,
+            ctx.stall_budget,
+            &record.to_client
+        ),
     );
 
-    debug!(stream_id, authority, "tcp tunnel closed");
+    // The drop of `record` writes the close line.
+    record.joined = true;
+}
+
+/// What one TCP tunnel carried, and the `tcp tunnel closed` line that reports
+/// it (D127).
+///
+/// The line is written when this is dropped, not after the two pumps return.
+/// `crate::conn` aborts a connection's request tasks when the connection ends,
+/// and the end of the shutdown grace drops them. A tunnel that is still open
+/// then never reaches the statement after `tokio::join!` in [`relay`]. Those
+/// are the long tunnels, and the record is for them most of all. A drop is
+/// the one place both endings pass through, as for [`UploadHalf`].
+///
+/// The two counters are atomics because each pump holds a shared reference to
+/// its own counter while this value also holds both, and a `Cell` would make
+/// the task `!Send`. Each counter has one writer, and nothing reads it until
+/// the drop, so `Relaxed` is enough.
+struct Record<'a> {
+    /// The connection's peer address, as `connection established` prints it.
+    remote: std::net::SocketAddr,
+    stream_id: u64,
+    authority: &'a str,
+    /// When the relay started, after the 200.
+    started: tokio::time::Instant,
+    /// The tunnel's channel, whose last value says how the tunnel ended.
+    state: &'a watch::Sender<State>,
+    /// Payload bytes of the writes to the target that completed.
+    to_target: AtomicU64,
+    /// Payload bytes of target data the request stream accepted, without the
+    /// DATA frame headers.
+    to_client: AtomicU64,
+    /// Whether both pumps returned. `false` at the drop means the task was
+    /// ended from outside.
+    joined: bool,
+}
+
+impl Record<'_> {
+    /// The `ended` token of the close line.
+    ///
+    /// A task ended from outside is `cut`, whatever the channel holds. Once
+    /// both pumps have returned, the channel holds a teardown or a clean
+    /// ending: each pump writes it as it returns (see [`State`]), so `Running`
+    /// is not seen there. It would be reported as `cut`, the token that says
+    /// nothing about either peer.
+    fn ended(&self) -> &'static str {
+        if !self.joined {
+            return "cut";
+        }
+        match *self.state.borrow() {
+            State::ClientFinished | State::TargetEof => "finished",
+            State::TornDown(Teardown::TargetError) => "target_error",
+            State::TornDown(Teardown::ClientAbort) => "client_abort",
+            State::Running => "cut",
+        }
+    }
+}
+
+impl Drop for Record<'_> {
+    fn drop(&mut self) {
+        debug!(
+            remote = %self.remote,
+            stream_id = self.stream_id,
+            authority = self.authority,
+            to_target_bytes = self.to_target.load(Ordering::Relaxed),
+            to_client_bytes = self.to_client.load(Ordering::Relaxed),
+            life_ms = self.started.elapsed().as_millis(),
+            ended = %self.ended(),
+            "tcp tunnel closed"
+        );
+    }
 }
 
 /// The debug line for one address that did not accept.
 const CONNECT_FAILED: &str = "target address unreachable, trying the next";
 
-/// Pumps client → target.
+/// Pumps client → target, adding to `carried` what each completed write took.
 async fn client_to_target(
     mut reader: Reader,
     tcp_write: OwnedWriteHalf,
     state: &watch::Sender<State>,
     budget: Duration,
+    carried: &AtomicU64,
 ) {
     // Every ending below but the client's FIN resets the target, through this
     // wrapper's drop (see [`UploadHalf`]).
@@ -517,7 +614,7 @@ async fn client_to_target(
                 let written = tokio::select! {
                     biased;
                     reason = torn_down(&mut teardown_rx) => break reason,
-                    written = write_batch(tcp_write.half(), &mut batch) => written,
+                    written = write_batch(tcp_write.half(), &mut batch, carried) => written,
                     error = reader.reset_by_peer() => {
                         client_aborted(&error, state);
                         return;
@@ -676,10 +773,17 @@ fn gather(first: Bytes, reader: &mut Reader, batch: &mut Vec<Bytes>) {
 /// piece. [`gather`] never makes a batch of more than [`WRITE_BATCH_PIECES`]
 /// pieces.
 ///
+/// Each call that completes adds what it took to `sent`, so a write abandoned
+/// part-way has counted the bytes the kernel accepted and no others.
+///
 /// Not cancel-safe: abandoned part-way, some of `batch` has been written and
 /// all of it is still there. `client_to_target` says why the places that
 /// abandon it may, and each of them drops `batch`.
-async fn write_batch(tcp: &mut OwnedWriteHalf, batch: &mut Vec<Bytes>) -> io::Result<()> {
+async fn write_batch(
+    tcp: &mut OwnedWriteHalf,
+    batch: &mut Vec<Bytes>,
+    sent: &AtomicU64,
+) -> io::Result<()> {
     #[cfg(test)]
     tests::faults::write()?;
     debug_assert!(
@@ -697,6 +801,10 @@ async fn write_batch(tcp: &mut OwnedWriteHalf, batch: &mut Vec<Bytes>) -> io::Re
         if written == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
+        sent.fetch_add(
+            u64::try_from(written).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         IoSlice::advance_slices(&mut slices, written);
     }
     batch.clear();
@@ -720,12 +828,14 @@ fn client_aborted(error: &StreamError, state: &watch::Sender<State>) {
     state.send_replace(State::TornDown(Teardown::ClientAbort));
 }
 
-/// Pumps target → client.
+/// Pumps target → client, adding to `carried` the payload of each frame the
+/// request stream accepted.
 async fn target_to_client(
     mut writer: Writer,
     mut tcp_read: OwnedReadHalf,
     state: &watch::Sender<State>,
     budget: Duration,
+    carried: &AtomicU64,
 ) {
     // Two receivers, for the reason `client_to_target` gives.
     let mut teardown_rx = state.subscribe();
@@ -794,6 +904,9 @@ async fn target_to_client(
                 // `split` hands the room and the filled bytes over without
                 // copying them, and the writer turns them into one frame.
                 let block = buf.split();
+                // The payload, which is what `carried` counts: the block less
+                // the room the frame header goes into.
+                let payload = block.len() - h3api::DATA_HEADER_ROOM;
 
                 // The write is under the same signal as the read, for the
                 // reason given in `client_to_target`. Here it is a client that
@@ -840,6 +953,10 @@ async fn target_to_client(
                     state.send_replace(State::TornDown(Teardown::ClientAbort));
                     return;
                 }
+                carried.fetch_add(
+                    u64::try_from(payload).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
             }
             Err(error) => {
                 // The target reset the connection. RFC 9114 §4.4 maps this onto
@@ -1000,6 +1117,7 @@ mod tests {
     use bytes::{Bytes, BytesMut};
     use std::io;
     use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use tokio::net::TcpStream;
     use tokio::sync::watch;
@@ -1568,13 +1686,23 @@ mod tests {
             received
         });
 
+        let counted = AtomicU64::new(0);
         for mut batch in batches {
-            tokio::time::timeout(Duration::from_secs(10), write_batch(&mut write, &mut batch))
-                .await
-                .expect("the target keeps reading")
-                .expect("the write succeeds");
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                write_batch(&mut write, &mut batch, &counted),
+            )
+            .await
+            .expect("the target keeps reading")
+            .expect("the write succeeds");
             assert!(batch.is_empty(), "a completed write leaves nothing behind");
         }
+        // The close line's `to_target_bytes` is this sum (D127): every byte
+        // once, however many calls took them.
+        assert_eq!(
+            counted.load(Ordering::Relaxed),
+            u64::try_from(total).expect("fits")
+        );
 
         // Bounded, so a write that lost bytes fails here rather than hangs.
         let received = tokio::time::timeout(Duration::from_secs(10), reader)
@@ -1679,10 +1807,11 @@ mod tests {
         let (tcp_read, tcp_write) = proxied.into_split();
         let state = watch::Sender::new(State::Running);
         let budget = Duration::from_secs(60);
+        let (to_target, to_client) = (AtomicU64::new(0), AtomicU64::new(0));
         tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(
-                super::client_to_target(reader, tcp_write, &state, budget),
-                super::target_to_client(writer, tcp_read, &state, budget),
+                super::client_to_target(reader, tcp_write, &state, budget, &to_target),
+                super::target_to_client(writer, tcp_read, &state, budget, &to_client),
             )
         })
         .await
