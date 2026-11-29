@@ -26,11 +26,12 @@ What it does not cover: curl opens one QUIC connection to the proxy for each
 tunnel, so two sessions never share a connection here, and the cross-talk
 checks of the other three suites have no counterpart in this one.
 
-The curl binary is built by ./build.sh, which says why no packaged curl will
-do. Like the other suites, this one is driven by the `interop` job of ci.yml:
-a real volto process is started by CI and its address, SNI, certificate and
-credentials arrive in the environment. Nothing here starts a proxy. The one
-server this suite starts is the HTTP/1.1 origin the TCP tunnels reach.
+The curl binary is built by ./build.sh, because the HTTP/3 proxy support is a
+build option that is off by default. Like the other suites, this one is driven
+by the `interop` job of ci.yml: a real volto process is started by CI and its
+address, SNI, certificate and credentials arrive in the environment. Nothing
+here starts a proxy. The one server this suite starts is the HTTP/1.1 origin
+the TCP tunnels reach.
 
 The verdicts on a refusal are read from curl's verbose output, because curl
 reports a refused tunnel over an HTTP/3 proxy as a failed connect (exit code
