@@ -470,8 +470,8 @@ async fn relay(authority: &str, stream: Stream, tcp: TcpStream, ctx: &Context) {
 /// `crate::conn` aborts a connection's request tasks when the connection ends,
 /// and the end of the shutdown grace drops them. A tunnel that is still open
 /// then never reaches the statement after `tokio::join!` in [`relay`]. Those
-/// are the long tunnels, and the record is for them most of all. A drop is
-/// the one place both endings pass through, as for [`UploadHalf`].
+/// are the long tunnels, which the record is mainly for. A drop runs on both
+/// endings, as it does for [`UploadHalf`].
 ///
 /// The two counters are atomics because each pump holds a shared reference to
 /// its own counter while this value also holds both, and a `Cell` would make
