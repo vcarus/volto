@@ -207,11 +207,15 @@ server has heard of. The token is carried through as the bytes that arrived, so
 RFC 9220 asks for and logged under the name the client actually sent, rather
 than being refused as malformed before anything can look at them.
 
-The routing above and the per-connection context both live in `tunnel/mod.rs`,
-beside the target resolution the two tunnel kinds share. Two concerns that are
-neither are files of their own: `tunnel/status.rs` holds every refusal and the
-RFC 9209 `Proxy-Status` vocabulary refusals are written in, and
-`tunnel/quota.rs` the per-connection tunnel budget and the guards that spend it.
+The routing above lives in `tunnel/request.rs`, with the host and port rules
+both routes share, and the per-connection context lives in `tunnel/context.rs`.
+The steps the two tunnel kinds share before they carry anything are a file
+each: `tunnel/resolve.rs` resolves the target's name, `tunnel/admit.rs` applies
+the destination policy to the addresses, and `tunnel/walk.rs` dials them.
+`tunnel/status.rs` holds every refusal and the RFC 9209 `Proxy-Status`
+vocabulary refusals are written in, and `tunnel/quota.rs` holds the
+per-connection tunnel budget and the guards that spend it. `tunnel/mod.rs`
+re-exports their items, so the rest of the crate names them as `tunnel::...`.
 
 Every wait that stands between a packet arriving and a tunnel opening is
 bounded, whatever the connection's authentication state, and two limits share
@@ -313,7 +317,7 @@ Below the cap no Retry is sent at all and the handshake is what it always was.
 
 ### Target address selection
 
-Both tunnel kinds resolve their target through one function in `tunnel/mod.rs`, `resolve_within`, which is also where `limits.ip_family_preference` takes effect: before the destination policy filters the addresses and before either tunnel dials anything, so the two cannot disagree about which family goes first. Why the default is IPv4 is under [`ip_family_preference`](configuration.md#notes-that-matter-in-practice).
+Both tunnel kinds resolve their target through one function in `tunnel/resolve.rs`, `resolve_within`, which is also where `limits.ip_family_preference` takes effect: before the destination policy filters the addresses and before either tunnel dials anything, so the two cannot disagree about which family goes first. Why the default is IPv4 is under [`ip_family_preference`](configuration.md#notes-that-matter-in-practice).
 
 With `ipv4` or `ipv6` the preferred family is looked up alone, and a tunnel goes on as soon as that answer has an address; it does not wait for the other family. The other family's lookup starts at the same moment when the connection has a lookup slot to spare, and otherwise only when it is needed: when the preferred family gave no usable address, or when every preferred address failed to connect. The preferred family's addresses are tried first and the other family's after them, each in the resolver's own RFC 6724 order. The walk over that list (`tunnel::first_reachable_then`) starts the first address at once and each next one `CONNECT_ATTEMPT_DELAY` after the one before, or at once when an attempt in flight fails, with the earlier attempts still running beside it: the "Connection Attempt Delay" of RFC 8305 §5, at its recommended 250 ms. The first attempt to answer wins and the others are closed. One request has at most `MAX_ATTEMPTS_IN_FLIGHT` attempts in flight, each beyond the first holding a tunnel slot so that slots still count descriptors, and one `connect_timeout` covers the whole list. The other family's addresses join the list when its answer arrives and start by the same rule. CONNECT-UDP walks the same list, but its socket connects at once, so its attempts are never in flight together. With `system` a name is one lookup of both families, tried in the resolver's order.
 
