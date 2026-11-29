@@ -771,8 +771,8 @@ the HTTP/3 client in `tests/common/h3client.rs` that drives it.
 One thing that suite cannot do is disagree with itself: that client is built on
 the same codec as the server, so a misreading of the framing or of QPACK is one
 both ends share. The `interop` CI job closes that gap by starting a real
-`volto` process and driving it with three clients that share no code, no QUIC
-stack and no reading of the RFCs with it or with each other. Go's
+`volto` process and driving it with four clients that share no code and no
+reading of the RFCs with it, on three QUIC stacks that are not its own. Go's
 [masque-go](https://github.com/quic-go/masque-go) on quic-go speaks CONNECT-UDP
 over the RFC 9298 default URI template, with authentication on and the server's
 certificate trusted rather than skipped; it asserts multi-round echo on one
@@ -799,12 +799,23 @@ SOCKS5 inbounds: a TCP tunnel with a half-close, a target named by host name,
 4 MiB in each direction compared by digest, UDP round trips, eight concurrent
 UDP sessions on one connection (the same baseline again), a refused target,
 missing credentials, and both tunnel kinds through the server that requires
-ECH. The clients live in `tests/interop/` (a Go module),
-`tests/interop/aioquic/` (a Python script) and `tests/interop/singbox/` (a
-second Go module, so that sing-box's dependency graph stays out of the first),
-so `cargo test` neither sees nor needs them.
+ECH. [curl](https://curl.se) is the fourth, on ngtcp2 and nghttp3, and the one
+used as a finished program: the suite gives it a proxy URL and a target URL.
+It carries an HTTP/1.1 exchange through a TCP tunnel, 1 MiB in each direction
+compared by digest, and an HTTP/3 exchange through CONNECT-UDP, where the
+HTTP/3 server at the far end is the `volto` under test, so a whole QUIC
+handshake crosses the tunnel as datagrams. It also asserts the 407 without
+credentials and the refusal of a denied port on both tunnel kinds. curl opens
+one connection to the proxy per tunnel, so it has no counterpart of the
+concurrent-session baseline. Its HTTP/3 proxy support is an experimental build
+option that no packaged curl has, so `tests/interop/curl/build.sh` builds it
+from pinned sources. The clients live in `tests/interop/` (a Go module),
+`tests/interop/aioquic/` (a Python script), `tests/interop/singbox/` (a second
+Go module, so that sing-box's dependency graph stays out of the first) and
+`tests/interop/curl/` (a build script and a Python script), so `cargo test`
+neither sees nor needs them.
 
-A fourth independent implementation judges the field-section encoding in
+A fifth independent implementation judges the field-section encoding in
 particular, and its verdicts are checked in rather than re-run: the differential
 oracle in `tests/interop/difforacle/` puts generated and mutated field sections
 through this server's QPACK and Huffman decoders and through ls-qpack (via

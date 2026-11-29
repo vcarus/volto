@@ -65,8 +65,8 @@ jobs:
           set -euo pipefail
           scripts="$(git ls-files '*.sh')"
           count="$(printf '%s\n' "$scripts" | grep -c .)"
-          [ "$count" -ge 6 ] ||
-            { echo "::error::git ls-files '*.sh' listed ${count} scripts where the tree carries six; this step is broken, not the scripts" >&2; exit 1; }
+          [ "$count" -ge 7 ] ||
+            { echo "::error::git ls-files '*.sh' listed ${count} scripts where the tree carries seven; this step is broken, not the scripts" >&2; exit 1; }
           # shellcheck disable=SC2086
           shellcheck $scripts
 
@@ -297,19 +297,19 @@ jobs:
   interop:
     # Cross-implementation checks. `cargo test` has volto on both ends: its
     # client (`tests/common/h3client.rs`) is built on the server's own codec, so the two agree by construction even
-    # where both are wrong. Here a real volto process is driven by three clients
-    # that share no code, no QUIC stack and no reading of the RFCs with it or
-    # with each other: Go's quic-go/masque-go for CONNECT-UDP and ECH,
-    # Python's aioquic for CONNECT-UDP and plain CONNECT, and sing-box, the
-    # client this project supports beside Surge, for both through its own
-    # HTTP/3 layer on a fork of quic-go. masque-go cannot speak plain CONNECT,
-    # so the TCP tunnel's independent coverage is in the aioquic and sing-box
-    # halves.
+    # where both are wrong. Here a real volto process is driven by four clients
+    # that share no code and no reading of the RFCs with it: Go's
+    # quic-go/masque-go for CONNECT-UDP and ECH, Python's aioquic for
+    # CONNECT-UDP and plain CONNECT, sing-box, the client this project supports
+    # beside Surge, for both through its own HTTP/3 layer on a fork of quic-go,
+    # and curl for both on ngtcp2 and nghttp3, a third QUIC stack. masque-go
+    # cannot speak plain CONNECT, so the TCP tunnel's independent coverage is
+    # in the aioquic, sing-box and curl parts.
     #
     # Linux only: this is about the protocol on the wire, not about the host, and
     # the platform matrix is already covered by the `test` job above.
     #
-    # The name stays as it is although sing-box is a third client: branch
+    # The name stays as it is although sing-box and curl are clients too: branch
     # protection names this string as a required check, and a job under any
     # other name would never report under it, so the check would wait forever.
     name: interop (masque-go + aioquic)
@@ -317,8 +317,11 @@ jobs:
     # A cold build of sing-box took 91 s on an 8-core dev host with the modules
     # already downloaded. The runner has 4 cores and starts with no module
     # cache whenever singbox/go.sum changes, so the step is assumed to take up
-    # to 5 minutes there, on top of a cold cargo build.
-    timeout-minutes: 20
+    # to 5 minutes there, on top of a cold cargo build. A cold build of curl
+    # and the three libraries under it (tests/interop/curl/build.sh) took
+    # 4 min 41 s on the same dev host, downloads included, and runs only when
+    # one of its pins moves, because the finished build is cached.
+    timeout-minutes: 30
     env:
       # Loopback, so nothing outside the runner can reach this server for the
       # minute it lives. The port is arbitrary and unprivileged.
@@ -446,6 +449,34 @@ jobs:
         run: |
           VOLTO_ECH_CONFIG="$(cat "$GITHUB_WORKSPACE/interop/ech.list")" \
             go test -v -count=1 -timeout 600s ./...
+
+      # curl, built with its experimental HTTP/3 proxy support from the sources
+      # tests/interop/curl/build.sh pins. The cache holds the finished build
+      # under the hash of that script, so the build runs when a pin moves and
+      # at no other time. build.sh checks its own stamp, so on a restored cache
+      # the build step prints one line. The steps sit after the other clients
+      # so that a failed download or build here leaves their results standing.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        with:
+          path: interop-curl
+          key: interop-curl-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/interop/curl/build.sh') }}
+
+      - name: Build curl with HTTP/3 proxy support
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        run: tests/interop/curl/build.sh "$PWD/interop-curl"
+
+      # A finished program given a proxy URL and a target URL, where the other
+      # three build their requests themselves. Its CONNECT-UDP cases reach the
+      # server under test a second time, as the HTTP/3 server at the far end of
+      # the tunnel. The suite is its own runner, like the aioquic one, and
+      # needs only the Python standard library.
+      - name: Drive it with curl
+        if: ${{ !cancelled() && steps.server.outcome == 'success' }}
+        env:
+          VOLTO_CERT: ${{ github.workspace }}/interop/cert.pem
+          VOLTO_CURL: ${{ github.workspace }}/interop-curl/bin/curl
+        run: python tests/interop/curl/interop_test.py
 
       # The server log must be clean as well: a regression every client
       # tolerates can still log an error. The filter is shared with
