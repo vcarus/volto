@@ -19,6 +19,13 @@ use crate::auth::Authenticator;
 /// is the bound that keeps one client from exhausting the process fd limit, so
 /// both tunnel types draw on the *same* budget rather than one each.
 ///
+/// A TCP connect that has more than one attempt in flight holds one more
+/// [`Slot`] for each attempt beyond the first, taken with [`Quota::acquire`]
+/// and given back when that attempt is no longer in flight, so a slot still
+/// stands for one descriptor (D128). Those slots are counted by `live()` and
+/// watched by the drain like any other, and they never outlive the request
+/// that took them.
+///
 /// A semaphore for the admission decision, plus a signal for the drain: the
 /// shutdown path needs to *observe* the count reaching zero without competing
 /// for it.

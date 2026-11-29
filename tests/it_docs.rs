@@ -610,8 +610,15 @@ fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
             (volto::gate::HOLD_TOTAL_BYTES as u64, Dimension::Bytes),
         ),
         (
-            "MIN_CONNECT_SHARE",
-            millis(volto::tunnel::MIN_CONNECT_SHARE),
+            "CONNECT_ATTEMPT_DELAY",
+            millis(volto::tunnel::CONNECT_ATTEMPT_DELAY),
+        ),
+        (
+            "MAX_ATTEMPTS_IN_FLIGHT",
+            (
+                volto::tunnel::MAX_ATTEMPTS_IN_FLIGHT as u64,
+                Dimension::Count,
+            ),
         ),
         (
             "CLOSE_FLUSH_TIMEOUT",

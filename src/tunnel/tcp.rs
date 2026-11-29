@@ -336,12 +336,15 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     // Bounded because the slot and the descriptor are held for the walk, and
     // a target that drops SYNs would hold them for the kernel's two minutes of
     // retries. A client reset mid-connect is not noticed; the bound makes that
-    // acceptable.
+    // acceptable. An attempt started beside another holds a slot of this
+    // connection's quota for its descriptor, and gives it back when it is no
+    // longer in flight (D128).
     let (walk, walked) = tunnel::timed(tunnel::first_reachable_then(
         first,
         later,
         ctx.connect_timeout,
         TcpStream::connect,
+        || ctx.quota.acquire(),
         CONNECT_FAILED,
     ))
     .await;
@@ -532,8 +535,10 @@ impl Drop for Record<'_> {
     }
 }
 
-/// The debug line for one address that did not accept.
-const CONNECT_FAILED: &str = "target address unreachable, trying the next";
+/// The debug line for one address that failed to accept, or that was still in
+/// flight when the connect budget ended. Other addresses may be in flight
+/// beside it, or start after it (D128).
+const CONNECT_FAILED: &str = "target address unreachable";
 
 /// Pumps client → target, adding to `carried` what each completed write took.
 async fn client_to_target(
@@ -1177,14 +1182,16 @@ mod tests {
         assert_eq!(failure.next_hop, Some(addresses[0]));
     }
 
-    /// A first address that never answers leaves the next one time to connect.
+    /// A first address that never answers is joined by the next one after
+    /// [`crate::tunnel::CONNECT_ATTEMPT_DELAY`], not after a share of the
+    /// budget.
     ///
     /// The dual-stack case the walk tries every address for: a name whose
-    /// first address drops SYNs and whose second works. Each attempt gets an
-    /// equal share of what is left of the budget, so the first is given up on
-    /// at half of it and the second connects at once.
+    /// first address drops SYNs and whose second works. The second is started
+    /// beside the first when the delay has passed, and connects at once, one
+    /// millisecond after the walk was still waiting.
     #[tokio::test(start_paused = true)]
-    async fn a_silent_first_address_leaves_time_for_the_next() {
+    async fn a_silent_first_address_is_joined_by_the_next_after_the_delay() {
         let addresses = [address("192.0.2.1:443"), address("192.0.2.2:443")];
         let budget = Duration::from_secs(10);
 
@@ -1213,27 +1220,26 @@ mod tests {
         // The deadline is taken at the first poll.
         assert!(poll_once(attempt.as_mut()).is_none());
 
-        tokio::time::advance(budget / 2 - Duration::from_millis(1)).await;
+        tokio::time::advance(crate::tunnel::CONNECT_ATTEMPT_DELAY - Duration::from_millis(1)).await;
         assert!(
             poll_once(attempt.as_mut()).is_none(),
-            "the first address was given up on before its share was spent"
+            "the second address was started before the delay had passed"
         );
 
         tokio::time::advance(Duration::from_millis(1)).await;
         let connected = poll_once(attempt.as_mut())
-            .expect("the second address must be dialled once the first one's share is spent");
+            .expect("the second address must be dialled once the delay has passed");
         assert!(connected.is_ok(), "the second address answers");
     }
 
     /// One budget for the whole list, not one per address: several unreachable
     /// addresses must not multiply the wait by their number.
     ///
-    /// The first address fails after a quarter of the budget, inside its half
-    /// share, and the second never answers. The second is given everything that
-    /// is left, so the walk ends at the budget; one budget each would end at
-    /// 1.25 times it. On a paused clock that is not a margin to leave room for
-    /// but an exact edge: nothing at one millisecond short, the answer already
-    /// there at the budget.
+    /// The first address fails after a quarter of the budget, and the second,
+    /// started beside it after the delay, never answers. The walk ends at the
+    /// budget; one budget each would end at 1.25 times it. On a paused clock
+    /// that is not a margin to leave room for but an exact edge: nothing at one
+    /// millisecond short, the answer already there at the budget.
     #[tokio::test(start_paused = true)]
     async fn every_address_draws_on_the_same_budget() {
         let addresses = [address("192.0.2.1:443"), address("192.0.2.2:443")];
@@ -1270,16 +1276,16 @@ mod tests {
         );
     }
 
-    /// A target that answers every address slower than an equal share of a
-    /// small budget is still reached on its first address.
+    /// A handshake slower than the delay is not cut short by the attempt
+    /// started beside it.
     ///
     /// Eight addresses, a two-second budget and a path whose handshake takes
-    /// 300 ms. An equal share would be 250 ms, so every attempt would time out
-    /// and a reachable target would be answered 504. With the floor the first
-    /// attempt gets the whole budget, since less than
-    /// [`crate::tunnel::MIN_CONNECT_SHARE`] is left, and connects.
+    /// 300 ms. The second address is started at 250 ms beside the first, and
+    /// the first still answers at 300 ms and is the one the walk returns: an
+    /// attempt runs until it answers, fails or the budget ends, whatever
+    /// starts beside it.
     #[tokio::test(start_paused = true)]
-    async fn a_slow_handshake_is_not_cut_short_by_a_long_address_list() {
+    async fn a_slow_handshake_is_not_cut_short_by_the_next_attempt() {
         let addresses: Vec<SocketAddr> = (1..=8)
             .map(|host| address(&format!("192.0.2.{host}:443")))
             .collect();
@@ -1298,26 +1304,33 @@ mod tests {
         })
         .await;
 
-        assert!(connected.is_ok(), "the first address answers in 300 ms");
-        assert_eq!(attempted.into_inner(), vec![addresses[0]]);
+        let Ok(tcp) = connected else {
+            panic!("the first address answers in 300 ms");
+        };
+        assert_eq!(tcp.peer_addr().ok(), Some(local));
+        assert_eq!(attempted.into_inner(), vec![addresses[0], addresses[1]]);
     }
 
-    /// The floor on each share never stretches the walk past the budget: it
-    /// means fewer addresses are tried, and the walk still ends on the budget.
+    /// Attempts in flight beside each other never stretch the walk past the
+    /// budget: a budget shorter than the stagger means fewer addresses are
+    /// started, and the walk still ends on the budget.
     ///
-    /// Eight addresses that never answer. At two seconds, less than the floor,
-    /// the first address gets the whole budget. At the default ten seconds the shares are 3, 3, 3 and the
-    /// last second, so four addresses are tried. The paused clock moves only
-    /// to the next timer, so the time the walk took is exact: the budget, to
-    /// the nanosecond.
+    /// Eight addresses that never answer. At 500 ms the deadline comes at the
+    /// moment the third would start, and the deadline is checked first, so two
+    /// are started. At two and at the default ten seconds four are started, at
+    /// 0, 250, 500 and 750 ms, and no more, because
+    /// [`crate::tunnel::MAX_ATTEMPTS_IN_FLIGHT`] are then in flight. The paused
+    /// clock moves only to the next timer, so the time the walk took is
+    /// exact: the budget, to the nanosecond.
     #[tokio::test(start_paused = true)]
-    async fn the_floor_on_each_share_never_extends_the_budget() {
+    async fn attempts_in_flight_together_never_extend_the_budget() {
         let addresses: Vec<SocketAddr> = (1..=8)
             .map(|host| address(&format!("192.0.2.{host}:443")))
             .collect();
 
-        for (seconds, tried) in [(2, 1), (10, 4)] {
-            let budget = Duration::from_secs(seconds);
+        for (millis, tried) in [(500, 2), (2_000, 4), (10_000, 4)] {
+            let budget = Duration::from_millis(millis);
+            let seconds = budget.as_secs_f64();
             let attempted = std::cell::RefCell::new(Vec::new());
             let start = tokio::time::Instant::now();
 
@@ -1421,6 +1434,65 @@ mod tests {
 
         assert_eq!(failure.error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(failure.next_hop, None);
+    }
+
+    /// The attempt that did not win is dropped, and dropping it closes its
+    /// socket, with nothing written on it.
+    ///
+    /// Two real loopback listeners on the real clock. A wrapper around
+    /// `TcpStream::connect` holds the dial to the first: its handshake is done
+    /// in the kernel, and the walk is not told, so to the walk it is an
+    /// attempt that has not answered. The walk starts the second address after
+    /// the delay and connects to it. The first listener then accepts the
+    /// connection the kernel completed and reads end of stream from it.
+    #[tokio::test]
+    async fn the_attempt_that_did_not_win_is_closed() {
+        use tokio::io::AsyncReadExt;
+
+        let wait = Duration::from_secs(5);
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addresses = [
+            first.local_addr().expect("address"),
+            second.local_addr().expect("address"),
+        ];
+        let held = addresses[0];
+
+        let walk = tokio::time::timeout(
+            wait,
+            connect_any_with(
+                &addresses,
+                Some(Duration::from_secs(10)),
+                |address| async move {
+                    let tcp = TcpStream::connect(address).await;
+                    if address == held {
+                        std::future::pending::<()>().await;
+                    }
+                    tcp
+                },
+            ),
+        )
+        .await
+        .expect("the second address is started after the delay");
+        let Ok(tcp) = walk else {
+            panic!("the second address answers");
+        };
+        assert_eq!(tcp.peer_addr().ok(), Some(addresses[1]));
+
+        let (mut dropped, _) = tokio::time::timeout(wait, first.accept())
+            .await
+            .expect("the first handshake was completed by the kernel")
+            .expect("accept");
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(wait, dropped.read(&mut byte))
+            .await
+            .expect("the dropped attempt's socket is still open")
+            .expect("a closed socket reads as end of stream");
+        assert_eq!(read, 0, "something was written on the attempt that lost");
     }
 
     // -----------------------------------------------------------------------
