@@ -1125,7 +1125,7 @@ mod tests {
     };
     use crate::h3api::DATA_HEADER_ROOM;
     use crate::quicapi;
-    use crate::tunnel::tests::poll_once;
+    use crate::tunnel::poll_once;
     use bytes::{Bytes, BytesMut};
     use std::io;
     use std::net::SocketAddr;

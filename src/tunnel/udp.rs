@@ -1138,7 +1138,7 @@ mod tests {
     async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails() {
         use crate::config::IpFamilyPreference;
         use crate::net::Family;
-        use crate::tunnel::tests::family::{Answer, Lab, at, ms};
+        use crate::tunnel::lab::{Answer, Lab, at, ms};
 
         for has_ipv4_route in [true, false] {
             let lab = Lab::new(

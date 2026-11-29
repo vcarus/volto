@@ -403,7 +403,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "t9hu0cd2",
-        file: "tunnel/mod.rs",
+        file: "tunnel/admit.rs",
         message: "every address of the target is a DNS blackhole",
         bound: Bound::UnsampledOnPurpose,
         reason: "D97's exemption: this is D49's evidence line, and it fires on \
@@ -413,7 +413,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "ucmaf4w6",
-        file: "tunnel/mod.rs",
+        file: "tunnel/admit.rs",
         message: "every address of the target is prohibited by policy; further refusals on this \
                   connection are logged at debug level until the count doubles",
         bound: Bound::Sampled,
