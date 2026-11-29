@@ -682,7 +682,11 @@ onto a single QUIC connection. The quota is per connection, so
 `max_targets_per_conn` and systemd's `LimitNOFILE` are two halves of one budget:
 the number the process has to have descriptors for is the **product**, plus
 `FD_HEADROOM` = 64 descriptors for the listening socket, stdio and the
-certificate a `SIGHUP` re-reads. With `max_connections = 0`, which removes the
+certificate a `SIGHUP` re-reads. A TCP tunnel that is still connecting may have
+more than one attempt in flight to the target's addresses; each attempt beyond
+the first holds a slot of the same quota, and none is started when the quota
+has no slot free, so the product still bounds the descriptors. With
+`max_connections = 0`, which removes the
 connection cap, the check counts one connection's quota. A QUIC stream holds no
 descriptor of its own. Not counted are the resolver sockets of lookups whose
 request has already given up: such a lookup keeps its socket to the nameserver

@@ -295,11 +295,20 @@ async fn establish(
     // family order of resolution (D58) is the whole decision. The walk has no
     // budget, and `connected_udp_socket` never waits, so the other family's
     // lookup is never polled beside an attempt and is read only once every
-    // first address has failed (D123). The address of the last attempt
-    // travels with the error, for the RFC 9209 `next-hop` parameter.
-    let walk =
-        tunnel::first_reachable_then(first, later, None, net::connected_udp_socket, OPEN_FAILED)
-            .await;
+    // first address has failed (D123). For the same reason no attempt is ever
+    // in flight beside another, and `no_spare_slot` makes that a rule: the
+    // walk never starts an address beside another here (D128). The address
+    // of the last attempt travels with the error, for the RFC 9209 `next-hop`
+    // parameter.
+    let walk = tunnel::first_reachable_then(
+        first,
+        later,
+        None,
+        net::connected_udp_socket,
+        tunnel::no_spare_slot,
+        OPEN_FAILED,
+    )
+    .await;
     // The wait for the other family is lookup time, as on the TCP path.
     let resolve = resolve + walk.waited;
     let allowed = walk.addresses;
@@ -1164,9 +1173,15 @@ mod tests {
                     Ok(address)
                 }
             };
-            let walk =
-                tunnel::first_reachable_then(resolved.addresses, Some(later), None, dial, "test")
-                    .await;
+            let walk = tunnel::first_reachable_then(
+                resolved.addresses,
+                Some(later),
+                None,
+                dial,
+                tunnel::no_spare_slot,
+                "test",
+            )
+            .await;
 
             let reached = match walk.result {
                 Ok(address) => address,

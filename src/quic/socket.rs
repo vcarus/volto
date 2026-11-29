@@ -10,8 +10,12 @@ use super::{ReloadHandle, Server};
 
 /// Warns when the fd limit leaves no room for the configured tunnel quota.
 ///
-/// Every tunnel costs one descriptor, and the quota is per connection, so the
-/// budget the process actually has to meet is
+/// Every tunnel slot stands for one descriptor, and the quota is per
+/// connection. A tunnel costs one. A TCP connect with more than one attempt in
+/// flight holds one more slot of the same quota for each attempt beyond the
+/// first, and starts none beside another while the quota has no slot free
+/// (D128).
+/// So the budget the process actually has to meet is
 /// `max_connections * max_targets_per_conn`, not one connection's share of it.
 /// The two keys are halves of one number and only their product can be compared
 /// against `RLIMIT_NOFILE`. A client holding credentials may open
