@@ -10,8 +10,9 @@
 //! bypassed entirely. That last hop is what this binary drives.
 //!
 //! The tunnel records (D127) are the other half: the `remote` that joins a
-//! tunnel's lines to its connection. A failed setup prints at debug, so the
-//! binary's filter turns on the debug lines of the `volto::tunnel` target.
+//! tunnel's lines to its connection, and the figures on the two close lines.
+//! A failed setup and both close lines print at debug, so the binary's filter
+//! turns on the debug lines of the `volto::tunnel` target.
 //!
 //! The level test is one test function, for the reason `SharedBuffer::shared`
 //! gives. Each record test finds its own lines by a target address or a client
@@ -19,12 +20,16 @@
 
 mod common;
 
+use std::net::SocketAddr;
+
+use bytes::Bytes;
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TestServer, closed_address, connect_request, field_text,
-    numeric_field, open_tcp_tunnel, open_udp_session, respond_to, send_udp_payload,
-    spawn_echo_target, spawn_udp_target, unresolvable_host,
+    ALLOW_PRIVATE, H3Client, SharedBuffer, TestServer, close_and_drain, closed_address,
+    connect_request, echoes, field_text, numeric_field, open_tcp_tunnel, open_udp_session,
+    respond_to, send_udp_payload, spawn_drain_then_reply_target, spawn_echo_target,
+    spawn_reset_after_read_target, spawn_udp_target, udp_round_trip, unresolvable_host,
 };
-use volto::h3api::Status;
+use volto::h3api::{Code, Status};
 
 /// A name whose every address is the unspecified one: the shape a filtering
 /// resolver returns, and the only thing `is_dns_blackhole` accepts.
@@ -264,4 +269,239 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
             "the tunnel line must carry its connection's remote: {line}"
         );
     }
+}
+
+/// The `tcp tunnel closed` line of the tunnel to `target`, logged after `mark`.
+async fn tcp_closed(buffer: &SharedBuffer, mark: usize, target: SocketAddr) -> String {
+    buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "tcp tunnel closed",
+                &format!("authority=\"{target}\""),
+            ],
+        )
+        .await
+}
+
+/// The `udp session closed` line of the one session on `client`'s
+/// connection, logged after `mark`.
+async fn udp_closed(buffer: &SharedBuffer, mark: usize, client: &H3Client) -> String {
+    buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "udp session closed",
+                &format!("remote={} ", client.local_addr()),
+            ],
+        )
+        .await
+}
+
+/// The figures of a close line that a test can know exactly: the two counts
+/// of a TCP tunnel, or the four of a UDP session, then how it ended.
+fn figures<'a>(line: &'a str, counts: &[&str]) -> (Vec<u64>, &'a str) {
+    let counted = counts
+        .iter()
+        .map(|name| numeric_field(line, name))
+        .collect();
+    // Present and a whole number of milliseconds; its value is the clock's.
+    let _ = numeric_field(line, "life_ms");
+    (counted, field_text(line, "ended"))
+}
+
+/// The two TCP counts, in the order the line prints them.
+const TCP_COUNTS: [&str; 2] = ["to_target_bytes", "to_client_bytes"];
+
+/// The four UDP counts, in the order the line prints them.
+const UDP_COUNTS: [&str; 4] = [
+    "to_target_packets",
+    "to_target_bytes",
+    "to_client_packets",
+    "to_client_bytes",
+];
+
+/// D127: a TCP tunnel that ends cleanly in both directions reports the bytes
+/// it carried each way, and `ended=finished`.
+///
+/// The target reads to the client's FIN and answers with what it read plus a
+/// suffix, so the two counts differ and neither can stand in for the other.
+#[tokio::test]
+async fn a_finished_tcp_tunnel_reports_what_it_carried() {
+    const SUFFIX: &str = "-done";
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let target = spawn_drain_then_reply_target(SUFFIX).await;
+    let mut client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    for chunk in 0..4u8 {
+        stream
+            .send_data(Bytes::from(vec![chunk; 25_000]))
+            .await
+            .expect("the upload reaches the tunnel");
+    }
+    let answer = close_and_drain(&mut stream).await;
+    assert_eq!(answer.len(), 100_000 + SUFFIX.len());
+
+    let line = tcp_closed(&buffer, mark, target).await;
+    assert_eq!(
+        figures(&line, &TCP_COUNTS),
+        (vec![100_000, 100_005], "finished"),
+        "line was:\n{line}"
+    );
+    assert_eq!(field_text(&line, "remote"), client.local_addr().to_string());
+}
+
+/// D127: a TCP tunnel whose target resets reports `ended=target_error`, with
+/// the bytes the target took before it reset.
+#[tokio::test]
+async fn a_tcp_tunnel_whose_target_resets_reports_a_target_error() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let target = spawn_reset_after_read_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    stream
+        .send_data(Bytes::from_static(b"0123456789"))
+        .await
+        .expect("the upload reaches the tunnel");
+
+    let line = tcp_closed(&buffer, mark, target).await;
+    assert_eq!(
+        figures(&line, &TCP_COUNTS),
+        (vec![10, 0], "target_error"),
+        "line was:\n{line}"
+    );
+}
+
+/// D127: a TCP tunnel that is still open when the client closes the QUIC
+/// connection writes its close line, with what it carried so far.
+///
+/// Two tasks learn of the close at once. The tunnel's pumps watch the
+/// connection and end the tunnel as a client abort. The connection's task
+/// returns and aborts the tunnel's task, which is a cut. On this test's
+/// single-thread runtime the pumps run first. On the release binary's
+/// multi-thread runtime either may, so both tokens are accepted here, and the
+/// cut is held on its own by `tunnels_ended_from_outside_still_report`.
+#[tokio::test]
+async fn a_tcp_tunnel_open_when_its_client_leaves_still_reports() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    echoes(&mut stream, &[7; 1000]).await;
+    client.quic.close(quinn::VarInt::from_u32(0), b"");
+
+    let line = tcp_closed(&buffer, mark, target).await;
+    let (counted, ended) = figures(&line, &TCP_COUNTS);
+    assert_eq!(counted, vec![1000, 1000], "line was:\n{line}");
+    assert!(
+        ["client_abort", "cut"].contains(&ended),
+        "line was:\n{line}"
+    );
+}
+
+/// D127: a tunnel whose task is ended from outside, before either peer did
+/// anything, still writes its close line, with `ended=cut` and what it carried
+/// so far. Held for a TCP tunnel and a UDP session together.
+///
+/// These are the tunnels the record is for. `crate::conn` aborts the request
+/// tasks of a connection that has ended, the end of the shutdown grace drops
+/// them, and the runtime drops every task left when the process stops. None
+/// of those reaches the statement after a tunnel's pumps. The test stops the
+/// proxy's own runtime, which drops its tasks without polling them again:
+/// neither peer has closed anything, so no pump can end the tunnel first.
+#[tokio::test]
+async fn tunnels_ended_from_outside_still_report() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let proxy = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build the proxy runtime");
+    let server = TestServer::start_on(proxy.handle(), ALLOW_PRIVATE);
+    let tcp_target = spawn_echo_target().await;
+    let udp_target = spawn_udp_target(|packet| Some([packet, b"ack"].concat())).await;
+    let mut client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let mut stream = open_tcp_tunnel(&mut client, &tcp_target.to_string()).await;
+    echoes(&mut stream, &[7; 1000]).await;
+    let (qsid, _session) = open_udp_session(&mut client, &server, udp_target).await;
+    udp_round_trip(&client, qsid, &[8; 300]).await;
+
+    proxy.shutdown_background();
+
+    let tcp = tcp_closed(&buffer, mark, tcp_target).await;
+    assert_eq!(
+        figures(&tcp, &TCP_COUNTS),
+        (vec![1000, 1000], "cut"),
+        "line was:\n{tcp}"
+    );
+    let udp = udp_closed(&buffer, mark, &client).await;
+    assert_eq!(
+        figures(&udp, &UDP_COUNTS),
+        (vec![1, 300, 1, 303], "cut"),
+        "line was:\n{udp}"
+    );
+}
+
+/// D127: a UDP session reports the packets and bytes it carried each way.
+///
+/// Each packet waits for its answer before the next goes, so every count is
+/// settled before the client closes the stream, which is the clean ending.
+/// The target adds a suffix to each answer, so the two byte counts differ.
+#[tokio::test]
+async fn a_finished_udp_session_reports_what_it_carried() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let target = spawn_udp_target(|packet| Some([packet, b"ack"].concat())).await;
+    let mut client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let (qsid, mut stream) = open_udp_session(&mut client, &server, target).await;
+    for size in [10, 200, 1000] {
+        let answer = udp_round_trip(&client, qsid, &vec![1; size]).await;
+        assert_eq!(answer.len(), size + 3);
+    }
+    stream.finish().expect("the session's stream is open");
+
+    let line = udp_closed(&buffer, mark, &client).await;
+    assert_eq!(
+        figures(&line, &UDP_COUNTS),
+        (vec![3, 1210, 3, 1219], "finished"),
+        "line was:\n{line}"
+    );
+    assert_eq!(numeric_field(&line, "quarter_stream_id"), qsid);
+}
+
+/// D127: a UDP session the client resets reports `ended=client_abort`, with
+/// what it carried before the reset.
+#[tokio::test]
+async fn a_udp_session_the_client_resets_reports_a_client_abort() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
+    let mut client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let (qsid, mut stream) = open_udp_session(&mut client, &server, target).await;
+    udp_round_trip(&client, qsid, &[2; 64]).await;
+    stream.stop_stream(Code::H3_REQUEST_CANCELLED);
+
+    let line = udp_closed(&buffer, mark, &client).await;
+    assert_eq!(
+        figures(&line, &UDP_COUNTS),
+        (vec![1, 64, 1, 64], "client_abort"),
+        "line was:\n{line}"
+    );
 }

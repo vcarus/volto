@@ -52,7 +52,11 @@ impl DatagramPath {
     /// read and graded. A packet under the limit with room goes straight to
     /// `send_datagram`, and a limit that has fallen since the last reading is
     /// caught there, as `TooLarge`.
-    pub(super) fn send(&mut self, ctx: &Context, packets: &mut PacketBlock) {
+    ///
+    /// Returns whether quinn took the packet, which is what the session's
+    /// close line counts (D127). A packet quinn later evicts from its queue
+    /// was taken, and is counted.
+    pub(super) fn send(&mut self, ctx: &Context, packets: &mut PacketBlock) -> bool {
         let encoded_len = packets.encoded_len();
 
         if encoded_len > self.limit {
@@ -73,7 +77,7 @@ impl DatagramPath {
                 // Dropped before it is cut off the block, so its bytes go to
                 // the next packet.
                 self.report_oversize(ctx, self.oversize_drops.record(), encoded_len);
-                return;
+                return false;
             }
         }
 
@@ -120,15 +124,19 @@ impl DatagramPath {
         }
 
         match ctx.quic.send_datagram(packets.take()) {
-            Ok(()) => {}
+            Ok(()) => true,
             // The limit fell below the last reading, and quinn compared the
             // packet with the new one. The packet was already cut off the
             // block, which only this case does to a packet that is not sent.
             Err(quinn::SendDatagramError::TooLarge) => {
                 self.refresh_limit(ctx);
                 self.report_oversize(ctx, self.oversize_drops.record(), encoded_len);
+                false
             }
-            Err(error) => debug!(%error, "failed to send a QUIC datagram"),
+            Err(error) => {
+                debug!(%error, "failed to send a QUIC datagram");
+                false
+            }
         }
     }
 
@@ -247,7 +255,10 @@ mod tests {
         path.limit = usize::MAX;
         landed(&mut packets, &vec![2; limit - 1]);
         assert_eq!(packets.encoded_len(), limit + 1);
-        path.send(&ctx, &mut packets);
+        assert!(
+            !path.send(&ctx, &mut packets),
+            "a dropped packet is not sent"
+        );
 
         assert_eq!(path.oversize_drops.seen(), 1, "quinn's TooLarge is a drop");
         assert_eq!(path.limit, limit, "the limit is read again for the line");
@@ -268,7 +279,7 @@ mod tests {
 
         landed(&mut packets, &vec![3; limit - 2]);
         assert_eq!(packets.encoded_len(), limit);
-        path.send(&ctx, &mut packets);
+        assert!(path.send(&ctx, &mut packets), "a packet that fits is sent");
 
         assert_eq!(path.oversize_drops.seen(), 0, "a packet that fits is sent");
         assert_eq!(path.limit, limit);

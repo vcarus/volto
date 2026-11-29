@@ -92,12 +92,122 @@ pub async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
             .max_datagram_size()
             .map(|limit| DatagramPath::new(stream_id, quarter_stream_id, limit)),
         deadline: tokio::time::Instant::now() + ctx.stall_budget,
+        record: Record {
+            remote: ctx.remote,
+            stream_id,
+            quarter_stream_id,
+            started: tokio::time::Instant::now(),
+            to_target: Count::default(),
+            to_client: Count::default(),
+            ended: None,
+        },
         ctx,
     };
 
     session.run().await;
 
-    debug!(stream_id, quarter_stream_id, "udp session closed");
+    // The drop of `session` writes the close line.
+    debug_assert!(
+        session.record.ended.is_some(),
+        "every way out of `Session::run` names its ending"
+    );
+}
+
+/// What one UDP session carried, and the `udp session closed` line that
+/// reports it (D127).
+///
+/// The line is written when this is dropped, with the session, not after
+/// [`Session::run`] returns. `crate::conn` aborts a connection's request tasks
+/// when the connection ends, and the end of the shutdown grace drops them. A
+/// session that is still open then never reaches the statement after `run`.
+/// Those are the long sessions, and the record is for them most of all.
+struct Record {
+    /// The connection's peer address, as `connection established` prints it.
+    remote: std::net::SocketAddr,
+    stream_id: u64,
+    quarter_stream_id: u64,
+    /// When the session started, after the 200.
+    started: tokio::time::Instant,
+    /// Packets whose send to the target completed.
+    to_target: Count,
+    /// Packets from the target that quinn took as QUIC datagrams or that the
+    /// request stream took as DATAGRAM capsules.
+    to_client: Count,
+    /// How the session ended, once [`Session::run`] has decided. `None` at the
+    /// drop means the task was ended from outside.
+    ended: Option<Ended>,
+}
+
+/// Packets and their payload bytes, one direction of a [`Record`].
+#[derive(Default)]
+struct Count {
+    packets: u64,
+    bytes: u64,
+}
+
+impl Count {
+    /// Counts one packet of `len` payload bytes.
+    fn add(&mut self, len: usize) {
+        self.packets = self.packets.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    }
+}
+
+/// How a UDP session ended, as the close line's `ended` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The client finished the request stream at a capsule boundary.
+    Finished,
+    /// No packet crossed the proxy for one `udp_session_timeout`.
+    IdleTimeout,
+    /// The request stream failed under the session. The client reset it or
+    /// stopped reading it, it took no DATAGRAM capsule for one
+    /// `udp_session_timeout`, or the connection ended.
+    ClientAbort,
+    /// The target socket failed with an error that ends the session.
+    TargetError,
+    /// The connection's unanswered packet budget is spent; see
+    /// [`Amplification`].
+    UnansweredBudget,
+    /// The client sent what the protocol forbids: a malformed or truncated
+    /// capsule, or a payload too large to be a UDP datagram.
+    Malformed,
+    /// The session ended for no reason of its own peers.
+    Cut,
+}
+
+impl Ended {
+    /// The token the close line prints.
+    fn token(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::IdleTimeout => "idle_timeout",
+            Self::ClientAbort => "client_abort",
+            Self::TargetError => "target_error",
+            Self::UnansweredBudget => "unanswered_budget",
+            Self::Malformed => "malformed",
+            Self::Cut => "cut",
+        }
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        debug!(
+            remote = %self.remote,
+            stream_id = self.stream_id,
+            quarter_stream_id = self.quarter_stream_id,
+            to_target_packets = self.to_target.packets,
+            to_target_bytes = self.to_target.bytes,
+            to_client_packets = self.to_client.packets,
+            to_client_bytes = self.to_client.bytes,
+            life_ms = self.started.elapsed().as_millis(),
+            ended = %self.ended.unwrap_or(Ended::Cut).token(),
+            "udp session closed"
+        );
+    }
 }
 
 /// Validates the request, claims its datagrams, admits the target, opens the
@@ -306,6 +416,8 @@ struct Session<'a> {
     /// Pushed out by [`Self::touch`] whenever a packet crosses the proxy, and
     /// by nothing else. [`Self::run`] says why arrival alone must not count.
     deadline: tokio::time::Instant,
+    /// What the session carried, and how it ended, for its close line.
+    record: Record,
     /// The connection state this session reads its budgets and its QUIC
     /// connection from.
     ctx: &'a Context,
@@ -467,6 +579,7 @@ impl Session<'_> {
                     timeout_secs = self.ctx.stall_budget.as_secs(),
                     "udp session idle timeout"
                 );
+                self.record.ended = Some(Ended::IdleTimeout);
                 break;
             };
 
@@ -523,9 +636,13 @@ impl Session<'_> {
         match event {
             Event::Inbound(Some(payload)) => self.forward_to_target(payload).await,
             // Only reachable if the routing table lost this session's
-            // entry, which nothing but dropping `inbound` can do.
-            Event::Inbound(None) => Step::Stop,
-            Event::Socket(Ok(_)) => self.forward_to_client(packets).await,
+            // entry, which nothing but dropping `inbound` can do. Neither
+            // peer did that, so the record calls it a cut.
+            Event::Inbound(None) => {
+                self.record.ended = Some(Ended::Cut);
+                Step::Stop
+            }
+            Event::Socket(Ok(len)) => self.forward_to_client(packets, len).await,
             Event::Socket(Err(error)) => {
                 // See `is_per_packet_error`.
                 let per_packet = is_per_packet_error(&error);
@@ -538,6 +655,7 @@ impl Session<'_> {
                 if per_packet {
                     Step::Continue
                 } else {
+                    self.record.ended = Some(Ended::TargetError);
                     Step::Stop
                 }
             }
@@ -614,6 +732,7 @@ impl Session<'_> {
                 length = payload.len(),
                 "client sent an oversized UDP payload, aborting the session"
             );
+            self.record.ended = Some(Ended::Malformed);
             return self.abort(h3api::Code::H3_DATAGRAM_ERROR);
         }
 
@@ -648,6 +767,7 @@ impl Session<'_> {
                         "the connection's unanswered packet budget is spent, closing this session"
                     ),
                 }
+                self.record.ended = Some(Ended::UnansweredBudget);
                 return self.abort(h3api::Code::H3_REQUEST_CANCELLED);
             }
 
@@ -657,6 +777,7 @@ impl Session<'_> {
 
         match self.socket.send(&payload).await {
             Ok(_) => {
+                self.record.to_target.add(payload.len());
                 self.touch();
                 Step::Continue
             }
@@ -672,13 +793,14 @@ impl Session<'_> {
             Err(error) => {
                 // The target is unreachable (ICMP) or the socket is broken.
                 debug!(%error, "failed to send to the target");
+                self.record.ended = Some(Ended::TargetError);
                 Step::Stop
             }
         }
     }
 
-    /// Forwards the packet in `packets` to the client.
-    async fn forward_to_client(&mut self, packets: &mut PacketBlock) -> Step {
+    /// Forwards the packet in `packets`, of `len` payload bytes, to the client.
+    async fn forward_to_client(&mut self, packets: &mut PacketBlock, len: usize) -> Step {
         // The socket is connected, so this is the target answering: the cap is
         // lifted and what this session charged goes back (RFC 9298 §7).
         if let Amplification::Unanswered { charged, .. } =
@@ -694,7 +816,9 @@ impl Session<'_> {
         if self.ctx.datagrams_allowed()
             && let Some(datagrams) = self.datagrams.as_mut()
         {
-            datagrams.send(self.ctx, packets);
+            if datagrams.send(self.ctx, packets) {
+                self.record.to_client.add(len);
+            }
             return Step::Continue;
         }
 
@@ -714,9 +838,13 @@ impl Session<'_> {
         // expired write resets the stream instead of finishing it.
         let sent = self.writer.send_data_in_place(frame);
         match tokio::time::timeout(self.ctx.stall_budget, sent).await {
-            Ok(Ok(())) => Step::Continue,
+            Ok(Ok(())) => {
+                self.record.to_client.add(len);
+                Step::Continue
+            }
             Ok(Err(error)) => {
                 debug!(%error, "failed to send a DATAGRAM capsule");
+                self.record.ended = Some(Ended::ClientAbort);
                 Step::Stop
             }
             Err(_elapsed) => {
@@ -725,6 +853,7 @@ impl Session<'_> {
                     timeout_secs = self.ctx.stall_budget.as_secs(),
                     "client stopped reading the capsule stream, resetting it"
                 );
+                self.record.ended = Some(Ended::ClientAbort);
                 self.abort(h3api::Code::H3_REQUEST_CANCELLED)
             }
         }
@@ -768,6 +897,7 @@ impl Session<'_> {
                         Ok(None) => return Step::Continue,
                         Err(error) => {
                             debug!(stream_id, %error, "malformed capsule");
+                            self.record.ended = Some(Ended::Malformed);
                             return self.abort(match error {
                                 // RFC 9297 §3.3: "a Capsule payload that
                                 // terminates before the end of the identified
@@ -790,6 +920,7 @@ impl Session<'_> {
             Ok(None) => {
                 if self.decoder.at_capsule_boundary() {
                     debug!(stream_id, "client closed the connect-udp stream");
+                    self.record.ended = Some(Ended::Finished);
                     Step::Stop
                 } else {
                     // RFC 9297 §3.3: a stream carrying capsules that "is
@@ -800,6 +931,7 @@ impl Session<'_> {
                     // "MUST be treated as a stream error of type
                     // H3_MESSAGE_ERROR".
                     debug!(stream_id, "connect-udp stream ended mid-capsule");
+                    self.record.ended = Some(Ended::Malformed);
                     self.abort(h3api::Code::H3_MESSAGE_ERROR)
                 }
             }
@@ -808,6 +940,7 @@ impl Session<'_> {
                     Some(code) => debug!(stream_id, code, "client reset the connect-udp stream"),
                     None => debug!(stream_id, %error, "connect-udp stream failed"),
                 }
+                self.record.ended = Some(Ended::ClientAbort);
                 Step::Stop
             }
         }
