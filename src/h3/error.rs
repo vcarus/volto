@@ -230,8 +230,9 @@ impl fmt::Display for Violation {
 ///
 /// The variants are the four endings that need telling apart downstream.
 /// `quic::graded` grades them by variant and code, not by variant alone: an
-/// `ApplicationClose` with code 0 or `H3_NO_ERROR`, the `Timeout`, and a
-/// `Local` with `H3_NO_ERROR` are ordinary goodbyes, and every other case is a
+/// `ApplicationClose` with code 0 or `H3_NO_ERROR`, the `Timeout`, a `Local`
+/// with `H3_NO_ERROR`, and a `Transport` that is the peer's close with the
+/// QUIC layer's `NO_ERROR` are ordinary goodbyes, and every other case is a
 /// fault. Everything the QUIC layer reports that is neither an
 /// application close nor the idle timeout stays in
 /// [`ConnectionError::Transport`] with quinn's own error inside it, so nothing
@@ -254,8 +255,9 @@ pub enum ConnectionError {
 }
 
 impl From<quicapi::ConnectionError> for ConnectionError {
-    /// Keeps exactly the two cases `quic::graded` grades on, and takes the
-    /// peer's prose apart from its verdict on the way.
+    /// Gives the application close and the idle timeout a variant each, keeps
+    /// everything else whole in `Transport`, and takes the peer's prose apart
+    /// from its verdict on the way.
     ///
     /// `LocallyClosed` deliberately stays in `Transport`. Every close this
     /// server makes on purpose, the quiet idle close included, is reported as

@@ -903,7 +903,8 @@ enum CloseReason {
     Drained,
     /// The peer went silent and the idle timeout expired.
     Idle,
-    /// The peer closed the connection cleanly, without an error code.
+    /// The peer closed the connection cleanly: an application close with code
+    /// 0 or `H3_NO_ERROR`, or a transport close with `NO_ERROR`.
     PeerClosed,
 }
 
@@ -932,6 +933,19 @@ fn graded(error: h3api::ConnectionError) -> Result<CloseReason, h3api::Connectio
         // code is the peer reporting a problem and stays a warning.
         ConnectionError::ApplicationClose { code }
             if code.value() == 0 || code == Code::H3_NO_ERROR =>
+        {
+            Ok(CloseReason::PeerClosed)
+        }
+
+        // The same goodbye said at the transport level: a CONNECTION_CLOSE of
+        // the QUIC layer's own type with the code RFC 9000 §20.1 defines for
+        // it, "NO_ERROR (0x00): An endpoint uses this with CONNECTION_CLOSE to
+        // signal that the connection is being closed abruptly in the absence
+        // of any error." curl on ngtcp2 ends every connection this way. Any
+        // other transport code is the peer's QUIC stack reporting a problem
+        // and stays a warning.
+        ConnectionError::Transport(quicapi::ConnectionError::ConnectionClosed(ref close))
+            if close.error_code == quicapi::TransportErrorCode::NO_ERROR =>
         {
             Ok(CloseReason::PeerClosed)
         }
@@ -1205,7 +1219,7 @@ pub(crate) mod tests {
         reloading
     }
 
-    /// The grading the closing line logs by: three endings are routine, the
+    /// The grading the closing line logs by: four endings are routine, the
     /// rest warn.
     #[test]
     fn routine_endings_are_graded_as_such() {
@@ -1221,6 +1235,14 @@ pub(crate) mod tests {
                 "{code}"
             );
         }
+        // The transport's own NO_ERROR is the same goodbye, whatever phrase
+        // the peer wrote beside it (RFC 9000 §20.1).
+        let transport =
+            quicapi::transport_closed(quicapi::TransportErrorCode::NO_ERROR, "shutting down");
+        assert_eq!(
+            graded(ConnectionError::from(transport)).ok(),
+            Some(CloseReason::PeerClosed)
+        );
         // A close this endpoint makes with nothing to report is graded with
         // the idle timeout it stands in for, not with the violations (D76).
         let quiet = Violation::connection(Code::H3_NO_ERROR, "no request within the timeout");
@@ -1251,6 +1273,11 @@ pub(crate) mod tests {
             ))
             .is_err()
         );
+        // A transport close with any code but NO_ERROR is the peer's QUIC
+        // stack reporting a problem.
+        let transport =
+            quicapi::transport_closed(quicapi::TransportErrorCode::PROTOCOL_VIOLATION, "");
+        assert!(graded(ConnectionError::from(transport)).is_err());
     }
 
     /// Connections accepted under one configuration generation share its
