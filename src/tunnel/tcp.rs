@@ -359,6 +359,7 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
             // and the answer names the address that failed.
             ctx.failed_setups.connect(resolve + connect);
             debug!(
+                remote = %ctx.remote,
                 stream_id,
                 authority,
                 allowed = %crate::logfmt::addresses(&allowed),
@@ -405,6 +406,7 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     // been written, so it holds both; the rest is the write of the 200.
     info!(
         log_id = "rr3u3t70",
+        remote = %ctx.remote,
         stream_id,
         authority,
         target = %crate::logfmt::or_dash(target),

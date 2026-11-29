@@ -199,6 +199,7 @@ async fn establish(
             // The socket's `connect` sends nothing, so the wait is the lookup.
             ctx.failed_setups.connect(resolve);
             debug!(
+                remote = %ctx.remote,
                 stream_id,
                 allowed = %crate::logfmt::addresses(&allowed),
                 error = %failure.error,
@@ -235,6 +236,7 @@ async fn establish(
     let target = socket.peer_addr().ok();
     info!(
         log_id = "uemzs420",
+        remote = %ctx.remote,
         stream_id,
         quarter_stream_id,
         host,

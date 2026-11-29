@@ -1214,13 +1214,21 @@ pub(crate) async fn admit_target(
         Judged::Unresolved(failure, resolve) => {
             let error = failure.proxy_error();
             ctx.failed_setups.resolve(resolve);
-            debug!(stream_id, host, port, reason = %failure, "failed to resolve target");
+            debug!(
+                remote = %ctx.remote,
+                stream_id,
+                host,
+                port,
+                reason = %failure,
+                "failed to resolve target"
+            );
             refuse_because(stream, error).await;
             None
         }
         Judged::Blackhole(addresses) => {
             info!(
                 log_id = "t9hu0cd2",
+                remote = %ctx.remote,
                 stream_id,
                 host,
                 port,
