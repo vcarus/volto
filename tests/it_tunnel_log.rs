@@ -1,4 +1,4 @@
-//! Two tunnel log lines whose *level* and *wording* are the product.
+//! Tunnel log lines whose *level*, *wording* or *fields* are the product.
 //!
 //! The blackhole line is INFO (D44, D49), and the oversize line is the sentinel
 //! for the peer's `max_datagram_frame_size` (D48 §3). The policy refusal, INFO
@@ -9,13 +9,20 @@
 //! are unit-tested and stay green if the line they feed is renamed, demoted, or
 //! bypassed entirely. That last hop is what this binary drives.
 //!
-//! One test function, for the reason `SharedBuffer::shared` gives.
+//! The tunnel records (D127) are the other half: the `remote` that joins a
+//! tunnel's lines to its connection. A failed setup prints at debug, so the
+//! binary's filter turns on the debug lines of the `volto::tunnel` target.
+//!
+//! The level test is one test function, for the reason `SharedBuffer::shared`
+//! gives. Each record test finds its own lines by a target address or a client
+//! address that only its own sockets have.
 
 mod common;
 
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TestServer, connect_request, field_text, numeric_field,
-    open_udp_session, respond_to, send_udp_payload, spawn_udp_target,
+    ALLOW_PRIVATE, H3Client, SharedBuffer, TestServer, closed_address, connect_request, field_text,
+    numeric_field, open_tcp_tunnel, open_udp_session, respond_to, send_udp_payload,
+    spawn_echo_target, spawn_udp_target, unresolvable_host,
 };
 use volto::h3api::Status;
 
@@ -23,9 +30,13 @@ use volto::h3api::Status;
 /// resolver returns, and the only thing `is_dns_blackhole` accepts.
 const BLACKHOLED: &str = "0.0.0.0:443";
 
+/// The filter every test in this binary installs: the shipped `volto=info`
+/// with the tunnel records turned on (D127).
+const FILTER: &str = "volto=info,volto::tunnel=debug";
+
 #[tokio::test]
 async fn tunnel_refusals_and_drops_are_logged_at_the_level_they_were_graded() {
-    let buffer = SharedBuffer::shared("volto=info");
+    let buffer = SharedBuffer::shared(FILTER);
 
     blackhole_is_information(&buffer).await;
     the_oversize_sentinel_reports_on_a_doubling_schedule(&buffer).await;
@@ -152,4 +163,105 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
         "dropping an oversized target packet must not warn, got:\n{}",
         warnings.join("\n")
     );
+}
+
+/// D127: every line about a tunnel carries the `remote` of the connection it
+/// is on, so a tunnel's lines join to that connection's `connection
+/// established` and `connection closed` lines.
+///
+/// Held for the two established lines, the blackhole line and the two
+/// failed-setup lines a test can provoke: a target that refuses the connect
+/// and a name no resolver can answer.
+#[tokio::test]
+async fn tunnel_lines_carry_the_remote_of_their_connection() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let tcp_target = spawn_echo_target().await;
+    let udp_target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
+    let refusing = closed_address().await;
+    let mark = buffer.mark();
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+
+    let established = buffer
+        .wait_for_line(
+            mark,
+            &["connection established", &format!("remote={remote} ")],
+        )
+        .await;
+    assert_eq!(field_text(&established, "remote"), remote);
+
+    let _tcp = open_tcp_tunnel(&mut client, &tcp_target.to_string()).await;
+    let tcp = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " INFO ",
+                "tcp tunnel established",
+                &format!("authority=\"{tcp_target}\""),
+            ],
+        )
+        .await;
+
+    let (_qsid, _udp) = open_udp_session(&mut client, &server, udp_target).await;
+    let udp = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " INFO ",
+                "udp session established",
+                &format!("target={udp_target}"),
+            ],
+        )
+        .await;
+
+    // A port of its own, so the level test's blackhole line on 443 is not this
+    // one.
+    let response = respond_to(&mut client, connect_request("0.0.0.0:4433")).await;
+    assert_eq!(response.status, Status::OK);
+    let blackhole = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " INFO ",
+                "every address of the target is a DNS blackhole",
+                "port=4433",
+            ],
+        )
+        .await;
+
+    let response = respond_to(&mut client, connect_request(&refusing.to_string())).await;
+    assert_eq!(response.status, Status::BAD_GATEWAY);
+    let unreachable = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "failed to connect to target",
+                &format!("authority=\"{refusing}\""),
+            ],
+        )
+        .await;
+
+    let unresolvable = unresolvable_host();
+    let response = respond_to(&mut client, connect_request(&format!("{unresolvable}:443"))).await;
+    assert_eq!(response.status, Status::BAD_GATEWAY);
+    let unresolved = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "failed to resolve target",
+                &format!("host=\"{unresolvable}\""),
+            ],
+        )
+        .await;
+
+    for line in [&tcp, &udp, &blackhole, &unreachable, &unresolved] {
+        assert_eq!(
+            field_text(line, "remote"),
+            field_text(&established, "remote"),
+            "the tunnel line must carry its connection's remote: {line}"
+        );
+    }
 }
