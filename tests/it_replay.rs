@@ -165,6 +165,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{Instant, sleep_until, timeout};
 use volto::datagram;
 use volto::h3api::{Request, Status};
+use volto::quicapi;
 
 use shape::{Ending, Json, TunnelKind};
 
@@ -407,10 +408,10 @@ impl Tally {
     fn no_client(&self, error: &NoClient) {
         let kind = match error {
             NoClient::TooSlow(within) => format!("no handshake within {}s", within.as_secs()),
-            NoClient::Lost(quinn::ConnectionError::ConnectionClosed(close)) => {
+            NoClient::Lost(quicapi::ConnectionError::ConnectionClosed(close)) => {
                 format!("transport close: {:?}", close.error_code)
             }
-            NoClient::Lost(quinn::ConnectionError::ApplicationClosed(close)) => {
+            NoClient::Lost(quicapi::ConnectionError::ApplicationClosed(close)) => {
                 format!("application close: {:#x}", close.error_code.into_inner())
             }
             NoClient::Lost(other) => other.to_string(),
@@ -468,7 +469,7 @@ struct Router {
 }
 
 impl Router {
-    fn spawn(quic: quinn::Connection, tally: Arc<Tally>) -> Self {
+    fn spawn(quic: quicapi::Connection, tally: Arc<Tally>) -> Self {
         let router = Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -678,7 +679,7 @@ async fn run_tunnel(
     plan: shape::TunnelPlan,
     tag: u64,
     tally: Arc<Tally>,
-    router: Option<(Router, quinn::Connection)>,
+    router: Option<(Router, quicapi::Connection)>,
 ) {
     let response = match timeout(RESPONSE_TIMEOUT, stream.recv_response()).await {
         Ok(Ok(response)) => response,
@@ -778,7 +779,7 @@ async fn run_tunnel(
 // --------------------------------------------------------------------------
 
 /// Connections still open, so a restart burst has something to abort.
-type Live = Arc<Mutex<Vec<quinn::Connection>>>;
+type Live = Arc<Mutex<Vec<quicapi::Connection>>>;
 
 /// The harness's own ceiling on how many connections it holds open at once.
 ///
@@ -875,7 +876,7 @@ async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u
     if plan.in_burst {
         let victim = live.lock().expect("live lock").pop();
         if let Some(victim) = victim {
-            victim.close(quinn::VarInt::from_u32(0), b"");
+            victim.close(quicapi::VarInt::from_u32(0), b"");
             tally.bump(&tally.aborted_by_burst);
         }
     }
@@ -1004,14 +1005,14 @@ async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u
 
     match plan.ending {
         Ending::PeerClose => {
-            quic.close(quinn::VarInt::from_u32(0), b"");
+            quic.close(quicapi::VarInt::from_u32(0), b"");
             tally.bump(&tally.ended_peer_close);
         }
         Ending::ProtocolViolation => {
             // H3_GENERAL_PROTOCOL_ERROR: what a client sends when it decides the
             // server broke the protocol. The reason is left empty, so the
             // server's log line names the code and nothing this test invented.
-            quic.close(quinn::VarInt::from_u32(0x101), b"");
+            quic.close(quicapi::VarInt::from_u32(0x101), b"");
             tally.bump(&tally.ended_violation);
         }
         Ending::Idle => {

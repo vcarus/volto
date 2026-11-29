@@ -58,8 +58,7 @@ use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::congestion::{Controller, ControllerFactory};
-use quinn_proto::RttEstimator;
+use crate::quicapi::congestion::{Controller, ControllerFactory, RttEstimator};
 
 mod base_loss;
 mod gain;
@@ -667,6 +666,7 @@ mod tests {
     use super::rate::SAMPLES;
     use super::test_support::{SRTT, ms};
     use super::*;
+    use crate::quicapi;
 
     const MIN_RTT: Duration = Duration::from_millis(60);
 
@@ -2461,7 +2461,7 @@ mod tests {
     async fn on_ack_records_quinns_smoothed_rtt_and_the_stored_window_stays_current() {
         const BYTES: usize = 8_000_000;
         let shadow = Arc::new(Mutex::new(Shadow::default()));
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quicapi::TransportConfig::default();
         transport.congestion_controller_factory(Arc::new(ShadowedConfig(shadow.clone())));
         let (client, server) = crate::quic::tests::loopback_pair(transport).await;
 

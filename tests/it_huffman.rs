@@ -20,6 +20,7 @@ use common::{
 };
 use volto::h3::frame;
 use volto::h3api::Status;
+use volto::quicapi;
 
 /// The user the authenticated cases below log in as.
 const USER: (&str, &str) = ("surge", "s3cret-p4ssw0rd");
@@ -209,7 +210,7 @@ async fn assert_reset_and_survives(literal: &[u8]) {
         .await
         .expect("the server answered");
     match read {
-        Err(quinn::ReadError::Reset(code)) => assert_eq!(
+        Err(quicapi::ReadError::Reset(code)) => assert_eq!(
             code.into_inner(),
             QPACK_DECOMPRESSION_FAILED,
             "expected QPACK_DECOMPRESSION_FAILED (0x200) on the response side, got {:#x}",
@@ -224,7 +225,7 @@ async fn assert_reset_and_survives(literal: &[u8]) {
         .expect("the server stopped the request side")
         .expect("stop code");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(QPACK_DECOMPRESSION_FAILED),
         "expected STOP_SENDING with QPACK_DECOMPRESSION_FAILED (0x200)"
     );

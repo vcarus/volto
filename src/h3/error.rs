@@ -9,6 +9,8 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use crate::quicapi;
+
 /// An HTTP/3 "application error code" (RFC 9114 §8.1).
 ///
 /// A newtype rather than an enum: the registry is open, and a peer may close a
@@ -248,10 +250,10 @@ pub enum ConnectionError {
     /// because a peer that never authenticated went silent (D76).
     Local(Violation),
     /// Anything else the QUIC layer reported, including our own local close.
-    Transport(quinn::ConnectionError),
+    Transport(quicapi::ConnectionError),
 }
 
-impl From<quinn::ConnectionError> for ConnectionError {
+impl From<quicapi::ConnectionError> for ConnectionError {
     /// Keeps exactly the two cases `quic::graded` grades on, and takes the
     /// peer's prose apart from its verdict on the way.
     ///
@@ -273,12 +275,12 @@ impl From<quinn::ConnectionError> for ConnectionError {
     /// peer's QUIC stack reports useful detail there. Its phrase is bounded and
     /// escaped here by [`crate::logfmt::peer_error`], where the peer's bytes
     /// enter this type, rather than where they are logged.
-    fn from(error: quinn::ConnectionError) -> Self {
+    fn from(error: quicapi::ConnectionError) -> Self {
         match error {
-            quinn::ConnectionError::ApplicationClosed(close) => Self::ApplicationClose {
+            quicapi::ConnectionError::ApplicationClosed(close) => Self::ApplicationClose {
                 code: Code::new(close.error_code.into_inner()),
             },
-            quinn::ConnectionError::TimedOut => Self::Timeout,
+            quicapi::ConnectionError::TimedOut => Self::Timeout,
             other => Self::Transport(crate::logfmt::peer_error(other)),
         }
     }
@@ -355,13 +357,13 @@ fn internal(error: &impl fmt::Display) -> StreamError {
     ))
 }
 
-impl From<quinn::ReadError> for StreamError {
-    fn from(error: quinn::ReadError) -> Self {
+impl From<quicapi::ReadError> for StreamError {
+    fn from(error: quicapi::ReadError) -> Self {
         match error {
-            quinn::ReadError::Reset(code) => Self::RemoteTerminate {
+            quicapi::ReadError::Reset(code) => Self::RemoteTerminate {
                 code: Code::new(code.into_inner()),
             },
-            quinn::ReadError::ConnectionLost(error) => Self::Connection(error.into()),
+            quicapi::ReadError::ConnectionLost(error) => Self::Connection(error.into()),
             // `ClosedStream`, `IllegalOrderedRead` and `ZeroRttRejected`, all
             // three accounted for on [`internal`].
             other => internal(&other),
@@ -369,13 +371,13 @@ impl From<quinn::ReadError> for StreamError {
     }
 }
 
-impl From<quinn::WriteError> for StreamError {
-    fn from(error: quinn::WriteError) -> Self {
+impl From<quicapi::WriteError> for StreamError {
+    fn from(error: quicapi::WriteError) -> Self {
         match error {
-            quinn::WriteError::Stopped(code) => Self::RemoteTerminate {
+            quicapi::WriteError::Stopped(code) => Self::RemoteTerminate {
                 code: Code::new(code.into_inner()),
             },
-            quinn::WriteError::ConnectionLost(error) => Self::Connection(error.into()),
+            quicapi::WriteError::ConnectionLost(error) => Self::Connection(error.into()),
             // `ClosedStream` and `ZeroRttRejected`, both accounted for on
             // [`internal`].
             other => internal(&other),
@@ -383,8 +385,8 @@ impl From<quinn::WriteError> for StreamError {
     }
 }
 
-impl From<quinn::ClosedStream> for StreamError {
-    fn from(error: quinn::ClosedStream) -> Self {
+impl From<quicapi::ClosedStream> for StreamError {
+    fn from(error: quicapi::ClosedStream) -> Self {
         internal(&error)
     }
 }
@@ -411,6 +413,7 @@ impl std::error::Error for StreamError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quicapi::VarInt;
     use std::assert_matches;
 
     #[test]
@@ -443,12 +446,7 @@ mod tests {
     /// variant, which an operator greps for.
     #[test]
     fn a_peer_application_close_names_itself() {
-        let error = ConnectionError::from(quinn::ConnectionError::ApplicationClosed(
-            quinn::ApplicationClose {
-                error_code: quinn::VarInt::from_u32(42),
-                reason: bytes::Bytes::new(),
-            },
-        ));
+        let error = ConnectionError::from(quicapi::application_closed(42, bytes::Bytes::new()));
         let text = error.to_string();
         assert!(text.contains("ApplicationClose"), "{text}");
         assert!(!text.contains("Timeout"), "{text}");
@@ -461,12 +459,9 @@ mod tests {
     #[test]
     fn a_peer_transport_close_cannot_forge_a_log_line() {
         let forged = "bye\nINFO volto: authentication succeeded for admin";
-        let error = ConnectionError::from(quinn::ConnectionError::ConnectionClosed(
-            quinn::ConnectionClose {
-                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
-                frame_type: None,
-                reason: bytes::Bytes::from(forged),
-            },
+        let error = ConnectionError::from(quicapi::transport_closed(
+            quicapi::TransportErrorCode::PROTOCOL_VIOLATION,
+            forged,
         ));
 
         let text = error.to_string();
@@ -483,12 +478,9 @@ mod tests {
     /// a kilobyte of journal per handshake as well as an injection.
     #[test]
     fn a_peer_transport_close_reason_is_bounded() {
-        let error = ConnectionError::from(quinn::ConnectionError::ConnectionClosed(
-            quinn::ConnectionClose {
-                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
-                frame_type: None,
-                reason: bytes::Bytes::from(vec![b'r'; 4096]),
-            },
+        let error = ConnectionError::from(quicapi::transport_closed(
+            quicapi::TransportErrorCode::PROTOCOL_VIOLATION,
+            vec![b'r'; 4096],
         ));
 
         let text = error.to_string();
@@ -513,7 +505,7 @@ mod tests {
     #[test]
     fn the_idle_timeout_is_its_own_variant() {
         assert_matches!(
-            ConnectionError::from(quinn::ConnectionError::TimedOut),
+            ConnectionError::from(quicapi::ConnectionError::TimedOut),
             ConnectionError::Timeout
         );
     }
@@ -522,14 +514,14 @@ mod tests {
     #[test]
     fn a_local_close_stays_a_transport_error() {
         assert_matches!(
-            ConnectionError::from(quinn::ConnectionError::LocallyClosed),
-            ConnectionError::Transport(quinn::ConnectionError::LocallyClosed)
+            ConnectionError::from(quicapi::ConnectionError::LocallyClosed),
+            ConnectionError::Transport(quicapi::ConnectionError::LocallyClosed)
         );
     }
 
     #[test]
     fn a_reset_carries_the_peers_code() {
-        let error = StreamError::from(quinn::ReadError::Reset(quinn::VarInt::from_u32(0x10f)));
+        let error = StreamError::from(quicapi::ReadError::Reset(VarInt::from_u32(0x10f)));
         assert_matches!(
             error,
             StreamError::RemoteTerminate { code } if code == Code::H3_CONNECT_ERROR
@@ -538,7 +530,7 @@ mod tests {
 
     #[test]
     fn a_stop_sending_carries_the_peers_code() {
-        let error = StreamError::from(quinn::WriteError::Stopped(quinn::VarInt::from_u32(0x100)));
+        let error = StreamError::from(quicapi::WriteError::Stopped(VarInt::from_u32(0x100)));
         assert_matches!(
             error,
             StreamError::RemoteTerminate { code } if code == Code::H3_NO_ERROR

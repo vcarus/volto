@@ -38,6 +38,7 @@ use common::{
     udp_answers_on, udp_relay, udp_round_trip, version_probe,
 };
 use rustls::pki_types::CertificateDer;
+use volto::quicapi;
 
 /// A second name on the test certificate, so a refusal and a mismatch differ.
 const OTHER: &str = "other.example";
@@ -54,7 +55,7 @@ const GATE_OFF: &str = ALLOW_PRIVATE;
 const LOG_FILTER: &str = "volto::quic=info";
 
 /// A client that gives up quickly, so that "no answer" is a fast answer.
-fn impatient(ca: &CertificateDer<'static>) -> quinn::Endpoint {
+fn impatient(ca: &CertificateDer<'static>) -> quicapi::Endpoint {
     impatient_offering(ca, &["h3"])
 }
 
@@ -64,7 +65,7 @@ fn impatient(ca: &CertificateDer<'static>) -> quinn::Endpoint {
 /// `bulk_alpn()`, which is what makes the first flight span more than one: the
 /// padding is in the ALPN list, so the client that sends it is the same client
 /// in every other respect.
-fn impatient_offering(ca: &CertificateDer<'static>, alpn: &[&str]) -> quinn::Endpoint {
+fn impatient_offering(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::Endpoint {
     client_endpoint_with_transport(ca, alpn, impatient_transport())
 }
 
@@ -83,7 +84,7 @@ fn assert_silent<'a>(server: &'a TestServer, name: &'a str) -> impl Future<Outpu
 
         assert_matches!(
             error,
-            quinn::ConnectionError::TimedOut,
+            quicapi::ConnectionError::TimedOut,
             "asking for {name:?} at {caller} must get silence, not a reply: {error:?}"
         );
     }
@@ -94,7 +95,7 @@ fn assert_silent<'a>(server: &'a TestServer, name: &'a str) -> impl Future<Outpu
 fn assert_answered<'a>(
     server: &'a TestServer,
     name: &'a str,
-) -> impl Future<Output = quinn::Connection> + 'a {
+) -> impl Future<Output = quicapi::Connection> + 'a {
     let caller = Location::caller();
     async move {
         let endpoint = impatient(&server.ca);
@@ -137,7 +138,7 @@ async fn a_handshake_carrying_no_server_name_is_dropped_without_a_reply() {
 
     assert_matches!(
         error,
-        quinn::ConnectionError::TimedOut,
+        quicapi::ConnectionError::TimedOut,
         "a nameless ClientHello must get silence, not a reply: {error:?}"
     );
 }
@@ -489,7 +490,7 @@ async fn a_large_client_hello_naming_another_host_is_refused_by_the_certificate_
         .expect_err("no certificate is resolved for a name that is not on the list");
 
     assert!(
-        !matches!(error, quinn::ConnectionError::TimedOut),
+        !matches!(error, quicapi::ConnectionError::TimedOut),
         "a ClientHello the socket gate could not finish reading must reach TLS: {error:?}"
     );
 }
@@ -549,7 +550,7 @@ async fn an_empty_list_answers_even_a_name_it_cannot_prove() {
         .expect_err("the certificate cannot prove this name");
 
     assert!(
-        !matches!(error, quinn::ConnectionError::TimedOut),
+        !matches!(error, quicapi::ConnectionError::TimedOut),
         "with the gate off the server must reply, and the client reject it: {error:?}"
     );
 }

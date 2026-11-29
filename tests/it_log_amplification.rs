@@ -30,13 +30,14 @@ use std::sync::Arc;
 use common::{
     ALLOW_PRIVATE, H3Client, STOP_TIMEOUT, SharedBuffer, TIMEOUT, TestServer, auth_section,
     authorize, authorized_connect, basic_credentials, close_and_drain, closed_udp_address,
-    connect_request, connect_udp_request, field_text, numeric_field, open_tcp_tunnel, respond_to,
-    spawn_echo_target,
+    connect_request, connect_udp_request, endpoint_from, field_text, numeric_field,
+    open_tcp_tunnel, respond_to, spawn_echo_target,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use volto::h3api::Status;
+use volto::quicapi;
 
 /// Loopback, which the default policy refuses: what an SSRF probe looks like
 /// from here, and the cheapest production-level line a peer can buy.
@@ -278,7 +279,7 @@ async fn a_peer_close_reason_never_reaches_the_journal(buffer: &SharedBuffer) {
     // error and the line is a WARN rather than the INFO a benign close gets.
     client
         .quic
-        .close(quinn::VarInt::from_u32(0x1234), FORGED.as_bytes());
+        .close(quicapi::VarInt::from_u32(0x1234), FORGED.as_bytes());
 
     let line = buffer
         .wait_for_line(mark, &[" WARN ", "connection closed with error"])
@@ -364,7 +365,7 @@ async fn a_handshake_close_reason_never_forges_a_line(buffer: &SharedBuffer) {
 /// `rustls` puts its error text into the alert it sends, `quinn` puts the alert
 /// description into the CONNECTION_CLOSE reason phrase, and the server reads
 /// `detail` off the wire without having accepted anything.
-fn endpoint_refusing_the_certificate(detail: &'static str) -> quinn::Endpoint {
+fn endpoint_refusing_the_certificate(detail: &'static str) -> quicapi::Endpoint {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = RefuseWith {
         detail,
@@ -381,12 +382,7 @@ fn endpoint_refusing_the_certificate(detail: &'static str) -> quinn::Endpoint {
         .with_no_client_auth();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
 
-    let mut endpoint =
-        quinn::Endpoint::client("127.0.0.1:0".parse().expect("bind address")).expect("client");
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic tls"),
-    )));
-    endpoint
+    endpoint_from(crypto, None)
 }
 
 /// The verifier behind [`endpoint_refusing_the_certificate`].

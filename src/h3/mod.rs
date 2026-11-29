@@ -63,6 +63,8 @@ pub mod stream;
 
 use error::Code;
 
+use crate::quicapi;
+
 // This rule has no single owner, so it is quoted here once. `frame` skips a
 // frame type it does not know and ignores a SETTINGS identifier it has never
 // seen. `stream` and `control` pass over the resulting `Item::Skipped`.
@@ -121,6 +123,6 @@ pub const HEADERS_BUFFER_BUDGET: usize = 1024 * 1024;
 /// this server sends.
 ///
 /// Public because the suite's client resets streams with the same codes.
-pub fn varint(code: Code) -> quinn::VarInt {
-    quinn::VarInt::from_u64(code.value()).unwrap_or(quinn::VarInt::MAX)
+pub fn varint(code: Code) -> quicapi::VarInt {
+    quicapi::VarInt::from_u64(code.value()).unwrap_or(quicapi::VarInt::MAX)
 }

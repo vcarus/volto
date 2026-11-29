@@ -55,6 +55,7 @@ use volto::h3::settings::{
 };
 use volto::h3::varint;
 use volto::h3api::{Code, FieldValue, Fields, Method, Request, Status, StreamError};
+use volto::quicapi;
 use volto::varint::{peek_varint, put_varint};
 
 use super::huffman;
@@ -178,7 +179,7 @@ impl Peer {
 
     /// [`Self::broke`], unless the connection has closed: every stream ends
     /// with its connection, and that ending is not a fault.
-    fn broke_unless_closed(&self, quic: &quinn::Connection, rule: impl Into<String>) {
+    fn broke_unless_closed(&self, quic: &quicapi::Connection, rule: impl Into<String>) {
         if quic.close_reason().is_none() {
             self.broke(rule.into());
         }
@@ -215,17 +216,17 @@ pub struct H3Client {
     ///
     /// HTTP Datagrams are a QUIC facility rather than an HTTP/3 one, so tests
     /// drive them through quinn directly, exactly as the server does.
-    pub quic: quinn::Connection,
+    pub quic: quicapi::Connection,
     // Both are kept alive for as long as the client is: dropping the endpoint or
     // stopping the driver would tear the connection down.
-    endpoint: quinn::Endpoint,
+    endpoint: quicapi::Endpoint,
     /// This client's control and QPACK streams.
     ///
     /// Held, never written to again. RFC 9114 §6.2.1 makes closing the control
     /// stream a connection error of type H3_CLOSED_CRITICAL_STREAM, and a
     /// dropped [`quinn::SendStream`] finishes -- so letting go of this array is
     /// the same thing as breaking the connection.
-    _streams: [quinn::SendStream; 3],
+    _streams: [quicapi::SendStream; 3],
     driver: JoinHandle<()>,
 }
 
@@ -271,7 +272,7 @@ impl H3Client {
     /// HTTP client.
     pub async fn connect_with_transport(
         server: &TestServer,
-        transport: quinn::TransportConfig,
+        transport: quicapi::TransportConfig,
     ) -> Self {
         let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
         Self::over(endpoint, server, true).await
@@ -287,7 +288,7 @@ impl H3Client {
         server: &TestServer,
         window: u32,
     ) -> Self {
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quicapi::TransportConfig::default();
         transport.stream_receive_window(window.into());
         let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
         Self::over(endpoint, server, false).await
@@ -296,13 +297,13 @@ impl H3Client {
     /// [`H3Client::connect`] over an endpoint the caller built: one trusting
     /// another CA (`it_reload`), or a client TLS configuration no constructor
     /// here builds (rustls with ECH in `it_tls`).
-    pub async fn connect_on(endpoint: quinn::Endpoint, server: &TestServer) -> Self {
+    pub async fn connect_on(endpoint: quicapi::Endpoint, server: &TestServer) -> Self {
         Self::over(endpoint, server, true).await
     }
 
     /// The QUIC handshake over `endpoint`, asking for `localhost`, then the
     /// client half of the HTTP/3 one. Every constructor above ends here.
-    async fn over(endpoint: quinn::Endpoint, server: &TestServer, datagrams: bool) -> Self {
+    async fn over(endpoint: quicapi::Endpoint, server: &TestServer, datagrams: bool) -> Self {
         let connection = finish_connect(&endpoint, server.addr)
             .await
             .expect("handshake");
@@ -376,7 +377,7 @@ impl H3Client {
     /// flight as the close is excused, as every stream ending with its
     /// connection is ([`Peer::broke_unless_closed`]).
     #[track_caller]
-    pub fn closed_by_server(mut self) -> impl Future<Output = quinn::ApplicationClose> {
+    pub fn closed_by_server(mut self) -> impl Future<Output = quicapi::ApplicationClose> {
         let caller = Location::caller();
         async move {
             let ended = tokio::time::timeout(TIMEOUT, self.quic.closed())
@@ -387,7 +388,7 @@ impl H3Client {
                          awaited at {caller}"
                     )
                 });
-            let quinn::ConnectionError::ApplicationClosed(close) = ended else {
+            let quicapi::ConnectionError::ApplicationClosed(close) = ended else {
                 panic!(
                     "the connection must end with the server's CONNECTION_CLOSE, not \
                      {ended:?}; awaited at {caller}"
@@ -452,8 +453,8 @@ impl H3Client {
 
     /// Performs the client half of the HTTP/3 handshake on a live connection.
     async fn from_quic(
-        endpoint: quinn::Endpoint,
-        connection: quinn::Connection,
+        endpoint: quicapi::Endpoint,
+        connection: quicapi::Connection,
         datagrams: bool,
     ) -> Self {
         Self::try_from_quic(endpoint, connection, datagrams)
@@ -468,10 +469,10 @@ impl H3Client {
     /// §6.2.1, H3_CLOSED_CRITICAL_STREAM) and the server would rightly report
     /// a fault the harness made.
     async fn try_from_quic(
-        endpoint: quinn::Endpoint,
-        connection: quinn::Connection,
+        endpoint: quicapi::Endpoint,
+        connection: quicapi::Connection,
         datagrams: bool,
-    ) -> Result<Self, quinn::ConnectionError> {
+    ) -> Result<Self, quicapi::ConnectionError> {
         // The control stream first, so a server reading streams in the order
         // they arrive sees SETTINGS before anything else.
         let mut control = match connection.open_uni().await {
@@ -522,7 +523,7 @@ impl H3Client {
 #[derive(Debug)]
 pub enum NoClient {
     /// The connection ended before there was an HTTP/3 client on it.
-    Lost(quinn::ConnectionError),
+    Lost(quicapi::ConnectionError),
     /// Neither handshake finished within the bound.
     TooSlow(Duration),
 }
@@ -539,11 +540,11 @@ impl std::fmt::Display for NoClient {
 /// Closes a connection whose HTTP/3 handshake will not be finished, and reports
 /// why. See [`H3Client::try_from_quic`].
 fn abandon(
-    connection: &quinn::Connection,
-    error: quinn::ConnectionError,
-) -> quinn::ConnectionError {
+    connection: &quicapi::Connection,
+    error: quicapi::ConnectionError,
+) -> quicapi::ConnectionError {
     // A connection already closed ignores this.
-    connection.close(quinn::VarInt::from_u32(0), b"");
+    connection.close(quicapi::VarInt::from_u32(0), b"");
     error
 }
 
@@ -558,7 +559,7 @@ impl Drop for H3Client {
         // finishes, and a control stream finished on a live connection is
         // H3_CLOSED_CRITICAL_STREAM (RFC 9114 §6.2.1). Code 0 is the plain
         // ending `abandon` also uses.
-        self.quic.close(quinn::VarInt::from_u32(0), b"");
+        self.quic.close(quicapi::VarInt::from_u32(0), b"");
         self.driver.abort();
     }
 }
@@ -567,7 +568,7 @@ impl Drop for H3Client {
 ///
 /// Reached as `client.send.send_request(..)`.
 pub struct SendRequest {
-    quic: quinn::Connection,
+    quic: quicapi::Connection,
     peer: Arc<Peer>,
     /// This connection's frame-buffering budget (D77), shared by every request
     /// stream opened on it.
@@ -659,7 +660,7 @@ impl SendRequest {
 ///
 /// Deliberately without a `Drop`: see the module documentation.
 pub struct ClientStream {
-    send: quinn::SendStream,
+    send: quicapi::SendStream,
     frames: FrameReader,
     id: u64,
     /// Scratch for DATA frame headers, reused across frames.
@@ -831,7 +832,7 @@ impl ClientStream {
     /// take it before the event it is waiting for can happen.
     pub fn stopped(
         &self,
-    ) -> impl Future<Output = Result<Option<quinn::VarInt>, quinn::StoppedError>> + use<> {
+    ) -> impl Future<Output = Result<Option<quicapi::VarInt>, quicapi::StoppedError>> + use<> {
         self.send.stopped()
     }
 
@@ -1132,9 +1133,9 @@ fn control_preface(datagrams: bool) -> BytesMut {
 /// gap between the two and not a fault of the client. See
 /// [`H3Client::try_connect_within`].
 async fn try_open_typed(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     stream_type: u64,
-) -> Result<quinn::SendStream, quinn::ConnectionError> {
+) -> Result<quicapi::SendStream, quicapi::ConnectionError> {
     let mut send = connection.open_uni().await?;
 
     let mut header = BytesMut::new();
@@ -1154,13 +1155,13 @@ async fn try_open_typed(
 /// Those fall back to whatever the connection itself reports, and to a
 /// locally-closed report if it reports nothing.
 fn write_error_cause(
-    connection: &quinn::Connection,
-) -> impl FnOnce(quinn::WriteError) -> quinn::ConnectionError + '_ {
+    connection: &quicapi::Connection,
+) -> impl FnOnce(quicapi::WriteError) -> quicapi::ConnectionError + '_ {
     move |error| match error {
-        quinn::WriteError::ConnectionLost(error) => error,
+        quicapi::WriteError::ConnectionLost(error) => error,
         _ => connection
             .close_reason()
-            .unwrap_or(quinn::ConnectionError::LocallyClosed),
+            .unwrap_or(quicapi::ConnectionError::LocallyClosed),
     }
 }
 
@@ -1175,7 +1176,7 @@ fn write_error_cause(
 /// [`H3Client::closed_by_server`] waits for. That wait is bounded by the
 /// connection: once it has ended, each task reads what had arrived and then
 /// meets the connection error.
-async fn drive(quic: quinn::Connection, peer: Arc<Peer>) {
+async fn drive(quic: quicapi::Connection, peer: Arc<Peer>) {
     let mut streams = JoinSet::new();
 
     while let Ok(recv) = quic.accept_uni().await {
@@ -1193,7 +1194,7 @@ async fn drive(quic: quinn::Connection, peer: Arc<Peer>) {
 /// rather than read as if it were the first. The two QPACK streams are held to
 /// RFC 9204 §4.2 by [`read_qpack`]. A push stream is a fault, because this
 /// client never sends MAX_PUSH_ID. Reserved and unknown types are drained.
-async fn serve_uni(mut recv: quinn::RecvStream, peer: Arc<Peer>, quic: quinn::Connection) {
+async fn serve_uni(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quicapi::Connection) {
     //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
     //# A sender can close or reset a unidirectional stream unless otherwise
     //# specified.  A receiver MUST tolerate unidirectional streams being
@@ -1251,10 +1252,10 @@ async fn serve_uni(mut recv: quinn::RecvStream, peer: Arc<Peer>, quic: quinn::Co
 /// nothing, and an Insert Count Increment counts inserts that never happened
 /// (RFC 9204 §4.4.1, §4.4.3).
 async fn read_qpack(
-    mut recv: quinn::RecvStream,
+    mut recv: quicapi::RecvStream,
     stream_type: u64,
     peer: Arc<Peer>,
-    quic: quinn::Connection,
+    quic: quicapi::Connection,
 ) {
     let (name, seen) = if stream_type == STREAM_QPACK_ENCODER {
         ("encoder", &peer.encoder_seen)
@@ -1331,7 +1332,7 @@ async fn read_qpack(
 /// Also recorded as faults: a second control stream, a control stream that
 /// the server closes at a frame boundary, and one that ends in the middle of a
 /// frame, unless the connection has ended ([`Peer::broke_unless_closed`]).
-async fn read_control(mut recv: quinn::RecvStream, peer: Arc<Peer>, quic: quinn::Connection) {
+async fn read_control(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quicapi::Connection) {
     const MID_FRAME: &str = "the server's control stream ended in the middle of a frame";
     let mut settings_seen = false;
 
@@ -1476,7 +1477,7 @@ fn max_field_section_size(mut payload: &[u8]) -> Option<u64> {
 ///
 /// `None` when the stream ends, or is reset, before the whole integer has
 /// arrived. [`read_varint_or_end`] tells the two places it can end apart.
-async fn read_varint(recv: &mut quinn::RecvStream) -> Option<u64> {
+async fn read_varint(recv: &mut quicapi::RecvStream) -> Option<u64> {
     match read_varint_or_end(recv).await {
         VarintRead::Value(value) => Some(value),
         VarintRead::EndedBefore | VarintRead::EndedInside => None,
@@ -1500,7 +1501,7 @@ enum VarintRead {
 /// most significant bits -- after which the bytes go to `peek_varint`, the same
 /// shape the server's own `read_stream_type` uses. `it_settings` keeps a reader
 /// of its own that decodes independently, for the frame Surge disconnects over.
-async fn read_varint_or_end(recv: &mut quinn::RecvStream) -> VarintRead {
+async fn read_varint_or_end(recv: &mut quicapi::RecvStream) -> VarintRead {
     let mut buf = [0u8; 8];
     if recv.read_exact(&mut buf[..1]).await.is_err() {
         return VarintRead::EndedBefore;
@@ -1515,7 +1516,7 @@ async fn read_varint_or_end(recv: &mut quinn::RecvStream) -> VarintRead {
 }
 
 /// Reads a stream to its end, discarding everything on it.
-async fn drain(mut recv: quinn::RecvStream) {
+async fn drain(mut recv: quicapi::RecvStream) {
     while let Ok(Some(_)) = recv.read_chunk(usize::MAX, true).await {}
 }
 

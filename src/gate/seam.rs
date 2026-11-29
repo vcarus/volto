@@ -9,13 +9,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::udp::RecvMeta;
-
 use super::initial::{INITIAL_PACKET_TYPE, LONG_HEADER_FORM, QUIC_V1};
 use super::{
     Classified, Dropped, MIN_INITIAL_DATAGRAM, Memory, Names, Policy, Screened, Verdict, classify,
     flight_fragments, follow, judge, screen_one,
 };
+use crate::quicapi::udp::RecvMeta;
 use crate::tls::{EchKey, EchKeySet};
 
 /// What a first flight's CRYPTO bytes said, and the reader that says it.

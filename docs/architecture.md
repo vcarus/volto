@@ -687,10 +687,10 @@ stream makes for the same race.
 ## The h3api facade
 
 `src/h3api.rs` is the facade over `src/h3`: the only module allowed to name a
-type from it, so that everything else — `conn`, `quic`, the tunnels — sees
-`bytes` and `quinn` types plus the handful of names it exports. It is the list
-of what a proxy actually asks of HTTP/3, and it is short enough to read in one
-sitting.
+type from it. Everything else (`conn`, `quic`, the tunnels) sees `bytes` types,
+quinn's types through `quicapi`, and the handful of names `h3api` exports. It
+is the list of what a proxy actually asks of HTTP/3, and it is short enough to
+read in one sitting.
 
 The message types — `Request`, `Status`, `Fields` — are re-exported through it
 rather than wrapped in something else. The rule the facade enforces is about
@@ -701,6 +701,25 @@ may assume about HTTP/3.
 One gotcha it cannot hide: `h3api::Connection::handshake` consumes the
 `quinn::Connection`, so clone it first if you also need to *send* datagrams on
 it. Receiving them needs no clone — the HTTP/3 connection routes them itself.
+
+## The quicapi facade
+
+`src/quicapi.rs` is the same rule for quinn. It is the only file in `src/` that
+names `quinn`, `quinn_proto` or `quinn_udp`, and every other module takes
+quinn's types from it as `quicapi::Connection`, `quicapi::VarInt` and so on.
+The integration tests take them from `volto::quicapi`. Only `tests/common/`
+names quinn directly, for quinn's rustls provider, which the test clients and
+the raw test servers run on. A test in `tests/it_release_assets.rs` fails on
+any other file that names quinn.
+
+The facade re-exports and does not wrap, so the types and their behaviour are
+quinn's. What the file gives is the inventory: it lists every item the crate
+takes from quinn, grouped by purpose. That list is the checklist for a quinn
+upgrade, and a renamed item changes one line there. The provider seams are the
+part of the list where an upgrade is felt: the socket traits `gate.rs`
+implements, the congestion `Controller` that `congestion/` implements, the
+crypto traits `tls/awslc/` implements, and the connection ID generator
+`quic/cid.rs` wraps. A change to one of those traits breaks its implementor.
 
 ## Testing
 

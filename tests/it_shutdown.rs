@@ -14,6 +14,7 @@ use common::{
     ALLOW_PRIVATE, H3Client, STOP_TIMEOUT, TIMEOUT, TestServer, close_and_drain, echoes,
     open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
+use volto::quicapi;
 
 /// The distance between consecutive client-initiated bidirectional stream ids
 /// (RFC 9000 §2.1), and so between one request and the next.
@@ -133,7 +134,7 @@ async fn a_request_stream_past_the_goaway_identifier_is_rejected() {
         .await
         .expect("the server answered the rejected request");
     match read {
-        Err(quinn::ReadError::Reset(code)) => assert_eq!(
+        Err(quicapi::ReadError::Reset(code)) => assert_eq!(
             code.into_inner(),
             H3_REQUEST_REJECTED,
             "expected H3_REQUEST_REJECTED (0x10b) on the response side, got {:#x}",
@@ -149,7 +150,7 @@ async fn a_request_stream_past_the_goaway_identifier_is_rejected() {
         .expect("the server stopped the request side")
         .expect("stop code");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_REJECTED),
         "expected STOP_SENDING with H3_REQUEST_REJECTED (0x10b)"
     );
@@ -521,7 +522,7 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
     // 19 bytes is the server's control preface exactly. The keep-alive is what
     // makes this a test of the application's own deadline: with it, the QUIC
     // idle timeout can never be the thing that ends the connection.
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(19u32.into());
     transport.keep_alive_interval(Some(Duration::from_millis(100)));
 

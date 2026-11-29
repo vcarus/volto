@@ -11,6 +11,7 @@ use tracing::{info, warn};
 use crate::config::Config;
 use crate::gate::{Expected, Policy};
 use crate::names::Names;
+use crate::quicapi;
 use crate::shutdown::Shutdown;
 use crate::{tls, tunnel};
 
@@ -46,7 +47,7 @@ use super::transport::transport_config;
 /// very keys libssl holds.
 pub(super) fn server_config(
     config: &Config,
-) -> Result<(quinn::ServerConfig, Option<Arc<tls::EchKeySet>>, Policy)> {
+) -> Result<(quicapi::ServerConfig, Option<Arc<tls::EchKeySet>>, Policy)> {
     let crypto = tls::server_config(config)?;
     let ech = crypto.ech().cloned();
     let policy = Policy::new(
@@ -54,7 +55,7 @@ pub(super) fn server_config(
         ech.clone(),
         config.security.require_ech,
     );
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut server_config = quicapi::ServerConfig::with_crypto(Arc::new(crypto));
     server_config.transport_config(Arc::new(transport_config(&config.limits)?));
 
     Ok((server_config, ech, policy))
@@ -71,7 +72,7 @@ pub(super) struct Live {
     /// exposes no getter and because the endpoint's copy may be a generation
     /// old by the time a connection is accepted
     /// ([`Server::accept_on_one_generation`] says why).
-    pub(super) quic: Arc<quinn::ServerConfig>,
+    pub(super) quic: Arc<quicapi::ServerConfig>,
 }
 
 /// The live generation, swapped wholesale on reload.
@@ -128,7 +129,7 @@ impl ConfigSwap {
 /// certificate but the old users, or vice versa.
 #[derive(Clone)]
 pub struct ReloadHandle {
-    pub(super) endpoint: quinn::Endpoint,
+    pub(super) endpoint: quicapi::Endpoint,
     /// The server's own slot, written in the same guarded block as the
     /// endpoint's copy; see [`Live`].
     pub(super) live: LiveSlot,

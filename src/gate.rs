@@ -210,12 +210,12 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use bytes::BytesMut;
-use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, ConnectionId, UdpPoller};
 use tracing::debug;
 
 use crate::logfmt::escaped_bytes;
 pub use crate::names::Names;
+use crate::quicapi::udp::{RecvMeta, Transmit};
+use crate::quicapi::{AsyncUdpSocket, ConnectionId, UdpPoller};
 use crate::tls::EchKeySet;
 
 mod hold;
@@ -1128,6 +1128,7 @@ pub enum Screened {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quicapi;
     use crate::tls::EchKey;
     use std::time::Duration;
 
@@ -1194,7 +1195,7 @@ mod tests {
     async fn a_reload_that_removes_the_key_leaves_no_flight_held() {
         let key = Arc::new(EchKey::generate("public.example", 7, 0).expect("a key"));
         let expected = Expected::new(keyed(key));
-        let runtime = quinn::default_runtime().expect("a tokio runtime");
+        let runtime = quicapi::default_runtime().expect("a tokio runtime");
         let socket = runtime
             .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
             .expect("wrap");

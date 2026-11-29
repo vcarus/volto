@@ -52,11 +52,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use aws_lc_sys as sys;
-use quinn_proto::crypto::{
-    self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, UnsupportedVersion,
-};
-use quinn_proto::transport_parameters::TransportParameters;
-use quinn_proto::{ConnectionId, Side, TransportError, TransportErrorCode};
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -64,6 +59,11 @@ use super::UNUSABLE_PAIR;
 use crate::config;
 use crate::hello;
 use crate::names::Names;
+use crate::quicapi::crypto::{
+    self, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, Side, TransportError,
+    TransportParameters, UnsupportedVersion,
+};
+use crate::quicapi::{ConnectionId, TransportErrorCode};
 
 pub use ech::{EchKey, EchKeySet};
 use ffi::{Ssl, SslCtx};

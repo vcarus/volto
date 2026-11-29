@@ -9,6 +9,7 @@ use tokio::task::coop::cooperative;
 
 use super::{BufferBudget, Error, FrameDecoder, Item, StreamKind};
 use crate::h3::error::{Code, Violation};
+use crate::quicapi;
 
 /// Most chunks [`FrameReader`] takes from quinn in one read, on a stream that
 /// carries a tunnel.
@@ -69,7 +70,7 @@ pub const READ_AHEAD_CHUNKS: usize = 32;
 /// order inside one read: it fills the slots in stream order, each chunk
 /// starting where the one before it ended.
 pub struct FrameReader {
-    recv: quinn::RecvStream,
+    recv: quicapi::RecvStream,
     decoder: FrameDecoder,
     /// The read-ahead, from the moment the CONNECT completes.
     ///
@@ -132,14 +133,14 @@ impl FrameReader {
     /// `Self::on_server_control` and `Self::on_request_stream` instead.
     ///
     /// `budget` is the connection's, not this stream's: see [`BufferBudget`].
-    pub fn new(recv: quinn::RecvStream, budget: Arc<BufferBudget>) -> Self {
+    pub fn new(recv: quicapi::RecvStream, budget: Arc<BufferBudget>) -> Self {
         Self::with_kind(recv, StreamKind::Control, budget)
     }
 
     /// A reader for the peer's control stream, with its type rules applied from
     /// the frame header ([`StreamKind::ServerControl`]).
     pub(in crate::h3) fn on_server_control(
-        recv: quinn::RecvStream,
+        recv: quicapi::RecvStream,
         budget: Arc<BufferBudget>,
     ) -> Self {
         Self::with_kind(recv, StreamKind::ServerControl, budget)
@@ -149,7 +150,7 @@ impl FrameReader {
     ///
     /// Becomes a tunnel's reader once [`Self::connect_completed`] is called.
     pub(in crate::h3) fn on_request_stream(
-        recv: quinn::RecvStream,
+        recv: quicapi::RecvStream,
         budget: Arc<BufferBudget>,
     ) -> Self {
         Self::with_kind(recv, StreamKind::Request, budget)
@@ -160,7 +161,7 @@ impl FrameReader {
         self.decoder.settings_seen
     }
 
-    fn with_kind(recv: quinn::RecvStream, stream: StreamKind, budget: Arc<BufferBudget>) -> Self {
+    fn with_kind(recv: quicapi::RecvStream, stream: StreamKind, budget: Arc<BufferBudget>) -> Self {
         Self {
             recv,
             decoder: FrameDecoder::new(stream, budget),
@@ -215,7 +216,7 @@ impl FrameReader {
     /// says why `quinn::RecvStream::received_reset` is not used.
     ///
     /// Cancel-safe, like the call underneath.
-    pub(in crate::h3) async fn readable(&mut self) -> Result<bool, quinn::ReadError> {
+    pub(in crate::h3) async fn readable(&mut self) -> Result<bool, quicapi::ReadError> {
         Ok(self.recv.read_chunk(0, true).await?.is_some())
     }
 
@@ -309,7 +310,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A tunnel's reader on the server side of `upload`.
-    fn tunnel_reader(recv: quinn::RecvStream) -> FrameReader {
+    fn tunnel_reader(recv: quicapi::RecvStream) -> FrameReader {
         let mut reader = FrameReader::on_request_stream(recv, BufferBudget::unshared());
         reader.connect_completed();
         reader
@@ -354,7 +355,7 @@ mod tests {
 
         upload
             .send
-            .reset(quinn::VarInt::from_u32(0x10c))
+            .reset(crate::h3::varint(Code::H3_REQUEST_CANCELLED))
             .expect("reset the request stream");
         upload.settle().await;
 
@@ -401,7 +402,7 @@ mod tests {
 
         upload
             .send
-            .reset(quinn::VarInt::from_u32(0x10c))
+            .reset(crate::h3::varint(Code::H3_REQUEST_CANCELLED))
             .expect("reset the request stream");
         upload.settle().await;
 
@@ -647,6 +648,7 @@ pub(in crate::h3) mod loopback {
     use bytes::BytesMut;
 
     use crate::h3::frame::{DATA, put_header};
+    use crate::quicapi;
 
     /// How long any one step may take before the test fails rather than waits.
     pub(in crate::h3) const TIMEOUT: Duration = Duration::from_secs(5);
@@ -655,22 +657,21 @@ pub(in crate::h3) mod loopback {
     /// receiving half.
     pub(in crate::h3) struct Upload {
         /// Kept so the connection stays open for the whole test.
-        client: quinn::Connection,
+        client: quicapi::Connection,
         /// The server's side, for [`Self::settle`] and for the tests that build
         /// a connection handle on it.
-        pub(in crate::h3) server: quinn::Connection,
+        pub(in crate::h3) server: quicapi::Connection,
         /// The client's sending half of the request stream.
-        pub(in crate::h3) send: quinn::SendStream,
+        pub(in crate::h3) send: quicapi::SendStream,
         /// The server's receiving half, until a test takes it.
-        recv: Option<quinn::RecvStream>,
+        recv: Option<quicapi::RecvStream>,
     }
 
     impl Upload {
         /// Opens a request stream, writes `wire` on it, and returns once every
         /// byte of it is inside quinn on the server.
         pub(in crate::h3) async fn start(wire: &[u8]) -> Self {
-            let (client, server) =
-                crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+            let (client, server) = crate::quic::tests::default_loopback_pair().await;
 
             let (send, _) = client.open_bi().await.expect("open a request stream");
             // Above the barrier stream's default of 0, so quinn sends every
@@ -692,7 +693,7 @@ pub(in crate::h3) mod loopback {
         }
 
         /// The server's receiving half of the request stream.
-        pub(in crate::h3) fn take_recv(&mut self) -> quinn::RecvStream {
+        pub(in crate::h3) fn take_recv(&mut self) -> quicapi::RecvStream {
             self.recv.take().expect("the receiving half is taken once")
         }
 

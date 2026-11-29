@@ -22,6 +22,7 @@ use common::{
     spawn_udp_echo_target,
 };
 use volto::h3api::Status;
+use volto::quicapi;
 
 #[tokio::test]
 async fn operator_facing_fields_print_values_not_options() {
@@ -198,7 +199,7 @@ async fn operator_facing_fields_print_values_not_options() {
     let other = TestServer::start_with("[limits]\ncongestion_control = \"cubic\"\n").await;
     let mark = buffer.mark();
     let leaving = H3Client::connect(&other).await;
-    leaving.quic.close(quinn::VarInt::from_u32(0), b"");
+    leaving.quic.close(quicapi::VarInt::from_u32(0), b"");
     let closed = buffer
         .wait_for_line(mark, &["connection closed", "reason=\"peer_close\""])
         .await;

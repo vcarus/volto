@@ -23,6 +23,7 @@ use std::panic::Location;
 use std::time::Duration;
 
 use bytes::BytesMut;
+use volto::quicapi;
 use volto::varint;
 
 use super::TIMEOUT;
@@ -262,7 +263,7 @@ pub const DENIED_TARGET: &str = "192.0.2.1:25";
 /// the connection is serving rather than merely unclosed -- which is the
 /// difference most hostile cases turn on.
 #[track_caller]
-pub fn still_serving(connection: &quinn::Connection) -> impl Future<Output = ()> + '_ {
+pub fn still_serving(connection: &quicapi::Connection) -> impl Future<Output = ()> + '_ {
     expect_denied(
         connection,
         None,
@@ -289,7 +290,7 @@ pub fn still_serving(connection: &quinn::Connection) -> impl Future<Output = ()>
 /// them, because a 407 would leave the connection exactly where it was.
 #[track_caller]
 pub fn authenticate<'a>(
-    connection: &'a quinn::Connection,
+    connection: &'a quicapi::Connection,
     credentials: Option<&'a str>,
 ) -> impl Future<Output = ()> + 'a {
     expect_denied(
@@ -306,7 +307,7 @@ pub fn authenticate<'a>(
 /// `what` says what the 403 proves for the caller that asked for it; the two
 /// assertions themselves are the same either way.
 async fn expect_denied(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     credentials: Option<&str>,
     what: &'static str,
     caller: &'static Location<'static>,
@@ -348,10 +349,10 @@ async fn expect_denied(
 /// stream is told H3_CLOSED_CRITICAL_STREAM (RFC 9114 §6.2.1), which is a
 /// different test from the one the caller is running.
 pub async fn open_uni_stream(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     stream_type: u64,
     bytes: &[u8],
-) -> quinn::SendStream {
+) -> quicapi::SendStream {
     let mut stream = connection
         .open_uni()
         .await
@@ -380,8 +381,8 @@ pub async fn open_uni_stream(
 /// type, and tolerates a write failing because the connection going away is one
 /// of the answers it waits for.
 pub async fn announce_full_sized_headers(
-    connection: &quinn::Connection,
-) -> (quinn::SendStream, quinn::RecvStream) {
+    connection: &quicapi::Connection,
+) -> (quicapi::SendStream, quicapi::RecvStream) {
     let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
 
     let mut announcement = BytesMut::new();
@@ -405,7 +406,7 @@ pub struct Refusals {
     ///
     /// Reachable so a caller can reset one, or ask which code stopped it. A
     /// caller that only reads answers still has to keep the whole value alive.
-    pub held: Vec<quinn::SendStream>,
+    pub held: Vec<quicapi::SendStream>,
     /// One entry per stream the server answered, with the index of the stream
     /// it came from, in the order the answers arrived.
     pub answers: tokio::sync::mpsc::Receiver<(usize, Vec<u8>)>,
@@ -434,7 +435,7 @@ pub struct Refusals {
 /// finished, and a caller that drains to the end terminates. A sender kept
 /// alive elsewhere would hang it.
 pub fn collect_refusals(
-    streams: Vec<(quinn::SendStream, quinn::RecvStream)>,
+    streams: Vec<(quicapi::SendStream, quicapi::RecvStream)>,
     capacity: usize,
 ) -> Refusals {
     /// Enough for a response header block, and far less than any body.
@@ -467,7 +468,7 @@ pub fn collect_refusals(
 /// A declared length past [`READ_FRAME_LIMIT`] panics before anything is
 /// allocated, so a server bug that announces an enormous frame fails the test
 /// that read it instead of aborting the whole binary.
-pub async fn read_frame(recv: &mut quinn::RecvStream) -> (u64, Vec<u8>) {
+pub async fn read_frame(recv: &mut quicapi::RecvStream) -> (u64, Vec<u8>) {
     let frame_type = read_varint(recv).await;
     let length = read_varint(recv).await;
     assert!(
@@ -495,7 +496,7 @@ pub const READ_FRAME_LIMIT: u64 = 1 << 20;
 /// would say how many are coming: the first byte's two most significant bits
 /// give the length, and the rest follow. [`decode_varint`] does the decoding,
 /// so what this reads is read independently of the server's own decoder.
-pub async fn read_varint(recv: &mut quinn::RecvStream) -> u64 {
+pub async fn read_varint(recv: &mut quicapi::RecvStream) -> u64 {
     let mut buf = [0u8; 8];
     tokio::time::timeout(TIMEOUT, recv.read_exact(&mut buf[..1]))
         .await
@@ -576,12 +577,12 @@ pub fn status_of_response(response: &[u8]) -> String {
 ///
 /// Retried rather than written once: STOP_SENDING travels while the response is
 /// being read here, so a single write can still succeed before it lands.
-pub async fn stopped_code(send: &mut quinn::SendStream) -> u64 {
+pub async fn stopped_code(send: &mut quicapi::SendStream) -> u64 {
     let stopped = async {
         loop {
             match send.write_all(&[0u8; 256]).await {
                 Ok(()) => continue,
-                Err(quinn::WriteError::Stopped(code)) => return code.into_inner(),
+                Err(quicapi::WriteError::Stopped(code)) => return code.into_inner(),
                 Err(other) => panic!("expected STOP_SENDING, got {other}"),
             }
         }
@@ -602,7 +603,7 @@ pub async fn stopped_code(send: &mut quinn::SendStream) -> u64 {
 /// server decided to send.
 #[track_caller]
 pub fn application_close(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     within: Duration,
 ) -> impl Future<Output = (u64, String)> + '_ {
     closed(connection, within, Location::caller())
@@ -613,7 +614,7 @@ pub fn application_close(
 /// A caller with no use for the reason awaits this and drops it.
 #[track_caller]
 pub fn close_reason(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     expected: u64,
     within: Duration,
 ) -> impl Future<Output = String> + '_ {
@@ -622,7 +623,7 @@ pub fn close_reason(
 
 /// The body behind [`close_reason`], with `caller` already captured.
 async fn closed_with(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     expected: u64,
     within: Duration,
     caller: &'static Location<'static>,
@@ -637,7 +638,7 @@ async fn closed_with(
 
 /// The wait itself, with `caller` already captured.
 async fn closed(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     within: Duration,
     caller: &'static Location<'static>,
 ) -> (u64, String) {
@@ -646,7 +647,7 @@ async fn closed(
         .unwrap_or_else(|_| panic!("the connection at {caller} was still open after {within:?}"));
 
     match error {
-        quinn::ConnectionError::ApplicationClosed(close) => (
+        quicapi::ConnectionError::ApplicationClosed(close) => (
             close.error_code.into_inner(),
             String::from_utf8_lossy(&close.reason).into_owned(),
         ),
@@ -682,8 +683,8 @@ const _: () = assert!(
 /// H3_CLOSED_CRITICAL_STREAM.
 #[track_caller]
 pub fn server_control_stream(
-    connection: &quinn::Connection,
-) -> impl Future<Output = quinn::RecvStream> + '_ {
+    connection: &quicapi::Connection,
+) -> impl Future<Output = quicapi::RecvStream> + '_ {
     let caller = Location::caller();
     async move {
         let mut recv = tokio::time::timeout(TIMEOUT, connection.accept_uni())
@@ -708,7 +709,7 @@ pub fn server_control_stream(
 /// [`TIMEOUT`], fails here.
 #[track_caller]
 pub fn expect_reset<'a>(
-    recv: &'a mut quinn::RecvStream,
+    recv: &'a mut quicapi::RecvStream,
     code: u64,
     what: &'a str,
 ) -> impl Future<Output = ()> + 'a {
@@ -720,7 +721,7 @@ pub fn expect_reset<'a>(
                 panic!("at {caller}: {what}: the stream was neither reset nor ended in {TIMEOUT:?}")
             });
         match ended {
-            Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(got))) => assert_eq!(
+            Err(quicapi::ReadToEndError::Read(quicapi::ReadError::Reset(got))) => assert_eq!(
                 got.into_inner(),
                 code,
                 "at {caller}: {what}: the stream was reset with the wrong code"
@@ -769,7 +770,7 @@ pub fn withheld_200_is_reset(
                 panic!("at {caller}: a 200 the peer would not take must end in a reset: {error}")
             });
         assert_eq!(
-            reset.map(quinn::VarInt::into_inner),
+            reset.map(quicapi::VarInt::into_inner),
             Some(H3_REQUEST_CANCELLED),
             "at {caller}: an abandoned 200 is a cancelled request"
         );

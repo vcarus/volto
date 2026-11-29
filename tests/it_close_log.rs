@@ -19,6 +19,7 @@ use common::{
 use std::assert_matches;
 use volto::datagram;
 use volto::h3api::Status;
+use volto::quicapi;
 use volto::varint;
 
 /// The eight ways a connection ends, each with the level and reason it earns.
@@ -39,7 +40,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             .expect("a 1s idle timeout must close the connection well within 10s");
         assert_matches!(
             error,
-            quinn::ConnectionError::TimedOut,
+            quicapi::ConnectionError::TimedOut,
             "expected an idle timeout, got {error}"
         );
 
@@ -66,7 +67,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         let mut client = H3Client::connect(&server).await;
         let mut tunnel = open_tcp_tunnel(&mut client, &echo.to_string()).await;
         echoes(&mut tunnel, b"payload").await;
-        client.quic.close(quinn::VarInt::from_u32(0), b"");
+        client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
         let line = buffer
             .wait_for_line(
@@ -148,7 +149,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         let closed = closed_address().await;
         let refused = respond_to(&mut client, connect_request(&closed.to_string())).await;
         assert_eq!(refused.status, Status::BAD_GATEWAY);
-        client.quic.close(quinn::VarInt::from_u32(0), b"");
+        client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
         let line = buffer
             .wait_for_line(
@@ -177,7 +178,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
     {
         let mark = buffer.mark();
         let client = H3Client::connect(&server).await;
-        client.quic.close(quinn::VarInt::from_u32(42), b"");
+        client.quic.close(quicapi::VarInt::from_u32(42), b"");
 
         buffer
             .wait_for_line(
@@ -194,7 +195,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
     {
         let mark = buffer.mark();
         let client = H3Client::connect(&server).await;
-        client.quic.close(quinn::VarInt::from_u32(0x100), b"");
+        client.quic.close(quicapi::VarInt::from_u32(0x100), b"");
 
         buffer
             .wait_for_line(
@@ -273,7 +274,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         let fenced = recv_datagram(&client.quic).await;
         assert_eq!(&fenced.payload[..], b"fence");
 
-        client.quic.close(quinn::VarInt::from_u32(0), b"");
+        client.quic.close(quicapi::VarInt::from_u32(0), b"");
         let line = buffer
             .wait_for_line(
                 mark,
@@ -300,7 +301,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         echoes(&mut tunnel, b"before the move").await;
         let moved_to = client.rebind();
         echoes(&mut tunnel, b"after the move").await;
-        client.quic.close(quinn::VarInt::from_u32(0), b"");
+        client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
         let line = buffer
             .wait_for_line(

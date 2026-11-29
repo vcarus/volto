@@ -51,7 +51,6 @@ use common::{
     TempDir, TestServer, bulk_alpn, client_endpoint, endpoint_from, impatient_transport,
     nameless_crypto, roots_of, rustls_client, udp_answer, udp_answers, udp_relay,
 };
-use quinn::ConnectionId;
 use rustls::crypto::SupportedKxGroup;
 use rustls::crypto::aws_lc_rs::kx_group;
 use volto::gate::{
@@ -60,6 +59,7 @@ use volto::gate::{
     Screening, Verdict, first_flight, hold_input_key, hold_input_previous_key, judgement,
     sealed_initial,
 };
+use volto::quicapi::{self, ConnectionId};
 use volto::tls::{EchKey, EchKeySet};
 use volto::varint::put_varint;
 
@@ -243,7 +243,7 @@ impl Default for Shape {
 
 /// A QUIC v1 Initial of `shape`, carrying `frames` and PADDING to its length.
 fn shaped_initial(
-    crypto: &dyn quinn::crypto::ServerConfig,
+    crypto: &dyn quicapi::crypto::ServerConfig,
     shape: &Shape,
     frames: &[u8],
 ) -> Vec<u8> {
@@ -294,7 +294,7 @@ fn shaped_initial(
 }
 
 /// A 1200-byte first Initial addressed to, and keyed by, `dcid`.
-fn initial(crypto: &dyn quinn::crypto::ServerConfig, dcid: &[u8], frames: &[u8]) -> Vec<u8> {
+fn initial(crypto: &dyn quicapi::crypto::ServerConfig, dcid: &[u8], frames: &[u8]) -> Vec<u8> {
     let shape = Shape {
         dcid: dcid.to_vec(),
         ..Shape::default()
@@ -959,7 +959,7 @@ fn shuffled_frames(pieces: &[(usize, &[u8])]) -> Vec<u8> {
 /// packet although they belong before [`SECOND_PACKET_FROM`]. An empty range
 /// leaves the first packet with one contiguous run from offset 0.
 fn large_first_flight(
-    crypto: &dyn quinn::crypto::ServerConfig,
+    crypto: &dyn quicapi::crypto::ServerConfig,
     host: &str,
     held_back: std::ops::Range<usize>,
 ) -> (Vec<u8>, Vec<u8>) {
@@ -1455,7 +1455,7 @@ async fn a_padding_only_initial_with_a_short_connection_id_is_silent() {
 /// connection ID of its own: a PING alone, a ClientHello cut inside its
 /// fixed fields, before the extensions the name lives in, and a CRYPTO frame
 /// that starts past offset 0.
-fn nameless_residue(crypto: &dyn quinn::crypto::ServerConfig) -> Vec<(&'static str, Vec<u8>)> {
+fn nameless_residue(crypto: &dyn quicapi::crypto::ServerConfig) -> Vec<(&'static str, Vec<u8>)> {
     let named = named_hello("localhost");
     vec![
         (
@@ -1689,7 +1689,7 @@ fn rustls_hello(offer: &Offer, groups: &[&'static dyn SupportedKxGroup], name: &
 /// consecutive runs, one run to a packet, packet numbers from 0, addressed to
 /// and keyed by `dcid`, carrying `token`.
 fn hold_flight(
-    crypto: &dyn quinn::crypto::ServerConfig,
+    crypto: &dyn quicapi::crypto::ServerConfig,
     dcid: &[u8],
     token: &[u8],
     hello: &[u8],
@@ -3074,7 +3074,7 @@ async fn a_three_datagram_first_flight_that_loses_its_third_completes_through_th
         roots_of(&server.ca),
         &alpn,
     );
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     transport.max_idle_timeout(Some(
         Duration::from_secs(10)
             .try_into()
@@ -3107,7 +3107,7 @@ fn quick_client(
     ca: &rustls::pki_types::CertificateDer<'static>,
     offer: &Offer,
     groups: &[&'static dyn SupportedKxGroup],
-) -> quinn::Endpoint {
+) -> quicapi::Endpoint {
     endpoint_from(
         rustls_client(offer, Some(groups), roots_of(ca), &["h3"]),
         Some(impatient_transport()),
@@ -3119,7 +3119,7 @@ async fn handshake_with(
     server: &TestServer,
     offer: &Offer,
     groups: &[&'static dyn SupportedKxGroup],
-) -> Result<quinn::Connection, quinn::ConnectionError> {
+) -> Result<quicapi::Connection, quicapi::ConnectionError> {
     let endpoint = quick_client(&server.ca, offer, groups);
     let connecting = endpoint
         .connect(server.addr, "localhost")
@@ -3151,7 +3151,7 @@ async fn require_ech_admits_a_client_with_the_list_and_nothing_else() {
             .expect_err("no handshake without the key");
         assert_matches!(
             error,
-            quinn::ConnectionError::TimedOut,
+            quicapi::ConnectionError::TimedOut,
             "a client with {what} must hear nothing: {error:?}"
         );
     }
@@ -3236,7 +3236,7 @@ async fn require_ech_is_reloadable_and_refused_without_a_key() {
     let error = handshake_with(&server, &Offer::Plain, &groups)
         .await
         .expect_err("require_ech on: no handshake without the list");
-    assert_matches!(error, quinn::ConnectionError::TimedOut, "{error:?}");
+    assert_matches!(error, quicapi::ConnectionError::TimedOut, "{error:?}");
     handshake_with(&server, &Offer::Ech(key.config_list()), &groups)
         .await
         .expect("a client with the list still connects");
@@ -3252,7 +3252,7 @@ async fn require_ech_is_reloadable_and_refused_without_a_key() {
     let error = handshake_with(&server, &Offer::Plain, &groups)
         .await
         .expect_err("the refused reload left require_ech on");
-    assert_matches!(error, quinn::ConnectionError::TimedOut, "{error:?}");
+    assert_matches!(error, quicapi::ConnectionError::TimedOut, "{error:?}");
 }
 
 // ---------------------------------------------------------------------------

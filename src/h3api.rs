@@ -1,9 +1,9 @@
 //! The facade over the HTTP/3 layer.
 //!
 //! Everything the rest of the crate needs from HTTP/3 is named here, and only
-//! here: `conn`, `quic` and the tunnels use `bytes` and `quinn` types plus the
-//! handful of names below. It is the list of what a proxy asks of HTTP/3, and
-//! it is short.
+//! here: `conn`, `quic` and the tunnels use `bytes` types, quinn's types
+//! through [`crate::quicapi`], and the handful of names below. It is the list
+//! of what a proxy asks of HTTP/3, and it is short.
 //!
 //! The vocabulary of an HTTP message ([`Request`], [`Status`], [`Fields`]) is
 //! [`crate::h3::message`]'s, re-exported unwrapped. Nothing outside
@@ -16,7 +16,7 @@
 //! layer that can hand it to the right one. A session claims its share with
 //! [`Stream::datagrams`] and holds it for as long as it holds the
 //! [`DatagramReceiver`] (D79). Sending is the one half that stays outside:
-//! `tunnel::udp` writes datagrams straight onto the `quinn::Connection` it
+//! `tunnel::udp` writes datagrams straight onto the `quicapi::Connection` it
 //! already holds for the send-buffer and datagram-size questions it asks.
 //!
 //! [`DATA_HEADER_ROOM`] is the one number about frame layout a caller needs:

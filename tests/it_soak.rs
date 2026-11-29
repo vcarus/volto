@@ -87,6 +87,7 @@ use common::{
 };
 use fds::settled_fds;
 use volto::datagram;
+use volto::quicapi;
 use volto::varint;
 
 /// Sequential mixed cycles the committed soak runs.
@@ -423,7 +424,7 @@ async fn a_long_mixed_run_leaks_nothing_and_counts_everything() {
 
     // --- Phase 4: the closing line's counters are exact. ---
     let mark = buffer.mark();
-    client.quic.close(quinn::VarInt::from_u32(0), b"");
+    client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
     let line = buffer
         .wait_for_line(
@@ -496,7 +497,7 @@ async fn connections_release_everything_they_held() {
         // Closed the way Surge closes, rather than left to the endpoint's own
         // teardown: the server sees a CONNECTION_CLOSE and its task returns,
         // which is the moment every one of those `Drop`s has to run.
-        client.quic.close(quinn::VarInt::from_u32(0), b"");
+        client.quic.close(quicapi::VarInt::from_u32(0), b"");
         drop(client);
 
         if cycle == CONNECTION_CYCLES / 3 {

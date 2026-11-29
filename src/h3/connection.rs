@@ -61,6 +61,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::debug;
 
+use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
 
 use super::control::{critical_stream_closed, serve_stream};
@@ -290,7 +291,7 @@ pub(super) enum OnceStream {
 #[derive(Clone)]
 pub(crate) struct Handle {
     /// The QUIC connection underneath.
-    pub(crate) quic: quinn::Connection,
+    pub(crate) quic: quicapi::Connection,
     /// The connection's idle timeout, as [`Connection::handshake`] was given it.
     ///
     /// The bound for every wait on the peer that no protocol rule ends: the
@@ -308,7 +309,7 @@ pub(crate) struct Handle {
 impl Handle {
     /// A handle on `quic` with nothing registered on it, for the tests of the
     /// stream halves that hold one.
-    pub(crate) fn for_tests(quic: quinn::Connection) -> Self {
+    pub(crate) fn for_tests(quic: quicapi::Connection) -> Self {
         Self {
             quic,
             idle: Duration::from_secs(5),
@@ -391,9 +392,9 @@ impl Handle {
 
     /// Interprets a QUIC connection failure, restoring our own reason if the
     /// connection ended because [`Self::fail`] closed it.
-    fn interpret(&self, error: quinn::ConnectionError) -> ConnectionError {
+    fn interpret(&self, error: quicapi::ConnectionError) -> ConnectionError {
         match (&error, self.shared.local_error.get()) {
-            (quinn::ConnectionError::LocallyClosed, Some(violation)) => {
+            (quicapi::ConnectionError::LocallyClosed, Some(violation)) => {
                 ConnectionError::Local(violation.clone())
             }
             _ => error.into(),
@@ -416,9 +417,9 @@ impl Handle {
     /// It goes through [`Self::fail`], so the CONNECTION_CLOSE carries the code
     /// (RFC 9114 §8); a returned violation would leave the wire to the
     /// H3_NO_ERROR of `Drop`.
-    fn critical_write(&self, error: quinn::WriteError) -> ConnectionError {
+    fn critical_write(&self, error: quicapi::WriteError) -> ConnectionError {
         match error {
-            quinn::WriteError::ConnectionLost(error) => error.into(),
+            quicapi::WriteError::ConnectionLost(error) => error.into(),
             other => self.fail(Violation::connection(
                 Code::H3_CLOSED_CRITICAL_STREAM,
                 other.to_string(),
@@ -427,7 +428,7 @@ impl Handle {
     }
 
     /// Opens a unidirectional stream and writes its type (RFC 9114 §6.2).
-    async fn open_typed(&self, stream_type: u64) -> Result<quinn::SendStream, ConnectionError> {
+    async fn open_typed(&self, stream_type: u64) -> Result<quicapi::SendStream, ConnectionError> {
         let mut send = self.quic.open_uni().await?;
 
         let mut header = BytesMut::with_capacity(varint_len(stream_type));
@@ -446,7 +447,7 @@ impl Handle {
     /// its transport parameters grant, and the writes wait for flow control. A
     /// peer that grants neither blocks this forever, which is why
     /// [`Connection::handshake`] runs it under a deadline.
-    async fn open_critical_streams(&self) -> Result<[quinn::SendStream; 3], ConnectionError> {
+    async fn open_critical_streams(&self) -> Result<[quicapi::SendStream; 3], ConnectionError> {
         // The control stream goes out first, so that a peer reading streams in
         // the order they arrive sees SETTINGS before anything else.
         let settings = super::settings::settings_payload();
@@ -472,14 +473,14 @@ impl Handle {
 pub struct Connection {
     handle: Handle,
     /// This endpoint's control stream, kept for the GOAWAY that ends it.
-    control: quinn::SendStream,
+    control: quicapi::SendStream,
     /// The QPACK encoder and decoder streams.
     ///
     /// Never written to again, and never dropped before the connection is:
     /// dropping a [`quinn::SendStream`] finishes it, and RFC 9204 §4.2 makes
     /// the closure of either stream a connection error at the peer. A
     /// STOP_SENDING on either is seen by [`stop_requested`].
-    _qpack: [quinn::SendStream; 2],
+    _qpack: [quicapi::SendStream; 2],
     /// The task reading the peer's unidirectional streams and datagrams.
     peer: JoinHandle<()>,
     /// When a request stops waiting for the peer's SETTINGS:
@@ -518,7 +519,7 @@ impl Connection {
     /// a clone, because the count is read for the connection's closing log
     /// line, which is written after everything constructed here is gone.
     pub async fn handshake(
-        quic: quinn::Connection,
+        quic: quicapi::Connection,
         within: Duration,
         dropped_datagrams: Arc<AtomicU64>,
     ) -> Result<Self, ConnectionError> {
@@ -847,7 +848,7 @@ async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
 /// these streams.
 async fn stop_requested<F>(control: F, encoder: F, decoder: F) -> String
 where
-    F: Future<Output = Result<Option<quinn::VarInt>, quinn::StoppedError>>,
+    F: Future<Output = Result<Option<quicapi::VarInt>, quicapi::StoppedError>>,
 {
     let watch = |name: &'static str, stopped: F| async move {
         match stopped.await {
@@ -868,7 +869,7 @@ where
 /// The error can carry the reason phrase of the peer's CONNECTION_CLOSE, so it
 /// goes through [`crate::logfmt::peer_error`] like every other connection
 /// error a peer may have written.
-fn datagrams_stopped(error: quinn::ConnectionError) {
+fn datagrams_stopped(error: quicapi::ConnectionError) {
     debug!(
         error = %crate::logfmt::peer_error(error),
         "stopped reading QUIC datagrams"
@@ -908,18 +909,10 @@ mod tests {
 
         let reason = Bytes::from_static(b"goodbye\nWARN forged line");
         tracing::subscriber::with_default(subscriber, || {
-            datagrams_stopped(quinn::ConnectionError::ApplicationClosed(
-                quinn::ApplicationClose {
-                    error_code: quinn::VarInt::from_u32(0x100),
-                    reason: reason.clone(),
-                },
-            ));
-            datagrams_stopped(quinn::ConnectionError::ConnectionClosed(
-                quinn::ConnectionClose {
-                    error_code: quinn::TransportErrorCode::NO_ERROR,
-                    frame_type: None,
-                    reason,
-                },
+            datagrams_stopped(quicapi::application_closed(0x100, reason.clone()));
+            datagrams_stopped(quicapi::transport_closed(
+                quicapi::TransportErrorCode::NO_ERROR,
+                reason,
             ));
         });
 
@@ -1075,8 +1068,7 @@ mod tests {
     /// as routine would otherwise hide it from the closing log line.
     #[tokio::test]
     async fn a_quiet_close_does_not_hide_an_earlier_violation() {
-        let (_client, server) =
-            crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+        let (_client, server) = crate::quic::tests::default_loopback_pair().await;
         let handle = Handle::for_tests(server.clone());
         let uni = || async { server.open_uni().await.expect("open a stream") };
         let connection = Connection {
@@ -1108,8 +1100,7 @@ mod tests {
     /// line prints, must still name the close that went out.
     #[tokio::test]
     async fn a_close_for_a_reason_of_our_own_is_not_renamed_by_a_later_violation() {
-        let (client, server) =
-            crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
         let handle = Handle::for_tests(server);
 
         let _ = handle.close_for(
@@ -1122,7 +1113,7 @@ mod tests {
         ));
 
         let ConnectionError::Local(reported) =
-            handle.interpret(quinn::ConnectionError::LocallyClosed)
+            handle.interpret(quicapi::ConnectionError::LocallyClosed)
         else {
             panic!("the connection was closed by this endpoint");
         };
@@ -1132,7 +1123,7 @@ mod tests {
         let closed = tokio::time::timeout(Duration::from_secs(5), client.closed())
             .await
             .expect("the client must see the close");
-        let quinn::ConnectionError::ApplicationClosed(close) = closed else {
+        let quicapi::ConnectionError::ApplicationClosed(close) = closed else {
             panic!("expected an application close, got {closed}");
         };
         assert_eq!(close.error_code.into_inner(), 0x10b);
@@ -1154,8 +1145,7 @@ mod tests {
         // `datagram_receive_buffer_size` holds: 512 datagrams of 3 bytes.
         const SENT: u64 = 4 * TOKIO_BUDGET;
 
-        let (client, server) =
-            crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
 
         // Quarter Stream ID 0, Context ID 1, one byte of payload. The router
         // drops an unknown Context ID and counts it, so the count of drops is

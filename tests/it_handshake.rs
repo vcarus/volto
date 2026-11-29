@@ -43,6 +43,7 @@ use rustls::client::{
     Tls13ClientSessionValue,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
+use volto::quicapi;
 
 /// APPLICATION_ERROR (RFC 9000 §20.1), the transport code a server sends when it
 /// closes for an application reason before the handshake has completed
@@ -78,7 +79,7 @@ const USER: (&str, &str) = ("user1", "s3cret");
 async fn a_peer_that_permits_no_unidirectional_streams_is_hung_up_on() {
     let server = TestServer::start_with(IMPATIENT).await;
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     // A legal QUIC peer that no HTTP/3 server can complete a handshake with:
     // the control stream can never be opened.
     transport.max_concurrent_uni_streams(0u32.into());
@@ -301,7 +302,7 @@ async fn an_unbroken_churn_of_request_streams_does_not_extend_the_bound() {
     churning.abort();
 
     match ended {
-        quinn::ConnectionError::ApplicationClosed(close) => assert_eq!(
+        quicapi::ConnectionError::ApplicationClosed(close) => assert_eq!(
             close.error_code.into_inner(),
             H3_NO_ERROR,
             "the bound closes with nothing to report"
@@ -313,7 +314,7 @@ async fn an_unbroken_churn_of_request_streams_does_not_extend_the_bound() {
         // connection it no longer has. Which code the bound closes with is
         // pinned by `a_peer_that_never_sends_a_request_is_closed_by_the_bound`,
         // where nothing is flooding; what this test is about is *when*.
-        quinn::ConnectionError::Reset => {}
+        quicapi::ConnectionError::Reset => {}
         // An idle timeout would mean the keep-alive stopped working and this
         // test stopped testing what it says it does.
         other => panic!("expected the server to end the connection, got {other}"),
@@ -374,7 +375,7 @@ async fn a_request_reset_before_its_headers_draws_an_abort() {
     send.write_all(&[0x01])
         .await
         .expect("send one byte of a request");
-    send.reset(quinn::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
+    send.reset(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
         .expect("reset the request stream");
 
     expect_reset(
@@ -474,7 +475,7 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ONE_SLOT}")).await;
     let (relay, unanswered) = one_way_relay(server.addr).await;
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     // Retransmit briskly, so the server keeps receiving Initials and its idle
     // timer keeps being refreshed. Without this the transport's own timeout
     // would end the connection at about the same moment the deadline does, and
@@ -576,7 +577,7 @@ async fn an_authenticated_connection_is_never_the_one_evicted() {
         .expect_err("an authenticated connection must not lose its slot to a newcomer");
     assert_matches!(
         error,
-        quinn::ConnectionError::ConnectionClosed(_) | quinn::ConnectionError::Reset,
+        quicapi::ConnectionError::ConnectionClosed(_) | quicapi::ConnectionError::Reset,
         "expected the connection to be refused, got {error}"
     );
 
@@ -833,7 +834,7 @@ async fn a_connection_still_handshaking_hears_about_its_eviction() {
         .await
         .expect("an evicted peer must be told at once, not left until the handshake deadline");
 
-    let quinn::ConnectionError::ConnectionClosed(close) = error else {
+    let quicapi::ConnectionError::ConnectionClosed(close) = error else {
         panic!("the eviction must arrive as a transport CONNECTION_CLOSE, got {error:?}");
     };
     assert_eq!(
@@ -918,7 +919,7 @@ async fn the_server_does_not_permit_zero_rtt() {
 /// off and quinn sets it only on the client configs it builds itself, so that
 /// client would never offer 0-RTT and would agree with the server for the
 /// wrong reason.
-fn resuming_client_endpoint(ca: &CertificateDer<'static>) -> (quinn::Endpoint, Arc<AtomicUsize>) {
+fn resuming_client_endpoint(ca: &CertificateDer<'static>) -> (quicapi::Endpoint, Arc<AtomicUsize>) {
     let tickets = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(CountingSessionStore {
         // rustls' own default size, and not a number to shrink for tidiness:

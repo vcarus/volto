@@ -102,6 +102,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use volto::datagram;
+use volto::quicapi;
 use volto::varint;
 
 // ---------------------------------------------------------------------------
@@ -1452,7 +1453,7 @@ fn bench_gate_cost_per_first_flight() {
         for _ in 0..count {
             std::hint::black_box(
                 crypto
-                    .initial_keys(1, &quinn::ConnectionId::new(std::hint::black_box(&dcid)))
+                    .initial_keys(1, &quicapi::ConnectionId::new(std::hint::black_box(&dcid)))
                     .expect("Initial keys"),
             );
         }

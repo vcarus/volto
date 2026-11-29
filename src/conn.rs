@@ -23,6 +23,7 @@ use crate::auth;
 use crate::h3api::{self, FieldValue, Request, Status};
 use crate::logfmt::bounded;
 use crate::quic::AuthGate;
+use crate::quicapi;
 use crate::shutdown::Shutdown;
 use crate::tunnel::{self, Context, ProxyError, Route, udp};
 
@@ -113,7 +114,7 @@ pub struct Counts {
 /// request through the context, and `dropped_datagrams` is handed on to the
 /// HTTP/3 connection, whose datagram router is the thing that drops.
 pub async fn handle(
-    quic: quinn::Connection,
+    quic: quicapi::Connection,
     generation: Arc<tunnel::Generation>,
     mut shutdown: Shutdown,
     resolver: crate::net::ConnectionResolver,

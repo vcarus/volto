@@ -1161,6 +1161,102 @@ fn no_source_comment_cites_quinn_proto_by_line_number() {
     );
 }
 
+/// The crates whose paths only the quinn facade writes.
+const QUINN_CRATES: [&str; 3] = ["quinn", "quinn_proto", "quinn_udp"];
+
+/// Whether a line of code names one of [`QUINN_CRATES`], as the first segment
+/// of a path or after `use`.
+///
+/// The needles are built from the bare crate names when the function runs.
+/// This file is in the scan too, and so it holds none of them as a literal.
+fn names_quinn(code: &str) -> bool {
+    QUINN_CRATES.iter().any(|name| {
+        let path = format!("{name}::");
+        code.contains(&format!("use {name}"))
+            || code.match_indices(&path).any(|(at, _)| {
+                !code[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+    })
+}
+
+#[test]
+fn names_quinn_reads_each_spelling() {
+    let q = "quinn";
+    assert!(names_quinn(&format!("let _ = {q}::VarInt::from_u32(0);")));
+    assert!(names_quinn(&format!(
+        "use {q}_proto::crypto::Session as _;"
+    )));
+    assert!(names_quinn(&format!("use {q}::{{Connection, VarInt}};")));
+    assert!(names_quinn(&format!(
+        "fn f(_: Vec<{q}_udp::RecvMeta>) {{}}"
+    )));
+    assert!(names_quinn(&format!("let _ = ::{q}::default_runtime();")));
+    assert!(!names_quinn("let _ = volto::quicapi::VarInt::from_u32(0);"));
+    assert!(!names_quinn(&format!("let _ = my{q}::VarInt::MAX;")));
+    assert!(!names_quinn(&format!(
+        "let filter = \"volto=debug,{q}=info\";"
+    )));
+}
+
+/// Only `src/quicapi.rs` names quinn in code, and in the tests only
+/// `tests/common/` does (D129).
+///
+/// The facade is the inventory of what the crate takes from quinn. It is only
+/// that if nothing else names quinn, so every `.rs` file under `src/`,
+/// `tests/` and `fuzz/fuzz_targets/` is read here, its comments removed, and
+/// any remaining path into `quinn`, `quinn_proto` or `quinn_udp` fails the
+/// test with its file and line. `tests/common/` is exempt because quinn's
+/// rustls provider, which the test clients and the raw test servers run on,
+/// is a dev-dependency feature that the facade cannot re-export outside
+/// `cfg(test)`. The other test files take quinn's types from
+/// `volto::quicapi` and the rustls side from helpers in `tests/common/`.
+#[test]
+fn only_the_facade_names_quinn() {
+    const FACADE: &str = "src/quicapi.rs";
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    let mut facade_lines = 0;
+
+    for tree in ["src", "tests", "fuzz/fuzz_targets"] {
+        for path in rust_files(&root.join(tree)) {
+            let relative = path
+                .strip_prefix(&root)
+                .expect("under the checkout")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if relative.split('/').any(|part| part == "target") {
+                continue;
+            }
+            let exempt = relative == FACADE || relative.starts_with("tests/common/");
+            for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
+                let Some(line) = line.as_deref().filter(|line| names_quinn(line)) else {
+                    continue;
+                };
+                if relative == FACADE {
+                    facade_lines += 1;
+                }
+                if !exempt {
+                    offenders.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+                }
+            }
+        }
+    }
+
+    assert!(
+        facade_lines > 0,
+        "{FACADE} names no quinn path, so the scan has stopped reading code"
+    );
+    assert!(
+        offenders.is_empty(),
+        "only {FACADE} and tests/common/ may name quinn; take the item from \
+         `quicapi` (`volto::quicapi` in a test) instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
 /// The `version` a `[[package]]` block records in a lockfile, by package name.
 fn locked_version(lockfile: &Path, package: &str) -> String {
     locked_package(lockfile, package)

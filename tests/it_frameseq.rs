@@ -77,6 +77,7 @@ use common::rawstream::{
     varint_frame,
 };
 use common::{TIMEOUT, TestServer, connect_quic, spawn_echo_target};
+use volto::quicapi;
 use volto::varint;
 
 /// Upper bound on one generated case, so a hang fails instead of orphaning
@@ -142,10 +143,10 @@ const FILL: u8 = 0x5a;
 /// the race to deliver its later bytes, and the close code those early frames
 /// drew is exactly what the case is waiting to read.
 async fn open_uni_tolerant(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     stream_type: u64,
     bytes: &[u8],
-) -> Option<quinn::SendStream> {
+) -> Option<quicapi::SendStream> {
     let mut stream = connection.open_uni().await.ok()?;
     let mut wire = BytesMut::new();
     varint::put_varint(&mut wire, stream_type);
@@ -946,7 +947,7 @@ proptest! {
                         // reset: the type never completes.
                         if let Ok(mut stream) = connection.open_uni().await {
                             let _ = stream.write_all(&[0x40]).await;
-                            let _ = stream.reset(quinn::VarInt::from_u32(0));
+                            let _ = stream.reset(quicapi::VarInt::from_u32(0));
                         }
                         continue;
                     }
@@ -1108,8 +1109,8 @@ impl RequestFatal {
 
 /// A held-open tunnel: the two halves of its request stream, and nothing else.
 struct LiveTunnel {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
+    send: quicapi::SendStream,
+    recv: quicapi::RecvStream,
 }
 
 /// Establishes a request stream: grease frames, the CONNECT, and optionally a
@@ -1122,11 +1123,11 @@ struct LiveTunnel {
 /// before the CONNECT is answered, and they must survive the handoff to the
 /// tunnel that is only then created. Nothing else in the suite sends it.
 async fn establish(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     grease: &[(u64, usize)],
     authority: &str,
     early_data: Option<&[u8]>,
-) -> (quinn::SendStream, quinn::RecvStream, String) {
+) -> (quicapi::SendStream, quicapi::RecvStream, String) {
     let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
 
     let mut wire = Vec::new();
@@ -1147,7 +1148,7 @@ async fn establish(
 
 /// Reads DATA frames off a tunnel until `expected` has come back whole,
 /// however the server framed the returning bytes.
-async fn read_echoed(recv: &mut quinn::RecvStream, expected: &[u8]) {
+async fn read_echoed(recv: &mut quicapi::RecvStream, expected: &[u8]) {
     let mut received = Vec::new();
     while received.len() < expected.len() {
         let (frame_type, chunk) = read_frame(recv).await;
@@ -1174,7 +1175,7 @@ async fn echo_round_trip(tunnel: &mut LiveTunnel, payload: &[u8]) {
 /// lets the schedule interleave plans without racing the model: by the time
 /// the next plan's step runs, this one's claims are already proven.
 async fn run_plan(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     plan: &StreamPlan,
     tag: usize,
 ) -> Option<LiveTunnel> {
@@ -1252,7 +1253,7 @@ async fn run_plan(
                     // steps after this prove.
                     let _ = tunnel
                         .send
-                        .reset(quinn::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"));
+                        .reset(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"));
                     None
                 }
                 TunnelEnd::LeaveOpen => Some(tunnel),
@@ -1291,14 +1292,14 @@ async fn run_plan(
 /// control offence lands there, in whatever state the prelude left, and on a
 /// control stream of its own otherwise.
 async fn commit_fatal(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     fatal: RequestFatal,
     live: &mut Vec<LiveTunnel>,
-    control: &mut Option<quinn::SendStream>,
+    control: &mut Option<quicapi::SendStream>,
 ) -> u64 {
     /// A fresh stream carrying `bytes` and then finished, with a failure
     /// tolerated: the close it is racing is the one the case asserts.
-    async fn fresh(connection: &quinn::Connection, bytes: &[u8]) {
+    async fn fresh(connection: &quicapi::Connection, bytes: &[u8]) {
         if let Ok((mut send, _recv)) = connection.open_bi().await {
             let _ = send.write_all(bytes).await;
         }
@@ -1307,7 +1308,7 @@ async fn commit_fatal(
     /// The last tunnel still open, or a fresh one against the echo target: the
     /// tunnel offences need a stream whose CONNECT has completed.
     async fn a_live_tunnel(
-        connection: &quinn::Connection,
+        connection: &quicapi::Connection,
         live: &mut Vec<LiveTunnel>,
     ) -> LiveTunnel {
         if let Some(tunnel) = live.pop() {

@@ -17,6 +17,7 @@ use common::rawstream::{
     application_close, frame, open_uni_stream, read_varint, still_serving,
 };
 use common::{TIMEOUT, TestServer, connect_quic};
+use volto::quicapi;
 
 /// Opens a unidirectional stream of `stream_type`, sends `bytes` on it, and
 /// asserts the server ends the connection with `code` and a reason phrase that
@@ -43,7 +44,7 @@ async fn expect_close(name: &str, stream_type: u64, bytes: &[u8], code: u64, nam
 ///
 /// All three are kept: dropping a `quinn::RecvStream` sends STOP_SENDING, which
 /// the server answers by closing the connection.
-async fn server_streams(connection: &quinn::Connection) -> Vec<(u64, quinn::RecvStream)> {
+async fn server_streams(connection: &quicapi::Connection) -> Vec<(u64, quicapi::RecvStream)> {
     let mut streams = Vec::new();
     for _ in 0..3 {
         let mut recv = tokio::time::timeout(TIMEOUT, connection.accept_uni())
@@ -86,7 +87,7 @@ async fn a_stopped_critical_stream_ends_the_connection() {
         // Any code would do: what is under test is the server's answer to being
         // stopped at all.
         stream
-            .stop(quinn::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
+            .stop(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
             .expect("stop the server's stream");
 
         let (closed_with, reason) = application_close(&connection, TIMEOUT).await;
@@ -136,7 +137,7 @@ async fn a_reset_control_stream_ends_the_connection() {
 
     // Any code: what the server owes is its own verdict on being reset at all.
     control
-        .reset(quinn::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
+        .reset(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
         .expect("reset the control stream");
 
     let (closed_with, reason) = application_close(&connection, TIMEOUT).await;
