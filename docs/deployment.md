@@ -98,7 +98,7 @@ are named `volto-<version>-<target>.tar.gz` for the two published targets,
 `uname -m` already answers on a Linux host:
 
 ```sh
-version=1.8.8                  # whatever the releases page shows
+version=1.8.9                  # whatever the releases page shows
 name="volto-${version}-$(uname -m)-unknown-linux-musl"
 base="https://github.com/vcarus/volto/releases/download/v${version}"
 
@@ -579,8 +579,8 @@ enables no line either, a real target name alone, such as `volto`, is refused by
 the same rule, and so is a bare digit such as `3`. Write a directive such as
 `volto=trace` to raise one target.
 
-`RUST_LOG=info,volto::tunnel=debug` adds a record of each tunnel to the
-production lines. A TCP tunnel ends with `tcp tunnel closed`, which carries
+From v1.8.9 on, `RUST_LOG=info,volto::tunnel=debug` adds a record of each
+tunnel to the production lines. A TCP tunnel ends with `tcp tunnel closed`, which carries
 `remote`, `stream_id`, `authority`, `to_target_bytes`, `to_client_bytes`,
 `life_ms` and `ended`. A CONNECT-UDP session ends with `udp session closed`,
 which carries `remote`, `stream_id`, `quarter_stream_id`, `to_target_packets`,
@@ -1011,8 +1011,8 @@ which is the protocol volto serves to Surge. The server needs no setting for
 it. sing-box 1.14 and older have no HTTP/3 in this outbound and cannot
 connect.
 
-The installer prints the outbound for its host at the end of every run, in
-releases after v1.8.8. Written by hand, for a server with a self-signed
+The installer prints the outbound for its host at the end of every run, from
+v1.8.9 on. Written by hand, for a server with a self-signed
 certificate:
 
 ```json
