@@ -120,7 +120,7 @@ pub async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
 /// [`Session::run`] returns. `crate::conn` aborts a connection's request tasks
 /// when the connection ends, and the end of the shutdown grace drops them. A
 /// session that is still open then never reaches the statement after `run`.
-/// Those are the long sessions, and the record is for them most of all.
+/// Those are the long sessions, which the record is mainly for.
 struct Record {
     /// The connection's peer address, as `connection established` prints it.
     remote: std::net::SocketAddr,
@@ -174,7 +174,7 @@ enum Ended {
     /// The client sent what the protocol forbids: a malformed or truncated
     /// capsule, or a payload too large to be a UDP datagram.
     Malformed,
-    /// The session ended for no reason of its own peers.
+    /// Neither peer ended the session: its task was ended from outside.
     Cut,
 }
 

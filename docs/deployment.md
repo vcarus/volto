@@ -579,7 +579,20 @@ enables no line either, a real target name alone, such as `volto`, is refused by
 the same rule, and so is a bare digit such as `3`. Write a directive such as
 `volto=trace` to raise one target.
 
-`RUST_LOG=info,volto::tunnel=debug` adds a record of each tunnel to the production lines. A TCP tunnel ends with `tcp tunnel closed`, which carries `remote`, `stream_id`, `authority`, `to_target_bytes`, `to_client_bytes`, `life_ms` and `ended`. A CONNECT-UDP session ends with `udp session closed`, which carries `remote`, `stream_id`, `quarter_stream_id`, `to_target_packets`, `to_target_bytes`, `to_client_packets`, `to_client_bytes`, `life_ms` and `ended`. The counts are payload bytes and packets that reached the next hop. `remote` is the address on the connection's `connection established` line. `ended` is `finished`, `client_abort`, `target_error` or `cut`, and for a session also `idle_timeout`, `unanswered_budget` or `malformed`. `cut` means the tunnel was still open when its connection or the process ended.
+`RUST_LOG=info,volto::tunnel=debug` adds a record of each tunnel to the
+production lines. A TCP tunnel ends with `tcp tunnel closed`, which carries
+`remote`, `stream_id`, `authority`, `to_target_bytes`, `to_client_bytes`,
+`life_ms` and `ended`. A CONNECT-UDP session ends with `udp session closed`,
+which carries `remote`, `stream_id`, `quarter_stream_id`, `to_target_packets`,
+`to_target_bytes`, `to_client_packets`, `to_client_bytes`, `life_ms` and
+`ended`. The counts are payload bytes and packets that the target socket, or
+the QUIC connection towards the client, accepted. `remote` is the address on
+the connection's `connection established` line. `ended` is `finished`,
+`client_abort`, `target_error` or `cut`, and for a session also `idle_timeout`,
+`unanswered_budget` or `malformed`. `cut` means the tunnel's task was ended
+from outside while the tunnel was open, at the end of its connection or of the
+process. A tunnel that is open when its connection ends reports `cut` or
+`client_abort`, whichever its task met first.
 
 Log lines carry a syslog priority when systemd is reading them, so journald's own
 severity filter works rather than needing a text search. The reason a start
