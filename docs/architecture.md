@@ -808,7 +808,7 @@ handshake crosses the tunnel as datagrams. It also asserts the 407 without
 credentials and the refusal of a denied port on both tunnel kinds. curl opens
 one connection to the proxy per tunnel, so it has no counterpart of the
 concurrent-session baseline. Its HTTP/3 proxy support is an experimental build
-option that no packaged curl has, so `tests/interop/curl/build.sh` builds it
+option that is off by default, so `tests/interop/curl/build.sh` builds it
 from pinned sources. The clients live in `tests/interop/` (a Go module),
 `tests/interop/aioquic/` (a Python script), `tests/interop/singbox/` (a second
 Go module, so that sing-box's dependency graph stays out of the first) and

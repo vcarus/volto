@@ -3,11 +3,13 @@
 # experimental HTTP/3 proxy support, on ngtcp2 and nghttp3, statically linked
 # into <prefix>/bin/curl.
 #
-# No packaged curl has this. The feature is a build-time option
-# (`USE_PROXY_HTTP3`, curl's docs/EXPERIMENTAL.md), it needs ngtcp2 with
-# OpenSSL's QUIC API, and that API is in OpenSSL 3.5 and newer, which the CI
-# runner's distribution does not ship. So all four pieces are built here from
-# pinned sources, the same way on the runner and on a development host:
+# The feature is a build-time option that is off by default
+# (`USE_PROXY_HTTP3`, curl's docs/EXPERIMENTAL.md), and it needs ngtcp2 with
+# OpenSSL's QUIC API, which is in OpenSSL 3.5 and newer. All four pieces are
+# built here from pinned sources, so the build is the same on the runner and
+# on a development host and asks neither which OpenSSL it has or where. The
+# runner image of 2026-11 carries OpenSSL 3.5.5, so building OpenSSL is a
+# choice for that sameness and not a need of the runner:
 #
 #   OpenSSL  a release tarball, checked against the SHA-256 below
 #   nghttp3  a release tarball, checked against the SHA-256 below

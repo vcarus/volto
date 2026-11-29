@@ -319,9 +319,9 @@ jobs:
     # cache whenever singbox/go.sum changes, so the step is assumed to take up
     # to 5 minutes there, on top of a cold cargo build. A cold build of curl
     # and the three libraries under it (tests/interop/curl/build.sh) took
-    # 4 min 41 s on the same dev host, downloads included, and runs only when
-    # one of its pins moves, because the finished build is cached.
-    timeout-minutes: 30
+    # 2 min 6 s on the runner and 4 min 41 s on the same dev host, and runs
+    # only when that script changes, because the finished build is cached.
+    timeout-minutes: 20
     env:
       # Loopback, so nothing outside the runner can reach this server for the
       # minute it lives. The port is arbitrary and unprivileged.
