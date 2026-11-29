@@ -353,6 +353,7 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     let resolve = resolve + walk.waited;
     let connect = walked.saturating_sub(walk.waited);
     let allowed = walk.addresses;
+    let attempts = walk.attempts;
     let tcp = match walk.result {
         Ok(tcp) => tcp,
         Err(failure) => {
@@ -406,8 +407,12 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     // lookup, zero for an IP literal, and any later wait for the other
     // family's lookup. `connect_ms` is the walk over the target's addresses
     // up to the one that accepted, failed attempts included, less that later
-    // wait. `setup_ms` runs from the start of this function to the 200 having
-    // been written, so it holds both; the rest is the write of the 200.
+    // wait. `attempts` is how many of the target's addresses the walk started,
+    // the one that accepted included. A value above one says that an earlier
+    // address failed, or had not answered within
+    // `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128). `setup_ms` runs from
+    // the start of this function to the 200 having been written, so it holds
+    // both times; the rest is the write of the 200.
     info!(
         log_id = "rr3u3t70",
         remote = %ctx.remote,
@@ -416,6 +421,7 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
         target = %crate::logfmt::or_dash(target),
         resolve_ms = resolve.as_millis(),
         connect_ms = connect.as_millis(),
+        attempts,
         setup_ms = started.elapsed().as_millis(),
         "tcp tunnel established"
     );

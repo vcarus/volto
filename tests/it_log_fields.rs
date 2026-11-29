@@ -84,6 +84,21 @@ async fn operator_facing_fields_print_values_not_options() {
         resolve + connect <= setup && setup < 10_000,
         "resolving and connecting are parts of the setup; line was:\n{tunnel}"
     );
+    // How many of the target's addresses the connect started, directly after
+    // `connect_ms`. The target is one loopback address that accepts at once.
+    assert_eq!(
+        numeric_field(tunnel, "attempts"),
+        1,
+        "one address, so one attempt; line was:\n{tunnel}"
+    );
+    assert!(
+        tunnel.contains(&format!("connect_ms={connect} attempts=1 ")),
+        "`attempts` follows `connect_ms`; line was:\n{tunnel}"
+    );
+    assert!(
+        !session.contains("attempts="),
+        "a UDP session's line does not carry `attempts`; line was:\n{session}"
+    );
     assert!(
         numeric_field(session, "resolve_ms") <= numeric_field(session, "setup_ms"),
         "resolving is a part of the setup; line was:\n{session}"
