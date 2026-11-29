@@ -4,6 +4,7 @@
 use tracing::{debug, info};
 
 use super::block::PacketBlock;
+use crate::quicapi;
 use crate::tunnel::Context;
 
 /// The QUIC datagram half of a session's target -> client direction.
@@ -128,7 +129,7 @@ impl DatagramPath {
             // The limit fell below the last reading, and quinn compared the
             // packet with the new one. The packet was already cut off the
             // block, which only this case does to a packet that is not sent.
-            Err(quinn::SendDatagramError::TooLarge) => {
+            Err(quicapi::SendDatagramError::TooLarge) => {
                 self.refresh_limit(ctx);
                 self.report_oversize(ctx, self.oversize_drops.record(), encoded_len);
                 false
@@ -206,7 +207,7 @@ mod tests {
 
     /// A context on a loopback connection whose peer accepts QUIC datagrams,
     /// and the peer's end of it, kept open.
-    async fn datagram_context() -> (Context, quinn::Connection) {
+    async fn datagram_context() -> (Context, quicapi::Connection) {
         let config: crate::config::Config = toml::from_str(
             r#"
                 [server]
@@ -216,8 +217,7 @@ mod tests {
             "#,
         )
         .expect("the test configuration must parse");
-        let (peer, ours) =
-            crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+        let (peer, ours) = crate::quic::tests::default_loopback_pair().await;
 
         let ctx = Context::new(
             std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),

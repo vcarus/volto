@@ -23,6 +23,7 @@ use crate::config::{Config, IpFamilyPreference};
 use crate::h3api::{Fields, Method, Request, Stream};
 use crate::policy::{self, Policy};
 use crate::quic::{AuthGate, MarkOutcome};
+use crate::quicapi;
 
 pub use quota::{AuthFailures, Pending, Quota, Slot};
 pub(crate) use status::ProxyError;
@@ -298,7 +299,7 @@ pub struct Context {
     /// use is a connection-wide decision a request can reach: raising the
     /// stream allowance once a request authenticates
     /// (`Context::mark_authenticated`).
-    pub quic: quinn::Connection,
+    pub quic: quicapi::Connection,
     /// What the peer's SETTINGS say about HTTP Datagrams, and whether they
     /// have been read.
     ///
@@ -476,7 +477,7 @@ impl Context {
     /// of the server's blocking-pool allowance.
     pub fn new(
         generation: Arc<Generation>,
-        quic: quinn::Connection,
+        quic: quicapi::Connection,
         peer_settings: crate::h3api::PeerSettings,
         resolver: crate::net::ConnectionResolver,
         tunnels: Arc<AtomicU64>,

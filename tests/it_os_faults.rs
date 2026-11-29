@@ -69,6 +69,7 @@ use fds::settled_fds;
 use rustix::process::{Resource, Rlimit};
 use volto::datagram;
 use volto::h3api::Status;
+use volto::quicapi;
 
 /// Tunnel slots the connection under test is given.
 ///
@@ -509,7 +510,7 @@ async fn the_refused_session_routes_nowhere(run: Run, refused: Refused) {
         .await;
 
     let mark = run.log.mark();
-    run.client.quic.close(quinn::VarInt::from_u32(0), b"");
+    run.client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
     let line = run
         .log

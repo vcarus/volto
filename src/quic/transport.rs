@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, Result};
-use quinn::{IdleTimeout, VarInt};
 
 use crate::config::CongestionControl;
 use crate::congestion::LOSS_TIME_THRESHOLD;
+use crate::quicapi::{self, IdleTimeout, VarInt};
 
 #[cfg(doc)]
 use super::reload::server_config;
@@ -18,8 +18,8 @@ use super::reload::server_config;
 /// Split out from [`server_config`] so it can be asserted on without a
 /// certificate: these are the numbers that decide both what a legitimate client
 /// gets and what an attacker can make this process hold.
-pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
+pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quicapi::TransportConfig> {
+    let mut transport = quicapi::TransportConfig::default();
 
     // Deliberately *not* `limits.max_streams_bidi`: that is what an
     // authenticated connection gets, and it is granted in one step by
@@ -79,7 +79,7 @@ pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quinn::
         // `Config::validate` already rejected a written ceiling above the 1472
         // bytes IPv4 leaves of an Ethernet frame; the accessor resolves an
         // absent one.
-        let mut mtud = quinn::MtuDiscoveryConfig::default();
+        let mut mtud = quicapi::MtuDiscoveryConfig::default();
         mtud.upper_bound(limits.mtu_upper_bound());
         mtud.black_hole_cooldown(BLACK_HOLE_COOLDOWN);
         transport.mtu_discovery_config(Some(mtud));
@@ -136,7 +136,7 @@ fn initial_bidi_streams(limits: &crate::config::Limits) -> u32 {
 /// connection's credit and queues a MAX_DATA frame. Both calls wake the
 /// connection, so both frames leave on its next packet, no later than the one
 /// carrying the response to the request that just authenticated.
-pub(crate) fn admit_configured_streams(quic: &quinn::Connection, max_streams_bidi: u32) {
+pub(crate) fn admit_configured_streams(quic: &quicapi::Connection, max_streams_bidi: u32) {
     quic.set_max_concurrent_bi_streams(VarInt::from_u32(max_streams_bidi));
     quic.set_receive_window(CONNECTION_RECEIVE_WINDOW);
 }
@@ -248,11 +248,11 @@ impl AuthGate {
 /// `bbr` builds volto's own controller of [`crate::congestion`] (D108).
 fn congestion_factory(
     cc: CongestionControl,
-) -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
+) -> Arc<dyn quicapi::congestion::ControllerFactory + Send + Sync> {
     match cc {
         CongestionControl::Bbr => Arc::new(crate::congestion::BbrConfig),
-        CongestionControl::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
-        CongestionControl::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
+        CongestionControl::Cubic => Arc::new(quicapi::congestion::CubicConfig::default()),
+        CongestionControl::NewReno => Arc::new(quicapi::congestion::NewRenoConfig::default()),
     }
 }
 
@@ -660,7 +660,7 @@ mod tests {
     /// compares 2 MiB to.
     #[test]
     fn quinn_has_not_moved_the_defaults_we_quote() {
-        let rendered = format!("{:?}", quinn::TransportConfig::default());
+        let rendered = format!("{:?}", quicapi::TransportConfig::default());
 
         assert!(
             rendered.contains("packet_threshold: 3,") && rendered.contains("time_threshold: 1.125"),
@@ -707,7 +707,10 @@ mod tests {
     /// unread by its quinn, which is what a connection receive window bounds.
     /// A fresh stream that takes nothing is the end: its own window is the
     /// 2 MiB [`STREAM_RECEIVE_WINDOW`], so only the connection's can stop it.
-    async fn fill_unread(client: &quinn::Connection, streams: &mut Vec<quinn::SendStream>) -> u64 {
+    async fn fill_unread(
+        client: &quicapi::Connection,
+        streams: &mut Vec<quicapi::SendStream>,
+    ) -> u64 {
         let chunk = vec![0u8; 64 * 1024];
         let mut accepted = 0;
         let mut index = 0;
@@ -964,9 +967,9 @@ mod tests {
 
         if any.is::<crate::congestion::Bbr>() {
             "bbr"
-        } else if any.is::<quinn::congestion::Cubic>() {
+        } else if any.is::<quicapi::congestion::Cubic>() {
             "cubic"
-        } else if any.is::<quinn::congestion::NewReno>() {
+        } else if any.is::<quicapi::congestion::NewReno>() {
             "newreno"
         } else {
             "unknown"

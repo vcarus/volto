@@ -37,6 +37,7 @@ use common::{
     send_udp_payload, spawn_echo_target, spawn_flooding_udp_target, spawn_udp_echo_target,
 };
 use volto::capsule::{self, CapsuleDecoder};
+use volto::quicapi;
 
 /// A per-stream receive window too small for a flooding target's replies, so
 /// the server is parked in its write to the client rather than racing it.
@@ -548,6 +549,6 @@ async fn out_of_stream_credit(client: &H3Client) -> bool {
     let blocked = tokio::time::timeout(PROBE, send.write_all(&PARTIAL_HEADERS))
         .await
         .is_err();
-    let _ = send.reset(quinn::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a valid code"));
+    let _ = send.reset(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a valid code"));
     blocked
 }

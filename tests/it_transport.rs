@@ -23,6 +23,7 @@ use common::{
     client_endpoint_with_transport, connect_quic, finish_connect, open_tcp_tunnel, read_at_least,
     spawn_echo_target,
 };
+use volto::quicapi;
 
 /// The longest a connection idle under the configured one second may take to
 /// close: the timeout and two seconds of slack for a loaded machine. quinn
@@ -58,7 +59,7 @@ async fn an_idle_connection_is_closed_after_the_configured_timeout() {
     );
     assert_matches!(
         error,
-        quinn::ConnectionError::TimedOut,
+        quicapi::ConnectionError::TimedOut,
         "expected an idle timeout, got {error}"
     );
 }
@@ -90,7 +91,7 @@ async fn reloading_changes_the_transport_parameters_for_new_connections() {
     // close says the transport's own timer ended it.
     assert_matches!(
         error,
-        quinn::ConnectionError::TimedOut,
+        quicapi::ConnectionError::TimedOut,
         "expected an idle timeout, got {error}"
     );
 
@@ -191,7 +192,7 @@ async fn an_unauthenticated_connection_is_held_to_the_initial_stream_allowance()
     // and a request that ends part-way through a frame is a connection error
     // (H3_FRAME_ERROR) rather than a stream that was given back.
     for (send, _) in &mut streams {
-        send.reset(quinn::VarInt::from_u32(H3_REQUEST_CANCELLED as u32))
+        send.reset(quicapi::VarInt::from_u32(H3_REQUEST_CANCELLED as u32))
             .expect("abandon a request stream");
     }
     drop(streams);
@@ -294,7 +295,10 @@ const NO_PROGRESS: Duration = Duration::from_millis(250);
 ///
 /// A fresh stream that takes nothing is the end: its own window is 2 MiB, so
 /// only the connection's can stop it.
-async fn fill_unread(connection: &quinn::Connection, streams: &mut Vec<quinn::SendStream>) -> u64 {
+async fn fill_unread(
+    connection: &quicapi::Connection,
+    streams: &mut Vec<quicapi::SendStream>,
+) -> u64 {
     let chunk = vec![0u8; 64 * 1024];
     let mut accepted = 0;
     let mut index = 0;
@@ -342,7 +346,7 @@ async fn fill_unread(connection: &quinn::Connection, streams: &mut Vec<quinn::Se
 async fn an_unauthenticated_peer_cannot_make_the_server_hold_more_than_the_initial_window() {
     let server = TestServer::start_with(&auth_section(&[("user1", "s3cret")])).await;
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     transport.max_concurrent_uni_streams(0u32.into());
     let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
     let connection = finish_connect(&endpoint, server.addr)

@@ -622,6 +622,7 @@ mod tests {
     use crate::config::tests::{
         any_limits, around, assert_valid_apart_from_certs, config_with, parse,
     };
+    use crate::quicapi::IdleTimeout;
 
     /// Asserts that `body` is refused by [`Config::validate`], that the refusal
     /// names `key`, and returns the whole message.
@@ -883,7 +884,7 @@ mod tests {
         // `crate::quic`: the drain, and the transport parameters quinn is given.
         assert!(now + cfg.server.shutdown_grace() >= now);
         assert!(
-            quinn::IdleTimeout::try_from(cfg.limits.max_idle_timeout()).is_ok(),
+            IdleTimeout::try_from(cfg.limits.max_idle_timeout()).is_ok(),
             "the ceiling is past what a QUIC idle timeout can carry"
         );
 

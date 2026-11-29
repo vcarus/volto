@@ -20,13 +20,14 @@ use common::rawstream::{
 };
 use common::{
     ALLOW_PRIVATE, H3Client, TIMEOUT, TestServer, client_endpoint, client_endpoint_with_transport,
-    connect_quic, connect_request, echoes, field_value, finish_connect, open_tcp_tunnel,
-    send_udp_payload, spawn_echo_target, spawn_udp_echo_target, spawn_udp_target,
+    connect_quic, connect_request, echoes, field_value, finish_connect, negotiated_alpn,
+    open_tcp_tunnel, send_udp_payload, spawn_echo_target, spawn_udp_echo_target, spawn_udp_target,
 };
 use volto::capsule::CapsuleDecoder;
 use volto::datagram;
 use volto::h3::connection::PEER_SETTINGS_WAIT;
 use volto::h3api::{Code, StreamError};
+use volto::quicapi;
 use volto::varint;
 
 /// The value the server must advertise, matching `h3api::MAX_FIELD_SECTION_SIZE`.
@@ -151,13 +152,10 @@ async fn server_negotiates_the_h3_alpn() {
     let server = TestServer::start().await;
     let (_endpoint, connection) = connect_quic(&server).await;
 
-    let handshake = connection
-        .handshake_data()
-        .expect("handshake data")
-        .downcast::<quinn::crypto::rustls::HandshakeData>()
-        .expect("rustls handshake data");
-
-    assert_eq!(handshake.protocol.as_deref(), Some(b"h3".as_slice()));
+    assert_eq!(
+        negotiated_alpn(&connection).as_deref(),
+        Some(b"h3".as_slice())
+    );
 }
 
 /// A server whose `alpn` list has no `h3` serves a client that offers one of
@@ -175,13 +173,10 @@ async fn a_server_without_h3_in_its_alpn_list_serves_only_a_client_offering_a_li
     let target = spawn_echo_target().await;
 
     let mut client = H3Client::connect_on(client_endpoint(&server.ca, &[LISTED]), &server).await;
-    let handshake = client
-        .quic
-        .handshake_data()
-        .expect("handshake data")
-        .downcast::<quinn::crypto::rustls::HandshakeData>()
-        .expect("rustls handshake data");
-    assert_eq!(handshake.protocol.as_deref(), Some(LISTED.as_bytes()));
+    assert_eq!(
+        negotiated_alpn(&client.quic).as_deref(),
+        Some(LISTED.as_bytes())
+    );
     let mut tunnel = open_tcp_tunnel(&mut client, &target.to_string()).await;
     echoes(&mut tunnel, b"HTTP/3 under another ALPN identifier").await;
 
@@ -189,9 +184,9 @@ async fn a_server_without_h3_in_its_alpn_list_serves_only_a_client_offering_a_li
     // QUIC carries as the transport error 0x0100 + 120 (RFC 9001, section 4.8).
     let left_at_h3 = client_endpoint(&server.ca, &["h3"]);
     match finish_connect(&left_at_h3, server.addr).await {
-        Err(quinn::ConnectionError::ConnectionClosed(close)) => assert_eq!(
+        Err(quicapi::ConnectionError::ConnectionClosed(close)) => assert_eq!(
             close.error_code,
-            quinn::TransportErrorCode::crypto(120),
+            quicapi::TransportErrorCode::crypto(120),
             "{close:?}"
         ),
         other => panic!("a client offering h3 alone must be refused, got {other:?}"),
@@ -248,7 +243,7 @@ async fn a_frame_before_settings_ends_the_connection() {
 }
 
 /// Reads the server's control stream and returns the settings it opens with.
-async fn read_settings(connection: &quinn::Connection) -> HashMap<u64, u64> {
+async fn read_settings(connection: &quicapi::Connection) -> HashMap<u64, u64> {
     let mut control = server_control_stream(connection).await;
 
     // RFC 9114 §6.2.1: SETTINGS must be the first frame on the control stream.
@@ -542,7 +537,7 @@ async fn a_peer_without_max_datagram_frame_size_is_answered_with_capsules() {
     let server = TestServer::start().await;
     let target = spawn_udp_echo_target().await;
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     transport.datagram_receive_buffer_size(None);
     let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
     let connection = finish_connect(&endpoint, server.addr)

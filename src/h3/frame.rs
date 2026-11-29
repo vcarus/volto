@@ -42,6 +42,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::quicapi;
 use crate::varint::{TypeLength, len_u64, peek_varint, put_varint, take_from};
 
 use super::error::{Code, StreamError, Violation};
@@ -356,8 +357,8 @@ impl From<Violation> for Error {
     }
 }
 
-impl From<quinn::ReadError> for Error {
-    fn from(error: quinn::ReadError) -> Self {
+impl From<quicapi::ReadError> for Error {
+    fn from(error: quicapi::ReadError) -> Self {
         Self::Stream(error.into())
     }
 }

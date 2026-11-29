@@ -1124,6 +1124,7 @@ mod tests {
         ensure_window, split_authority, stalled, write_batch,
     };
     use crate::h3api::DATA_HEADER_ROOM;
+    use crate::quicapi;
     use crate::tunnel::tests::poll_once;
     use bytes::{Bytes, BytesMut};
     use std::io;
@@ -1852,10 +1853,13 @@ mod tests {
         (crate::h3api::Writer, crate::h3api::Reader),
         TcpStream,
         TcpStream,
-        (quinn::Connection, quinn::SendStream, quinn::RecvStream),
+        (
+            quicapi::Connection,
+            quicapi::SendStream,
+            quicapi::RecvStream,
+        ),
     ) {
-        let (client, server) =
-            crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
         let (mut send, recv) = client.open_bi().await.expect("open a request stream");
         send.write_all(wire)
             .await

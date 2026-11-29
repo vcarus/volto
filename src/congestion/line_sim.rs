@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::congestion::{Controller, ControllerFactory};
+use crate::quicapi::congestion::{Controller, ControllerFactory};
 
 use super::base_loss::{Closed, READINGS};
 use super::{Bbr, BbrConfig, INITIAL_WINDOW, LOSS_TIME_THRESHOLD, MIN_RTT_LIFETIME, Record};

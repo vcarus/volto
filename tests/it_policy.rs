@@ -20,6 +20,7 @@ use common::{
     spawn_silent_udp_target, spawn_udp_echo_target, udp_round_trip,
 };
 use volto::h3api::{FieldValue, Request, Status};
+use volto::quicapi;
 
 /// The credentials the test servers below are configured with.
 const USER: (&str, &str) = ("user1", "s3cret");
@@ -865,7 +866,7 @@ async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
         .expect("the proxy must stop the client's sending side")
         .expect("the stream must still be open to be stopped");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
         "the STOP_SENDING must carry the code the stream was reset with"
     );

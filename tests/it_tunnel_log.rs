@@ -30,6 +30,7 @@ use common::{
     spawn_reset_after_read_target, spawn_udp_target, udp_round_trip, unresolvable_host,
 };
 use volto::h3api::{Code, Status};
+use volto::quicapi;
 
 /// A name whose every address is the unspecified one: the shape a filtering
 /// resolver returns, and the only thing `is_dns_blackhole` accepts.
@@ -399,7 +400,7 @@ async fn a_tcp_tunnel_open_when_its_client_leaves_still_reports() {
 
     let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
     echoes(&mut stream, &[7; 1000]).await;
-    client.quic.close(quinn::VarInt::from_u32(0), b"");
+    client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
     let line = tcp_closed(&buffer, mark, target).await;
     let (counted, ended) = figures(&line, &TCP_COUNTS);

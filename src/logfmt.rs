@@ -43,6 +43,8 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::quicapi;
+
 /// What an absent value prints as.
 pub const ABSENT: &str = "-";
 
@@ -138,16 +140,16 @@ pub fn escaped_bytes(token: &[u8]) -> String {
 ///
 /// Every other variant is this server's own account of what went wrong (a
 /// timeout, a transport error it raised itself) and is left alone.
-pub fn peer_error(error: quinn::ConnectionError) -> quinn::ConnectionError {
+pub fn peer_error(error: quicapi::ConnectionError) -> quicapi::ConnectionError {
     match error {
-        quinn::ConnectionError::ConnectionClosed(close) => {
-            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+        quicapi::ConnectionError::ConnectionClosed(close) => {
+            quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose {
                 reason: escaped_bytes(&close.reason).into(),
                 ..close
             })
         }
-        quinn::ConnectionError::ApplicationClosed(close) => {
-            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+        quicapi::ConnectionError::ApplicationClosed(close) => {
+            quicapi::ConnectionError::ApplicationClosed(quicapi::ApplicationClose {
                 reason: escaped_bytes(&close.reason).into(),
                 ..close
             })
@@ -306,6 +308,8 @@ mod tests {
     };
     use std::net::SocketAddr;
 
+    use crate::quicapi::{self, application_closed, transport_closed};
+
     /// A value present prints as itself, with no wrapper and no quotes.
     #[test]
     fn a_present_value_prints_as_itself() {
@@ -431,31 +435,22 @@ mod tests {
     fn a_peer_authored_reason_phrase_is_bounded_and_escaped() {
         let forged = b"bye\nINFO volto: all is well".as_slice();
 
-        let transport = peer_error(quinn::ConnectionError::ConnectionClosed(
-            quinn::ConnectionClose {
-                error_code: quinn::TransportErrorCode::crypto(40),
-                frame_type: None,
-                reason: forged.into(),
-            },
+        let transport = peer_error(transport_closed(
+            quicapi::TransportErrorCode::crypto(40),
+            forged,
         ))
         .to_string();
         assert!(!transport.contains('\n'), "{transport}");
         assert!(transport.contains("bye"), "{transport}");
 
-        let application = peer_error(quinn::ConnectionError::ApplicationClosed(
-            quinn::ApplicationClose {
-                error_code: quinn::VarInt::from_u32(0x0100),
-                reason: forged.into(),
-            },
-        ))
-        .to_string();
+        let application = peer_error(application_closed(0x0100, forged)).to_string();
         assert!(!application.contains('\n'), "{application}");
         assert!(application.contains("bye"), "{application}");
 
         // What this server said about itself is not a peer's to rewrite, and is
         // passed through as it was.
-        let ours = peer_error(quinn::ConnectionError::TimedOut).to_string();
-        assert_eq!(ours, quinn::ConnectionError::TimedOut.to_string());
+        let ours = peer_error(quicapi::ConnectionError::TimedOut).to_string();
+        assert_eq!(ours, quicapi::ConnectionError::TimedOut.to_string());
     }
 
     /// The first occurrence is never held back — a bound that made an operator

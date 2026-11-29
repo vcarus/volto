@@ -14,10 +14,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::ConnectionId;
-use quinn::udp::RecvMeta;
-
 use crate::hello::{self, Ech, Message};
+use crate::quicapi::ConnectionId;
+use crate::quicapi::udp::RecvMeta;
 
 use super::initial::{Refused, Stream};
 use super::{Policy, Screened, by_name};

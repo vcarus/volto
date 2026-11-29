@@ -19,9 +19,9 @@
 use aws_lc_rs::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::hkdf;
 use bytes::BytesMut;
-use quinn_proto::Side;
-use quinn_proto::crypto::{CryptoError, HeaderKey, KeyPair, Keys, PacketKey};
 use zeroize::Zeroizing;
+
+use crate::quicapi::crypto::{CryptoError, HeaderKey, KeyPair, Keys, PacketKey, Side};
 
 /// The three TLS 1.3 cipher suites QUIC can run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

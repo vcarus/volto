@@ -21,6 +21,7 @@ use common::{
 };
 use volto::datagram;
 use volto::h3api::{FieldValue, Method, Request, Status};
+use volto::quicapi;
 use volto::varint;
 
 /// Reads datagrams until one arrives for `quarter_stream_id`, returning its
@@ -36,7 +37,7 @@ use volto::varint;
 /// waited for it.
 #[track_caller]
 fn recv_payload_for<'a>(
-    quic: &'a quinn::Connection,
+    quic: &'a quicapi::Connection,
     quarter_stream_id: u64,
     pending: &'a mut HashMap<u64, Vec<Bytes>>,
 ) -> impl Future<Output = Bytes> + 'a {

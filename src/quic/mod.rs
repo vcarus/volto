@@ -14,12 +14,12 @@ use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use quinn::VarInt;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::gate::{Expected, Gate};
+use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
 use crate::tls::HandshakeData;
 use crate::{conn, h3api, tunnel};
@@ -51,7 +51,7 @@ struct PeerInfo {
 }
 
 /// Extracts loggable handshake metadata from an established connection.
-fn peer_info(conn: &quinn::Connection) -> PeerInfo {
+fn peer_info(conn: &quicapi::Connection) -> PeerInfo {
     let handshake = conn
         .handshake_data()
         .and_then(|data| data.downcast::<HandshakeData>().ok());
@@ -85,16 +85,16 @@ trait AcceptWith {
     type Accepted;
 
     /// Answers the peer's Initial and starts the handshake on `server_config`.
-    fn accept_with(self, server_config: Arc<quinn::ServerConfig>) -> Self::Accepted;
+    fn accept_with(self, server_config: Arc<quicapi::ServerConfig>) -> Self::Accepted;
 }
 
-impl AcceptWith for quinn::Incoming {
+impl AcceptWith for quicapi::Incoming {
     type Accepted = Handshake;
 
-    fn accept_with(self, server_config: Arc<quinn::ServerConfig>) -> Handshake {
+    fn accept_with(self, server_config: Arc<quicapi::ServerConfig>) -> Handshake {
         // quinn's own inherent method of the same name, which a path call
         // reaches ahead of this trait's.
-        Handshake(quinn::Incoming::accept_with(self, server_config))
+        Handshake(quicapi::Incoming::accept_with(self, server_config))
     }
 }
 
@@ -107,10 +107,10 @@ impl AcceptWith for quinn::Incoming {
 /// future exists, and that is what keeps the accept eager: by the time anything
 /// polls this, quinn has answered the client's Initial and the TLS server flight
 /// is on its way. [`Server::serve`] depends on that and says so.
-struct Handshake(Result<quinn::Connecting, quinn::ConnectionError>);
+struct Handshake(Result<quicapi::Connecting, quicapi::ConnectionError>);
 
 impl std::future::Future for Handshake {
-    type Output = Result<quinn::Connection, quinn::ConnectionError>;
+    type Output = Result<quicapi::Connection, quicapi::ConnectionError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
         match &mut self.0 {
@@ -145,7 +145,7 @@ pub enum Stopped {
 
 /// A bound QUIC endpoint ready to accept connections.
 pub struct Server {
-    endpoint: quinn::Endpoint,
+    endpoint: quicapi::Endpoint,
     /// What the kernel granted for the endpoint socket's buffers, for the
     /// startup line. Fixed at bind time: nothing reloadable can change it.
     socket_buffers: SocketBuffers,
@@ -237,7 +237,7 @@ impl Server {
 
         let socket_buffers = SocketBuffers::request(&socket, &config.limits);
 
-        let runtime = quinn::default_runtime()
+        let runtime = quicapi::default_runtime()
             .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
         let socket = runtime
             .wrap_udp_socket(socket)
@@ -248,7 +248,7 @@ impl Server {
 
         // quinn's default endpoint configuration, with the one change that
         // the endpoint never sends a Stateless Reset; `cid` says why and how.
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        let endpoint = quicapi::Endpoint::new_with_abstract_socket(
             cid::endpoint_config(),
             Some(quic_config),
             socket,
@@ -456,7 +456,7 @@ impl Server {
     ///
     /// Below the cap this is a configuration read and a length read and
     /// nothing else: every branch past the first belongs to a full server.
-    fn admit(&self, incoming: quinn::Incoming) -> Option<quinn::Incoming> {
+    fn admit(&self, incoming: quicapi::Incoming) -> Option<quicapi::Incoming> {
         // Read per accepted connection rather than snapshotted before the
         // loop: `docs/deployment.md#reloading` promises a reload applies to
         // connections accepted from then on, and lowering this cap during an
@@ -604,7 +604,7 @@ impl Server {
     /// future drops the HTTP/3 connection, whose own `Drop` closes the QUIC
     /// connection with H3_NO_ERROR. Nothing went wrong; the slot was owed to
     /// somebody else.
-    fn serve(&self, incoming: quinn::Incoming) -> impl std::future::Future<Output = ()> + use<> {
+    fn serve(&self, incoming: quicapi::Incoming) -> impl std::future::Future<Output = ()> + use<> {
         let remote = incoming.remote_address();
 
         // Snapshotted per connection, not read live: a reload changes what new
@@ -640,7 +640,7 @@ impl Server {
             // from it, and its absence marks an eviction during the handshake.
             // `remote_now` differing from `remote` is the only trace of a
             // migration.
-            let mut established: Option<(SocketAddr, quinn::Connection)> = None;
+            let mut established: Option<(SocketAddr, quicapi::Connection)> = None;
 
             // One wait on the eviction for the whole connection, handshake and
             // all. `select!` drops the connection's future before it runs the
@@ -777,7 +777,7 @@ async fn establish(
     accepted: Handshake,
     deadline: Duration,
     remote: SocketAddr,
-) -> Option<(SocketAddr, quinn::Connection)> {
+) -> Option<(SocketAddr, quicapi::Connection)> {
     let quic = match tokio::time::timeout(deadline, accepted).await {
         Ok(Ok(quic)) => quic,
         Ok(Err(error)) => {
@@ -835,7 +835,7 @@ async fn establish(
 /// purpose.
 ///
 /// `live` and `max_connections` are for the log lines.
-fn retry_or_refuse(incoming: quinn::Incoming, live: usize, max_connections: u32) {
+fn retry_or_refuse(incoming: quicapi::Incoming, live: usize, max_connections: u32) {
     //= https://www.rfc-editor.org/rfc/rfc9000#section-8.1
     //# A server might wish to validate the client address
     //# before starting the cryptographic handshake.  QUIC
@@ -982,7 +982,7 @@ impl CloseReason {
 /// Each field is described for operators in `docs/configuration.md`.
 fn log_connection_closed(
     remote: SocketAddr,
-    quic: &quinn::Connection,
+    quic: &quicapi::Connection,
     closed: Result<CloseReason, h3api::ConnectionError>,
     tunnels: u64,
     (failed_resolves, failed_connects, failed_setup_ms): (u64, u64, u64),
@@ -1084,7 +1084,7 @@ pub(crate) mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    use quinn::crypto::rustls::QuicServerConfig;
+    use crate::quicapi::crypto::QuicServerConfig;
 
     /// How long a thread blocked on the swap is given to prove it is blocked.
     ///
@@ -1247,7 +1247,7 @@ pub(crate) mod tests {
         assert!(graded(ConnectionError::Local(violation)).is_err());
         assert!(
             graded(ConnectionError::Transport(
-                quinn::ConnectionError::LocallyClosed
+                quicapi::ConnectionError::LocallyClosed
             ))
             .is_err()
         );
@@ -1379,11 +1379,11 @@ pub(crate) mod tests {
     ///
     /// Records the `quinn::ServerConfig` it was accepted with, the argument
     /// `accept_on_one_generation` states.
-    struct Arriving(Arc<Mutex<Option<Arc<quinn::ServerConfig>>>>);
+    struct Arriving(Arc<Mutex<Option<Arc<quicapi::ServerConfig>>>>);
 
     impl Arriving {
         /// A stand-in, and the slot it writes what it was handed into.
-        fn new() -> (Self, Arc<Mutex<Option<Arc<quinn::ServerConfig>>>>) {
+        fn new() -> (Self, Arc<Mutex<Option<Arc<quicapi::ServerConfig>>>>) {
             let recorded = Arc::new(Mutex::new(None));
             (Self(recorded.clone()), recorded)
         }
@@ -1392,7 +1392,7 @@ pub(crate) mod tests {
     impl AcceptWith for Arriving {
         type Accepted = std::future::Ready<()>;
 
-        fn accept_with(self, server_config: Arc<quinn::ServerConfig>) -> Self::Accepted {
+        fn accept_with(self, server_config: Arc<quicapi::ServerConfig>) -> Self::Accepted {
             *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(server_config);
             std::future::ready(())
         }
@@ -1494,7 +1494,7 @@ pub(crate) mod tests {
     #[derive(Debug)]
     struct AlwaysWritable;
 
-    impl quinn::UdpPoller for AlwaysWritable {
+    impl quicapi::UdpPoller for AlwaysWritable {
         fn poll_writable(
             self: Pin<&mut Self>,
             _cx: &mut std::task::Context<'_>,
@@ -1503,12 +1503,12 @@ pub(crate) mod tests {
         }
     }
 
-    impl quinn::AsyncUdpSocket for FailingSocket {
-        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+    impl quicapi::AsyncUdpSocket for FailingSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quicapi::UdpPoller>> {
             Box::pin(AlwaysWritable)
         }
 
-        fn try_send(&self, _transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
+        fn try_send(&self, _transmit: &quicapi::udp::Transmit) -> std::io::Result<()> {
             Ok(())
         }
 
@@ -1516,7 +1516,7 @@ pub(crate) mod tests {
             &self,
             _cx: &mut std::task::Context<'_>,
             _bufs: &mut [std::io::IoSliceMut<'_>],
-            _meta: &mut [quinn::udp::RecvMeta],
+            _meta: &mut [quicapi::udp::RecvMeta],
         ) -> Poll<std::io::Result<usize>> {
             Poll::Ready(Err(std::io::Error::other("an injected receive failure")))
         }
@@ -1577,6 +1577,12 @@ pub(crate) mod tests {
         assert_eq!(stopped, Stopped::Shutdown);
     }
 
+    /// [`loopback_pair`] on quinn's default transport parameters, which is
+    /// what the tests in `h3` and `tunnel` need.
+    pub(crate) async fn default_loopback_pair() -> (quicapi::Connection, quicapi::Connection) {
+        loopback_pair(quicapi::TransportConfig::default()).await
+    }
+
     /// A QUIC connection over the loopback whose server side uses `transport`,
     /// returned as the client's side and the server's.
     ///
@@ -1584,8 +1590,8 @@ pub(crate) mod tests {
     /// connection. The certificate is generated here rather than taken from
     /// `tests/common`, which the lib target cannot reach.
     pub(crate) async fn loopback_pair(
-        transport: quinn::TransportConfig,
-    ) -> (quinn::Connection, quinn::Connection) {
+        transport: quicapi::TransportConfig,
+    ) -> (quicapi::Connection, quicapi::Connection) {
         let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
             .expect("generate a self-signed certificate");
         let certificate = issued.cert.der().clone();
@@ -1600,7 +1606,7 @@ pub(crate) mod tests {
             .with_single_cert(vec![certificate.clone()], key)
             .expect("certificate and key");
         server_crypto.alpn_protocols = vec![b"h3".to_vec()];
-        let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
+        let mut server_config = quicapi::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server_crypto).expect("quic tls"),
         ));
         server_config.transport_config(Arc::new(transport));
@@ -1615,11 +1621,11 @@ pub(crate) mod tests {
         client_crypto.alpn_protocols = vec![b"h3".to_vec()];
 
         let bind = "127.0.0.1:0".parse().expect("bind address");
-        let server = quinn::Endpoint::server(server_config, bind).expect("server endpoint");
+        let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
         let addr = server.local_addr().expect("local address");
-        let mut client = quinn::Endpoint::client(bind).expect("client endpoint");
-        client.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_crypto).expect("quic tls"),
+        let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
+        client.set_default_client_config(quicapi::ClientConfig::new(Arc::new(
+            quicapi::crypto::QuicClientConfig::try_from(client_crypto).expect("quic tls"),
         )));
 
         // Both sides have to be driven for either handshake to finish.

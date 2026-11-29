@@ -44,7 +44,9 @@
 
 use std::time::Duration;
 
-use quinn_proto::{ConnectionId, ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid};
+use crate::quicapi::{
+    self, ConnectionId, ConnectionIdGenerator, HashedConnectionIdGenerator, InvalidCid,
+};
 
 /// quinn's `HashedConnectionIdGenerator`, with `validate` refusing every
 /// connection ID. The module documentation says why.
@@ -80,8 +82,8 @@ impl ConnectionIdGenerator for NoStatelessReset {
 
 /// quinn's default endpoint configuration with [`NoStatelessReset`] as its
 /// connection ID generator. Always installed; there is no configuration key.
-pub(crate) fn endpoint_config() -> quinn::EndpointConfig {
-    let mut config = quinn::EndpointConfig::default();
+pub(crate) fn endpoint_config() -> quicapi::EndpointConfig {
+    let mut config = quicapi::EndpointConfig::default();
     config.cid_generator(|| Box::new(NoStatelessReset::new()));
     config
 }

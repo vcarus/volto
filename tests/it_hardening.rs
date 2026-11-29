@@ -26,6 +26,7 @@ use common::{
     spawn_echo_target, windowless_transport,
 };
 use volto::h3api::{Request, Status};
+use volto::quicapi;
 use volto::varint;
 
 /// A server with `users` configured, private targets allowed and a failure
@@ -130,10 +131,10 @@ async fn a_full_roster_of_authenticated_connections_refuses_the_next() {
     let result = common::finish_connect(&endpoint, server.addr).await;
 
     match result {
-        Err(quinn::ConnectionError::ConnectionClosed(close)) => {
+        Err(quicapi::ConnectionError::ConnectionClosed(close)) => {
             assert_eq!(
                 close.error_code,
-                quinn::TransportErrorCode::CONNECTION_REFUSED
+                quicapi::TransportErrorCode::CONNECTION_REFUSED
             );
         }
         other => panic!("expected CONNECTION_REFUSED at the connection cap, got {other:?}"),
@@ -447,7 +448,7 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
         .expect("the server must not wait for a window that is not coming")
         .expect("an answer the peer would not take must end in a reset");
     assert_eq!(
-        reset.map(quinn::VarInt::into_inner),
+        reset.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
         "an abandoned answer is a cancelled request"
     );
@@ -504,7 +505,7 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         .expect("the refused stream must be stopped, not broken");
     assert_eq!(
         stopped,
-        Some(quinn::VarInt::from_u32(H3_EXCESSIVE_LOAD as u32)),
+        Some(quicapi::VarInt::from_u32(H3_EXCESSIVE_LOAD as u32)),
         "a field section past what the server will buffer is refused as excessive load"
     );
 
@@ -523,7 +524,7 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         .expect("the server must not wait for a window that is not coming")
         .expect("an answer the peer would not take must end in a reset");
     assert_eq!(
-        reset.map(quinn::VarInt::into_inner),
+        reset.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
         "an abandoned answer is a cancelled request"
     );
@@ -545,8 +546,8 @@ async fn a_431_the_peer_will_not_take_is_reset() {
 /// only the answers are stuck. The keep-alive is what makes the test about the
 /// application's deadlines: with it, the transport's own idle timeout can never
 /// be the thing that ends anything.
-fn deaf_transport() -> quinn::TransportConfig {
-    let mut transport = quinn::TransportConfig::default();
+fn deaf_transport() -> quicapi::TransportConfig {
+    let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(24u32.into());
     transport.keep_alive_interval(Some(Duration::from_millis(100)));
     transport
@@ -855,7 +856,7 @@ async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
     let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
     let target = spawn_echo_target().await;
 
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     // `DELIBERATE` switches the server's keep-alive off, so the client supplies
     // one: without it the transport would close the connection at about the
     // moment the deadline fires and this would prove nothing.
@@ -880,7 +881,7 @@ async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
         .expect("the stalled stream must be stopped, not broken");
     assert_eq!(
         stopped,
-        Some(quinn::VarInt::from_u32(H3_STREAM_CREATION_ERROR as u32)),
+        Some(quicapi::VarInt::from_u32(H3_STREAM_CREATION_ERROR as u32)),
         "a stream that never declared itself is aborted the way an unknown one is"
     );
 

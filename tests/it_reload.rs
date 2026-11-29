@@ -36,6 +36,7 @@ use common::{
 };
 use tokio::sync::oneshot;
 use volto::h3api::{FieldValue, Status};
+use volto::quicapi;
 
 /// Reloads the server with a subscriber of this test's own, and returns
 /// everything it logged.
@@ -208,7 +209,7 @@ async fn reloading_replaces_the_connection_cap() {
     // back yet, the next arrival may evict it.
     second
         .quic
-        .close(quinn::VarInt::from_u32(0), b"leaving the cap test");
+        .close(quicapi::VarInt::from_u32(0), b"leaving the cap test");
     drop(second);
     let mut admitted = false;
     for _ in 0..40 {

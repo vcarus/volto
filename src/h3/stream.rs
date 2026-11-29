@@ -41,17 +41,22 @@ use super::message::{Fields, Request, Status};
 use super::qpack;
 use super::request::build_request;
 use super::{MAX_FIELD_SECTION_SIZE, varint};
+use crate::quicapi;
 use crate::varint::VARINT_MAX_LEN;
 
 /// An accepted request stream whose headers have not been read yet.
 pub struct Resolver {
     handle: Handle,
-    send: quinn::SendStream,
+    send: quicapi::SendStream,
     frames: FrameReader,
 }
 
 impl Resolver {
-    pub(crate) fn new(handle: Handle, send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+    pub(crate) fn new(
+        handle: Handle,
+        send: quicapi::SendStream,
+        recv: quicapi::RecvStream,
+    ) -> Self {
         let frames = FrameReader::on_request_stream(recv, handle.budget());
         Self {
             handle,
@@ -196,7 +201,7 @@ impl Resolver {
 fn answer(
     handle: &Handle,
     frames: &mut FrameReader,
-    send: Option<&mut quinn::SendStream>,
+    send: Option<&mut quicapi::SendStream>,
     error: frame::Error,
 ) -> StreamError {
     match error {
@@ -473,7 +478,7 @@ pub enum RespondError {
 
 /// The sending half of a split request stream.
 pub struct Writer {
-    send: quinn::SendStream,
+    send: quicapi::SendStream,
 }
 
 impl Writer {
@@ -570,7 +575,7 @@ impl Writer {
                     Code::H3_NO_ERROR,
                     "the response stream is over",
                 )),
-                Err(quinn::StoppedError::ConnectionLost(error)) => {
+                Err(quicapi::StoppedError::ConnectionLost(error)) => {
                     StreamError::Connection(error.into())
                 }
                 // 0-RTT, which this server never accepts; see `error::internal`.
@@ -767,7 +772,7 @@ impl Reader {
                 // not a reset and can no longer become one.
                 Ok(false) => return StreamError::Connection(closed.await.into()),
 
-                Err(quinn::ReadError::Reset(code)) => {
+                Err(quicapi::ReadError::Reset(code)) => {
                     return StreamError::RemoteTerminate {
                         code: Code::new(code.into_inner()),
                     };
@@ -775,7 +780,7 @@ impl Reader {
 
                 // The connection under the stream went away, which is an ending
                 // this half can report: no reader is left to meet it either.
-                Err(quinn::ReadError::ConnectionLost(error)) => {
+                Err(quicapi::ReadError::ConnectionLost(error)) => {
                     return StreamError::Connection(error.into());
                 }
 
@@ -809,9 +814,9 @@ impl Reader {
 /// the mode a split puts it in: only DATA may follow.
 #[cfg(test)]
 pub(crate) fn tunnel_halves(
-    quic: quinn::Connection,
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
+    quic: quicapi::Connection,
+    send: quicapi::SendStream,
+    recv: quicapi::RecvStream,
 ) -> (Writer, Reader) {
     let handle = Handle::for_tests(quic);
     let frames = FrameReader::on_request_stream(recv, handle.budget());
@@ -1030,14 +1035,17 @@ mod tests {
 
         upload
             .send
-            .reset(quinn::VarInt::from_u32(0x10c))
+            .reset(varint(Code::H3_REQUEST_CANCELLED))
             .expect("reset the request stream");
         upload.settle().await;
 
         let error = poll_once(watcher.as_mut())
             .expect("the reset must complete the parked read without a timer");
-        assert_matches!(error, StreamError::RemoteTerminate { code } if code.value() == 0x10c,
-            "expected the peer's reset, got {error}");
+        assert_matches!(
+            error,
+            StreamError::RemoteTerminate { code } if code == Code::H3_REQUEST_CANCELLED,
+            "expected the peer's reset, got {error}"
+        );
     }
 
     /// The watcher reports a lost connection while quinn still holds bytes of
@@ -1062,7 +1070,7 @@ mod tests {
             "nothing has ended yet"
         );
 
-        upload.server.close(quinn::VarInt::from_u32(0), b"gone");
+        upload.server.close(quicapi::VarInt::from_u32(0), b"gone");
 
         let error = tokio::time::timeout(loopback::TIMEOUT, watcher)
             .await

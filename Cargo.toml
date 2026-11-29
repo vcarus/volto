@@ -48,10 +48,11 @@ quinn = { version = "0.11", default-features = false, features = [
 # Named for what quinn does not re-export: `quinn_proto::RttEstimator`, which
 # `Controller::on_ack` takes (src/congestion/), the crypto and transport
 # parameter types the TLS provider implements (src/tls/awslc/), and the
-# connection ID generator types `src/quic/cid.rs` wraps. quinn-proto is already
-# in the tree as quinn's own dependency, so `Cargo.lock` gains this edge and no
-# crate. Same requirement style as quinn, and no features of its own: quinn
-# selects them.
+# connection ID generator types `src/quic/cid.rs` wraps. `src/quicapi.rs`
+# re-exports them beside quinn's own items, and the code takes them from there.
+# quinn-proto is already in the tree as quinn's own dependency, so `Cargo.lock`
+# gains this edge and no crate. Same requirement style as quinn, and no
+# features of its own: quinn selects them.
 quinn-proto = { version = "0.11", default-features = false }
 # rustls is not the server's TLS (D115), and no release build compiles it. The
 # PEM parser, the certificate checks and the `DnsName` rule come from the two
@@ -279,7 +280,8 @@ rustls = { version = "0.23", default-features = false, features = [
 # on only for the targets that need dev-dependencies (tests, examples,
 # benches). `cargo build` does not build those, and its quinn has the three
 # features above and no TLS. The library compiles from the same source either
-# way: nothing in `src/` outside `#[cfg(test)]` names `quinn::crypto::rustls`.
+# way: `src/quicapi.rs`, the one file in `src/` that names quinn, re-exports
+# `quinn::crypto::rustls` only behind `#[cfg(test)]`.
 quinn = { version = "0.11", default-features = false, features = [
     "rustls-aws-lc-rs",
 ] }

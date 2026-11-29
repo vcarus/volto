@@ -105,6 +105,7 @@ use common::{
     windowless_transport,
 };
 use volto::datagram;
+use volto::quicapi;
 use volto::varint;
 
 // ---------------------------------------------------------------------------
@@ -159,10 +160,10 @@ fn harmless_settings() -> Vec<u8> {
 /// waited for the payload would never be reached, so one that arrives proves the
 /// frame was judged from its type and its declared length alone.
 async fn announce_frame(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     kind: u64,
     length: u64,
-) -> (quinn::SendStream, quinn::RecvStream) {
+) -> (quicapi::SendStream, quicapi::RecvStream) {
     let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
 
     let mut announcement = BytesMut::new();
@@ -180,7 +181,7 @@ async fn announce_frame(
 /// The negative half of most of these cases: what the peer observes is that
 /// nothing happened to it.
 #[track_caller]
-fn stays_open(connection: &quinn::Connection, within: Duration) -> impl Future<Output = ()> + '_ {
+fn stays_open(connection: &quicapi::Connection, within: Duration) -> impl Future<Output = ()> + '_ {
     let caller = Location::caller();
     async move {
         if let Ok(error) = tokio::time::timeout(within, connection.closed()).await {
@@ -321,7 +322,7 @@ async fn a_stalled_uni_stream_allowance_is_reclaimed() {
             })
             .expect("the stalled stream must be stopped, not broken");
         assert_eq!(
-            stopped.map(quinn::VarInt::into_inner),
+            stopped.map(quicapi::VarInt::into_inner),
             Some(H3_STREAM_CREATION_ERROR),
             "stream {index} of {PEER_UNI_STREAMS} is abandoned the way a single one is"
         );
@@ -332,7 +333,7 @@ async fn a_stalled_uni_stream_allowance_is_reclaimed() {
     // reset for its holder -- and the abandoned streams hand their credit
     // back: the allowance is usable again, not merely intact.
     for stream in &mut parked {
-        let _ = stream.reset(quinn::VarInt::from_u32(0));
+        let _ = stream.reset(quicapi::VarInt::from_u32(0));
     }
     let granted = tokio::time::timeout(TIMEOUT, connection.open_uni())
         .await
@@ -369,7 +370,7 @@ async fn a_unidirectional_stream_of_an_unknown_type_costs_one_stream() {
         .expect("the server must not read an unknown stream indefinitely")
         .expect("the stream must be stopped, not broken");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(H3_STREAM_CREATION_ERROR),
         "an unknown stream type is aborted, and the peer is told which code with"
     );
@@ -989,7 +990,7 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
         );
 
         for mut send in batch.held {
-            let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_CANCELLED as u32));
+            let _ = send.reset(quicapi::VarInt::from_u32(H3_REQUEST_CANCELLED as u32));
         }
     }
 
@@ -1025,7 +1026,7 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
             status_of_response(&response)
         );
         for mut send in batch.held {
-            let _ = send.reset(quinn::VarInt::from_u32(H3_REQUEST_CANCELLED as u32));
+            let _ = send.reset(quicapi::VarInt::from_u32(H3_REQUEST_CANCELLED as u32));
         }
         settle *= 2;
     }
@@ -1074,7 +1075,7 @@ async fn a_request_stream_flooded_with_grease_is_reset() {
         .expect("the server must refuse the flood, not skip frames for ever")
         .expect("the stream is stopped, not broken");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(H3_EXCESSIVE_LOAD),
         "a grease flood is excessive load"
     );
@@ -1083,7 +1084,7 @@ async fn a_request_stream_flooded_with_grease_is_reset() {
     // -- which is what the 431 path ends with -- would come back as `Ok(bytes)`
     // and fail here instead.
     match recv.read_to_end(4096).await {
-        Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => assert_eq!(
+        Err(quicapi::ReadToEndError::Read(quicapi::ReadError::Reset(code))) => assert_eq!(
             code.into_inner(),
             H3_EXCESSIVE_LOAD,
             "the response side is reset with the same code, not answered with a 431"
@@ -1567,7 +1568,7 @@ async fn the_shipped_write_deadline_ends_an_unread_refusal() {
         .expect("the server must not wait for a window that is not coming")
         .expect("the request stream must be reset, not broken");
     assert_eq!(
-        reset.map(quinn::VarInt::into_inner),
+        reset.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
         "an abandoned answer is a cancelled request"
     );

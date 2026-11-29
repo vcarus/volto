@@ -22,13 +22,14 @@ use common::{
     rustls_client, spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
 use rustls::pki_types::CertificateDer;
+use volto::quicapi;
 use volto::tls::EchKey;
 
 const PUBLIC_NAME: &str = "public.example";
 
 /// A quinn client on rustls with ECH enabled for `list`, X25519MLKEM768 first
 /// as Surge orders its groups.
-fn ech_endpoint(ca: &CertificateDer<'static>, list: &[u8]) -> quinn::Endpoint {
+fn ech_endpoint(ca: &CertificateDer<'static>, list: &[u8]) -> quicapi::Endpoint {
     ech_endpoint_on(ca, list, None)
 }
 
@@ -36,8 +37,8 @@ fn ech_endpoint(ca: &CertificateDer<'static>, list: &[u8]) -> quinn::Endpoint {
 fn ech_endpoint_on(
     ca: &CertificateDer<'static>,
     list: &[u8],
-    transport: Option<quinn::TransportConfig>,
-) -> quinn::Endpoint {
+    transport: Option<quicapi::TransportConfig>,
+) -> quicapi::Endpoint {
     use rustls::crypto::aws_lc_rs::kx_group;
 
     let groups = [
@@ -217,7 +218,7 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     .await
     .expect_err("an ECH extension the key does not open completes no handshake");
     assert!(
-        matches!(error, quinn::ConnectionError::TimedOut),
+        matches!(error, quicapi::ConnectionError::TimedOut),
         "the old list must get silence, not a reply: {error:?}"
     );
     let mut client =

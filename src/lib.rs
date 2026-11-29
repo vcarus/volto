@@ -19,6 +19,7 @@
 //! * [`hello`]: the ClientHello parser the gate, the TLS provider and the
 //!   tests share.
 //! * [`quic`]: the QUIC endpoint, transport parameters and the accept loop.
+//! * [`quicapi`]: the facade over quinn, and the only file that names it.
 //! * [`congestion`]: the default `bbr` controller, volto's own.
 //! * [`shutdown`]: the graceful-shutdown signal shared by endpoint and connections.
 //! * [`systemd`]: the service manager's notification protocol: readiness and
@@ -83,6 +84,7 @@ pub mod names;
 pub mod net;
 pub mod policy;
 pub mod quic;
+pub mod quicapi;
 pub mod shutdown;
 pub mod systemd;
 pub mod tls;

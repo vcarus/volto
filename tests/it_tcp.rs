@@ -24,6 +24,7 @@ use common::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use volto::h3api::{FieldValue, Method, Request, Status};
+use volto::quicapi;
 
 #[tokio::test]
 async fn tunnels_bytes_to_an_echo_target() {
@@ -467,7 +468,7 @@ async fn a_target_reset_stops_the_request_direction_with_h3_connect_error() {
         .expect("a failed target must stop the client's sending side")
         .expect("the stream must still be open to be stopped");
     assert_eq!(
-        code.map(quinn::VarInt::into_inner),
+        code.map(quicapi::VarInt::into_inner),
         Some(H3_CONNECT_ERROR),
         "the request direction must carry the target's failure, not a cancelled request"
     );
@@ -643,7 +644,7 @@ async fn a_client_stop_sending_cancels_the_request_direction_too() {
 
     // Abort reading the response direction. The code a client picks is its own
     // business; what is under test is the code the server answers with.
-    recv.stop(quinn::VarInt::from_u32(0))
+    recv.stop(quicapi::VarInt::from_u32(0))
         .expect("stop reading the response direction");
 
     // The echo comes back on a direction nobody is reading, which is where the
@@ -653,7 +654,7 @@ async fn a_client_stop_sending_cancels_the_request_direction_too() {
     // the write with the very stop code asserted below.
     match send.write_all(&frame(FRAME_DATA, b"echo me")).await {
         Ok(()) => {}
-        Err(quinn::WriteError::Stopped(code)) if code.into_inner() == H3_REQUEST_CANCELLED => {}
+        Err(quicapi::WriteError::Stopped(code)) if code.into_inner() == H3_REQUEST_CANCELLED => {}
         Err(error) => panic!("send payload: {error}"),
     }
 
@@ -662,7 +663,7 @@ async fn a_client_stop_sending_cancels_the_request_direction_too() {
         .expect("the server must cancel the request direction")
         .expect("stop code");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
         "both directions of a cancelled request must carry the same verdict"
     );
@@ -732,9 +733,9 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(2);
 /// The two halves of the raw request stream come back still open.
 #[track_caller]
 fn park_both_pumps(
-    connection: &quinn::Connection,
+    connection: &quicapi::Connection,
     target: SocketAddr,
-) -> impl Future<Output = (quinn::SendStream, quinn::RecvStream)> + '_ {
+) -> impl Future<Output = (quicapi::SendStream, quicapi::RecvStream)> + '_ {
     let caller = Location::caller();
     let request = connect_headers_frame(&target.to_string());
 
@@ -798,7 +799,7 @@ async fn a_client_abort_closes_a_target_that_stopped_reading() {
     // Abort reading the response direction: the other pump meets this inside
     // `send_data_in_place` and raises the teardown the write pump has to act
     // on.
-    recv.stop(quinn::VarInt::from_u32(0))
+    recv.stop(quicapi::VarInt::from_u32(0))
         .expect("stop reading the response direction");
 
     let end = tokio::time::timeout(CLOSE_WITHIN, ended.recv())
@@ -835,7 +836,7 @@ async fn a_client_reset_closes_a_target_that_stopped_reading() {
     // the response would let `send_data_in_place` make progress and hand the
     // other pump a chance to notice something, which is the case already
     // covered above.
-    send.reset(quinn::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a valid code"))
+    send.reset(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a valid code"))
         .expect("reset the request direction");
 
     let end = tokio::time::timeout(CLOSE_WITHIN, ended.recv())
@@ -1035,7 +1036,7 @@ async fn a_half_closed_tunnel_whose_client_stops_reading_is_cut() {
 
     let server = TestServer::start_with_udp_timeout(1).await;
     let (target, mut ended) = spawn_quiet_burst_target(BURST).await;
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(CHUNKLESS_WINDOW.into());
     let mut client = H3Client::connect_with_transport(&server, transport).await;
 
@@ -1291,7 +1292,7 @@ async fn a_target_that_stops_reading_after_its_own_eof_is_cut() {
         .expect("a half-closed tunnel whose target stopped reading must be cut")
         .expect("stop code");
     assert_eq!(
-        stopped.map(quinn::VarInt::into_inner),
+        stopped.map(quicapi::VarInt::into_inner),
         Some(H3_CONNECT_ERROR),
         "a target that stopped taking bytes is a failure of the target connection"
     );
@@ -1386,7 +1387,7 @@ async fn a_200_that_fails_aborts_the_target_connection() {
         .expect("send the CONNECT request");
     // The code is the client's own business; what is under test is what the
     // server does with the target once its 200 has nowhere to go.
-    recv.stop(quinn::VarInt::from_u32(0))
+    recv.stop(quicapi::VarInt::from_u32(0))
         .expect("abort reading the response direction");
 
     let end = tokio::time::timeout(TIMEOUT, ended.recv())

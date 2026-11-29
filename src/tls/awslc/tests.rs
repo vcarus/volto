@@ -20,7 +20,6 @@ use std::time::Duration;
 use aws_lc_rs::encoding::AsDer as _;
 use aws_lc_sys as sys;
 use bytes::BytesMut;
-use quinn_proto::crypto::Session as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{EchConfig, EchGreaseConfig, EchMode};
 use rustls::crypto::aws_lc_rs::{self as provider, hpke, kx_group};
@@ -37,6 +36,8 @@ use super::{
     ServerConfig, Session, Version, keys,
 };
 use crate::hello::{self, EXT_ECH};
+use crate::quicapi;
+use crate::quicapi::crypto::Session as _;
 use crate::varint::peek_varint;
 
 /// A certificate for `localhost` and its key, as DER.
@@ -1624,7 +1625,7 @@ fn a_failed_ex_data_index_is_an_error_and_not_an_abort() {
 }
 
 /// One client Initial, decrypted: the CRYPTO ranges it carried.
-fn crypto_ranges(datagram: &[u8], dcid_keys: &quinn_proto::crypto::Keys) -> Vec<(u64, Vec<u8>)> {
+fn crypto_ranges(datagram: &[u8], dcid_keys: &quicapi::crypto::Keys) -> Vec<(u64, Vec<u8>)> {
     let mut packet = datagram.to_vec();
     let mut at = 5;
     let dcid_len = usize::from(packet[at]);
@@ -1686,9 +1687,9 @@ async fn first_flight(
         .expect("bind");
     let addr = sink.local_addr().expect("addr");
     let mut endpoint =
-        quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic"),
+        quicapi::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client endpoint");
+    endpoint.set_default_client_config(quicapi::ClientConfig::new(Arc::new(
+        quicapi::crypto::QuicClientConfig::try_from(crypto).expect("quic"),
     )));
     let connecting = endpoint.connect(addr, "localhost").expect("connect");
     let mut buf = vec![0u8; 65536];

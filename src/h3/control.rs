@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use tracing::debug;
 
+use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, peek_varint, varint_len_of_first};
 
 use super::connection::{
@@ -38,7 +39,7 @@ use super::varint;
 ///
 /// It is also the code §6.2 recommends for aborting an unknown stream type,
 /// three arms below.
-pub(super) async fn serve_stream(handle: Handle, mut recv: quinn::RecvStream) {
+pub(super) async fn serve_stream(handle: Handle, mut recv: quicapi::RecvStream) {
     let typed = tokio::time::timeout(handle.idle, read_stream_type(&mut recv)).await;
 
     let stream_type = match typed {
@@ -107,7 +108,7 @@ pub(super) async fn serve_stream(handle: Handle, mut recv: quinn::RecvStream) {
 }
 
 /// Reads the peer's control stream until the connection ends.
-async fn serve_control(handle: &Handle, recv: quinn::RecvStream) {
+async fn serve_control(handle: &Handle, recv: quicapi::RecvStream) {
     // Not the connection's budget; [`BufferBudget::unshared`] says why.
     let mut frames = FrameReader::on_server_control(recv, BufferBudget::unshared());
     let mut control = Control::default();
@@ -180,7 +181,7 @@ async fn serve_control(handle: &Handle, recv: quinn::RecvStream) {
 /// CONNECTION_CLOSE.
 pub(super) fn critical_stream_closed(
     detail: impl Into<Cow<'static, str>>,
-    close_reason: Option<&quinn::ConnectionError>,
+    close_reason: Option<&quicapi::ConnectionError>,
 ) -> Option<Violation> {
     if close_reason.is_some() {
         return None;
@@ -413,7 +414,7 @@ impl QpackProgress {
 /// RFC 9204 §4.2 also makes the *peer* closing one of these streams a
 /// connection error; [`critical_stream_closed`] reports it, under the same
 /// rules as for the control stream.
-async fn serve_qpack(handle: &Handle, mut recv: quinn::RecvStream, kind: QpackStream) {
+async fn serve_qpack(handle: &Handle, mut recv: quicapi::RecvStream, kind: QpackStream) {
     if handle.shared.opened_before(kind.once()) {
         handle.fail(duplicate("a second QPACK stream of the same kind"));
         return;
@@ -528,21 +529,21 @@ fn qpack_instruction(kind: QpackStream, first: u8) -> Result<bool, Violation> {
 ///
 /// `Ok(None)` means the stream ended before the type was complete, which
 /// RFC 9114 §6.2 requires a receiver to tolerate.
-async fn read_stream_type(recv: &mut quinn::RecvStream) -> Result<Option<u64>, StreamError> {
+async fn read_stream_type(recv: &mut quicapi::RecvStream) -> Result<Option<u64>, StreamError> {
     let mut buf = [0u8; VARINT_MAX_LEN];
 
     match recv.read_exact(&mut buf[..1]).await {
         Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(_)) => return Ok(None),
-        Err(quinn::ReadExactError::ReadError(error)) => return Err(error.into()),
+        Err(quicapi::ReadExactError::FinishedEarly(_)) => return Ok(None),
+        Err(quicapi::ReadExactError::ReadError(error)) => return Err(error.into()),
     }
 
     let length = varint_len_of_first(buf[0]);
     if length > 1 {
         match recv.read_exact(&mut buf[1..length]).await {
             Ok(()) => {}
-            Err(quinn::ReadExactError::FinishedEarly(_)) => return Ok(None),
-            Err(quinn::ReadExactError::ReadError(error)) => return Err(error.into()),
+            Err(quicapi::ReadExactError::FinishedEarly(_)) => return Ok(None),
+            Err(quicapi::ReadExactError::ReadError(error)) => return Err(error.into()),
         }
     }
 
@@ -999,12 +1000,9 @@ mod tests {
         }
 
         for closed in [
-            quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                error_code: quinn::VarInt::from_u32(0),
-                reason: Bytes::new(),
-            }),
-            quinn::ConnectionError::TimedOut,
-            quinn::ConnectionError::LocallyClosed,
+            quicapi::application_closed(0, Bytes::new()),
+            quicapi::ConnectionError::TimedOut,
+            quicapi::ConnectionError::LocallyClosed,
         ] {
             for ending in endings {
                 assert!(
@@ -1025,8 +1023,7 @@ mod tests {
     /// that did not charge the budget would reach the end in its first poll.
     #[tokio::test]
     async fn one_poll_of_a_qpack_stream_stops_at_the_budget() {
-        let (client, server) =
-            crate::quic::tests::loopback_pair(quinn::TransportConfig::default()).await;
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
         let mut send = client.open_uni().await.expect("open the stream");
         // Above the barrier stream's default of 0, so quinn sends every byte
         // of this stream before the barrier's byte.

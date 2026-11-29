@@ -47,6 +47,7 @@ use volto::datagram;
 use volto::h3api::{FieldValue, Method, Request, Status};
 use volto::quic::ReloadHandle;
 use volto::quic::{Server, Stopped};
+use volto::quicapi;
 use volto::shutdown::Trigger;
 
 /// Upper bound for anything that should complete promptly on loopback.
@@ -442,7 +443,15 @@ pub fn bulk_alpn() -> Vec<String> {
 /// or a server that is quinn's and not volto's, builds it here. TLS 1.3, the
 /// `h3` ALPN and a loopback port are what `volto::tls` and `volto::quic`
 /// would have produced.
-pub fn h3_server_endpoint() -> (quinn::Endpoint, CertificateDer<'static>) {
+pub fn h3_server_endpoint() -> (quicapi::Endpoint, CertificateDer<'static>) {
+    server_endpoint(&["h3"], quicapi::TransportConfig::default())
+}
+
+/// [`h3_server_endpoint`] offering `alpn` and running on `transport`.
+pub fn server_endpoint(
+    alpn: &[&str],
+    transport: quicapi::TransportConfig,
+) -> (quicapi::Endpoint, CertificateDer<'static>) {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("generate a self-signed certificate");
     let certificate = issued.cert.der().clone();
@@ -455,12 +464,13 @@ pub fn h3_server_endpoint() -> (quinn::Endpoint, CertificateDer<'static>) {
         .with_no_client_auth()
         .with_single_cert(vec![certificate.clone()], key)
         .expect("a usable certificate and key");
-    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    crypto.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
 
-    let config = quinn::ServerConfig::with_crypto(Arc::new(
+    let mut config = quicapi::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic tls"),
     ));
-    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().expect("bind address"))
+    config.transport_config(Arc::new(transport));
+    let endpoint = quicapi::Endpoint::server(config, "127.0.0.1:0".parse().expect("bind address"))
         .expect("bind the server endpoint");
 
     (endpoint, certificate)
@@ -475,7 +485,7 @@ pub fn h3_server_endpoint() -> (quinn::Endpoint, CertificateDer<'static>) {
 /// never asked for anything: nothing here starts a TLS session. The packets
 /// are built by rustls and opened by the server's own code
 /// (`tls::awslc::keys`).
-pub fn nameless_crypto() -> Arc<dyn quinn::crypto::ServerConfig> {
+pub fn nameless_crypto() -> Arc<dyn quicapi::crypto::ServerConfig> {
     /// A resolver with nothing to present.
     #[derive(Debug)]
     struct NoIdentity;
@@ -705,7 +715,7 @@ pub async fn udp_relay(
 }
 
 /// A QUIC client endpoint that trusts `ca` and offers `alpn`.
-pub fn client_endpoint(ca: &CertificateDer<'static>, alpn: &[&str]) -> quinn::Endpoint {
+pub fn client_endpoint(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::Endpoint {
     client_endpoint_with(ca, alpn, None)
 }
 
@@ -717,8 +727,8 @@ pub fn client_endpoint(ca: &CertificateDer<'static>, alpn: &[&str]) -> quinn::En
 pub fn client_endpoint_with_transport(
     ca: &CertificateDer<'static>,
     alpn: &[&str],
-    transport: quinn::TransportConfig,
-) -> quinn::Endpoint {
+    transport: quicapi::TransportConfig,
+) -> quicapi::Endpoint {
     client_endpoint_with(ca, alpn, Some(transport))
 }
 
@@ -734,8 +744,8 @@ pub fn client_endpoint_with_transport(
 /// The keep-alive is what makes such a test about the application's deadline:
 /// with it, the transport's own idle timeout can never be the thing that ends
 /// anything.
-pub fn windowless_transport() -> quinn::TransportConfig {
-    let mut transport = quinn::TransportConfig::default();
+pub fn windowless_transport() -> quicapi::TransportConfig {
+    let mut transport = quicapi::TransportConfig::default();
     transport.receive_window(24u32.into());
     transport.stream_receive_window(24u32.into());
     transport.keep_alive_interval(Some(Duration::from_millis(100)));
@@ -745,8 +755,8 @@ pub fn windowless_transport() -> quinn::TransportConfig {
 fn client_endpoint_with(
     ca: &CertificateDer<'static>,
     alpn: &[&str],
-    transport: Option<quinn::TransportConfig>,
-) -> quinn::Endpoint {
+    transport: Option<quicapi::TransportConfig>,
+) -> quicapi::Endpoint {
     endpoint_from(
         rustls_client(&Offer::Plain, None, roots_of(ca), alpn),
         transport,
@@ -823,8 +833,8 @@ pub fn rustls_client(
 /// given and quinn's defaults otherwise.
 pub fn endpoint_from(
     crypto: rustls::ClientConfig,
-    transport: Option<quinn::TransportConfig>,
-) -> quinn::Endpoint {
+    transport: Option<quicapi::TransportConfig>,
+) -> quicapi::Endpoint {
     let mut client_config = quinn::ClientConfig::new(Arc::new(
         QuicClientConfig::try_from(crypto).expect("quic tls"),
     ));
@@ -833,13 +843,24 @@ pub fn endpoint_from(
     }
 
     let mut endpoint =
-        quinn::Endpoint::client("127.0.0.1:0".parse().expect("bind address")).expect("client");
+        quicapi::Endpoint::client("127.0.0.1:0".parse().expect("bind address")).expect("client");
     endpoint.set_default_client_config(client_config);
     endpoint
 }
 
+/// The ALPN identifier the handshake of `connection` agreed on, from the
+/// handshake data of quinn's rustls provider.
+pub fn negotiated_alpn(connection: &quicapi::Connection) -> Option<Vec<u8>> {
+    connection
+        .handshake_data()
+        .expect("handshake data")
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .expect("rustls handshake data")
+        .protocol
+}
+
 /// Opens a raw QUIC connection to the server, without HTTP/3 on top.
-pub async fn connect_quic(server: &TestServer) -> (quinn::Endpoint, quinn::Connection) {
+pub async fn connect_quic(server: &TestServer) -> (quicapi::Endpoint, quicapi::Connection) {
     let endpoint = client_endpoint(&server.ca, &["h3"]);
     let connection = finish_connect(&endpoint, server.addr)
         .await
@@ -857,9 +878,9 @@ pub async fn connect_quic(server: &TestServer) -> (quinn::Endpoint, quinn::Conne
 /// what panics.
 #[track_caller]
 pub fn finish_connect(
-    endpoint: &quinn::Endpoint,
+    endpoint: &quicapi::Endpoint,
     addr: SocketAddr,
-) -> impl Future<Output = Result<quinn::Connection, quinn::ConnectionError>> + '_ {
+) -> impl Future<Output = Result<quicapi::Connection, quicapi::ConnectionError>> + '_ {
     finish_connect_as(endpoint, addr, "localhost")
 }
 
@@ -870,10 +891,10 @@ pub fn finish_connect(
 /// both at once — which is what makes it the way to drive the SNI gate.
 #[track_caller]
 pub fn finish_connect_as<'a>(
-    endpoint: &'a quinn::Endpoint,
+    endpoint: &'a quicapi::Endpoint,
     addr: SocketAddr,
     server_name: &'a str,
-) -> impl Future<Output = Result<quinn::Connection, quinn::ConnectionError>> + 'a {
+) -> impl Future<Output = Result<quicapi::Connection, quicapi::ConnectionError>> + 'a {
     let caller = Location::caller();
     async move {
         let connecting = endpoint
@@ -897,13 +918,13 @@ pub fn finish_connect_as<'a>(
 #[track_caller]
 pub fn silent_peer(
     server: &TestServer,
-) -> impl Future<Output = (quinn::Endpoint, quinn::Connection)> + use<> {
+) -> impl Future<Output = (quicapi::Endpoint, quicapi::Connection)> + use<> {
     let caller = Location::caller();
     let ca = server.ca.clone();
     let addr = server.addr;
 
     async move {
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quicapi::TransportConfig::default();
         transport.keep_alive_interval(Some(Duration::from_millis(100)));
 
         let endpoint = client_endpoint_with_transport(&ca, &["h3"], transport);
@@ -1207,7 +1228,7 @@ pub async fn udp_session(
 /// Takes the connection rather than an [`H3Client`] because the raw-stream
 /// tests have no client to take it from.
 #[track_caller]
-pub fn send_udp_payload(quic: &quinn::Connection, quarter_stream_id: u64, payload: &[u8]) {
+pub fn send_udp_payload(quic: &quicapi::Connection, quarter_stream_id: u64, payload: &[u8]) {
     let caller = Location::caller();
     quic.send_datagram(datagram::encode_udp_payload(quarter_stream_id, payload))
         .unwrap_or_else(|error| panic!("the datagram sent at {caller} was not queued: {error}"));
@@ -1257,13 +1278,13 @@ pub async fn udp_round_trip_at(
 /// target, whatever else it may be. Which session it belongs to is left to the
 /// caller, for the tests that interleave several.
 #[track_caller]
-pub fn recv_datagram(quic: &quinn::Connection) -> impl Future<Output = datagram::Datagram> + '_ {
+pub fn recv_datagram(quic: &quicapi::Connection) -> impl Future<Output = datagram::Datagram> + '_ {
     read_datagram(quic, Location::caller())
 }
 
 /// The body behind both, with `caller` already captured.
 pub async fn read_datagram(
-    quic: &quinn::Connection,
+    quic: &quicapi::Connection,
     caller: &'static Location<'static>,
 ) -> datagram::Datagram {
     let raw = tokio::time::timeout(TIMEOUT, quic.read_datagram())
@@ -1981,8 +2002,8 @@ pub const CLIENT_IDLE: Duration = Duration::from_secs(2);
 /// Client transport parameters that give up on a silent server after
 /// [`CLIENT_IDLE`]. Keep-alives are off, or the client would keep alive a
 /// connection the server never opened.
-pub fn impatient_transport() -> quinn::TransportConfig {
-    let mut transport = quinn::TransportConfig::default();
+pub fn impatient_transport() -> quicapi::TransportConfig {
+    let mut transport = quicapi::TransportConfig::default();
     transport.max_idle_timeout(Some(CLIENT_IDLE.try_into().expect("a legal idle timeout")));
     transport.keep_alive_interval(None);
     transport
@@ -1993,7 +2014,7 @@ pub fn impatient_transport() -> quinn::TransportConfig {
 #[track_caller]
 pub fn windowless_connection(
     server: &TestServer,
-) -> impl Future<Output = (quinn::Endpoint, quinn::Connection)> + '_ {
+) -> impl Future<Output = (quicapi::Endpoint, quicapi::Connection)> + '_ {
     windowless_connection_at(server, Location::caller())
 }
 
@@ -2001,7 +2022,7 @@ pub fn windowless_connection(
 pub async fn windowless_connection_at(
     server: &TestServer,
     caller: &'static Location<'static>,
-) -> (quinn::Endpoint, quinn::Connection) {
+) -> (quicapi::Endpoint, quicapi::Connection) {
     let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], windowless_transport());
     let connection = finish_connect(&endpoint, server.addr)
         .await
