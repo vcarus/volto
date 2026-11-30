@@ -309,10 +309,11 @@ jobs:
     # Linux only: this is about the protocol on the wire, not about the host, and
     # the platform matrix is already covered by the `test` job above.
     #
-    # The name stays as it is although sing-box and curl are clients too: branch
+    # The name lists no client, so adding one does not change it. Branch
     # protection names this string as a required check, and a job under any
-    # other name would never report under it, so the check would wait forever.
-    name: interop (masque-go + aioquic)
+    # other name would never report under it, so the check would wait forever:
+    # a rename here is made together with the same change in branch protection.
+    name: interop
     runs-on: ubuntu-latest
     # A cold build of sing-box took 91 s on an 8-core dev host with the modules
     # already downloaded. The runner has 4 cores and starts with no module
