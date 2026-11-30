@@ -265,8 +265,9 @@ impl Config {
 ///
 /// `shown` is whether the filter enables WARN at the target the caller's own
 /// warning lines carry. The caller asks, because `tracing::enabled!` judges
-/// the target of the place it is written. The filter is the one installed at
-/// startup, on a reload as well, because the subscriber is built once. The
+/// the target of the place it is written. On a reload the filter is the one in
+/// force before the reload, because the binary applies a reloaded `log.level`
+/// only after the reload has returned. The
 /// warnings say such things as "authentication is DISABLED", and an accepted
 /// filter such as `log.level = "error"` hides WARN, so without this copy a
 /// file that opens the proxy would leave no line anywhere.

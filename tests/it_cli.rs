@@ -1679,8 +1679,9 @@ fn a_filter_that_hides_warnings_does_not_hide_the_configuration_warnings() {
 /// A reload's configuration warnings reach stderr as well when the filter in
 /// force hides WARN at the target the reload logs from.
 ///
-/// The subscriber is built once at startup, so the filter in force is the one
-/// the server started with, whatever the reloaded file says. A reload that
+/// The filter in force is the one before the reload: a reloaded `log.level`
+/// is applied only after the reload's own lines are written, and this file
+/// keeps the level anyway. A reload that
 /// empties `[auth] users` makes the server an open proxy, and under
 /// `log.level = "error"` its warning would otherwise be written nowhere.
 /// `warn,volto::quic=error` shows WARN at startup and hides it at the reload's
@@ -1773,4 +1774,115 @@ fn a_filter_that_hides_warnings_does_not_hide_a_reloads_configuration_warnings()
             lines.join("\n")
         );
     }
+}
+
+/// Rewrites the configuration [`Serving::spawn`] wrote into `dir`, with
+/// `listen` and `[log] level` given.
+fn rewrite_serving_config(dir: &Path, listen: &str, level: &str) {
+    write_private(
+        &dir.join("config.toml"),
+        &loadable_config_text(
+            &dir.join("cert.pem"),
+            &dir.join("key.pem"),
+            listen,
+            SECRET,
+            &format!("[log]\nlevel = \"{level}\"\n"),
+        ),
+    );
+}
+
+/// A reload applies a changed `log.level` to the server that is running.
+///
+/// The server starts at `info`, and a reload lowers it to `warn`. The next
+/// reload shows that the new filter is in force: its INFO line `received
+/// SIGHUP` is not written, while the WARN its changed `server.listen` draws is.
+/// A reload back to `info` writes the INFO line that reports the change.
+#[test]
+fn a_reload_applies_a_changed_log_level() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "reload-level", &[]);
+    let mut serving = Serving::start(&dir, "[log]\nlevel = \"info\"\n", &[]);
+    serving.wait_for("accepting QUIC connections");
+    let pid = Pid::from_child(&serving.child.0);
+    let bound = serving.addr.to_string();
+
+    rewrite_serving_config(&dir, &bound, "warn");
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("configuration reloaded");
+
+    let mark = serving.seen.len();
+    rewrite_serving_config(&dir, "127.0.0.1:1", "warn");
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("server.listen changed");
+    let since = &serving.seen[mark..];
+    assert!(
+        !since.iter().any(|line| line.contains("received SIGHUP")),
+        "the reload to warn hides INFO lines from then on:\n{}",
+        since.join("\n")
+    );
+
+    rewrite_serving_config(&dir, &bound, "info");
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("log_id=\"retzfd0c\"");
+    let line = serving.seen.last().expect("the line just read");
+    assert!(
+        line.contains(" INFO ") && line.contains("previous=warn level=info"),
+        "the change back to info is reported with both levels: {line}"
+    );
+
+    let (status, lines, stderr) = serving.stop();
+    assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
+}
+
+/// A `RUST_LOG` that chose the filter at startup keeps it across a reload that
+/// changes `log.level`, and the change is reported once.
+///
+/// The first reload writes the WARN, and a second reload of the same file does
+/// not repeat it. A third reload is sent only so that its INFO line `received
+/// SIGHUP`, written after the second reload has applied its level, marks the
+/// end of what the second one wrote. That line is also what shows that INFO
+/// lines are still written under `RUST_LOG=info` after the file asked for
+/// `warn`.
+#[test]
+fn a_rust_log_keeps_its_filter_when_a_reload_changes_the_level() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "reload-level-rust-log", &[]);
+    let mut serving = Serving::start(
+        &dir,
+        "[log]\nlevel = \"info\"\n",
+        &[("RUST_LOG", std::ffi::OsStr::new("info"))],
+    );
+    serving.wait_for("accepting QUIC connections");
+    let pid = Pid::from_child(&serving.child.0);
+
+    rewrite_serving_config(&dir, &serving.addr.to_string(), "warn");
+    for _ in 0..2 {
+        kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+        serving.wait_for("configuration reloaded");
+    }
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("received SIGHUP");
+
+    let warnings: Vec<&String> = serving
+        .seen
+        .iter()
+        .filter(|line| line.contains("log_id=\"7xbev1yj\""))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one warning for one change:\n{}",
+        serving.seen.join("\n")
+    );
+    assert!(
+        warnings[0].contains(" WARN ")
+            && warnings[0].contains("previous=info configured=warn rust_log=info"),
+        "the warning names the file's levels and RUST_LOG: {}",
+        warnings[0]
+    );
+
+    let (status, lines, stderr) = serving.stop();
+    assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
 }

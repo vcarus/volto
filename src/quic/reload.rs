@@ -145,14 +145,6 @@ pub struct ReloadHandle {
     /// The other two, which are startup-only for the same reason; see
     /// [`RequestedBuffers`].
     pub(super) requested_buffers: RequestedBuffers,
-    /// The `[log].level` the tracing subscriber was built with.
-    ///
-    /// The subscriber is installed once, before the server binds, and nothing
-    /// rebuilds it: a reload can swap the live [`Config`] but not the filter
-    /// every line is judged by. Kept from bind so a reload can compare the file
-    /// against the value actually in force and say that a restart is needed;
-    /// see [`ReloadHandle::reload`].
-    pub(super) startup_log_level: String,
 }
 
 impl ReloadHandle {
@@ -292,24 +284,11 @@ impl ReloadHandle {
             );
         }
 
-        // The subscriber that applies `log.level` is installed once, before the
-        // server binds, and nothing rebuilds it. A reload stores the new value in
-        // the live configuration, where nothing reads it, so without this line a
-        // `SIGHUP` that raised verbosity looks exactly like one that did. The
-        // strings are compared, not parsed filters: any textual change is one
-        // the operator should hear about.
-        if config.log.level != self.startup_log_level {
-            warn!(
-                log_id = "w8t2n5kr",
-                startup = %self.startup_log_level,
-                configured = %config.log.level,
-                "log.level changed, but the tracing subscriber is built once at \
-                 startup and a reload cannot change it; the server keeps the level \
-                 it started with. Restart to apply it. RUST_LOG, if set, overrides \
-                 log.level."
-            );
-        }
-
+        // `log.level` is not this library's to apply: the subscriber belongs to
+        // the binary, which replaces its filter once `reload` has returned. So
+        // the filter these lines and the check below are judged by is the one
+        // in force before this reload. Both orders reach the operator, through
+        // the log or through stderr.
         for warning in &warnings {
             warn!(log_id = "bg9ux69o", "{warning}");
         }

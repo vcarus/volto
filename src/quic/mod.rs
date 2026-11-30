@@ -188,13 +188,6 @@ pub struct Server {
     /// whole value in, so the second reload naming a new address would find
     /// the first one's already there and say nothing.
     listen: SocketAddr,
-    /// The `[log].level` the tracing subscriber was built with.
-    ///
-    /// Kept from bind for the same reason `listen` is: a reload swaps the whole
-    /// live configuration in, so a comparison against it would find the
-    /// reloaded value already there and say nothing. The subscriber itself is
-    /// installed once, in `main`, before this type exists; see [`ReloadHandle`].
-    startup_log_level: String,
     /// The ECH keys the server was bound with, for the startup line. A reload
     /// reports its own in the reload line.
     ech: Option<Arc<crate::tls::EchKeySet>>,
@@ -272,7 +265,6 @@ impl Server {
                 send: config.limits.socket_send_buffer,
             },
             listen: config.server.listen,
-            startup_log_level: config.log.level.clone(),
             ech,
             live: Arc::new(RwLock::new(live)),
             roster: Roster::new(),
@@ -312,7 +304,6 @@ impl Server {
             swap: self.swap.clone(),
             requested_buffers: self.requested_buffers,
             listen: self.listen,
-            startup_log_level: self.startup_log_level.clone(),
         }
     }
 

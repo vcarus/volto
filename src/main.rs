@@ -14,6 +14,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use tracing::{Event, Level, Subscriber, error, info, warn};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
@@ -173,9 +174,8 @@ fn start() -> Result<()> {
         // that stops the start is a start failure all the same. It is judged
         // by the function startup installs the filter with, so the refusal is
         // the one startup prints.
-        let (_, ignored) =
-            chosen_filter(std::env::var_os("RUST_LOG").as_deref(), &config.log.level)?;
-        report_config_check(&path, &config, ignored.as_deref());
+        let chosen = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), &config.log.level)?;
+        report_config_check(&path, &config, chosen.ignored.as_deref());
         return Ok(());
     }
 
@@ -514,6 +514,9 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
     #[cfg(unix)]
     let signals = Signals::create();
 
+    #[cfg(unix)]
+    let log_filter = init_tracing(&config.log.level)?;
+    #[cfg(not(unix))]
     init_tracing(&config.log.level)?;
 
     // Only now that a subscriber exists: settings that are legal but risky
@@ -544,6 +547,7 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
             signals.hangup,
             server.reload_handle(),
             path.clone(),
+            log_filter,
         ));
     }
     #[cfg(not(unix))]
@@ -656,11 +660,17 @@ impl Signals {
 ///
 /// The reload runs on the blocking pool: it reads and parses files, and on a
 /// one-worker runtime an inline parse would stop every packet and timer.
+///
+/// `log.level` is applied here, after a reload that succeeded and only then,
+/// because the subscriber is this binary's and the library does not know it;
+/// see [`LogFilter::apply`]. A reload that failed leaves the filter as it was,
+/// as it leaves the rest of the running configuration.
 #[cfg(unix)]
 async fn watch_for_reload(
     hangup: std::io::Result<tokio::signal::unix::Signal>,
     handle: volto::quic::ReloadHandle,
     path: PathBuf,
+    mut log_filter: LogFilter,
 ) {
     let mut hangup = match hangup {
         Ok(stream) => stream,
@@ -686,7 +696,7 @@ async fn watch_for_reload(
         let result = tokio::task::spawn_blocking(move || reload.reload(&reloading)).await;
 
         match result {
-            Ok(Ok(_)) => {}
+            Ok(Ok(config)) => log_filter.apply(&config.log.level),
             // `{error:#}` prints the whole anyhow chain, which is where the
             // specific offending field ends up.
             Ok(Err(error)) => error!(
@@ -789,9 +799,10 @@ async fn first_termination(
 
 /// Installs the tracing subscriber.
 ///
-/// `RUST_LOG` wins over `log.level` so verbosity can be raised without touching
-/// the config file. A `RUST_LOG` value that does not parse, or that parses and
-/// is [`FilterRefusal::NotALevel`], is not silently treated as absent: the
+/// `RUST_LOG` wins over `log.level`, here and for the life of the process, so
+/// a unit can fix the filter without touching the config file. A `RUST_LOG`
+/// value that does not parse, or that parses and is
+/// [`FilterRefusal::NotALevel`], is not silently treated as absent: the
 /// subscriber is installed on `log.level` and the reason is reported
 /// immediately after, so the operator can see that the variable did not do what
 /// they meant. A value that would turn this server's own lines off
@@ -800,8 +811,13 @@ async fn first_termination(
 ///
 /// Under systemd each line additionally carries a syslog priority prefix; see
 /// [`JournalPriority`]. In a terminal the output is unchanged.
-fn init_tracing(level: &str) -> Result<()> {
-    let (filter, invalid_rust_log) = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), level)?;
+///
+/// The filter is installed so that it can be replaced, and the means to
+/// replace it is returned for [`watch_for_reload`], which applies a reloaded
+/// `log.level` with it. A `RUST_LOG` that chose the filter here keeps it for
+/// the life of the process.
+fn init_tracing(level: &str) -> Result<LogFilter> {
+    let chosen = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), level)?;
 
     // A log line that cannot be written is dropped and nothing is said about
     // it. tracing-subscriber's default reports the failed write with
@@ -811,11 +827,14 @@ fn init_tracing(level: &str) -> Result<()> {
     // process at its next line, and the signal watcher would end before it
     // fires the shutdown trigger, which leaves a server that ignores `SIGTERM`.
     let builder = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .with_env_filter(chosen.filter)
         .log_internal_errors(false);
 
-    if logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref()) {
-        builder
+    // `with_filter_reloading` comes last in each branch, because the handle's
+    // type names the whole subscriber, the event format included. The closure
+    // is what lets one type leave this function from both.
+    let replace: ReplaceFilter = if logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref()) {
+        let builder = builder
             // The journal stores whatever bytes arrive, and the default ANSI
             // detection only consults NO_COLOR. Without this, colour escapes
             // end up inside journald and the forwarded syslog files.
@@ -823,14 +842,20 @@ fn init_tracing(level: &str) -> Result<()> {
             .event_format(JournalPriority(
                 tracing_subscriber::fmt::format::Format::default(),
             ))
-            .init();
-    } else {
+            .with_filter_reloading();
+        let handle = builder.reload_handle();
         builder.init();
-    }
+        Box::new(move |filter| handle.reload(filter))
+    } else {
+        let builder = builder.with_filter_reloading();
+        let handle = builder.reload_handle();
+        builder.init();
+        Box::new(move |filter| handle.reload(filter))
+    };
 
     // After `init`, or the line goes nowhere. `log.level` has already been
     // validated by `Config::validate`, so `level` is the level in force.
-    if let Some(error) = invalid_rust_log {
+    if let Some(error) = chosen.ignored {
         warn!(
             log_id = "c3n8kq2w",
             %error,
@@ -840,31 +865,161 @@ fn init_tracing(level: &str) -> Result<()> {
         );
     }
 
-    Ok(())
+    Ok(LogFilter::new(replace, chosen.rust_log, level))
+}
+
+/// Replaces the filter of the subscriber [`init_tracing`] installed.
+///
+/// tracing-subscriber's `reload::Handle::reload` behind a closure, because the
+/// handle's type differs between the journal format and the terminal format.
+/// The replacement rebuilds the interest cache of every call site, so a line
+/// the new filter enables is written from the next event on.
+type ReplaceFilter =
+    Box<dyn Fn(EnvFilter) -> Result<(), tracing_subscriber::reload::Error> + Send + Sync>;
+
+/// What a reload needs to apply `log.level` to the installed subscriber.
+///
+/// Made by [`init_tracing`] and owned by [`watch_for_reload`], which is the
+/// only code that replaces the filter. The filter decides which lines are
+/// written, and whether a configuration warning is also copied to stderr;
+/// nothing that serves a connection reads it (D131).
+#[cfg(unix)]
+struct LogFilter {
+    /// Replaces the installed filter.
+    replace: ReplaceFilter,
+    /// The `RUST_LOG` text that chose the filter at startup, or `None` when
+    /// `log.level` chose it. Fixed for the life of the process, as the
+    /// environment is.
+    rust_log: Option<String>,
+    /// `log.level` as the file last gave it, normalised. When `rust_log` is
+    /// `None` this is the text of the filter in force. When it is set, this is
+    /// the value a change is judged against, so that a changed level is
+    /// reported once and not at every reload.
+    level: String,
+}
+
+#[cfg(unix)]
+impl LogFilter {
+    fn new(replace: ReplaceFilter, rust_log: Option<String>, level: &str) -> Self {
+        Self {
+            replace,
+            rust_log,
+            level: volto::config::normalise_filter(level),
+        }
+    }
+
+    /// Applies the `log.level` of a reload that succeeded.
+    ///
+    /// The normalised text is compared, because it is the text the filter is
+    /// built from. When it has not changed nothing happens and nothing is
+    /// written. When `log.level` chose the filter at startup, the filter is
+    /// rebuilt from the new value as [`chosen_filter`] builds it, replaced, and
+    /// the change is reported after the replacement, so the line is judged by
+    /// the new filter. When `RUST_LOG` chose it, the filter stays, as it did at
+    /// startup, and the change is reported once as a warning.
+    ///
+    /// The value has passed `Config::validate`, so the filter is not expected
+    /// to fail to build. If it fails, or the replacement does, the filter in
+    /// force stays and the level kept here does too, so the next reload tries
+    /// again.
+    fn apply(&mut self, level: &str) {
+        let level = volto::config::normalise_filter(level);
+        if level == self.level {
+            return;
+        }
+
+        if let Some(rust_log) = &self.rust_log {
+            warn!(
+                log_id = "7xbev1yj",
+                previous = %self.level,
+                configured = %level,
+                rust_log = %rust_log,
+                "log.level changed, but RUST_LOG is set and overrides it; the filter in \
+                 force is unchanged. Unset RUST_LOG in the service environment and restart \
+                 for log.level to apply."
+            );
+            self.level = level;
+            return;
+        }
+
+        let replaced = level_filter(&level)
+            .and_then(|filter| (self.replace)(filter).context("the filter could not be replaced"));
+        match replaced {
+            Ok(()) => {
+                let previous = std::mem::replace(&mut self.level, level);
+                info!(
+                    log_id = "retzfd0c",
+                    previous = %previous,
+                    level = %self.level,
+                    "log.level changed, and the new filter is in force"
+                );
+            }
+            Err(error) => error!(
+                log_id = "u0squu9v",
+                error = format!("{error:#}"),
+                level = %level,
+                "log.level could not be applied; the filter in force is unchanged"
+            ),
+        }
+    }
+}
+
+/// Without `SIGHUP` there is no reload to apply a level, so nothing is kept.
+#[cfg(not(unix))]
+struct LogFilter;
+
+#[cfg(not(unix))]
+impl LogFilter {
+    fn new(_replace: ReplaceFilter, _rust_log: Option<String>, _level: &str) -> Self {
+        Self
+    }
+}
+
+/// The filter [`chosen_filter`] picked, and what picked it.
+struct ChosenFilter {
+    /// The filter to install.
+    filter: EnvFilter,
+    /// The normalised `RUST_LOG` text when `RUST_LOG` supplied the filter, and
+    /// `None` when `log.level` did.
+    rust_log: Option<String>,
+    /// The reason to report when a set `RUST_LOG` was ignored for
+    /// `log.level`.
+    ignored: Option<String>,
+}
+
+/// The filter `log.level` gives: its text as
+/// [`volto::config::normalise_filter`] returns it, which is the text the shared
+/// rule judged. Startup and a reload build it here, so the two cannot differ.
+fn level_filter(level: &str) -> Result<EnvFilter> {
+    EnvFilter::try_new(volto::config::normalise_filter(level))
+        .with_context(|| format!("log.level = {level:?} is not a valid filter"))
 }
 
 /// The filter [`init_tracing`] installs, from `RUST_LOG`'s value and
-/// `log.level`, with the reason to report when a set `RUST_LOG` was ignored.
+/// `log.level`, with what chose it and the reason to report when a set
+/// `RUST_LOG` was ignored.
 ///
 /// Either text is installed as [`volto::config::normalise_filter`] returns it,
 /// which is the text the shared rule judged. Split from [`init_tracing`] so a
 /// test can ask the filter what it enables without installing it.
-fn chosen_filter(
-    rust_log: Option<&OsStr>,
-    level: &str,
-) -> Result<(tracing_subscriber::EnvFilter, Option<String>)> {
-    let configured = || {
-        tracing_subscriber::EnvFilter::try_new(volto::config::normalise_filter(level))
-            .with_context(|| format!("log.level = {level:?} is not a valid filter"))
-    };
+fn chosen_filter(rust_log: Option<&OsStr>, level: &str) -> Result<ChosenFilter> {
     match filter_source(rust_log) {
-        FilterSource::Config => Ok((configured()?, None)),
-        FilterSource::RustLog(text) => Ok((
-            tracing_subscriber::EnvFilter::try_new(text)
+        FilterSource::Config => Ok(ChosenFilter {
+            filter: level_filter(level)?,
+            rust_log: None,
+            ignored: None,
+        }),
+        FilterSource::RustLog(text) => Ok(ChosenFilter {
+            filter: EnvFilter::try_new(&text)
                 .context("RUST_LOG is set and parses, but could not be read back")?,
-            None,
-        )),
-        FilterSource::InvalidRustLog(error) => Ok((configured()?, Some(error))),
+            rust_log: Some(text),
+            ignored: None,
+        }),
+        FilterSource::InvalidRustLog(error) => Ok(ChosenFilter {
+            filter: level_filter(level)?,
+            rust_log: None,
+            ignored: Some(error),
+        }),
         FilterSource::Refused(reason) => bail!("{reason}"),
     }
 }
@@ -1212,24 +1367,205 @@ mod tests {
         };
 
         for rust_log in [" INFO ", " info", "info ", "quinn=info, info"] {
-            let (filter, ignored) =
+            let chosen =
                 chosen_filter(Some(OsStr::new(rust_log)), "error").expect("RUST_LOG applies");
-            assert_eq!(ignored, None, "RUST_LOG={rust_log:?}");
+            assert_eq!(chosen.ignored, None, "RUST_LOG={rust_log:?}");
+            assert_eq!(
+                chosen.rust_log.as_deref(),
+                Some(volto::config::normalise_filter(rust_log).as_str()),
+                "RUST_LOG={rust_log:?} chose the filter"
+            );
             assert!(
-                enables_own_info(filter),
+                enables_own_info(chosen.filter),
                 "RUST_LOG={rust_log:?} is accepted but turns this server's INFO lines off"
             );
         }
 
         for level in [" info", "quinn=info, info"] {
             for rust_log in [None, Some(OsStr::new("warning"))] {
-                let (filter, _) = chosen_filter(rust_log, level).expect("log.level applies");
+                let chosen = chosen_filter(rust_log, level).expect("log.level applies");
+                assert_eq!(
+                    chosen.rust_log, None,
+                    "log.level = {level:?} chose the filter"
+                );
                 assert!(
-                    enables_own_info(filter),
+                    enables_own_info(chosen.filter),
                     "log.level = {level:?} is accepted but turns this server's INFO lines off"
                 );
             }
         }
+    }
+
+    /// A [`LogFilter`] over a reloadable filter that starts on `level`, with
+    /// the subscriber it replaces the filter of and the buffer that subscriber
+    /// writes to. `rust_log` stands in for a `RUST_LOG` that chose the filter.
+    ///
+    /// Not the global subscriber: this binary's tests share a process. The
+    /// reload layer sits over the registry as `with_filter_reloading` puts it
+    /// over the formatter, so the filter judges every line, this test's own
+    /// included.
+    #[cfg(unix)]
+    fn reloadable(
+        level: &str,
+        rust_log: Option<&str>,
+    ) -> (
+        LogFilter,
+        impl Subscriber + Send + Sync + use<>,
+        SharedBuffer,
+    ) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let start = match rust_log {
+            Some(text) => EnvFilter::try_new(text).expect("a RUST_LOG that parses"),
+            None => level_filter(level).expect("a level that parses"),
+        };
+        let (layer, handle) = tracing_subscriber::reload::Layer::new(start);
+        let buffer = SharedBuffer::default();
+        let subscriber = tracing_subscriber::registry().with(layer).with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(buffer.clone()),
+        );
+        let replace: ReplaceFilter = Box::new(move |filter| handle.reload(filter));
+        let log_filter = LogFilter::new(replace, rust_log.map(str::to_owned), level);
+        (log_filter, subscriber, buffer)
+    }
+
+    /// Whether this binary's INFO and WARN lines are enabled, asked at the
+    /// binary's own target, the one `LogFilter::apply` writes from.
+    #[cfg(unix)]
+    fn own_levels() -> (bool, bool) {
+        (
+            tracing::enabled!(target: "volto", Level::INFO),
+            tracing::enabled!(target: "volto", Level::WARN),
+        )
+    }
+
+    /// When `log.level` chose the filter, a reload with another level
+    /// replaces it and says so once, after the replacement; the same level
+    /// again changes and writes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_reloaded_level_replaces_the_filter_log_level_chose() {
+        let (mut log_filter, subscriber, buffer) = reloadable("warn", None);
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(own_levels(), (false, true), "the filter starts on warn");
+
+            log_filter.apply("info");
+            assert_eq!(own_levels(), (true, true), "the filter is now info");
+            let logged = buffer.contents();
+            let line = logged
+                .lines()
+                .find(|line| line.contains("log_id=\"retzfd0c\""))
+                .unwrap_or_else(|| panic!("the change is reported; log was:\n{logged}"));
+            assert!(
+                line.contains(" INFO ") && line.contains("previous=warn level=info"),
+                "the line names both levels: {line}"
+            );
+
+            // Spaces are removed before the comparison, so this is the level
+            // in force and nothing is written.
+            let before = buffer.contents();
+            log_filter.apply(" info ");
+            assert_eq!(
+                buffer.contents(),
+                before,
+                "an unchanged level writes nothing"
+            );
+            assert_eq!(own_levels(), (true, true));
+
+            // The line is judged by the new filter, so going down to error
+            // is not reported, and the filter is what shows it.
+            log_filter.apply("error");
+            assert_eq!(own_levels(), (false, false), "the filter is now error");
+            assert_eq!(
+                buffer.contents(),
+                before,
+                "the INFO line is hidden by error"
+            );
+        });
+    }
+
+    /// When `RUST_LOG` chose the filter, a changed level leaves the filter
+    /// alone and is reported once per change, not once per reload.
+    #[cfg(unix)]
+    #[test]
+    fn a_reloaded_level_leaves_the_filter_rust_log_chose() {
+        let (mut log_filter, subscriber, buffer) = reloadable("info", Some("info"));
+        let warnings = || {
+            buffer
+                .contents()
+                .lines()
+                .filter(|line| line.contains("log_id=\"7xbev1yj\""))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(own_levels(), (true, true));
+
+            log_filter.apply("error");
+            assert_eq!(own_levels(), (true, true), "RUST_LOG still decides");
+            let seen = warnings();
+            assert_eq!(seen.len(), 1, "one warning: {seen:#?}");
+            assert!(
+                seen[0].contains(" WARN ")
+                    && seen[0].contains("previous=info configured=error rust_log=info"),
+                "the warning names the file's levels and RUST_LOG: {}",
+                seen[0]
+            );
+
+            log_filter.apply("error");
+            assert_eq!(
+                warnings().len(),
+                1,
+                "the same file again is not reported again"
+            );
+
+            log_filter.apply("debug");
+            assert_eq!(warnings().len(), 2, "a second change is reported");
+            assert_eq!(own_levels(), (true, true));
+            assert!(
+                !tracing::enabled!(target: "volto", Level::DEBUG),
+                "RUST_LOG=info still hides debug"
+            );
+        });
+    }
+
+    /// A filter that cannot be built or replaced leaves the one in force, says
+    /// so at ERROR, and is tried again at the next reload.
+    #[cfg(unix)]
+    #[test]
+    fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
+        // A value `Config::validate` refuses, so it never reaches a real
+        // reload; here it stands for a filter that does not build.
+        let (mut log_filter, subscriber, buffer) = reloadable("info", None);
+        let errors = |buffer: &SharedBuffer| {
+            buffer
+                .contents()
+                .lines()
+                .filter(|line| line.contains("log_id=\"u0squu9v\""))
+                .count()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            log_filter.apply("volto=notalevel");
+            assert_eq!(own_levels(), (true, true), "the filter in force stays");
+            assert_eq!(errors(&buffer), 1, "log was:\n{}", buffer.contents());
+            log_filter.apply("volto=notalevel");
+            assert_eq!(errors(&buffer), 2, "the level kept is still the old one");
+        });
+
+        // A subscriber that is gone refuses the replacement. The lines go to
+        // a second subscriber, which is not the one replaced.
+        let (mut orphan, subscriber, _) = reloadable("info", None);
+        drop(subscriber);
+        let (_, witness, buffer) = reloadable("info", None);
+        tracing::subscriber::with_default(witness, || orphan.apply("warn"));
+        let logged = buffer.contents();
+        assert_eq!(errors(&buffer), 1, "log was:\n{logged}");
+        assert!(
+            logged.contains("the filter could not be replaced") && logged.contains(" ERROR "),
+            "the reason is on the line: {logged}"
+        );
     }
 
     /// The prefix has to be the *first* thing on the line, or journald files the

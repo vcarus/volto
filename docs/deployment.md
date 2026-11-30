@@ -539,6 +539,10 @@ Nothing can be served after that, so the server logs `log_id=9lq1eh39` at
 `err` and exits with status 1, and `Restart=on-failure` starts it again after
 `RestartSec=`.
 
+To change what the server writes while it runs, change `[log] level` in the
+configuration file and reload: `systemctl reload volto` replaces the filter and
+closes no connection, and the same reload with the old value turns it back.
+
 `RUST_LOG` overrides the configured log level without editing the config:
 
 ```ini
@@ -546,6 +550,12 @@ Nothing can be served after that, so the server logs `log_id=9lq1eh39` at
 [Service]
 Environment=RUST_LOG=volto=debug,quinn=info
 ```
+
+A `RUST_LOG` the unit sets is read once, at startup, and wins over `log.level`
+for the life of the process. A reload then leaves the filter alone, and a
+changed `log.level` draws a warning saying that `RUST_LOG` overrides it. So a
+level that is to be changed while the server runs belongs in the file, and
+`RUST_LOG` only in a unit that is to keep one filter until the next restart.
 
 `RUST_LOG` is held to the rule `log.level` is held to. A value that turns this
 server's own lines off stops the start with an error filed at `err`, because the
@@ -772,7 +782,8 @@ restart. `0` hands the size back to the operating system.
 `systemctl reload volto` sends SIGHUP. volto re-reads the configuration file and
 applies it to connections accepted from then on: a renewed certificate, a new
 or previous ECH key file, a changed user list, a raised or lowered `limits.max_connections`, changed transport
-parameters. Established connections keep the
+parameters. A changed `log.level` applies to the whole process at once, since
+it decides only which lines are written. Established connections keep the
 configuration they were accepted with — a tunnel's rules must not change
 mid-transfer, and QUIC cannot renegotiate transport parameters anyway.
 
@@ -788,12 +799,13 @@ rather than `reload` when the old credentials must stop working — a restart
 closes those connections after the shutdown grace period (see
 [Graceful shutdown](#graceful-shutdown)) instead of leaving them running.
 
-Some keys are startup-only: `server.listen`, `limits.socket_recv_buffer`,
-`limits.socket_send_buffer` and `log.level`. A reload accepts a new value for
-one of them and applies the rest of the file, but the key itself needs a
-restart, and the reload warns saying so. For `log.level` the tracing subscriber
-is built once at startup, so only a restart applies it; `RUST_LOG`, when set,
-overrides it.
+Some keys are startup-only: `server.listen`, `limits.socket_recv_buffer` and
+`limits.socket_send_buffer`. A reload accepts a new value for one of them and
+applies the rest of the file, but the key itself needs a restart, and the
+reload warns saying so. `log.level` is reloadable: a reload replaces the log
+filter of the running process. `RUST_LOG`, when the unit sets it, overrides
+`log.level` until the next restart, and a reload then warns that the changed
+level did not apply.
 
 A reload is all-or-nothing. Parsing, validation, certificate loading and ECH
 key loading all happen before anything is swapped in, so there is no state where a new

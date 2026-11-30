@@ -323,13 +323,18 @@ request. A larger value is refused at load time, naming the key, the value and
 the limit. What the host does with the request, and why the keys exist at all,
 is under [UDP socket buffers](deployment.md#udp-socket-buffers).
 
-**`[log].level` is startup-only.** The tracing subscriber that applies it is
-built once, before the server binds, and nothing rebuilds it. A reload carrying
-a new value is accepted and stored in the live configuration, but every line is
-still filtered by the level the process started with. The reload says so,
-naming both levels, so a `SIGHUP` meant to raise verbosity is not mistaken for
-one that did. Restart to apply it. `RUST_LOG`, when set, overrides `log.level`
-at startup, so a service environment that sets it is unaffected by either.
+**`[log].level` is reloadable.** A `SIGHUP` that changes it replaces the filter
+of the running server, and no connection is closed for it. Once the new filter
+is in force the reload writes one INFO line, `log.level changed, and the new
+filter is in force`, with `previous=` and `level=`. The new filter judges that
+line, so a change down to `warn` or `error` is not reported. A reload that
+fails leaves the filter as it was, with the rest of the configuration. The
+configuration warnings a reload writes are judged by the filter in force
+before it. `RUST_LOG`, when set in the service environment, overrides
+`log.level` and is fixed for the life of the process: a reload then leaves the
+filter alone and writes one WARN line for each change of `log.level`, saying
+that `RUST_LOG` overrides it. A level meant to be changed while the server
+runs belongs in the file.
 
 **`keep_alive_interval` is validated as strictly below half the idle timeout,
 not at most half.** At exactly half, losing a single keep-alive packet is enough
@@ -707,7 +712,7 @@ Some details worth knowing before relying on it:
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `level` | string | `"info"` | A bare level (`trace`/`debug`/`info`/`warn`/`error`, in any letter case) or a directive list such as `"volto=debug,quinn=info"`. Spaces around the value and around each directive are removed, and the value without them is both the one judged and the one applied. A value that turns this server's own lines off is refused, because the configuration warnings are among them: `off` or `0`, `volto=off` or `off` for a module of it, and a list that names only other targets, such as a lone `quinn=off`, which matches none of this server's lines. `info,quinn=off` is accepted. A value that hides WARN for this server, such as `error` or `warn,volto=error`, is accepted too, and the configuration warnings are then also written to stderr at startup and at each `SIGHUP` reload, one line each starting with `warning: `, so they still reach the journal. A reload judges this by the filter in force, the one the server started with, not by the value in the reloaded file. Startup-only: the subscriber is built once at startup, a reload accepts a new value but cannot apply it, and a restart applies it. `RUST_LOG`, if set, overrides it and is held to the same rule: a `RUST_LOG` that turns this server's lines off stops the start with an error, and one that does not parse, is empty, or is a single word that is not a level name (such as `warning` or `3`) is reported at startup and `log.level` is used instead |
+| `level` | string | `"info"` | A bare level (`trace`/`debug`/`info`/`warn`/`error`, in any letter case) or a directive list such as `"volto=debug,quinn=info"`. Spaces around the value and around each directive are removed, and the value without them is both the one judged and the one applied. A value that turns this server's own lines off is refused, because the configuration warnings are among them: `off` or `0`, `volto=off` or `off` for a module of it, and a list that names only other targets, such as a lone `quinn=off`, which matches none of this server's lines. `info,quinn=off` is accepted. A value that hides WARN for this server, such as `error` or `warn,volto=error`, is accepted too, and the configuration warnings are then also written to stderr at startup and at each `SIGHUP` reload, one line each starting with `warning: `, so they still reach the journal. A reload judges this by the filter in force before it, not by the value in the reloaded file. Reloadable: a `SIGHUP` replaces the filter with the new value, without closing a connection. `RUST_LOG`, if set, overrides it for the life of the process and is held to the same rule: a `RUST_LOG` that turns this server's lines off stops the start with an error, and one that does not parse, is empty, or is a single word that is not a level name (such as `warning` or `3`) is reported at startup and `log.level` is used instead |
 | `keylog` | bool | `false` | Write TLS secrets to the file named by `SSLKEYLOGFILE`. Debugging only; volto warns while it is on |
 
 At `debug`, every inbound request is logged with its method, path, `:protocol`
