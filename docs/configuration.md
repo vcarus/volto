@@ -415,33 +415,6 @@ to be silent where it happens, leaving this total as their only
 production-visible trace. All of them come from one
 snapshot taken as the connection ends, so they cost nothing while it is running.
 
-**They also carry nine readings from the `bbr` controller.**
-`window_limited_ms=` is the time, after the connection's startup, in which the
-congestion window and nothing before it held the sender. `window_floor_ms=` is
-the part of that time with the window at its floor of 240 kB, and
-`window_floor_lossless_ms=` is the part of the floor time in which nothing was
-lost. `peak_bytes_per_sec=` is the highest delivery rate measured in that time.
-A sender at the floor sends 240 kB per round trip, whatever the path carries. On
-a slow path that is all there is to send. A connection that spent seconds at the
-floor without loss, after a peak several times what the floor carries, is one
-the controller may have held below what the path carried: it sizes the window by
-the lowest round trip it has seen, and a path whose round trip has risen, or
-whose acknowledgements arrive in clumps, keeps packets in the window for longer
-than that. The other five are read over the window-limited time, four as means
-and `base_loss_peak_ppm=` as the highest value, and print `-` when there was
-none. `window_turnover_permille=` is how many minimum RTTs the
-window took to deliver its own size; the steady gain allows 1250 on a path
-without loss, and a connection well above that delivered less than the
-controller's own estimate. `flight_over_min_rtt_permille=` is how long the
-acknowledged bytes had been in flight, in minimum RTTs, which is the part of the
-turnover that is delay. `base_loss_mean_ppm=` and `base_loss_peak_ppm=` are the
-base loss the window was widened for, and `gain_mean_permille=` is the steady
-gain, 1250 unless the path's loss lowered it. All nine are reports, not knobs,
-and they are read once as the connection ends. Under `cubic` or `newreno` each
-of them prints `-`. They describe the controller as it is built today and are
-there to answer questions about it, so unlike the other fields of these lines
-they may change or go in a later release.
-
 **And they count the tunnel setups that failed.** `failed_resolves=` is how many
 targets could not be resolved, `failed_connects=` how many resolved and could
 not be reached, and `failed_setup_ms=` the time those setups took in sum, which
@@ -449,7 +422,8 @@ is the time the client waited for a 502, a 503 or a 504. A failed setup prints
 no line of its own at the default log level, because a client can ask for as
 many unreachable targets as it likes; these three are what the default level
 keeps of them. A request the policy refused, or one refused at the tunnel limit,
-is not counted here.
+is not counted here. Each failed setup, with its target, is a debug line under
+`volto::tunnel`; see [Lines for an investigation](#lines-for-an-investigation).
 
 **`initial_rtt_ms` seeds the handshake retransmission timers.** Until the first
 ACK arrives there is no RTT sample, and a lost handshake packet waits roughly
@@ -786,6 +760,81 @@ journal is left to record anything else in, including the lines about it. A
 scan of every port on a host is 16 lines rather than 65535, the first arrives
 as promptly as it ever did, and the last one says how large the scan was to
 within a factor of two.
+
+### Lines for an investigation
+
+Some lines exist to answer a question about the server's internals, not to
+tell an operator what happened. They are written at `debug`, each under a
+named target, so the default level leaves them out. Turn one on in the file
+and apply it with `SIGHUP`:
+
+```toml
+[log]
+level = "info,volto::congestion::record=debug"
+```
+
+Turn it off the same way: set the level back and reload. Neither reload closes
+a connection. A `RUST_LOG` in the service environment overrides the file, so
+under one these lines are turned on and off only by a restart. The lines
+describe the server's internals as they are built today. Unlike the lines
+above, their text and fields may change, or the lines may go, in any release.
+
+**`volto::congestion::record`** writes one line per connection, `controller
+record at close`, as the connection ends and just before its close line, and
+only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no
+line. It carries `remote=`, the same value as the close line's, which is what
+joins the two, and nine readings from the controller, read once as the
+connection ends. They are reports, not knobs.
+
+- `window_limited_ms=` is the time, after the connection's startup, in which
+  the congestion window and nothing before it held the sender.
+- `window_floor_ms=` is the part of that time with the window at its floor of
+  240 kB, and `window_floor_lossless_ms=` the part of the floor time in which
+  nothing was lost.
+- `peak_bytes_per_sec=` is the highest delivery rate measured in that time.
+- `window_turnover_permille=` is how many minimum RTTs the window took to
+  deliver its own size. The steady gain allows 1250 on a path without loss,
+  and a connection well above that delivered less than the controller's own
+  estimate.
+- `flight_over_min_rtt_permille=` is how long the acknowledged bytes had been
+  in flight, in minimum RTTs, which is the part of the turnover that is delay.
+- `base_loss_mean_ppm=` and `base_loss_peak_ppm=` are the mean and the highest
+  base loss the window was widened for.
+- `gain_mean_permille=` is the steady gain, 1250 unless the path's loss
+  lowered it.
+
+The last five are read over the window-limited time and print `-` when there
+was none. A sender at the floor sends 240 kB per round trip, whatever the path
+carries, and on a slow path that is all there is to send. A connection that
+spent seconds at the floor without loss, after a peak several times what the
+floor carries, is one the controller may have held below what the path
+carried: it sizes the window by the lowest round trip it has seen, and a path
+whose round trip has risen, or whose acknowledgements arrive in clumps, keeps
+packets in the window for longer than that. `volto::congestion=debug` turns this
+line on too, and with it one line per delivery-rate sample, which is far too
+many for a production host.
+
+**`volto::tunnel`** writes a record of each tunnel as it ends. A TCP tunnel ends
+with `tcp tunnel closed`, which carries `remote`, `stream_id`, `authority`,
+`to_target_bytes`, `to_client_bytes`, `life_ms` and `ended`. A CONNECT-UDP
+session ends with `udp session closed`, which carries `remote`, `stream_id`,
+`quarter_stream_id`, `to_target_packets`, `to_target_bytes`,
+`to_client_packets`, `to_client_bytes`, `life_ms` and `ended`. The counts are
+payload bytes and packets that the target socket, or the QUIC connection
+towards the client, accepted. `remote` is the address on the connection's
+`connection established` line. `ended` is `finished`, `client_abort`,
+`target_error` or `cut`, and for a session also `idle_timeout`,
+`unanswered_budget` or `malformed`. `cut` means the tunnel's task was ended
+from outside while the tunnel was open, at the end of its connection or of the
+process. A tunnel that is open when its connection ends reports `cut` or
+`client_abort`, whichever its task met first. The same target writes each
+failed setup with its target: `failed to resolve target` with the host and the
+reason, and `failed to connect to target` or `failed to open target UDP socket`
+with the addresses that were tried and the error. The close line counts these
+as `failed_resolves=` and `failed_connects=`. It also writes one line for each
+of a target's addresses that did not accept a connection, or had not answered
+when another did. A client decides how many tunnels and targets it asks for, so
+these lines can be many: turn the target on for the time a reading takes.
 
 ## Checking a file without starting the server
 

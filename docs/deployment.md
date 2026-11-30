@@ -589,20 +589,13 @@ enables no line either, a real target name alone, such as `volto`, is refused by
 the same rule, and so is a bare digit such as `3`. Write a directive such as
 `volto=trace` to raise one target.
 
-From v1.8.9 on, `RUST_LOG=info,volto::tunnel=debug` adds a record of each
-tunnel to the production lines. A TCP tunnel ends with `tcp tunnel closed`, which carries
-`remote`, `stream_id`, `authority`, `to_target_bytes`, `to_client_bytes`,
-`life_ms` and `ended`. A CONNECT-UDP session ends with `udp session closed`,
-which carries `remote`, `stream_id`, `quarter_stream_id`, `to_target_packets`,
-`to_target_bytes`, `to_client_packets`, `to_client_bytes`, `life_ms` and
-`ended`. The counts are payload bytes and packets that the target socket, or
-the QUIC connection towards the client, accepted. `remote` is the address on
-the connection's `connection established` line. `ended` is `finished`,
-`client_abort`, `target_error` or `cut`, and for a session also `idle_timeout`,
-`unanswered_budget` or `malformed`. `cut` means the tunnel's task was ended
-from outside while the tunnel was open, at the end of its connection or of the
-process. A tunnel that is open when its connection ends reports `cut` or
-`client_abort`, whichever its task met first.
+A few targets write lines at `debug` that answer a question about the server's
+internals: `volto::tunnel` a record of each tunnel and of each failed setup,
+and `volto::congestion::record` what the congestion controller counted for each
+connection. `level = "info,volto::tunnel=debug"` in the file and a reload turn
+one on, and the old level and a reload turn it off.
+[Lines for an investigation](configuration.md#lines-for-an-investigation) says
+what each one writes.
 
 The `tcp tunnel established` line, at `info`, carries `attempts` after
 `connect_ms`: how many of the target's addresses the connect started, the one

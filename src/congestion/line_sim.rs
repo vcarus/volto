@@ -543,7 +543,7 @@ struct Report {
     /// Packets sent and packets the drop stages dropped, per 100 ms.
     spans: Vec<(u32, u32)>,
     seconds: Vec<Second>,
-    /// What the controller counted for the close line, over the whole run.
+    /// What the controller counted for the record line, over the whole run.
     record: Record,
 }
 
@@ -2135,7 +2135,7 @@ fn recorded_loss_sequences() {
 
 /// A clean path whose acknowledgements reach the sender in clumps, here 50 ms
 /// apart on a round trip of 65 ms, holds the sender at its floor, and the
-/// record for the close line shows it: most of the time the window held the
+/// record at close shows it: most of the time the window held the
 /// sender was spent at the floor without loss, on a connection that had
 /// delivered several times what the floor carries. With acknowledgements
 /// every 2 ms the same path spends no time at the floor.
