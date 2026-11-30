@@ -226,6 +226,35 @@ const ACCOUNTED: &[Accounted] = &[
                  when the blocking task itself panicked.",
     },
     Accounted {
+        id: "retzfd0c",
+        file: "main.rs",
+        message: "log.level changed, and the new filter is in force",
+        bound: Bound::Lifecycle,
+        reason: "At most one per successful reload, and only when the operator's \
+                 own file changed log.level while log.level chose the filter; a \
+                 reload starts with SIGHUP.",
+    },
+    Accounted {
+        id: "7xbev1yj",
+        file: "main.rs",
+        message: "log.level changed, but RUST_LOG is set and overrides it; the filter in \
+                  force is unchanged. Unset RUST_LOG in the service environment and restart \
+                  for log.level to apply.",
+        bound: Bound::Lifecycle,
+        reason: "At most one per successful reload, and only when the operator's \
+                 own file changed log.level since the last reload while RUST_LOG \
+                 chose the filter; a reload starts with SIGHUP.",
+    },
+    Accounted {
+        id: "u0squu9v",
+        file: "main.rs",
+        message: "log.level could not be applied; the filter in force is unchanged",
+        bound: Bound::Lifecycle,
+        reason: "At most one per successful reload whose log.level differs from \
+                 the filter in force, and only when that filter fails to build or \
+                 to replace the old one; a reload starts with SIGHUP.",
+    },
+    Accounted {
         id: "c3n8kq2w",
         file: "main.rs",
         message: "RUST_LOG is set but is not a valid filter, so it was ignored; \
@@ -338,17 +367,6 @@ const ACCOUNTED: &[Accounted] = &[
         bound: Bound::Lifecycle,
         reason: "At most one per reload, and only when the operator's own file \
                  names a different address than the one the endpoint was bound \
-                 with; a reload starts with SIGHUP.",
-    },
-    Accounted {
-        id: "w8t2n5kr",
-        file: "quic/reload.rs",
-        message: "log.level changed, but the tracing subscriber is built once at startup \
-                  and a reload cannot change it; the server keeps the level it started \
-                  with. Restart to apply it. RUST_LOG, if set, overrides log.level.",
-        bound: Bound::Lifecycle,
-        reason: "At most one per reload, and only when the operator's own file \
-                 names a different level than the one the subscriber was built \
                  with; a reload starts with SIGHUP.",
     },
     Accounted {

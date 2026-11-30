@@ -901,18 +901,12 @@ async fn a_reload_cannot_move_the_listening_socket() {
         );
     }
 
-    // `log.level` is the third key a reload cannot apply. The server started on
-    // `debug` (`TestServer`'s file) and this file has no `[log]` table, so it
-    // asks for the default.
-    let level = logs
-        .lines()
-        .find(|line| line.contains("log_id=\"w8t2n5kr\""))
-        .unwrap_or_else(|| panic!("the unapplied log.level must be reported; log was:\n{logs}"));
+    // The server started on `debug` (`TestServer`'s file) and this file has no
+    // `[log]` table, so it asks for the default. Applying `log.level` is the
+    // binary's work, so the library says nothing about it.
     assert!(
-        level.contains(" WARN ")
-            && level.contains("startup=debug")
-            && level.contains("configured=info"),
-        "the warning must name the level in force and the one the file asks for: {level}"
+        !logs.contains("log.level"),
+        "the library reports nothing about log.level; log was:\n{logs}"
     );
 
     // Still answering where it was bound, and the reloadable key from the same

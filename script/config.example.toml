@@ -347,9 +347,11 @@ initial_rtt_ms = 150
 
 [log]
 # A tracing filter: a bare level (trace/debug/info/warn/error) or a directive list
-# such as "volto=debug,quinn=info". RUST_LOG overrides this without editing the
-# file. `debug` logs every inbound request, including its header lines: the
-# credential values are redacted, the header names are not.
+# such as "volto=debug,quinn=info". A reload (SIGHUP) applies a changed value to
+# the running server. RUST_LOG, when set in the service environment, overrides
+# this for the life of the process, and a reload then leaves the filter alone.
+# `debug` logs every inbound request, including its header lines: the credential
+# values are redacted, the header names are not.
 # Default: "info"
 level = "info"
 
