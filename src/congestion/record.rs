@@ -1,8 +1,16 @@
-//! What a connection's close line reports of its controller.
+//! What a connection's controller counted, and the debug line that reports it
+//! as the connection ends.
+//!
+//! The line is written from this module so that its target is
+//! `volto::congestion::record`, which a filter can turn on alone:
+//! `volto::congestion=debug` would also turn on the line per delivery-rate
+//! sample that [`Bbr`](super::Bbr) writes (D131).
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
-/// What [`Bbr`](super::Bbr) has counted for the connection's close line.
+/// What [`Bbr`](super::Bbr) has counted for the debug line its connection
+/// ends with; see [`Record::log_at_close`].
 ///
 /// A sender whose window is at its floor sends one floor window per round
 /// trip, whatever the path carries. On a slow path that is right. It is wrong
@@ -89,6 +97,33 @@ pub(super) struct Counted {
 }
 
 impl Record {
+    /// Writes the record as one DEBUG line, `controller record at close`, at
+    /// this module's target.
+    ///
+    /// `remote` is the `remote` of the connection's close line, which the
+    /// caller writes after this one, so a reader joins the two on it. The four
+    /// counts are numbers; the five readings that are means or a highest value
+    /// print `-` when no interval was counted. The macro asks the filter before
+    /// it evaluates a field, so under a filter that hides the line nothing here
+    /// is computed or formatted.
+    pub fn log_at_close(&self, remote: SocketAddr) {
+        use crate::logfmt::or_dash;
+
+        tracing::debug!(
+            remote = %remote,
+            window_limited_ms = self.window_limited.as_millis(),
+            window_floor_ms = self.floor.as_millis(),
+            window_floor_lossless_ms = self.floor_lossless.as_millis(),
+            peak_bytes_per_sec = self.peak,
+            window_turnover_permille = %or_dash(self.turnover_permille()),
+            flight_over_min_rtt_permille = %or_dash(self.flight_permille()),
+            base_loss_mean_ppm = %or_dash(self.base_loss_mean()),
+            base_loss_peak_ppm = %or_dash(self.base_loss_highest()),
+            gain_mean_permille = %or_dash(self.gain_mean()),
+            "controller record at close"
+        );
+    }
+
     /// Counts one interval.
     pub(super) fn count(&mut self, interval: Counted) {
         self.window_limited = self.window_limited.saturating_add(interval.length);

@@ -972,10 +972,11 @@ impl CloseReason {
 /// The line one connection ends on: INFO with the reason it stopped, WARN with
 /// the error that stopped it.
 ///
-/// The two lines share 23 fields: 11 transport and count fields, 9 controller
-/// readings ([`crate::congestion::Record`]) and 3 failed-setup counts
-/// ([`tunnel::FailedSetups`]). They differ in the value of `log_id` and in
-/// `reason` against `error`, so an operator can grep one journal for both.
+/// The two lines share 14 fields: 11 transport and count fields and 3
+/// failed-setup counts ([`tunnel::FailedSetups`]). They differ in the value of
+/// `log_id` and in `reason` against `error`, so an operator can grep one
+/// journal for both. Under `bbr` the controller's readings come first, on a
+/// DEBUG line of their own ([`crate::congestion::Record::log_at_close`]).
 /// Each statement spells its field list out, because `it_log_lines` reads log
 /// statements out of the source text and does not see through a wrapper. So a
 /// field added to one list has to be added to the other by hand. `it_close_log`
@@ -998,24 +999,17 @@ fn log_connection_closed(
     // nothing while the connection runs.
     let stats = quic.stats();
     let path = stats.path;
-    let record = quic
+
+    // The controller's record, read once as the connection ends, and written
+    // before the close line at DEBUG under its own target. Only `bbr` keeps
+    // one, so under `cubic` or `newreno` there is no line.
+    if let Ok(controller) = quic
         .congestion_state()
         .into_any()
         .downcast::<crate::congestion::Bbr>()
-        .ok()
-        .map(|controller| controller.record());
-    let window_limited_ms = crate::logfmt::or_dash(record.map(|r| r.window_limited.as_millis()));
-    let window_floor_ms = crate::logfmt::or_dash(record.map(|r| r.floor.as_millis()));
-    let window_floor_lossless_ms =
-        crate::logfmt::or_dash(record.map(|r| r.floor_lossless.as_millis()));
-    let peak_bytes_per_sec = crate::logfmt::or_dash(record.map(|r| r.peak));
-    let window_turnover_permille =
-        crate::logfmt::or_dash(record.and_then(|r| r.turnover_permille()));
-    let flight_over_min_rtt_permille =
-        crate::logfmt::or_dash(record.and_then(|r| r.flight_permille()));
-    let base_loss_mean_ppm = crate::logfmt::or_dash(record.and_then(|r| r.base_loss_mean()));
-    let base_loss_peak_ppm = crate::logfmt::or_dash(record.and_then(|r| r.base_loss_highest()));
-    let gain_mean_permille = crate::logfmt::or_dash(record.and_then(|r| r.gain_mean()));
+    {
+        controller.record().log_at_close(remote);
+    }
 
     match closed {
         Ok(reason) => {
@@ -1033,15 +1027,6 @@ fn log_connection_closed(
                 rx_bytes = stats.udp_rx.bytes,
                 sent_packets = path.sent_packets,
                 lost_packets = path.lost_packets,
-                %window_limited_ms,
-                %window_floor_ms,
-                %window_floor_lossless_ms,
-                %peak_bytes_per_sec,
-                %window_turnover_permille,
-                %flight_over_min_rtt_permille,
-                %base_loss_mean_ppm,
-                %base_loss_peak_ppm,
-                %gain_mean_permille,
                 failed_resolves,
                 failed_connects,
                 failed_setup_ms,
@@ -1063,15 +1048,6 @@ fn log_connection_closed(
                 rx_bytes = stats.udp_rx.bytes,
                 sent_packets = path.sent_packets,
                 lost_packets = path.lost_packets,
-                %window_limited_ms,
-                %window_floor_ms,
-                %window_floor_lossless_ms,
-                %peak_bytes_per_sec,
-                %window_turnover_permille,
-                %flight_over_min_rtt_permille,
-                %base_loss_mean_ppm,
-                %base_loss_peak_ppm,
-                %gain_mean_permille,
                 failed_resolves,
                 failed_connects,
                 failed_setup_ms,

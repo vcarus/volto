@@ -50,7 +50,8 @@
 //!   because quinn reads it before every packet it sends. The inputs are the
 //!   estimate, the minimum RTT, the probe, the startup with its slow-start
 //!   limit, the steady gain, the base loss, the recovery window and the MTU.
-//! - What the connection's close line reports is counted in `record.rs`.
+//! - What the connection's record line reports at its end is counted in
+//!   `record.rs`.
 //!
 //! Lab measurements are in `docs/configuration.md`.
 
@@ -260,7 +261,7 @@ pub struct Bbr {
     /// while there is none, lowered to the slow-start limit during the first
     /// startup and to the recovery window after the startup.
     window: u64,
-    /// What the connection's close line reports; see [`Record`].
+    /// What the connection's record line reports at its end; see [`Record`].
     record: Record,
     /// The bytes acknowledged since the last sample interval closed, and the
     /// sum of their times in flight in byte-microseconds, for `record`.
@@ -274,7 +275,8 @@ pub struct Bbr {
 }
 
 impl Bbr {
-    /// What the controller has counted for the connection's close line.
+    /// What the controller has counted for the record line its connection
+    /// ends with.
     pub fn record(&self) -> Record {
         self.record
     }
@@ -424,13 +426,13 @@ impl Bbr {
         );
     }
 
-    /// What a closed sample interval moves, in this order: the close line's
+    /// What a closed sample interval moves, in this order: the record's
     /// counts, the startup, the early probe after it, the steady gain and the
     /// countdown to the probe that confirms a first reading. The caller
     /// refreshes the window.
     fn on_interval(&mut self, sample: &Sample) {
         let was_ended = self.startup.ended;
-        // The close line's counts, read before this interval moves the
+        // The record's counts, read before this interval moves the
         // startup, the estimate and the cap, and before the startup takes
         // the interval's lost bytes. A probe's ACKs count as app-limited,
         // so an interval with a probe in it is left out with the others.
@@ -2053,7 +2055,76 @@ mod tests {
         (r.window_limited, r.floor, r.floor_lossless, r.peak)
     }
 
-    /// What the close line reports of the controller. 2 MB/s at 60 ms is a
+    /// The record line has a target of its own, so a filter that turns it on
+    /// leaves the line per delivery-rate sample off: `volto::congestion=debug`
+    /// would write one of those per sample on a production host.
+    #[test]
+    fn the_record_line_can_be_turned_on_without_the_sample_lines() {
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buffer lock").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let run = |filter: &str| {
+            let buffer = Buffer::default();
+            let writer = buffer.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let mut c = capped();
+                let mut t = Instant::now();
+                end_acks(&mut c, t, false);
+                for _ in 0..3 {
+                    t = interval(&mut c, t, 2_000_000, false);
+                }
+                c.record()
+                    .log_at_close("192.0.2.1:443".parse().expect("an address"));
+            });
+            String::from_utf8_lossy(&buffer.0.lock().expect("buffer lock")).into_owned()
+        };
+
+        let logged = run("info,volto::congestion::record=debug");
+        let records: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("controller record at close"))
+            .collect();
+        assert_eq!(records.len(), 1, "one record line; log was:\n{logged}");
+        assert!(
+            records[0].contains(" DEBUG volto::congestion::record: ")
+                && records[0].contains("remote=192.0.2.1:443 window_limited_ms=300 "),
+            "the line is at its own target and starts with `remote`: {}",
+            records[0]
+        );
+        assert!(
+            !logged.contains("bbr sample"),
+            "no per-sample line under the record's target; log was:\n{logged}"
+        );
+
+        // The target above it is what turns the per-sample line on, so the
+        // first half is not passing for want of samples.
+        let logged = run("info,volto::congestion=debug");
+        assert!(logged.contains("bbr sample"), "log was:\n{logged}");
+        assert!(
+            logged.contains("controller record at close"),
+            "log was:\n{logged}"
+        );
+
+        assert!(run("info").is_empty(), "both are debug lines");
+    }
+
+    /// What the record line reports of the controller. 2 MB/s at 60 ms is a
     /// bandwidth-delay product of 120 kB, so the cap is at its floor; 10 MB/s
     /// gives 750 kB.
     #[test]

@@ -26,7 +26,9 @@ use volto::quicapi;
 
 #[tokio::test]
 async fn operator_facing_fields_print_values_not_options() {
-    let buffer = SharedBuffer::shared("volto=info");
+    // The record line is turned on so that its absence under `cubic` below is
+    // the controller's doing and not the filter's.
+    let buffer = SharedBuffer::shared("volto=info,volto::congestion::record=debug");
 
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
     let target = spawn_echo_target().await;
@@ -191,11 +193,10 @@ async fn operator_facing_fields_print_values_not_options() {
         bloated.len()
     );
 
-    // The close line's nine controller readings come from this crate's own
-    // controller.
-    // Under another one there is nothing to count, and each field prints the
-    // dash an absent value prints as, not a zero that would read as a
-    // measurement.
+    // The controller's record line comes from this crate's own controller.
+    // Under another one there is nothing to count, and no line is written,
+    // though the filter enables it: not a line of dashes or zeros that would
+    // read as a measurement. The close line is the same either way.
     let other = TestServer::start_with("[limits]\ncongestion_control = \"cubic\"\n").await;
     let mark = buffer.mark();
     let leaving = H3Client::connect(&other).await;
@@ -203,22 +204,19 @@ async fn operator_facing_fields_print_values_not_options() {
     let closed = buffer
         .wait_for_line(mark, &["connection closed", "reason=\"peer_close\""])
         .await;
-    for field in [
-        "window_limited_ms=-",
-        "window_floor_ms=-",
-        "window_floor_lossless_ms=-",
-        "peak_bytes_per_sec=-",
-        "window_turnover_permille=-",
-        "flight_over_min_rtt_permille=-",
-        "base_loss_mean_ppm=-",
-        "base_loss_peak_ppm=-",
-        "gain_mean_permille=-",
-    ] {
-        assert!(
-            closed.contains(field),
-            "under `cubic` the close line must carry {field}; line was:\n{closed}"
-        );
-    }
+    let remote = common::field_text(&closed, "remote");
+    let since = buffer.since(mark);
+    assert!(
+        !since.lines().any(|line| {
+            line.contains("controller record at close")
+                && common::field_text(line, "remote") == remote
+        }),
+        "under `cubic` there is no record line for remote={remote}; log was:\n{since}"
+    );
+    assert!(
+        !closed.contains("window_limited_ms="),
+        "the close line carries none of the readings: {closed}"
+    );
 
     // The point of the whole exercise: no `Option` reaches an operator's eyes.
     assert!(

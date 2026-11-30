@@ -25,7 +25,9 @@ use volto::varint;
 /// The eight ways a connection ends, each with the level and reason it earns.
 #[tokio::test]
 async fn close_logs_are_graded_by_how_the_connection_ended() {
-    let buffer = SharedBuffer::shared("volto=info");
+    // The production level, with the controller's record line turned on as an
+    // operator turns it on.
+    let buffer = SharedBuffer::shared("volto=info,volto::congestion::record=debug");
 
     let mut server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
     let echo = spawn_echo_target().await;
@@ -95,35 +97,45 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             numeric_field(&line, "sent_packets") > 0,
             "a connection that answered must have sent packets; line was:\n{line}"
         );
-        // What the controller counted. A tunnel that echoes seven bytes never
-        // has more to send than its window lets out, so no time is counted,
-        // at the floor or above it. The values are numbers under `bbr`, the
-        // default; `it_log_fields` reads them under another controller.
-        for field in [
-            "window_limited_ms",
-            "window_floor_ms",
-            "window_floor_lossless_ms",
-            "peak_bytes_per_sec",
-        ] {
+        // What the controller counted is on the DEBUG line under
+        // `volto::congestion::record`, which this binary's filter turns on,
+        // written just before the close line and joined to it by `remote`.
+        let remote = field_text(&line, "remote");
+        let logged = buffer.since(mark);
+        let record = logged
+            .lines()
+            .find(|candidate| {
+                candidate.contains(" DEBUG volto::congestion::record: controller record at close")
+                    && field_text(candidate, "remote") == remote
+            })
+            .unwrap_or_else(|| panic!("a record line for remote={remote}; log was:\n{logged}"));
+        assert!(
+            logged.find(record) < logged.find(line.as_str()),
+            "the record line comes before the close line; log was:\n{logged}"
+        );
+        assert_eq!(
+            field_names(record),
+            RECORD_FIELDS,
+            "the record line carries `remote` and the nine readings in order: {record}"
+        );
+        // A tunnel that echoes seven bytes never has more to send than its
+        // window lets out, so no time is counted, at the floor or above it.
+        // The values are numbers under `bbr`, the default; `it_log_fields`
+        // shows there is no line under another controller.
+        for field in &RECORD_FIELDS[1..5] {
             assert_eq!(
-                numeric_field(&line, field),
+                numeric_field(record, field),
                 0,
-                "a connection the window never held counts nothing; line was:\n{line}"
+                "a connection the window never held counts nothing; line was:\n{record}"
             );
         }
         // The five readings that are means have nothing to be a mean of, and
         // say so with a dash, not with a zero that would read as a measurement.
-        for field in [
-            "window_turnover_permille",
-            "flight_over_min_rtt_permille",
-            "base_loss_mean_ppm",
-            "base_loss_peak_ppm",
-            "gain_mean_permille",
-        ] {
+        for field in &RECORD_FIELDS[5..] {
             assert_eq!(
-                field_text(&line, field),
+                field_text(record, field),
                 "-",
-                "a mean over no time has no value; line was:\n{line}"
+                "a mean over no time has no value; line was:\n{record}"
             );
         }
         // Every setup on this connection succeeded.
@@ -410,15 +422,6 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             "rx_bytes=",
             "sent_packets=",
             "lost_packets=",
-            "window_limited_ms=",
-            "window_floor_ms=",
-            "window_floor_lossless_ms=",
-            "peak_bytes_per_sec=",
-            "window_turnover_permille=",
-            "flight_over_min_rtt_permille=",
-            "base_loss_mean_ppm=",
-            "base_loss_peak_ppm=",
-            "gain_mean_permille=",
             "failed_resolves=",
             "failed_connects=",
             "failed_setup_ms=",
@@ -459,4 +462,61 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             closes[0]
         );
     }
+    // The fields of the INFO line, in order, which the WARN line shares. The
+    // controller's readings are not among them.
+    assert_eq!(
+        field_names(closes[0]),
+        CLOSE_FIELDS,
+        "the INFO close line's fields; line was:\n{}",
+        closes[0]
+    );
+
+    // Every close under `bbr` follows the record line of the same `remote`.
+    for line in closes.iter().chain(&warnings) {
+        let remote = field_text(line, "remote");
+        let at = logged.find(line).expect("the close line is in the log");
+        assert!(
+            logged[..at].lines().any(|candidate| {
+                candidate.contains("controller record at close")
+                    && field_text(candidate, "remote") == remote
+            }),
+            "no record line for remote={remote} before its close line:\n{line}"
+        );
+    }
 }
+
+/// The fields of the INFO close line `8ro19wv6`, in the order it writes them.
+const CLOSE_FIELDS: [&str; 16] = [
+    "log_id",
+    "remote",
+    "remote_now",
+    "reason",
+    "rtt_ms",
+    "mtu",
+    "mtu_black_holes",
+    "tunnels",
+    "dropped_datagrams",
+    "tx_bytes",
+    "rx_bytes",
+    "sent_packets",
+    "lost_packets",
+    "failed_resolves",
+    "failed_connects",
+    "failed_setup_ms",
+];
+
+/// The fields of the DEBUG line `controller record at close`, in order:
+/// `remote`, the four counts, then the five readings that are means or a
+/// highest value.
+const RECORD_FIELDS: [&str; 10] = [
+    "remote",
+    "window_limited_ms",
+    "window_floor_ms",
+    "window_floor_lossless_ms",
+    "peak_bytes_per_sec",
+    "window_turnover_permille",
+    "flight_over_min_rtt_permille",
+    "base_loss_mean_ppm",
+    "base_loss_peak_ppm",
+    "gain_mean_permille",
+];
