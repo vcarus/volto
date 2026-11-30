@@ -190,6 +190,7 @@ impl ControllerFactory for BbrConfig {
             exit_packets: READING_PACKETS,
             cap: None,
             window: INITIAL_WINDOW,
+            before_probe: None,
             record: Record::default(),
             flight: (0, 0),
             unsent: None,
@@ -261,6 +262,10 @@ pub struct Bbr {
     /// while there is none, lowered to the slow-start limit during the first
     /// startup and to the recovery window after the startup.
     window: u64,
+    /// The cap and the window in force when the ACK that entered a probe
+    /// arrived, kept until the sample interval that ACK is in has closed, for
+    /// `record`. `None` at every other time.
+    before_probe: Option<(Option<u64>, u64)>,
     /// What the connection's record line reports at its end; see [`Record`].
     record: Record,
     /// The bytes acknowledged since the last sample interval closed, and the
@@ -322,6 +327,11 @@ impl Bbr {
                     self.probe_due = false;
                     // The round trip before the probe, by send time.
                     self.base.enter(now, min);
+                    // This ACK is already in the open sample interval, and it
+                    // did not count as a probe's. The record counts that
+                    // interval with the cap and the window that held the
+                    // sender through it, not the probe's.
+                    self.before_probe = Some((self.cap, self.window));
                     self.probe = Some(Probe {
                         min: rtt,
                         ends: None,
@@ -436,14 +446,18 @@ impl Bbr {
         // startup, the estimate and the cap, and before the startup takes
         // the interval's lost bytes. A probe's ACKs count as app-limited,
         // so an interval with a probe in it is left out with the others.
+        // The one exception is the interval the ACK entering a probe closes:
+        // it is counted, and the entry has already set the probe's cap, so
+        // the cap and the window are the ones kept from before the entry.
         let flight = std::mem::take(&mut self.flight);
+        let (cap, window) = self.before_probe.take().unwrap_or((self.cap, self.window));
         if was_ended && !sample.app_limited {
             self.record.count(Counted {
                 length: sample.ack_elapsed,
                 rate: sample.rate,
-                at_floor: self.cap.is_some_and(|cap| cap <= INITIAL_WINDOW),
+                at_floor: cap.is_some_and(|cap| cap <= INITIAL_WINDOW),
                 lossless: self.startup.lossless(),
-                window: self.window,
+                window,
                 flight,
                 min_rtt: self.min_rtt.map_or(Duration::ZERO, |(min, _)| min),
                 base_loss_ppm: self.base.ppm(),
@@ -2157,6 +2171,43 @@ mod tests {
         t = interval(&mut c, t, 10_000_000, false);
         interval(&mut c, t, 10_000_000, false);
         assert_eq!(floor_counts(&c), (5 * SRTT, 3 * SRTT, 2 * SRTT, 10_000_000));
+    }
+
+    /// The interval that the ACK entering a probe closes is counted with the
+    /// cap and the window in force before the entry. 5 MB/s at 60 ms is a
+    /// bandwidth-delay product of 300 kB: the steady cap is 375 kB, above the
+    /// floor, and the probe's is 150 kB, under it. The ACK that finds the
+    /// minimum RTT expired went into the sample before the probe existed, so
+    /// its interval is the window's, and the window was not at the floor.
+    #[test]
+    fn the_interval_a_probes_entry_closes_is_counted_with_the_cap_before_the_probe() {
+        let t0 = Instant::now();
+        let mut c = capped();
+        c.rate.samples = [5_000_000; SAMPLES];
+        ack(&mut c, t0, MIN_RTT, 0, false);
+        end_acks(&mut c, t0, false);
+        assert_eq!(c.cap(), Some(375_000));
+        let before = c.record();
+
+        let t1 = t0 + MIN_RTT_LIFETIME + ms(1);
+        ack(&mut c, t1, ms(90), 500_000, false);
+        assert!(c.probe.is_some(), "the minimum RTT expired");
+        assert_eq!(c.cap(), Some(150_000), "the probe's cap is under the floor");
+        end_acks(&mut c, t1, false);
+
+        let after = c.record();
+        let counted = after.window_limited - before.window_limited;
+        assert!(counted > Duration::ZERO, "the interval is counted");
+        assert_eq!(
+            after.floor, before.floor,
+            "the window was above the floor for all of it"
+        );
+        // The window times the interval in per mille of the minimum RTT.
+        assert_eq!(
+            after.window_time - before.window_time,
+            375_000 * counted.as_micros() * 1000 / MIN_RTT.as_micros(),
+            "and its turnover is that of the steady window"
+        );
     }
 
     /// A connection idle for 30 s and then held by its window again counts the
