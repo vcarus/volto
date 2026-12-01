@@ -769,6 +769,115 @@ fn every_release_target_is_built_in_an_image_pinned_by_digest() {
 }
 
 // ---------------------------------------------------------------------------
+// Auto-merge reaches the interop manifests and nothing else
+// ---------------------------------------------------------------------------
+
+/// The files a Dependabot pull request may change and still be merged without
+/// a person: the manifests of the three interop clients Dependabot watches.
+const AUTO_MERGED_MANIFESTS: [&str; 5] = [
+    "tests/interop/go.mod",
+    "tests/interop/go.sum",
+    "tests/interop/singbox/go.mod",
+    "tests/interop/singbox/go.sum",
+    "tests/interop/aioquic/requirements.txt",
+];
+
+/// `dependabot-auto-merge.yml` holds a token that can merge, so what it may
+/// merge and what it may run are both pinned here.
+///
+/// It names the manifests twice, as the trigger's `paths` and as the allow
+/// list its step compares the changed files with. The trigger starts the run
+/// when one changed file matches; the allow list refuses the pull request when
+/// one changed file does not. Each list alone would let a manifest be added in
+/// one place only. The workflow uses no action, so it checks out nothing and
+/// runs no code of the pull request, and every merge call it makes is one that
+/// waits for branch protection.
+#[test]
+fn auto_merge_reaches_only_the_interop_manifests() {
+    let root = repo_root();
+    let name = "dependabot-auto-merge.yml";
+    let text = read_text(&root.join(".github/workflows").join(name));
+    let code: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+
+    let trigger: Vec<&str> = code
+        .iter()
+        .filter_map(|line| line.strip_prefix("- "))
+        .filter(|entry| entry.starts_with("tests/"))
+        .collect();
+    assert_eq!(
+        trigger, AUTO_MERGED_MANIFESTS,
+        "the `paths` filter of {name} is not the list of interop manifests"
+    );
+
+    let job = job_code(name, "enable");
+    let first = job
+        .iter()
+        .position(|line| line.starts_with("allowed='"))
+        .unwrap_or_else(|| panic!("the step of {name} no longer sets `allowed=`"));
+    let last = job[first..]
+        .iter()
+        .position(|line| line.ends_with('\''))
+        .map(|offset| first + offset)
+        .unwrap_or_else(|| panic!("the `allowed=` list of {name} is never closed"));
+    let allowed: Vec<&str> = job[first..=last]
+        .iter()
+        .map(|line| line.trim_start_matches("allowed=").trim_matches('\''))
+        .collect();
+    assert_eq!(
+        allowed, AUTO_MERGED_MANIFESTS,
+        "the allow list in the step of {name} is not the list of interop manifests"
+    );
+
+    let dependabot = read_text(&root.join(".github/dependabot.yml"));
+    for manifest in AUTO_MERGED_MANIFESTS {
+        assert!(
+            root.join(manifest).is_file(),
+            "{name} lists {manifest}, which does not exist"
+        );
+        let directory = manifest
+            .rsplit_once('/')
+            .map_or("", |(directory, _)| directory);
+        assert!(
+            dependabot.contains(&format!("directory: \"/{directory}\"\n")),
+            "{name} lists {manifest}, and .github/dependabot.yml does not watch /{directory}"
+        );
+    }
+
+    assert!(
+        !code.iter().any(|line| line.contains("uses:")),
+        "{name} uses an action; it holds a write token and is to run nothing but `gh`"
+    );
+    assert!(
+        !text.contains("pull_request_target"),
+        "{name} must run on `pull_request`, where a fork gets a read-only token"
+    );
+    assert!(
+        job.iter()
+            .any(|line| line.contains("github.event.pull_request.user.login == 'dependabot[bot]'")),
+        "the `enable` job of {name} no longer requires Dependabot as the author"
+    );
+
+    let merges: Vec<&String> = job
+        .iter()
+        .filter(|line| line.contains("gh pr merge"))
+        .collect();
+    assert!(
+        merges.iter().any(|line| line.contains("--auto")),
+        "the `enable` job of {name} no longer turns auto-merge on"
+    );
+    for merge in merges {
+        assert!(
+            merge.contains("--auto") || merge.contains("--disable-auto"),
+            "{name} merges without waiting for the required checks: {merge}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // ci.yml and cross.yml give every push to main its own concurrency group
 // ---------------------------------------------------------------------------
 

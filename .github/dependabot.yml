@@ -17,6 +17,11 @@
 #
 # Every dependency PR passes the full CI suite (Linux) before it is merged;
 # macOS is judged by the local suite on the dev host.
+#
+# A pull request that changes only the manifests of the three interop clients
+# is merged by GitHub once the required checks pass
+# (.github/workflows/dependabot-auto-merge.yml). Every other one is merged by
+# hand.
 version: 2
 updates:
   - package-ecosystem: cargo
