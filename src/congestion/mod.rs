@@ -1058,7 +1058,9 @@ mod tests {
         let mut t = Instant::now();
         end_acks(&mut c, t, false);
         t = interval(&mut c, t, 30_000_000, false);
-        for _ in 1..SAMPLES {
+        // The count is written out and not taken from `SAMPLES`, so that this
+        // test fails when the filter's length changes.
+        for _ in 1..10 {
             t = interval(&mut c, t, 10_000_000, false);
         }
         assert_eq!(c.rate.max(), Some(30_000_000), "still within the last ten");
