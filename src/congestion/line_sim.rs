@@ -2050,7 +2050,7 @@ fn a_held_sender_loses_what_the_recorded_sequence_drops() {
 }
 
 /// Recorded loss sequences in place of the random share, for a report. Every
-/// file of the directory `LINE_SIM_TRACE_DIR` whose name starts with
+/// `.txt` file of the directory `LINE_SIM_TRACE_DIR` whose name starts with
 /// `LINE_SIM_TRACE_PREFIX` is one sequence, a `0` per dropped packet and a `1`
 /// per delivered one. Each runs from three starting points behind a policer
 /// of each rate in `LINE_SIM_TRACE_MBPS` (megabits per second, separated by
@@ -2080,7 +2080,7 @@ fn recorded_loss_sequences() {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".txt"))
         })
         .collect();
     files.sort();
