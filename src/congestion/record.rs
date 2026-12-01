@@ -9,6 +9,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use super::gain::Change;
+
 /// What [`Bbr`](super::Bbr) has counted for the debug line its connection
 /// ends with; see [`Record::log_at_close`].
 ///
@@ -35,6 +37,16 @@ use std::time::Duration;
 /// that is delay; the rest is a window that was not full. The base loss in
 /// force and the steady gain say how much of the time the controller's two
 /// adjustments of the window were at work.
+///
+/// Five more say what the rule of the steady gain did (`gain.rs`): how many
+/// trials of a lower gain started, were kept and were refused, how many times
+/// the guard gave a lowered gain up, and how the connection's first trial
+/// ended. A trial is right only if the loss before it and the loss in it
+/// differ by the gain alone, and the guard only if the estimate fell because
+/// of the gain. In the line simulator both fail after a startup and after a
+/// rise of the round trip, and the gain then stays at 1.25 for the wait that
+/// follows. These counts say how often that happens on a real line. They
+/// count every step of the rule, whatever interval it fell in.
 ///
 /// Counted per sample interval, by its ACK interval. An interval counts when
 /// no startup was in progress before it and no ACK in it found the sender
@@ -72,6 +84,50 @@ pub struct Record {
     /// The sum over counted intervals of the steady gain in per mille times
     /// the interval in microseconds.
     pub(super) gain: u128,
+    /// How many trials of a lower gain started.
+    pub(super) lower_tried: u32,
+    /// How many of them were kept.
+    pub(super) lower_kept: u32,
+    /// How many of them were refused.
+    pub(super) lower_refused: u32,
+    /// How many times the guard gave a lowered gain up for 1.25, in a trial
+    /// or after one.
+    pub(super) given_up: u32,
+    /// How the first trial of a lower gain ended.
+    pub(super) first_lower: FirstLower,
+}
+
+/// How a connection's first trial of a lower gain ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum FirstLower {
+    /// No lower gain was tried.
+    #[default]
+    None,
+    /// The trial was in progress when the record was read.
+    Open,
+    /// The lower gain stayed.
+    Kept,
+    /// The lower gain lost no less, and the gain before it returned.
+    Refused,
+    /// The guard ended the trial because the estimate fell.
+    GivenUp,
+    /// The trial was dropped unjudged: no loss window filled in time, or the
+    /// startup gain returned.
+    Dropped,
+}
+
+impl FirstLower {
+    /// The field's text; `-` when no lower gain was tried.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "-",
+            Self::Open => "open",
+            Self::Kept => "kept",
+            Self::Refused => "refused",
+            Self::GivenUp => "given_up",
+            Self::Dropped => "dropped",
+        }
+    }
 }
 
 /// One sample interval that [`Record`]'s rule lets in.
@@ -105,7 +161,9 @@ impl Record {
     /// `remote` is the `remote` of the connection's close line, which the
     /// caller writes after this one, so a reader joins the two on it. The four
     /// counts are numbers; the five readings that are means or a highest value
-    /// print `-` when no interval was counted. The macro asks the filter before
+    /// print `-` when no interval was counted. The four counts of the gain's
+    /// trials are numbers, and the first trial's end prints `-` when no lower
+    /// gain was tried. The macro asks the filter before
     /// it evaluates a field, so under a filter that hides the line nothing here
     /// is computed or formatted.
     pub fn log_at_close(&self, remote: SocketAddr) {
@@ -122,6 +180,11 @@ impl Record {
             base_loss_mean_ppm = %or_dash(self.base_loss_mean()),
             base_loss_peak_ppm = %or_dash(self.base_loss_highest()),
             gain_mean_permille = %or_dash(self.gain_mean()),
+            gain_lower_tried = self.lower_tried,
+            gain_lower_kept = self.lower_kept,
+            gain_lower_refused = self.lower_refused,
+            gain_given_up = self.given_up,
+            gain_first_lower = %self.first_lower.as_str(),
             "controller record at close"
         );
     }
@@ -154,6 +217,44 @@ impl Record {
             self.window_time = self
                 .window_time
                 .saturating_add(u128::from(interval.window) * micros * 1000 / min_rtt);
+        }
+    }
+
+    /// Counts one step of the steady gain's rule.
+    pub(super) fn count_gain(&mut self, change: Change) {
+        let ended = match change {
+            Change::LowerTried => {
+                self.lower_tried = self.lower_tried.saturating_add(1);
+                if self.first_lower == FirstLower::None {
+                    self.first_lower = FirstLower::Open;
+                }
+                return;
+            }
+            Change::LowerKept => {
+                self.lower_kept = self.lower_kept.saturating_add(1);
+                FirstLower::Kept
+            }
+            Change::LowerRefused => {
+                self.lower_refused = self.lower_refused.saturating_add(1);
+                FirstLower::Refused
+            }
+            Change::EstimateFell => {
+                self.given_up = self.given_up.saturating_add(1);
+                FirstLower::GivenUp
+            }
+            Change::TooSlow => FirstLower::Dropped,
+            Change::HigherTried | Change::HigherKept | Change::HigherRefused => return,
+        };
+        if self.first_lower == FirstLower::Open {
+            self.first_lower = ended;
+        }
+    }
+
+    /// The steady gain's rule started again because the startup gain
+    /// returned: a first trial still in progress was dropped with it.
+    pub(super) fn gain_restarted(&mut self) {
+        if self.first_lower == FirstLower::Open {
+            self.first_lower = FirstLower::Dropped;
         }
     }
 
@@ -191,5 +292,96 @@ impl Record {
     /// no interval was counted.
     pub fn gain_mean(&self) -> Option<u64> {
         u64::try_from(self.gain.checked_div(self.window_limited.as_micros())?).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(changes: &[Change]) -> Record {
+        let mut record = Record::default();
+        for &change in changes {
+            record.count_gain(change);
+        }
+        record
+    }
+
+    #[test]
+    fn the_trials_of_a_lower_gain_are_counted_by_how_they_ended() {
+        let r = after(&[
+            Change::LowerTried,
+            Change::LowerRefused,
+            Change::LowerTried,
+            Change::LowerKept,
+            Change::HigherTried,
+            Change::HigherRefused,
+            Change::HigherTried,
+            Change::HigherKept,
+            Change::EstimateFell,
+            Change::LowerTried,
+        ]);
+        assert_eq!(
+            (r.lower_tried, r.lower_kept, r.lower_refused, r.given_up),
+            (3, 1, 1, 1),
+            "trials of a higher gain are not counted"
+        );
+        assert_eq!(
+            r.first_lower,
+            FirstLower::Refused,
+            "the first trial's end, not a later one's"
+        );
+    }
+
+    #[test]
+    fn the_first_trial_of_a_lower_gain_ends_once() {
+        assert_eq!(Record::default().first_lower, FirstLower::None);
+        assert_eq!(after(&[Change::LowerTried]).first_lower, FirstLower::Open);
+        for (end, first) in [
+            (Change::LowerKept, FirstLower::Kept),
+            (Change::LowerRefused, FirstLower::Refused),
+            (Change::EstimateFell, FirstLower::GivenUp),
+            (Change::TooSlow, FirstLower::Dropped),
+        ] {
+            assert_eq!(after(&[Change::LowerTried, end]).first_lower, first);
+        }
+
+        // The guard after a kept trial is counted and is not that trial's end.
+        let r = after(&[Change::LowerTried, Change::LowerKept, Change::EstimateFell]);
+        assert_eq!((r.first_lower, r.given_up), (FirstLower::Kept, 1));
+
+        // The startup gain returns with the first trial in progress: the trial
+        // is gone, and the next one is not the first.
+        let mut r = after(&[Change::LowerTried]);
+        r.gain_restarted();
+        assert_eq!(r.first_lower, FirstLower::Dropped);
+        r.count_gain(Change::LowerTried);
+        r.count_gain(Change::LowerKept);
+        assert_eq!((r.first_lower, r.lower_tried), (FirstLower::Dropped, 2));
+
+        // It returns with no trial in progress: nothing changes.
+        let mut r = after(&[Change::LowerTried, Change::LowerKept]);
+        r.gain_restarted();
+        assert_eq!(r.first_lower, FirstLower::Kept);
+        let mut r = Record::default();
+        r.gain_restarted();
+        assert_eq!(r, Record::default());
+    }
+
+    #[test]
+    fn the_first_trial_s_end_prints_a_dash_when_nothing_was_tried() {
+        let texts = [
+            FirstLower::None,
+            FirstLower::Open,
+            FirstLower::Kept,
+            FirstLower::Refused,
+            FirstLower::GivenUp,
+            FirstLower::Dropped,
+        ]
+        .map(FirstLower::as_str);
+        assert_eq!(
+            texts,
+            ["-", "open", "kept", "refused", "given_up", "dropped"]
+        );
     }
 }

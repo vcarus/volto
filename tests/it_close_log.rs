@@ -116,7 +116,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         assert_eq!(
             field_names(record),
             RECORD_FIELDS,
-            "the record line carries `remote` and the nine readings in order: {record}"
+            "the record line carries `remote`, the nine readings and the five of the gain's trials in order: {record}"
         );
         // A tunnel that echoes seven bytes never has more to send than its
         // window lets out, so no time is counted, at the floor or above it.
@@ -131,13 +131,26 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         }
         // The five readings that are means have nothing to be a mean of, and
         // say so with a dash, not with a zero that would read as a measurement.
-        for field in &RECORD_FIELDS[5..] {
+        for field in &RECORD_FIELDS[5..10] {
             assert_eq!(
                 field_text(record, field),
                 "-",
                 "a mean over no time has no value; line was:\n{record}"
             );
         }
+        // No loss window filled, so the gain's rule tried nothing.
+        for field in &RECORD_FIELDS[10..14] {
+            assert_eq!(
+                numeric_field(record, field),
+                0,
+                "no lower gain was tried; line was:\n{record}"
+            );
+        }
+        assert_eq!(
+            field_text(record, RECORD_FIELDS[14]),
+            "-",
+            "a first trial that never started has no end; line was:\n{record}"
+        );
         // Every setup on this connection succeeded.
         for field in ["failed_resolves", "failed_connects", "failed_setup_ms"] {
             assert_eq!(
@@ -506,9 +519,10 @@ const CLOSE_FIELDS: [&str; 16] = [
 ];
 
 /// The fields of the DEBUG line `controller record at close`, in order:
-/// `remote`, the four counts, then the five readings that are means or a
-/// highest value.
-const RECORD_FIELDS: [&str; 10] = [
+/// `remote`, the four counts, the five readings that are means or a highest
+/// value, then the four counts of the steady gain's trials and the end of the
+/// first one.
+const RECORD_FIELDS: [&str; 15] = [
     "remote",
     "window_limited_ms",
     "window_floor_ms",
@@ -519,4 +533,9 @@ const RECORD_FIELDS: [&str; 10] = [
     "base_loss_mean_ppm",
     "base_loss_peak_ppm",
     "gain_mean_permille",
+    "gain_lower_tried",
+    "gain_lower_kept",
+    "gain_lower_refused",
+    "gain_given_up",
+    "gain_first_lower",
 ];

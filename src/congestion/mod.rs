@@ -492,8 +492,12 @@ impl Bbr {
                 packets,
                 self.base.ppm(),
             );
+            if let Some(change) = self.gain.take_change() {
+                self.record.count_gain(change);
+            }
         } else {
             self.gain = Gain::default();
+            self.record.gain_restarted();
         }
         if self.probe.is_none()
             && let Some(left) = self.confirm
@@ -2121,6 +2125,14 @@ mod tests {
             records[0].contains(" DEBUG volto::congestion::record: ")
                 && records[0].contains("remote=192.0.2.1:443 window_limited_ms=300 "),
             "the line is at its own target and starts with `remote`: {}",
+            records[0]
+        );
+        assert!(
+            records[0].ends_with(
+                " gain_lower_tried=0 gain_lower_kept=0 gain_lower_refused=0 \
+                 gain_given_up=0 gain_first_lower=-"
+            ),
+            "the line ends with the counts of the gain's trials: {}",
             records[0]
         );
         assert!(
