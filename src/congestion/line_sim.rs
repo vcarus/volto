@@ -2332,6 +2332,29 @@ fn an_idle_gap_between_two_transfers() {
     }
 }
 
+/// Behind a queue of 50 kB the steady gain comes down, and the record counts
+/// the trials that brought it down: the controller hands every step of the
+/// gain's rule to its record.
+#[test]
+fn the_record_counts_the_trials_that_lower_the_gain() {
+    let mut sc = Scenario::new(55, 0.0, 1).queue(96.0, 50e3);
+    sc.seconds = 20;
+    sc.warmup = 5;
+    let r = run("record", sc, false);
+    let record = r.record;
+    println!("RECORD {record:?}");
+    assert!(r.gain < 1100.0, "the gain came down: {}", r.gain);
+    assert!(
+        record.lower_tried >= 1 && record.lower_kept >= 1,
+        "a kept trial brought it down: {record:?}"
+    );
+    assert!(
+        record.lower_kept + record.lower_refused <= record.lower_tried,
+        "no trial ends twice: {record:?}"
+    );
+    assert_ne!(record.first_lower, super::record::FirstLower::None);
+}
+
 /// The same run twice gives the same numbers.
 #[test]
 fn a_run_depends_only_on_its_scenario() {

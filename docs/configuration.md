@@ -783,7 +783,7 @@ above, their text and fields may change, or the lines may go, in any release.
 record at close`, as the connection ends and just before its close line, and
 only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no
 line. It carries `remote=`, the same value as the close line's, which is what
-joins the two, and nine readings from the controller, read once as the
+joins the two, and fourteen readings from the controller, read once as the
 connection ends. They are reports, not knobs.
 
 - `window_limited_ms=` is the time, after the connection's startup, in which
@@ -802,9 +802,17 @@ connection ends. They are reports, not knobs.
   base loss the window was widened for.
 - `gain_mean_permille=` is the steady gain, 1250 unless the path's loss
   lowered it.
+- `gain_lower_tried=`, `gain_lower_kept=` and `gain_lower_refused=` count the
+  trials of a lower steady gain: how many started, how many kept the lower
+  gain, and how many went back because the loss did not fall.
+- `gain_given_up=` counts the times a lowered gain went back to 1250 because
+  the delivery rate fell by a quarter.
+- `gain_first_lower=` is how the first of those trials ended: `kept`,
+  `refused`, `given_up`, `dropped` for a trial that ended unjudged, `open` for
+  one still running as the connection ended, and `-` when none started.
 
-The last five are read over the window-limited time and print `-` when there
-was none. A sender at the floor sends 240 kB per round trip, whatever the path
+The five from `window_turnover_permille=` to `gain_mean_permille=` are read
+over the window-limited time and print `-` when there was none. A sender at the floor sends 240 kB per round trip, whatever the path
 carries, and on a slow path that is all there is to send. A connection that
 spent seconds at the floor without loss, after a peak several times what the
 floor carries, is one the controller may have held below what the path
