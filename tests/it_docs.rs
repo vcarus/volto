@@ -614,6 +614,10 @@ fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
             millis(volto::tunnel::CONNECT_ATTEMPT_DELAY),
         ),
         (
+            "REMEMBERED_ATTEMPT_DELAY",
+            millis(volto::tunnel::REMEMBERED_ATTEMPT_DELAY),
+        ),
+        (
             "MAX_ATTEMPTS_IN_FLIGHT",
             (
                 volto::tunnel::MAX_ATTEMPTS_IN_FLIGHT as u64,

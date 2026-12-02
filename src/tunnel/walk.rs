@@ -21,6 +21,20 @@ use super::{Unreachable, timed};
 /// history to compute one from.
 pub const CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
+/// How long the walk waits after it starts an attempt on an address that
+/// recently did not answer before it starts the next address beside it (D134).
+///
+/// An attempt that is expected not to answer is no reason to hold the next
+/// address back for the whole [`CONNECT_ATTEMPT_DELAY`]. RFC 8305 §5 allows
+/// history to shape the delay: "If the client has historical RTT data gathered
+/// from other connections to the same host or prefix, it can use this
+/// information to influence its delay." What is remembered here is that an
+/// address did not answer, not a round-trip time, so the use of it is our own
+/// rule. The value is the section's own floor for any such delay: "The
+/// recommended minimum value is 100 milliseconds, which is referred to as the
+/// "Minimum Connection Attempt Delay"."
+pub const REMEMBERED_ATTEMPT_DELAY: Duration = Duration::from_millis(100);
+
 /// The most connect attempts one tunnel has in flight at once (D128).
 ///
 /// Our own rule, not a protocol number. The walk this replaced gave each
@@ -151,11 +165,16 @@ where
 /// Address Selection rule between rules 8 and 9 that prefers addresses with
 /// lower RTTs." The walk keeps no round-trip times. Remembering an address
 /// that did not answer, and trying it last, is our own rule, not that
-/// sentence's. Every other rule below is unchanged by it.
+/// sentence's. It changes one more thing below: the wait behind an attempt on
+/// a remembered address.
 ///
 /// **When an address starts.** The first starts at once. Each next one starts
 /// at the earlier of two moments: [`CONNECT_ATTEMPT_DELAY`] after the most
-/// recent start, or the failure of an attempt in flight. RFC 8305 §5:
+/// recent start, or the failure of an attempt in flight. When the most recent
+/// start was on an address that `remembered` names, the wait is
+/// [`REMEMBERED_ATTEMPT_DELAY`]. That covers the remembered address that
+/// could not be moved: one that was the only address known when the walk
+/// started, with the other family's addresses still to come. RFC 8305 §5:
 /// "Starting a new connection attempt does not affect previous attempts, as
 /// multiple connection attempts may occur in parallel." So an attempt is not
 /// ended when a later one starts. It runs until it answers, fails, or the
@@ -264,6 +283,11 @@ where
             if room {
                 let address = addresses[next];
                 next += 1;
+                // An attempt on an address that recently did not answer holds
+                // the next address back for the shorter delay only (D134).
+                if remembered(address).is_some() {
+                    due = now + REMEMBERED_ATTEMPT_DELAY;
+                }
                 in_flight.push(Attempt {
                     address,
                     began: now,

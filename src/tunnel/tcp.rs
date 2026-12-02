@@ -486,7 +486,9 @@ where
     // wait. `attempts` is how many of the target's addresses the walk started,
     // the one that accepted included. A value above one says that an earlier
     // address failed, or had not answered within
-    // `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128). `setup_ms` runs from
+    // `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128), or within
+    // `tunnel::REMEMBERED_ATTEMPT_DELAY` for an address that recently did not
+    // answer (D134). `setup_ms` runs from
     // the start of this function to the later of two moments, the 200 having
     // been written and the target having answered, so it holds both times. In
     // RFC 9114 §4.4's order the later is the 200, and the rest is its write.
