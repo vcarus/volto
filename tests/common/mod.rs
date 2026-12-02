@@ -81,6 +81,16 @@ pub const IMPATIENT: &str = "[limits]\nmax_idle_timeout = 1\nkeep_alive_interval
 /// one deadline from the other.
 pub const DELIBERATE: &str = "[limits]\nmax_idle_timeout = 2\nkeep_alive_interval = 0\n";
 
+/// RFC 9114 §4.4's order for a TCP CONNECT: the 200 after the target has
+/// connected, so a connect that fails is answered with a 502, 503 or 504 and
+/// `Proxy-Status` rather than a stream reset after an early 200 (D135).
+///
+/// A line of the `[limits]` table, not a whole fragment, because a table may
+/// be opened only once in a file: it goes after a fragment that ends inside
+/// `[limits]` (`DELIBERATE`, `IMPATIENT`), or after a `[limits]` header the
+/// test writes itself.
+pub const RFC_ORDER: &str = "answer_before_connect = false\n";
+
 /// Generous upper bound for a shutdown that should take about as long as its
 /// grace period. Failing this means the grace period is not being enforced.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(20);

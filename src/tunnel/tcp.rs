@@ -202,6 +202,8 @@ impl Teardown {
     ///
     /// One table rather than one per pump: §4.4 gives both directions the same
     /// answer, so the two pumps differing about it could only ever be a defect.
+    /// [`end_for_target_error`] reads it too, for a connect that fails after
+    /// an early 200.
     fn code(self) -> h3api::Code {
         match self {
             // A target error is what the pump that saw it already put on the
@@ -291,18 +293,52 @@ async fn stalled(rx: &mut watch::Receiver<State>, other: State, budget: Duration
 
 /// Establishes a TCP tunnel to `authority` and relays until both directions end.
 pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
-    let Some(tcp) = establish(authority, &mut stream, ctx).await else {
+    let Some(tcp) = establish(authority, &mut stream, ctx, TcpStream::connect).await else {
         return;
     };
     relay(authority, stream, tcp, ctx).await;
 }
 
-/// Parses and admits the target, connects to it and answers the 200, or
+/// Parses and admits the target, answers the 200 and connects to it, or
 /// answers the refusal and returns `None`.
 ///
 /// A step of its own so that what the setup holds (the host, the address
 /// lists, the other family's lookup) is dropped before the relay starts.
-async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Option<TcpStream> {
+/// `dial` opens one connection to one address: `TcpStream::connect`, or a
+/// test's stand-in that decides when the target answers.
+///
+/// # When the 200 goes out
+///
+/// With `[limits] answer_before_connect` on, the default, the 200 is sent as
+/// soon as the target is admitted, and the walk over its addresses runs after
+/// it (D135). A client that sends its first bytes only after the 200 then
+/// sends them while the target connects, which saves each new tunnel the
+/// shorter of the connect and the client's round trip. That order is ours.
+/// RFC 9114 §4.4 puts the answer after the connect: "Once this connection is
+/// successfully established, the proxy sends a HEADERS frame containing a 2xx
+/// series status code to the client". With the key off this function keeps
+/// that order.
+///
+/// Every refusal [`tunnel::admit_target`] makes comes before the 200 in both
+/// orders, so a denied port, a prohibited address and a name that does not
+/// resolve are answered with their status and `Proxy-Status` either way. What
+/// changes is the answer to a connect that fails. Once a 200 has gone out no
+/// other status can follow it, so the stream is ended the way the relay ends
+/// it for a target that fails, which is §4.4's own signal for an error on the
+/// TCP connection: "A TCP connection error is signaled by abruptly terminating
+/// the stream. A proxy treats any error in the TCP connection, which includes
+/// receiving a TCP segment with the RST bit set, as a stream error of type
+/// H3_CONNECT_ERROR." See [`end_for_target_error`].
+async fn establish<D, F>(
+    authority: &str,
+    stream: &mut Stream,
+    ctx: &Context,
+    dial: D,
+) -> Option<TcpStream>
+where
+    D: Fn(std::net::SocketAddr) -> F,
+    F: Future<Output = io::Result<TcpStream>>,
+{
     let stream_id = stream.id();
     // The start of what the established line reports as `setup_ms`.
     let started = tokio::time::Instant::now();
@@ -333,6 +369,27 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
         })
     });
 
+    // D135: the 200 before the connect. Nothing reads the request stream
+    // from here until `relay` splits it, so bytes the client sends behind the
+    // 200 while the target connects stay in the QUIC stream's receive window,
+    // under its flow control, where bytes sent behind the request HEADERS can
+    // already wait. Nothing is buffered here for them.
+    let early = ctx.answer_before_connect;
+    if early && !answer_ok(stream).await {
+        // No address has been dialled, so the fields are the ones that exist
+        // here. `setup_ms` ends when the write of the 200 failed or was given
+        // up.
+        debug!(
+            remote = %ctx.remote,
+            stream_id,
+            authority,
+            resolve_ms = resolve.as_millis(),
+            setup_ms = started.elapsed().as_millis(),
+            "tcp tunnel not established: the 200 was not sent"
+        );
+        return None;
+    }
+
     // Bounded because the slot and the descriptor are held for the walk, and
     // a target that drops SYNs would hold them for the kernel's two minutes of
     // retries. A client reset mid-connect is not noticed; the bound makes that
@@ -345,7 +402,7 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
         first,
         later,
         ctx.connect_timeout,
-        TcpStream::connect,
+        dial,
         || ctx.quota.acquire(),
         |address| ctx.slow_addresses.since(address),
         CONNECT_FAILED,
@@ -361,11 +418,8 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     let tcp = match walk.result {
         Ok(tcp) => tcp,
         Err(failure) => {
-            // RFC 9114 §4.4: a proxy that cannot establish the connection
-            // answers with a non-2xx status rather than resetting the stream.
-            // Which non-2xx follows from the RFC 9209 type, so a timeout is a
-            // 504 and an unreachable target a 503 rather than all of them 502,
-            // and the answer names the address that failed.
+            // Counted and logged the same in both orders: the failed setup
+            // and the time the client waited for its answer.
             ctx.failed_setups.connect(resolve + connect);
             debug!(
                 remote = %ctx.remote,
@@ -374,13 +428,24 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
                 allowed = %crate::logfmt::addresses(&allowed),
                 error = %failure.error,
                 // The times of the established line, for a setup that ended
-                // here: what the client waited before its refusal.
+                // here: what the client waited before its refusal, or before
+                // its stream was reset after an early 200.
                 resolve_ms = resolve.as_millis(),
                 connect_ms = connect.as_millis(),
                 attempts,
                 "failed to connect to target"
             );
-            tunnel::refuse_unreachable(stream, &failure).await;
+            if early {
+                // The 200 is out, so no status can follow it.
+                end_for_target_error(stream);
+            } else {
+                // RFC 9114 §4.4's order: the connection was not established,
+                // so no 2xx was sent, and the answer is a non-2xx status.
+                // Which non-2xx follows from the RFC 9209 type, so a timeout
+                // is a 504 and an unreachable target a 503 rather than all of
+                // them 502, and the answer names the address that failed.
+                tunnel::refuse_unreachable(stream, &failure).await;
+            }
             return None;
         }
     };
@@ -392,21 +457,10 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
 
     let target = tcp.peer_addr().ok();
 
-    // Bounded as every refusal is, for the reason [`tunnel::respond`] gives:
-    // the pumps do not exist until this write returns.
-    let sent = tunnel::respond(
-        stream,
-        Status::OK,
-        Fields::new(),
-        "failed to send 200 for CONNECT",
-        "gave up on a 200 for CONNECT the peer would not take",
-    )
-    .await;
-
-    // A 200 that did not land, by failure or by lapse, leaves a target
-    // connection that will carry nothing: reset it (RFC 9114 §4.4, quoted at
-    // [`abort_target`]).
-    if !sent {
+    // In RFC 9114 §4.4's order, a 200 that did not land, by failure or by
+    // lapse, leaves a target connection that will carry nothing: reset it
+    // (RFC 9114 §4.4, quoted at [`abort_target`]).
+    if !early && !answer_ok(stream).await {
         // The established line's fields at debug, for a target that was
         // reached for a client that did not take the answer. `setup_ms` ends
         // when the write of the 200 failed or was given up, so a client that
@@ -435,8 +489,14 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     // the one that accepted included. A value above one says that an earlier
     // address failed, or had not answered within
     // `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128). `setup_ms` runs from
-    // the start of this function to the 200 having been written, so it holds
-    // both times; the rest is the write of the 200.
+    // the start of this function to the later of two moments, the 200 having
+    // been written and the target having answered, so it holds both times. In
+    // RFC 9114 §4.4's order the later is the 200, and the rest is its write.
+    // With the 200 sent early (D135) the later is the target's answer, and the
+    // rest is the early write of the 200. Either way the line is written once
+    // the target has answered. With the 200 sent early, the client's first
+    // bytes travel during the connect, so only the part of `connect_ms` longer
+    // than the client's round trip delays them.
     info!(
         log_id = "rr3u3t70",
         remote = %ctx.remote,
@@ -450,6 +510,40 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
         "tcp tunnel established"
     );
     Some(tcp)
+}
+
+/// Writes a CONNECT's 200 and answers whether it reached the stream.
+///
+/// Bounded as every refusal is, for the reason [`tunnel::respond`] gives: the
+/// pumps do not exist until this write returns. One call site for each order
+/// in [`establish`], with the same two debug lines.
+async fn answer_ok(stream: &mut Stream) -> bool {
+    tunnel::respond(
+        stream,
+        Status::OK,
+        Fields::new(),
+        "failed to send 200 for CONNECT",
+        "gave up on a 200 for CONNECT the peer would not take",
+    )
+    .await
+}
+
+/// Ends a request stream whose 200 has gone out and whose target could not be
+/// reached: the sending side is reset and the receiving side stopped, both
+/// with `H3_CONNECT_ERROR` (D135).
+///
+/// The code is [`Teardown::code`]'s for a target error, the one the relay puts
+/// on both halves when a target fails after the tunnel has started, so a
+/// connect that fails after an early 200 reaches the client as a target that
+/// failed. The stream is whole here rather than split, so its two ends are
+/// closed through [`Stream::reset`] and [`Stream::stop_receiving`]. No second
+/// HEADERS frame and no DATA are sent. The reset leaves at once whatever
+/// flow-control credit the client grants, and a 200 still in quinn's send
+/// buffer at that moment is discarded with the rest of the stream's data.
+fn end_for_target_error(stream: &mut Stream) {
+    let code = Teardown::TargetError.code();
+    stream.reset(code);
+    stream.stop_receiving(code);
 }
 
 /// Relays between the request stream and `tcp` until both directions end.
@@ -1052,8 +1146,10 @@ fn ensure_window(buf: &mut BytesMut) {
 ///
 /// Armed by `UploadHalf`'s drop for every ending of the upload pump but the
 /// client's FIN (D45), by the three client-abort arms of `target_to_client`,
-/// and by `establish` for a 200 that did not land. The two clean endings never
-/// arm it.
+/// and by `establish` for a 200 that did not land after the target connected,
+/// which happens only with `[limits] answer_before_connect` off. With it on, a
+/// 200 that does not land starts no connect at all. The two clean endings
+/// never arm it.
 ///
 /// On the FIN-then-stalled-client path the kernel decides whether the reset is
 /// sent. The clean FIN went to the target when the client half-closed, so the

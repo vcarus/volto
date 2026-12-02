@@ -1036,3 +1036,384 @@ fn consecutive_reads_come_out_of_one_block() {
              {blocks} blocks, over the {ceiling} that carrying {CARRIED} bytes of each allows"
     );
 }
+
+// -----------------------------------------------------------------------
+// The 200 before the connect (D135)
+// -----------------------------------------------------------------------
+//
+// `establish` on a live loopback request stream, with a dial step the test
+// holds shut until it opens a gate. The gate, not a timer, decides when the
+// target answers, so "the 200 is out before the target has answered" is an
+// order the test fixes rather than a race it hopes to win.
+
+/// The 200 as this server writes it: a HEADERS frame (type 0x01) of three
+/// bytes, the two-byte QPACK prefix of an empty dynamic table, then the static
+/// table's `:status 200` (index 25, RFC 9204 Appendix A) as an indexed field
+/// line, 0xc0 | 25.
+const ANSWERED_200: [u8; 5] = [0x01, 0x03, 0x00, 0x00, 0xd9];
+
+/// The wait for anything that should happen promptly on loopback.
+const PROMPTLY: Duration = Duration::from_secs(10);
+
+/// What a setup test works on: the connection's context, the request stream
+/// as `establish` receives it, and the client's end of that stream, whose
+/// connection is kept so that it stays open.
+struct Setup {
+    ctx: crate::tunnel::Context,
+    stream: crate::h3api::Stream,
+    send: quicapi::SendStream,
+    recv: quicapi::RecvStream,
+    _client: quicapi::Connection,
+}
+
+/// A request stream on a live loopback connection, and the context of that
+/// connection under `limits`, the keys of a `[limits]` table. Loopback targets
+/// are allowed, as `tests/common`'s `ALLOW_PRIVATE` allows them.
+///
+/// The client opens the stream with an empty DATA frame, which carries
+/// nothing to the target and makes the stream exist for the server. With
+/// `stop_first`, the client also stops reading the response before the
+/// stream is handed over, and the server has received that STOP_SENDING by
+/// then, so the write of any answer fails.
+async fn setup(limits: &str, stop_first: bool) -> Setup {
+    let config: crate::config::Config = toml::from_str(&format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n\
+         [security]\nallow_private_networks = true\n[limits]\n{limits}"
+    ))
+    .expect("the test configuration must parse");
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
+    send.write_all(&[0x00, 0x00])
+        .await
+        .expect("write an empty DATA frame");
+    if stop_first {
+        recv.stop(quicapi::VarInt::from_u32(0))
+            .expect("stop the response direction");
+    }
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
+    if stop_first {
+        let stopped = tokio::time::timeout(PROMPTLY, server_send.stopped())
+            .await
+            .expect("the STOP_SENDING reaches the server");
+        assert!(
+            stopped.is_ok(),
+            "the client stopped the stream: {stopped:?}"
+        );
+    }
+    let stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+
+    let ctx = crate::tunnel::Context::new(
+        std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
+        server,
+        crate::h3api::PeerSettings::for_tests(true),
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        std::sync::Arc::default(),
+        std::sync::Arc::new(AtomicU64::new(0)),
+        std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
+        crate::quic::AuthGate::closed(),
+    );
+    Setup {
+        ctx,
+        stream,
+        send,
+        recv,
+        _client: client,
+    }
+}
+
+/// What the gated dial does once its gate opens.
+#[derive(Clone, Copy)]
+enum Then {
+    /// Connects to the address it was given.
+    Connects,
+    /// Fails as a port nobody listens on fails.
+    Refuses,
+}
+
+/// A dial step that counts its calls, waits for a permit of `gate`, and then
+/// does what `then` says.
+fn gated_dial<'a>(
+    gate: &'a std::sync::Arc<tokio::sync::Semaphore>,
+    calls: &'a std::cell::Cell<usize>,
+    then: Then,
+) -> impl Fn(SocketAddr) -> std::pin::Pin<Box<dyn Future<Output = io::Result<TcpStream>>>> + 'a {
+    move |address| {
+        calls.set(calls.get() + 1);
+        let gate = gate.clone();
+        Box::pin(async move {
+            let _permit = gate.acquire().await.expect("the gate stays open");
+            match then {
+                Then::Connects => TcpStream::connect(address).await,
+                Then::Refuses => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            }
+        })
+    }
+}
+
+/// Reads the client's next bytes, which must be the 200 and nothing else.
+async fn reads_the_200(recv: &mut quicapi::RecvStream, what: &str) {
+    let mut answer = [0u8; ANSWERED_200.len()];
+    tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut answer))
+        .await
+        .unwrap_or_else(|_| panic!("{what}: no 200 reached the client"))
+        .expect("read the 200");
+    assert_eq!(answer, ANSWERED_200, "{what}: the response is the 200");
+}
+
+/// Asserts that both halves of the client's request stream were ended with
+/// H3_CONNECT_ERROR: the response direction reset, the upload stopped.
+async fn ends_with_connect_error(send: &quicapi::SendStream, recv: &mut quicapi::RecvStream) {
+    let connect_error = crate::h3api::Code::H3_CONNECT_ERROR.value();
+    let next = tokio::time::timeout(PROMPTLY, recv.read_chunk(usize::MAX, true))
+        .await
+        .expect("the response direction ends");
+    match next {
+        Err(quicapi::ReadError::Reset(code)) => assert_eq!(code.into_inner(), connect_error),
+        other => panic!("after the 200 the response must be reset, not {other:?}"),
+    }
+    let stopped = tokio::time::timeout(PROMPTLY, send.stopped())
+        .await
+        .expect("the upload is stopped");
+    assert_eq!(
+        stopped.ok().flatten().map(quicapi::VarInt::into_inner),
+        Some(connect_error),
+        "the upload must be stopped with the code the response was reset with"
+    );
+}
+
+/// With the key on, the default, the 200 reaches the client while the dial
+/// is still held, and the tunnel is established once the target answers.
+#[tokio::test]
+async fn the_200_goes_out_before_the_target_answers() {
+    let Setup {
+        ctx,
+        mut stream,
+        mut recv,
+        ..
+    } = setup("", false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let authority = listener.local_addr().expect("address").to_string();
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = std::cell::Cell::new(0);
+
+    let (tcp, ()) = tokio::join!(
+        super::establish(
+            &authority,
+            &mut stream,
+            &ctx,
+            gated_dial(&gate, &calls, Then::Connects)
+        ),
+        async {
+            reads_the_200(&mut recv, "with the dial held").await;
+            gate.add_permits(1);
+        },
+    );
+
+    let tcp = tcp.expect("the target answered once the gate opened");
+    assert_eq!(tcp.peer_addr().ok(), listener.local_addr().ok());
+    assert_eq!(calls.get(), 1, "one address, one dial");
+}
+
+/// Bytes the client sends after the 200 and before the target answers reach
+/// the target, in order, once it does.
+///
+/// They wait in the QUIC stream's receive window: nothing reads the request
+/// stream until the relay splits it.
+#[tokio::test]
+async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
+    let Setup {
+        ctx,
+        mut stream,
+        mut send,
+        mut recv,
+        ..
+    } = setup("", false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let authority = listener.local_addr().expect("address").to_string();
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = std::cell::Cell::new(0);
+
+    let (tcp, ()) = tokio::join!(
+        super::establish(
+            &authority,
+            &mut stream,
+            &ctx,
+            gated_dial(&gate, &calls, Then::Connects)
+        ),
+        async {
+            reads_the_200(&mut recv, "with the dial held").await;
+            // Two DATA frames, the first bytes a client sends once it has
+            // its 200, while the target has not answered yet.
+            send.write_all(&[0x00, 0x06, b'f', b'i', b'r', b's', b't', b' '])
+                .await
+                .expect("send the first frame");
+            send.write_all(&[0x00, 0x06, b's', b'e', b'c', b'o', b'n', b'd'])
+                .await
+                .expect("send the second frame");
+            gate.add_permits(1);
+        },
+    );
+    let tcp = tcp.expect("the target answered once the gate opened");
+
+    let relayed = tokio::time::timeout(PROMPTLY, async {
+        tokio::join!(super::relay(&authority, stream, tcp, &ctx), async {
+            let (mut target, _) = listener.accept().await.expect("accept");
+            let mut received = [0u8; 12];
+            tokio::io::AsyncReadExt::read_exact(&mut target, &mut received)
+                .await
+                .expect("the target reads the client's bytes");
+            assert_eq!(&received, b"first second");
+            // The target hangs up and the client finishes: both
+            // directions end and the relay returns.
+            drop(target);
+            send.finish().expect("finish the upload");
+        })
+    })
+    .await;
+    assert!(relayed.is_ok(), "the relay ended");
+}
+
+/// A dial that fails after the 200 ends the stream with H3_CONNECT_ERROR on
+/// both halves, sends no other status, and is counted as a failed connect.
+#[tokio::test]
+async fn a_connect_that_fails_after_the_200_ends_both_halves_with_connect_error() {
+    let Setup {
+        ctx,
+        mut stream,
+        send,
+        mut recv,
+        ..
+    } = setup("", false).await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = std::cell::Cell::new(0);
+
+    let (tcp, ()) = tokio::join!(
+        super::establish(
+            "127.0.0.1:9",
+            &mut stream,
+            &ctx,
+            gated_dial(&gate, &calls, Then::Refuses)
+        ),
+        async {
+            reads_the_200(&mut recv, "with the dial held").await;
+            gate.add_permits(1);
+        },
+    );
+
+    assert!(tcp.is_none(), "a refused dial establishes nothing");
+    ends_with_connect_error(&send, &mut recv).await;
+    let (resolves, connects, _) = ctx.failed_setups.read();
+    assert_eq!(
+        (resolves, connects),
+        (0, 1),
+        "one failed connect is counted"
+    );
+}
+
+/// The budget ending after the 200 ends the stream the same way.
+///
+/// One second of `connect_timeout` and a dial that never completes, on the
+/// real clock: the QUIC connection under the stream runs timers of its own.
+#[tokio::test]
+async fn the_budget_ending_after_the_200_ends_both_halves_with_connect_error() {
+    let Setup {
+        ctx,
+        mut stream,
+        send,
+        mut recv,
+        ..
+    } = setup("connect_timeout = 1", false).await;
+    let started = tokio::time::Instant::now();
+
+    let (tcp, ()) = tokio::join!(
+        super::establish("127.0.0.1:9", &mut stream, &ctx, |_| {
+            std::future::pending::<io::Result<TcpStream>>()
+        }),
+        reads_the_200(&mut recv, "with the dial in flight"),
+    );
+
+    assert!(
+        tcp.is_none(),
+        "a dial that never answers establishes nothing"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the budget, not something sooner, ended the setup"
+    );
+    ends_with_connect_error(&send, &mut recv).await;
+    assert_eq!(ctx.failed_setups.read().1, 1);
+}
+
+/// A 200 that cannot be written starts no dial.
+#[tokio::test]
+async fn a_200_that_is_not_sent_dials_nothing() {
+    let Setup {
+        ctx, mut stream, ..
+    } = setup("", true).await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let calls = std::cell::Cell::new(0);
+
+    let tcp = tokio::time::timeout(
+        PROMPTLY,
+        super::establish(
+            "127.0.0.1:9",
+            &mut stream,
+            &ctx,
+            gated_dial(&gate, &calls, Then::Refuses),
+        ),
+    )
+    .await
+    .expect("the setup ends");
+
+    assert!(tcp.is_none());
+    assert_eq!(calls.get(), 0, "a 200 that did not land must dial nothing");
+    assert_eq!(
+        ctx.failed_setups.read().1,
+        0,
+        "no connect was tried, so none failed"
+    );
+}
+
+/// With the key off, RFC 9114 §4.4's order: nothing is on the stream while
+/// the dial is held, and a dial that fails is answered with a status, which
+/// is a HEADERS frame and not a reset.
+#[tokio::test]
+async fn with_the_key_off_the_status_follows_the_connect() {
+    let Setup {
+        ctx,
+        mut stream,
+        mut recv,
+        ..
+    } = setup("answer_before_connect = false", false).await;
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = std::cell::Cell::new(0);
+
+    let (tcp, ()) = tokio::join!(
+        super::establish(
+            "127.0.0.1:9",
+            &mut stream,
+            &ctx,
+            gated_dial(&gate, &calls, Then::Refuses)
+        ),
+        async {
+            let mut byte = [0u8; 1];
+            let early =
+                tokio::time::timeout(Duration::from_millis(300), recv.read_exact(&mut byte)).await;
+            assert!(early.is_err(), "nothing may be sent before the connect");
+            gate.add_permits(1);
+        },
+    );
+
+    assert!(tcp.is_none());
+    let mut kind = [0u8; 1];
+    tokio::time::timeout(PROMPTLY, recv.read_exact(&mut kind))
+        .await
+        .expect("the refusal arrives")
+        .expect("the refusal is a frame, not a reset");
+    assert_eq!(kind, [0x01], "the refusal is a HEADERS frame");
+    assert_eq!(ctx.failed_setups.read().1, 1);
+}

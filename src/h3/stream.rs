@@ -439,11 +439,13 @@ impl Stream {
     /// This is what makes TCP half-close expressible: one direction can finish
     /// while the other keeps flowing.
     ///
-    /// Both tunnels call this immediately after answering the CONNECT with a
-    /// 2xx, so this is also where "the CONNECT method has completed" happens:
-    /// from here the reader applies RFC 9114 §4.4's rule that only DATA may
-    /// follow, deciding it from each frame's header rather than after its
-    /// payload.
+    /// Both tunnels call this after answering the CONNECT with a 2xx, before
+    /// anything reads the stream again: CONNECT-UDP immediately, and a TCP
+    /// tunnel that answers before its target connects (D135) once the target
+    /// has answered. So this is also where "the CONNECT method has completed"
+    /// happens for the reader: from here it applies RFC 9114 §4.4's rule that
+    /// only DATA may follow, deciding it from each frame's header rather than
+    /// after its payload.
     pub fn split(self) -> (Writer, Reader) {
         let mut frames = self.frames;
         frames.connect_completed();
@@ -818,6 +820,21 @@ pub(crate) fn tunnel_halves(
     send: quicapi::SendStream,
     recv: quicapi::RecvStream,
 ) -> (Writer, Reader) {
+    read_stream(quic, send, recv).split()
+}
+
+/// The [`Stream`] a resolved request hands a tunnel before it is answered,
+/// over the request stream `send` and `recv` of the live QUIC connection
+/// `quic`, for the tunnels' unit tests.
+///
+/// The stream's request is taken as read: whatever the client has sent on
+/// `recv` is still unread, and the reader decodes it once the stream is split.
+#[cfg(test)]
+pub(crate) fn read_stream(
+    quic: quicapi::Connection,
+    send: quicapi::SendStream,
+    recv: quicapi::RecvStream,
+) -> Stream {
     let handle = Handle::for_tests(quic);
     let frames = FrameReader::on_request_stream(recv, handle.budget());
     Stream {
@@ -825,7 +842,6 @@ pub(crate) fn tunnel_halves(
         writer: Writer { send },
         frames,
     }
-    .split()
 }
 
 /// What one decoded item of a tunnel's body is to a [`Reader`]: a piece to hand
