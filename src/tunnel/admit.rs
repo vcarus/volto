@@ -220,6 +220,7 @@ pub(crate) async fn admit_target(
                 host,
                 port,
                 reason = %failure,
+                resolve_ms = resolve.as_millis(),
                 "failed to resolve target"
             );
             refuse_because(stream, error).await;

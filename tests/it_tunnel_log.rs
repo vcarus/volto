@@ -23,8 +23,9 @@ mod common;
 use std::net::SocketAddr;
 
 use bytes::Bytes;
+use common::rawstream::{connect_headers_frame, connect_udp_headers_frame, withheld_200_is_reset};
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TestServer, close_and_drain, closed_address,
+    ALLOW_PRIVATE, DELIBERATE, H3Client, SharedBuffer, TestServer, close_and_drain, closed_address,
     connect_request, echoes, field_text, numeric_field, open_tcp_tunnel, open_udp_session,
     respond_to, send_udp_payload, spawn_drain_then_reply_target, spawn_echo_target,
     spawn_reset_after_read_target, spawn_udp_target, udp_round_trip, unresolvable_host,
@@ -270,6 +271,111 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
             "the tunnel line must carry its connection's remote: {line}"
         );
     }
+}
+
+/// A setup that failed says how long the client had waited, as the established
+/// lines do for a setup that succeeded: `resolve_ms` on a failed lookup,
+/// `resolve_ms`, `connect_ms` and `attempts` on a failed connect, and the
+/// established line's own times on a setup whose 200 was not sent.
+///
+/// The last one is a target that was reached for a client that did not take
+/// the answer, which `rawstream::withheld_200_is_reset` provokes with a peer
+/// that grants no stream window. Without these fields a reading can count such
+/// setups and cannot say whether their clients had waited 50 ms or 3 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_setup_carries_the_times_the_client_waited() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let refusing = closed_address().await;
+    let tcp_target = spawn_echo_target().await;
+    let udp_target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
+    let mark = buffer.mark();
+
+    let mut client = H3Client::connect(&server).await;
+    let response = respond_to(&mut client, connect_request(&refusing.to_string())).await;
+    assert_eq!(response.status, Status::BAD_GATEWAY);
+    let unreachable = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "failed to connect to target",
+                &format!("authority=\"{refusing}\""),
+            ],
+        )
+        .await;
+    // An IP literal on loopback that refuses at once: no lookup, one attempt.
+    assert_eq!(
+        numeric_field(&unreachable, "resolve_ms"),
+        0,
+        "{unreachable}"
+    );
+    assert!(
+        numeric_field(&unreachable, "connect_ms") < 5_000,
+        "{unreachable}"
+    );
+    assert_eq!(numeric_field(&unreachable, "attempts"), 1, "{unreachable}");
+
+    // A name of this test's own, so the line found is not the other record
+    // test's: as `unresolvable_host`, too long for any resolver to be asked.
+    let unresolvable = vec!["b".repeat(60); 5].join(".") + ".invalid";
+    let response = respond_to(&mut client, connect_request(&format!("{unresolvable}:443"))).await;
+    assert_eq!(response.status, Status::BAD_GATEWAY);
+    let unresolved = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "failed to resolve target",
+                &format!("host=\"{unresolvable}\""),
+            ],
+        )
+        .await;
+    assert!(
+        numeric_field(&unresolved, "resolve_ms") < 60_000,
+        "{unresolved}"
+    );
+
+    withheld_200_is_reset(&server, connect_headers_frame(&tcp_target.to_string())).await;
+    let tcp = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "tcp tunnel not established: the 200 was not sent",
+                &format!("authority=\"{tcp_target}\""),
+            ],
+        )
+        .await;
+    assert!(!field_text(&tcp, "remote").is_empty(), "{tcp}");
+    assert_eq!(field_text(&tcp, "target"), tcp_target.to_string(), "{tcp}");
+    assert_eq!(numeric_field(&tcp, "resolve_ms"), 0, "{tcp}");
+    assert_eq!(numeric_field(&tcp, "attempts"), 1, "{tcp}");
+    assert!(
+        numeric_field(&tcp, "connect_ms") <= numeric_field(&tcp, "setup_ms"),
+        "`setup_ms` holds the connect and the wait for the 200: {tcp}"
+    );
+
+    withheld_200_is_reset(
+        &server,
+        connect_udp_headers_frame(&server.addr.to_string(), "127.0.0.1", udp_target.port()),
+    )
+    .await;
+    let udp = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "udp session not established: the 200 was not sent",
+                &format!("target={udp_target}"),
+            ],
+        )
+        .await;
+    assert!(!field_text(&udp, "remote").is_empty(), "{udp}");
+    assert!(
+        numeric_field(&udp, "resolve_ms") <= numeric_field(&udp, "setup_ms"),
+        "{udp}"
+    );
 }
 
 /// The `tcp tunnel closed` line of the tunnel to `target`, logged after `mark`.
