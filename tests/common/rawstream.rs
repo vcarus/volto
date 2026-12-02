@@ -736,8 +736,10 @@ pub fn expect_reset<'a>(
 /// server resets the stream rather than wait for the window, and keeps the
 /// connection.
 ///
-/// The 200 that opens a tunnel or a session is bounded like every refusal. It
-/// is written after the target socket exists, and the task that would notice
+/// The 200 that opens a tunnel or a session is bounded like every refusal. A
+/// session's is written after the target socket exists, and so is a TCP
+/// tunnel's in RFC 9114 §4.4's order; a TCP tunnel's early 200 (D135) is
+/// written before any address is dialled. Either way the task that would notice
 /// the client giving up starts only after this write, so a peer that grants no
 /// flow-control credit would otherwise park the request task with the socket
 /// in its hand for as long as the connection lasts. RFC 9114 §8.1's

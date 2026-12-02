@@ -663,6 +663,7 @@ fn a_config_from_an_older_release_still_loads_with_defaults_for_what_it_lacks() 
     // defaults rather than leaving the file half-applied.
     assert!(cfg.security.expected_sni.is_empty());
     assert!(!cfg.security.require_ech);
+    assert!(cfg.limits.answer_before_connect);
     assert_eq!(cfg.server.ech_key, None);
     assert_eq!(cfg.server.ech_previous_key, None);
     assert_eq!(cfg.limits.mtu_upper_bound, None);

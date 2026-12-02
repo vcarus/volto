@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::walk::Walk;
+use super::walk::{Later, Walk, first_reachable_then};
 
 /// How long an address that did not answer is tried after a target's other
 /// addresses, counted from the most recent attempt on it that did not answer
@@ -25,11 +25,19 @@ pub const SLOW_ADDRESS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 ///
 /// Our own rule, not a protocol number. An authenticated client can add an
 /// address only by making this host dial it and wait for at least
-/// [`super::CONNECT_ATTEMPT_DELAY`], one tunnel per try. This bound keeps even
-/// that harmless: the table never grows past it, and a full table drops its
-/// expired entries first and then the entry that did not answer longest ago.
-/// The worst a client can do is push another target's address out of the
-/// table, which puts that address back in resolution order.
+/// [`super::CONNECT_ATTEMPT_DELAY`], one tunnel per try. The table never
+/// grows past this bound, and a full table drops its expired entries first
+/// and then the entry that did not answer longest ago.
+///
+/// What a client can do to another client's tunnels through the table is
+/// bounded by what an entry does. It can push an address out, which puts that
+/// address back in resolution order. It can also put an address in: a name it
+/// controls that resolves to an address which needs longer than the delay to
+/// connect, beside an address of its own that answers at once, records the
+/// first one. For [`SLOW_ADDRESS_LIFETIME`] every tunnel then starts that
+/// address after its target's other addresses. No address is skipped, so the
+/// cost to the other tunnel is the place in the order, and a target with one
+/// address is walked as before.
 pub const SLOW_ADDRESS_CAPACITY: usize = 256;
 
 /// The target addresses that recently did not answer a connect attempt, with
@@ -87,9 +95,44 @@ impl SlowAddresses {
         self.lock().remove(&address);
     }
 
+    /// [`first_reachable_then`] with this table: the walk orders the addresses
+    /// by what the table remembers, and the table then learns what the walk
+    /// found.
+    ///
+    /// The one place the two are joined, so a TCP tunnel and the tests of the
+    /// walk run the same composition. The other arguments are the walk's own.
+    pub(crate) async fn walk<T, D, F, L, S, G>(
+        &self,
+        first: Vec<SocketAddr>,
+        later: Option<Later<L>>,
+        budget: Option<Duration>,
+        dial: D,
+        spare: S,
+        failed: &'static str,
+    ) -> Walk<T>
+    where
+        D: Fn(SocketAddr) -> F,
+        F: std::future::Future<Output = std::io::Result<T>>,
+        L: std::future::Future<Output = Vec<SocketAddr>>,
+        S: Fn() -> Option<G>,
+    {
+        let walk = first_reachable_then(
+            first,
+            later,
+            budget,
+            dial,
+            spare,
+            |address| self.since(address),
+            failed,
+        )
+        .await;
+        self.learn(&walk);
+        walk
+    }
+
     /// Records what `walk` learned: each address that did not answer is
     /// remembered, and the address that answered is forgotten.
-    pub(crate) fn learn<T>(&self, walk: &Walk<T>) {
+    fn learn<T>(&self, walk: &Walk<T>) {
         for address in &walk.silent {
             self.record(*address);
         }

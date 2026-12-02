@@ -387,8 +387,10 @@ impl Context {
     }
 }
 
-/// The tunnel setups of one connection that ended in a 502, a 503 or a 504
-/// because the name did not resolve or the target could not be reached.
+/// The tunnel setups of one connection that failed because the name did not
+/// resolve or the target could not be reached: those answered with a 502, a
+/// 503 or a 504, and the TCP connects that failed after an early 200 and ended
+/// in a reset of the stream (D135).
 ///
 /// Such a setup prints at debug only, as every refusal does, because a peer
 /// can provoke as many as it likes (D97). These counts are what the production

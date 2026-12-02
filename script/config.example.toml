@@ -105,8 +105,10 @@ users = [
 # connection's whole max_targets_per_conn on tunnels that will never open.
 #
 # A lookup that runs out of budget is answered with 504 and
-# `Proxy-Status: volto; error=dns_timeout`; a connect that runs out is answered
-# with 504 and `error=connection_timeout`. Unlike the transport parameters below,
+# `Proxy-Status: volto; error=dns_timeout`. A connect that runs out is answered
+# with 504 and `error=connection_timeout` when answer_before_connect is false,
+# and with a reset of the stream after its 200 when it is true, the default.
+# Unlike the transport parameters below,
 # this is a per-request budget rather than something negotiated at handshake
 # time: a reload applies it to connections accepted after it, and every request
 # such a connection makes gets the whole budget afresh. `0` disables the budget

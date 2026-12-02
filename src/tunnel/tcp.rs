@@ -398,17 +398,15 @@ where
     // longer in flight (D128). An address that recently did not answer is
     // tried after the target's others, and what this walk learns about its
     // addresses goes back into the server's table (D134).
-    let (walk, walked) = tunnel::timed(tunnel::first_reachable_then(
+    let (walk, walked) = tunnel::timed(ctx.slow_addresses.walk(
         first,
         later,
         ctx.connect_timeout,
         dial,
         || ctx.quota.acquire(),
-        |address| ctx.slow_addresses.since(address),
         CONNECT_FAILED,
     ))
     .await;
-    ctx.slow_addresses.learn(&walk);
     // A wait for the other family's lookup with no attempt in flight is lookup
     // time, so it moves from `connect_ms` to `resolve_ms`.
     let resolve = resolve + walk.waited;

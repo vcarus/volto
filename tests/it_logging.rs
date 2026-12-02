@@ -50,7 +50,16 @@ async fn inbound_requests_are_logged_with_every_header() {
         .send_request(request)
         .await
         .expect("send the request");
-    let _ = tokio::time::timeout(TIMEOUT, stream.recv_response()).await;
+    let answer = tokio::time::timeout(TIMEOUT, stream.recv_response())
+        .await
+        .expect("the request is answered");
+    if let Err(error) = answer {
+        assert_eq!(
+            volto::h3api::peer_reset_code(&error),
+            Some(volto::h3api::Code::H3_CONNECT_ERROR.value()),
+            "a reset in place of the response is the failed connect: {error:?}"
+        );
+    }
 
     let logged = buffer.contents();
 
