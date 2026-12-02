@@ -1,7 +1,7 @@
 //! The QUIC transport parameters a running server applies: the configured idle
 //! timeout, its reload to new connections only, and the stream allowance and
-//! receive window that authentication raises. `src/quic/transport.rs` asserts
-//! the values in `TransportConfig`; these tests assert what reaches the wire.
+//! receive window that authentication raises. `src/quic/transport/tests.rs`
+//! asserts the values in `TransportConfig`; these tests assert what reaches the wire.
 //!
 //! The reload matters for operations: `docs/deployment.md` tells an operator to
 //! lower `keep_alive_interval` when the relay's conntrack timeout is shorter

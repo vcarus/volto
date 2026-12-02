@@ -631,7 +631,7 @@ fn refused_on(kind: StreamKind) -> &'static [u64] {
         // there as H3_MISSING_SETTINGS (RFC 9114 §6.2.1), and the
         // second-SETTINGS and post-SETTINGS rules cannot be reached without a
         // SETTINGS first. The strict kind's ordering is pinned by the unit test
-        // in `src/h3/frame.rs` and by `it_hostile`.
+        // in `src/h3/frame/tests.rs` and by `it_hostile`.
         StreamKind::ServerControl => &[],
         StreamKind::Request => &[
             frame::SETTINGS,
@@ -1596,7 +1596,7 @@ proptest! {
     /// Arbitrary and near-miss bytes: no panic, and nothing that decodes may be
     /// past the limit it was decoded against.
     ///
-    /// `src/h3/qpack.rs`'s own `arbitrary_bytes_never_panic_the_decoder` states
+    /// `src/h3/qpack/tests.rs`'s `arbitrary_bytes_never_panic_the_decoder` states
     /// the first half over unstructured `Vec<u8>`; what this adds is a generator
     /// that actually reaches the field-line branches -- a random byte string
     /// almost always dies on the prefix -- and the size claim about a success.
@@ -2161,7 +2161,7 @@ proptest! {
 // reached. It takes a `Vec<qpack::Field>` and returns, so a property can put an
 // arbitrary *combination* of pseudo-headers through it -- which is what the
 // rules are about, and what a live request stream cannot supply at proptest's
-// rates. `src/h3/request.rs`'s own tests are the table of named cases; these are
+// rates. `src/h3/request/tests.rs` is the table of named cases; these are
 // the combinations between them.
 //
 // The properties state what the function does, which is not always what the RFC
