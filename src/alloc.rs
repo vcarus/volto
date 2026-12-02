@@ -6,10 +6,11 @@
 //! The release binaries are static musl builds, and `Cargo.toml` says above the
 //! `mimalloc` dependency why their allocator is replaced.
 //!
-//! The binary installs it with `#[global_allocator]` in `src/main.rs`. The
-//! library installs nothing, because the allocator is a choice for the final
-//! executable. `tests/it_bench.rs` wraps the same type in its counting
-//! allocator, so the benchmark measures the allocator a release ships with.
+//! The binary installs it with `#[global_allocator]` in
+//! `src/bin/volto/main.rs`. The library installs nothing, because the
+//! allocator is a choice for the final executable. `tests/it_bench.rs` wraps
+//! the same type in its counting allocator, so the benchmark measures the
+//! allocator a release ships with.
 //!
 //! [`Global`] is a type alias, not a wrapper type. Both possible types already
 //! implement [`std::alloc::GlobalAlloc`], so nothing here needs `unsafe`, and

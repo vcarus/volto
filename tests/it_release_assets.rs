@@ -2050,12 +2050,12 @@ fn has_unsafe_keyword(code: &str) -> bool {
 /// `src/lib.rs` carries `#![deny(unsafe_code)]` rather than `forbid`, because
 /// the server's TLS (D115) is a binding to AWS-LC's libssl that needs `unsafe`,
 /// and `forbid` cannot be lifted for one module. What `forbid` gave by itself is
-/// asserted here instead: `main.rs` still forbids it, `lib.rs` denies it, the
-/// one `allow(unsafe_code)` in `src/` is the one on `mod awslc` in `src/tls.rs`,
-/// and no file outside `src/tls/awslc/` writes the keyword. Inside that
-/// directory every `unsafe` block and `unsafe impl` has a `SAFETY:` comment
-/// above it, among the lines of the same statement, and every `unsafe fn` a
-/// `# Safety` section in its doc comment.
+/// asserted here instead: `bin/volto/main.rs`, the binary's root, still forbids
+/// it, `lib.rs` denies it, the one `allow(unsafe_code)` in `src/` is the one on
+/// `mod awslc` in `src/tls.rs`, and no file outside `src/tls/awslc/` writes the
+/// keyword. Inside that directory every `unsafe` block and `unsafe impl` has a
+/// `SAFETY:` comment above it, among the lines of the same statement, and every
+/// `unsafe fn` a `# Safety` section in its doc comment.
 #[test]
 fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
     let root = source_root();
@@ -2144,7 +2144,7 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
             .collect::<Vec<_>>()
     };
     assert!(
-        code_of("main.rs")
+        code_of("bin/volto/main.rs")
             .iter()
             .any(|l| l.trim() == "#![forbid(unsafe_code)]")
     );

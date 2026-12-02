@@ -203,9 +203,10 @@ const READ_LAG: Duration = Duration::from_millis(250);
 /// them late.
 const AT_LEAST: usize = 3;
 
-/// Worker threads of the stall tests' runtime: `start` in `src/main.rs`
-/// builds the same multi-thread runtime, with as many as the host has
-/// cores, and a small fixed number makes every one of them reachable.
+/// Worker threads of the stall tests' runtime: `start` in
+/// `src/bin/volto/main.rs` builds the same multi-thread runtime, with as
+/// many as the host has cores, and a small fixed number makes every one of
+/// them reachable.
 const WORKERS: usize = 2;
 
 /// The datagrams that reach a socket file, each with the moment the
@@ -273,7 +274,8 @@ impl Arrivals {
     }
 }
 
-/// The runtime `start` in `src/main.rs` builds, with [`WORKERS`] workers.
+/// The runtime `start` in `src/bin/volto/main.rs` builds, with [`WORKERS`]
+/// workers.
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)

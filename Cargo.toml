@@ -187,11 +187,12 @@ socket2 = "0.6"
 # `libc`, `socket2` and `cfg-if`, all three already in the tree.
 dns-lookup = "4.0.2"
 
-# The global allocator of the musl builds, installed in `src/main.rs` through
-# `src/alloc.rs`. The release binaries are static musl, which `tests/it_bench.rs`
-# measured costlier in CPU than `x86_64-unknown-linux-gnu` with identical
-# allocation counts, so the gap is libc, and musl's `malloc` is the first part
-# of it to replace. The measurement is in the commit that added this.
+# The global allocator of the musl builds, installed in `src/bin/volto/main.rs`
+# through `src/alloc.rs`. The release binaries are static musl, which
+# `tests/it_bench.rs` measured costlier in CPU than `x86_64-unknown-linux-gnu`
+# with identical allocation counts, so the gap is libc, and musl's `malloc` is
+# the first part of it to replace. The measurement is in the commit that added
+# this.
 #
 # musl only: glibc's allocator already keeps per-thread caches, and the gnu,
 # macOS and test builds stay on `std::alloc::System`, so mimalloc is not
@@ -397,9 +398,10 @@ strip = true
 [lints.rust]
 # The default for every target in the package, tests and examples included: a
 # new file that wants `unsafe` must argue for a file-level `allow` (today there
-# are three in tests). In `src/`, `main.rs` carries `forbid`, which an inner
-# `allow` cannot weaken, and `lib.rs` carries `deny` with one module-level
-# `allow`, on the libssl binding `tls::awslc` (D115); `src/lib.rs` says why.
+# are three in tests). In `src/`, `bin/volto/main.rs` carries `forbid`, which
+# an inner `allow` cannot weaken, and `lib.rs` carries `deny` with one
+# module-level `allow`, on the libssl binding `tls::awslc` (D115); `src/lib.rs`
+# says why.
 unsafe_code = "deny"
 
 [lints.clippy]
