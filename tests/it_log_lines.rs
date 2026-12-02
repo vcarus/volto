@@ -38,9 +38,10 @@
 //! rather than an accident.
 //!
 //! Comments are excluded, so the prose explaining a line does not count as the
-//! line, and `#[cfg(test)]` items are excluded, so `main.rs`'s syslog-formatter
-//! test — which writes one event per level on purpose — is not mistaken for
-//! something a peer can reach.
+//! line. `#[cfg(test)]` items are excluded, and so is a file its parent
+//! declares under `#[cfg(test)]`, so the binary's syslog-formatter test in
+//! `bin/volto/subscriber/tests.rs` — which writes one event per level on
+//! purpose — is not mistaken for something a peer can reach.
 //!
 //! # What this gate does *not* claim
 //!
@@ -56,6 +57,7 @@ mod scripts;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use scripts::{code_lines, literal_len, read_text, repo_root, rust_files, source_root};
 
@@ -171,7 +173,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "f9be058r",
-        file: "main.rs",
+        file: "bin/volto/main.rs",
         message: "{warning}",
         bound: Bound::Lifecycle,
         reason: "One per warning the loaded configuration produced, at startup, \
@@ -179,14 +181,14 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "fle471bm",
-        file: "main.rs",
+        file: "bin/volto/main.rs",
         message: "volto stopped",
         bound: Bound::Lifecycle,
         reason: "The last line the process writes.",
     },
     Accounted {
         id: "9lq1eh39",
-        file: "main.rs",
+        file: "bin/volto/main.rs",
         message: "the QUIC endpoint stopped without a shutdown; exiting with an error \
                   so that the service manager starts volto again",
         bound: Bound::Lifecycle,
@@ -195,7 +197,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "huvnt4b6",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "could not install the SIGHUP handler; reload is unavailable",
         bound: Bound::Lifecycle,
         reason: "Once at startup, on the path that then gives up on reload \
@@ -203,7 +205,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "ihxwv0oi",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "received SIGHUP, reloading configuration",
         bound: Bound::Lifecycle,
         reason: "One per SIGHUP, and a signal comes from the host's own operator \
@@ -211,14 +213,14 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "k977pzqe",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "configuration reload failed; the running configuration is unchanged",
         bound: Bound::Lifecycle,
         reason: "At most one per SIGHUP, on the same operator-driven path.",
     },
     Accounted {
         id: "r7m2xq4p",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "the configuration reload task panicked; the running configuration \
                   may have changed",
         bound: Bound::Lifecycle,
@@ -227,7 +229,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "retzfd0c",
-        file: "main.rs",
+        file: "bin/volto/subscriber.rs",
         message: "log.level changed, and the new filter is in force",
         bound: Bound::Lifecycle,
         reason: "At most one per successful reload, and only when the operator's \
@@ -236,7 +238,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "7xbev1yj",
-        file: "main.rs",
+        file: "bin/volto/subscriber.rs",
         message: "log.level changed, but RUST_LOG is set and overrides it; the filter in \
                   force is unchanged. Unset RUST_LOG in the service environment and restart \
                   for log.level to apply.",
@@ -247,7 +249,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "u0squu9v",
-        file: "main.rs",
+        file: "bin/volto/subscriber.rs",
         message: "log.level could not be applied; the filter in force is unchanged",
         bound: Bound::Lifecycle,
         reason: "At most one per successful reload whose log.level differs from \
@@ -256,7 +258,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "c3n8kq2w",
-        file: "main.rs",
+        file: "bin/volto/subscriber.rs",
         message: "RUST_LOG is set but is not a valid filter, so it was ignored; \
                   log.level is in force instead. Fix or unset RUST_LOG and restart.",
         bound: Bound::Lifecycle,
@@ -266,35 +268,35 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "kuce6ga8",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "could not install the SIGTERM handler",
         bound: Bound::Lifecycle,
         reason: "Once at startup; the watcher then waits for SIGINT alone.",
     },
     Accounted {
         id: "mkf6oai0",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "could not wait for SIGINT",
         bound: Bound::Lifecycle,
         reason: "Once at startup; the watcher then waits for SIGTERM alone.",
     },
     Accounted {
         id: "osdc324g",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "received a termination signal",
         bound: Bound::Lifecycle,
         reason: "Once: the watcher fires the shutdown trigger and ends.",
     },
     Accounted {
         id: "r387h9om",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "could not wait for Ctrl-C",
         bound: Bound::Lifecycle,
         reason: "The non-unix arm of the same watcher, and it returns after it.",
     },
     Accounted {
         id: "rob6myh8",
-        file: "main.rs",
+        file: "bin/volto/signals.rs",
         message: "received Ctrl-C",
         bound: Bound::Lifecycle,
         reason: "The non-unix arm of the same watcher, once per process.",
@@ -708,6 +710,107 @@ fn test_item_len(code: &str, at: usize) -> usize {
     code.len() - at
 }
 
+/// The names of the modules `text` declares under `#[cfg(test)]` with their
+/// body in a file of their own, such as `tests` for `#[cfg(test)] mod tests;`.
+///
+/// [`production_code`] cannot blank such a module, because the attribute is in
+/// the parent's text and the body in another file. [`is_test_file`] uses this
+/// to leave the file out instead.
+fn test_module_files(text: &str) -> BTreeSet<String> {
+    let code: String = code_lines(text)
+        .into_iter()
+        .map(|line| line.unwrap_or_default() + "\n")
+        .collect();
+
+    let mut names = BTreeSet::new();
+    let mut at = 0;
+    while at < code.len() {
+        let rest = &code[at..];
+        if rest.starts_with(TEST_ONLY) {
+            let len = test_item_len(&code, at);
+            if let Some(name) = file_module_name(&rest[TEST_ONLY.len()..len]) {
+                names.insert(name.to_string());
+            }
+            at += len;
+            continue;
+        }
+        at +=
+            literal_len(&code, at).unwrap_or_else(|| rest.chars().next().map_or(1, char::len_utf8));
+    }
+    names
+}
+
+/// The module's name when `item` is `mod NAME;`, a module whose body is a
+/// file, after any further attributes and a visibility.
+fn file_module_name(item: &str) -> Option<&str> {
+    let mut rest = item.trim_start();
+    while rest.starts_with("#[") {
+        rest = rest[balanced_len(rest)..].trim_start();
+    }
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = after.trim_start();
+        if rest.starts_with('(') {
+            rest = rest[balanced_len(rest)..].trim_start();
+        }
+    }
+    let after = rest.strip_prefix("mod")?;
+    if !after.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name = after.trim_start().strip_suffix(';')?.trim_end();
+    (!name.is_empty() && name.chars().all(is_identifier)).then_some(name)
+}
+
+/// Whether the file at `relative`, a path under `src/`, is test code as a
+/// whole: the module file that declares it does so under `#[cfg(test)]`, or is
+/// such a file itself.
+///
+/// This is how D133 lays out a test module of 300 lines or more: a sibling
+/// `tests.rs`, declared with `#[cfg(test)] mod tests;`. Nothing in that file's
+/// own text says it is test code. `read` returns the text of a file under
+/// `src/`, or `None` when there is no such file. A crate root, `lib.rs` or
+/// `main.rs`, has no parent and is production code. `#[path]` is not read,
+/// because this crate does not use it.
+fn is_test_file(relative: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool {
+    let stem = relative.file_stem().and_then(|stem| stem.to_str());
+    let directory = relative.parent().unwrap_or(Path::new(""));
+    let (name, home) = match stem {
+        None | Some("lib" | "main") => return false,
+        Some("mod") => match directory.file_name().and_then(|name| name.to_str()) {
+            Some(name) => (name, directory.parent().unwrap_or(Path::new(""))),
+            None => return false,
+        },
+        Some(stem) => (stem, directory),
+    };
+
+    // The files that can declare a module whose file is in `home`.
+    let parents: Vec<PathBuf> = if home.as_os_str().is_empty() {
+        vec![PathBuf::from("lib.rs"), PathBuf::from("main.rs")]
+    } else {
+        vec![
+            home.with_extension("rs"),
+            home.join("mod.rs"),
+            home.join("main.rs"),
+            home.join("lib.rs"),
+        ]
+    };
+    parents.iter().any(|parent| {
+        read(parent).is_some_and(|text| {
+            test_module_files(&text).contains(name) || is_test_file(parent, read)
+        })
+    })
+}
+
+/// Every `.rs` file under `root`, `src/`, that is not test code as a whole by
+/// [`is_test_file`].
+fn production_files(root: &Path) -> Vec<PathBuf> {
+    let read = |relative: &Path| fs::read_to_string(root.join(relative)).ok();
+    rust_files(root)
+        .into_iter()
+        .filter(|path| !is_test_file(path.trim_prefix(root), &read))
+        .collect()
+}
+
 /// The line an offset into [`production_code`]'s output belongs to.
 fn line_at(code: &str, offset: usize) -> usize {
     code[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1
@@ -1007,7 +1110,7 @@ fn scan() -> Vec<Statement> {
     );
 
     let mut found = Vec::new();
-    for path in rust_files(&root) {
+    for path in production_files(&root) {
         let text = read_text(&path);
         let relative = path.trim_prefix(&root);
         found.extend(log_statements(
@@ -1282,7 +1385,7 @@ fn a_sampled_entry_lives_beside_a_sampler() {
 /// type's name, its path stripped.
 fn sampler_names() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for path in rust_files(&source_root()) {
+    for path in production_files(&source_root()) {
         let code = production_code(&read_text(&path));
         for (at, _) in code.match_indices("Sampler") {
             let before = code[..at]
@@ -1515,6 +1618,45 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
         vec!["production", "production again"]
     );
     assert_eq!(statements[1].line, 6, "blanking must not renumber the file");
+
+    // A test module whose body is a file of its own is test code as a whole,
+    // which its parent's `#[cfg(test)]` says and its own text does not, and so
+    // is a module that file declares. A module declared without the attribute,
+    // or after a test-only item that ends before it, or after the attribute in
+    // a comment, is production code.
+    let tree = std::collections::BTreeMap::from([
+        ("lib.rs", "mod logic;\nmod config;\n"),
+        (
+            "logic.rs",
+            "#[cfg(test)]\nmod tests;\nmod tested;\n#[cfg(test)]\nfn helper() {}\nmod helper;\n",
+        ),
+        ("logic/tests.rs", "mod helpers;\n"),
+        (
+            "bin/tool/main.rs",
+            "#[cfg(test)]\n#[allow(dead_code)]\npub(crate) mod checks;\nmod run;\n",
+        ),
+        (
+            "config/mod.rs",
+            "#[cfg(test)]\nmod tests;\n// #[cfg(test)]\nmod quoted;\n",
+        ),
+    ]);
+    let read = |path: &Path| tree.get(path.to_str()?).map(|text| text.to_string());
+    for (file, test) in [
+        ("lib.rs", false),
+        ("logic.rs", false),
+        ("logic/tests.rs", true),
+        ("logic/tests/helpers.rs", true),
+        ("logic/tested.rs", false),
+        ("logic/helper.rs", false),
+        ("bin/tool/main.rs", false),
+        ("bin/tool/checks.rs", true),
+        ("bin/tool/run.rs", false),
+        ("config/mod.rs", false),
+        ("config/tests.rs", true),
+        ("config/quoted.rs", false),
+    ] {
+        assert_eq!(is_test_file(Path::new(file), &read), test, "{file}");
+    }
 
     // A test-only item with no braces ends at its `;`, and the production
     // code after it is still read.

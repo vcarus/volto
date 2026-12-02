@@ -560,8 +560,8 @@ fn the_check_judges_rust_log_by_the_rule_startup_applies() {
 /// `VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS` waits for a line on stdin after the
 /// warnings, the signal is sent during that wait, and the line is written
 /// after it. A release build has no such wait (`cfg(debug_assertions)` in
-/// `src/main.rs`), so under `cargo test --release` this catches only a handler
-/// created after `Server::bind`.
+/// `src/bin/volto/main.rs`), so under `cargo test --release` this catches
+/// only a handler created after `Server::bind`.
 #[test]
 fn a_sighup_during_startup_is_taken_as_a_reload() {
     use std::io::Write;

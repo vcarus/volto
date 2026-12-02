@@ -8,13 +8,14 @@
 minimum_test_timeout = 600
 
 exclude_re = [
-    # Process entry. `src/main.rs` used to be excluded whole, on the grounds
-    # that it only runs in a spawned binary and the harness never is one. Half
-    # of that stopped being true with `--check-config` (D94): `tests/it_cli.rs`
-    # spawns the real binary and judges it by its exit status and its output
-    # streams, so `main` and `report_config_check` are now covered and the file
-    # exclusion was hiding them. What still only runs inside a served process is
-    # named here instead.
+    # Process entry. `src/main.rs`, the binary's code before it moved to
+    # `src/bin/volto/`, used to be excluded whole, on the grounds that it only
+    # runs in a spawned binary and the harness never is one. Half of that
+    # stopped being true with `--check-config` (D94): `tests/it_cli.rs` spawns
+    # the real binary and judges it by its exit status and its output streams,
+    # so `main` and `report_config_check` are now covered and the file exclusion
+    # was hiding them. What still only runs inside a served process is named
+    # here instead.
     'replace run -> Result',
     'replace init_tracing -> Result',
     'replace watch_for_reload',

@@ -1,0 +1,234 @@
+//! The signal streams, and the tasks that turn `SIGHUP` into a reload and
+//! `SIGTERM` or `SIGINT` into a graceful shutdown.
+
+#[cfg(unix)]
+use std::path::PathBuf;
+
+#[cfg(unix)]
+use tracing::error;
+use tracing::{info, warn};
+use volto::shutdown::Trigger;
+
+#[cfg(unix)]
+use crate::subscriber::LogFilter;
+
+/// The signal streams [`run`] creates before it does anything else.
+///
+/// Each one is the result of creating it, because the reason a stream could not
+/// be created is logged by the task that would have used it, and no subscriber
+/// exists yet when they are created.
+///
+/// [`run`]: crate::run
+#[cfg(unix)]
+pub(super) struct Signals {
+    /// `SIGTERM`, for [`watch_for_signals`].
+    pub(super) terminate: std::io::Result<tokio::signal::unix::Signal>,
+    /// `SIGINT`, for [`watch_for_signals`].
+    pub(super) interrupt: std::io::Result<tokio::signal::unix::Signal>,
+    /// `SIGHUP`, for [`watch_for_reload`].
+    pub(super) hangup: std::io::Result<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl Signals {
+    /// Creates the three streams. Must run inside the runtime.
+    pub(super) fn create() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Self {
+            terminate: signal(SignalKind::terminate()),
+            interrupt: signal(SignalKind::interrupt()),
+            hangup: signal(SignalKind::hangup()),
+        }
+    }
+}
+
+/// Reloads the configuration on every `SIGHUP`, for as long as the process runs.
+///
+/// The contract is that a bad configuration is a no-op, not an outage: on any
+/// failure the error is logged and the running configuration stays in force. This
+/// matters because the usual sender of this signal is unattended (a
+/// `certbot --deploy-hook` after a renewal), and a proxy that exited on a
+/// half-written certificate file would turn a routine renewal into downtime.
+///
+/// Only new connections pick up the change; existing ones keep the configuration
+/// they were accepted with. For a certificate that is the only sane reading (the
+/// old one is still valid for the session that negotiated it), and for credentials
+/// it means a revoked user keeps their current tunnels until they reconnect.
+///
+/// The reload runs on the blocking pool: it reads and parses files, and on a
+/// one-worker runtime an inline parse would stop every packet and timer.
+///
+/// `log.level` is applied here, after a reload that succeeded and only then,
+/// because the subscriber is this binary's and the library does not know it;
+/// see [`LogFilter::apply`]. A reload that failed leaves the filter as it was,
+/// as it leaves the rest of the running configuration.
+#[cfg(unix)]
+pub(super) async fn watch_for_reload(
+    hangup: std::io::Result<tokio::signal::unix::Signal>,
+    handle: volto::quic::ReloadHandle,
+    path: PathBuf,
+    mut log_filter: LogFilter,
+) {
+    let mut hangup = match hangup {
+        Ok(stream) => stream,
+        Err(error) => {
+            warn!(
+                log_id = "huvnt4b6",
+                %error,
+                "could not install the SIGHUP handler; reload is unavailable"
+            );
+            return;
+        }
+    };
+
+    while hangup.recv().await.is_some() {
+        info!(
+            log_id = "ihxwv0oi",
+            path = %path.display(),
+            "received SIGHUP, reloading configuration"
+        );
+
+        let reload = handle.clone();
+        let reloading = path.clone();
+        let result = tokio::task::spawn_blocking(move || reload.reload(&reloading)).await;
+
+        match result {
+            Ok(Ok(config)) => log_filter.apply(&config.log.level),
+            // `{error:#}` prints the whole anyhow chain, which is where the
+            // specific offending field ends up.
+            Ok(Err(error)) => error!(
+                log_id = "k977pzqe",
+                error = format!("{error:#}"),
+                "configuration reload failed; the running configuration is unchanged"
+            ),
+            // The blocking task panicked. Unlike a refused reload, a panic can
+            // leave the swap half-applied, so this does not claim the running
+            // configuration is unchanged; its own id lets an operator tell the
+            // two failures apart in the journal.
+            Err(error) => error!(
+                log_id = "r7m2xq4p",
+                %error,
+                "the configuration reload task panicked; the running configuration \
+                 may have changed"
+            ),
+        }
+    }
+}
+
+/// Turns a termination signal into a graceful shutdown.
+///
+/// SIGTERM is what a service manager sends (systemd's `stop`, a container
+/// runtime's `docker stop`), SIGINT is Ctrl-C in a terminal. Both mean the same
+/// thing here: stop taking new work, let the existing tunnels finish, then exit.
+///
+/// A second signal is not special-cased into an immediate exit: the grace period
+/// already bounds the wait, and an operator in a hurry has SIGKILL.
+pub(super) async fn watch_for_signals(
+    #[cfg(unix)] terminate: std::io::Result<tokio::signal::unix::Signal>,
+    #[cfg(unix)] interrupt: std::io::Result<tokio::signal::unix::Signal>,
+    trigger: Trigger,
+) {
+    #[cfg(unix)]
+    {
+        // A stream that could not be created is reported, and the watcher goes
+        // on with the other one. Giving up on both would leave a signal whose
+        // handler is installed waiting in a stream nobody reads, so the process
+        // could not be stopped gracefully at all.
+        let terminate = terminate
+            .inspect_err(|error| {
+                warn!(log_id = "kuce6ga8", %error, "could not install the SIGTERM handler");
+            })
+            .ok();
+        let interrupt = interrupt
+            .inspect_err(|error| {
+                warn!(log_id = "mkf6oai0", %error, "could not wait for SIGINT");
+            })
+            .ok();
+
+        let Some(signal_name) = first_termination(terminate, interrupt).await else {
+            return;
+        };
+
+        info!(
+            log_id = "osdc324g",
+            signal = signal_name,
+            "received a termination signal"
+        );
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            warn!(log_id = "r387h9om", %error, "could not wait for Ctrl-C");
+            return;
+        }
+        info!(log_id = "rob6myh8", "received Ctrl-C");
+    }
+
+    trigger.fire();
+}
+
+/// The name of the first of `SIGTERM` and `SIGINT` to arrive, among the streams
+/// that exist, or `None` at once when neither does.
+#[cfg(unix)]
+async fn first_termination(
+    mut terminate: Option<tokio::signal::unix::Signal>,
+    mut interrupt: Option<tokio::signal::unix::Signal>,
+) -> Option<&'static str> {
+    /// The next signal on `stream`, or never when there is no stream.
+    async fn next(stream: &mut Option<tokio::signal::unix::Signal>) {
+        match stream {
+            Some(stream) => {
+                stream.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    if terminate.is_none() && interrupt.is_none() {
+        return None;
+    }
+    tokio::select! {
+        () = next(&mut terminate) => Some("SIGTERM"),
+        () = next(&mut interrupt) => Some("SIGINT"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A `SIGINT` stream that could not be created leaves `SIGTERM` watched.
+    ///
+    /// The signal is raised in this test process, which is safe because the
+    /// `SIGTERM` stream exists first, so tokio's handler takes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_is_still_awaited_without_a_sigint_stream() {
+        use rustix::process::{Signal, getpid, kill_process};
+        use tokio::signal::unix::{SignalKind, signal};
+
+        let terminate = signal(SignalKind::terminate()).expect("a SIGTERM stream");
+        let waiting = tokio::spawn(first_termination(Some(terminate), None));
+        // Before any signal the wait is still on: a stream is waited on, not
+        // taken as having fired.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the wait ended before any signal was sent"
+        );
+
+        kill_process(getpid(), Signal::TERM).expect("SIGTERM must be deliverable");
+
+        let name = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("SIGTERM must end the wait")
+            .expect("the waiting task");
+        assert_eq!(name, Some("SIGTERM"));
+
+        assert_eq!(first_termination(None, None).await, None);
+    }
+}

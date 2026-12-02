@@ -13,8 +13,9 @@
 /fuzz/corpus/
 /fuzz/coverage/
 
-# cargo-mutants run tree, left behind by a mutation run (src/main.rs stopped
-# being excluded when it_cli.rs began running the binary, so a run touches it now)
+# cargo-mutants run tree, left behind by a mutation run (the binary, then
+# src/main.rs and now src/bin/volto/, stopped being excluded when it_cli.rs
+# began running it, so a run touches it now)
 /mutants.out/
 /mutants.out.old/
 

@@ -192,13 +192,14 @@ const PROXY_THREAD: &str = "volto-proxy";
 
 /// The runtime every benchmark's proxy runs on, built once per process.
 ///
-/// Built as `src/main.rs` builds the release binary's runtime (multi-thread,
-/// every driver enabled, one worker per CPU), with two additions: the thread
-/// name, and an hour of keep-alive for idle blocking threads. It lives in a
-/// static and is never shut down, so its workers exist before the first window
-/// opens and none of its threads exits inside a window. [`proxy_cpu_since`]
-/// relies on both. The release binary's `max_blocking_threads` is not copied:
-/// no benchmark target needs name resolution, so the blocking pool stays idle.
+/// Built as `src/bin/volto/main.rs` builds the release binary's runtime
+/// (multi-thread, every driver enabled, one worker per CPU), with two
+/// additions: the thread name, and an hour of keep-alive for idle blocking
+/// threads. It lives in a static and is never shut down, so its workers exist
+/// before the first window opens and none of its threads exits inside a window.
+/// [`proxy_cpu_since`] relies on both. The release binary's
+/// `max_blocking_threads` is not copied: no benchmark target needs name
+/// resolution, so the blocking pool stays idle.
 fn proxy_runtime() -> &'static tokio::runtime::Handle {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RUNTIME
