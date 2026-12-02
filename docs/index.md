@@ -13,17 +13,17 @@ This manual covers volto, a MASQUE proxy server written in Rust. One QUIC connec
 
 ## Install
 
-One command on a fresh Ubuntu host downloads, verifies, installs and starts the newest release, and prints a ready-to-paste Surge policy line and sing-box outbound. The command, every flag, the certificate options and the tarball route are under [Deploying from releases](deployment.md#deploying-from-releases).
+One command on a fresh Ubuntu host downloads, verifies, installs and starts the newest release, and prints a ready-to-paste Surge policy line and sing-box outbound. The command, every flag and the other routes are under [Installing](deployment.md#installing), and Encrypted Client Hello under [Encrypted Client Hello](deployment.md#encrypted-client-hello).
 
 ## This manual
 
-- [Configuration](configuration.md) — every key, its default, and what it costs to change.
-- [Deployment](deployment.md) — building, certificates (ACME DNS-01 or self-signed plus pinning), releases and rollback, systemd, firewall, fd budget, reloads, relays, fail2ban.
-- [Architecture](architecture.md) — how a request becomes a tunnel, the in-tree HTTP/3 layer, and what the tests assert.
+- [Configuration](configuration.md): every key, its default, and what it costs to change.
+- [Deployment](deployment.md): installing, clients, certificates, ECH, relays, updating and rollback, systemd, firewall, reloads, resource limits, fail2ban, building from source.
+- [Architecture](architecture.md): how a request becomes a tunnel, the in-tree HTTP/3 layer, and how the code is tested.
 
 ## Reference
 
-- [API documentation](https://vcarus.github.io/volto/api/) — the crate's rustdoc, rebuilt from `main` on every push.
-- [Source repository](https://github.com/vcarus/volto) — the code, the issue tracker, and the tracked copy of these pages.
-- [Releases](https://github.com/vcarus/volto/releases) — static musl binaries for `x86_64` and `aarch64`, with a signed `SHA256SUMS`.
-- [Security policy](https://github.com/vcarus/volto/blob/main/SECURITY.md) — how to report a vulnerability privately.
+- [API documentation](https://vcarus.github.io/volto/api/): the crate's rustdoc, rebuilt from `main` on every push.
+- [Source repository](https://github.com/vcarus/volto): the code, the issue tracker, and the tracked copy of these pages.
+- [Releases](https://github.com/vcarus/volto/releases): static musl binaries for `x86_64` and `aarch64`, with a signed `SHA256SUMS`.
+- [Security policy](https://github.com/vcarus/volto/blob/main/SECURITY.md): how to report a vulnerability privately.

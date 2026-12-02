@@ -4,7 +4,7 @@
 
 # volto
 
-**A MASQUE proxy server in Rust: HTTP/3 CONNECT and CONNECT-UDP over one QUIC connection, for [Surge](https://nssurge.com)'s `masque` policy and [sing-box](https://sing-box.sagernet.org)'s HTTP/3 `http` outbound.**
+**A MASQUE proxy server in Rust: TCP and UDP tunnels over one HTTP/3 connection, for [Surge](https://nssurge.com)'s `masque` policy and [sing-box](https://sing-box.sagernet.org)'s HTTP/3 `http` outbound.**
 
 [![CI](https://github.com/vcarus/volto/actions/workflows/ci.yml/badge.svg)](https://github.com/vcarus/volto/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/vcarus/volto?display_name=tag)](https://github.com/vcarus/volto/releases/latest)
@@ -12,13 +12,13 @@
 [![Docs](https://img.shields.io/badge/docs-manual-8da0cb)](https://vcarus.github.io/volto/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Quickstart](#quickstart) · [Features](#features) · [Compatibility](#compatibility) · [Documentation](#documentation) · [Testing](#testing)
+[How it works](#how-it-works) · [Clients](#clients) · [Deploy](#deploy) · [Documentation](#documentation)
 
 </div>
 
 ---
 
-The server terminates TLS, speaks HTTP/3 to the client and carries **TCP through classic CONNECT** (RFC 9114 §4.4) and **UDP through CONNECT-UDP** (RFC 9298, HTTP Datagrams per RFC 9297). Both paths matter: a server that only speaks CONNECT-UDP carries almost none of an ordinary client's traffic. It runs unattended on a small Linux host, reloads certificates and credentials on `SIGHUP`, and ships as a static binary.
+volto terminates TLS, speaks HTTP/3 to the client, and carries TCP through classic CONNECT (RFC 9114 §4.4) and UDP through CONNECT-UDP (RFC 9298). Both matter: a server that only speaks CONNECT-UDP carries almost none of an ordinary client's traffic. It runs unattended on a small Linux host, ships as a static binary, and installs, updates and rolls back with the scripts in `script/`.
 
 <p align="center">
   <picture>
@@ -27,100 +27,99 @@ The server terminates TLS, speaks HTTP/3 to the client and carries **TCP through
   </picture>
 </p>
 
-## Quickstart
+## How it works
 
-### 1. One line on a fresh Ubuntu host
+A client opens one QUIC connection to volto and sends an HTTP/3 request for each tunnel. The `:protocol` pseudo-header picks the tunnel kind:
 
-Downloads the newest release for the host's architecture, verifies the release key's signature and the checksum, creates the system user, generates a self-signed certificate and a 144-bit password, writes `/etc/volto/config.toml`, installs the systemd unit and starts it. With `--enable-timer` the same script re-runs daily and upgrades in place, with automatic rollback if the new version fails to start.
+- **TCP**: a classic CONNECT request names `host:port`. volto connects to the target and relays the request stream's bytes both ways, with the RFC 9114 §4.4 half-close.
+- **UDP**: an extended CONNECT with `:protocol: connect-udp` names the target in its path. volto relays each payload as an HTTP Datagram (RFC 9297), in a QUIC DATAGRAM frame, or in a DATAGRAM capsule on the request stream when the client sends it that way.
+
+Every request carries HTTP Basic credentials, which are checked in constant time before anything is dialled. `Proxy-Authorization` and `Authorization` are both accepted, and a failure is answered with 407.
+
+| Layer | What volto uses |
+|---|---|
+| TLS 1.3 | AWS-LC's libssl. Key exchange X25519MLKEM768, X25519, P-256 or P-384. No session tickets and no 0-RTT. Optional Encrypted Client Hello. |
+| QUIC | [quinn](https://github.com/quinn-rs/quinn), with volto's own BBR congestion controller. |
+| HTTP/3 and QPACK | In-tree (`src/h3/`), limited to what a CONNECT proxy needs. |
+| Before the handshake | A packet filter under QUIC drops, with no reply, a handshake that names none of the configured hosts, that carries an ECH extension no key opens, or that carries no ECH when ECH is required. It is off until one of those is configured. |
+| Policy | Private and loopback addresses and port 25 are refused by default, and this host's own addresses always. Tunnels, name lookups and unanswered UDP packets are capped per connection. |
+| Operations | `SIGHUP` reloads the configuration as a whole or not at all. `SIGTERM` drains with GOAWAY. systemd `Type=notify` and a watchdog. |
+
+volto does not implement CONNECT-IP (RFC 9484), traffic obfuscation, or a web admin panel. [docs/architecture.md](docs/architecture.md) follows a request through the code.
+
+## Clients
+
+| Client | How it connects |
+|---|---|
+| **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. |
+| **sing-box** 1.15.0 or newer | An `http` outbound with `"version": 3`. The installer prints the outbound. |
+| **Apple's relay client** | `NERelay` or `ProxyConfiguration(relayHops:)`, tested on macOS 15. It sends no ECH, so it needs `require_ech` off. |
+| sing-box `masque-client`, Xray `masque` | Do not connect: both speak CONNECT-IP. |
+
+[Clients](docs/deployment.md#clients) explains each field.
+
+## Deploy
+
+The server needs a Linux host (`x86_64` or `aarch64`) with systemd and one open UDP port. It has no TCP listener.
+
+### Install
+
+On a fresh Ubuntu host:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
   sudo bash -s -- --enable-timer --username yourname
 ```
 
-Add `--ech-public-name public.example` to set up [Encrypted Client Hello](docs/deployment.md#encrypted-client-hello) in the same run (from v1.8.8); the policy line then carries `ech-config` too, and the sing-box outbound an `ech` object.
-
-It finishes by printing a ready-to-paste Surge policy line:
+The script downloads the newest release for the host's architecture and verifies its signature and checksum. It then creates the `volto` system user, generates a self-signed certificate and a 144-bit password, writes `/etc/volto/config.toml`, and installs and starts the systemd unit. It ends by printing a Surge policy line and a sing-box outbound:
 
 ```
 volto = masque, 203.0.113.10, 443, sni=volto.internal, server-cert-fingerprint-sha256=AA:BB:…:FF, username=yourname, password=…
 ```
 
-Below it the same run prints the server as a [sing-box](docs/deployment.md#sing-box) `http` outbound, a JSON object to paste into `outbounds`, for sing-box 1.15.0 or newer. The installer has this from v1.8.9 on.
+`--sni`, `--port` and `--password` change the defaults; [Installing](docs/deployment.md#installing) lists every flag, and the routes from a release tarball and from source.
 
-> **The fingerprint is the trust anchor:** carry it to the client over a channel you trust and never replace it with `skip-cert-verify`, for the reasons under [Self-signed with fingerprint pinning](docs/deployment.md#self-signed-with-fingerprint-pinning). For a public-CA certificate instead, see [Certificates](docs/deployment.md#certificates).
+- **Carry the fingerprint to each client over a channel you trust.** It is the only trust anchor. Never replace it with `skip-cert-verify`. For a certificate from a public CA, see [Certificates](docs/deployment.md#certificates).
+- **Open the UDP port** in any firewall or cloud security group in front of the host.
+- **`--enable-timer`** installs `volto-deploy` and a daily timer. Each run installs a newer release if there is one, and restores the previous binary when the new one does not start. To pin or roll back, run `sudo volto-deploy --tag vX.Y.Z` and disable the timer; see [Updating](docs/deployment.md#updating).
 
-What the signature covers, and why the piped copy is trusted only as far as the repository is, is under [The release signature](docs/deployment.md#the-release-signature); every flag is under [Deploying from releases](docs/deployment.md#deploying-from-releases).
+### Enable Encrypted Client Hello
 
-### 2. From a release tarball
-
-Static musl builds for `x86_64` and `aarch64` are on the [releases page](https://github.com/vcarus/volto/releases). Each archive unpacks to the binary, `script/` and `docs/`, so the installer runs straight out of it:
-
-```sh
-tar xzf volto-*-x86_64-unknown-linux-musl.tar.gz && cd volto-*/
-sudo script/install-selfsigned.sh --binary ./volto  # first install
-sudo script/deploy.sh --enable-timer                # or: install + keep it updated
-```
-
-### 3. From source
-
-Rust 1.100 or newer, a C and C++ compiler, cmake and libclang (the server's TLS builds AWS-LC's libssl; see [Building](docs/deployment.md#building)). `Cargo.lock` is committed, so build `--locked` to get the dependency graph the releases are built from.
+With ECH, the client encrypts the name it connects to, and only a public name of your choice is sent in the clear. On a first install, add one flag to the command above:
 
 ```sh
-cargo build --release --locked             # target/release/volto
-cargo run --locked -- --config config.toml # run by hand during development
+curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
+  sudo bash -s -- --enable-timer --username yourname --ech-public-name public.example
 ```
 
-A commented example configuration is [script/config.example.toml](script/config.example.toml); only `[server]` is required.
+The policy line then carries `ech-config=`, and the sing-box outbound an `ech` object.
 
-## Features
+On a host that is already installed, generate the key on the host:
 
-| Area | What you get |
-|---|---|
-| **Tunnels** | Classic CONNECT for TCP and CONNECT-UDP for UDP, dispatched by the `:protocol` pseudo-header on one QUIC connection. Full RFC 9114 §4.4 half-close, so protocols that depend on it survive the proxy. |
-| **Capsules & datagrams** | RFC 9297 Capsule Protocol on the request stream; unknown capsules are skipped. QUIC DATAGRAM is the fast path, the DATAGRAM capsule the fallback when datagrams are unavailable. |
-| **Authentication** | HTTP Basic on every CONNECT, compared in constant time; `Proxy-Authorization` and `Authorization` both accepted; 407 on failure, with a per-connection failure budget. |
-| **Open-proxy defences** | Private, loopback and multicast ranges refused by default (IPv4-mapped bypasses included), port 25 denied, tunnels capped per connection, unanswered UDP sessions bounded, name-lookup budget per connection. |
-| **TLS** | TLS 1.3 on AWS-LC's libssl with the key exchange groups X25519MLKEM768, X25519, P-256 and P-384, of which the client's order of preference picks one, 1-RTT only with no session tickets, and optional Encrypted Client Hello: `volto ech-keygen` writes the key and prints the ECHConfigList a client's `ech-config` takes. See [Encrypted Client Hello](docs/configuration.md#encrypted-client-hello). |
-| **QUIC transport** | Stream limits, idle timeout, keep-alive, initial MTU, PMTU probing, congestion controller (BBR by default) and initial RTT are configuration, not constants. |
-| **Operations** | `SIGHUP` reload that rejects a bad configuration whole and keeps serving; graceful shutdown with GOAWAY and a grace period; systemd unit, installer and self-updating deploy script included. |
-| **Diagnostics** | Per-request debug logging with redacted credentials, `SSLKEYLOGFILE` for frame-level analysis, `--check-config` (see [what it covers](docs/configuration.md#checking-a-file-without-starting-the-server)), and `--diagnostics`, which prints a support bundle with the passwords redacted. |
+```sh
+sudo volto ech-keygen --public-name public.example --out /etc/volto/ech.pem
+```
 
-**Explicit non-goals:** CONNECT-IP (RFC 9484), traffic obfuscation, and a web admin panel. CONNECT-IP is what sing-box's `masque-client` endpoint and Xray's `masque` outbound speak, so neither connects; sing-box connects through its `http` outbound.
+Then set `ech_key = "/etc/volto/ech.pem"` under `[server]` in `/etc/volto/config.toml`, and run `sudo systemctl reload volto`.
 
-## Compatibility
+`ech-keygen` prints the ECHConfigList, and `volto ech-config /etc/volto/ech.pem` prints it again. Add it to the Surge policy as `ech-config=<list>`. Choose a public name that says nothing about this server, and keep the list as private as the password: volto never publishes it.
 
-| | |
-|---|---|
-| **Client** | Surge (iOS / macOS) `masque` policy. Auth is HTTP Basic; add `sni=` and `server-cert-verify-name=` when the server sits behind a relay IP. |
-| **sing-box** | sing-box 1.15.0 or newer, `http` outbound with `"version": 3`: CONNECT for TCP, CONNECT-UDP for UDP, HTTP Basic, certificate pinning and ECH. Tested in CI against the release pinned in `tests/interop/singbox/go.mod`. See [sing-box](docs/deployment.md#sing-box). |
-| **Other clients** | Apple's relay client (`NERelay`, `ProxyConfiguration(relayHops:)`) works for CONNECT and CONNECT-UDP; tested through `Network.framework` on macOS 15, not with a device profile. It sends no ECH, so it needs `require_ech` off. See [Apple's relay client](docs/deployment.md#apples-relay-client). |
-| **Server** | Linux (`x86_64`, `aarch64`); static musl binaries, no runtime dependencies. Listens on **UDP only**: open the QUIC port in your firewall, there is no TCP listener. |
-| **Behind a relay** | Works behind a plain L4 UDP DNAT relay; TLS terminates only on volto. See [Running behind a UDP relay](docs/deployment.md#running-behind-a-udp-relay). |
-| **Development** | macOS or Linux, Rust 1.100+. The test suite is green on both. |
+Once every client connects with ECH, `require_ech = true` under `[security]` makes the port silent to everyone else. [Encrypted Client Hello](docs/deployment.md#encrypted-client-hello) gives the order of steps, key rotation, and the sing-box form.
 
-From v1.0.0 on, configuration keys and the command-line arguments are stable within 1.x; [What is stable from v1.0.0](docs/configuration.md#what-is-stable-from-v100) gives the rules, the exceptions so far and what the promise leaves out.
+### Configure
+
+Only `[server]` is required. [script/config.example.toml](script/config.example.toml) is the commented example the installer starts from, and [docs/configuration.md](docs/configuration.md) is the reference for every key. From v1.0.0 on, configuration keys and command-line arguments are stable within 1.x ([the rules](docs/configuration.md#what-is-stable-from-v100)).
 
 ## Documentation
 
 | Page | What is in it |
 |---|---|
 | [The manual](https://vcarus.github.io/volto/) | The three pages below as one searchable book, rebuilt from `main` on every push. |
-| [docs/configuration.md](docs/configuration.md) | Every key, its default, and what it costs to change. |
-| [docs/deployment.md](docs/deployment.md) | Building, certificates (ACME DNS-01 or self-signed + pinning), releases and rollback, systemd, firewall, fd budget, reloads, relays, fail2ban. |
-| [docs/architecture.md](docs/architecture.md) | How a request becomes a tunnel, the in-tree HTTP/3 layer, what the tests assert. |
+| [docs/deployment.md](docs/deployment.md) | Installing, clients, certificates, ECH, relays, updating and rollback, systemd, firewall, reloads, resource limits, fail2ban, building from source. |
+| [docs/configuration.md](docs/configuration.md) | Every key, its default, and what it costs to change. Log lines, `--check-config` and `--diagnostics`. |
+| [docs/architecture.md](docs/architecture.md) | How a request becomes a tunnel, the in-tree HTTP/3 layer, and how the code is tested. |
 | [API docs](https://vcarus.github.io/volto/api/) | The crate's rustdoc, rebuilt from `main` on every push. |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability privately. |
-
-## Testing
-
-```sh
-cargo test --locked                                # unit + integration
-cargo test --locked --test it_policy               # authentication / ACL / quotas
-cargo test --locked --test it_stress -- --ignored  # heavy load tier
-```
-
-Integration tests assert on-wire behaviour — status codes, response headers, the actual bytes on the control stream — rather than internal state. Because that suite has volto on both ends, CI also runs a cross-implementation job against four independent clients, Go's [masque-go](https://github.com/quic-go/masque-go) (CONNECT-UDP, with and without ECH), Python's [aioquic](https://github.com/aiortc/aioquic) (CONNECT and CONNECT-UDP), [sing-box](https://github.com/SagerNet/sing-box) (both, through its SOCKS5 inbound, with and without ECH) and [curl](https://curl.se) built with its experimental HTTP/3 proxy support (both); see [tests/interop](tests/interop) and [Testing](docs/architecture.md#testing).
 
 ## License
 

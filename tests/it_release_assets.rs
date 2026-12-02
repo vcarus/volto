@@ -1854,7 +1854,7 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
 /// statements of it this test finds there today.
 const MSRV_COPIES: [(&str, usize); 4] = [
     ("fuzz/Cargo.toml", 1),
-    ("README.md", 3),
+    ("README.md", 1),
     ("docs/deployment.md", 1),
     (".github/workflows/ci.yml", 3),
 ];

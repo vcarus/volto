@@ -7,20 +7,25 @@ volto --config /etc/volto/config.toml
 volto -c /etc/volto/config.toml
 ```
 
-Only `[server]` is required; every other section and key has a default. Unknown
-keys are an error at startup rather than being silently ignored, so a typo fails
-loudly — in every table, not only in `[server]`. That also makes a config file
-forward-only, which matters when rolling a release back; see
-[version compatibility](#version-compatibility). A commented reference file
-ships as [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml).
+Only `[server]` is required; every other section and key has a default. Unknown keys are an error at startup rather than being silently ignored, so a typo fails loudly, in every table and not only in `[server]`. That also makes a config file forward-only, which matters when rolling a release back; see [version compatibility](#version-compatibility). A commented reference file ships as [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml).
 
-`--check-config` answers whether a given binary can read a given file without
-starting anything; see
-[checking a file](#checking-a-file-without-starting-the-server).
+`--check-config` answers whether a given binary can read a given file without starting anything; see [checking a file](#checking-a-file-without-starting-the-server).
 
-`SIGHUP` re-reads the file. A file that fails to parse or validate is rejected
-whole and the running configuration keeps serving; see
-[deployment.md](deployment.md#reloading).
+`SIGHUP` re-reads the file. A file that fails to parse or validate is rejected whole and the running configuration keeps serving; see [deployment.md](deployment.md#reloading).
+
+## A minimal file
+
+The installer writes a full file from the example; see [Installing](deployment.md#installing). By hand, this is enough:
+
+```toml
+[server]
+listen = "0.0.0.0:443"
+cert   = "/etc/volto/fullchain.pem"
+key    = "/etc/volto/privkey.pem"
+
+[auth]
+users = [{ username = "user1", password = "…" }]
+```
 
 ## `[server]`
 
@@ -36,64 +41,13 @@ whole and the running configuration keeps serving; see
 
 ### Encrypted Client Hello
 
-With `ech_key` set, a client that holds the server's ECHConfigList can encrypt
-its ClientHello, so the name it asks for travels inside the encryption and only
-the ECHConfig's public name is in the clear. A client without the list still
-connects as before, unless [`[security].require_ech`](#security) is on. A client
-that cannot be given the list, such as
-[Apple's relay client](deployment.md#apples-relay-client), connects only while
-it is off.
+With `ech_key` set, a client that holds the server's ECHConfigList can encrypt its ClientHello, so the name it asks for travels inside the encryption and only the ECHConfig's public name is in the clear. A client without the list still connects as before, unless [`[security].require_ech`](#security) is on. A client that cannot be given the list, such as [Apple's relay client](deployment.md#apples-relay-client), connects only while it is off.
 
-The server never publishes the ECHConfigList: an operator hands it to each
-client. That makes the key a credential the server can check before it answers
-anything, and the SNI gate does exactly that. It holds a new handshake's first
-packets until the ClientHello is complete, opens the ECH extension with the
-key, and only then lets the handshake reach QUIC and TLS.
+The server never publishes the ECHConfigList: an operator hands it to each client. That makes the key a credential the server can check before it answers anything, and the SNI gate does exactly that. It holds a new handshake's first packets until the ClientHello is complete, opens the ECH extension with the key, and only then lets the handshake reach QUIC and TLS.
 
-**Generating the key.**
+**Generating the key.** The steps, on a first install and on a running host, are under [Encrypted Client Hello](deployment.md#encrypted-client-hello) in deployment.md. `volto ech-keygen --public-name <name> --out <file>` writes the key file and prints the ECHConfigList on stdout, in standard base64. That value is what a client takes: Surge's `ech-config`, or sing-box's `tls.ech.config` as the lines of a PEM block. `--config-id` picks the ECHConfig's config_id (random when left out), and `--max-name-length` its `maximum_name_length`, which only steers how much a client pads (default 0). `--replaces <file>` is for a rotation: it reads the key file being replaced, gives the new key a config_id other than that key's, and that key's public name and `maximum_name_length` when `--public-name` and `--max-name-length` are left out. An existing file is never overwritten. `/etc/volto` is `root:volto` 0750, so only root can create the file, and the service reads it through the `volto` group. Run as root in a directory closed to other users, `ech-keygen` creates the file 0640 with the directory's group itself; anywhere else, or run as another user, it creates the file 0600 for its owner only. `volto ech-config <file>` prints the list again from the file.
 
-```sh
-sudo volto ech-keygen --public-name public.example --out /etc/volto/ech.pem
-sudo chgrp volto /etc/volto/ech.pem
-sudo chmod 0640 /etc/volto/ech.pem
-```
-
-writes the key file and prints the ECHConfigList on stdout, in standard base64.
-That value is what a client takes: Surge's `ech-config`, or sing-box's
-`tls.ech.config` as the lines of a PEM block.
-`--config-id` picks the ECHConfig's config_id (random when left out), and
-`--max-name-length` its `maximum_name_length`, which only steers how much a
-client pads (default 0). `--replaces <file>` is for a rotation: it reads the
-key file being replaced, gives the new key a config_id other than that key's,
-and that key's public name and `maximum_name_length` when `--public-name` and
-`--max-name-length` are left out. An existing file
-is never overwritten. `/etc/volto` is
-`root:volto` 0750, so only root can create the file, and the service reads it
-through the `volto` group. Run as root in a directory closed to other users,
-`ech-keygen` creates the file 0640 with the directory's group itself; anywhere
-else, or run as another user, it creates the file 0600 for its owner only. The
-`chgrp` and `chmod` lines then change nothing, and they give the service the
-file when an earlier release wrote it. To print the list again from the file:
-
-```sh
-volto ech-config /etc/volto/ech.pem
-```
-
-**The key file** holds two PEM blocks: `PRIVATE KEY`, the X25519 private key as
-PKCS#8, and `ECHCONFIG`, the ECHConfigList with its one ECHConfig. Because the
-ECHConfig itself is stored, the file fixes the private key, the config_id, the
-public name, the HPKE suites (HKDF-SHA256 with AES-128-GCM or
-ChaCha20-Poly1305) and the maximum name length together, and the list a client
-holds stays the same across restarts and reloads. Nothing in `config.toml`
-changes it. The file is read at startup, by `--check-config` and on every
-`SIGHUP`, and refused whole if a block is missing or doubled, if the private key
-is not X25519, if the two blocks do not belong together, or if the public name
-is one a client would ignore: it must be a host name of at most 255 bytes, of
-letters, digits and hyphens, with no empty label, no label over 63 bytes, no
-label that begins or ends with a hyphen, and a last label that is neither all
-digits nor `0x` followed by hex digits (RFC 9849 §6.1.7). `ech-keygen` applies
-the same rule to `--public-name`. A refused file at `SIGHUP` leaves the running
-key in force.
+**The key file** holds two PEM blocks: `PRIVATE KEY`, the X25519 private key as PKCS#8, and `ECHCONFIG`, the ECHConfigList with its one ECHConfig. Because the ECHConfig itself is stored, the file fixes the private key, the config_id, the public name, the HPKE suites (HKDF-SHA256 with AES-128-GCM or ChaCha20-Poly1305) and the maximum name length together, and the list a client holds stays the same across restarts and reloads. Nothing in `config.toml` changes it. The file is read at startup, by `--check-config` and on every `SIGHUP`, and refused whole if a block is missing or doubled, if the private key is not X25519, if the two blocks do not belong together, or if the public name is one a client would ignore: it must be a host name of at most 255 bytes, of letters, digits and hyphens, with no empty label, no label over 63 bytes, no label that begins or ends with a hyphen, and a last label that is neither all digits nor `0x` followed by hex digits (RFC 9849 §6.1.7). `ech-keygen` applies the same rule to `--public-name`. A refused file at `SIGHUP` leaves the running key in force.
 
 **What each ClientHello gets**, with a key configured:
 
@@ -104,40 +58,15 @@ key in force.
 | an ECH extension no configured key opens (a key no longer configured, GREASE, a damaged payload) | dropped without a reply | dropped without a reply |
 | the ECH of a handshake already admitted, sent again from another address | dropped without a reply | dropped without a reply |
 
-A dropped ClientHello gets nothing back, not even a QUIC acknowledgement, and
-nothing of it reaches the TLS layer. That differs from RFC 9849 §7.1 on
-purpose: the RFC has a server go on with the outer ClientHello and send its
-ECHConfigList back as `retry_configs`, which would hand the list to anyone who
-sends an ECH extension at all. The same ECH sent again from the address it
-first came from is admitted, which is a client retransmitting its first
-packets. The record of admitted ECH handshakes lives in memory. A reload keeps
-it, whatever it does to the keys, so a first flight recorded under the old key
-stays a replay from another address through a rotation. A restart loses it.
+A dropped ClientHello gets nothing back, not even a QUIC acknowledgement, and nothing of it reaches the TLS layer. That differs from RFC 9849 §7.1 on purpose: the RFC has a server go on with the outer ClientHello and send its ECHConfigList back as `retry_configs`, which would hand the list to anyone who sends an ECH extension at all. The same ECH sent again from the address it first came from is admitted, which is a client retransmitting its first packets. The record of admitted ECH handshakes lives in memory. A reload keeps it, whatever it does to the keys, so a first flight recorded under the old key stays a replay from another address through a rotation. A restart loses it.
 
-The TLS layer refuses the same ClientHellos a second time, in case the gate
-ever lets one through: a ClientHello whose ECH extension libssl did not accept,
-and under `require_ech` one with no ECH at all, is refused with a
-`handshake_failure` alert before the server writes anything, so even then no
-ECHConfigList is sent.
+The TLS layer refuses the same ClientHellos a second time, in case the gate ever lets one through: a ClientHello whose ECH extension libssl did not accept, and under `require_ech` one with no ECH at all, is refused with a `handshake_failure` alert before the server writes anything, so even then no ECHConfigList is sent.
 
-**`expected_sni` and the public name.** A ClientHello whose ECH the key opens
-is admitted without its public name being looked at, so the public name does
-not belong in `expected_sni`; listing it would make it a second name a probe
-could copy. The TLS layer still judges the name inside the encrypted
-ClientHello against `expected_sni`, so the real name stays on the list.
+**`expected_sni` and the public name.** A ClientHello whose ECH the key opens is admitted without its public name being looked at, so the public name does not belong in `expected_sni`; listing it would make it a second name a probe could copy. The TLS layer still judges the name inside the encrypted ClientHello against `expected_sni`, so the real name stays on the list.
 
 #### Rotating the key
 
-`ech_previous_key` names the key a rotation replaces, so the server can change
-first and the clients after it. The server then accepts ECH under either key.
-It picks the key by the config_id the ClientHello names, so the two keys must
-have different config_ids (`ech-keygen --replaces` picks one that differs),
-and a first flight is still opened with one key at most. libssl holds the
-previous key as a key it decrypts with and never sends:
-its `retry_configs` would carry the current key's ECHConfigList alone, and the
-gate and the TLS layer keep every ClientHello that would draw them from getting
-that far, as the paragraphs above say. The steps are under
-[Rotating the ECH key](deployment.md#rotating-the-ech-key) in deployment.md.
+`ech_previous_key` names the key a rotation replaces, so the server can change first and the clients after it. The server then accepts ECH under either key. It picks the key by the config_id the ClientHello names, so the two keys must have different config_ids (`ech-keygen --replaces` picks one that differs), and a first flight is still opened with one key at most. libssl holds the previous key as a key it decrypts with and never sends: its `retry_configs` would carry the current key's ECHConfigList alone, and the gate and the TLS layer keep every ClientHello that would draw them from getting that far, as the paragraphs above say. The steps are under [Rotating the ECH key](deployment.md#rotating-the-ech-key) in deployment.md.
 
 ## `[auth]`
 
@@ -145,29 +74,22 @@ that far, as the paragraphs above say. The steps are under
 |---|---|---|---|
 | `users` | array of tables | `[]` | List of `{ username, password }`. **An empty list disables authentication and makes this an open proxy**; volto warns at startup when that is the case |
 
-A username and a password may not be empty, and no username may appear twice.
-A username may not contain a colon (RFC 7617), and may not be longer than 32
-bytes — the length a user-id is carried at in a log line, and therefore the
-length authentication failures are bucketed under, so a longer name could never
-have its failures cleared by its own success. Credentials are compared in
-constant time. Both `Proxy-Authorization` (preferred) and `Authorization` are
-accepted, because Surge's manual does not say which it sends; a failed check is
-answered with 407 and `Proxy-Authenticate: Basic`.
+A username and a password may not be empty, and no username may appear twice. A username may not contain a colon (RFC 7617), and may not be longer than 32 bytes. That is the length a user-id is carried at in a log line, and therefore the length authentication failures are bucketed under, so a longer name could never have its failures cleared by its own success. Credentials are compared in constant time. Both `Proxy-Authorization` (preferred) and `Authorization` are accepted, because Surge's manual does not say which it sends; a failed check is answered with 407 and `Proxy-Authenticate: Basic`.
 
 ## `[limits]`
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `udp_session_timeout` | seconds | `180` | Idle timeout for a UDP session, where idle means no packet crossed the proxy in either direction: a payload reaching the target or the target answering re-arms it, while bytes that complete nothing — a capsule still being assembled or skipped, packets a budget or a full queue dropped — do not, so a peer cannot hold a session's socket and buffers open by dripping. RFC 9298 §3.1 says a proxy SHOULD NOT go below 120 (volto warns if you do). Range 1..3600. Also bounds each write in a half-closed TCP tunnel's surviving direction: one that does not complete within it cuts the tunnel, while a half-closed tunnel parked in a read is left alone (see the architecture doc) |
+| `udp_session_timeout` | seconds | `180` | Idle timeout for a UDP session, where idle means no packet crossed the proxy in either direction: a payload reaching the target or the target answering re-arms it, while bytes that complete nothing (a capsule still being assembled or skipped, packets a budget or a full queue dropped) do not, so a peer cannot hold a session's socket and buffers open by dripping. RFC 9298 §3.1 says a proxy SHOULD NOT go below 120 (volto warns if you do). Range 1..3600. Also bounds each write in a half-closed TCP tunnel's surviving direction: one that does not complete within it cuts the tunnel, while a half-closed tunnel parked in a read is left alone (see the architecture doc) |
 | `max_targets_per_conn` | integer | `256` | Concurrent tunnels on one QUIC connection, TCP and UDP sharing the budget. Beyond it, requests get 503 with `Proxy-Status: volto; error=connection_limit_reached`. Range 1..65536, the same ceiling `max_streams_bidi` has and for the same reason: one tunnel is one bidirectional stream, and every tunnel also costs a file descriptor. A TCP connect with more than one attempt in flight holds one more slot for each attempt beyond the first |
 | `max_connections` | integer | `256` | Simultaneously open QUIC connections; `0` removes the limit and never evicts. At the cap a newcomer takes the slot of the oldest connection that has never authenticated; see the note on the cap below the table |
 | `connect_timeout` | seconds | `10` | Budget for reaching a target; `0` disables it, and the ceiling is 3600. Spent twice per request and separately: once on name resolution, once on the whole list of addresses it resolved to. How the addresses are tried within it, and what a request that runs out is answered, is in the notes below the table |
 | `ip_family_preference` | string | `"ipv4"` | Which address family a resolved target name is tried on first: `ipv4`, `ipv6` or `system` (the resolver's own RFC 6724 order). Applies to both tunnel kinds |
 | `max_streams_bidi` | integer | `1024` | Concurrent bidirectional streams per connection, one per tunnel, **once a request on that connection has passed the credentials check**; before that a fixed 16. Range 1..65536. quinn's own default of 100 runs out during ordinary browsing. See the note on it below the table |
-| `max_idle_timeout` | seconds | `60` | How long a connection may go without traffic before it is closed. Range 1..3600. It also bounds every application-level wait that precedes a tunnel, whatever the connection's authentication state: the QUIC/TLS handshake, the HTTP/3 handshake, the read of each peer unidirectional stream's type, the read of a request stream's HEADERS, and every refusal this proxy writes. A separate bound of twice this applies only while a connection has never had a request pass the credentials check — counted from the handshake and never re-armed by a new stream, so it bounds the connection rather than a pause in it — and is lifted for good once a request authenticates, so a client that keeps an idle connection between requests is unaffected |
+| `max_idle_timeout` | seconds | `60` | How long a connection may go without traffic before it is closed. Range 1..3600. It also bounds every application-level wait that precedes a tunnel, whatever the connection's authentication state: the QUIC/TLS handshake, the HTTP/3 handshake, the read of each peer unidirectional stream's type, the read of a request stream's HEADERS, and every refusal this proxy writes. A separate bound of twice this applies only while a connection has never had a request pass the credentials check (counted from the handshake and never re-armed by a new stream, so it bounds the connection rather than a pause in it) and is lifted for good once a request authenticates, so a client that keeps an idle connection between requests is unaffected |
 | `keep_alive_interval` | seconds | `20` | Keep-alive period; `0` switches it off. **Must be strictly less than `max_idle_timeout / 2`**, or startup and reload fail |
 | `initial_mtu` | bytes | `1200` | Size of the first QUIC packets, a *UDP payload* size, not an IP packet size. Range 1200..1452; a value outside it is refused rather than rounded. It is sent before any feedback exists, so a size the path cannot carry leaves the server unreachable; see the MTU notes below the table |
-| `mtu_discovery` | bool | `true` | Probe for a larger path MTU (RFC 8899 DPLPMTUD). `false` stops the upward search, so packets stay at `initial_mtu` — except that quinn's black-hole detector still runs and can drop them to the 1200-byte floor for the rest of the connection, with nothing to bring them back up. Slower, but predictable |
+| `mtu_discovery` | bool | `true` | Probe for a larger path MTU (RFC 8899 DPLPMTUD). `false` stops the upward search, so packets stay at `initial_mtu`, except that quinn's black-hole detector still runs and can drop them to the 1200-byte floor for the rest of the connection, with nothing to bring them back up. Slower, but predictable |
 | `mtu_upper_bound` | bytes | `1436` | Ceiling for the MTU discovery search, a *UDP payload* size like `initial_mtu`. Range `initial_mtu`..1472. When the key is absent and `initial_mtu` is above 1436, the ceiling is `initial_mtu`, so a file from a release whose default was 1452 still loads. No effect (and a startup warning) when `mtu_discovery` is off. Why the default is 1436 rather than quinn's 1452, and when to raise it, is in the MTU paragraphs under [Notes that matter in practice](#notes-that-matter-in-practice) |
 | `congestion_control` | string | `"bbr"` | QUIC congestion controller: `bbr`, `cubic` or `newreno`. `bbr` is volto's own controller, which holds its window to at most 1.25 times the bandwidth-delay product it measures, plus what the path's own loss takes out of it; see [Notes that matter in practice](#notes-that-matter-in-practice) |
 | `initial_rtt_ms` | milliseconds | `333` | Round-trip time assumed before the first measurement. Range 10..10000 |
@@ -176,136 +98,35 @@ answered with 407 and `Proxy-Authenticate: Basic`.
 
 ### Notes that matter in practice
 
-**Every tunnel costs one file descriptor**, so `max_connections` and
-`max_targets_per_conn` set the descriptors the process needs; the sum, the
-check volto runs against it and the unit's `LimitNOFILE` are under
-[File-descriptor budget](deployment.md#file-descriptor-budget). A TCP request
-whose connect has more than one attempt in flight holds one more tunnel slot
-for each attempt beyond the first, and starts no second attempt when the
-connection has no slot free, so the slots still count the descriptors.
+**Every tunnel costs one file descriptor**, so `max_connections` and `max_targets_per_conn` set the descriptors the process needs; the sum, the check volto runs against it and the unit's `LimitNOFILE` are under [File-descriptor budget](deployment.md#file-descriptor-budget). A TCP request whose connect has more than one attempt in flight holds one more tunnel slot for each attempt beyond the first, and starts no second attempt when the connection has no slot free, so the slots still count the descriptors.
 
-**A CONNECT-UDP session costs memory as well as a descriptor**, and only the
-descriptors are checked at startup. Each session holds three buffers: a
-`RECV_BLOCK_SIZE` = 16 KiB block its target's packets are received into,
-allocated when the target first sends and kept from then on; an inbound datagram
-queue of `INBOUND_QUEUE_DEPTH` = 64 entries, each at most the 1472-byte `max_udp_payload_size` this
-server advertises, so about 92 KiB; and the capsule decoder on the request
-stream, which buffers one DATAGRAM capsule's value until all of it has arrived
-and so tops out at 64 KiB. On Linux, where quinn receives packets in GRO
-batches of up to 64, the first datagram in an empty queue is not copied out of
-its batch and can keep that batch's buffer of up to 92 KiB alive, so the queue
-tops out around 183 KiB. That is roughly 263 KiB per session, 66 MiB per
-connection at `max_targets_per_conn = 256`, and about 16.4 GiB across a server
-saturated at both defaults; without GRO it is 172 KiB, 43 MiB and 10.75 GiB.
-Lowering either limit lowers it proportionally. It
-is a ceiling rather than a resting size: the queue is only full while a client
-sends faster than the proxy forwards, and the capsule buffer only fills for a
-client that leaves a capsule unfinished. A packet longer than 2 KiB is received
-partly into a buffer of about 62 KiB that each runtime thread has once, not
-each session. While quinn still holds datagrams cut from a session's blocks, a
-session can keep a second block alive, and the queued datagrams of a whole
-connection can keep at most 1.15 times quinn's 1 MiB datagram send buffer of
-blocks alive on top.
+**A CONNECT-UDP session costs memory as well as a descriptor**, and only the descriptors are checked at startup. Each session holds three buffers: a `RECV_BLOCK_SIZE` = 16 KiB block its target's packets are received into, allocated when the target first sends and kept from then on; an inbound datagram queue of `INBOUND_QUEUE_DEPTH` = 64 entries, each at most the 1472-byte `max_udp_payload_size` this server advertises, so about 92 KiB; and the capsule decoder on the request stream, which buffers one DATAGRAM capsule's value until all of it has arrived and so tops out at 64 KiB. On Linux, where quinn receives packets in GRO batches of up to 64, the first datagram in an empty queue is not copied out of its batch and can keep that batch's buffer of up to 92 KiB alive, so the queue tops out around 183 KiB. That is roughly 263 KiB per session, 66 MiB per connection at `max_targets_per_conn = 256`, and about 16.4 GiB across a server saturated at both defaults; without GRO it is 172 KiB, 43 MiB and 10.75 GiB. Lowering either limit lowers it proportionally. It is a ceiling rather than a resting size: the queue is only full while a client sends faster than the proxy forwards, and the capsule buffer only fills for a client that leaves a capsule unfinished. A packet longer than 2 KiB is received partly into a buffer of about 62 KiB that each runtime thread has once, not each session. While quinn still holds datagrams cut from a session's blocks, a session can keep a second block alive, and the queued datagrams of a whole connection can keep at most 1.15 times quinn's 1 MiB datagram send buffer of blocks alive on top.
 
 **Each connection also holds a few datagrams before their session exists.** A client may send the first UDP payload in the same flight as its CONNECT-UDP request, and the payload can arrive while the request is still being decoded and authenticated. volto holds such a datagram for the session that is about to claim it, as RFC 9297 §2.1 permits, instead of dropping it: at most `EARLY_DATAGRAMS` = 8 of them on a connection at once, each a copy of at most 1472 bytes. A held datagram is handed to its session only within `EARLY_DATAGRAM_HOLD` = 333 ms of its arrival. One that is not claimed in that time is discarded the next time the hold is used, by another early datagram or by a session starting, and at the latest when the connection ends, so an idle connection can keep its copies for as long as it lives. That is about 11.5 KiB per connection and about 2.9 MiB across the default `max_connections`. The hold is per connection rather than per session and is reachable before authentication, so it belongs with what an unauthenticated peer can make the server hold. A datagram that finds the hold full, or that is discarded unclaimed, is counted in `dropped_datagrams=`.
 
-**A TCP tunnel costs less, not nothing.** Its relay buffer starts at
-`RELAY_BUF_SIZE` = 16 KiB, and settles on a single `RELAY_BLOCK_SIZE` = 64 KiB
-block once the tunnel has relayed anything: reads are cut from one block until
-too little of it is left to offer a full-sized window, and that is also why the
-first 16 KiB is let go after the first read. So the saturation product for TCP
-is `max_connections` × `max_targets_per_conn` × 64 KiB = 4 GiB at the defaults,
-beside the 16.4 GiB of the UDP one. What a tunnel holds beyond that one block is
-bounded by quinn's per-connection send window (`SEND_WINDOW` = 10 MB). That
-window counts bytes retained from what this server writes rather than bytes
-still unacknowledged: the pieces cut from a block share it, and each goes on
-counting until the storage holding it is released, which is after its
-acknowledgement rather than at it, so the block outlives them all.
+**A TCP tunnel costs less, not nothing.** Its relay buffer starts at `RELAY_BUF_SIZE` = 16 KiB, and settles on a single `RELAY_BLOCK_SIZE` = 64 KiB block once the tunnel has relayed anything: reads are cut from one block until too little of it is left to offer a full-sized window, and that is also why the first 16 KiB is let go after the first read. So the saturation product for TCP is `max_connections` × `max_targets_per_conn` × 64 KiB = 4 GiB at the defaults, beside the 16.4 GiB of the UDP one. What a tunnel holds beyond that one block is bounded by quinn's per-connection send window (`SEND_WINDOW` = 10 MB). That window counts bytes retained from what this server writes rather than bytes still unacknowledged: the pieces cut from a block share it, and each goes on counting until the storage holding it is released, which is after its acknowledgement rather than at it, so the block outlives them all.
 
-**Both kinds of tunnel read the client's side in batches.** Once a request has
-been accepted, its stream's reader takes up to `READ_AHEAD_CHUNKS` = 32 chunks
-from quinn per read, and the TCP relay writes what one read took with one
-`writev`. The slots cost 1 KiB per tunnel, and a TCP tunnel adds a 2 KiB list
-for its vectored write once it has carried an upload. The chunks are quinn's own
-buffers, about 1.4 KB each in a bulk upload, so a tunnel in the middle of one
-holds some 45 KB that quinn's flow-control windows no longer count, on top of
-the figures above. The worst case per tunnel is unchanged: one read takes at
-most what quinn had buffered for the stream, which the 2 MiB stream receive
-window bounds, and a single chunk could already be that large. Nothing of this
-applies before a request has been accepted, so it adds nothing to what an
-unauthenticated peer can make the server hold.
+**Both kinds of tunnel read the client's side in batches.** Once a request has been accepted, its stream's reader takes up to `READ_AHEAD_CHUNKS` = 32 chunks from quinn per read, and the TCP relay writes what one read took with one `writev`. The slots cost 1 KiB per tunnel, and a TCP tunnel adds a 2 KiB list for its vectored write once it has carried an upload. The chunks are quinn's own buffers, about 1.4 KB each in a bulk upload, so a tunnel in the middle of one holds some 45 KB that quinn's flow-control windows no longer count, on top of the figures above. The worst case per tunnel is unchanged: one read takes at most what quinn had buffered for the stream, which the 2 MiB stream receive window bounds, and a single chunk could already be that large. Nothing of this applies before a request has been accepted, so it adds nothing to what an unauthenticated peer can make the server hold.
 
-**Every tunnel also holds its request's header fields.** volto advertises
-`MAX_FIELD_SECTION_SIZE` = 65536 in its SETTINGS, and a client is entitled to
-send a request that large; decoded, it costs roughly that much again — about 65
-KiB measured — and it is kept for the whole life of the tunnel the request
-opened, not just until the target has been named. At the defaults that is
-another 16 MiB per connection and about 4.1 GiB across the server, on top of the
-tunnel figures above. Real clients send a few hundred bytes of headers, so this
-is a ceiling reached only by a client that chooses to fill the advertised limit;
-it is listed because nothing else in this section accounts for it.
+**Every tunnel also holds its request's header fields.** volto advertises `MAX_FIELD_SECTION_SIZE` = 65536 in its SETTINGS, and a client is entitled to send a request that large; decoded, it costs roughly that much again (about 65 KiB measured) and it is kept for the whole life of the tunnel the request opened, not just until the target has been named. At the defaults that is another 16 MiB per connection and about 4.1 GiB across the server, on top of the tunnel figures above. Real clients send a few hundred bytes of headers, so this is a ceiling reached only by a client that chooses to fill the advertised limit; it is listed because nothing else in this section accounts for it.
 
-**`connect_timeout` is spent per request, not per connection.** Without it a
-target that silently drops SYNs holds a tunnel slot and its file descriptor for
-as long as the operating system keeps retrying — around two minutes on Linux —
-so a handful of black-holed addresses during ordinary browsing can spend a
-connection's whole `max_targets_per_conn` on tunnels that will never open. No
-attacker is needed for that. A reload carries a new value to connections
-accepted from then on, and each request those connections make gets the budget
-afresh; connections already open keep the value they were accepted with, like
-the rest of the per-connection policy. Set it to `0` only to hand the wait back
-to the operating system — and know what that hands back: a client that resets a
-request stream while its target is still being dialled does not cancel the dial,
-so with the budget off the slot stays spent until the kernel gives up. volto
-warns at startup when the budget is off.
+**`connect_timeout` is spent per request, not per connection.** Without it a target that silently drops SYNs holds a tunnel slot and its file descriptor for as long as the operating system keeps retrying (around two minutes on Linux), so a handful of black-holed addresses during ordinary browsing can spend a connection's whole `max_targets_per_conn` on tunnels that will never open. No attacker is needed for that. A reload carries a new value to connections accepted from then on, and each request those connections make gets the budget afresh; connections already open keep the value they were accepted with, like the rest of the per-connection policy. Set it to `0` only to hand the wait back to the operating system. Then a client that resets a request stream while its target is still being dialled does not cancel the dial, so with the budget off the slot stays spent until the kernel gives up. volto warns at startup when the budget is off.
 
 **How a target's addresses are tried within `connect_timeout`.** The addresses start in resolution order, the preferred family's first (see `ip_family_preference` below). The first starts at once. Each next one starts `CONNECT_ATTEMPT_DELAY` = 250 ms after the one before it, or at once when an attempt in flight fails, whichever comes first, and the earlier attempts keep running beside it. That delay is the "Connection Attempt Delay" of RFC 8305 §5, at the value the RFC recommends. The first attempt to answer becomes the tunnel, and every other attempt is closed at that moment, with nothing sent on it. One request has at most `MAX_ATTEMPTS_IN_FLIGHT` = 4 in flight at once, and each attempt beyond the first holds a tunnel slot, as the note on file descriptors above says. The budget covers the whole list, not each address: an attempt runs until it answers, fails or the budget ends, and a budget that ends with attempts in flight is answered with the most recent address started as the one that timed out. With `connect_timeout = 0` the addresses start the same way and nothing times out. A request therefore holds its tunnel slot for at most twice the budget plus one `max_idle_timeout`, the bound on writing the 200, before any byte flows. A lookup that runs out answers 504 with `Proxy-Status: volto; error=dns_timeout`, and a connect that runs out answers 504 with `error=connection_timeout`.
 
 **At the `max_connections` cap a newcomer evicts rather than being refused.** It takes the slot of the oldest connection that has never had a request pass the credentials check. That connection is closed with `H3_NO_ERROR` and logged with `reason=evicted`, so a peer that keeps handshaking without ever authenticating cannot hold the server shut. Only a newcomer whose address QUIC has validated may evict: at the cap an unvalidated one is answered with a Retry (RFC 9000 §8.1) and takes no slot. A client that has connected before returns a NEW_TOKEN token (RFC 9000 §8.1.3) and is already validated, so the extra round trip falls on first contact, on a token older than two weeks, and on the first reconnection after a restart or `SIGHUP`, and only while the server is full. Only when every live connection has authenticated is the newcomer refused, during the handshake and before any per-connection state exists. [The path of a request](architecture.md#the-path-of-a-request) gives the reasoning.
 
-**`connect_timeout` bounds the answer, not the resolver.** A lookup that runs
-out of budget is answered 504 immediately, but the `getaddrinfo` call behind it
-cannot be cancelled and keeps its thread until the system resolver gives up. The
-server bounds that separately: every connection has a name-lookup slot reserved
-for it that nothing else can take, plus a capped share of a server-wide
-allowance, so a client aiming at names that never resolve cannot stop anyone
-else's names from resolving. Nothing is configurable there, and nothing changes
-on the wire — the refusals are the same 504 `dns_timeout` they always were.
+**`connect_timeout` bounds the answer, not the resolver.** A lookup that runs out of budget is answered 504 immediately, but the `getaddrinfo` call behind it cannot be cancelled and keeps its thread until the system resolver gives up. The server bounds that separately: every connection has a name-lookup slot reserved for it that nothing else can take, plus a capped share of a server-wide allowance, so a client aiming at names that never resolve cannot stop anyone else's names from resolving. Nothing is configurable there, and nothing changes on the wire: the refusals are the same 504 `dns_timeout`.
 
-**`max_connections` also sizes the blocking thread pool, at startup only.** The
-pool is given a thread for every reserved lookup slot the budget can hand out,
-plus the shared allowance and headroom; threads are created on demand and reaped
-when idle. The reserved slots are `max_connections` up to 1024, and 1024 when
-`max_connections = 0`. A reload that raises `max_connections` takes effect for new
-connections but resizes neither the pool nor the reserved slots, which needs a
-restart.
+**`max_connections` also sizes the blocking thread pool, at startup only.** The pool is given a thread for every reserved lookup slot the budget can hand out, plus the shared allowance and headroom; threads are created on demand and reaped when idle. The reserved slots are `max_connections` up to 1024, and 1024 when `max_connections = 0`. A reload that raises `max_connections` takes effect for new connections but resizes neither the pool nor the reserved slots, which needs a restart.
 
 **`max_streams_bidi` is not what the handshake advertises.** A connection is accepted on a fixed allowance of `INITIAL_BIDI_STREAMS` = 16 (in `quic/transport.rs`) and granted the configured value in a single step by its first authenticated request, so a peer that has proved nothing can neither hold a thousand request streams open nor draw a refusal on each. A client that opens more than 16 tunnels before its first one is answered finds the seventeenth held until that answer comes back. That is QUIC backpressure, not an error. An operator who configures fewer than 16 gets what they configured, before authentication as well as after it. The range stops at 65536 because a stream slot is reserved for every unit of the credit when the allowance is granted, not when a stream is opened: the connection's first authenticated request pays for the whole value at once, and that work grows with the value. The peer's unidirectional streams are not a key: they are fixed by `MAX_PEER_UNI_STREAMS` = 16 (in `quic/transport.rs`), where HTTP/3 needs exactly three, the control stream and the QPACK encoder and decoder pair (RFC 9114 §6.2, RFC 9204 §4.2). Exceeding a transport parameter is a QUIC-level failure with no HTTP-level explanation, which is why there is margin rather than three.
 
-**`max_streams_bidi`, `max_idle_timeout`, `keep_alive_interval`, `initial_mtu`,
-`mtu_discovery`, `mtu_upper_bound`, `congestion_control` and `initial_rtt_ms`
-are QUIC transport settings and apply to new connections only.** A reload carries them to
-connections accepted from then on; connections already open keep what they
-negotiated at handshake time, because QUIC cannot renegotiate transport
-parameters. `ip_family_preference` is not a transport parameter, but it is
-snapshotted the same way: a connection resolves every target with the preference
-that was in force when it was accepted.
+**`max_streams_bidi`, `max_idle_timeout`, `keep_alive_interval`, `initial_mtu`, `mtu_discovery`, `mtu_upper_bound`, `congestion_control` and `initial_rtt_ms` are QUIC transport settings and apply to new connections only.** A reload carries them to connections accepted from then on; connections already open keep what they negotiated at handshake time, because QUIC cannot renegotiate transport parameters. `ip_family_preference` is not a transport parameter, but it is snapshotted the same way: a connection resolves every target with the preference that was in force when it was accepted.
 
-`max_streams_bidi` is the one of them that also moves *within* a connection's
-life, when its first authenticated request raises the allowance from 16 to the
-configured value. That is not renegotiation — the raise travels as a
-`MAX_STREAMS` frame, which QUIC allows at any time and only ever upwards — and it
-makes the key no more reloadable than the rest: what a connection is raised to is
-the value that was in force when it was **accepted**, not whatever a later reload
-set. A reload during a connection's unauthenticated window changes nothing about
-that connection either.
+`max_streams_bidi` is the one of them that also moves *within* a connection's life, when its first authenticated request raises the allowance from 16 to the configured value. That is not renegotiation (the raise travels as a `MAX_STREAMS` frame, which QUIC allows at any time and only ever upwards) and it makes the key no more reloadable than the rest: what a connection is raised to is the value that was in force when it was **accepted**, not whatever a later reload set. A reload during a connection's unauthenticated window changes nothing about that connection either.
 
-**`[server].listen` is startup-only.** A reload carrying a new value for it is
-accepted — the rest of the file still applies, because the usual sender of
-`SIGHUP` is a renewal hook that rewrites the whole file and refusing the reload
-over one key would be worse than ignoring it — but the socket does not move.
-The reload says so, naming both addresses, so an operator who did mean to move
-it is not left reading a successful reload that quietly did not apply:
+**`[server].listen` is startup-only.** A reload carrying a new value for it is accepted (the rest of the file still applies, because the usual sender of `SIGHUP` is a renewal hook that rewrites the whole file and refusing the reload over one key would be worse than ignoring it) but the socket does not move. The reload says so, naming both addresses, so an operator who did mean to move it is not left reading a successful reload that quietly did not apply:
 
 ```
 WARN volto::quic: server.listen changed, but a reload cannot move the listening
@@ -313,40 +134,11 @@ socket; the server is still bound where it started. Restart to apply it.
 bound=0.0.0.0:443 configured=0.0.0.0:8443
 ```
 
-**The two socket buffer keys are startup-only, not reloadable at all.** They are
-applied to the UDP socket when it is created, and a reload does not rebind that
-socket, so changing them needs a restart, the same as `[server].listen`. The
-range stops at `2147483647` because the value is converted to a `c_int` before
-`setsockopt`: anything larger would reach the kernel as a different number, and
-`4294967296` would become `0`, the operating system's minimum rather than a
-request. A larger value is refused at load time, naming the key, the value and
-the limit. What the host does with the request, and why the keys exist at all,
-is under [UDP socket buffers](deployment.md#udp-socket-buffers).
+**The two socket buffer keys are startup-only, not reloadable at all.** They are applied to the UDP socket when it is created, and a reload does not rebind that socket, so changing them needs a restart, the same as `[server].listen`. The range stops at `2147483647` because the value is converted to a `c_int` before `setsockopt`: anything larger would reach the kernel as a different number, and `4294967296` would become `0`, the operating system's minimum rather than a request. A larger value is refused at load time, naming the key, the value and the limit. What the host does with the request, and why the keys exist at all, is under [UDP socket buffers](deployment.md#udp-socket-buffers).
 
-**`[log].level` is reloadable.** A `SIGHUP` that changes it replaces the filter
-of the running server, and no connection is closed for it. Once the new filter
-is in force the reload writes one INFO line, `log.level changed, and the new
-filter is in force`, with `previous=` and `level=`. The new filter judges that
-line, so a change down to `warn` or `error` is not reported. A reload that
-fails leaves the filter as it was, with the rest of the configuration. The
-configuration warnings a reload writes are judged by the filter in force
-before it. `RUST_LOG`, when set in the service environment, overrides
-`log.level` and is fixed for the life of the process: a reload then leaves the
-filter alone and writes one WARN line for each change of `log.level`, saying
-that `RUST_LOG` overrides it. A level meant to be changed while the server
-runs belongs in the file.
+**`keep_alive_interval` is validated as strictly below half the idle timeout, not at most half.** At exactly half, losing a single keep-alive packet is enough for the connection to time out. This pairing is what keeps a NAT mapping alive across an idle period; see [running behind a UDP relay](deployment.md#running-behind-a-udp-relay).
 
-**`keep_alive_interval` is validated as strictly below half the idle timeout,
-not at most half.** At exactly half, losing a single keep-alive packet is enough
-for the connection to time out. This pairing is what keeps a NAT mapping alive
-across an idle period; see
-[running behind a UDP relay](deployment.md#running-behind-a-udp-relay).
-
-**`congestion_control` should usually stay on BBR.** Over a long, lossy path a
-loss-based controller (cubic, newreno) reads every dropped packet as congestion
-and collapses the window — downloads stall to near zero while a co-located TCP
-proxy, which the kernel runs on BBR, is unaffected. BBR models bandwidth and RTT
-instead. Switch to cubic only on a clean path, or as a fallback.
+**`congestion_control` should usually stay on BBR.** Over a long, lossy path a loss-based controller (cubic, newreno) reads every dropped packet as congestion and collapses the window. Downloads stall to near zero while a co-located TCP proxy, which the kernel runs on BBR, is unaffected. BBR models bandwidth and RTT instead. Switch to cubic only on a clean path, or as a fallback.
 
 **`bbr` is volto's own controller, with its window held to at most 1.25 times the bandwidth-delay product it measures, plus what the path's own loss takes out of it.** It uses no part of quinn's BBR, which estimates the bottleneck bandwidth several times too high and so sends faster than the path carries during a bulk download. `bbr` measures the delivery rate once per round trip and sets the window, and with it the pacing rate, to a gain times that rate times the minimum RTT. Outside a recovery and the re-measurement of the minimum RTT the window is never below the 240 kB a new connection starts with.
 
@@ -356,117 +148,25 @@ Some paths drop a share of all packets whatever the sending rate. The controller
 
 After a loss, in-flight data is held for one round trip and then grows by the bytes acknowledged. Apart from the gain rule above, a lost packet is not a reason to send less for longer than that, which is what makes BBR the choice for a lossy path. The minimum RTT lasts 10 s unless an equal sample renews it, and a lower sample replaces it once ACKs of three different arrival times within a second have shown one. When the minimum runs out, and once the sender is not app-limited, the window is held at half the bandwidth-delay product for at least 200 ms so that the bottleneck queue empties, and the minimum is measured again. That re-measurement costs about 1.4 percent of the throughput. A lasting rise in the path's RTT lowers throughput until the next re-measurement. The release notes give the measurements behind these figures.
 
-**A packet is declared lost by its age, not by how many packets were
-acknowledged after it.** quinn's defaults, the initial values of RFC 9002, call
-a packet lost once a packet three numbers later has been acknowledged, or once
-it is 9/8 of a round-trip time old. A path that delivers some packets a few
-milliseconds late meets the first rule on every one of them at a bulk
-download's rate, so each is sent a second time although it arrived, and the
-congestion controller counts a loss that did not happen. volto switches the
-count off and sets the age to 5/4 of the round-trip time, the allowance RACK-TLP
-(RFC 8985) starts with for TCP. This holds for all three values of
-`congestion_control` and there is no key for it. The price is paid on a path
-that does not reorder: a packet that really was lost is sent again about a
-quarter of a round trip later, and the data sent after it stays charged to the
-client's flow-control window for that much longer.
+**A packet is declared lost by its age, not by how many packets were acknowledged after it.** quinn's defaults, the initial values of RFC 9002, call a packet lost once a packet three numbers later has been acknowledged, or once it is 9/8 of a round-trip time old. A path that delivers some packets a few milliseconds late meets the first rule on every one of them at a bulk download's rate, so each is sent a second time although it arrived, and the congestion controller counts a loss that did not happen. volto switches the count off and sets the age to 5/4 of the round-trip time, the allowance RACK-TLP (RFC 8985) starts with for TCP. This holds for all three values of `congestion_control` and there is no key for it. The price is paid on a path that does not reorder: a packet that really was lost is sent again about a quarter of a round trip later, and the data sent after it stays charged to the client's flow-control window for that much longer.
 
-**Path MTU discovery reports what it found in the connection close line.** The
-`INFO ... connection closed` and `WARN ... connection closed with error` lines
-carry `mtu=`, the largest UDP payload the sender settled on for that path, and
-`mtu_black_holes=`, how many times quinn's black-hole detector pushed it back to
-the floor during the connection, next to `rtt_ms=` and `remote_now=`. Both are
-reports, not knobs. A `mtu=` still at `initial_mtu` when a long-lived connection
-ends means the DPLPMTUD probes were never acknowledged, which is what a path
-that black-holes large packets looks like from here, and the case
-`mtu_discovery = false` exists for; anything above `initial_mtu` is discovery
-having done its job. The counter tells a fall-back apart from a path that never
-got there: the detector is a heuristic over loss bursts, and full-size packets
-lost to ordinary congestion during a bulk transfer look the same to it as a
-path that stopped carrying them, after which the connection sends packets at
-the 1200-byte floor before probing again (`BLACK_HOLE_COOLDOWN` = 10 s;
-quinn's own default is a minute). While a connection sits at the floor, a UDP
-session on it loses every target packet that no longer fits a datagram, which
-is why the wait is short. A
-non-zero count on a path where other connections settle above the floor is
-therefore either that heuristic firing on congestion or a ceiling above the
-size the path carries under load. The paragraphs on the two MTU keys below
-describe the second case.
+**Path MTU discovery reports what it found in the connection close line.** The `INFO ... connection closed` and `WARN ... connection closed with error` lines carry `mtu=`, the largest UDP payload the sender settled on for that path, and `mtu_black_holes=`, how many times quinn's black-hole detector pushed it back to the floor during the connection, next to `rtt_ms=` and `remote_now=`. Both are reports, not knobs. A `mtu=` still at `initial_mtu` when a long-lived connection ends means the DPLPMTUD probes were never acknowledged, which is what a path that black-holes large packets looks like from here, and the case `mtu_discovery = false` exists for; anything above `initial_mtu` is discovery having done its job. The counter tells a fall-back apart from a path that never got there: the detector is a heuristic over loss bursts, and full-size packets lost to ordinary congestion during a bulk transfer look the same to it as a path that stopped carrying them, after which the connection sends packets at the 1200-byte floor before probing again (`BLACK_HOLE_COOLDOWN` = 10 s; quinn's own default is a minute). While a connection sits at the floor, a UDP session on it loses every target packet that no longer fits a datagram, which is why the wait is short. A non-zero count on a path where other connections settle above the floor is therefore either that heuristic firing on congestion or a ceiling above the size the path carries under load. The paragraphs on the two MTU keys below describe the second case.
 
-**Those lines also report what the connection carried.** Alongside `rtt_ms=`
-and `mtu=` they carry `tunnels=`, how many requests on that connection were
-granted a tunnel slot — TCP CONNECT and CONNECT-UDP draw on the same budget, and
-a request turned away before the slot (407, a malformed message, the tunnel
-limit itself) is not counted, while a destination the policy rejects and a
-target that could not be reached both are, since the slot is taken before the
-target is judged — and four transport counters. `tx_bytes=` and
-`rx_bytes=` are UDP-level byte counts: everything this server put on or took off
-the wire for that connection, QUIC and HTTP/3 framing, retransmissions,
-acknowledgements and padding included. They are neither tunnel payload, which is
-always smaller, nor bytes the peer acknowledged, since a packet is counted when
-it is sent whether or not it arrived; read them as how much this connection
-moved through the host, not as an accounting figure. `sent_packets=` and
-`lost_packets=` are reported together because a loss rate needs both, and a
-single count on its own says nothing about the path. `dropped_datagrams=` is
-this server's own doing rather than the path's: inbound HTTP Datagrams the
-connection's router dropped on purpose — an unknown Context ID, a Quarter
-Stream ID no session claims, a session whose inbound queue was full, or a
-datagram cut short of its Context ID — each of which the RFCs require or permit
-to be silent where it happens, leaving this total as their only
-production-visible trace. All of them come from one
-snapshot taken as the connection ends, so they cost nothing while it is running.
+**Those lines also report what the connection carried.** Alongside `rtt_ms=` and `mtu=` they carry `tunnels=`, how many requests on that connection were granted a tunnel slot. TCP CONNECT and CONNECT-UDP draw on the same budget. A request turned away before the slot (407, a malformed message, the tunnel limit itself) is not counted, while a destination the policy rejects and a target that could not be reached both are, since the slot is taken before the target is judged. They also carry four transport counters. `tx_bytes=` and `rx_bytes=` are UDP-level byte counts: everything this server put on or took off the wire for that connection, QUIC and HTTP/3 framing, retransmissions, acknowledgements and padding included. They are neither tunnel payload, which is always smaller, nor bytes the peer acknowledged, since a packet is counted when it is sent whether or not it arrived; read them as how much this connection moved through the host, not as an accounting figure. `sent_packets=` and `lost_packets=` are reported together because a loss rate needs both, and a single count on its own says nothing about the path. `dropped_datagrams=` is this server's own doing rather than the path's: inbound HTTP Datagrams the connection's router dropped on purpose (an unknown Context ID, a Quarter Stream ID no session claims, a session whose inbound queue was full, or a datagram cut short of its Context ID) each of which the RFCs require or permit to be silent where it happens, leaving this total as their only production-visible trace. All of them come from one snapshot taken as the connection ends, so they cost nothing while it is running.
 
-**And they count the tunnel setups that failed.** `failed_resolves=` is how many
-targets could not be resolved, `failed_connects=` how many resolved and could
-not be reached, and `failed_setup_ms=` the time those setups took in sum, which
-is the time the client waited for a 502, a 503 or a 504. A failed setup prints
-no line of its own at the default log level, because a client can ask for as
-many unreachable targets as it likes; these three are what the default level
-keeps of them. A request the policy refused, or one refused at the tunnel limit,
-is not counted here. Each failed setup, with its target, is a debug line under
-`volto::tunnel`; see [Lines for an investigation](#lines-for-an-investigation).
+**And they count the tunnel setups that failed.** `failed_resolves=` is how many targets could not be resolved, `failed_connects=` how many resolved and could not be reached, and `failed_setup_ms=` the time those setups took in sum, which is the time the client waited for a 502, a 503 or a 504. A failed setup prints no line of its own at the default log level, because a client can ask for as many unreachable targets as it likes; these three are what the default level keeps of them. A request the policy refused, or one refused at the tunnel limit, is not counted here. Each failed setup, with its target, is a debug line under `volto::tunnel`; see [Lines for an investigation](#lines-for-an-investigation).
 
-**`initial_rtt_ms` seeds the handshake retransmission timers.** Until the first
-ACK arrives there is no RTT sample, and a lost handshake packet waits roughly
-three times this value before it is resent. The default of 333 comes from
-RFC 9002 and is deliberately conservative. On a known path, set 1.5–2× the RTT
-that volto's connection logs report as `rtt_ms` — a measured ~90 ms path wants
-about 150 — which cuts the worst-case handshake stall from about a second to a
-few hundred milliseconds. The example configuration in `script/` — and therefore
-every install derived from it — ships 150 for that reason; the compiled-in
-fallback used when the key is absent stays at 333. Keep the margin: a value
-below the real RTT makes the timer fire early and retransmit packets that were
-never lost.
+**`initial_rtt_ms` seeds the handshake retransmission timers.** Until the first ACK arrives there is no RTT sample, and a lost handshake packet waits roughly three times this value before it is resent. The default of 333 comes from RFC 9002 and is deliberately conservative. On a known path, set 1.5–2× the RTT that volto's connection logs report as `rtt_ms` (a measured ~90 ms path wants about 150) which cuts the worst-case handshake stall from about a second to a few hundred milliseconds. The example configuration in `script/` (and therefore every install derived from it) ships 150 for that reason; the compiled-in fallback used when the key is absent stays at 333. Keep the margin: a value below the real RTT makes the timer fire early and retransmit packets that were never lost.
 
 **`initial_mtu` is sent blind.** It is the size of the handshake packets, sent before any feedback exists that could correct it, so a size no path carries leaves the server unreachable with nothing to fall back to. That is what separates it from `mtu_upper_bound`. Below 1200 is refused (RFC 9000 §14) rather than rounded up. Above 1452 is refused too: an Ethernet frame leaves 1452 bytes of payload over IPv6 (1472 over IPv4), and quinn applies `initial_mtu` with no ceiling of its own.
 
-**The two MTU keys are shipped as live keys too.** The example configuration
-in `script/` ships `initial_mtu = 1242` and `mtu_upper_bound = 1436`, and the
-installer substitutes only the listen address, the certificate paths and the
-user. The compiled-in defaults that apply when the keys are absent are 1200 and
-1436, so an install derived from the example differs from them only in
-`initial_mtu`. 1242 keeps the handshake inside a 1270-byte IPv4 packet: under
-the 1280 bytes any practical path carries, and below what Chromium (1250) and
-quic-go (1280) send everywhere. Over IPv6 the same packets are 1290 bytes, past
-that guarantee, so put it back to 1200 if clients reach the server over IPv6.
+**The two MTU keys are shipped as live keys too.** The example configuration in `script/` ships `initial_mtu = 1242` and `mtu_upper_bound = 1436`, and the installer substitutes only the listen address, the certificate paths and the user. The compiled-in defaults that apply when the keys are absent are 1200 and 1436, so an install derived from the example differs from them only in `initial_mtu`. 1242 keeps the handshake inside a 1270-byte IPv4 packet: under the 1280 bytes any practical path carries, and below what Chromium (1250) and quic-go (1280) send everywhere. Over IPv6 the same packets are 1290 bytes, past that guarantee, so put it back to 1200 if clients reach the server over IPv6.
 
 **A probe that gets through is not the same as a path that carries the size.** Discovery adopts a size once one probe of it is acknowledged, and a path can deliver that probe while losing most traffic at that size under load, for example a path that clears the DF bit on larger packets. 1436 is the default and the shipped value because it is the largest UDP payload whose IPv4 packet, 1464 bytes, crossed a measured relay path with DF set. quinn's own 1452 is a 1480-byte IPv4 packet, above that boundary. Over IPv6, 1452 is what an Ethernet frame leaves and 1436 is below it, so the default holds on either family.
 
 **The counter to watch is `mtu_black_holes=` in the connection close line.** A ceiling above what the path carries costs failed probes on a path that drops oversize packets. On a path that delivers single probes but not bulk traffic at that size, it costs lost traffic until the black-hole detector fires, and shows up as connections that carried bulk traffic and close with the counter non-zero. 1472, clean Ethernet over IPv4, is the most volto accepts, and `ping -M do` alone does not justify raising the ceiling toward it, because a path that clears DF delivers that probe too. Raise it only after a bulk transfer at the new size has run with `mtu_black_holes=0`. Neither value is a measurement of *your* path: lower `initial_mtu` on the first sign that a handshake is not getting through.
 
-**`ip_family_preference` decides which half of a dual-stack target is tried
-first, and it is an operator's call rather than the resolver's.** `getaddrinfo`
-sorts its answers by RFC 6724, which puts a global IPv6 address ahead of every
-IPv4 one whenever the host has a usable IPv6 route — the right answer for a host
-that is only a client of the internet, and the wrong one for a proxy whose IPv6
-egress is tunnelled or worse peered than its native IPv4, which is a common
-shape on a VPS. volto therefore defaults to `ipv4`. A TCP tunnel would otherwise
-start every IPv6 address before IPv4, and wait `CONNECT_ATTEMPT_DELAY` on each
-IPv6 address that does not answer before IPv4 is tried, and a CONNECT-UDP
-session would not recover at all: its socket is connected to the first address
-that has a route, and nothing later revisits that choice. Set `ipv6` when the
-host's IPv6 path is the better one — native IPv6 with tunnelled or NATed IPv4 —
-and `system` to hand the ordering back to the resolver, which on glibc can then
-be shaped through `gai.conf`.
+**`ip_family_preference` decides which half of a dual-stack target is tried first, and it is an operator's call rather than the resolver's.** `getaddrinfo` sorts its answers by RFC 6724, which puts a global IPv6 address ahead of every IPv4 one whenever the host has a usable IPv6 route. That is the right answer for a host that is only a client of the internet, and the wrong one for a proxy whose IPv6 egress is tunnelled or worse peered than its native IPv4, which is a common shape on a VPS. volto therefore defaults to `ipv4`. A TCP tunnel would otherwise start every IPv6 address before IPv4, and wait `CONNECT_ATTEMPT_DELAY` on each IPv6 address that does not answer before IPv4 is tried, and a CONNECT-UDP session would not recover at all: its socket is connected to the first address that has a route, and nothing later revisits that choice. Set `ipv6` when the host's IPv6 path is the better one (native IPv6 with tunnelled or NATed IPv4) and `system` to hand the ordering back to the resolver, which on glibc can then be shaped through `gai.conf`.
 
 With `ipv4` or `ipv6`, volto looks a name up in the preferred family first, and the other family in a lookup of its own. That lookup starts at the same time when the connection has a lookup slot to spare, and otherwise only when that family is needed. The preferred family's addresses are tried first and the other family's after them, each family in the order the resolver returned it, so RFC 6724 still decides the order within a family. A tunnel does not wait for the other family's answer while it still has a preferred address to start, and the other family's addresses, once known, start by the same delay as the rest. With `system`, both families come from one lookup, in the resolver's order. A target that resolves to one family, an IP literal above all, is unaffected by any of the three.
 
@@ -481,90 +181,15 @@ With `ipv4` or `ipv6`, volto looks a name up in the preferred family first, and 
 | `require_ech` | bool | `false` | Drop every handshake that carries no ECH extension, without any reply, so only a client holding the ECHConfigList reaches TLS. Needs `[server].ech_key` and is refused without it, at startup, by `--check-config` and on reload. Reloadable. Configure every client with the list before turning it on: a client without it then sees the port as closed. See [Encrypted Client Hello](#encrypted-client-hello) |
 | `expected_sni` | array of strings | `[]` | Host names this server answers to. **An empty list answers to any name**, which is the default. A non-empty list turns on the SNI gate, and a handshake whose ClientHello names none of these hosts is refused, as a rule with no reply at all. Every client must then send the name as SNI (in Surge, the `sni=` parameter), so change this key and the clients together. How names are matched, which are refused at startup and what the gate does are under [The SNI gate](#the-sni-gate) |
 
-- **This whole section is snapshotted per connection, at accept.** A reload
-  applies it to connections accepted after it, and a connection already open
-  keeps the rules it was accepted with for its whole life, tunnels opened on it
-  later included, so a tightened `allow_private_networks` or a new entry in
-  `denied_ports` reaches a client that is holding a connection open only when
-  that connection ends. Use `systemctl restart volto` when the tightening has to
-  apply to everything at once; the same reasoning and the same remedy as for
-  credentials, worked through under
-  [Reloading](deployment.md#reloading) in deployment.md.
-- Addresses are normalized before matching, so neither `::ffff:127.0.0.1` nor
-  `::127.0.0.1` gets past `allow_private_networks = false`.
-- IPv6 transition addresses are judged by the IPv4 address they carry, because
-  that is what a host routing them actually reaches: the well-known NAT64 prefix
-  (`64:ff9b::/96`), 6to4 (`2002::/16`) and Teredo (`2001::/32`). So
-  `64:ff9b::7f00:1` is refused as the 127.0.0.1 it is, while `64:ff9b::808:808`
-  is reachable as 8.8.8.8. The local-use NAT64 prefix `64:ff9b:1::/48` is judged
-  differently: its operator picks where the IPv4 address sits inside it and
-  RFC 8215 §5 forbids a reader assuming a layout, so the whole prefix counts as
-  private and follows `allow_private_networks`.
-- Multicast, broadcast and the unspecified address are never dialled,
-  **regardless** of that setting. They are amplification primitives, not
-  destinations. What the client is *told* about the unspecified address is a
-  separate question — see the note on blackholed names under [`[log]`](#log).
-- **This host's own addresses are never dialled either**, at any port and
-  **regardless** of that setting, because the reason is a different one: a tunnel
-  to an address this machine carries reaches the machine's own services with the
-  proxy's own source address, which is the privilege escalation RFC 9298 §7
-  names. Loopback is the exception, and it is the exception the RFC makes too:
-  it lists "localhost" as a class of its own, and here that class is the private
-  one above, off by default and opened by `allow_private_networks`. So a target
-  is refused with `403` and `destination_ip_prohibited` when it resolves to an
-  address of this host other than loopback, whether that address is public, on
-  the LAN, or the one the server listens on. An IPv6 address that carries an
-  IPv4 address (NAT64, 6to4, Teredo or the deprecated `::a.b.c.d`) counts as
-  this host's when the host holds either the IPv6 address itself or the IPv4
-  address it carries. The check asks the kernel whether it would bind the
-  address, so on a Linux host with `net.ipv4.ip_nonlocal_bind` or
-  `net.ipv6.ip_nonlocal_bind` set every address of that family looks like this
-  host's own, and every tunnel to that family is refused.
-- **What that rule does not cover, said rather than left to be discovered.**
-  With `allow_private_networks = true` a client can still reach this server's own
-  listener through `127.0.0.1`, exactly as it can reach every other loopback
-  service the operator opened: loopback is the private class above, and that
-  switch is what decides it. And behind a relay the address a client dials the
-  proxy on is the relay's, not one any interface here carries, so a target naming
-  that address is judged like any other public address and it is the relay rather
-  than this rule that stands in the way.
-- **UDP/53 and UDP/123 must stay reachable.** Denying port 53 refuses every DNS
-  query a client sends through the tunnel, which breaks name resolution for a
-  client that resolves names that way. Surge's UDP relay test is such a query,
-  sent to port 53 of the address its `proxy-test-udp` option names, so Surge
-  then reports the policy's UDP relay as failing. Denying port 123 refuses NTP,
-  which a device that sends all of its traffic through the tunnel sets its
-  clock with. volto warns if 53 or 123 appears in `denied_ports`.
-- `unanswered_packet_budget` stops a client using the proxy as a reflector or a
-  port scanner (RFC 9298 §7). The first reply from the target lifts the limit for
-  the rest of the session, so it only bites on one-way floods. The default is
-  generous on purpose: handshakes that legitimately need several packets before
-  the first reply must not break. The **connection** carries a total of its own,
-  `CONNECTION_UNANSWERED_MULTIPLIER` = 8 times this value (512 packets at the
-  default), spent by every session on it that sends into silence. A session
-  whose target answers gives back what that session spent, and nothing else
-  does, so opening a new session no longer restores the allowance, a
-  long-lived connection of short answered sessions (DNS through the tunnel)
-  spends none of it, and a session that finds the total spent is closed rather
-  than left running and muted. `0` switches both halves off.
-- `max_auth_failures` is not a rate limit and not a ban. It raises the cost of
-  guessing from "one handshake, then unlimited attempts" to "one handshake per N
-  attempts", without any cross-connection state to keep or evict. What it counts
-  is credential values rather than requests: every value that is tried and
-  refused costs one failure, so a request carrying a guess under each of the two
-  accepted field names spends two. A request carrying more than two credential
-  values is answered `400` before any of them is tried, and costs nothing,
-  because two is all that accepting both field names asks for. N is therefore a
-  number of guesses whatever shape they arrive in. Failures are counted in
-  buckets: one per configured user-id that is guessed at, one shared by every
-  user-id that is not configured, and one for the requests that named nobody.
-  The connection goes when the **total** across them reaches N. A request that
-  authenticates clears **its own user's bucket and the credential-less one**, so
-  failures cannot add up over the life of a working connection. It clears
-  nothing else, so a peer holding one valid credential cannot buy back its
-  guesses at a second user's password by interleaving a good request, and a scan
-  for user-ids that do not exist is never cleared by anything. Pair it with
-  fail2ban for actual banning; see [deployment.md](deployment.md#fail2ban).
+- **This whole section is snapshotted per connection, at accept.** A reload applies it to connections accepted after it, and a connection already open keeps the rules it was accepted with for its whole life, tunnels opened on it later included, so a tightened `allow_private_networks` or a new entry in `denied_ports` reaches a client that is holding a connection open only when that connection ends. Use `systemctl restart volto` when the tightening has to apply to everything at once; the same reasoning and the same remedy as for credentials, worked through under [Reloading](deployment.md#reloading) in deployment.md.
+- Addresses are normalized before matching, so neither `::ffff:127.0.0.1` nor `::127.0.0.1` gets past `allow_private_networks = false`.
+- IPv6 transition addresses are judged by the IPv4 address they carry, because that is what a host routing them actually reaches: the well-known NAT64 prefix (`64:ff9b::/96`), 6to4 (`2002::/16`) and Teredo (`2001::/32`). So `64:ff9b::7f00:1` is refused as the 127.0.0.1 it is, while `64:ff9b::808:808` is reachable as 8.8.8.8. The local-use NAT64 prefix `64:ff9b:1::/48` is judged differently: its operator picks where the IPv4 address sits inside it and RFC 8215 §5 forbids a reader assuming a layout, so the whole prefix counts as private and follows `allow_private_networks`.
+- Multicast, broadcast and the unspecified address are never dialled, **regardless** of that setting. They are amplification primitives, not destinations. What the client is *told* about the unspecified address is a separate question; see the note on blackholed names under [`[log]`](#log).
+- **This host's own addresses are never dialled either**, at any port and **regardless** of that setting, because the reason is a different one: a tunnel to an address this machine carries reaches the machine's own services with the proxy's own source address, which is the privilege escalation RFC 9298 §7 names. Loopback is the exception, and it is the exception the RFC makes too: it lists "localhost" as a class of its own, and here that class is the private one above, off by default and opened by `allow_private_networks`. So a target is refused with `403` and `destination_ip_prohibited` when it resolves to an address of this host other than loopback, whether that address is public, on the LAN, or the one the server listens on. An IPv6 address that carries an IPv4 address (NAT64, 6to4, Teredo or the deprecated `::a.b.c.d`) counts as this host's when the host holds either the IPv6 address itself or the IPv4 address it carries. The check asks the kernel whether it would bind the address, so on a Linux host with `net.ipv4.ip_nonlocal_bind` or `net.ipv6.ip_nonlocal_bind` set every address of that family looks like this host's own, and every tunnel to that family is refused.
+- **What that rule does not cover, said rather than left to be discovered.** With `allow_private_networks = true` a client can still reach this server's own listener through `127.0.0.1`, exactly as it can reach every other loopback service the operator opened: loopback is the private class above, and that switch is what decides it. And behind a relay the address a client dials the proxy on is the relay's, not one any interface here carries, so a target naming that address is judged like any other public address and it is the relay rather than this rule that stands in the way.
+- **UDP/53 and UDP/123 must stay reachable.** Denying port 53 refuses every DNS query a client sends through the tunnel, which breaks name resolution for a client that resolves names that way. Surge's UDP relay test is such a query, sent to port 53 of the address its `proxy-test-udp` option names, so Surge then reports the policy's UDP relay as failing. Denying port 123 refuses NTP, which a device that sends all of its traffic through the tunnel sets its clock with. volto warns if 53 or 123 appears in `denied_ports`.
+- `unanswered_packet_budget` stops a client using the proxy as a reflector or a port scanner (RFC 9298 §7). The first reply from the target lifts the limit for the rest of the session, so it only bites on one-way floods. The default is generous on purpose: handshakes that legitimately need several packets before the first reply must not break. The **connection** carries a total of its own, `CONNECTION_UNANSWERED_MULTIPLIER` = 8 times this value (512 packets at the default), spent by every session on it that sends into silence. A session whose target answers gives back what that session spent, and nothing else does, so opening a new session no longer restores the allowance, a long-lived connection of short answered sessions (DNS through the tunnel) spends none of it, and a session that finds the total spent is closed rather than left running and muted. `0` switches both halves off.
+- `max_auth_failures` is not a rate limit and not a ban. It raises the cost of guessing from "one handshake, then unlimited attempts" to "one handshake per N attempts", without any cross-connection state to keep or evict. What it counts is credential values rather than requests: every value that is tried and refused costs one failure, so a request carrying a guess under each of the two accepted field names spends two. A request carrying more than two credential values is answered `400` before any of them is tried, and costs nothing, because two is all that accepting both field names asks for. N is therefore a number of guesses whatever shape they arrive in. Failures are counted in buckets: one per configured user-id that is guessed at, one shared by every user-id that is not configured, and one for the requests that named nobody. The connection goes when the **total** across them reaches N. A request that authenticates clears **its own user's bucket and the credential-less one**, so failures cannot add up over the life of a working connection. It clears nothing else, so a peer holding one valid credential cannot buy back its guesses at a second user's password by interleaving a good request, and a scan for user-ids that do not exist is never cleared by anything. Pair it with fail2ban for actual banning; see [deployment.md](deployment.md#fail2ban).
 
 ### Ranges refused unless `allow_private_networks` is on
 
@@ -598,89 +223,22 @@ Each range is refused with a 403 while `allow_private_networks` is `false`. An I
 
 ### The SNI gate
 
-`expected_sni` is the one key here that changes what an outsider sees rather than
-what a client may reach. With it set, the UDP port stops answering anybody who
-cannot name the host: the check runs on the datagram itself, under the QUIC
-layer, and a handshake that fails it is discarded rather than refused. There is
-no reply of any kind, no Version Negotiation packet, no `CONNECTION_CLOSE` and
-no TLS alert, so a scan of the address finds a closed port. The one exception is
-the TLS alert described under "A name is checked twice" below.
+`expected_sni` is the one key here that changes what an outsider sees rather than what a client may reach. With it set, the UDP port stops answering anybody who cannot name the host: the check runs on the datagram itself, under the QUIC layer, and a handshake that fails it is discarded rather than refused. There is no reply of any kind, no Version Negotiation packet, no `CONNECTION_CLOSE` and no TLS alert, so a scan of the address finds a closed port. The one exception is the TLS alert described under "A name is checked twice" below.
 
-What it is for is a deployment whose address is not the name — volto behind a
-relay, where the port is on an IP that nothing else advertises. What it is *not*
-is traffic obfuscation: it says nothing about what a connection looks like once
-one is open, and it does not stop a probe that already knows the name.
+What it is for is a deployment whose address is not the name, such as volto behind a relay, where the port is on an IP that nothing else advertises. What it is *not* is traffic obfuscation: it says nothing about what a connection looks like once one is open, and it does not stop a probe that already knows the name.
 
-**Turning it on is a two-sided change.** Set it to the name on the certificate,
-and make sure every client sends that name as SNI. Surge does when the policy
-line names the host; when the policy points at a relay's IP instead, that is the
-`sni=` parameter (with `server-cert-verify-name=`), which such a deployment
-already needs. A client that sends the wrong name, or none, gets silence, and
-silence is indistinguishable from the server being down: no error appears
-anywhere but this server's debug log. So the two halves belong in the same
-change window.
+**Turning it on is a two-sided change.** Set it to the name on the certificate, and make sure every client sends that name as SNI. Surge does when the policy line names the host; when the policy points at a relay's IP instead, that is the `sni=` parameter (with `server-cert-verify-name=`), which such a deployment already needs. A client that sends the wrong name, or none, gets silence, and silence is indistinguishable from the server being down: no error appears anywhere but this server's debug log. So the two halves belong in the same change window.
 
 Some details worth knowing before relying on it:
 
-- **Matching** is name for name, ASCII case-insensitive, with one trailing root
-  dot ignored. There are no wildcards and no suffix matching.
-- **A name is checked twice.** Without an ECH key, the socket-level check reads
-  the ClientHello out of the client's first Initial packet, which is where a
-  small ClientHello fits whole. One that is split across several packets is
-  deliberately let through, because refusing a first flight before its
-  extensions have arrived would make a large ClientHello unreachable. It is
-  stopped a layer up instead, by the TLS layer, which refuses a name it does
-  not know before it sends a certificate. That second refusal is a TLS alert rather than silence,
-  which is the one case where a probe learns something.
-- **With an ECH key, the whole ClientHello is judged.** The gate holds the first
-  packets of a new handshake until its ClientHello is complete, then lets them
-  through or drops them all; see [Encrypted Client Hello](#encrypted-client-hello).
-  The ClientHello split across packets is then judged at the socket like any
-  other, and an Initial packet that carries no ClientHello at all is held and,
-  when none follows, dropped, so the acknowledgements described below are not
-  sent. What is held is bounded in time (`HOLD_LIFETIME` = 8 s), in number
-  (`HOLD_FLIGHTS` = 64 handshakes at once, the oldest giving way to a new one)
-  and in bytes (`HOLD_TOTAL_BYTES` = 4 MiB in all).
-- **Reloadable.** `SIGHUP` applies a new list to handshakes from then on;
-  connections already open are unaffected, exactly like the rest of the file.
-- **Not a certificate selector.** There is still one certificate and one key.
-  Naming several hosts means volto answers to all of them with the same
-  certificate, so they all have to be on it. A name the certificate does not
-  cover draws a warning at startup and on reload, because a typo here is
-  otherwise indistinguishable from a dead server.
-- **A packet that names nobody can still draw an acknowledgement.** The check
-  refuses an Initial whose Destination Connection ID is under the eight bytes
-  RFC 9000 §7.2 requires of a client's first packet, since no later one is that
-  shape either and quinn applies the same floor before decrypting. It also
-  refuses an Initial whose frames do not parse or include a type no Initial
-  packet may carry (RFC 9000 §17.2.2), which quinn would answer with a
-  `CONNECTION_CLOSE`. What it passes, it passes to quinn, which acknowledges an Initial carrying an
-  ack-eliciting frame whether or not a name is in it. Sending one means building
-  a QUIC Initial packet on purpose, which is a probe aimed at this server rather
-  than a scan of the address.
-- **No Stateless Reset.** A short-header packet for a connection this server
-  does not hold draws nothing, with the gate on or off. RFC 9000 §10.3 lets an
-  endpoint send a Stateless Reset for one and does not require it, and volto
-  does not send one, even for a recorded packet of a connection it once held.
-  The cost is that a client whose connection the server has forgotten, and that
-  missed the server's `CONNECTION_CLOSE`, finds out from its own idle timeout.
-  The gate itself passes every short-header packet, because telling a live
-  connection's packets from a stranger's needs state the gate does not have,
-  and filtering on the address instead would break the connection migration a
-  phone behind a relay's NAT depends on. During the shutdown grace, after the
-  server stops accepting new connections, it drops every Initial packet without
-  a reply, so a client that arrives then gives up at its own handshake timeout.
-- **Rejected names.** A name that no ClientHello could carry is refused at
-  startup, by `--check-config` and on reload, rather than accepted and never
-  matched: an empty string, a wildcard, a name over 253 bytes, and anything
-  outside the ASCII letters, digits, `-`, `.` and `_` an A-label is made of. So
-  is a name with an empty label (a leading dot, two dots in a row, or a second
-  trailing dot) and an IP address literal, because RFC 6066 §3 permits neither
-  in a `server_name`. So is a name the server's TLS does not read as a DNS host
-  name (a label longer than 63 bytes, a label that starts or ends with `-`, or a
-  last label that is a number), because the server treats such a name in a
-  ClientHello as no name and refuses the handshake. The failure mode this avoids
-  is a gate that starts cleanly and silently refuses every client.
+- **Matching** is name for name, ASCII case-insensitive, with one trailing root dot ignored. There are no wildcards and no suffix matching.
+- **A name is checked twice.** Without an ECH key, the socket-level check reads the ClientHello out of the client's first Initial packet, which is where a small ClientHello fits whole. One that is split across several packets is deliberately let through, because refusing a first flight before its extensions have arrived would make a large ClientHello unreachable. It is stopped a layer up instead, by the TLS layer, which refuses a name it does not know before it sends a certificate. That second refusal is a TLS alert rather than silence, which is the one case where a probe learns something.
+- **With an ECH key, the whole ClientHello is judged.** The gate holds the first packets of a new handshake until its ClientHello is complete, then lets them through or drops them all; see [Encrypted Client Hello](#encrypted-client-hello). The ClientHello split across packets is then judged at the socket like any other, and an Initial packet that carries no ClientHello at all is held and, when none follows, dropped, so the acknowledgements described below are not sent. What is held is bounded in time (`HOLD_LIFETIME` = 8 s), in number (`HOLD_FLIGHTS` = 64 handshakes at once, the oldest giving way to a new one) and in bytes (`HOLD_TOTAL_BYTES` = 4 MiB in all).
+- **Reloadable.** `SIGHUP` applies a new list to handshakes from then on; connections already open are unaffected, exactly like the rest of the file.
+- **Not a certificate selector.** There is still one certificate and one key. Naming several hosts means volto answers to all of them with the same certificate, so they all have to be on it. A name the certificate does not cover draws a warning at startup and on reload, because a typo here is otherwise indistinguishable from a dead server.
+- **A packet that names nobody can still draw an acknowledgement.** The check refuses an Initial whose Destination Connection ID is under the eight bytes RFC 9000 §7.2 requires of a client's first packet, since no later one is that shape either and quinn applies the same floor before decrypting. It also refuses an Initial whose frames do not parse or include a type no Initial packet may carry (RFC 9000 §17.2.2), which quinn would answer with a `CONNECTION_CLOSE`. What it passes, it passes to quinn, which acknowledges an Initial carrying an ack-eliciting frame whether or not a name is in it. Sending one means building a QUIC Initial packet on purpose, which is a probe aimed at this server rather than a scan of the address.
+- **No Stateless Reset.** A short-header packet for a connection this server does not hold draws nothing, with the gate on or off. RFC 9000 §10.3 lets an endpoint send a Stateless Reset for one and does not require it, and volto does not send one, even for a recorded packet of a connection it once held. The cost is that a client whose connection the server has forgotten, and that missed the server's `CONNECTION_CLOSE`, finds out from its own idle timeout. The gate itself passes every short-header packet, because telling a live connection's packets from a stranger's needs state the gate does not have, and filtering on the address instead would break the connection migration a phone behind a relay's NAT depends on. During the shutdown grace, after the server stops accepting new connections, it drops every Initial packet without a reply, so a client that arrives then gives up at its own handshake timeout.
+- **Rejected names.** A name that no ClientHello could carry is refused at startup, by `--check-config` and on reload, rather than accepted and never matched: an empty string, a wildcard, a name over 253 bytes, and anything outside the ASCII letters, digits, `-`, `.` and `_` an A-label is made of. So is a name with an empty label (a leading dot, two dots in a row, or a second trailing dot) and an IP address literal, because RFC 6066 §3 permits neither in a `server_name`. So is a name the server's TLS does not read as a DNS host name (a label longer than 63 bytes, a label that starts or ends with `-`, or a last label that is a number), because the server treats such a name in a ClientHello as no name and refuses the handshake. The failure mode this avoids is a gate that starts cleanly and silently refuses every client.
 
 ## `[log]`
 
@@ -689,20 +247,13 @@ Some details worth knowing before relying on it:
 | `level` | string | `"info"` | A bare level (`trace`/`debug`/`info`/`warn`/`error`, in any letter case) or a directive list such as `"volto=debug,quinn=info"`. Spaces around the value and around each directive are removed, and the value without them is both the one judged and the one applied. A value that turns this server's own lines off is refused, because the configuration warnings are among them: `off` or `0`, `volto=off` or `off` for a module of it, and a list that names only other targets, such as a lone `quinn=off`, which matches none of this server's lines. `info,quinn=off` is accepted. A value that hides WARN for this server, such as `error` or `warn,volto=error`, is accepted too, and the configuration warnings are then also written to stderr at startup and at each `SIGHUP` reload, one line each starting with `warning: `, so they still reach the journal. A reload judges this by the filter in force before it, not by the value in the reloaded file. Reloadable: a `SIGHUP` replaces the filter with the new value, without closing a connection. `RUST_LOG`, if set, overrides it for the life of the process and is held to the same rule: a `RUST_LOG` that turns this server's lines off stops the start with an error, and one that does not parse, is empty, or is a single word that is not a level name (such as `warning` or `3`) is reported at startup and `log.level` is used instead |
 | `keylog` | bool | `false` | Write TLS secrets to the file named by `SSLKEYLOGFILE`. Debugging only; volto warns while it is on |
 
-At `debug`, every inbound request is logged with its method, path, `:protocol`
-and header lines. Credential *values* are replaced with
-`<scheme> <redacted N bytes>`, but the header names are kept — that is what makes
-the log usable for confirming which authorization header a client actually sends.
+**`[log].level` is reloadable.** A `SIGHUP` that changes it replaces the filter of the running server, and no connection is closed for it. Once the new filter is in force the reload writes one INFO line, `log.level changed, and the new filter is in force`, with `previous=` and `level=`. The new filter judges that line, so a change down to `warn` or `error` is not reported. A reload that fails leaves the filter as it was, with the rest of the configuration. The configuration warnings a reload writes are judged by the filter in force before it. A `RUST_LOG` in the service environment overrides `log.level` until the next restart; see [Logs](deployment.md#logs).
 
-A keylog file decrypts **every** session through the proxy, including sessions
-already recorded. Turn it off and delete the file when you are done.
+At `debug`, every inbound request is logged with its method, path, `:protocol` and header lines. Credential *values* are replaced with `<scheme> <redacted N bytes>`, but the header names are kept, which makes the log usable for confirming which authorization header a client actually sends.
 
-Under the shipped unit it writes nowhere. `ProtectSystem=strict` with no
-`ReadWritePaths=` leaves the service no writable path but its own
-`PrivateTmp=yes` directory, and the server notes the
-failure to open at `debug` and carries on, so the operator gets a server that started,
-a startup warning saying the keylog is on, and no file. Give it a directory and
-a path with a drop-in:
+A keylog file decrypts **every** session through the proxy, including sessions already recorded. Turn it off and delete the file when you are done.
+
+Under the shipped unit it writes nowhere. `ProtectSystem=strict` with no `ReadWritePaths=` leaves the service no writable path but its own `PrivateTmp=yes` directory, and the server notes the failure to open at `debug` and carries on, so the operator gets a server that started, a startup warning saying the keylog is on, and no file. Give it a directory and a path with a drop-in:
 
 ```ini
 # /etc/systemd/system/volto.service.d/keylog.conf
@@ -711,138 +262,47 @@ Environment=SSLKEYLOGFILE=/var/lib/volto/keylog
 ReadWritePaths=/var/lib/volto
 ```
 
-after `sudo install -d -o volto -g volto -m 0700 /var/lib/volto`, then
-`systemctl daemon-reload` and restart. Remove the drop-in and the directory
-together with `keylog = false` when the session is over: the file is every
-secret the proxy has negotiated since it was created.
+after `sudo install -d -o volto -g volto -m 0700 /var/lib/volto`, then `systemctl daemon-reload` and restart. Remove the drop-in and the directory together with `keylog = false` when the session is over: the file is every secret the proxy has negotiated since it was created.
 
-Under systemd, volto prefixes each line with a syslog priority (`<3>` for ERROR,
-`<4>` for WARN, `<6>` for INFO, `<7>` for DEBUG and TRACE). journald parses that
-prefix, strips it, and files the record with the matching `PRIORITY`, so
-`journalctl -u volto -p warning` selects what it says it does instead of matching
-everything. The prefix appears only when systemd sets `JOURNAL_STREAM`, so
-running volto in a terminal prints the same lines it always did, and the shipped
-unit needs no extra setting (`SyslogLevelPrefix=` already defaults to true). The
-reason a start failed is printed to stderr rather than logged, and under the same
-condition each of its lines carries `<3>`, so it is filed at `err` as well.
+Under systemd, volto prefixes each line with a syslog priority (`<3>` for ERROR, `<4>` for WARN, `<6>` for INFO, `<7>` for DEBUG and TRACE). journald parses that prefix, strips it, and files the record with the matching `PRIORITY`, so `journalctl -u volto -p warning` selects what it says it does instead of matching everything. The prefix appears only when systemd sets `JOURNAL_STREAM`, so running volto in a terminal prints the same lines it always did, and the shipped unit needs no extra setting (`SyslogLevelPrefix=` already defaults to true). The reason a start failed is printed to stderr rather than logged, and under the same condition each of its lines carries `<3>`, so it is filed at `err` as well.
 
-A log line that cannot be written is dropped without a message, for example
-when the reading end of stdout has been closed. The server goes on serving and
-still stops on `SIGTERM`.
+A log line that cannot be written is dropped without a message, for example when the reading end of stdout has been closed. The server goes on serving and still stops on `SIGTERM`.
 
-Every line at `info` or above carries a `log_id` field, eight lowercase letters
-and digits. It names one statement in the source, is assigned once and is never
-reused, and it stays the same when that line is reworded, so it is what a
-runbook or a journal filter should match on. The message text is not covered by
-the compatibility promise below; the id is the stable half of the pair.
+Every line at `info` or above carries a `log_id` field, eight lowercase letters and digits. It names one statement in the source, is assigned once and is never reused, and it stays the same when that line is reworded, so it is what a runbook or a journal filter should match on. The message text is not covered by the compatibility promise below; the id is the stable half of the pair.
 
-One refusal is deliberately quieter than its neighbours, in the log and on the
-wire. A target whose every resolved address is `0.0.0.0` or `::` is a name a
-filtering resolver has blackholed: that decision belongs to the resolver, not to
-volto, so it is logged at INFO and answered with a 200 whose stream is closed
-immediately — the client sees a tunnel that opened and died, which is what a
-blocked name looks like through a transport that has no way to explain itself.
-Answering 403 instead would invite the client to blame the proxy for an ad
-blocker's decision. A target that resolves to loopback, private or mixed
-addresses is a refusal volto really did make: it is answered with a 403 and
-`Proxy-Status: …; error=destination_ip_prohibited`, and logged at INFO with the
-target and its addresses, because that is what a probe for internal services
-looks like from here. The line is INFO rather than WARN because the refusal is
-the configured behaviour working as intended, not a fault of this host.
+The `tcp tunnel established` line, at `info`, carries `attempts` after `connect_ms`: how many of the target's addresses the connect started, the one that accepted included. A value above one means an earlier address failed or had not answered within `CONNECT_ATTEMPT_DELAY` of its start. The `udp session established` line has no such field.
 
-That policy-refusal line, and the warning a request refused for reaching
-`max_targets_per_conn` writes, are reported on a doubling schedule per
-connection: the 1st, 2nd, 4th, 8th and so on, each carrying `refusals=` with the
-running total, and the ones in between at DEBUG. Both are refusals a client can
-repeat as fast as it can open request streams, and journald's rate limiting
-counts lines, so one line per request would let a peer decide how much of the
-journal is left to record anything else in, including the lines about it. A
-scan of every port on a host is 16 lines rather than 65535, the first arrives
-as promptly as it ever did, and the last one says how large the scan was to
-within a factor of two.
+One refusal is deliberately quieter than its neighbours, in the log and on the wire. A target whose every resolved address is `0.0.0.0` or `::` is a name a filtering resolver has blackholed: that decision belongs to the resolver, not to volto, so it is logged at INFO and answered with a 200 whose stream is closed immediately. The client sees a tunnel that opened and died, which is what a blocked name looks like through a transport that has no way to explain itself. Answering 403 instead would invite the client to blame the proxy for an ad blocker's decision. A target that resolves to loopback, private or mixed addresses is a refusal volto really did make: it is answered with a 403 and `Proxy-Status: …; error=destination_ip_prohibited`, and logged at INFO with the target and its addresses, because that is what a probe for internal services looks like from here. The line is INFO rather than WARN because the refusal is the configured behaviour working as intended, not a fault of this host.
+
+That policy-refusal line, and the warning a request refused for reaching `max_targets_per_conn` writes, are reported on a doubling schedule per connection: the 1st, 2nd, 4th, 8th and so on, each carrying `refusals=` with the running total, and the ones in between at DEBUG. Both are refusals a client can repeat as fast as it can open request streams, and journald's rate limiting counts lines, so one line per request would let a peer decide how much of the journal is left to record anything else in, including the lines about it. A scan of every port on a host is 16 lines rather than 65535, the first arrives as promptly as it ever did, and the last one says how large the scan was to within a factor of two.
 
 ### Lines for an investigation
 
-Some lines exist to answer a question about the server's internals, not to
-tell an operator what happened. They are written at `debug`, each under a
-named target, so the default level leaves them out. Turn one on in the file
-and apply it with `SIGHUP`:
+Some lines exist to answer a question about the server's internals, not to tell an operator what happened. They are written at `debug`, each under a named target, so the default level leaves them out. Turn one on in the file and apply it with `SIGHUP`:
 
 ```toml
 [log]
 level = "info,volto::congestion::record=debug"
 ```
 
-Turn it off the same way: set the level back and reload. Neither reload closes
-a connection. A `RUST_LOG` in the service environment overrides the file, so
-under one these lines are turned on and off only by a restart. The lines
-describe the server's internals as they are built today. Unlike the lines
-above, their text and fields may change, or the lines may go, in any release.
+Turn it off the same way: set the level back and reload. Neither reload closes a connection. A `RUST_LOG` in the service environment overrides the file, so under one these lines are turned on and off only by a restart. The lines describe the server's internals as they are built today. Unlike the lines above, their text and fields may change, or the lines may go, in any release.
 
-**`volto::congestion::record`** writes one line per connection, `controller
-record at close`, as the connection ends and just before its close line, and
-only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no
-line. It carries `remote=`, the same value as the close line's, which is what
-joins the two, and fourteen readings from the controller, read once as the
-connection ends. They are reports, not knobs.
+**`volto::congestion::record`** writes one line per connection, `controller record at close`, as the connection ends and just before its close line, and only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no line. It carries `remote=`, the same value as the close line's, which is what joins the two, and fourteen readings from the controller, read once as the connection ends. They are reports, not knobs.
 
-- `window_limited_ms=` is the time, after the connection's startup, in which
-  the congestion window and nothing before it held the sender.
-- `window_floor_ms=` is the part of that time with the window at its floor of
-  240 kB, and `window_floor_lossless_ms=` the part of the floor time in which
-  nothing was lost.
+- `window_limited_ms=` is the time, after the connection's startup, in which the congestion window and nothing before it held the sender.
+- `window_floor_ms=` is the part of that time with the window at its floor of 240 kB, and `window_floor_lossless_ms=` the part of the floor time in which nothing was lost.
 - `peak_bytes_per_sec=` is the highest delivery rate measured in that time.
-- `window_turnover_permille=` is how many minimum RTTs the window took to
-  deliver its own size. The steady gain allows 1250 on a path without loss,
-  and a connection well above that delivered less than the controller's own
-  estimate.
-- `flight_over_min_rtt_permille=` is how long the acknowledged bytes had been
-  in flight, in minimum RTTs, which is the part of the turnover that is delay.
-- `base_loss_mean_ppm=` and `base_loss_peak_ppm=` are the mean and the highest
-  base loss the window was widened for.
-- `gain_mean_permille=` is the steady gain, 1250 unless the path's loss
-  lowered it.
-- `gain_lower_tried=`, `gain_lower_kept=` and `gain_lower_refused=` count the
-  trials of a lower steady gain: how many started, how many kept the lower
-  gain, and how many went back because the loss did not fall.
-- `gain_given_up=` counts the times a lowered gain went back to 1250 because
-  the delivery rate fell by a quarter.
-- `gain_first_lower=` is how the first of those trials ended: `kept`,
-  `refused`, `given_up`, `dropped` for a trial that ended unjudged, `open` for
-  one still running as the connection ended, and `-` when none started.
+- `window_turnover_permille=` is how many minimum RTTs the window took to deliver its own size. The steady gain allows 1250 on a path without loss, and a connection well above that delivered less than the controller's own estimate.
+- `flight_over_min_rtt_permille=` is how long the acknowledged bytes had been in flight, in minimum RTTs, which is the part of the turnover that is delay.
+- `base_loss_mean_ppm=` and `base_loss_peak_ppm=` are the mean and the highest base loss the window was widened for.
+- `gain_mean_permille=` is the steady gain, 1250 unless the path's loss lowered it.
+- `gain_lower_tried=`, `gain_lower_kept=` and `gain_lower_refused=` count the trials of a lower steady gain: how many started, how many kept the lower gain, and how many went back because the loss did not fall.
+- `gain_given_up=` counts the times a lowered gain went back to 1250 because the delivery rate fell by a quarter.
+- `gain_first_lower=` is how the first of those trials ended: `kept`, `refused`, `given_up`, `dropped` for a trial that ended unjudged, `open` for one still running as the connection ended, and `-` when none started.
 
-The five from `window_turnover_permille=` to `gain_mean_permille=` are read
-over the window-limited time and print `-` when there was none. A sender at the floor sends 240 kB per round trip, whatever the path
-carries, and on a slow path that is all there is to send. A connection that
-spent seconds at the floor without loss, after a peak several times what the
-floor carries, is one the controller may have held below what the path
-carried: it sizes the window by the lowest round trip it has seen, and a path
-whose round trip has risen, or whose acknowledgements arrive in clumps, keeps
-packets in the window for longer than that. `volto::congestion=debug` turns this
-line on too, and with it one line per delivery-rate sample, which is far too
-many for a production host.
+The five from `window_turnover_permille=` to `gain_mean_permille=` are read over the window-limited time and print `-` when there was none. A sender at the floor sends 240 kB per round trip, whatever the path carries, and on a slow path that is all there is to send. A connection that spent seconds at the floor without loss, after a peak several times what the floor carries, is one the controller may have held below what the path carried: it sizes the window by the lowest round trip it has seen, and a path whose round trip has risen, or whose acknowledgements arrive in clumps, keeps packets in the window for longer than that. `volto::congestion=debug` turns this line on too, and with it one line per delivery-rate sample, which is far too many for a production host.
 
-**`volto::tunnel`** writes a record of each tunnel as it ends. A TCP tunnel ends
-with `tcp tunnel closed`, which carries `remote`, `stream_id`, `authority`,
-`to_target_bytes`, `to_client_bytes`, `life_ms` and `ended`. A CONNECT-UDP
-session ends with `udp session closed`, which carries `remote`, `stream_id`,
-`quarter_stream_id`, `to_target_packets`, `to_target_bytes`,
-`to_client_packets`, `to_client_bytes`, `life_ms` and `ended`. The counts are
-payload bytes and packets that the target socket, or the QUIC connection
-towards the client, accepted. `remote` is the address on the connection's
-`connection established` line. `ended` is `finished`, `client_abort`,
-`target_error` or `cut`, and for a session also `idle_timeout`,
-`unanswered_budget` or `malformed`. `cut` means the tunnel's task was ended
-from outside while the tunnel was open, at the end of its connection or of the
-process. A tunnel that is open when its connection ends reports `cut` or
-`client_abort`, whichever its task met first. The same target writes each
-failed setup with its target: `failed to resolve target` with the host and the
-reason, and `failed to connect to target` or `failed to open target UDP socket`
-with the addresses that were tried and the error. The close line counts these
-as `failed_resolves=` and `failed_connects=`. It also writes one line for each
-of a target's addresses that did not accept a connection, or had not answered
-when another did. A client decides how many tunnels and targets it asks for, so
-these lines can be many: turn the target on for the time a reading takes.
+**`volto::tunnel`** writes a record of each tunnel as it ends. A TCP tunnel ends with `tcp tunnel closed`, which carries `remote`, `stream_id`, `authority`, `to_target_bytes`, `to_client_bytes`, `life_ms` and `ended`. A CONNECT-UDP session ends with `udp session closed`, which carries `remote`, `stream_id`, `quarter_stream_id`, `to_target_packets`, `to_target_bytes`, `to_client_packets`, `to_client_bytes`, `life_ms` and `ended`. The counts are payload bytes and packets that the target socket, or the QUIC connection towards the client, accepted. `remote` is the address on the connection's `connection established` line. `ended` is `finished`, `client_abort`, `target_error` or `cut`, and for a session also `idle_timeout`, `unanswered_budget` or `malformed`. `cut` means the tunnel's task was ended from outside while the tunnel was open, at the end of its connection or of the process. A tunnel that is open when its connection ends reports `cut` or `client_abort`, whichever its task met first. The same target writes each failed setup with its target: `failed to resolve target` with the host and the reason, and `failed to connect to target` or `failed to open target UDP socket` with the addresses that were tried and the error. The close line counts these as `failed_resolves=` and `failed_connects=`. It also writes one line for each of a target's addresses that did not accept a connection, or had not answered when another did. A client decides how many tunnels and targets it asks for, so these lines can be many: turn the target on for the time a reading takes.
 
 ## Checking a file without starting the server
 
@@ -850,44 +310,15 @@ these lines can be many: turn the target on for the time a reading takes.
 volto --check-config --config /etc/volto/config.toml
 ```
 
-reads the file, validates it and exits. A file that is good exits 0 with one
-line on stdout; a file that is not exits non-zero with the reason on stderr —
-the same error, word for word, that the service would print at startup, because
-it is the same code path. Settings that are legal but worth a word (`[auth].users`
-empty, `log.keylog` on, a file every local user can read) are printed to stderr as
-warnings and do not change the exit status: they describe a server that runs, not one that refuses to.
+reads the file, validates it and exits. A file that is good exits 0 with one line on stdout; a file that is not exits non-zero with the reason on stderr: the same error, word for word, that the service would print at startup, because it is the same code path. Settings that are legal but worth a word (`[auth].users` empty, `log.keylog` on, a file every local user can read) are printed to stderr as warnings and do not change the exit status: they describe a server that runs, not one that refuses to.
 
-Nothing is bound, started or written, so this needs no privilege beyond reading
-the file it is given — which on a host set up by `install-selfsigned.sh` still
-means root or `sudo -u volto`, since `/etc/volto` is `0750 root:volto`.
+Nothing is bound, started or written, so this needs no privilege beyond reading the file it is given. On a host set up by `install-selfsigned.sh` that still means root or `sudo -u volto`, since `/etc/volto` is `0750 root:volto`.
 
-**What it covers** is what startup does with the file before it becomes a
-server: TOML syntax, every table's refusal of a key it does not know, and every
-range and cross-field rule (`keep_alive_interval` against `max_idle_timeout`,
-`mtu_upper_bound` against `initial_mtu`, and the rest) — including that
-`server.cert` and `server.key` exist and are files. When `server.cert` reads as
-a PEM certificate chain, its leaf is parsed and refused in the words startup
-uses if the server's TLS would refuse it. `server.ech_key`, when set, is read
-whole: the same checks startup makes on that file. So is
-`server.ech_previous_key`, together with the check that its config_id differs
-from the current key's. One thing outside the file
-is judged too: `RUST_LOG`, when it is set in the check's environment, by the
-rule startup holds it to, so a value that would stop the start fails the check
-with the same message, and one startup would ignore is a warning.
+**What it covers** is what startup does with the file before it becomes a server: TOML syntax, every table's refusal of a key it does not know, and every range and cross-field rule (`keep_alive_interval` against `max_idle_timeout`, `mtu_upper_bound` against `initial_mtu`, and the rest), including that `server.cert` and `server.key` exist and are files. When `server.cert` reads as a PEM certificate chain, its leaf is parsed and refused in the words startup uses if the server's TLS would refuse it. `server.ech_key`, when set, is read whole: the same checks startup makes on that file. So is `server.ech_previous_key`, together with the check that its config_id differs from the current key's. One thing outside the file is judged too: `RUST_LOG`, when it is set in the check's environment, by the rule startup holds it to, so a value that would stop the start fails the check with the same message, and one startup would ignore is a warning.
 
-**What it does not cover** is what only the running service can answer: whether
-the listen address is free, whether a certificate file that does not read as
-PEM parses at all, whether the key parses and whether the two form a usable
-pair, and whether `RLIMIT_NOFILE` leaves room for `max_connections` ×
-`max_targets_per_conn`. That last one is a property of the systemd unit rather
-than of the file, so answering it from a shell would answer a different
-question than the one that matters. A file that passes can still fail to serve
-for one of those reasons; a file that fails will not start at all.
+**What it does not cover** is what only the running service can answer: whether the listen address is free, whether a certificate file that does not read as PEM parses at all, whether the key parses and whether the two form a usable pair, and whether `RLIMIT_NOFILE` leaves room for `max_connections` × `max_targets_per_conn`. That last one is a property of the systemd unit rather than of the file, so answering it from a shell would answer a different question than the one that matters. A file that passes can still fail to serve for one of those reasons; a file that fails will not start at all.
 
-The reason the flag exists is the section below: it is how
-[`script/deploy.sh`](deployment.md#deploying-from-releases) asks a release it is
-about to install whether it can read the file this host already has, before it
-swaps the binary.
+The reason the flag exists is the section below: it is how [`script/deploy.sh`](deployment.md#before-the-swap) asks a release it is about to install whether it can read the file this host already has, before it swaps the binary.
 
 ## Collecting a support bundle
 
@@ -895,31 +326,11 @@ swaps the binary.
 volto --diagnostics --config /etc/volto/config.toml
 ```
 
-prints, to stdout, everything an issue about a host would otherwise be a series
-of questions about, and exits 0. In order: the version of the binary that
-printed it; the configuration file's path and every table of it as this binary
-parsed it, after defaults, so `[limits]` and `[security]` are the values the
-server would actually run on rather than the subset the file happens to name;
-the warnings `--check-config` prints; the descriptor limits of **the process
-that ran the command**, soft and hard, since the hard limit is what says whether
-a soft one that is too low can be raised here at all or needs the unit changed,
-and on Linux the same pair for the running service, read from `/proc`; the four
-`net.core` UDP buffer sysctls named under [UDP socket
-buffers](deployment.md#udp-socket-buffers), read from `/proc/sys` on Linux and
-reported as unavailable on any other platform; and the kernel's name, release
-and machine, the line `uname -srm` prints, read with the system call so that no
-`uname` program is needed.
+prints, to stdout, everything an issue about a host would otherwise be a series of questions about, and exits 0. In order: the version of the binary that printed it; the configuration file's path and every table of it as this binary parsed it, after defaults, so `[limits]` and `[security]` are the values the server would actually run on rather than the subset the file happens to name; the warnings `--check-config` prints; the descriptor limits of **the process that ran the command**, soft and hard, since the hard limit is what says whether a soft one that is too low can be raised here at all or needs the unit changed, and on Linux the same pair for the running service, read from `/proc`; the four `net.core` UDP buffer sysctls named under [UDP socket buffers](deployment.md#udp-socket-buffers), read from `/proc/sys` on Linux and reported as unavailable on any other platform; and the kernel's name, release and machine, the line `uname -srm` prints, read with the system call so that no `uname` program is needed.
 
-**Passwords are redacted.** Every `[auth].users` entry prints its password as
-`<redacted>`, by the same guard that keeps one out of the error a malformed file
-produces, so the output is safe to paste into an issue. Read it before pasting
-anyway: the rest of the configuration is there in full, host names and listen
-address included.
+**Passwords are redacted.** Every `[auth].users` entry prints its password as `<redacted>`, by the same guard that keeps one out of the error a malformed file produces, so the output is safe to paste into an issue. Read it before pasting anyway: the rest of the configuration is there in full, host names and listen address included.
 
-**The descriptor limits are this command's, not the service's.** Run from an SSH
-shell the two `RLIMIT_NOFILE` lines are that shell's. The line under them says
-so, and on Linux the section then prints the running
-service's own figures, read from `/proc/<pid>/limits`:
+**The descriptor limits are this command's, not the service's.** Run from an SSH shell the two `RLIMIT_NOFILE` lines are that shell's. The line under them says so, and on Linux the section then prints the running service's own figures, read from `/proc/<pid>/limits`:
 
 ```text
 [file descriptors]
@@ -930,63 +341,29 @@ service pid 5312 Max open files soft = 131072
 service pid 5312 Max open files hard = 131072
 ```
 
-The service is found by walking `/proc`, so no unit name is assumed and nothing
-is asked of `systemctl`: a process matches when its `comm` is `volto`, or when
-its `exe` link resolves to the binary this command is running. The name alone
-is enough because the link is readable only with privilege, reads `(deleted)`
-once the deploy script has replaced the file under the running service, and is
-a different path when this command is run from a freshly unpacked tarball.
-Every match is printed with its own pid,
-so a second volto started by hand is visible rather than folded into one answer.
-A host with no such process prints one line saying so, and a file that cannot be
-read prints one line saying that; neither changes the exit status. On any other
-platform the section says these figures are Linux only. To read them by hand,
-`systemctl show -p MainPID volto` gives the pid for `/proc/<MainPID>/limits`.
+The service is found by walking `/proc`, so no unit name is assumed and nothing is asked of `systemctl`: a process matches when its `comm` is `volto`, or when its `exe` link resolves to the binary this command is running. The name alone is enough because the link is readable only with privilege, reads `(deleted)` once the deploy script has replaced the file under the running service, and is a different path when this command is run from a freshly unpacked tarball. Every match is printed with its own pid, so a second volto started by hand is visible rather than folded into one answer. A host with no such process prints one line saying so, and a file that cannot be read prints one line saying that; neither changes the exit status. On any other platform the section says these figures are Linux only. To read them by hand, `systemctl show -p MainPID volto` gives the pid for `/proc/<MainPID>/limits`.
 
-Nothing is bound, connected or resolved, nothing is written, and no journal is
-read, so this asks for no more privilege than reading the configuration file
-does. The two flags refuse to be combined: `--check-config` and `--diagnostics`
-answer different questions and neither is the obvious winner, so a command line
-naming both is rejected rather than one of them ignored.
+Nothing is bound, connected or resolved, nothing is written, and no journal is read, so this asks for no more privilege than reading the configuration file does. The two flags refuse to be combined: `--check-config` and `--diagnostics` answer different questions and neither is the obvious winner, so a command line naming both is rejected rather than one of them ignored.
 
 ## Version compatibility
 
-An unknown key is refused, and the file is refused *whole* rather than the one
-key: nothing else in it takes effect, so this is a startup failure and not a
-warning. Two consequences, and they are not symmetric.
+An unknown key is refused, and the file is refused *whole* rather than the one key: nothing else in it takes effect, so this is a startup failure and not a warning. Two consequences, and they are not symmetric.
 
-**Upgrading is safe, with one kind of exception.** A key a later release adds takes its
-documented default when the file does not mention it, and nothing ever rewrites
-`/etc/volto/config.toml`: not `script/deploy.sh` on an update, not
-`install-selfsigned.sh` on a re-run. No key has been renamed or removed. Two
-accepted values of `congestion_control` have been removed: `"bbr-capped"` in
-v1.3.0 and `"bbr-uncapped"` in v1.8.0 (documented under
-[What is stable from v1.0.0](#what-is-stable-from-v100)). A file that sets
-either is refused at startup, and apart from those two values a file written
-for any earlier release still loads.
+**Upgrading is safe, with one kind of exception.** A key a later release adds takes its documented default when the file does not mention it, and nothing ever rewrites `/etc/volto/config.toml`: not `script/deploy.sh` on an update, not `install-selfsigned.sh` on a re-run. No key has been renamed or removed. Two accepted values of `congestion_control` have been removed: `"bbr-capped"` in v1.3.0 and `"bbr-uncapped"` in v1.8.0 (documented under [What is stable from v1.0.0](#what-is-stable-from-v100)). A file that sets either is refused at startup, and apart from those two values a file written for any earlier release still loads.
 
-**Rolling back is not.** A file that names a key the older binary does not know
-stops it from starting at all, which is the one moment that costs the most: a
-rollback is only ever run when something is already wrong. The failure looks
-like this in the journal, and it names the file, the line and the column but not
-the key — a parse error redacts every quoted segment of the parser's message,
-because the same message can quote a password, and a key is quoted the same way:
+**Rolling back is not.** A file that names a key the older binary does not know stops it from starting at all, which is the one moment that costs the most: a rollback is only ever run when something is already wrong. The failure looks like this in the journal, and it names the file, the line and the column but not the key. A parse error redacts every quoted segment of the parser's message, because the same message can quote a password, and a key is quoted the same way:
 
 ```
 Error: failed to parse config file /etc/volto/config.toml at line 181, column 1: unknown field `<redacted>`
 ```
 
-The line number is what to act on: comment that key out and start the
-service. To find out before the restart instead of after it, ask the binary you
-are about to install:
+The line number is what to act on: comment that key out and start the service. To find out before the restart instead of after it, ask the binary you are about to install:
 
 ```sh
 /path/to/old/volto --check-config --config /etc/volto/config.toml
 ```
 
-which is what `script/deploy.sh` does on your behalf — but only for a release
-that knows the flag. Rolling back past the release that introduced it leaves you
-with the table below and the line number in the journal.
+which is what `script/deploy.sh` does on your behalf, but only for a release that knows the flag. Rolling back past the release that introduced it leaves you with the table below and the line number in the journal.
 
 | Key | Introduced in |
 |---|---|
@@ -999,18 +376,9 @@ with the table below and the line number in the journal.
 | `[security].require_ech` | v1.6.0 |
 | `[server].ech_previous_key` | v1.7.0 |
 
-Everything else has been there since v0.1.0. `mtu_upper_bound` is the one that
-matters in practice, because the shipped example sets it and every install made by
-`install-selfsigned.sh` is derived from that example — so a host first installed
-at v0.4.5 or later carries it whether or not anyone chose it.
+Everything else has been there since v0.1.0. `mtu_upper_bound` is the one that matters in practice, because the shipped example sets it and every install made by `install-selfsigned.sh` is derived from that example, so a host first installed at v0.4.5 or later carries it whether or not anyone chose it.
 
-**Why the rejection stays.** Ignoring unknown keys would make rollback a
-non-event, and it would also make one typo dangerous rather than merely wrong.
-Every misspelled key falls back to a default; for `[auth].users` that default is
-the empty list, and an empty user list is an open proxy. A configuration that
-silently drops its credentials is a worse failure than a service that refuses to
-start, so the refusal stands and the rollback cost is paid in this section
-instead.
+**Why the rejection stays.** Ignoring unknown keys would make rollback a non-event, and it would also make one typo dangerous rather than merely wrong. Every misspelled key falls back to a default; for `[auth].users` that default is the empty list, and an empty user list is an open proxy. A configuration that silently drops its credentials is a worse failure than a service that refuses to start, so the refusal stands and the rollback cost is paid in this section instead.
 
 ### What is stable from v1.0.0
 
@@ -1018,21 +386,4 @@ Configuration keys and the command-line arguments are stable within 1.x, under f
 
 Under the third rule, v1.2.0 lowered the documented default of `mtu_upper_bound` from 1452 to 1436 (the MTU paragraphs under [Notes that matter in practice](#notes-that-matter-in-practice) say why); a host that relied on 1452 can set it explicitly. Two changes are exceptions to the rules: v1.3.0 removed the value `bbr-capped` of `congestion_control` and v1.8.0 the value `bbr-uncapped`, each without a warning release. A file that writes either is refused at startup with an unknown-variant error that gives its line and column, and the fix is to write `bbr` or to remove the line. A new key keeps taking its documented default when the file does not mention it, which is what makes the upgrade half of this section a no-op.
 
-Two things are deliberately outside that promise. Log line shapes are not an
-interface: fields are added, reworded and moved between levels as the
-operational picture changes, and a parser built on them is built on something
-that moves. Neither is the `volto` library API: the crate is a library so that
-the tests and the fuzz targets can reach the parsers and the bounds directly,
-and every item it exposes exists for them.
-
-## A minimal file
-
-```toml
-[server]
-listen = "0.0.0.0:443"
-cert   = "/etc/volto/fullchain.pem"
-key    = "/etc/volto/privkey.pem"
-
-[auth]
-users = [{ username = "user1", password = "…" }]
-```
+Two things are deliberately outside that promise. Log line shapes are not an interface: fields are added, reworded and moved between levels as the operational picture changes, and a parser built on them is built on something that moves. Neither is the `volto` library API: the crate is a library so that the tests and the fuzz targets can reach the parsers and the bounds directly, and every item it exposes exists for them.
