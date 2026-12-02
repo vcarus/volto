@@ -60,10 +60,10 @@ use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 use common::{
-    ALLOW_PRIVATE, ClientStream, H3Client, Response, SharedBuffer, TestServer, connect_request,
-    connect_udp_request, echoes, numeric_field, open_tcp_tunnel, open_udp_session, proxy_status,
-    respond_to, send_and_respond, send_udp_payload, spawn_echo_target, spawn_udp_echo_target,
-    udp_round_trip,
+    ALLOW_PRIVATE, ClientStream, H3Client, RFC_ORDER, Response, SharedBuffer, TestServer,
+    connect_request, connect_udp_request, echoes, numeric_field, open_tcp_tunnel, open_udp_session,
+    proxy_status, respond_to, send_and_respond, send_udp_payload, spawn_echo_target,
+    spawn_udp_echo_target, udp_round_trip,
 };
 use fds::settled_fds;
 use rustix::process::{Resource, Rlimit};
@@ -276,8 +276,11 @@ impl Run {
     async fn start() -> Self {
         let log = SharedBuffer::shared("volto=debug");
 
+        // RFC 9114 §4.4's order: a CONNECT whose target socket cannot be
+        // opened fails in its connect, which is answered with a status only
+        // when the 200 waits for the connect (D135).
         let server = TestServer::start_with(&format!(
-            "[limits]\nmax_targets_per_conn = {SLOTS}\n{ALLOW_PRIVATE}"
+            "[limits]\nmax_targets_per_conn = {SLOTS}\n{RFC_ORDER}{ALLOW_PRIVATE}"
         ))
         .await;
 

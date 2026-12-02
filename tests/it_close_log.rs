@@ -11,7 +11,7 @@ mod common;
 
 use common::rawstream::{STREAM_PUSH, open_uni_stream};
 use common::{
-    ALLOW_PRIVATE, H3Client, IMPATIENT, STOP_TIMEOUT, SharedBuffer, TIMEOUT, TestServer,
+    ALLOW_PRIVATE, H3Client, IMPATIENT, RFC_ORDER, STOP_TIMEOUT, SharedBuffer, TIMEOUT, TestServer,
     closed_address, connect_quic, connect_request, echoes, field_names, field_text, numeric_field,
     open_tcp_tunnel, open_udp_session, recv_datagram, respond_to, send_udp_payload,
     spawn_echo_target, spawn_udp_echo_target,
@@ -29,7 +29,10 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
     // operator turns it on.
     let buffer = SharedBuffer::shared("volto=info,volto::congestion::record=debug");
 
-    let mut server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
+    // RFC 9114 §4.4's order, so the refused connect of 2b is answered with
+    // its 502 (D135).
+    let mut server =
+        TestServer::start_with(&format!("{IMPATIENT}{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let echo = spawn_echo_target().await;
 
     // 1. The peer goes silent and the idle timeout expires. This is the case the

@@ -133,6 +133,24 @@ users = [
 # Default: "ipv4"
 #ip_family_preference = "ipv4"
 
+# Answer a TCP CONNECT with its 200 once the target is admitted, before the
+# connection to the target is made. A client that sends its first bytes only
+# after the 200 then sends them while the target connects, which saves each
+# new tunnel up to one round trip.
+#
+# The cost is the answer to a connect that fails. With true the client gets a
+# stream reset with H3_CONNECT_ERROR after the 200, in place of a 502, 503 or
+# 504 with Proxy-Status. Refusals before the connect (a denied port, a
+# prohibited address, a name that does not resolve) keep their status either
+# way. false is the order RFC 9114 §4.4 describes: the 200 is sent once
+# the target connection is established. Set false for a client that needs the
+# status, or to read failures by status during a diagnosis.
+# CONNECT-UDP is not affected. Snapshotted per connection, like the two keys
+# above.
+# docs/configuration.md#notes-that-matter-in-practice
+# Default: true
+#answer_before_connect = true
+
 # --- QUIC transport parameters ----------------------------------------------
 # Every key in this section applies to connections accepted from now on. A reload (SIGHUP) carries
 # them to new connections; connections already open keep what they negotiated at

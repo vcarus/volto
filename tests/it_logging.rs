@@ -42,8 +42,15 @@ async fn inbound_requests_are_logged_with_every_header() {
         .fields
         .append("x-volto-probe", common::field_value("surge-behaviour"));
 
-    // Once the response is in, the request has certainly been logged.
-    let _ = respond_to(&mut client, request).await;
+    // Once the response is in, the request has certainly been logged. The
+    // closed target makes the answer a 200 and a reset, or the reset alone
+    // when it overtakes the 200 (D135), so either ending is the response.
+    let mut stream = client
+        .send
+        .send_request(request)
+        .await
+        .expect("send the request");
+    let _ = tokio::time::timeout(TIMEOUT, stream.recv_response()).await;
 
     let logged = buffer.contents();
 

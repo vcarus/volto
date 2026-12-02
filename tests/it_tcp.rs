@@ -15,11 +15,12 @@ use common::rawstream::{
     status_of, withheld_200_is_reset,
 };
 use common::{
-    ALLOW_PRIVATE, ConnectionEnd, DELIBERATE, H3Client, TIMEOUT, TestServer, assert_peer_reset,
-    closed_address, connect_request, connect_until_accepted, echoes, finish_connect,
-    h3_server_endpoint, open_tcp_tunnel, proxy_status, read_at_least, read_to_end, respond_to,
-    send_and_respond, spawn_drain_then_reply_target, spawn_echo_target, spawn_end_reporting_target,
-    spawn_flood_then_reset_target, spawn_reset_after_read_target, windowless_connection,
+    ALLOW_PRIVATE, ConnectionEnd, DELIBERATE, H3Client, RFC_ORDER, TIMEOUT, TestServer,
+    assert_peer_reset, closed_address, connect_request, connect_until_accepted, echoes,
+    finish_connect, h3_server_endpoint, open_tcp_tunnel, proxy_status, read_at_least, read_to_end,
+    respond_to, send_and_respond, spawn_drain_then_reply_target, spawn_echo_target,
+    spawn_end_reporting_target, spawn_flood_then_reset_target, spawn_reset_after_read_target,
+    windowless_connection,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -1322,6 +1323,26 @@ async fn a_tunnel_200_the_peer_will_not_take_is_reset() {
     withheld_200_is_reset(&server, connect_headers_frame(&target.to_string())).await;
 }
 
+/// With the 200 sent first (D135, the default), a 200 the peer will not take
+/// ends the request before any address is dialled: the target never sees a
+/// connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_200_the_peer_will_not_take_dials_nothing() {
+    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let target = listener.local_addr().expect("address");
+
+    withheld_200_is_reset(&server, connect_headers_frame(&target.to_string())).await;
+
+    // The reset is the end of the request, and a dial would come right
+    // after the 200 it follows.
+    let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+    assert!(
+        accepted.is_err(),
+        "a 200 that did not land must dial nothing, but the target was reached"
+    );
+}
+
 /// The target of a 200 that could not be delivered is closed with a reset, not
 /// a FIN.
 ///
@@ -1333,9 +1354,13 @@ async fn a_tunnel_200_the_peer_will_not_take_is_reset() {
 /// RST bit set." Dropping the socket satisfies the MUST on its own; the SHOULD
 /// is what stops a target from reading a polite goodbye off a request that was
 /// cancelled, and from holding a half-open connection until its own timeout.
+///
+/// In RFC 9114 §4.4's order, the only one with a target connection before the
+/// 200: with the 200 sent first, a 200 that does not land dials nothing
+/// (`a_200_the_peer_will_not_take_dials_nothing`).
 #[tokio::test]
 async fn the_target_of_a_200_the_peer_will_not_take_is_reset_too() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{DELIBERATE}{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let (target, mut ended) = spawn_end_reporting_target().await;
 
     let (_endpoint, connection) = windowless_connection(&server).await;
@@ -1374,10 +1399,11 @@ async fn the_target_of_a_200_the_peer_will_not_take_is_reset_too() {
 /// response it has not read, and that is what makes the server's write of the
 /// 200 fail rather than lapse. The STOP_SENDING is sent before anything is read,
 /// so it is processed while the server is still connecting to the target, which
-/// is why this is a failure and not a timeout.
+/// is why this is a failure and not a timeout. In RFC 9114 §4.4's order, for
+/// the reason the test above gives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_200_that_fails_aborts_the_target_connection() {
-    let server = TestServer::start().await;
+    let server = TestServer::start_with(&format!("[limits]\n{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let (target, mut ended) = spawn_end_reporting_target().await;
     let client = H3Client::connect(&server).await;
 
@@ -1411,9 +1437,13 @@ async fn a_200_that_fails_aborts_the_target_connection() {
 /// an HTTP response — into a wait that only the idle timeout ends, for a message
 /// it already holds in full. Every refusal this server sends is written and
 /// closed by the one helper, so any one of them pins the shape for all.
+///
+/// The refusal here is a connect that fails, which is answered with a status in
+/// RFC 9114 §4.4's order only; with the 200 sent first it is a reset
+/// (`a_connect_that_fails_after_the_200_is_reset_with_connect_error`).
 #[tokio::test]
 async fn a_refusal_ends_the_request_stream() {
-    let server = TestServer::start().await;
+    let server = TestServer::start_with(&format!("[limits]\n{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let target = closed_address().await;
     let mut client = H3Client::connect(&server).await;
 
@@ -1479,14 +1509,19 @@ async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpLi
 /// A target that swallows SYNs must cost the client its connect budget and then
 /// a refusal, rather than holding the tunnel slot for the operating system's own
 /// retry schedule — around two minutes on Linux.
+///
+/// In RFC 9114 §4.4's order, the one where the refusal is a status; the test
+/// after this one holds the same budget with the 200 sent first.
 #[tokio::test]
 async fn a_black_holed_target_is_refused_when_the_connect_budget_expires() {
     let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
         return;
     };
 
-    let server =
-        TestServer::start_with(&format!("[limits]\nconnect_timeout = 1\n{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!(
+        "[limits]\nconnect_timeout = 1\n{RFC_ORDER}{ALLOW_PRIVATE}"
+    ))
+    .await;
     let mut client = H3Client::connect(&server).await;
 
     let started = std::time::Instant::now();
@@ -1518,6 +1553,107 @@ async fn a_black_holed_target_is_refused_when_the_connect_budget_expires() {
     echoes(&mut good, b"after the timeout").await;
 }
 
+/// With the 200 sent first (D135, the default), a target that swallows SYNs
+/// is answered at once with the 200, and the budget's end then resets the
+/// stream with `H3_CONNECT_ERROR` on both halves.
+///
+/// The 200 arrives long before the budget ends, so this is also the proof on
+/// the wire that the 200 does not wait for the connect.
+#[tokio::test]
+async fn a_black_holed_target_after_the_200_is_reset_when_the_connect_budget_expires() {
+    let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
+        return;
+    };
+
+    let server =
+        TestServer::start_with(&format!("[limits]\nconnect_timeout = 1\n{ALLOW_PRIVATE}")).await;
+    let mut client = H3Client::connect(&server).await;
+
+    let started = std::time::Instant::now();
+    let (response, mut stream) =
+        send_and_respond(&mut client, connect_request(&blackhole.to_string())).await;
+    let answered = started.elapsed();
+    assert_eq!(response.status, Status::OK);
+    assert!(
+        answered < Duration::from_millis(800),
+        "the 200 waited for the connect: it took {answered:?}"
+    );
+
+    let stopped = stream.stopped();
+    ends_with_reset(
+        &mut stream,
+        H3_CONNECT_ERROR,
+        "the tunnel whose connect timed out",
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(800),
+        "the stream was reset before the budget expired, after {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "the connect was not bounded by the budget: {elapsed:?}"
+    );
+    let stopped = tokio::time::timeout(TIMEOUT, stopped)
+        .await
+        .expect("the upload is stopped");
+    assert_eq!(
+        stopped.ok().flatten().map(quicapi::VarInt::into_inner),
+        Some(H3_CONNECT_ERROR),
+        "both halves carry the same code"
+    );
+
+    // The tunnel slot went back, as it does for a refusal.
+    let target = spawn_echo_target().await;
+    let mut good = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    echoes(&mut good, b"after the timeout").await;
+}
+
+/// With the 200 sent first (D135, the default), a target that refuses ends
+/// the stream with `H3_CONNECT_ERROR` on both halves, and no status other than
+/// the 200 is sent.
+///
+/// The refusal on loopback is immediate, and a reset discards what is still
+/// unsent on the stream, so the 200 may be discarded with it: the client then
+/// meets the reset where it waited for the response. Either way the response
+/// direction ends with `H3_CONNECT_ERROR` and the upload is stopped with it.
+#[tokio::test]
+async fn a_connect_that_fails_after_the_200_is_reset_with_connect_error() {
+    let server = TestServer::start().await;
+    let target = closed_address().await;
+    let mut client = H3Client::connect(&server).await;
+
+    let mut stream = client
+        .send
+        .send_request(connect_request(&target.to_string()))
+        .await
+        .expect("send the request");
+    let stopped = stream.stopped();
+    match tokio::time::timeout(TIMEOUT, stream.recv_response())
+        .await
+        .expect("the request is answered")
+    {
+        Ok(response) => {
+            assert_eq!(response.status, Status::OK, "only a 200 may be sent");
+            ends_with_reset(&mut stream, H3_CONNECT_ERROR, "the tunnel to a closed port").await;
+        }
+        Err(error) => assert_eq!(
+            volto::h3api::peer_reset_code(&error),
+            Some(H3_CONNECT_ERROR),
+            "a reset in place of the response carries the connect error: {error:?}"
+        ),
+    }
+    let stopped = tokio::time::timeout(TIMEOUT, stopped)
+        .await
+        .expect("the upload is stopped");
+    assert_eq!(
+        stopped.ok().flatten().map(quicapi::VarInt::into_inner),
+        Some(H3_CONNECT_ERROR),
+        "both halves carry the same code"
+    );
+}
+
 /// A request task belongs to its connection: when the connection ends, a
 /// request that is still connecting to its target ends with it.
 ///
@@ -1528,9 +1664,24 @@ async fn a_black_holed_target_is_refused_when_the_connect_budget_expires() {
 /// than the test, so only the end of the connection can end the request.
 ///
 /// The proxy runs on a runtime of its own, so that its live tasks are counted
-/// apart from the client's and the target's.
+/// apart from the client's and the target's. Held in both orders of the 200
+/// and the connect (D135): in RFC 9114 §4.4's order the request is unanswered
+/// while it connects, and with the 200 sent first it has its 200 and nothing
+/// after it.
 #[tokio::test]
 async fn a_request_still_connecting_ends_with_its_connection() {
+    a_request_still_connecting_ends_with_its_connection_in("").await;
+}
+
+/// [`a_request_still_connecting_ends_with_its_connection`] in RFC 9114 §4.4's
+/// order.
+#[tokio::test]
+async fn a_request_still_connecting_ends_with_its_connection_in_rfc_order() {
+    a_request_still_connecting_ends_with_its_connection_in(RFC_ORDER).await;
+}
+
+/// The test above, with `order` among the server's `[limits]` keys.
+async fn a_request_still_connecting_ends_with_its_connection_in(order: &str) {
     let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
         return;
     };
@@ -1542,7 +1693,7 @@ async fn a_request_still_connecting_ends_with_its_connection() {
         .expect("build the proxy runtime");
     let server = TestServer::start_on(
         proxy.handle(),
-        &format!("[limits]\nconnect_timeout = 60\n{ALLOW_PRIVATE}"),
+        &format!("[limits]\nconnect_timeout = 60\n{order}{ALLOW_PRIVATE}"),
     );
     let idle = proxy.metrics().num_alive_tasks();
 
@@ -1554,14 +1705,29 @@ async fn a_request_still_connecting_ends_with_its_connection() {
         .expect("send the request");
 
     // An IP literal needs no resolution, so the connect starts as soon as the
-    // request arrives. Unanswered after this wait means it is still connecting
-    // when the connection closes.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), request.recv_response())
+    // request arrives, after the 200 when that goes first. Nothing more
+    // after this wait means it is still connecting when the connection
+    // closes.
+    if order.is_empty() {
+        let response = tokio::time::timeout(TIMEOUT, request.recv_response())
             .await
-            .is_err(),
-        "the request must still be connecting when the connection closes"
-    );
+            .expect("the 200 does not wait for the connect")
+            .expect("the 200");
+        assert_eq!(response.status, Status::OK);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), request.recv_data())
+                .await
+                .is_err(),
+            "the request must still be connecting when the connection closes"
+        );
+    } else {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), request.recv_response())
+                .await
+                .is_err(),
+            "the request must still be connecting when the connection closes"
+        );
+    }
 
     client.quic.close(0u32.into(), b"done");
 

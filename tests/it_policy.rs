@@ -266,6 +266,11 @@ async fn the_translated_form_and_the_reserved_block_are_prohibited_by_default() 
 /// path to the ISP's own CGNAT on the next — so any answer other than the policy
 /// refusal is the whole observable difference. The connect budget is pinned low
 /// so a host where the range black-holes still answers promptly.
+///
+/// With the 200 sent before the connect (D135, the default), a connect that
+/// fails resets the stream after the 200, and a reset that overtakes the 200
+/// arrives in place of the response. The policy's refusal is a 403 sent before
+/// any 200, so that reset is one more answer that is not the policy's.
 #[tokio::test]
 async fn special_purpose_addresses_are_reachable_when_private_space_is_allowed() {
     let server =
@@ -273,7 +278,25 @@ async fn special_purpose_addresses_are_reachable_when_private_space_is_allowed()
     let mut client = H3Client::connect(&server).await;
 
     for authority in SPECIAL_PURPOSE_AND_TRANSITION {
-        let response = respond_to(&mut client, connect_request(authority)).await;
+        let mut stream = client
+            .send
+            .send_request(connect_request(authority))
+            .await
+            .expect("send the request");
+        let response = match tokio::time::timeout(common::TIMEOUT, stream.recv_response())
+            .await
+            .unwrap_or_else(|_| panic!("{authority}: no answer"))
+        {
+            Ok(response) => response,
+            Err(error) => {
+                assert_eq!(
+                    volto::h3api::peer_reset_code(&error),
+                    Some(volto::h3api::Code::H3_CONNECT_ERROR.value()),
+                    "{authority}: a reset in place of the response is a failed connect: {error:?}"
+                );
+                continue;
+            }
+        };
         assert_ne!(
             response.status,
             Status::FORBIDDEN,

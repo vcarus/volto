@@ -25,10 +25,11 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use common::rawstream::{connect_headers_frame, connect_udp_headers_frame, withheld_200_is_reset};
 use common::{
-    ALLOW_PRIVATE, DELIBERATE, H3Client, SharedBuffer, TestServer, close_and_drain, closed_address,
-    connect_request, echoes, field_text, numeric_field, open_tcp_tunnel, open_udp_session,
-    respond_to, send_udp_payload, spawn_drain_then_reply_target, spawn_echo_target,
-    spawn_reset_after_read_target, spawn_udp_target, udp_round_trip, unresolvable_host,
+    ALLOW_PRIVATE, DELIBERATE, H3Client, RFC_ORDER, SharedBuffer, TestServer, close_and_drain,
+    closed_address, connect_request, echoes, field_text, numeric_field, open_tcp_tunnel,
+    open_udp_session, respond_to, send_udp_payload, spawn_drain_then_reply_target,
+    spawn_echo_target, spawn_reset_after_read_target, spawn_udp_target, udp_round_trip,
+    unresolvable_host,
 };
 use volto::h3api::{Code, Status};
 use volto::quicapi;
@@ -182,10 +183,13 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
 /// Held for the two established lines, the blackhole line and the two
 /// failed-setup lines a test can provoke: a target that refuses the connect
 /// and a name no resolver can answer.
+///
+/// In RFC 9114 §4.4's order, where the refused connect is answered with its
+/// 502 (D135).
 #[tokio::test]
 async fn tunnel_lines_carry_the_remote_of_their_connection() {
     let buffer = SharedBuffer::shared(FILTER);
-    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let server = TestServer::start_with(&format!("[limits]\n{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let tcp_target = spawn_echo_target().await;
     let udp_target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
     let refusing = closed_address().await;
@@ -285,10 +289,15 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
 /// the answer, which `rawstream::withheld_200_is_reset` provokes with a peer
 /// that grants no stream window. Without these fields a reading can count such
 /// setups and cannot say whether their clients had waited 50 ms or 3 s.
+///
+/// In RFC 9114 §4.4's order, where the refused connect is answered with its
+/// 502 and a 200 that is not sent follows a target that was reached (D135).
+/// `a_connect_that_fails_after_the_200_is_counted_and_logged` holds the other
+/// order.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_setup_carries_the_times_the_client_waited() {
     let buffer = SharedBuffer::shared(FILTER);
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{DELIBERATE}{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let refusing = closed_address().await;
     let tcp_target = spawn_echo_target().await;
     let udp_target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
@@ -378,6 +387,101 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
     assert!(
         numeric_field(&udp, "resolve_ms") <= numeric_field(&udp, "setup_ms"),
         "{udp}"
+    );
+}
+
+/// With the 200 sent first (D135, the default), a connect that fails is still
+/// a failed setup: the `failed to connect to target` line carries the times
+/// the client waited, and the connection's closing line counts it.
+///
+/// A 200 that is not sent dials nothing, and its line carries the fields that
+/// exist before a dial and none of the dial's.
+///
+/// The refusing address and the client's address are this test's own, so the
+/// lines found are not another test's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let refusing = closed_address().await;
+    let mark = buffer.mark();
+
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+    // The answer is a 200 and a reset, or the reset alone when it overtakes
+    // the 200 (`it_tcp` holds the wire); what is read here is the log.
+    let mut request = client
+        .send
+        .send_request(connect_request(&refusing.to_string()))
+        .await
+        .expect("send the request");
+    let _ = tokio::time::timeout(common::TIMEOUT, request.recv_response()).await;
+    let unreachable = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "failed to connect to target",
+                &format!("authority=\"{refusing}\""),
+            ],
+        )
+        .await;
+    assert_eq!(field_text(&unreachable, "remote"), remote, "{unreachable}");
+    assert_eq!(
+        numeric_field(&unreachable, "resolve_ms"),
+        0,
+        "{unreachable}"
+    );
+    assert!(
+        numeric_field(&unreachable, "connect_ms") < 5_000,
+        "{unreachable}"
+    );
+    assert_eq!(numeric_field(&unreachable, "attempts"), 1, "{unreachable}");
+
+    client.quic.close(quicapi::VarInt::from_u32(0), b"");
+    let closed = buffer
+        .wait_for_line(
+            mark,
+            &[" INFO ", "connection closed", &format!("remote={remote} ")],
+        )
+        .await;
+    assert_eq!(numeric_field(&closed, "failed_connects"), 1, "{closed}");
+    assert_eq!(numeric_field(&closed, "failed_resolves"), 0, "{closed}");
+
+    // A port of this test's own that nothing listens on: a dial would fail
+    // and write a line naming it.
+    let unsent = closed_address().await;
+    withheld_200_is_reset(&server, connect_headers_frame(&unsent.to_string())).await;
+    let tcp = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " DEBUG ",
+                "tcp tunnel not established: the 200 was not sent",
+                &format!("authority=\"{unsent}\""),
+            ],
+        )
+        .await;
+    assert!(!field_text(&tcp, "remote").is_empty(), "{tcp}");
+    assert_eq!(numeric_field(&tcp, "resolve_ms"), 0, "{tcp}");
+    assert!(
+        numeric_field(&tcp, "resolve_ms") <= numeric_field(&tcp, "setup_ms"),
+        "{tcp}"
+    );
+    for absent in ["target=", "connect_ms=", "attempts="] {
+        assert!(!tcp.contains(absent), "nothing was dialled: {tcp}");
+    }
+    assert!(
+        buffer
+            .lines_since(
+                mark,
+                &[
+                    "failed to connect to target",
+                    &format!("authority=\"{unsent}\"")
+                ]
+            )
+            .is_empty(),
+        "a 200 that was not sent must dial nothing"
     );
 }
 

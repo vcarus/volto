@@ -170,10 +170,11 @@ pub struct Context {
     ///
     /// Spent twice per request and separately: once on name resolution, once on
     /// the whole list of addresses it resolved to. The slot is taken before
-    /// either, and the 200 that follows them is written under
-    /// [`crate::h3api::Stream::respond_within`]'s bound of one connection idle
-    /// timeout. So the worst case a tunnel slot is held before any byte flows
-    /// is twice this plus one idle timeout.
+    /// either, and a TCP tunnel's 200, written before the walk over the
+    /// addresses or after it ([`Self::answer_before_connect`]), is written
+    /// under [`crate::h3api::Stream::respond_within`]'s bound of one
+    /// connection idle timeout. So the worst case a tunnel slot is held before
+    /// any byte flows is twice this plus one idle timeout.
     pub connect_timeout: Option<Duration>,
     /// This connection's share of the blocking pool, spent on name resolution.
     ///
@@ -196,6 +197,12 @@ pub struct Context {
     /// changes what connections accepted from then on do and leaves a running
     /// one alone.
     pub ip_family_preference: IpFamilyPreference,
+    /// Whether a TCP tunnel answers its 200 before its target connects
+    /// (`[limits] answer_before_connect`, D135).
+    ///
+    /// Snapshotted with the rest of the connection's `[limits]`, as
+    /// `ip_family_preference` is.
+    pub answer_before_connect: bool,
     /// Packets this connection's UDP sessions may send towards targets that
     /// have never answered, per session and in total (RFC 9298 §7, D84).
     pub(crate) unanswered: quota::Unanswered,
@@ -295,6 +302,7 @@ impl Context {
             resolver,
             slow_addresses,
             ip_family_preference: config.limits.ip_family_preference,
+            answer_before_connect: config.limits.answer_before_connect,
             unanswered: quota::Unanswered::new(config.security.unanswered_packet_budget),
             policy_refusals: crate::logfmt::Sampler::new(),
             limit_refusals: crate::logfmt::Sampler::new(),

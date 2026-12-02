@@ -50,6 +50,12 @@ fn defaults_are_applied() {
         IpFamilyPreference::Ipv4,
         "the default must put IPv4 first"
     );
+    // A CONNECT's 200 goes out before the target connects unless the file
+    // asks for RFC 9114 §4.4's order (D135).
+    assert!(
+        cfg.limits.answer_before_connect,
+        "the default must answer before the connect"
+    );
     // The defaults must themselves satisfy the keep-alive rule.
     assert!(cfg.limits.keep_alive_interval * 2 < cfg.limits.max_idle_timeout);
     assert_eq!(cfg.server.shutdown_grace, 5);
@@ -192,6 +198,16 @@ fn the_ip_family_preference_is_selectable() {
     ] {
         let cfg = parse(&format!("[limits]\nip_family_preference = \"{value}\""));
         assert_eq!(cfg.limits.ip_family_preference, expected, "{value}");
+        assert_valid_apart_from_certs(&cfg, value);
+    }
+}
+
+/// `false` selects the order of RFC 9114 §4.4, and both values are valid.
+#[test]
+fn answer_before_connect_can_be_turned_off() {
+    for (value, expected) in [("false", false), ("true", true)] {
+        let cfg = parse(&format!("[limits]\nanswer_before_connect = {value}"));
+        assert_eq!(cfg.limits.answer_before_connect, expected, "{value}");
         assert_valid_apart_from_certs(&cfg, value);
     }
 }
@@ -394,6 +410,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
         max_connections,
         connect_timeout,
         ip_family_preference,
+        answer_before_connect,
         max_streams_bidi,
         max_idle_timeout,
         keep_alive_interval,
@@ -412,6 +429,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert_eq!(max_connections, limits.max_connections);
     assert_eq!(connect_timeout, limits.connect_timeout);
     assert_eq!(ip_family_preference, limits.ip_family_preference);
+    assert_eq!(answer_before_connect, limits.answer_before_connect);
     assert_eq!(max_streams_bidi, limits.max_streams_bidi);
     assert_eq!(max_idle_timeout, limits.max_idle_timeout);
     assert_eq!(keep_alive_interval, limits.keep_alive_interval);
@@ -762,6 +780,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
                 IpFamilyPreference::Ipv6,
                 IpFamilyPreference::System,
             ]),
+            any::<bool>(),
         ),
     )
         .prop_map(
@@ -784,6 +803,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
                     mtu_discovery,
                     congestion_control,
                     ip_family_preference,
+                    answer_before_connect,
                 ),
             )| Limits {
                 udp_session_timeout,
@@ -791,6 +811,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
                 max_connections: narrow_u32(max_connections),
                 connect_timeout,
                 ip_family_preference,
+                answer_before_connect,
                 max_streams_bidi: narrow_u32(max_streams_bidi),
                 max_idle_timeout,
                 keep_alive_interval,
@@ -809,7 +830,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
 ///
 /// [`any_limits`] folded into the accepted space rather than filtered down
 /// to it: a filter would reject essentially every case, since a value is
-/// only legal when all fifteen of its independently generated fields are, while
+/// only legal when all sixteen of its independently generated fields are, while
 /// clamping maps the whole invalid region onto the boundaries — which is
 /// where a transport parameter is most likely to be the one that cannot be
 /// built. The folding is a second statement of the ranges `validate`
