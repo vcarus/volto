@@ -955,32 +955,7 @@ mod tests {
 
     /// What [`log_request`] writes for `request` at DEBUG.
     fn dump(request: &Request) -> String {
-        use std::sync::Mutex;
-
-        #[derive(Clone, Default)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for Buffer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("buffer lock").extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter("debug")
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || log_request(request, 0));
-
-        String::from_utf8_lossy(&buffer.0.lock().expect("buffer lock")).into_owned()
+        crate::logfmt::captured("debug", || log_request(request, 0))
     }
 
     /// A non-UTF-8 value cannot be split into scheme and secret, so all of it goes.

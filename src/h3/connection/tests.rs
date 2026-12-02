@@ -1,42 +1,19 @@
 use super::*;
 use bytes::{Bytes, BytesMut};
-use std::sync::Mutex;
 
 /// The peer writes the reason phrase of its CONNECTION_CLOSE, and the line
 /// that reports the end of the datagram loop prints the error. A newline in
 /// the phrase must not start a second line in the log.
 #[test]
 fn a_peer_close_reason_cannot_split_the_datagram_line() {
-    #[derive(Clone)]
-    struct Sink(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("sink").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let sink = Sink(Arc::new(Mutex::new(Vec::new())));
-    let writer = sink.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-
     let reason = Bytes::from_static(b"goodbye\nWARN forged line");
-    tracing::subscriber::with_default(subscriber, || {
+    let logged = crate::logfmt::captured("debug", || {
         datagrams_stopped(quicapi::application_closed(0x100, reason.clone()));
         datagrams_stopped(quicapi::transport_closed(
             quicapi::TransportErrorCode::NO_ERROR,
             reason,
         ));
     });
-
-    let logged = String::from_utf8(sink.0.lock().expect("sink").clone()).expect("utf-8");
     assert_eq!(
         logged.lines().count(),
         2,
