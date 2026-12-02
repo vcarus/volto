@@ -369,6 +369,11 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
                 authority,
                 allowed = %crate::logfmt::addresses(&allowed),
                 error = %failure.error,
+                // The times of the established line, for a setup that ended
+                // here: what the client waited before its refusal.
+                resolve_ms = resolve.as_millis(),
+                connect_ms = connect.as_millis(),
+                attempts,
                 "failed to connect to target"
             );
             tunnel::refuse_unreachable(stream, &failure).await;
@@ -398,6 +403,21 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     // connection that will carry nothing: reset it (RFC 9114 §4.4, quoted at
     // [`abort_target`]).
     if !sent {
+        // The established line's fields at debug, for a target that was
+        // reached for a client that did not take the answer. `setup_ms` ends
+        // when the write of the 200 failed or was given up, so a client that
+        // had stopped waiting shows here with the time it had waited.
+        debug!(
+            remote = %ctx.remote,
+            stream_id,
+            authority,
+            target = %crate::logfmt::or_dash(target),
+            resolve_ms = resolve.as_millis(),
+            connect_ms = connect.as_millis(),
+            attempts,
+            setup_ms = started.elapsed().as_millis(),
+            "tcp tunnel not established: the 200 was not sent"
+        );
         abort_target(&tcp);
         return None;
     }

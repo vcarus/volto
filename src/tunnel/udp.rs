@@ -322,6 +322,7 @@ async fn establish(
                 stream_id,
                 allowed = %crate::logfmt::addresses(&allowed),
                 error = %failure.error,
+                resolve_ms = resolve.as_millis(),
                 "failed to open target UDP socket"
             );
             tunnel::refuse_unreachable(stream, &failure).await;
@@ -348,11 +349,23 @@ async fn establish(
         "gave up on a 200 for connect-udp the peer would not take",
     )
     .await;
+    let target = socket.peer_addr().ok();
     if !sent {
+        // As on the TCP side: the established line's times at debug, for a
+        // session whose 200 the client did not take.
+        debug!(
+            remote = %ctx.remote,
+            stream_id,
+            host,
+            port,
+            target = %crate::logfmt::or_dash(target),
+            resolve_ms = resolve.as_millis(),
+            setup_ms = started.elapsed().as_millis(),
+            "udp session not established: the 200 was not sent"
+        );
         return None;
     }
 
-    let target = socket.peer_addr().ok();
     info!(
         log_id = "uemzs420",
         remote = %ctx.remote,
