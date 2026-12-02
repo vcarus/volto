@@ -54,7 +54,7 @@
 //!
 //! The other half of the design — that the pool is sized to have a thread for
 //! every slot the budget can hand out — is arithmetic, and is asserted in
-//! `src/net.rs`'s own tests.
+//! `src/net/tests.rs`.
 
 #![cfg(target_os = "linux")]
 // A test binary, like its siblings: the widening casts below are between

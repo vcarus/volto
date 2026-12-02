@@ -47,8 +47,8 @@
 //! for a different purpose. Reading rows under a table heading picks up exactly
 //! the reference tables and nothing else.
 //!
-//! The example configuration is read with the convention `src/config/mod.rs`'s own
-//! tests describe: an optional key is written `#key = value` with the `#` hard
+//! The example configuration is read with the convention the tests in
+//! `src/config/tests.rs` describe: an optional key is written `#key = value` with the `#` hard
 //! against the key, and prose is `# sentence` with a space. A value that spans
 //! lines (`[auth] users`) is taken to its closing bracket.
 //!
@@ -201,7 +201,7 @@ fn prose_lines(text: &str) -> Vec<(usize, &str)> {
 /// Column zero and a bare `lower_snake` name, which is what keeps the
 /// `{ username = ... }` entries inside the example's `users` array -- indented,
 /// and inside a value besides -- from being read as keys of the table they sit
-/// in. The same rule `src/config/mod.rs`'s tests use, for the same reason.
+/// in. The same rule the tests in `src/config/tests.rs` use, for the same reason.
 fn assigned_key(line: &str) -> Option<&str> {
     let (name, _) = line.split_once(" = ")?;
     let plausible = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
@@ -1362,7 +1362,7 @@ fn documented_defaults() -> BTreeMap<(String, String), Option<String>> {
 
 /// The default the example promises is the default the page prints.
 ///
-/// It closes the last edge of a triangle. `src/config/mod.rs`'s
+/// It closes the last edge of a triangle. `src/config/tests.rs`'s
 /// `the_example_documents_every_key_and_pins_every_default` holds the example's
 /// own values to the compiled defaults, and gate 2 above holds the constants the
 /// pages quote to the crate; the page's Default column was pinned by nothing,

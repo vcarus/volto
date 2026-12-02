@@ -249,7 +249,7 @@ fn a_prefixed_integer_spelled_at_length_decodes_to_the_same_value() {
 //# if the value of Required Insert Count is less than or equal to the
 //# value of Delta Base.
 ///
-/// `src/h3/qpack.rs` has this for the one-octet case; what the campaign added
+/// `src/h3/qpack/tests.rs` has this for the one-octet case; what the campaign added
 /// is the multi-octet Delta Base, where the value continues past the prefix.
 #[test]
 fn a_sign_bit_of_one_is_refused_however_delta_base_is_spelled() {
@@ -338,7 +338,8 @@ fn huffman_padding_longer_than_seven_bits_is_refused() {
 ///
 /// Every row is what ls-qpack returned for the Indexed Field Line naming that
 /// index, transcribed from the campaign's output. `src/h3/qpack.rs` holds this
-/// table by hand and its unit test spot-checks four entries against the RFC;
+/// table by hand and its unit test in `src/h3/qpack/tests.rs` spot-checks four
+/// entries against the RFC;
 /// this walks all ninety-nine against a copy nobody in this tree typed.
 #[rustfmt::skip]
 const LSQPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = [

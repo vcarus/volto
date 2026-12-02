@@ -323,9 +323,9 @@ libc = "0.2"
 # `fuzz/` crate and runs on demand in a Linux container (see fuzz/README.md)
 # while these run everywhere on stable. `tests/it_props.rs` covers the datagram
 # and capsule decoders and the CONNECT-UDP path template; the rest are unit
-# tests next to the code, in `src/h3/frame.rs` (the frame decoder, the SETTINGS
-# parser) and `src/h3/qpack.rs` (the field-section decoder, which is also what
-# reaches the Huffman decoder).
+# tests next to the code, in `src/h3/frame/tests.rs` (the frame decoder),
+# `src/h3/settings.rs` (the SETTINGS parser) and `src/h3/qpack/tests.rs` (the
+# field-section decoder, which is also what reaches the Huffman decoder).
 proptest = "1"
 
 # Debug info narrowed to what this tree actually reads back.
