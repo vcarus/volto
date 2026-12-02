@@ -297,8 +297,10 @@ async fn establish(
     // lookup is never polled beside an attempt and is read only once every
     // first address has failed (D123). For the same reason no attempt is ever
     // in flight beside another, and `no_spare_slot` makes that a rule: the
-    // walk never starts an address beside another here (D128). The address
-    // of the last attempt travels with the error, for the RFC 9209 `next-hop`
+    // walk never starts an address beside another here (D128). No attempt is
+    // ever overtaken either, so there is nothing to remember, and
+    // `nothing_remembered` keeps resolution order (D134). The address of the
+    // last attempt travels with the error, for the RFC 9209 `next-hop`
     // parameter.
     let walk = tunnel::first_reachable_then(
         first,
@@ -306,6 +308,7 @@ async fn establish(
         None,
         net::connected_udp_socket,
         tunnel::no_spare_slot,
+        tunnel::nothing_remembered,
         OPEN_FAILED,
     )
     .await;

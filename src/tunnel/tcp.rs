@@ -338,16 +338,20 @@ async fn establish(authority: &str, stream: &mut Stream, ctx: &Context) -> Optio
     // retries. A client reset mid-connect is not noticed; the bound makes that
     // acceptable. An attempt started beside another holds a slot of this
     // connection's quota for its descriptor, and gives it back when it is no
-    // longer in flight (D128).
+    // longer in flight (D128). An address that recently did not answer is
+    // tried after the target's others, and what this walk learns about its
+    // addresses goes back into the server's table (D134).
     let (walk, walked) = tunnel::timed(tunnel::first_reachable_then(
         first,
         later,
         ctx.connect_timeout,
         TcpStream::connect,
         || ctx.quota.acquire(),
+        |address| ctx.slow_addresses.since(address),
         CONNECT_FAILED,
     ))
     .await;
+    ctx.slow_addresses.learn(&walk);
     // A wait for the other family's lookup with no attempt in flight is lookup
     // time, so it moves from `connect_ms` to `resolve_ms`.
     let resolve = resolve + walk.waited;

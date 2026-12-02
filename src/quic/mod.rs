@@ -166,6 +166,14 @@ pub struct Server {
     /// time and never reloaded, because it is sized against the runtime the
     /// process was started with, which a `SIGHUP` cannot resize.
     resolver: crate::net::ResolverBudget,
+    /// The target addresses that recently did not answer a connect attempt,
+    /// which every connection's TCP tunnels try after a target's others.
+    ///
+    /// Server-wide because what it records is this host's route to an
+    /// address, and a client spreads its requests over many connections
+    /// (D134). Built at bind time and never reloaded: no configuration key
+    /// shapes it.
+    slow_addresses: Arc<crate::tunnel::SlowAddresses>,
     /// The host names the SNI gate admits, shared with the socket wrapper.
     ///
     /// Held here so [`Server::reload_handle`] can hand it on: the gate lives
@@ -269,6 +277,7 @@ impl Server {
             live: Arc::new(RwLock::new(live)),
             roster: Roster::new(),
             resolver,
+            slow_addresses: Arc::default(),
             expected,
             swap: ConfigSwap::new(),
             trigger,
@@ -606,6 +615,7 @@ impl Server {
 
         let shutdown = self.shutdown.clone();
         let resolver = self.resolver.per_connection();
+        let slow_addresses = self.slow_addresses.clone();
 
         let handshake_deadline = generation.config.limits.max_idle_timeout();
 
@@ -655,6 +665,7 @@ impl Server {
                         generation,
                         shutdown,
                         resolver,
+                        slow_addresses,
                         counts.clone(),
                         authenticated,
                     )

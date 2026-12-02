@@ -5,8 +5,8 @@
 //! and answers each family after a delay on tokio's paused clock, so a test
 //! can assert which lookups ran, when, and which addresses were dialled when
 //! (D123). [`Lab::tcp`] is the tunnels' own composition: [`judge`], then
-//! [`first_reachable_then`] with [`later_addresses`], as [`super::tcp`] calls
-//! them.
+//! [`first_reachable_then`] with [`later_addresses`] and the lab's
+//! [`SlowAddresses`], as [`super::tcp`] calls them.
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
@@ -21,7 +21,7 @@ use crate::net::{ConnectionResolver, Family, ResolverBudget, StandIn};
 
 use super::admit::{Judged, judge};
 use super::walk::Walk;
-use super::{Admitted, Later, first_reachable_then, later_addresses};
+use super::{Admitted, Later, SlowAddresses, first_reachable_then, later_addresses};
 
 /// The value `future` has *without waiting*, or `None` if it would wait.
 ///
@@ -131,6 +131,10 @@ pub(crate) struct Lab {
     /// The spare slots the walks of [`Lab::tcp`] and [`Lab::walk`]
     /// draw on. Unbounded unless a test sets a cap.
     pub(crate) spares: Spares,
+    /// The addresses that did not answer, which the walks of [`Lab::tcp`]
+    /// and [`Lab::walk`] order by and learn into, as a TCP tunnel's walk
+    /// does with the process's table. Empty at first.
+    pub(crate) slow: SlowAddresses,
     asked: Asked,
     start: Instant,
     dialled: Rc<RefCell<Vec<(SocketAddr, Duration)>>>,
@@ -195,6 +199,7 @@ impl Lab {
             resolver: budget.per_connection_with(stand_in),
             budget,
             spares: Spares::new(usize::MAX),
+            slow: SlowAddresses::new(),
             asked,
             start,
             dialled: Rc::default(),
@@ -304,28 +309,34 @@ impl Lab {
             budget,
             self.dialler(&plan),
             || self.spares.take(),
+            |address| self.slow.since(address),
             "test",
         )
         .await;
+        self.slow.learn(&walk);
         (walk, resolve)
     }
 
     /// The walk over `addresses` with no other family behind them,
-    /// on this lab's dialler and spare slots.
+    /// on this lab's dialler, spare slots and table of addresses that
+    /// did not answer.
     pub(crate) async fn walk(
         &self,
         addresses: &[&str],
         budget: Option<Duration>,
         plan: impl Fn(SocketAddr) -> Dial,
     ) -> Walk<SocketAddr> {
-        first_reachable_then(
+        let walk = first_reachable_then(
             addresses.iter().map(|address| at(address)).collect(),
             None::<Later<std::future::Ready<Vec<SocketAddr>>>>,
             budget,
             self.dialler(&plan),
             || self.spares.take(),
+            |address| self.slow.since(address),
             "test",
         )
-        .await
+        .await;
+        self.slow.learn(&walk);
+        walk
     }
 }
