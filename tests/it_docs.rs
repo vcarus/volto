@@ -621,6 +621,17 @@ fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
             ),
         ),
         (
+            "SLOW_ADDRESS_LIFETIME",
+            millis(volto::tunnel::SLOW_ADDRESS_LIFETIME),
+        ),
+        (
+            "SLOW_ADDRESS_CAPACITY",
+            (
+                volto::tunnel::SLOW_ADDRESS_CAPACITY as u64,
+                Dimension::Count,
+            ),
+        ),
+        (
             "CLOSE_FLUSH_TIMEOUT",
             millis(volto::shutdown::CLOSE_FLUSH_TIMEOUT),
         ),

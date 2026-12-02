@@ -54,6 +54,7 @@ async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails
             None,
             dial,
             tunnel::no_spare_slot,
+            tunnel::nothing_remembered,
             "test",
         )
         .await;

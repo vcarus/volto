@@ -742,3 +742,388 @@ async fn a_second_lookup_that_gives_nothing_leaves_the_last_connect_failure() {
         assert_eq!(lab.dialled(), vec![(at("192.0.2.1"), ms(0))]);
     }
 }
+
+/// An address that was overtaken after [`CONNECT_ATTEMPT_DELAY`] is
+/// remembered, and the next walk over the same target tries it after
+/// the target's other address. That walk connects at once, without
+/// waiting the delay on the address that did not answer (D134).
+#[tokio::test(start_paused = true)]
+async fn an_address_overtaken_after_the_delay_is_tried_last_by_the_next_walk() {
+    let lab = new_lab();
+    let plan = |address| {
+        if address == at("192.0.2.1") {
+            Dial::Silent
+        } else {
+            Dial::Connects(ms(0))
+        }
+    };
+
+    let first = lab
+        .walk(&["192.0.2.1", "192.0.2.2"], Some(ms(10_000)), plan)
+        .await;
+    assert_eq!(reached(&first), at("192.0.2.2"));
+    assert_eq!(first.silent, vec![at("192.0.2.1")]);
+    assert_eq!(first.reached, Some(at("192.0.2.2")));
+
+    let second = lab
+        .walk(&["192.0.2.1", "192.0.2.2"], Some(ms(10_000)), plan)
+        .await;
+    assert_eq!(reached(&second), at("192.0.2.2"));
+    assert_eq!(second.attempts, 1);
+    assert_eq!(second.addresses, vec![at("192.0.2.2"), at("192.0.2.1")]);
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.2"), ms(250)),
+            (at("192.0.2.2"), ms(250)),
+        ]
+    );
+    assert_eq!(lab.now(), ms(250), "the second walk waited for nothing");
+}
+
+/// An attempt that failed costs no wait, and one overtaken less than
+/// [`CONNECT_ATTEMPT_DELAY`] after it started had not had the time to
+/// answer, so neither is remembered (D134).
+///
+/// The first address refuses at 100 ms, so the second starts then and
+/// answers at 400 ms. The third starts at 350 ms and is overtaken
+/// 50 ms later.
+#[tokio::test(start_paused = true)]
+async fn an_address_that_failed_or_was_overtaken_inside_the_delay_is_not_remembered() {
+    let lab = new_lab();
+    let walk = lab
+        .walk(
+            &["192.0.2.1", "192.0.2.2", "192.0.2.3"],
+            Some(ms(10_000)),
+            |address| match address.ip().to_string().as_str() {
+                "192.0.2.1" => Dial::Refuses(ms(100)),
+                "192.0.2.2" => Dial::Connects(ms(300)),
+                _ => Dial::Silent,
+            },
+        )
+        .await;
+
+    assert_eq!(reached(&walk), at("192.0.2.2"));
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.2"), ms(100)),
+            (at("192.0.2.3"), ms(350)),
+        ]
+    );
+    assert_eq!(walk.silent, Vec::<SocketAddr>::new());
+    assert_eq!(lab.slow.len(), 0);
+}
+
+/// An address in flight for at least [`CONNECT_ATTEMPT_DELAY`] when the
+/// budget ends is remembered, and the next walk tries it last. One
+/// started less than the delay before the budget ended is not (D134).
+#[tokio::test(start_paused = true)]
+async fn an_address_in_flight_when_the_budget_ends_is_remembered() {
+    // The second address starts at 250 ms and is in flight for exactly
+    // the delay when the budget ends at 500 ms.
+    let lab = new_lab();
+    let exact = lab
+        .walk(&["192.0.2.1", "192.0.2.2"], Some(ms(500)), |_| Dial::Silent)
+        .await;
+    assert_eq!(failure(&exact).error.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(exact.silent, vec![at("192.0.2.1"), at("192.0.2.2")]);
+
+    // The third starts at 500 ms and is in flight for 150 ms when the
+    // budget ends at 650 ms.
+    let lab = new_lab();
+    let three = ["192.0.2.1", "192.0.2.2", "192.0.2.3"];
+    let first = lab.walk(&three, Some(ms(650)), |_| Dial::Silent).await;
+    assert_eq!(first.attempts, 3);
+    assert_eq!(first.silent, vec![at("192.0.2.1"), at("192.0.2.2")]);
+    assert_eq!(lab.slow.since(at("192.0.2.3")), None);
+
+    let second = lab
+        .walk(&three, Some(ms(650)), |_| Dial::Connects(ms(0)))
+        .await;
+    assert_eq!(reached(&second), at("192.0.2.3"));
+    assert_eq!(
+        second.addresses,
+        vec![at("192.0.2.3"), at("192.0.2.1"), at("192.0.2.2")],
+        "the addresses that did not answer went last"
+    );
+    assert_eq!(lab.dialled()[3..], [(at("192.0.2.3"), ms(650))]);
+}
+
+/// A remembered address that answers is forgotten, so the walk after
+/// that tries it in resolution order again (D134).
+#[tokio::test(start_paused = true)]
+async fn a_remembered_address_that_answers_is_forgotten() {
+    let lab = new_lab();
+    let addresses = ["192.0.2.1", "192.0.2.2"];
+    lab.walk(&addresses, Some(ms(10_000)), |address| {
+        if address == at("192.0.2.1") {
+            Dial::Silent
+        } else {
+            Dial::Connects(ms(0))
+        }
+    })
+    .await;
+    assert_eq!(lab.slow.since(at("192.0.2.1")), Some(ms(0)));
+
+    // Tried second, and reached when the first refuses.
+    let answers = lab
+        .walk(&addresses, Some(ms(10_000)), |address| {
+            if address == at("192.0.2.1") {
+                Dial::Connects(ms(0))
+            } else {
+                Dial::Refuses(ms(0))
+            }
+        })
+        .await;
+    assert_eq!(reached(&answers), at("192.0.2.1"));
+    assert_eq!(lab.slow.since(at("192.0.2.1")), None);
+    assert_eq!(lab.slow.len(), 0);
+
+    let after = lab
+        .walk(&addresses, Some(ms(10_000)), |_| Dial::Connects(ms(0)))
+        .await;
+    assert_eq!(reached(&after), at("192.0.2.1"));
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.2"), ms(250)),
+            (at("192.0.2.2"), ms(250)),
+            (at("192.0.2.1"), ms(250)),
+            (at("192.0.2.1"), ms(250)),
+        ]
+    );
+}
+
+/// [`SLOW_ADDRESS_LIFETIME`] after it last did not answer, a remembered
+/// address is tried in resolution order again, and not a millisecond
+/// before (D134).
+///
+/// [`SLOW_ADDRESS_LIFETIME`]: crate::tunnel::SLOW_ADDRESS_LIFETIME
+#[tokio::test(start_paused = true)]
+async fn after_the_lifetime_a_remembered_address_is_first_again() {
+    let lifetime = crate::tunnel::SLOW_ADDRESS_LIFETIME;
+    let lab = new_lab();
+    let addresses = ["192.0.2.1", "192.0.2.2"];
+    let plan = |address| {
+        if address == at("192.0.2.1") {
+            Dial::Silent
+        } else {
+            Dial::Connects(ms(0))
+        }
+    };
+    lab.walk(&addresses, Some(ms(10_000)), plan).await;
+    // Remembered at 250 ms.
+
+    tokio::time::advance(lifetime - ms(1)).await;
+    let before = lab.walk(&addresses, Some(ms(10_000)), plan).await;
+    assert_eq!(before.addresses, vec![at("192.0.2.2"), at("192.0.2.1")]);
+    assert_eq!(before.attempts, 1);
+
+    tokio::time::advance(ms(1)).await;
+    let after = lab.walk(&addresses, Some(ms(10_000)), plan).await;
+    assert_eq!(after.addresses, vec![at("192.0.2.1"), at("192.0.2.2")]);
+    assert_eq!(
+        lab.dialled()[3..],
+        [
+            (at("192.0.2.1"), ms(250) + lifetime),
+            (at("192.0.2.2"), ms(500) + lifetime),
+        ]
+    );
+}
+
+/// A target whose only address is remembered is dialled at once, as if
+/// nothing were remembered: the memory only orders, and skips nothing
+/// (D134).
+#[tokio::test(start_paused = true)]
+async fn a_target_whose_only_address_is_remembered_is_dialled_at_once() {
+    let lab = new_lab();
+    lab.walk(&["192.0.2.1"], Some(ms(1_000)), |_| Dial::Silent)
+        .await;
+    assert_eq!(lab.slow.since(at("192.0.2.1")), Some(ms(0)));
+
+    let walk = lab
+        .walk(&["192.0.2.1"], Some(ms(1_000)), |_| Dial::Connects(ms(0)))
+        .await;
+    assert_eq!(reached(&walk), at("192.0.2.1"));
+    assert_eq!(
+        lab.dialled(),
+        vec![(at("192.0.2.1"), ms(0)), (at("192.0.2.1"), ms(1_000))]
+    );
+    assert_eq!(lab.now(), ms(1_000));
+}
+
+/// With every address remembered, the walk keeps resolution order and
+/// the stagger of D128 (D134).
+#[tokio::test(start_paused = true)]
+async fn every_address_remembered_keeps_resolution_order() {
+    let lab = new_lab();
+    let three = ["192.0.2.1", "192.0.2.2", "192.0.2.3"];
+    let first = lab.walk(&three, Some(ms(1_000)), |_| Dial::Silent).await;
+    assert_eq!(
+        first.silent,
+        vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")]
+    );
+
+    let walk = lab
+        .walk(&three, Some(ms(10_000)), |address| {
+            if address == at("192.0.2.3") {
+                Dial::Connects(ms(0))
+            } else {
+                Dial::Silent
+            }
+        })
+        .await;
+    assert_eq!(reached(&walk), at("192.0.2.3"));
+    assert_eq!(
+        lab.dialled()[3..],
+        [
+            (at("192.0.2.1"), ms(1_000)),
+            (at("192.0.2.2"), ms(1_250)),
+            (at("192.0.2.3"), ms(1_500)),
+        ]
+    );
+}
+
+/// The other family's addresses join by the same rule: every address
+/// not started yet is ordered again, so a remembered address of the
+/// preferred family waits behind the other family's addresses that are
+/// not remembered. An address already started does not move (D134).
+///
+/// `192.0.2.2` and `2001:db8::1` are remembered. The first preferred
+/// address starts at once. The other family answers at 100 ms, beside
+/// it, and the three not started are ordered `2001:db8::2`,
+/// `192.0.2.2`, `2001:db8::1`.
+#[tokio::test(start_paused = true)]
+async fn the_later_familys_addresses_are_ordered_by_the_same_rule() {
+    let lab = Lab::new(
+        Answer::Addresses(ms(0), vec!["192.0.2.1", "192.0.2.2"]),
+        Answer::Addresses(ms(100), vec!["2001:db8::1", "2001:db8::2"]),
+        Answer::Never,
+    );
+    lab.slow.record(at("192.0.2.2"));
+    lab.slow.record(at("2001:db8::1"));
+
+    let (walk, _) = lab
+        .tcp(IpFamilyPreference::Ipv4, Some(ms(10_000)), |_| Dial::Silent)
+        .await;
+
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("2001:db8::2"), ms(250)),
+            (at("192.0.2.2"), ms(500)),
+            (at("2001:db8::1"), ms(750)),
+        ]
+    );
+    assert_eq!(
+        walk.addresses,
+        vec![
+            at("192.0.2.1"),
+            at("2001:db8::2"),
+            at("192.0.2.2"),
+            at("2001:db8::1"),
+        ]
+    );
+}
+
+/// The table holds at most [`SLOW_ADDRESS_CAPACITY`] addresses. A new
+/// address in a full table takes the place of the expired entries
+/// first, and when none has expired, of the entry that did not answer
+/// longest ago (D134).
+///
+/// [`SLOW_ADDRESS_CAPACITY`]: crate::tunnel::SLOW_ADDRESS_CAPACITY
+#[tokio::test(start_paused = true)]
+async fn a_full_table_drops_expired_entries_first_and_then_the_oldest() {
+    use crate::tunnel::{SLOW_ADDRESS_CAPACITY, SLOW_ADDRESS_LIFETIME, SlowAddresses};
+
+    let numbered = |n: usize| {
+        SocketAddr::new(
+            std::net::Ipv4Addr::from(u32::try_from(n).expect("small") + 0x0a00_0000).into(),
+            443,
+        )
+    };
+    let table = SlowAddresses::new();
+    // Entry n did not answer at n seconds.
+    for n in 0..SLOW_ADDRESS_CAPACITY {
+        table.record(numbered(n));
+        tokio::time::advance(ms(1_000)).await;
+    }
+    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
+
+    // Entries 0 to 9 have expired, 9 at this very instant, and they stay
+    // until a full table drops them.
+    tokio::time::advance(SLOW_ADDRESS_LIFETIME + ms(9_000) - ms(256_000)).await;
+    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
+    let new = numbered(SLOW_ADDRESS_CAPACITY);
+    table.record(new);
+    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY - 9);
+    assert_eq!(table.since(numbered(9)), None);
+    assert!(table.since(numbered(10)).is_some());
+    assert_eq!(table.since(new), Some(ms(0)));
+
+    // Full again with nothing expired: the oldest entry, 10, goes.
+    for n in 1..10 {
+        table.record(numbered(SLOW_ADDRESS_CAPACITY + n));
+    }
+    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
+    table.record(numbered(SLOW_ADDRESS_CAPACITY + 10));
+    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
+    assert_eq!(table.since(numbered(10)), None);
+    assert!(table.since(numbered(11)).is_some());
+    assert!(table.since(new).is_some());
+
+    // An address already in a full table is refreshed in place, and
+    // nothing is dropped for it.
+    table.record(numbered(11));
+    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
+    assert_eq!(table.since(numbered(11)), Some(ms(0)));
+    assert!(table.since(numbered(12)).is_some());
+}
+
+/// An address moved behind another is reported once per walk, although
+/// the list is ordered again when the other family joins. One already
+/// behind every address that is not remembered is not moved, and is
+/// reported only when an address that joins comes ahead of it (D134).
+#[test]
+fn each_moved_address_is_reported_once_per_walk() {
+    let remembered = |address: SocketAddr| {
+        [at("192.0.2.1"), at("192.0.2.3")]
+            .contains(&address)
+            .then_some(ms(5))
+    };
+    let mut moved = Vec::new();
+
+    let mut list = vec![at("192.0.2.1"), at("192.0.2.2"), at("192.0.2.3")];
+    hold_back(&mut list, &remembered, &mut moved);
+    assert_eq!(
+        list,
+        vec![at("192.0.2.2"), at("192.0.2.1"), at("192.0.2.3")]
+    );
+    assert_eq!(moved, vec![at("192.0.2.1")]);
+
+    // The first address has started, and another family joins.
+    list.push(at("2001:db8::1"));
+    hold_back(&mut list[1..], &remembered, &mut moved);
+    assert_eq!(
+        list,
+        vec![
+            at("192.0.2.2"),
+            at("2001:db8::1"),
+            at("192.0.2.1"),
+            at("192.0.2.3"),
+        ]
+    );
+    assert_eq!(moved, vec![at("192.0.2.1"), at("192.0.2.3")]);
+
+    // Every address remembered: nothing moves, nothing is reported.
+    let mut all = vec![at("192.0.2.3"), at("192.0.2.1")];
+    let mut none = Vec::new();
+    hold_back(&mut all, &remembered, &mut none);
+    assert_eq!(all, vec![at("192.0.2.3"), at("192.0.2.1")]);
+    assert!(none.is_empty());
+}

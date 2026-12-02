@@ -8,6 +8,7 @@
 //! * `context`: the per-connection context, its configuration generation and its failed setups.
 //! * `resolve`: a target's name resolution, under its budget and family preference.
 //! * `walk`: the staggered walk over a target's addresses (D128).
+//! * `slow`: the process's table of target addresses that recently did not answer (D134).
 //! * `admit`: the destination policy applied to a target before it is dialled.
 //! * `status`: refusals and the RFC 9209 vocabulary they are written in.
 //! * `quota`: the per-connection tunnel budget and the guards that spend it.
@@ -22,6 +23,7 @@ mod lab;
 mod quota;
 mod request;
 mod resolve;
+mod slow;
 mod status;
 pub mod tcp;
 pub mod udp;
@@ -36,6 +38,7 @@ pub use request::connection_specific_field;
 pub(crate) use request::{Route, parse_host, parse_port, route};
 #[cfg(test)]
 pub(crate) use resolve::resolve_within;
+pub use slow::{SLOW_ADDRESS_CAPACITY, SLOW_ADDRESS_LIFETIME, SlowAddresses};
 pub(crate) use status::ProxyError;
 pub(crate) use status::{
     ResolveFailure, Unreachable, accept_then_close, refuse, refuse_because, refuse_unreachable,
@@ -44,7 +47,9 @@ pub(crate) use status::{
 #[cfg(test)]
 pub(crate) use walk::first_reachable;
 pub use walk::{CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT};
-pub(crate) use walk::{Later, first_reachable_then, later_addresses, no_spare_slot};
+pub(crate) use walk::{
+    Later, first_reachable_then, later_addresses, no_spare_slot, nothing_remembered,
+};
 
 /// One poll on a no-op waker, for the tests of other modules.
 #[cfg(test)]

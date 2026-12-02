@@ -105,7 +105,9 @@ pub struct Counts {
 /// `generation` is the configuration the connection was accepted under, with
 /// the credentials and destination rules built from it. `resolver` is the
 /// connection's own view of the server's blocking-pool allowance, which bounds
-/// the threads its name lookups can hold (D90).
+/// the threads its name lookups can hold (D90). `slow_addresses` is the
+/// server's one table of target addresses that recently did not answer, which
+/// every connection's TCP tunnels share (D134).
 ///
 /// `authenticated` is that state, and it belongs to [`crate::quic`] for the same
 /// reason `counts` does: the accept loop reads it after this has been handed
@@ -118,6 +120,7 @@ pub async fn handle(
     generation: Arc<tunnel::Generation>,
     mut shutdown: Shutdown,
     resolver: crate::net::ConnectionResolver,
+    slow_addresses: Arc<tunnel::SlowAddresses>,
     counts: Counts,
     authenticated: AuthGate,
 ) -> Result<(), h3api::ConnectionError> {
@@ -160,6 +163,7 @@ pub async fn handle(
         for_context,
         connection.peer_settings(),
         resolver,
+        slow_addresses,
         tunnels,
         failed_setups,
         authenticated,

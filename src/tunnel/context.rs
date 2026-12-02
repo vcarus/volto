@@ -12,6 +12,7 @@ use crate::quic::{AuthGate, MarkOutcome};
 use crate::quicapi;
 
 use super::quota::{self, AuthFailures, Quota};
+use super::slow::SlowAddresses;
 
 /// How many times over a connection may spend `unanswered_packet_budget` before
 /// its sessions are closed instead of muted.
@@ -182,6 +183,13 @@ pub struct Context {
     /// resolve can neither park the whole pool nor stop anyone else's names
     /// from resolving (D90).
     pub resolver: crate::net::ConnectionResolver,
+    /// The target addresses that recently did not answer a connect attempt,
+    /// which a TCP tunnel tries after a target's other addresses (D134).
+    ///
+    /// One table for the server rather than one per connection, because what
+    /// it records is this host's route to an address. Owned by
+    /// [`crate::quic`], which hands the same table to every connection.
+    pub slow_addresses: Arc<SlowAddresses>,
     /// Which address family a resolved target is tried on first.
     ///
     /// Snapshotted with the rest of the connection's `[limits]`, so a reload
@@ -254,12 +262,18 @@ impl Context {
     ///
     /// `peer_settings` comes from the HTTP/3 connection, whose control stream
     /// reader updates what it shows. `resolver` is this connection's own view
-    /// of the server's blocking-pool allowance.
+    /// of the server's blocking-pool allowance, and `slow_addresses` is the
+    /// server's one table of addresses that did not answer.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct value its owner built outside the connection"
+    )]
     pub fn new(
         generation: Arc<Generation>,
         quic: quicapi::Connection,
         peer_settings: crate::h3api::PeerSettings,
         resolver: crate::net::ConnectionResolver,
+        slow_addresses: Arc<SlowAddresses>,
         tunnels: Arc<AtomicU64>,
         failed_setups: Arc<FailedSetups>,
         authenticated: AuthGate,
@@ -279,6 +293,7 @@ impl Context {
             stall_budget: config.limits.udp_session_timeout(),
             connect_timeout: config.limits.connect_timeout(),
             resolver,
+            slow_addresses,
             ip_family_preference: config.limits.ip_family_preference,
             unanswered: quota::Unanswered::new(config.security.unanswered_packet_budget),
             policy_refusals: crate::logfmt::Sampler::new(),

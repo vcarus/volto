@@ -1,5 +1,6 @@
 //! The walk over a target's addresses: which address is dialled when, and which
-//! attempt wins (D128).
+//! attempt wins (D128), with the addresses that recently did not answer tried
+//! after the others (D134).
 
 use std::time::Duration;
 
@@ -47,6 +48,7 @@ where
         budget,
         dial,
         || Some(()),
+        nothing_remembered,
         failed,
     )
     .await
@@ -77,6 +79,15 @@ pub(crate) struct Walk<T> {
     /// How many addresses the walk started an attempt on. The TCP tunnel
     /// prints it as `attempts` on its established line.
     pub(crate) attempts: usize,
+    /// The address of the attempt that answered, when one did.
+    pub(crate) reached: Option<std::net::SocketAddr>,
+    /// The addresses whose attempt did not answer, for the TCP tunnel to
+    /// remember (D134): each was in flight for at least
+    /// [`CONNECT_ATTEMPT_DELAY`] when another attempt answered or when the
+    /// budget ended. An attempt that failed is not here, and neither is one
+    /// that had been in flight for less than the delay, which had not had the
+    /// time to answer.
+    pub(crate) silent: Vec<std::net::SocketAddr>,
 }
 
 /// One address the walk has started and not yet heard from.
@@ -115,12 +126,30 @@ where
 /// Both tunnel types walk their resolved list this way, so the address an
 /// RFC 9209 `next-hop` parameter names is chosen by one rule. `failed` is the
 /// caller's debug line for an attempt that failed, or that was still in flight
-/// when the budget ended.
+/// when the budget ended. `remembered` says how long ago an address last did
+/// not answer, or `None` when it is not remembered (D134).
 ///
 /// **Order.** Addresses start in the order resolution gave: the preferred
 /// family's in the resolver's order, then the other family's (D58). That is
 /// our own rule. It is not the interleaving of the two families that RFC 8305
 /// §4 describes.
+///
+/// **Addresses that did not answer.** Before the walk starts, the addresses
+/// that `remembered` names move behind the others, and each group keeps the
+/// order resolution gave it (D134). No address is skipped. With one address,
+/// or with every address remembered, nothing moves. When
+/// the other family's addresses join the list, the same rule orders every
+/// address not started yet, those already in the list and those that joined,
+/// so the addresses not started are in the order that one list of both
+/// families would have had from the start. An address already started does
+/// not move. Each address moved behind one it was ahead of writes one debug
+/// line per walk, with how long ago it did not answer. RFC 8305 §4 says: "If
+/// the client is stateful and has a history of expected round-trip times
+/// (RTTs) for the routes to access each address, it SHOULD add a Destination
+/// Address Selection rule between rules 8 and 9 that prefers addresses with
+/// lower RTTs." The walk keeps no round-trip times. Remembering an address
+/// that did not answer, and trying it last, is our own rule, not that
+/// sentence's. Every other rule below is unchanged by it.
 ///
 /// **When an address starts.** The first starts at once. Each next one starts
 /// at the earlier of two moments: [`CONNECT_ATTEMPT_DELAY`] after the most
@@ -170,12 +199,13 @@ where
 /// address, and the walk reports its last connect failure.
 ///
 /// [`Quota`]: super::Quota
-pub(crate) async fn first_reachable_then<T, D, F, L, S, G>(
+pub(crate) async fn first_reachable_then<T, D, F, L, S, G, R>(
     first: Vec<std::net::SocketAddr>,
     later: Option<Later<L>>,
     budget: Option<Duration>,
     dial: D,
     spare: S,
+    remembered: R,
     failed: &'static str,
 ) -> Walk<T>
 where
@@ -183,6 +213,7 @@ where
     F: std::future::Future<Output = std::io::Result<T>>,
     L: std::future::Future<Output = Vec<std::net::SocketAddr>>,
     S: Fn() -> Option<G>,
+    R: Fn(std::net::SocketAddr) -> Option<Duration>,
 {
     use tokio::time::Instant;
 
@@ -190,6 +221,9 @@ where
     // budget.
     let deadline = budget.map(|budget| Instant::now() + budget);
     let mut addresses = first;
+    // The remembered addresses this walk has moved and reported.
+    let mut moved = Vec::new();
+    hold_back(&mut addresses, &remembered, &mut moved);
     let (mut started, mut lookup) = match later {
         Some(later) => (later.started, Some(Box::pin(later.addresses))),
         None => (false, None),
@@ -256,6 +290,7 @@ where
             .await;
             waited += took;
             addresses.extend(found);
+            hold_back(&mut addresses[next..], &remembered, &mut moved);
             continue;
         }
 
@@ -267,19 +302,27 @@ where
                 let attempt = in_flight.remove(index);
                 match result {
                     Ok(reached) => {
+                        let answered = attempt.address;
                         drop(attempt);
+                        let mut silent = Vec::new();
                         for other in in_flight.drain(..) {
+                            let after = other.began.elapsed();
                             debug!(
                                 address = %other.address,
-                                after_ms = other.began.elapsed().as_millis(),
+                                after_ms = after.as_millis(),
                                 "target address had not answered when another did"
                             );
+                            if after >= CONNECT_ATTEMPT_DELAY {
+                                silent.push(other.address);
+                            }
                         }
                         return Walk {
                             result: Ok(reached),
                             waited,
                             addresses,
                             attempts: next,
+                            reached: Some(answered),
+                            silent,
                         };
                     }
                     Err(error) => {
@@ -302,6 +345,7 @@ where
                 lookup = None;
                 started = true;
                 addresses.extend(found);
+                hold_back(&mut addresses[next..], &remembered, &mut moved);
             }
             () = tokio::time::sleep_until(due), if more => {}
         }
@@ -309,7 +353,13 @@ where
 
     // The deadline passed with these in flight. Each fails with a timeout, in
     // the order they started, so the failure kept is the most recent start's.
+    // One started less than the delay before the deadline had no more time to
+    // answer than one overtaken that soon, so it is not remembered either.
+    let mut silent = Vec::new();
     for attempt in in_flight.drain(..) {
+        if attempt.began.elapsed() >= CONNECT_ATTEMPT_DELAY {
+            silent.push(attempt.address);
+        }
         let error = std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "the connect budget expired before the target answered",
@@ -326,7 +376,50 @@ where
         waited,
         addresses,
         attempts: next,
+        reached: None,
+        silent,
     }
+}
+
+/// Moves the addresses of `tail` that `remembered` names behind the others,
+/// each group in the order it had, and writes a debug line for each one moved
+/// behind an address it was ahead of that is not in `moved` yet (D134).
+///
+/// `moved` is the walk's record of the addresses it has reported, so an
+/// address is reported once per walk although the list is ordered again when
+/// the other family's addresses join it.
+fn hold_back<R>(
+    tail: &mut [std::net::SocketAddr],
+    remembered: &R,
+    moved: &mut Vec<std::net::SocketAddr>,
+) where
+    R: Fn(std::net::SocketAddr) -> Option<Duration>,
+{
+    let ago: Vec<Option<Duration>> = tail.iter().map(|address| remembered(*address)).collect();
+    // A remembered address moves only if an address that is not remembered
+    // follows it, so the last such address bounds what moves.
+    let Some(last_other) = ago.iter().rposition(Option::is_none) else {
+        return;
+    };
+    let mut ahead = Vec::with_capacity(tail.len());
+    let mut behind = Vec::new();
+    for (index, (address, ago)) in tail.iter().zip(&ago).enumerate() {
+        let Some(ago) = ago else {
+            ahead.push(*address);
+            continue;
+        };
+        behind.push(*address);
+        if index < last_other && !moved.contains(address) {
+            moved.push(*address);
+            debug!(
+                %address,
+                ago_ms = ago.as_millis(),
+                "target address that did not answer recently is tried after the others"
+            );
+        }
+    }
+    ahead.append(&mut behind);
+    tail.copy_from_slice(&ahead);
 }
 
 /// The source of spare slots for a walk that never starts an attempt beside
@@ -336,6 +429,16 @@ where
 /// attempt of its walk is ever in flight beside another, and this makes that a
 /// rule rather than a consequence.
 pub(crate) fn no_spare_slot() -> Option<std::convert::Infallible> {
+    None
+}
+
+/// The memory of a walk that remembers no address (D134).
+///
+/// CONNECT-UDP passes this. Its dial completes when it is first polled, so no
+/// attempt of its walk is ever overtaken or left in flight, and it has nothing
+/// to remember. What a TCP tunnel remembers about an address says nothing
+/// about UDP to it, so a session keeps resolution order.
+pub(crate) fn nothing_remembered(_: std::net::SocketAddr) -> Option<Duration> {
     None
 }
 
