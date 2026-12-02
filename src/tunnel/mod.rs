@@ -46,7 +46,7 @@ pub(crate) use status::{
 };
 #[cfg(test)]
 pub(crate) use walk::first_reachable;
-pub use walk::{CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT};
+pub use walk::{CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT, REMEMBERED_ATTEMPT_DELAY};
 pub(crate) use walk::{
     Later, first_reachable_then, later_addresses, no_spare_slot, nothing_remembered,
 };

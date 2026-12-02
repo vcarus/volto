@@ -956,8 +956,9 @@ async fn a_target_whose_only_address_is_remembered_is_dialled_at_once() {
     assert_eq!(lab.now(), ms(1_000));
 }
 
-/// With every address remembered, the walk keeps resolution order and
-/// the stagger of D128 (D134).
+/// With every address remembered, the walk keeps resolution order, and
+/// each attempt on a remembered address makes the next address wait
+/// [`REMEMBERED_ATTEMPT_DELAY`] and not the full delay (D134).
 #[tokio::test(start_paused = true)]
 async fn every_address_remembered_keeps_resolution_order() {
     let lab = new_lab();
@@ -982,8 +983,80 @@ async fn every_address_remembered_keeps_resolution_order() {
         lab.dialled()[3..],
         [
             (at("192.0.2.1"), ms(1_000)),
-            (at("192.0.2.2"), ms(1_250)),
-            (at("192.0.2.3"), ms(1_500)),
+            (at("192.0.2.2"), ms(1_100)),
+            (at("192.0.2.3"), ms(1_200)),
+        ]
+    );
+}
+
+/// A target whose one preferred address is remembered, with a working
+/// address in the other family: the remembered address still starts
+/// first, because it is the only one known then, and the other family's
+/// address starts [`REMEMBERED_ATTEMPT_DELAY`] after it and not
+/// [`CONNECT_ATTEMPT_DELAY`] after it (D134).
+///
+/// The other family answers at 20 ms, inside the shorter delay, so the
+/// delay and not the lookup decides when its address starts. The
+/// remembered address was in flight for 130 ms when the other answered,
+/// which is under the full delay, so its entry keeps its time.
+#[tokio::test(start_paused = true)]
+async fn the_address_after_a_remembered_one_waits_the_shorter_delay() {
+    let lab = Lab::new(
+        Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+        Answer::Addresses(ms(20), vec!["2001:db8::1"]),
+        Answer::Never,
+    );
+    lab.slow.record(at("192.0.2.1"));
+
+    let (walk, _) = lab
+        .tcp(IpFamilyPreference::Ipv4, Some(ms(10_000)), |address| {
+            if address == at("2001:db8::1") {
+                Dial::Connects(ms(30))
+            } else {
+                Dial::Silent
+            }
+        })
+        .await;
+
+    assert_eq!(reached(&walk), at("2001:db8::1"));
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("2001:db8::1"), REMEMBERED_ATTEMPT_DELAY),
+        ]
+    );
+    assert_eq!(lab.now(), REMEMBERED_ATTEMPT_DELAY + ms(30));
+    assert!(walk.silent.is_empty());
+    assert_eq!(
+        lab.slow.since(at("192.0.2.1")),
+        Some(REMEMBERED_ATTEMPT_DELAY + ms(30))
+    );
+}
+
+/// An address that is not remembered keeps the full delay behind it,
+/// whatever the address that follows it is (D134).
+#[tokio::test(start_paused = true)]
+async fn the_address_after_one_not_remembered_waits_the_full_delay() {
+    let lab = new_lab();
+    lab.slow.record(at("192.0.2.2"));
+
+    let walk = lab
+        .walk(&["192.0.2.2", "192.0.2.1"], Some(ms(10_000)), |address| {
+            if address == at("192.0.2.2") {
+                Dial::Connects(ms(0))
+            } else {
+                Dial::Silent
+            }
+        })
+        .await;
+
+    assert_eq!(reached(&walk), at("192.0.2.2"));
+    assert_eq!(
+        lab.dialled(),
+        vec![
+            (at("192.0.2.1"), ms(0)),
+            (at("192.0.2.2"), CONNECT_ATTEMPT_DELAY),
         ]
     );
 }
@@ -996,7 +1069,8 @@ async fn every_address_remembered_keeps_resolution_order() {
 /// `192.0.2.2` and `2001:db8::1` are remembered. The first preferred
 /// address starts at once. The other family answers at 100 ms, beside
 /// it, and the three not started are ordered `2001:db8::2`,
-/// `192.0.2.2`, `2001:db8::1`.
+/// `192.0.2.2`, `2001:db8::1`. The last starts 100 ms after the
+/// remembered address before it, and the others a full delay apart.
 #[tokio::test(start_paused = true)]
 async fn the_later_familys_addresses_are_ordered_by_the_same_rule() {
     let lab = Lab::new(
@@ -1017,7 +1091,7 @@ async fn the_later_familys_addresses_are_ordered_by_the_same_rule() {
             (at("192.0.2.1"), ms(0)),
             (at("2001:db8::2"), ms(250)),
             (at("192.0.2.2"), ms(500)),
-            (at("2001:db8::1"), ms(750)),
+            (at("2001:db8::1"), ms(600)),
         ]
     );
     assert_eq!(
