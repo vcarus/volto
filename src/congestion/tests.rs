@@ -1399,29 +1399,8 @@ fn floor_counts(c: &Bbr) -> (Duration, Duration, Duration, u64) {
 /// would write one of those per sample on a production host.
 #[test]
 fn the_record_line_can_be_turned_on_without_the_sample_lines() {
-    #[derive(Clone, Default)]
-    struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Buffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buffer lock").extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let run = |filter: &str| {
-        let buffer = Buffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        crate::logfmt::captured(filter, || {
             let mut c = capped();
             let mut t = Instant::now();
             end_acks(&mut c, t, false);
@@ -1430,8 +1409,7 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
             }
             c.record()
                 .log_at_close("192.0.2.1:443".parse().expect("an address"));
-        });
-        String::from_utf8_lossy(&buffer.0.lock().expect("buffer lock")).into_owned()
+        })
     };
 
     let logged = run("info,volto::congestion::record=debug");

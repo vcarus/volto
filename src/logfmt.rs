@@ -301,6 +301,38 @@ pub fn addresses(list: &[std::net::SocketAddr]) -> impl fmt::Display + '_ {
     })
 }
 
+/// What `body` logs under a subscriber that `filter` configures as an
+/// `EnvFilter` directive, as the plain text the fmt layer writes, colours off.
+/// For the unit tests that read a log line.
+#[cfg(test)]
+pub(crate) fn captured(filter: &str, body: impl FnOnce()) -> String {
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buffer lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = Buffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, body);
+
+    let bytes = buffer.0.lock().expect("buffer lock").clone();
+    String::from_utf8(bytes).expect("the fmt layer writes UTF-8")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
