@@ -409,7 +409,7 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     let mut client = H3Client::connect(&server).await;
     let remote = client.local_addr().to_string();
     // The answer is a 200 and a reset, or the reset alone when it overtakes
-    // the 200 (`it_tcp` holds the wire); what is read here is the log.
+    // the 200 (`it_tcp` asserts the stream's ending); what is read here is the log.
     let mut request = client
         .send
         .send_request(connect_request(&refusing.to_string()))

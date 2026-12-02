@@ -5,8 +5,8 @@
 //! and answers each family after a delay on tokio's paused clock, so a test
 //! can assert which lookups ran, when, and which addresses were dialled when
 //! (D123). [`Lab::tcp`] is the tunnels' own composition: [`judge`], then
-//! [`first_reachable_then`] with [`later_addresses`] and the lab's
-//! [`SlowAddresses`], as [`super::tcp`] calls them.
+//! [`SlowAddresses::walk`] with [`later_addresses`] over the lab's table,
+//! which is the call [`super::tcp`] makes.
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
@@ -21,7 +21,7 @@ use crate::net::{ConnectionResolver, Family, ResolverBudget, StandIn};
 
 use super::admit::{Judged, judge};
 use super::walk::Walk;
-use super::{Admitted, Later, SlowAddresses, first_reachable_then, later_addresses};
+use super::{Admitted, Later, SlowAddresses, later_addresses};
 
 /// The value `future` has *without waiting*, or `None` if it would wait.
 ///
@@ -303,17 +303,17 @@ impl Lab {
         let later = later
             .as_mut()
             .map(|other| later_addresses(other, &self.resolver, <[SocketAddr]>::to_vec));
-        let walk = first_reachable_then(
-            addresses,
-            later,
-            budget,
-            self.dialler(&plan),
-            || self.spares.take(),
-            |address| self.slow.since(address),
-            "test",
-        )
-        .await;
-        self.slow.learn(&walk);
+        let walk = self
+            .slow
+            .walk(
+                addresses,
+                later,
+                budget,
+                self.dialler(&plan),
+                || self.spares.take(),
+                "test",
+            )
+            .await;
         (walk, resolve)
     }
 
@@ -326,17 +326,15 @@ impl Lab {
         budget: Option<Duration>,
         plan: impl Fn(SocketAddr) -> Dial,
     ) -> Walk<SocketAddr> {
-        let walk = first_reachable_then(
-            addresses.iter().map(|address| at(address)).collect(),
-            None::<Later<std::future::Ready<Vec<SocketAddr>>>>,
-            budget,
-            self.dialler(&plan),
-            || self.spares.take(),
-            |address| self.slow.since(address),
-            "test",
-        )
-        .await;
-        self.slow.learn(&walk);
-        walk
+        self.slow
+            .walk(
+                addresses.iter().map(|address| at(address)).collect(),
+                None::<Later<std::future::Ready<Vec<SocketAddr>>>>,
+                budget,
+                self.dialler(&plan),
+                || self.spares.take(),
+                "test",
+            )
+            .await
     }
 }

@@ -37,6 +37,11 @@ async fn operator_facing_fields_print_values_not_options() {
     let _stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
     let (_qsid, _session) = open_udp_session(&mut client, &server, udp_target).await;
 
+    // The tunnel's line is written once its target has answered, which is
+    // after the 200 the client has already read (D135), so wait for it.
+    buffer
+        .wait_for_line(0, &["tcp tunnel established", &format!("target={target}")])
+        .await;
     let logged = buffer.contents();
 
     // The handshake line. The test client negotiates ALPN `h3` and sends

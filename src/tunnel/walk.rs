@@ -84,9 +84,11 @@ pub(crate) struct Walk<T> {
     /// The addresses whose attempt did not answer, for the TCP tunnel to
     /// remember (D134): each was in flight for at least
     /// [`CONNECT_ATTEMPT_DELAY`] when another attempt answered or when the
-    /// budget ended. An attempt that failed is not here, and neither is one
-    /// that had been in flight for less than the delay, which had not had the
-    /// time to answer.
+    /// budget ended. An attempt the walk saw fail is not here, and neither is
+    /// one that had been in flight for less than the delay, which had not had
+    /// the time to answer. The walk stops polling at the first answer, so an
+    /// attempt whose own answer or failure was ready at that same instant
+    /// counts as one that had not answered.
     pub(crate) silent: Vec<std::net::SocketAddr>,
 }
 

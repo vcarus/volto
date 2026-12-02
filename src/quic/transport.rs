@@ -304,9 +304,10 @@ pub const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024)
 /// budget across streams, an overshoot being stopped and so returning its
 /// credit. Reading returns credit, so those bytes take room in this window only
 /// while they are in transit. The bytes that wait unread are those a client
-/// sends after a complete HEADERS and before the 200, an optimistic upload or
-/// capsules, and that complete HEADERS is all the first request needs to
-/// authenticate. So the largest request accepted before authentication is one
+/// sends after a complete HEADERS and before the tunnel relays, an optimistic
+/// upload or capsules before the 200, or a TCP tunnel's first bytes behind a
+/// 200 sent before the target connects (D135), and that complete HEADERS is
+/// all the first request needs to authenticate. So the largest request accepted before authentication is one
 /// 64 KiB field section, and it fits beside a full 64 KiB SETTINGS frame with
 /// most of the window to spare even if nothing were read. Data past it is held
 /// to 1 MiB until the raise, which goes out before the request's name is
