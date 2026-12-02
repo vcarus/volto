@@ -757,8 +757,7 @@ fn a_congestion_event_without_growth_ends_the_startup_even_when_app_limited() {
 /// Runs one sample interval like [`interval`] that also loses a quarter
 /// of the bytes it acknowledges, a fifth of all its bytes.
 fn lossy_interval(c: &mut Bbr, start: Instant, rate: u64) -> Instant {
-    c.on_congestion_event(start, start - MIN_RTT, false, rate / 40);
-    interval(c, start, rate, false)
+    share_interval(c, start, rate, 200_000)
 }
 
 /// Runs one sample interval like [`interval`] that loses `ppm` of all its
