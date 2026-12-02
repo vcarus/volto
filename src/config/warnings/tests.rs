@@ -1,0 +1,469 @@
+use super::*;
+
+use crate::config::tests::{assert_valid_apart_from_certs, parse};
+
+/// Zero disables keep-alives rather than failing the ratio check — but it is
+/// warned about, because behind a relay it is how idle connections die.
+#[test]
+fn disabling_keep_alives_is_allowed_but_warned_about() {
+    let cfg = parse("[limits]\nkeep_alive_interval = 0");
+    assert_valid_apart_from_certs(&cfg, "keep_alive_interval = 0");
+    assert_eq!(cfg.limits.keep_alive_interval(), None);
+    assert!(
+        cfg.warnings()
+            .iter()
+            .any(|w| w.contains("keep_alive_interval") && w.contains("conntrack")),
+        "{:?}",
+        cfg.warnings()
+    );
+}
+
+/// The reason the keep-alive warning gives holds only when the idle timeout
+/// outlasts the relay's 30 s conntrack expiry. At 30 or below the idle
+/// timeout fires first and both ends know the connection is gone, so the
+/// warning stops before the reason; above 30 it is the whole text.
+#[test]
+fn the_keep_alive_warning_gives_its_reason_only_where_it_holds() {
+    const WARNING: &str = "limits.keep_alive_interval = 0 disables QUIC keep-alives: \
+                               behind a relay doing UDP DNAT, an idle connection will be \
+                               dropped when the relay's conntrack entry expires (30s by \
+                               default)";
+    let warning_for = |idle: u64| {
+        parse(&format!(
+            "[limits]\nkeep_alive_interval = 0\nmax_idle_timeout = {idle}"
+        ))
+        .warnings()
+        .into_iter()
+        .find(|w| w.starts_with("limits.keep_alive_interval"))
+        .unwrap_or_else(|| panic!("no keep-alive warning at max_idle_timeout = {idle}"))
+    };
+
+    for idle in [1, 30] {
+        assert_eq!(warning_for(idle), WARNING, "max_idle_timeout = {idle}");
+    }
+    for idle in [31, 60] {
+        assert_eq!(
+            warning_for(idle),
+            format!(
+                "{WARNING} even though both ends still believe it is alive, since \
+                     limits.max_idle_timeout is {idle}s"
+            ),
+            "max_idle_timeout = {idle}"
+        );
+    }
+}
+
+/// With discovery off there is no search to bound, and a key the operator
+/// wrote deserves a word about why nothing changed. That holds for a
+/// written value equal to the default too: the operator still set it.
+#[test]
+fn an_mtu_upper_bound_without_discovery_is_allowed_but_warned_about() {
+    let cfg = parse("[limits]\nmtu_discovery = false\nmtu_upper_bound = 1464");
+    assert_valid_apart_from_certs(&cfg, "mtu_discovery = false");
+    assert!(
+        cfg.warnings()
+            .iter()
+            .any(|w| w.contains("mtu_upper_bound") && w.contains("1464")),
+        "{:?}",
+        cfg.warnings()
+    );
+
+    let cfg = parse("[limits]\nmtu_discovery = false\nmtu_upper_bound = 1436");
+    assert!(
+        cfg.warnings()
+            .iter()
+            .any(|w| w.contains("mtu_upper_bound") && w.contains("1436")),
+        "{:?}",
+        cfg.warnings()
+    );
+
+    // An absent key draws no warning: nothing was configured away.
+    let cfg = parse("[limits]\nmtu_discovery = false");
+    assert!(
+        !cfg.warnings().iter().any(|w| w.contains("mtu_upper_bound")),
+        "{:?}",
+        cfg.warnings()
+    );
+}
+
+#[test]
+fn pinning_the_mtu_is_allowed_but_warned_about() {
+    let cfg = parse("[limits]\nmtu_discovery = false\ninitial_mtu = 1350");
+    assert_valid_apart_from_certs(&cfg, "mtu_discovery = false");
+    assert!(
+        cfg.warnings()
+            .iter()
+            .any(|w| w.contains("mtu_discovery") && w.contains("1350")),
+        "{:?}",
+        cfg.warnings()
+    );
+}
+
+/// The open-proxy warning is the single most important thing an operator can
+/// be told at startup, so it is asserted rather than assumed.
+#[test]
+fn an_empty_user_list_warns_about_being_an_open_proxy() {
+    let warnings = parse("").warnings();
+    assert!(
+        warnings.iter().any(|w| w.contains("open proxy")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn configured_users_produce_no_open_proxy_warning() {
+    let warnings = parse(
+        r#"
+            [auth]
+            users = [{ username = "u", password = "p" }]
+            "#,
+    )
+    .warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("open proxy")),
+        "{warnings:?}"
+    );
+}
+
+/// The example's password is startable, published, and warned about.
+#[test]
+fn the_example_placeholder_password_warns() {
+    let warnings = parse(&format!(
+        r#"
+            [auth]
+            users = [
+                {{ username = "u", password = "a long secret nobody published" }},
+                {{ username = "v", password = "{EXAMPLE_PLACEHOLDER_PASSWORD}" }},
+            ]
+            "#
+    ))
+    .warnings();
+
+    let found = warnings
+        .iter()
+        .find(|w| w.contains("placeholder password"))
+        .unwrap_or_else(|| panic!("no placeholder warning in {warnings:?}"));
+    assert!(
+        found.contains("auth.users[1]"),
+        "the warning names the entry that carries it: {found}"
+    );
+    assert!(
+        !found.contains("auth.users[0]"),
+        "and only that one: {found}"
+    );
+    assert!(
+        !found.contains(EXAMPLE_PLACEHOLDER_PASSWORD),
+        "a password is never echoed, not even this one: {found}"
+    );
+}
+
+/// The other half: a table with no placeholder in it draws nothing.
+#[test]
+fn a_replaced_password_draws_no_placeholder_warning() {
+    let warnings = parse(
+        r#"
+            [auth]
+            users = [{ username = "u", password = "a long secret nobody published" }]
+            "#,
+    )
+    .warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("placeholder password")),
+        "{warnings:?}"
+    );
+}
+
+/// A certificate and its private key in a directory of their own, which is
+/// removed with everything in it when this is dropped, however the test
+/// ends.
+struct Minted {
+    dir: std::path::PathBuf,
+    cert: std::path::PathBuf,
+    key: std::path::PathBuf,
+}
+
+impl Drop for Minted {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A certificate for `names`, written to a fresh directory.
+fn minted_certificate(names: &[&str]) -> Minted {
+    let issued = rcgen::generate_simple_self_signed(
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .expect("a self-signed certificate");
+    // Distinct per call, not per instant: two tests minting in the same
+    // microsecond would otherwise share a directory and read each other's
+    // certificate.
+    static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("volto-config-test-{}-{serial}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    std::fs::write(&cert, issued.cert.pem()).expect("write the certificate");
+    std::fs::write(&key, issued.signing_key.serialize_pem()).expect("write the key");
+    Minted { dir, cert, key }
+}
+
+fn parse_with_certificate(cert: &std::path::Path, key: &std::path::Path, body: &str) -> Config {
+    toml::from_str(&format!(
+        r#"
+            [server]
+            listen = "127.0.0.1:4433"
+            cert = {cert:?}
+            key = {key:?}
+            {body}
+            "#,
+        cert = cert.display().to_string(),
+        key = key.display().to_string(),
+    ))
+    .expect("parses")
+}
+
+/// A configuration file every local user can read is warned about, naming
+/// the file, its mode and the fix; a group-readable or private one is not.
+/// The mode is read by `load`, so the file is loaded the way the server
+/// loads it.
+#[cfg(unix)]
+#[test]
+fn a_configuration_file_readable_by_others_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Minted { dir, cert, key } = &minted_certificate(&["proxy.example"]);
+    for (mode, warns) in [(0o644, true), (0o604, true), (0o640, false), (0o600, false)] {
+        let path = dir.join(format!("config-{mode:o}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:4433\"\ncert = {:?}\nkey = {:?}\n\
+                     [auth]\nusers = [{{ username = \"u\", password = \"a long secret\" }}]\n",
+                cert.display().to_string(),
+                key.display().to_string(),
+            ),
+        )
+        .expect("write the configuration");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("set the mode");
+
+        let warnings = Config::load(&path).expect("the file loads").warnings();
+        let about_mode: Vec<_> = warnings.iter().filter(|w| w.contains("chmod")).collect();
+        if warns {
+            assert_eq!(about_mode.len(), 1, "{mode:o}: {warnings:?}");
+            let warning = about_mode[0];
+            assert!(warning.contains(&path.display().to_string()), "{warning}");
+            assert!(warning.contains(&format!("mode 0{mode:o}")), "{warning}");
+            assert!(warning.contains("chmod o-r"), "{warning}");
+            assert!(warning.contains("passwords in clear text"), "{warning}");
+        } else {
+            assert!(about_mode.is_empty(), "{mode:o}: {warnings:?}");
+        }
+    }
+}
+
+/// The gate's one failure mode is silence, so the misconfiguration that
+/// causes it -- a name the certificate cannot vouch for -- is the one
+/// warning that has to be there.
+#[test]
+fn an_expected_name_the_certificate_does_not_cover_is_warned_about() {
+    let Minted { cert, key, .. } = &minted_certificate(&["proxy.example"]);
+    let warnings = parse_with_certificate(
+        cert,
+        key,
+        "[security]\nexpected_sni = [\"proxy.example\", \"porxy.example\"]",
+    )
+    .warnings();
+    let about_names: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains("does not cover"))
+        .collect();
+    assert_eq!(about_names.len(), 1, "{warnings:?}");
+    assert!(
+        about_names[0].contains("\"porxy.example\"") && about_names[0].contains("cert.pem"),
+        "{warnings:?}"
+    );
+}
+
+/// Covered names, in any case and with the root dot the gate also ignores,
+/// draw nothing; and a certificate that is not there is the bind's
+/// complaint, not this one's.
+#[test]
+fn covered_expected_names_draw_no_warning() {
+    let Minted { cert, key, .. } = &minted_certificate(&["proxy.example", "localhost"]);
+    let warnings = parse_with_certificate(
+        cert,
+        key,
+        "[security]\nexpected_sni = [\"PROXY.example.\", \"localhost\"]",
+    )
+    .warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("does not cover")),
+        "{warnings:?}"
+    );
+
+    let warnings = parse("[security]\nexpected_sni = [\"proxy.example\"]").warnings();
+    assert!(
+        !warnings.iter().any(|w| w.contains("does not cover")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn risky_but_legal_settings_are_warned_about() {
+    let cfg = parse(
+        r#"
+            [auth]
+            users = [{ username = "u", password = "p" }]
+
+            [limits]
+            udp_session_timeout = 30
+            connect_timeout = 0
+
+            [security]
+            allow_private_networks = true
+            denied_ports = [25, 53]
+            unanswered_packet_budget = 0
+
+            [log]
+            keylog = true
+            "#,
+    );
+
+    let warnings = cfg.warnings();
+    // One per risky setting, and nothing else.
+    assert_eq!(warnings.len(), 6, "{warnings:?}");
+    for expected in [
+        "udp_session_timeout",
+        "connect_timeout = 0",
+        "allow_private_networks",
+        "denied_ports contains 53",
+        "unanswered_packet_budget",
+        "log.keylog",
+    ] {
+        assert!(
+            warnings.iter().any(|w| w.contains(expected)),
+            "missing a warning about {expected}: {warnings:?}"
+        );
+    }
+}
+
+/// Each port in the table draws its own warning with its own reason, and a
+/// port outside the table draws none of them.
+#[test]
+fn denying_a_port_clients_need_is_warned_about_by_port() {
+    let ntp = parse("[security]\ndenied_ports = [25, 123]").warnings();
+    assert!(
+        ntp.iter()
+            .any(|w| w.contains("denied_ports contains 123") && w.contains("NTP query")),
+        "{ntp:?}"
+    );
+    assert!(
+        !ntp.iter().any(|w| w.contains("denied_ports contains 53")),
+        "{ntp:?}"
+    );
+
+    let dns = parse("[security]\ndenied_ports = [53]").warnings();
+    assert!(
+        dns.iter()
+            .any(|w| w.contains("denied_ports contains 53") && w.contains("DNS query")),
+        "{dns:?}"
+    );
+    assert!(
+        !dns.iter().any(|w| w.contains("denied_ports contains 123")),
+        "{dns:?}"
+    );
+
+    let unrelated = parse("[security]\ndenied_ports = [25, 8080]").warnings();
+    assert!(
+        !unrelated
+            .iter()
+            .any(|w| w.contains("denied_ports contains")),
+        "{unrelated:?}"
+    );
+}
+
+/// RFC 9298 §3.1 recommends two minutes, and a configuration that meets the
+/// recommendation exactly has nothing to be told about: 120 is the first
+/// value that draws no warning, 119 the last that does.
+#[test]
+fn the_udp_session_timeout_warning_stops_at_the_recommended_two_minutes() {
+    let warned = parse("[limits]\nudp_session_timeout = 119").warnings();
+    assert!(
+        warned.iter().any(|w| w.contains("udp_session_timeout")),
+        "{warned:?}"
+    );
+
+    let quiet = parse("[limits]\nudp_session_timeout = 120").warnings();
+    assert!(
+        !quiet.iter().any(|w| w.contains("udp_session_timeout")),
+        "{quiet:?}"
+    );
+}
+
+/// An unlimited retry budget is a warning about guessing configured
+/// credentials, so it belongs to a configuration that has some. With no
+/// users there is nothing to guess and no counter to exhaust, and repeating
+/// it under the open-proxy warning would only dilute that one.
+#[test]
+fn an_unlimited_auth_failure_budget_warns_only_where_there_are_credentials() {
+    let with_users = parse(
+        r#"
+            [auth]
+            users = [{ username = "u", password = "p" }]
+
+            [security]
+            max_auth_failures = 0
+            "#,
+    )
+    .warnings();
+    assert!(
+        with_users.iter().any(|w| w.contains("max_auth_failures")),
+        "{with_users:?}"
+    );
+
+    let without_users = parse("[security]\nmax_auth_failures = 0").warnings();
+    assert!(
+        !without_users
+            .iter()
+            .any(|w| w.contains("max_auth_failures")),
+        "{without_users:?}"
+    );
+}
+
+/// An ALPN list without `h3` is legal and starts a server that refuses
+/// every client offering `h3` alone: TLS ends the handshake with
+/// `no_application_protocol`, which says nothing about why, so without the
+/// warning the only trace is a handshake error at each end. A client that
+/// offers a listed identifier is served, which `tests/it_settings.rs` shows.
+#[test]
+fn an_alpn_list_without_h3_is_allowed_but_warned_about() {
+    let cfg = parse(r#"alpn = ["h3-29"]"#);
+    assert_valid_apart_from_certs(&cfg, "an ALPN list without h3");
+    assert!(
+        cfg.warnings()
+            .iter()
+            .any(|w| w.contains("server.alpn") && w.contains("h3-29")),
+        "{:?}",
+        cfg.warnings()
+    );
+
+    // A list that still offers h3 alongside another identifier is exactly
+    // what the key is for, and draws nothing.
+    let quiet = parse(r#"alpn = ["h3", "h3-29"]"#).warnings();
+    assert!(
+        !quiet.iter().any(|w| w.contains("server.alpn")),
+        "{quiet:?}"
+    );
+
+    let default = parse("").warnings();
+    assert!(
+        !default.iter().any(|w| w.contains("server.alpn")),
+        "the default list must draw no warning: {default:?}"
+    );
+}
