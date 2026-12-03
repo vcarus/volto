@@ -38,8 +38,8 @@ use flow::{Outcome, Reply};
 use table::{Delivery, Table};
 
 /// How long a flow may carry nothing in either direction before it ends, and
-/// how long a refused target stays refused: the server's default
-/// `limits.udp_session_timeout`.
+/// how long a target the server answered 4xx stays refused: the server's
+/// default `limits.udp_session_timeout`.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(crate::config::DEFAULT_UDP_SESSION_TIMEOUT);
 
 /// The payloads each queue of an association holds: the queue into each
@@ -165,7 +165,8 @@ struct Dropped {
     malformed: u64,
     /// For a flow whose queue was full.
     full: u64,
-    /// For a target the server refused.
+    /// For a target the server refused, or whose request failed a moment
+    /// ago.
     refused: u64,
     /// From the server, when the write to the SOCKS5 client failed.
     unsent: u64,
@@ -196,8 +197,7 @@ impl Association {
                 Some(reply) = returned.recv() => self.give(reply).await,
                 Some(ended) = self.flows.join_next(), if !self.flows.is_empty() => {
                     if let Ok((target, id, outcome)) = ended {
-                        let refused = outcome == Outcome::Refused;
-                        self.table.ended(&target, id, refused, Instant::now());
+                        self.table.ended(&target, id, outcome, Instant::now());
                     }
                 }
                 () = sleep_until(expiry) => {

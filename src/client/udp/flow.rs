@@ -119,12 +119,37 @@ pub(super) struct Reply {
 /// How a flow ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// The target cannot be named in a request, or the server answered with
-    /// a response that opens no tunnel.
+    /// The target cannot be named in a request, or the server answered 4xx.
+    /// Asking again would get the same answer.
     Refused,
-    /// Anything else: the association ended the flow, the request or the
-    /// connection ended, or no request could be sent.
+    /// No tunnel opened, for a reason that may pass: a response other than
+    /// 2xx or 4xx, a 2xx that cannot start the Capsule Protocol, or no
+    /// response at all, as when no connection could be opened or the request
+    /// could not be sent.
+    Failed,
+    /// Anything else: the association ended the flow, or the tunnel was open
+    /// and then ended.
     Ended,
+}
+
+/// The outcome of a request that ended without a response: [`Outcome::Failed`]
+/// while no tunnel has opened, and [`Outcome::Ended`] after.
+fn cut_off(tunnel: &Option<Reader>) -> Outcome {
+    if tunnel.is_some() {
+        Outcome::Ended
+    } else {
+        Outcome::Failed
+    }
+}
+
+/// The outcome of a response that opens no tunnel: [`Outcome::Refused`] for a
+/// 4xx, and [`Outcome::Failed`] for any other status.
+fn refusal(status: &Status) -> Outcome {
+    if status.as_str().starts_with('4') {
+        Outcome::Refused
+    } else {
+        Outcome::Failed
+    }
 }
 
 /// Carries the payloads `queue` gives for `target`, and sends what the
@@ -145,7 +170,7 @@ pub(super) async fn run(
     // Held to the end: the last flow or tunnel on a connection that received
     // GOAWAY closes it.
     let Some(connection) = link.connection().await else {
-        return Outcome::Ended;
+        return Outcome::Failed;
     };
     //= https://www.rfc-editor.org/rfc/rfc9298#section-3.4
     //# *  The :method pseudo-header field SHALL be "CONNECT".
@@ -171,7 +196,7 @@ pub(super) async fn run(
         Ok(request) => request,
         Err(error) => {
             debug!(%target, %error, "a CONNECT-UDP request could not be sent");
-            return Outcome::Ended;
+            return Outcome::Failed;
         }
     };
     let mut flow = Flow {
@@ -196,7 +221,7 @@ pub(super) async fn run(
                 //# A client MAY optimistically start sending UDP packets in HTTP
                 //# Datagrams before receiving the response to its UDP proxying request.
                 if !outbound.send(&payload) && !flow.send_capsule(&payload).await {
-                    return Outcome::Ended;
+                    return cut_off(&tunnel);
                 }
             }
             answered = &mut response, if tunnel.is_none() => match answered {
@@ -211,13 +236,13 @@ pub(super) async fn run(
                                 reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
                             }
                             flow.writer.reset(Code::H3_REQUEST_CANCELLED);
-                            return Outcome::Refused;
+                            return refusal(&answered.status);
                         }
                     }
                 }
                 Err(_) => {
                     flow.writer.reset(Code::H3_REQUEST_CANCELLED);
-                    return Outcome::Ended;
+                    return Outcome::Failed;
                 }
             },
             Some(payload) = inbound.recv() => {
@@ -406,6 +431,20 @@ mod tests {
             response("201", &[("proxy-status", "volto")]),
         ] {
             assert!(opens_tunnel(&status, &fields), "{status} {fields:?}");
+        }
+    }
+
+    /// A 4xx will not change, so it is a refusal. Every other status that
+    /// opens no tunnel may pass, so it is a failure.
+    #[test]
+    fn only_a_4xx_is_a_refusal() {
+        for status in ["400", "403", "407"] {
+            let (status, _) = response(status, &[]);
+            assert_eq!(refusal(&status), Outcome::Refused, "{status}");
+        }
+        for status in ["200", "204", "302", "500", "502", "503", "504"] {
+            let (status, _) = response(status, &[]);
+            assert_eq!(refusal(&status), Outcome::Failed, "{status}");
         }
     }
 

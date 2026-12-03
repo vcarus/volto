@@ -6,12 +6,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::Instant;
 
 use super::FLOW_TIMEOUT;
+use super::flow::Outcome;
 use crate::client::socks5::Address;
 
 /// The most flows one association keeps at once.
@@ -23,6 +25,17 @@ use crate::client::socks5::Address;
 /// more targets than most programs use at once: a resolver, a game server or
 /// a QUIC server is one each.
 const MAX_FLOWS: usize = 256;
+
+/// How long a target stays refused after a failure that may pass: a status
+/// other than 2xx or 4xx, such as the 502, 503 or 504 a server sends for a
+/// resolver that timed out or a network it cannot reach, or a request that
+/// got no response.
+///
+/// Our choice. Datagrams to such a target then open at most one request every
+/// 5 s, where without a wait each datagram would open one. A failure that has
+/// passed costs at most 5 s more, which is within the time a resolver waits
+/// before it repeats a query.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// The flows of one association.
 #[derive(Default)]
@@ -40,8 +53,26 @@ struct Entry {
     /// When a payload last crossed the flow in either direction, or when the
     /// target was refused.
     used: Instant,
-    /// The flow's queue, or `None` once the server refused the target.
-    queue: Option<mpsc::Sender<Bytes>>,
+    state: State,
+}
+
+/// Whether a target has a flow, or is refused.
+enum State {
+    /// The flow's queue.
+    Open(mpsc::Sender<Bytes>),
+    /// The server refused the target, or the request failed. Payloads are
+    /// dropped until the time given.
+    Refused(Instant),
+}
+
+impl Entry {
+    /// When the entry leaves the table, unless it is used before.
+    fn expiry(&self) -> Instant {
+        match self.state {
+            State::Open(_) => self.used + FLOW_TIMEOUT,
+            State::Refused(until) => until,
+        }
+    }
 }
 
 /// What [`Table::deliver`] did with a payload.
@@ -66,7 +97,7 @@ impl Table {
         let Some(entry) = self.entries.get_mut(target) else {
             return Delivery::NoFlow(payload);
         };
-        let Some(queue) = &entry.queue else {
+        let State::Open(queue) = &entry.state else {
             return Delivery::Refused;
         };
         match queue.try_send(payload) {
@@ -107,7 +138,7 @@ impl Table {
             Entry {
                 id,
                 used: now,
-                queue: Some(queue),
+                state: State::Open(queue),
             },
         );
         id
@@ -120,34 +151,37 @@ impl Table {
         }
     }
 
-    /// Records the end of flow `id` to `target`: refused by the server, or
-    /// ended in any other way.
+    /// Records the end of flow `id` to `target`, which ended with `outcome`.
     ///
-    /// A refused target stays in the table until [`FLOW_TIMEOUT`] has passed,
-    /// so it is not asked again for every payload. A flow that has already
+    /// A target refused with [`Outcome::Refused`] stays in the table for
+    /// [`FLOW_TIMEOUT`], and one that ended with [`Outcome::Failed`] for
+    /// [`RETRY_AFTER`], so it is not asked again for every payload. After
+    /// [`Outcome::Ended`] the entry leaves at once. A flow that has already
     /// left the table, or been followed by another, changes nothing.
-    pub(super) fn ended(&mut self, target: &Address, id: u64, refused: bool, now: Instant) {
+    pub(super) fn ended(&mut self, target: &Address, id: u64, outcome: Outcome, now: Instant) {
         let Some(entry) = self.entries.get_mut(target).filter(|entry| entry.id == id) else {
             return;
         };
-        if refused {
-            entry.queue = None;
-            entry.used = now;
-        } else {
-            self.entries.remove(target);
-        }
+        let hold = match outcome {
+            Outcome::Refused => FLOW_TIMEOUT,
+            Outcome::Failed => RETRY_AFTER,
+            Outcome::Ended => {
+                self.entries.remove(target);
+                return;
+            }
+        };
+        entry.state = State::Refused(now + hold);
+        entry.used = now;
     }
 
     /// When the next entry is due to leave the table, if there is one.
     pub(super) fn next_expiry(&self) -> Option<Instant> {
-        let oldest = self.entries.values().map(|entry| entry.used).min()?;
-        Some(oldest + FLOW_TIMEOUT)
+        self.entries.values().map(Entry::expiry).min()
     }
 
-    /// Takes out every entry unused for [`FLOW_TIMEOUT`], which ends its flow.
+    /// Takes out every entry whose time has passed, which ends its flow.
     pub(super) fn expire(&mut self, now: Instant) {
-        self.entries
-            .retain(|_, entry| now.saturating_duration_since(entry.used) < FLOW_TIMEOUT);
+        self.entries.retain(|_, entry| now < entry.expiry());
     }
 }
 
@@ -215,13 +249,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_target_stays_refused_until_the_timeout() {
+    async fn a_4xx_refusal_stays_until_the_timeout() {
         let start = Instant::now();
         let mut table = Table::default();
         let (id, _flow) = open(&mut table, 1, start);
 
         let refused_at = start + Duration::from_secs(5);
-        table.ended(&target(1), id, true, refused_at);
+        table.ended(&target(1), id, Outcome::Refused, refused_at);
         assert!(matches!(
             table.deliver(&target(1), Bytes::new(), refused_at + FLOW_TIMEOUT / 2),
             Delivery::Refused
@@ -236,6 +270,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failure_that_may_pass_is_held_for_a_short_time() {
+        let start = Instant::now();
+        let mut table = Table::default();
+        let (id, _flow) = open(&mut table, 1, start);
+
+        let failed_at = start + Duration::from_secs(5);
+        table.ended(&target(1), id, Outcome::Failed, failed_at);
+        assert!(matches!(
+            table.deliver(&target(1), Bytes::new(), failed_at + RETRY_AFTER / 2),
+            Delivery::Refused
+        ));
+        assert_eq!(table.next_expiry(), Some(failed_at + RETRY_AFTER));
+
+        table.expire(failed_at + RETRY_AFTER);
+        assert!(matches!(
+            table.deliver(&target(1), Bytes::new(), failed_at + RETRY_AFTER),
+            Delivery::NoFlow(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_flow_that_ended_after_its_tunnel_leaves_at_once() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        let (id, _flow) = open(&mut table, 1, now);
+
+        table.ended(&target(1), id, Outcome::Ended, now);
+        assert!(matches!(
+            table.deliver(&target(1), Bytes::new(), now),
+            Delivery::NoFlow(_)
+        ));
+        assert_eq!(table.next_expiry(), None);
+    }
+
+    #[tokio::test]
     async fn the_end_of_an_earlier_flow_leaves_the_next_one_alone() {
         let now = Instant::now();
         let mut table = Table::default();
@@ -244,7 +313,7 @@ mod tests {
         let _ = table.deliver(&target(1), Bytes::new(), now);
         let (_, mut second) = open(&mut table, 1, now);
 
-        table.ended(&target(1), first, false, now);
+        table.ended(&target(1), first, Outcome::Ended, now);
         assert!(matches!(
             table.deliver(&target(1), Bytes::new(), now),
             Delivery::Queued
