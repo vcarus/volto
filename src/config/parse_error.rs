@@ -15,7 +15,7 @@ use anyhow::anyhow;
 ///
 /// The file, line and column are still named. See [`redact_quoted`] for the
 /// part of the message that would otherwise copy the value.
-pub(super) fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> anyhow::Error {
+pub(crate) fn parse_error(path: &Path, text: &str, error: &toml::de::Error) -> anyhow::Error {
     let message = redact_quoted(error.message());
 
     // No span, or a span this text cannot place: the message is worth having

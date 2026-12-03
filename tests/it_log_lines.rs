@@ -552,6 +552,26 @@ const ACCOUNTED: &[Accounted] = &[
                  configuration already ran every call that could fail here, so \
                  what is left is an allocation failure inside AWS-LC.",
     },
+    Accounted {
+        id: "rz70dow1",
+        file: "client/link.rs",
+        message: "connected to the server",
+        bound: Bound::PerConnection,
+        reason: "The client's line for a connection it opened, once per handshake \
+                 that completed. A new connection is opened only when the last \
+                 one ended or received GOAWAY.",
+    },
+    Accounted {
+        id: "sb751up7",
+        file: "client/link.rs",
+        message: "cannot connect to the server; further failures are logged only when \
+                  the reason changes or after a connection succeeds",
+        bound: Bound::PerConnection,
+        reason: "At most one per failed attempt, and attempts are at least 0.5 s \
+                 apart, doubling to 10 s. A failure with the reason already logged \
+                 is not logged again, so a server that stays unreachable writes \
+                 one line.",
+    },
 ];
 
 /// The macros a production log line is written with, named up to the `!`.

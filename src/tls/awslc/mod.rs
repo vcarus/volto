@@ -73,6 +73,7 @@ use crate::quicapi::crypto::{
 use crate::quicapi::{ConnectionId, TransportErrorCode};
 
 pub use client::{ClientSettings, client_config};
+pub(crate) use ech::base64;
 pub use ech::{EchKey, EchKeySet};
 use ffi::{Ssl, SslCtx};
 pub(crate) use keys::ClientInitialKeys;

@@ -39,6 +39,8 @@
 //! * [`logfmt`]: how a log field spells a value, and the bounds, escaping and
 //!   sampling applied to what a peer can put in a log line.
 //! * [`tunnel`]: request routing, the per-connection context and the tunnels.
+//! * [`client`]: `bauta`, the client: a SOCKS5 listener whose connections are
+//!   carried as CONNECT tunnels to a server.
 //!
 //! # Security status
 //!
@@ -73,6 +75,7 @@
 pub mod alloc;
 pub mod auth;
 pub mod capsule;
+pub mod client;
 pub mod config;
 pub mod congestion;
 pub mod conn;

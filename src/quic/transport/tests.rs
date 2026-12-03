@@ -98,6 +98,30 @@ fn a_loss_is_declared_by_age_alone() {
     );
 }
 
+/// A client's transport differs from the server's in the values its doc names,
+/// and keeps the server's loss thresholds and send window.
+#[test]
+fn a_client_takes_the_server_transport_with_its_own_windows_and_timers() {
+    let rendered = format!(
+        "{:?}",
+        client_transport_config().expect("the client transport")
+    );
+
+    for expected in [
+        "max_concurrent_bidi_streams: 0,",
+        &format!("max_concurrent_uni_streams: {MAX_PEER_UNI_STREAMS},"),
+        ", receive_window: 67108864,",
+        "stream_receive_window: 16777216,",
+        "max_idle_timeout: Some(30000)",
+        "keep_alive_interval: Some(10s)",
+        &format!("send_window: {SEND_WINDOW},"),
+        &format!("packet_threshold: {},", u32::MAX),
+        "time_threshold: 1.25,",
+    ] {
+        assert!(rendered.contains(expected), "{expected} in {rendered}");
+    }
+}
+
 /// quinn's own defaults still agree with what this module says about them.
 ///
 /// Both values reaching the wire are set explicitly, so this guards

@@ -367,7 +367,7 @@ const OWN_TARGET: &str = "volto";
 /// server installs. Filter syntax is handed to `EnvFilter` first, then the
 /// normalised value is held to [`filter_refusal`], the rule `RUST_LOG` is held
 /// to as well.
-fn validate_log_level(level: &str) -> Result<()> {
+pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     let level = normalise_filter(level);
     if level.contains([',', '=', '[']) {
         tracing_subscriber::EnvFilter::try_new(&level)

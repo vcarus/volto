@@ -76,6 +76,12 @@ impl ClientConnection {
         self.handle.shared.peer_settings(self.settings_wait_until)
     }
 
+    /// Whether a new request may be sent: the connection is open, and the
+    /// server has sent no GOAWAY.
+    pub fn takes_requests(&self) -> bool {
+        self.handle.quic.close_reason().is_none() && self.handle.shared.goaway_received().is_none()
+    }
+
     /// A receiver of the identifier of the server's last GOAWAY.
     pub fn goaway(&self) -> watch::Receiver<Option<u64>> {
         self.handle.shared.goaway()

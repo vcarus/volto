@@ -1122,7 +1122,7 @@ async fn target_to_client(
 /// `reserve` made with bytes already in `buf` asks for more than one block:
 /// a block quinn has released would then be doubled rather than reused, and a
 /// fresh one would be allocated a few bytes over 64 KiB.
-fn ensure_window(buf: &mut BytesMut) {
+pub(crate) fn ensure_window(buf: &mut BytesMut) {
     debug_assert!(buf.is_empty(), "the window is reserved before the room");
     if buf.capacity() < RELAY_BUF_SIZE {
         buf.reserve(RELAY_BLOCK_SIZE);

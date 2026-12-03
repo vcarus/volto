@@ -330,7 +330,7 @@ fn basic_token(value: &str) -> Result<&str, Denied> {
 /// The output is a user-id and a password, right or wrong, so it is cleared
 /// when dropped, on the early returns as well. It is allocated once at its
 /// final size, so no reallocation leaves an uncleared copy behind.
-fn decode_base64(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn decode_base64(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;
     }

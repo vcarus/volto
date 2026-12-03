@@ -109,6 +109,71 @@ pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quicapi
     Ok(transport)
 }
 
+/// The QUIC transport parameters of a client (D139).
+///
+/// The server's defaults are the base, so the controller, the loss thresholds,
+/// the MTU settings and the send window of the upload direction are the
+/// server's own. These differ:
+///
+/// * the server may open no bidirectional stream, because HTTP/3 gives it
+///   none (RFC 9114 §6.1);
+/// * the two receive windows, which set the download ceiling; see
+///   [`CLIENT_STREAM_RECEIVE_WINDOW`];
+/// * the idle timeout and the keep-alive; see [`CLIENT_IDLE_TIMEOUT`] and
+///   [`CLIENT_KEEP_ALIVE_INTERVAL`].
+///
+/// The unidirectional allowance stays [`MAX_PEER_UNI_STREAMS`], which covers
+/// the three streams a server opens.
+pub(super) fn client_transport_config() -> Result<quicapi::TransportConfig> {
+    let mut transport = transport_config(&crate::config::Limits::default())?;
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
+    transport.receive_window(CLIENT_CONNECTION_RECEIVE_WINDOW);
+    transport.stream_receive_window(CLIENT_STREAM_RECEIVE_WINDOW);
+    transport.max_idle_timeout(Some(
+        IdleTimeout::try_from(CLIENT_IDLE_TIMEOUT).context("the client idle timeout")?,
+    ));
+    transport.keep_alive_interval(Some(CLIENT_KEEP_ALIVE_INTERVAL));
+    Ok(transport)
+}
+
+/// The per-stream receive window of a client, in bytes: the download ceiling
+/// of one tunnel.
+///
+/// quinn does not grow a window by itself, so one tunnel receives at most one
+/// window per round trip. The window therefore has to cover the bytes in flight
+/// on the fastest line. At 200 Mbit/s and a round trip of 110 ms, one round
+/// trip holds 2.75 MB. The server's controller may hold twice that in flight,
+/// 5.5 MB. 16 MiB is about three times that.
+const CLIENT_STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
+
+/// The connection receive window of a client, in bytes.
+///
+/// Four tunnels at their full [`CLIENT_STREAM_RECEIVE_WINDOW`]. The client is
+/// the only user of its connection, so this bounds what one server can make
+/// the client hold, and nothing else.
+const CLIENT_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(64 * 1024 * 1024);
+
+/// How often a client sends a keep-alive.
+///
+/// Half the server's default of 20 s. A client behind a NAT or a relay made
+/// the UDP mapping, and its own keep-alive is what refreshes it. Three
+/// intervals fit in [`CLIENT_IDLE_TIMEOUT`], so the interval is below half the
+/// idle timeout, as the server's pairing is: one lost keep-alive does not end
+/// the connection.
+const CLIENT_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The idle timeout a client advertises, and the bound of its HTTP/3 waits.
+///
+/// The value Surge advertises; the server's default is 60 s, and the shorter
+/// of the two is the one in force (RFC 9000 §10.1). Three keep-alives fit in
+/// it.
+pub(crate) const CLIENT_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const _: () = assert!(
+    CLIENT_STREAM_RECEIVE_WINDOW.into_inner() <= CLIENT_CONNECTION_RECEIVE_WINDOW.into_inner()
+);
+const _: () = assert!(CLIENT_KEEP_ALIVE_INTERVAL.as_secs() * 2 < CLIENT_IDLE_TIMEOUT.as_secs());
+
 /// The bidirectional stream allowance a connection is accepted with.
 ///
 /// A `min` rather than a flat constant, so that an operator who configures fewer

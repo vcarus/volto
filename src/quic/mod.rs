@@ -26,12 +26,12 @@ use crate::{conn, h3api, tunnel};
 
 pub use reload::ReloadHandle;
 pub use socket::FD_HEADROOM;
-pub(crate) use transport::admit_configured_streams;
 pub use transport::{
     AuthGate, BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
     INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, MarkOutcome, SEND_WINDOW,
     STREAM_RECEIVE_WINDOW,
 };
+pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams};
 
 use reload::{ConfigSwap, Live, LiveSlot, server_config};
 use roster::Roster;
@@ -771,6 +771,36 @@ impl Server {
         let _ =
             tokio::time::timeout(shutdown::CLOSE_FLUSH_TIMEOUT, self.endpoint.wait_idle()).await;
     }
+}
+
+/// A QUIC client endpoint for a server at `server`, with the client's
+/// transport parameters and `tls`.
+///
+/// The socket is bound to the wildcard address of `server`'s family and asks
+/// for the buffer sizes the server's socket asks for (D56). It has no SNI gate,
+/// which is the server's. The endpoint configuration is quinn's default: the
+/// reason the server's differs is the server's (`cid`).
+pub(crate) fn client_endpoint(
+    server: SocketAddr,
+    mut tls: quicapi::ClientConfig,
+) -> Result<quicapi::Endpoint> {
+    let wildcard: std::net::IpAddr = if server.is_ipv4() {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        std::net::Ipv6Addr::UNSPECIFIED.into()
+    };
+    let socket = std::net::UdpSocket::bind((wildcard, 0))
+        .context("failed to bind the client's UDP socket")?;
+    SocketBuffers::request(&socket, &crate::config::Limits::default());
+
+    let runtime = quicapi::default_runtime()
+        .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
+    let mut endpoint =
+        quicapi::Endpoint::new(quicapi::EndpointConfig::default(), None, socket, runtime)
+            .context("failed to build the client's QUIC endpoint")?;
+    tls.transport_config(Arc::new(transport::client_transport_config()?));
+    endpoint.set_default_client_config(tls);
+    Ok(endpoint)
 }
 
 /// Completes one connection's QUIC handshake within `deadline`, and says so

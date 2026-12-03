@@ -29,9 +29,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use parse_error::parse_error;
+pub(crate) use parse_error::parse_error;
+pub(crate) use validate::validate_log_level;
 pub use validate::{FilterRefusal, filter_refusal, normalise_filter};
 pub use warnings::copy_hidden_warnings;
+pub(crate) use warnings::readable_by_others;
 
 /// ALPN protocol identifiers advertised when the config does not say otherwise.
 ///

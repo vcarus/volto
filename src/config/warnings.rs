@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::{Config, EXAMPLE_PLACEHOLDER_PASSWORD};
 
 /// Ports that `security.denied_ports` may hold but that clients depend on.
@@ -82,16 +84,9 @@ impl Config {
         // file readable by others is usually a copy made under a permissive
         // umask. `file_mode` is set by `load`, on Unix only.
         if let Some((path, mode)) = &self.file_mode
-            && mode & 0o004 != 0
+            && let Some(warning) = readable_by_others(path, *mode, "the [auth] passwords")
         {
-            warnings.push(format!(
-                "the configuration file {} has mode {:04o}, so every user on this host can \
-                 read it, and it holds the [auth] passwords in clear text. Run chmod o-r {} \
-                 to keep it to its owner and group.",
-                path.display(),
-                mode & 0o7777,
-                path.display()
-            ));
+            warnings.push(warning);
         }
     }
 
@@ -300,6 +295,24 @@ fn hidden_warnings_report(warnings: &[String], journal: bool) -> String {
         .iter()
         .map(|warning| format!("{prefix}warning: {warning}\n"))
         .collect()
+}
+
+/// The warning for a configuration file at `path` with permission bits `mode`
+/// that every user on the host can read, or `None` when others cannot read it.
+///
+/// `secrets` names what the file holds in clear text. The server's file and
+/// the client's file are judged by this one rule.
+pub(crate) fn readable_by_others(path: &Path, mode: u32, secrets: &str) -> Option<String> {
+    (mode & 0o004 != 0).then(|| {
+        format!(
+            "the configuration file {} has mode {:04o}, so every user on this host can read \
+             it, and it holds {secrets} in clear text. Run chmod o-r {} to keep it to its \
+             owner and group.",
+            path.display(),
+            mode & 0o7777,
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]
