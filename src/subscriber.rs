@@ -5,6 +5,7 @@
 
 use std::ffi::OsStr;
 use std::fmt;
+use std::io::IsTerminal as _;
 
 use crate::config::FilterRefusal;
 use crate::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
@@ -30,7 +31,8 @@ use tracing_subscriber::registry::LookupSpan;
 /// exists, so startup fails the way a refused configuration does.
 ///
 /// Under systemd each line additionally carries a syslog priority prefix; see
-/// `JournalPriority`. In a terminal the output is unchanged.
+/// `JournalPriority`. Off the journal, colour is used only on a terminal; see
+/// `use_colour`.
 ///
 /// The filter is installed so that it can be replaced, and the means to
 /// replace it is returned for the server's `SIGHUP` handler, which applies a
@@ -67,7 +69,12 @@ pub fn init_tracing(level: &str) -> Result<LogFilter> {
         builder.init();
         Box::new(move |filter| handle.reload(filter))
     } else {
-        let builder = builder.with_filter_reloading();
+        // The builder writes to stdout, so that is the stream asked.
+        let ansi = use_colour(
+            std::io::stdout().is_terminal(),
+            std::env::var_os("NO_COLOR").as_deref(),
+        );
+        let builder = builder.with_ansi(ansi).with_filter_reloading();
         let handle = builder.reload_handle();
         builder.init();
         Box::new(move |filter| handle.reload(filter))
@@ -297,6 +304,16 @@ fn filter_source(rust_log: Option<&OsStr>) -> FilterSource {
         (Some(FilterRefusal::Silences(reason)), Ok(_)) => FilterSource::Refused(reason),
         (None, Ok(_)) => FilterSource::RustLog(text),
     }
+}
+
+/// Whether the format off the journal is written with colour: only when stdout
+/// is a terminal and `NO_COLOR` is unset or empty.
+///
+/// tracing-subscriber's default consults `NO_COLOR` alone, so without the
+/// first condition colour escapes reach a file, such as the one Surge sends an
+/// `external` process's output to.
+fn use_colour(stdout_is_terminal: bool, no_color: Option<&OsStr>) -> bool {
+    stdout_is_terminal && no_color.is_none_or(OsStr::is_empty)
 }
 
 /// Wraps an event formatter so each line starts with its syslog priority.

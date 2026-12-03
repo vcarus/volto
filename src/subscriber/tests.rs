@@ -427,3 +427,16 @@ fn without_the_wrapper_no_prefix_is_written() {
     }
     assert!(logged.contains("a warning"), "log was:\n{logged}");
 }
+
+/// Colour is used only on a terminal, and only while `NO_COLOR` is unset or
+/// empty. Surge sends an `external` process's output to a file, where the
+/// escapes are noise.
+#[test]
+fn colour_needs_a_terminal_and_no_no_color() {
+    assert!(use_colour(true, None));
+    assert!(use_colour(true, Some(OsStr::new(""))));
+    assert!(!use_colour(true, Some(OsStr::new("1"))));
+    assert!(!use_colour(false, None));
+    assert!(!use_colour(false, Some(OsStr::new(""))));
+    assert!(!use_colour(false, Some(OsStr::new("1"))));
+}
