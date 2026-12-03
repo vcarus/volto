@@ -45,6 +45,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use crate::quicapi;
 use crate::varint::{TypeLength, len_u64, peek_varint, put_varint, take_from};
 
+use super::connection::Role;
 use super::error::{Code, StreamError, Violation};
 use super::settings::{Settings, parse_settings};
 use super::{HEADERS_BUFFER_BUDGET, MAX_FIELD_SECTION_SIZE};
@@ -660,7 +661,7 @@ impl FrameDecoder {
                     // and this decoder holds nothing between frames.
                     let payload = std::mem::take(payload).freeze();
                     self.state = State::Header;
-                    let frame = parse(kind, payload)?;
+                    let frame = parse(self.stream, kind, payload)?;
                     self.settings_seen |= matches!(frame, Frame::Settings(_));
                     return Ok(Some(Item::Frame(frame)));
                 }
@@ -1021,14 +1022,25 @@ fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Viola
     }
 }
 
-/// Parses a buffered frame payload.
+/// Parses a buffered frame payload read on `stream`.
 ///
 /// Exhaustive over [`BufferedKind`] and so total: only `begin` can put a frame
 /// in [`State::Buffering`], and it can only put one of these there.
-fn parse(kind: BufferedKind, payload: Bytes) -> Result<Frame, Violation> {
+///
+/// SETTINGS is parsed as the client half's if `stream` is
+/// [`StreamKind::ClientControl`], and as the server's otherwise. `begin`
+/// refuses SETTINGS on every stream that is not a control stream.
+fn parse(stream: StreamKind, kind: BufferedKind, payload: Bytes) -> Result<Frame, Violation> {
     match kind {
         BufferedKind::Headers => Ok(Frame::Headers(payload)),
-        BufferedKind::Settings => parse_settings(&payload).map(Frame::Settings),
+        BufferedKind::Settings => {
+            let role = if stream == StreamKind::ClientControl {
+                Role::Client
+            } else {
+                Role::Server
+            };
+            parse_settings(role, &payload).map(Frame::Settings)
+        }
         BufferedKind::Goaway => single_varint(kind.frame_type(), &payload).map(Frame::Goaway),
         BufferedKind::CancelPush => {
             single_varint(kind.frame_type(), &payload).map(Frame::CancelPush)

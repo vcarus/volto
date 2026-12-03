@@ -255,9 +255,10 @@ impl Control {
     fn accept(&mut self, item: Item, seen: bool, shared: &Shared) -> Result<(), Violation> {
         match (item, seen) {
             (Item::Frame(Frame::Settings(settings)), false) => {
-                match shared.role {
-                    Role::Server => server_connect_protocol(settings.connect_protocol),
-                    Role::Client => client_connect_protocol(settings.connect_protocol)?,
+                // At a server the parser has already logged a value other
+                // than 0 or 1 (`super::settings::parse_settings`).
+                if shared.role == Role::Client {
+                    client_connect_protocol(settings.connect_protocol)?;
                 }
                 if settings.connect_protocol == 1 {
                     shared.connect_protocol_arrived();
@@ -374,30 +375,6 @@ impl Control {
             (_, false) => Err(missing_settings()),
             (_, true) => Err(unexpected("a frame the control stream does not carry")),
         }
-    }
-}
-
-/// What a server does with the value of `SETTINGS_ENABLE_CONNECT_PROTOCOL` a
-/// client sent: nothing, and a debug line for a value outside 0 and 1.
-///
-/// RFC 9220 §3 gives this setting the semantics it has in HTTP/2, where RFC
-/// 8441 §3 constrains the value ("The value of the parameter MUST be 0 or 1")
-/// but says of the direction a server receives it in:
-///
-//= https://www.rfc-editor.org/rfc/rfc8441#section-3
-//# Receipt of this parameter by a server does not have any impact.
-///
-/// So the setting has no meaning at a server, whatever its value. Nothing in
-/// RFC 9114 §7.2.4 makes a malformed *value* of an otherwise ignored setting a
-/// connection error, and closing on one would drop tunnels over a field this
-/// server does not read. It is logged and ignored.
-fn server_connect_protocol(value: u64) {
-    if value > 1 {
-        debug!(
-            value,
-            "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL with a value other \
-             than 0 or 1, which has no meaning at a server"
-        );
     }
 }
 

@@ -65,14 +65,15 @@ pub struct Settings {
     /// the setting was absent.
     ///
     /// Kept as the raw value because the two halves judge it differently. A
-    /// server ignores it, and a client refuses a value other than 0 or 1. The
-    /// reader of the control stream applies the rule of its role
-    /// (`super::control`).
+    /// server ignores it, and `parse_settings` logs it when it is neither 0
+    /// nor 1. A client refuses such a value, in the reader of the control
+    /// stream (`super::control`).
     pub connect_protocol: u64,
 }
 
-/// Parses a SETTINGS payload (RFC 9114 §7.2.4).
-pub(super) fn parse_settings(mut payload: &[u8]) -> Result<Settings, Violation> {
+/// Parses a SETTINGS payload (RFC 9114 §7.2.4) that an endpoint of `role`
+/// received.
+pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings, Violation> {
     let mut settings = Settings::default();
 
     // A set rather than a list: the payload is bounded only by
@@ -113,9 +114,32 @@ pub(super) fn parse_settings(mut payload: &[u8]) -> Result<Settings, Violation> 
             //# connection with error H3_SETTINGS_ERROR.
             SETTING_H3_DATAGRAM => settings.datagrams = boolean(identifier, value)?,
 
-            // Recorded as it arrived. What a value other than 0 or 1 means
-            // depends on which end reads it, so `super::control` judges it.
-            SETTING_ENABLE_CONNECT_PROTOCOL => settings.connect_protocol = value,
+            // Recorded as it arrived, for the client half, which refuses a
+            // value other than 0 or 1 (`super::control`).
+            //
+            // At a server, RFC 9220 §3 gives this setting the semantics it
+            // has in HTTP/2, where RFC 8441 §3 constrains the value ("The
+            // value of the parameter MUST be 0 or 1") but says of the
+            // direction a server receives it in:
+            //
+            //= https://www.rfc-editor.org/rfc/rfc8441#section-3
+            //# Receipt of this parameter by a server does not have any impact.
+            //
+            // So the setting has no meaning at a server, whatever its value.
+            // Nothing in RFC 9114 §7.2.4 makes a malformed *value* of an
+            // otherwise ignored setting a connection error, and closing on
+            // one would drop tunnels over a field the server does not read.
+            // It is logged and ignored.
+            SETTING_ENABLE_CONNECT_PROTOCOL => {
+                if role == Role::Server && value > 1 {
+                    tracing::debug!(
+                        value,
+                        "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL with a value other \
+                         than 0 or 1, which has no meaning at a server"
+                    );
+                }
+                settings.connect_protocol = value;
+            }
 
             // Everything else is ignored: RFC 9114 §7.2.4 for an identifier
             // this endpoint does not understand, §7.2.4.1 for a reserved one.
@@ -275,33 +299,32 @@ mod tests {
     /// and duplicate rules included.
     #[test]
     fn our_own_settings_parse() {
-        let parsed = parse_settings(&settings_payload(Role::Server)).expect("parses");
+        let parsed = parse_settings(Role::Server, &settings_payload(Role::Server)).expect("parses");
         assert!(parsed.datagrams);
     }
 
     #[test]
     fn a_peer_that_enables_datagrams_is_recognised() {
         assert!(
-            parse_settings(&settings(&[(SETTING_H3_DATAGRAM, 1)]))
+            parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 1)]))
                 .expect("parses")
                 .datagrams
         );
         assert!(
-            !parse_settings(&settings(&[(SETTING_H3_DATAGRAM, 0)]))
+            !parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 0)]))
                 .expect("parses")
                 .datagrams
         );
         // Absent means absent: RFC 9297 §2.1.1 defaults it to off.
-        assert!(!parse_settings(&[]).expect("parses").datagrams);
+        assert!(!parse_settings(Role::Server, &[]).expect("parses").datagrams);
     }
 
     #[test]
     fn unknown_and_grease_settings_are_ignored() {
-        let parsed = parse_settings(&settings(&[
-            (0x1f * 3 + 0x21, 0),
-            (0x4242, 99),
-            (SETTING_H3_DATAGRAM, 1),
-        ]))
+        let parsed = parse_settings(
+            Role::Server,
+            &settings(&[(0x1f * 3 + 0x21, 0), (0x4242, 99), (SETTING_H3_DATAGRAM, 1)]),
+        )
         .expect("parses");
         assert!(parsed.datagrams);
     }
@@ -309,7 +332,8 @@ mod tests {
     #[test]
     fn reserved_http2_setting_identifiers_are_refused() {
         for identifier in RESERVED_HTTP2_SETTINGS {
-            let error = parse_settings(&settings(&[(identifier, 0)])).expect_err("refused");
+            let error =
+                parse_settings(Role::Server, &settings(&[(identifier, 0)])).expect_err("refused");
             assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
             assert!(error.is_connection_error());
         }
@@ -317,10 +341,10 @@ mod tests {
 
     #[test]
     fn a_repeated_setting_identifier_is_refused() {
-        let error = parse_settings(&settings(&[
-            (SETTING_H3_DATAGRAM, 1),
-            (SETTING_H3_DATAGRAM, 1),
-        ]))
+        let error = parse_settings(
+            Role::Server,
+            &settings(&[(SETTING_H3_DATAGRAM, 1), (SETTING_H3_DATAGRAM, 1)]),
+        )
         .expect_err("refused");
         assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
     }
@@ -329,12 +353,19 @@ mod tests {
     /// so a value outside {0, 1} ends the connection.
     #[test]
     fn a_datagram_setting_with_another_value_is_refused() {
-        let error = parse_settings(&settings(&[(SETTING_H3_DATAGRAM, 2)])).expect_err("refused");
+        let error = parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 2)]))
+            .expect_err("refused");
         assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
         assert!(error.is_connection_error());
 
         // A setting whose value this server does not constrain is untouched.
-        assert!(parse_settings(&settings(&[(SETTING_MAX_FIELD_SECTION_SIZE, 1 << 40)])).is_ok());
+        assert!(
+            parse_settings(
+                Role::Server,
+                &settings(&[(SETTING_MAX_FIELD_SECTION_SIZE, 1 << 40)])
+            )
+            .is_ok()
+        );
     }
 
     /// RFC 8441 §3: "Receipt of this parameter by a server does not have any
@@ -343,13 +374,42 @@ mod tests {
     #[test]
     fn enable_connect_protocol_is_ignored_whatever_its_value_is() {
         for value in [0, 1, 2, crate::varint::VARINT_MAX] {
-            let parsed = parse_settings(&settings(&[
-                (SETTING_ENABLE_CONNECT_PROTOCOL, value),
-                (SETTING_H3_DATAGRAM, 1),
-            ]))
+            let parsed = parse_settings(
+                Role::Server,
+                &settings(&[
+                    (SETTING_ENABLE_CONNECT_PROTOCOL, value),
+                    (SETTING_H3_DATAGRAM, 1),
+                ]),
+            )
             .unwrap_or_else(|error| panic!("value {value} must be ignored, got {error}"));
             assert!(parsed.datagrams, "the rest of the frame must still apply");
         }
+    }
+
+    /// A server logs a value other than 0 or 1 under this module's target as
+    /// the parser reads it, so the line is written even when a later pair
+    /// gets the frame refused. A client writes no such line.
+    #[test]
+    fn a_server_logs_an_enable_connect_protocol_outside_0_and_1_as_it_parses() {
+        const LINE: &str = "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL";
+        let payload = settings(&[
+            (SETTING_ENABLE_CONNECT_PROTOCOL, 2),
+            (SETTING_H3_DATAGRAM, 1),
+            (SETTING_H3_DATAGRAM, 1),
+        ]);
+
+        let mut refused = None;
+        let logged = crate::logfmt::captured("volto::h3::settings=debug", || {
+            refused = Some(parse_settings(Role::Server, &payload));
+        });
+        assert!(refused.expect("parsed").is_err(), "the repeated pair");
+        assert!(logged.contains(LINE), "{logged}");
+        assert!(logged.contains("value=2"), "{logged}");
+
+        let logged = crate::logfmt::captured("volto::h3::settings=debug", || {
+            let _ = parse_settings(Role::Client, &payload);
+        });
+        assert!(!logged.contains(LINE), "{logged}");
     }
 
     /// RFC 9114 §7.1 answers a payload that ends before its fields do, whatever
@@ -359,12 +419,12 @@ mod tests {
     fn a_settings_payload_that_ends_mid_pair_is_a_frame_error() {
         let mut payload = settings(&[(SETTING_H3_DATAGRAM, 1)]);
         payload.pop();
-        let error = parse_settings(&payload).expect_err("refused");
+        let error = parse_settings(Role::Server, &payload).expect_err("refused");
         assert_eq!(error.code(), Code::H3_FRAME_ERROR);
         assert!(error.is_connection_error());
 
         // An identifier with no value at all is the same fault.
-        let error = parse_settings(&[0x33]).expect_err("refused");
+        let error = parse_settings(Role::Server, &[0x33]).expect_err("refused");
         assert_eq!(error.code(), Code::H3_FRAME_ERROR);
     }
 
@@ -373,7 +433,7 @@ mod tests {
     #[test]
     fn arbitrary_bytes_never_panic_the_settings_parser() {
         proptest::proptest!(|(payload: Vec<u8>)| {
-            let _ = parse_settings(&payload);
+            let _ = parse_settings(Role::Server, &payload);
         });
     }
 }
