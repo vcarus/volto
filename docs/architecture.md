@@ -24,7 +24,7 @@ The UDP socket underneath is bound here rather than by `quinn::Endpoint::server`
 
 ### TLS
 
-The handshake runs on AWS-LC's libssl. `tls/awslc/` is volto's own quinn crypto provider over it: libssl runs the TLS 1.3 state machine and hands over the traffic secrets of each encryption level, and the provider turns them into quinn's packet and header protection keys with aws-lc-rs, which is built from the same AWS-LC. The release binary contains no other TLS implementation. rustls has no server-side Encrypted Client Hello, which is why the server does not use it, and it is not a dependency of the server. The certificate and key files are read, and the leaf certificate and the names it covers are judged, with rustls-pki-types and rustls-webpki, the two crates rustls itself calls for those judgements. Every client in the test suite is rustls, so the two ends of each test run on different TLS implementations.
+The handshake runs on AWS-LC's libssl. `tls/awslc/` is volto's own quinn crypto provider over it: libssl runs the TLS 1.3 state machine and hands over the traffic secrets of each encryption level, and the provider turns them into quinn's packet and header protection keys with aws-lc-rs, which is built from the same AWS-LC. The release binary contains no other TLS implementation. rustls has no server-side Encrypted Client Hello, which is why the server does not use it, and it is not a dependency of the server. The certificate and key files are read, and the leaf certificate and the names it covers are judged, with rustls-pki-types and rustls-webpki, the two crates rustls itself calls for those judgements. The server's test clients run on rustls, so the two ends of those tests run on different TLS implementations. The provider also has a client side, which [the client](#the-client) uses.
 
 The server offers TLS 1.3 only, with the three TLS 1.3 cipher suites, the key exchange groups X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 (the three hybrids of RFC 10024) and ML-KEM-1024 in the client's order of preference, and the ALPN identifiers of `server.alpn`. Every one of those groups is post-quantum. A client that offers none of them, which means a client without ML-KEM, is refused with `handshake_failure`. A client that shares no ALPN identifier with the server is refused with `no_application_protocol`. It issues no session tickets and accepts no 0-RTT data, so every connection is a full handshake. An ECH key (`server.ech_key`) is optional; without one the server is plain TLS 1.3, and with one it also accepts Encrypted Client Hello. During a key rotation `server.ech_previous_key` names the key being replaced, which libssl still decrypts with and never sends as a retry config. The provider is the one module of the crate that uses `unsafe`, and the reason is stated where the crate denies it, in `lib.rs`.
 
@@ -204,6 +204,32 @@ One gotcha it cannot hide: `h3api::Connection::handshake` consumes the `quinn::C
 `src/quicapi.rs` is the same rule for quinn. It is the only file in `src/` that names `quinn`, `quinn_proto` or `quinn_udp`, and every other module takes quinn's types from it as `quicapi::Connection`, `quicapi::VarInt` and so on. The integration tests take them from `volto::quicapi`. Only `tests/common/` names quinn directly, for quinn's rustls provider, which the test clients and the raw test servers run on. A test in `tests/it_release_assets.rs` fails on any other file that names quinn.
 
 The facade re-exports and does not wrap, so the types and their behaviour are quinn's. What the file gives is the inventory: it lists every item the crate takes from quinn, grouped by purpose. That list is the checklist for a quinn upgrade, and a renamed item changes one line there. The provider seams are the part of the list where an upgrade is felt: the socket traits `gate.rs` implements, the congestion `Controller` that `congestion/` implements, the crypto traits `tls/awslc/` implements, and the connection ID generator `quic/cid.rs` wraps. A change to one of those traits breaks its implementor.
+
+## The client
+
+`src/client/` is `bauta`, the client described under [bauta](deployment.md#bauta), and `src/bin/bauta/` is its command line. It shares the server's code where both ends do the same work: the QUIC transport in `quic/`, the client half of the HTTP/3 layer through `h3api`, the datagram and capsule codecs, the congestion controller, and the client side of the TLS provider in `tls/awslc/`. That TLS side checks the server's certificate by its SHA-256 fingerprint alone. libssl still checks the server's CertificateVerify signature against that certificate's key.
+
+The modules:
+
+- `config.rs` reads the file, and builds the TLS configuration and the `proxy-authorization` field every request carries.
+- `link.rs` holds the QUIC connection to the server. It opens none until the first SOCKS5 request needs one, because a server may close a connection on which no request has authenticated. After a failed attempt the next one waits 0.5 s, and each further failure doubles the wait up to 10 s. A `CONNECT` that arrives during the wait gets a SOCKS5 failure. After a GOAWAY, new requests go to a new connection, and the old one is closed when its last tunnel ends.
+- `socks5.rs` is the SOCKS5 wire format, parsers and encoders only.
+- `handshake.rs` reads one SOCKS5 connection's greeting and request, which must arrive within 10 s. It accepts only the method "no authentication", carries `CONNECT` and `UDP ASSOCIATE`, and answers every other command "command not supported".
+- `tcp.rs` carries one `CONNECT`, and `udp.rs` one UDP association, with `udp/table.rs` and `udp/flow.rs`.
+
+The client's QUIC settings are the server's defaults with four changes: an idle timeout of 30 s, a keep-alive every 10 s, no bidirectional stream for the server to open, and receive windows of 16 MiB per stream and 64 MiB per connection.
+
+### One SOCKS5 connection
+
+A name in a SOCKS5 request is passed to the server as a name, so the server resolves it and `bauta` never does. For a `CONNECT`, `tcp.rs` takes a connection from the link and answers the SOCKS5 client with success at once. It then sends the CONNECT request, and the bytes that arrived after the SOCKS5 request as its first DATA frame. The upload starts without waiting for the response. The download direction waits for it. A response other than 2xx, a reset stream, a lost connection or a failed local socket closes the local socket with a reset. A clean end is passed on as a clean end: the local EOF finishes the request stream, and the end of the stream shuts down the local socket's write side.
+
+### One UDP association
+
+For a `UDP ASSOCIATE`, `udp.rs` binds a UDP socket on the loopback address the TCP connection arrived on, with a port the system chooses, and answers with that address. The association lasts as long as that TCP connection. It takes datagrams only from loopback, and only from the first address that sends one. A datagram with a fragment number other than 0 is dropped.
+
+The first datagram for a target opens a flow, which is one CONNECT-UDP request on the default template of RFC 9298. Its `:authority` is the configured SNI and the server's port. A payload goes in a QUIC datagram when it fits, and otherwise as a DATAGRAM capsule on the request stream. Both may go before the response. A reply comes back to the SOCKS5 client with a header that names its target. A flow ends after 180 s with nothing in either direction, the server's default `udp_session_timeout`. A target the server refused stays refused for the same time, and its datagrams are dropped. An association keeps at most 256 flows, and at that bound the flow used longest ago ends first. Every dropped datagram is counted by its reason on the association's one debug line.
+
+`it_bauta_tcp` and `it_bauta_udp` run the client against the server. The `interop` CI job also runs the `bauta` binary against a server that shares no code with it, from `tests/interop/bauta/`: quic-go's HTTP/3 with Go's TLS. For TCP that server answers classic CONNECT with its 200 only after the target has connected, and for UDP it serves CONNECT-UDP through masque-go's proxy.
 
 ## Testing
 

@@ -58,6 +58,8 @@ volto does not implement CONNECT-IP (RFC 9484), traffic obfuscation, or a web ad
 
 [Clients](docs/deployment.md#clients) explains each field.
 
+This repository also builds a client, `bauta`: a SOCKS5 listener that Surge's `external` policy starts on a Mac. It sends a new tunnel's first bytes without waiting for the server's answer. [bauta](docs/deployment.md#bauta) covers building and setting it up.
+
 ### Recommended setup
 
 | Choice | Recommended |
