@@ -1,19 +1,25 @@
 //! The SOCKS5 wire format, as far as `bauta` speaks it.
 //!
-//! These are parsers and encoders only; reading and writing the socket is
-//! `tcp`'s job. RFC 1928 defines the protocol. Its text is not in the
-//! project's RFC collection, so every rule below is stated as ours.
+//! These are parsers and encoders only; reading and writing the sockets is
+//! the job of `handshake`, `tcp` and `udp`. RFC 1928 defines the protocol.
+//! Its text is not in the project's RFC collection, so every rule below is
+//! stated as ours.
 //!
 //! The client opens with a greeting: the version 5, a count, and that many
 //! method bytes. `bauta` accepts the method "no authentication" (0) and no
 //! other, because the listener is on loopback only. Then the client sends one
 //! request: the version, a command, a reserved byte, an address type, the
 //! address and a port in network byte order. `bauta` carries `CONNECT` (1)
-//! and answers every other command "command not supported". The address is
-//! passed to the server as received, a name as a name, so the server resolves
-//! it and `bauta` never does.
+//! and `UDP ASSOCIATE` (3), and answers every other command "command not
+//! supported". An address is passed to the server as received, a name as a
+//! name, so the server resolves it and `bauta` never does.
+//!
+//! Each datagram of a UDP association starts with a header: two reserved
+//! bytes, a fragment number, and an address in the request's form. `bauta`
+//! takes only whole datagrams, whose fragment number is 0.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The protocol version, the first byte of every message.
 const VERSION: u8 = 5;
@@ -24,8 +30,9 @@ const NO_AUTHENTICATION: u8 = 0x00;
 /// The method byte that says no offered method is acceptable.
 const NO_ACCEPTABLE_METHOD: u8 = 0xff;
 
-/// The one command `bauta` carries.
+/// The two commands `bauta` carries.
 const CONNECT: u8 = 1;
+const UDP_ASSOCIATE: u8 = 3;
 
 /// The address types: an IPv4 address, a domain name, an IPv6 address.
 const IPV4: u8 = 1;
@@ -54,6 +61,13 @@ pub(crate) const GENERAL_FAILURE: u8 = 0x01;
 pub(crate) const COMMAND_NOT_SUPPORTED: u8 = 0x07;
 pub(crate) const ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
+/// The bound address of a reply that has none to name: 0.0.0.0, port 0.
+///
+/// A `CONNECT` reply would name the server's side of the target connection,
+/// which `bauta` does not know. A SOCKS5 client does not need it to use the
+/// tunnel.
+pub(crate) const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
 /// Why a greeting is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GreetingRefusal {
@@ -63,6 +77,60 @@ pub(crate) enum GreetingRefusal {
     /// "No authentication" is not among the methods offered. The answer is
     /// [`METHOD_REFUSED`].
     NoAcceptableMethod,
+}
+
+/// A host and a port, as a SOCKS5 message names them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Address {
+    pub(crate) host: Host,
+    pub(crate) port: u16,
+}
+
+/// The host of an [`Address`]: an IP address, or a name that stays a name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Host {
+    Ip(IpAddr),
+    Name(Box<str>),
+}
+
+/// The host as text: an IPv6 address without brackets.
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
+/// The authority form: `host:port`, with an IPv6 address in brackets.
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            Host::Ip(ip) => SocketAddr::new(*ip, self.port).fmt(f),
+            Host::Name(name) => write!(f, "{name}:{}", self.port),
+        }
+    }
+}
+
+/// What a request asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    /// A TCP tunnel to the address.
+    Connect(Address),
+    /// A UDP association. The request's address is where the client expects
+    /// to send from, and `bauta` does not use it: `udp` takes the first
+    /// loopback address that sends.
+    UdpAssociate,
+}
+
+/// Why a datagram from the SOCKS5 client is dropped.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unusable {
+    /// Its fragment number is not 0.
+    Fragment,
+    /// Its header is cut short, or names no address `bauta` takes.
+    Malformed,
 }
 
 /// Reads a greeting from the start of `bytes`.
@@ -90,20 +158,71 @@ pub(crate) fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
 
 /// Reads a request from the start of `bytes`.
 ///
-/// `Ok(None)` when more bytes are needed, and `Ok(Some((authority, length)))`
-/// for a complete `CONNECT`, with the authority to send to the server and the
-/// request's length. `Err` carries the reply code to refuse the request with.
-pub(crate) fn request(bytes: &[u8]) -> Result<Option<(String, usize)>, u8> {
-    let Some(&[version, command, _reserved, address_type]) = bytes.first_chunk::<4>() else {
+/// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))`
+/// for a complete request, with its length. `Err` carries the reply code to
+/// refuse the request with.
+pub(crate) fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
+    let Some(&[version, command, _reserved]) = bytes.first_chunk::<3>() else {
         return Ok(None);
     };
     if version != VERSION {
         return Err(GENERAL_FAILURE);
     }
-    if command != CONNECT {
+    if !matches!(command, CONNECT | UDP_ASSOCIATE) {
         return Err(COMMAND_NOT_SUPPORTED);
     }
-    let rest = &bytes[4..];
+    let Some((address, length)) = address(&bytes[3..])? else {
+        return Ok(None);
+    };
+    let command = match command {
+        CONNECT => Command::Connect(address),
+        _ => Command::UdpAssociate,
+    };
+    Ok(Some((command, 3 + length)))
+}
+
+/// Reads the header of a datagram from the SOCKS5 client, and returns the
+/// target it names and the payload behind it.
+pub(crate) fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
+    let Some(&[_, _, fragment]) = datagram.first_chunk::<3>() else {
+        return Err(Unusable::Malformed);
+    };
+    if fragment != 0 {
+        return Err(Unusable::Fragment);
+    }
+    match address(&datagram[3..]) {
+        Ok(Some((address, length))) => Ok((address, &datagram[3 + length..])),
+        Ok(None) | Err(_) => Err(Unusable::Malformed),
+    }
+}
+
+/// Writes the header of a datagram to the SOCKS5 client that names `address`.
+pub(crate) fn put_udp_header(out: &mut Vec<u8>, address: &Address) {
+    out.extend_from_slice(&[0, 0, 0]);
+    put_address(out, address);
+}
+
+/// The reply with `code`, naming `bound` as the bound address.
+pub(crate) fn reply(code: u8, bound: SocketAddr) -> Vec<u8> {
+    let mut reply = vec![VERSION, code, 0];
+    put_address(
+        &mut reply,
+        &Address {
+            host: Host::Ip(bound.ip()),
+            port: bound.port(),
+        },
+    );
+    reply
+}
+
+/// Reads an address type, an address and a port from the start of `bytes`.
+///
+/// `Ok(None)` when more bytes are needed, and `Ok(Some((address, length)))`
+/// when they are all here. `Err` carries the reply code that refuses them.
+fn address(bytes: &[u8]) -> Result<Option<(Address, usize)>, u8> {
+    let Some((&address_type, rest)) = bytes.split_first() else {
+        return Ok(None);
+    };
     let (host, rest) = match address_type {
         IPV4 => match rest.split_first_chunk::<4>() {
             Some((octets, rest)) => (Host::Ip(Ipv4Addr::from(*octets).into()), rest),
@@ -120,49 +239,51 @@ pub(crate) fn request(bytes: &[u8]) -> Result<Option<(String, usize)>, u8> {
             let Some(name) = rest.get(..usize::from(length)) else {
                 return Ok(None);
             };
-            (Host::Name(domain(name)?), &rest[name.len()..])
+            (Host::Name(domain(name)?.into()), &rest[name.len()..])
         }
         _ => return Err(ADDRESS_TYPE_NOT_SUPPORTED),
     };
-    let Some((port, _)) = rest.split_first_chunk::<2>() else {
+    let Some((port, rest)) = rest.split_first_chunk::<2>() else {
         return Ok(None);
     };
-    let port = u16::from_be_bytes(*port);
-    let authority = match host {
-        Host::Ip(ip) => SocketAddr::new(ip, port).to_string(),
-        Host::Name(name) => format!("{name}:{port}"),
+    let address = Address {
+        host,
+        port: u16::from_be_bytes(*port),
     };
-    let length = bytes.len() - rest.len() + 2;
-    Ok(Some((authority, length)))
+    Ok(Some((address, bytes.len() - rest.len())))
 }
 
-/// The host a request names.
-enum Host<'a> {
-    Ip(std::net::IpAddr),
-    Name(&'a str),
+/// Writes `address` as [`address`] reads it.
+fn put_address(out: &mut Vec<u8>, address: &Address) {
+    match &address.host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            out.push(IPV4);
+            out.extend_from_slice(&ip.octets());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            out.push(IPV6);
+            out.extend_from_slice(&ip.octets());
+        }
+        Host::Name(name) => {
+            out.push(DOMAIN);
+            out.push(u8::try_from(name.len()).expect("a name is at most 253 bytes"));
+            out.extend_from_slice(name.as_bytes());
+        }
+    }
+    out.extend_from_slice(&address.port.to_be_bytes());
 }
 
 /// A domain name from a request, or the reply code that refuses it.
 ///
 /// Our rule: 1 to [`MAX_DOMAIN`] bytes of letters, digits, `-`, `.` and `_`.
 /// That covers every host name, and leaves out every byte that would change
-/// the meaning of the authority the name is put into.
+/// the meaning of the authority or the path the name is put into.
 fn domain(name: &[u8]) -> Result<&str, u8> {
     let allowed = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
     if name.is_empty() || name.len() > MAX_DOMAIN || !name.iter().all(allowed) {
         return Err(GENERAL_FAILURE);
     }
     std::str::from_utf8(name).map_err(|_| GENERAL_FAILURE)
-}
-
-/// The reply with `code`, naming the IPv4 address 0.0.0.0 and port 0 as the
-/// bound address.
-///
-/// The bound address would be the server's side of the target connection,
-/// which `bauta` does not know; a SOCKS5 client does not need it to use the
-/// tunnel.
-pub(crate) fn reply(code: u8) -> [u8; 10] {
-    [VERSION, code, 0, IPV4, 0, 0, 0, 0, 0, 0]
 }
 
 #[cfg(test)]
@@ -175,6 +296,16 @@ mod tests {
         request.extend_from_slice(address);
         request.extend_from_slice(&443u16.to_be_bytes());
         request
+    }
+
+    /// The authority a `CONNECT` request names, with the request's length.
+    fn authority(bytes: &[u8]) -> Result<Option<(String, usize)>, u8> {
+        request(bytes).map(|parsed| {
+            parsed.map(|(command, length)| match command {
+                Command::Connect(address) => (address.to_string(), length),
+                Command::UdpAssociate => panic!("a CONNECT request"),
+            })
+        })
     }
 
     /// A domain address: the length byte, then the name.
@@ -235,7 +366,7 @@ mod tests {
         ];
         for (bytes, authority) in cases {
             assert_eq!(
-                request(&bytes),
+                self::authority(&bytes),
                 Ok(Some((authority.to_owned(), bytes.len()))),
                 "{authority}"
             );
@@ -248,7 +379,7 @@ mod tests {
         let length = bytes.len();
         bytes.extend_from_slice(b"GET / HTTP/1.1");
         assert_eq!(
-            request(&bytes),
+            authority(&bytes),
             Ok(Some(("192.0.2.1:443".to_owned(), length)))
         );
     }
@@ -298,8 +429,8 @@ mod tests {
     }
 
     #[test]
-    fn a_command_other_than_connect_is_not_supported() {
-        for command in [2, 3, 9] {
+    fn a_command_other_than_connect_or_udp_associate_is_not_supported() {
+        for command in [2, 9] {
             let mut bytes = connect(IPV4, &[192, 0, 2, 1]);
             bytes[1] = command;
             assert_eq!(request(&bytes), Err(COMMAND_NOT_SUPPORTED), "{command}");
@@ -321,10 +452,113 @@ mod tests {
         assert_eq!(request(&bytes), Err(GENERAL_FAILURE));
     }
 
+    /// A UDP ASSOCIATE request is read whole, and its address is not kept.
     #[test]
-    fn a_reply_names_no_bound_address() {
-        assert_eq!(reply(SUCCEEDED), [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(reply(COMMAND_NOT_SUPPORTED)[1], 7);
+    fn a_udp_associate_request_is_read() {
+        let mut bytes = connect(IPV4, &[0, 0, 0, 0]);
+        bytes[1] = UDP_ASSOCIATE;
+        assert_eq!(
+            request(&bytes),
+            Ok(Some((Command::UdpAssociate, bytes.len())))
+        );
+    }
+
+    #[test]
+    fn a_reply_names_its_bound_address() {
+        assert_eq!(reply(SUCCEEDED, NO_ADDRESS), [5, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(reply(COMMAND_NOT_SUPPORTED, NO_ADDRESS)[1], 7);
+        assert_eq!(
+            reply(SUCCEEDED, "[::1]:4660".parse().expect("an address")),
+            [
+                [5, 0, 0, 4].as_slice(),
+                &Ipv6Addr::LOCALHOST.octets(),
+                &[0x12, 0x34]
+            ]
+            .concat()
+        );
+    }
+
+    /// One address of each type, the port 443.
+    fn every_address() -> [Address; 3] {
+        [
+            Host::Ip(Ipv4Addr::new(192, 0, 2, 1).into()),
+            Host::Ip(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into()),
+            Host::Name("example.com".into()),
+        ]
+        .map(|host| Address { host, port: 443 })
+    }
+
+    /// A datagram to `address` carrying `payload`, as a SOCKS5 client sends it.
+    fn datagram(address: &Address, payload: &[u8]) -> Vec<u8> {
+        let mut datagram = Vec::new();
+        put_udp_header(&mut datagram, address);
+        datagram.extend_from_slice(payload);
+        datagram
+    }
+
+    #[test]
+    fn a_udp_header_of_every_address_type_is_read_as_written() {
+        for address in every_address() {
+            assert_eq!(
+                udp_header(&datagram(&address, b"payload")),
+                Ok((address.clone(), &b"payload"[..])),
+                "{address}"
+            );
+            assert_eq!(
+                udp_header(&datagram(&address, b"")),
+                Ok((address.clone(), &b""[..])),
+                "{address} with an empty payload"
+            );
+        }
+    }
+
+    #[test]
+    fn a_udp_header_names_a_name_as_a_name() {
+        let mut header = Vec::new();
+        put_udp_header(
+            &mut header,
+            &Address {
+                host: Host::Name("example.com".into()),
+                port: 53,
+            },
+        );
+        assert_eq!(header, b"\0\0\0\x03\x0bexample.com\0\x35");
+    }
+
+    #[test]
+    fn a_truncated_udp_header_is_malformed() {
+        for address in every_address() {
+            let whole = datagram(&address, b"");
+            for end in 0..whole.len() {
+                assert_eq!(
+                    udp_header(&whole[..end]),
+                    Err(Unusable::Malformed),
+                    "{end} bytes of {address}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fragment_is_not_taken() {
+        let mut fragment = datagram(&every_address()[0], b"payload");
+        for number in [1, 0x7f, 0x80, 0xff] {
+            fragment[2] = number;
+            assert_eq!(udp_header(&fragment), Err(Unusable::Fragment), "{number}");
+        }
+    }
+
+    #[test]
+    fn a_udp_header_with_an_oversized_domain_or_an_unknown_type_is_malformed() {
+        let mut oversized = vec![0, 0, 0, DOMAIN];
+        oversized.extend(domain_address(&[b'a'; MAX_DOMAIN + 1]));
+        oversized.extend_from_slice(&53u16.to_be_bytes());
+        assert_eq!(udp_header(&oversized), Err(Unusable::Malformed));
+        assert_eq!(
+            udp_header(&[0, 0, 0, 2, 0, 0]),
+            Err(Unusable::Malformed),
+            "an unknown address type"
+        );
     }
 
     #[test]

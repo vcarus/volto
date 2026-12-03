@@ -16,7 +16,7 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
-use bytes::{Buf as _, BufMut as _, BytesMut};
+use bytes::BytesMut;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{ReadHalf, WriteHalf};
@@ -24,46 +24,38 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use super::link::Link;
-use super::socks5::{self, GreetingRefusal};
+use super::socks5;
 use crate::h3api::{
     ClientConnection, Code, DATA_HEADER_ROOM, Fields, PendingResponse, Status, StreamError, Writer,
 };
 use crate::tunnel::tcp::ensure_window;
 
-/// How long a SOCKS5 client has to send its greeting and its request.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Serves one SOCKS5 connection, start to end.
-pub(super) async fn run(mut local: TcpStream, link: &Link, credentials: &Fields) {
-    let (authority, early) =
-        match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut local)).await {
-            Ok(Ok(Some(request))) => request,
-            // Refused, and answered.
-            Ok(Ok(None)) => return,
-            Ok(Err(error)) => {
-                debug!(%error, "the SOCKS5 request could not be read");
-                return;
-            }
-            Err(_elapsed) => {
-                debug!("no complete SOCKS5 request arrived in time");
-                return;
-            }
-        };
-
+/// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read,
+/// with `early`, the bytes that came after the request.
+pub(super) async fn run(
+    mut local: TcpStream,
+    authority: &str,
+    early: &[u8],
+    link: &Link,
+    credentials: &Fields,
+) {
     let Some(connection) = link.connection().await else {
         let _ = local
-            .write_all(&socks5::reply(socks5::GENERAL_FAILURE))
+            .write_all(&socks5::reply(socks5::GENERAL_FAILURE, socks5::NO_ADDRESS))
             .await;
         return;
     };
-    if let Err(error) = local.write_all(&socks5::reply(socks5::SUCCEEDED)).await {
+    if let Err(error) = local
+        .write_all(&socks5::reply(socks5::SUCCEEDED, socks5::NO_ADDRESS))
+        .await
+    {
         debug!(%error, "the SOCKS5 answer could not be written");
         return;
     }
 
     let mut tunnel = Tunnel::default();
     let ended = tunnel
-        .carry(&connection, &authority, credentials, &mut local, &early)
+        .carry(&connection, authority, credentials, &mut local, early)
         .await;
     if ended.is_err() {
         let _ = local.set_zero_linger();
@@ -76,56 +68,6 @@ pub(super) async fn run(mut local: TcpStream, link: &Link, credentials: &Fields)
         ended = %Outcome(&ended),
         "tunnel ended"
     );
-}
-
-/// Reads the greeting and the request, and answers the greeting.
-///
-/// Returns the authority the request names and the bytes that came after it,
-/// or `None` for a client that was refused and answered. At most
-/// [`socks5::MAX_HANDSHAKE`] bytes are read.
-async fn read_request(local: &mut TcpStream) -> io::Result<Option<(String, BytesMut)>> {
-    let mut bytes = BytesMut::with_capacity(socks5::MAX_HANDSHAKE);
-    let greeting = loop {
-        match socks5::greeting(&bytes) {
-            Ok(Some(length)) => break length,
-            Ok(None) => read_more(local, &mut bytes).await?,
-            Err(GreetingRefusal::Version) => return Ok(None),
-            Err(GreetingRefusal::NoAcceptableMethod) => {
-                local.write_all(&socks5::METHOD_REFUSED).await?;
-                return Ok(None);
-            }
-        }
-    };
-    local.write_all(&socks5::METHOD_ACCEPTED).await?;
-    bytes.advance(greeting);
-
-    loop {
-        match socks5::request(&bytes) {
-            Ok(Some((authority, length))) => {
-                bytes.advance(length);
-                return Ok(Some((authority, bytes)));
-            }
-            Ok(None) => read_more(local, &mut bytes).await?,
-            Err(code) => {
-                local.write_all(&socks5::reply(code)).await?;
-                return Ok(None);
-            }
-        }
-    }
-}
-
-/// Appends what one read gives to `bytes`, keeping it within
-/// [`socks5::MAX_HANDSHAKE`].
-///
-/// A message that is incomplete is shorter than its largest form, so the room
-/// left is never zero when this is called. An EOF is an error: the client left
-/// before its request was complete.
-async fn read_more(local: &mut TcpStream, bytes: &mut BytesMut) -> io::Result<()> {
-    let room = socks5::MAX_HANDSHAKE.saturating_sub(bytes.len());
-    match local.read_buf(&mut (&mut *bytes).limit(room)).await? {
-        0 => Err(io::ErrorKind::UnexpectedEof.into()),
-        _ => Ok(()),
-    }
 }
 
 /// What one tunnel carried, for its log line.

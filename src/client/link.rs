@@ -44,6 +44,9 @@ pub(super) struct Link {
     endpoint: quicapi::Endpoint,
     server: SocketAddr,
     sni: String,
+    /// The server's authority as a UDP proxy, which every CONNECT-UDP request
+    /// names: the SNI and the server's port.
+    proxy: String,
     /// Held across an attempt, so that requests arriving during it wait for
     /// its result instead of starting attempts of their own. Shared with the
     /// task [`Link::release_after_goaway`] starts.
@@ -71,9 +74,15 @@ impl Link {
         Self {
             endpoint,
             server,
+            proxy: format!("{sni}:{}", server.port()),
             sni,
             state: Arc::default(),
         }
+    }
+
+    /// The server's authority as a UDP proxy.
+    pub(super) fn proxy(&self) -> &str {
+        &self.proxy
     }
 
     /// A connection that takes new requests, opened now if there is none.

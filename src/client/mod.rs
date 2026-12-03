@@ -1,16 +1,21 @@
 //! `bauta`, the client (D139): a SOCKS5 listener on loopback that carries
-//! each SOCKS5 connection as a CONNECT tunnel over one QUIC connection to a
+//! each SOCKS5 `CONNECT` as a CONNECT tunnel, and each SOCKS5 UDP
+//! association as CONNECT-UDP requests, over one QUIC connection to a
 //! `volto` server.
 //!
 //! * [`config`]: the configuration file.
 //! * `socks5`: the SOCKS5 wire format.
+//! * `handshake`: one SOCKS5 connection, up to its command.
 //! * `link`: the QUIC connection to the server, and its replacement.
 //! * `tcp`: one tunnel.
+//! * `udp`: one UDP association.
 
 pub mod config;
+mod handshake;
 mod link;
 mod socks5;
 mod tcp;
+mod udp;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -60,7 +65,7 @@ impl Client {
     }
 
     /// Serves SOCKS5 clients until `stop` completes, then ends every tunnel
-    /// and closes the connection with H3_NO_ERROR.
+    /// and association, and closes the connection with H3_NO_ERROR.
     pub async fn run(self, stop: impl Future<Output = ()>) {
         let mut tunnels = JoinSet::new();
         tokio::pin!(stop);
@@ -71,7 +76,7 @@ impl Client {
                     Ok((local, _)) => {
                         let link = self.link.clone();
                         let credentials = self.credentials.clone();
-                        tunnels.spawn(async move { tcp::run(local, &link, &credentials).await });
+                        tunnels.spawn(handshake::serve(local, link, credentials));
                     }
                     Err(error) => {
                         debug!(%error, "accepting a SOCKS5 connection failed");
