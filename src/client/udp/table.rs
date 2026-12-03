@@ -1,14 +1,17 @@
 //! The flows of one association: which target has a flow, which was refused,
 //! and when each was last used.
 //!
-//! The table holds the sending end of each flow's queue. A flow ends when its
-//! entry leaves the table: the queue then closes, and the flow sees that.
+//! The table holds the sending end of each flow's queue, and the flow's
+//! permit from the link. A flow ends when its entry leaves the table: the
+//! queue then closes, and the flow sees that. The permit goes back to the
+//! link at the same moment.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::Instant;
 
@@ -16,15 +19,14 @@ use super::FLOW_TIMEOUT;
 use super::flow::Outcome;
 use crate::client::socks5::Address;
 
-/// The most flows one association keeps at once.
+/// The most targets one association keeps in its table, refused ones
+/// included.
 ///
-/// Each flow holds one request stream on the shared connection until it ends.
-/// A `volto` server lets a client open 1024 at once by default
-/// (`limits.max_streams_bidi`), and the TCP tunnels and the other
-/// associations need theirs too. 256 is a quarter of that. It is still far
-/// more targets than most programs use at once: a resolver, a game server or
-/// a QUIC server is one each.
-const MAX_FLOWS: usize = 256;
+/// The link's bound, [`crate::client::MAX_UDP_FLOWS`], counts open flows only.
+/// A refused target holds no flow, so this bound is what limits the memory
+/// refused targets take. 256 is twice the link's bound, so an association
+/// can hold every flow the link allows and as many refused targets.
+const MAX_ENTRIES: usize = 256;
 
 /// How long a target stays refused after a failure that may pass: a status
 /// other than 2xx or 4xx, such as the 502, 503 or 504 a server sends for a
@@ -58,8 +60,8 @@ struct Entry {
 
 /// Whether a target has a flow, or is refused.
 enum State {
-    /// The flow's queue.
-    Open(mpsc::Sender<Bytes>),
+    /// The flow's queue, and its permit from the link.
+    Open(mpsc::Sender<Bytes>, OwnedSemaphorePermit),
     /// The server refused the target, or the request failed. Payloads are
     /// dropped until the time given.
     Refused(Instant),
@@ -69,7 +71,7 @@ impl Entry {
     /// When the entry leaves the table, unless it is used before.
     fn expiry(&self) -> Instant {
         match self.state {
-            State::Open(_) => self.used + FLOW_TIMEOUT,
+            State::Open(..) => self.used + FLOW_TIMEOUT,
             State::Refused(until) => until,
         }
     }
@@ -97,7 +99,7 @@ impl Table {
         let Some(entry) = self.entries.get_mut(target) else {
             return Delivery::NoFlow(payload);
         };
-        let State::Open(queue) = &entry.state else {
+        let State::Open(queue, _) = &entry.state else {
             return Delivery::Refused;
         };
         match queue.try_send(payload) {
@@ -113,16 +115,17 @@ impl Table {
         }
     }
 
-    /// Adds a flow for `target` with `queue`, and returns its id.
+    /// Adds a flow for `target` with `queue` and `permit`, and returns its id.
     ///
-    /// At [`MAX_FLOWS`] the entry used the longest time ago leaves first.
+    /// At [`MAX_ENTRIES`] the entry used the longest time ago leaves first.
     pub(super) fn open(
         &mut self,
         target: Arc<Address>,
         queue: mpsc::Sender<Bytes>,
+        permit: OwnedSemaphorePermit,
         now: Instant,
     ) -> u64 {
-        if self.entries.len() >= MAX_FLOWS
+        if self.entries.len() >= MAX_ENTRIES
             && let Some(oldest) = self
                 .entries
                 .iter()
@@ -138,10 +141,25 @@ impl Table {
             Entry {
                 id,
                 used: now,
-                state: State::Open(queue),
+                state: State::Open(queue, permit),
             },
         );
         id
+    }
+
+    /// Ends the open flow used the longest time ago, and returns its permit
+    /// for a new flow. `None` when no flow is open.
+    pub(super) fn end_oldest_flow(&mut self) -> Option<OwnedSemaphorePermit> {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.state, State::Open(..)))
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(target, _)| target.clone())?;
+        match self.entries.remove(&oldest)?.state {
+            State::Open(_, permit) => Some(permit),
+            State::Refused(_) => None,
+        }
     }
 
     /// Records that a payload from `target` crossed its flow.
@@ -190,6 +208,8 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
+    use tokio::sync::Semaphore;
+
     use super::*;
     use crate::client::socks5::Host;
 
@@ -201,10 +221,79 @@ mod tests {
         })
     }
 
-    /// Opens a flow to `port` at `now`, and returns its id and queue.
+    /// Opens a flow to `port` at `now`, with a permit of its own, and
+    /// returns its id and queue.
     fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<Bytes>) {
+        open_with(table, &Arc::new(Semaphore::new(1)), port, now)
+    }
+
+    /// Opens a flow to `port` at `now`, with a permit from `link`, and
+    /// returns its id and queue.
+    fn open_with(
+        table: &mut Table,
+        link: &Arc<Semaphore>,
+        port: u16,
+        now: Instant,
+    ) -> (u64, mpsc::Receiver<Bytes>) {
+        let permit = link.clone().try_acquire_owned().expect("a free permit");
         let (queue, flow) = mpsc::channel(1);
-        (table.open(target(port), queue, now), flow)
+        (table.open(target(port), queue, permit, now), flow)
+    }
+
+    /// The oldest open flow ends and hands over its permit. A refused target
+    /// holds no permit and is passed over.
+    #[tokio::test]
+    async fn the_oldest_open_flow_gives_up_its_permit() {
+        let start = Instant::now();
+        let link = Arc::new(Semaphore::new(3));
+        let mut table = Table::default();
+        let (refused, _) = open_with(&mut table, &link, 1, start);
+        let (_, mut oldest) = open_with(&mut table, &link, 2, start + Duration::from_secs(1));
+        let (_, mut newest) = open_with(&mut table, &link, 3, start + Duration::from_secs(2));
+        table.ended(&target(1), refused, Outcome::Refused, start);
+        assert_eq!(
+            link.available_permits(),
+            1,
+            "the refusal gave its permit back"
+        );
+
+        let permit = table.end_oldest_flow().expect("an open flow");
+        assert!(oldest.recv().await.is_none(), "port 2 was used longest ago");
+        assert!(
+            newest
+                .try_recv()
+                .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
+        );
+        assert_eq!(link.available_permits(), 1, "the permit was handed over");
+        drop(permit);
+        assert_eq!(link.available_permits(), 2);
+
+        assert!(table.end_oldest_flow().is_some());
+        assert!(table.end_oldest_flow().is_none(), "no open flow is left");
+        assert!(matches!(
+            table.deliver(&target(1), Bytes::new(), start),
+            Delivery::Refused
+        ));
+    }
+
+    /// Every way an entry leaves the table gives its permit back.
+    #[tokio::test]
+    async fn an_entry_that_leaves_gives_its_permit_back() {
+        let start = Instant::now();
+        let link = Arc::new(Semaphore::new(3));
+        let mut table = Table::default();
+        let (ended, _) = open_with(&mut table, &link, 1, start);
+        let (_, closed) = open_with(&mut table, &link, 2, start);
+        let (_, _idle) = open_with(&mut table, &link, 3, start);
+        assert_eq!(link.available_permits(), 0);
+
+        table.ended(&target(1), ended, Outcome::Ended, start);
+        assert_eq!(link.available_permits(), 1);
+        drop(closed);
+        let _ = table.deliver(&target(2), Bytes::new(), start);
+        assert_eq!(link.available_permits(), 2);
+        table.expire(start + FLOW_TIMEOUT);
+        assert_eq!(link.available_permits(), 3);
     }
 
     #[tokio::test]
@@ -343,7 +432,7 @@ mod tests {
     async fn at_the_bound_the_flow_used_longest_ago_ends() {
         let start = Instant::now();
         let mut table = Table::default();
-        let mut flows: Vec<_> = (0..MAX_FLOWS)
+        let mut flows: Vec<_> = (0..MAX_ENTRIES)
             .map(|nth| {
                 let port = u16::try_from(nth + 1).expect("a port");
                 let at = start + Duration::from_secs(u64::from(port));
@@ -362,6 +451,6 @@ mod tests {
                 .try_recv()
                 .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
         );
-        assert_eq!(table.entries.len(), MAX_FLOWS);
+        assert_eq!(table.entries.len(), MAX_ENTRIES);
     }
 }

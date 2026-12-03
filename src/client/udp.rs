@@ -12,6 +12,12 @@
 //! * `table`: which targets have a flow, with the bound and the timeout.
 //! * `flow`: one target's CONNECT-UDP request.
 //!
+//! A flow needs a permit from the link, which allows
+//! [`super::MAX_UDP_FLOWS`] open flows over every association together. When
+//! none is free, the association ends its own flow used longest ago and
+//! gives that flow's permit to the new one. An association with no open
+//! flow drops the datagram.
+//!
 //! Every datagram dropped is counted by its reason, and the counts are in
 //! the association's one debug line. No drop is logged on its own.
 
@@ -107,6 +113,7 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, credentials: Arc<
         dropped_malformed = dropped.malformed,
         dropped_full = dropped.full,
         dropped_refused = dropped.refused,
+        dropped_no_slot = dropped.no_slot,
         dropped_unsent = dropped.unsent,
         "udp association ended"
     );
@@ -168,6 +175,9 @@ struct Dropped {
     /// For a target the server refused, or whose request failed a moment
     /// ago.
     refused: u64,
+    /// For a new target, when the link's every flow was open and this
+    /// association had none to end.
+    no_slot: u64,
     /// From the server, when the write to the SOCKS5 client failed.
     unsent: u64,
 }
@@ -245,17 +255,34 @@ impl Association {
                 self.record.dropped.refused += 1;
                 return;
             }
-            Delivery::NoFlow(first) => self.open(Arc::new(target), first, now),
+            Delivery::NoFlow(first) => {
+                if !self.open(Arc::new(target), first, now) {
+                    self.record.dropped.no_slot += 1;
+                    return;
+                }
+            }
         }
         self.record.sent.add(payload);
     }
 
-    /// Opens a flow to `target` with `first` in its queue.
-    fn open(&mut self, target: Arc<Address>, first: Bytes, now: Instant) {
+    /// Opens a flow to `target` with `first` in its queue, and says whether
+    /// it opened.
+    ///
+    /// The flow takes a free permit from the link, or else the permit of this
+    /// association's flow used longest ago, which ends. With neither, no flow
+    /// opens.
+    fn open(&mut self, target: Arc<Address>, first: Bytes, now: Instant) -> bool {
+        let Some(permit) = self
+            .link
+            .udp_flow()
+            .or_else(|| self.table.end_oldest_flow())
+        else {
+            return false;
+        };
         let (queue, taken) = mpsc::channel(QUEUE);
         // A new queue has room.
         let _ = queue.try_send(first);
-        let id = self.table.open(target.clone(), queue, now);
+        let id = self.table.open(target.clone(), queue, permit, now);
         let flow = flow::run(
             self.link.clone(),
             self.fields.clone(),
@@ -265,6 +292,7 @@ impl Association {
         );
         self.flows.spawn(async move { (target, id, flow.await) });
         self.record.flows += 1;
+        true
     }
 
     /// Writes `reply` to the SOCKS5 client, behind a header that names its

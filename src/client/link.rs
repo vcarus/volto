@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{error, info};
 
@@ -51,6 +51,9 @@ pub(super) struct Link {
     /// its result instead of starting attempts of their own. Shared with the
     /// task [`Link::release_after_goaway`] starts.
     state: Arc<Mutex<State>>,
+    /// One permit for each UDP flow that may be open, over every association:
+    /// [`super::MAX_UDP_FLOWS`].
+    udp_flows: Arc<Semaphore>,
 }
 
 /// The connection and the record of failed attempts.
@@ -77,7 +80,14 @@ impl Link {
             proxy: format!("{sni}:{}", server.port()),
             sni,
             state: Arc::default(),
+            udp_flows: Arc::new(Semaphore::new(super::MAX_UDP_FLOWS)),
         }
+    }
+
+    /// A permit to open one UDP flow, or `None` when every flow the link
+    /// allows is open. The flow gives it back when the permit is dropped.
+    pub(super) fn udp_flow(&self) -> Option<OwnedSemaphorePermit> {
+        self.udp_flows.clone().try_acquire_owned().ok()
     }
 
     /// The server's authority as a UDP proxy.

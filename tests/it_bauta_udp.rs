@@ -15,7 +15,7 @@ use std::time::Duration;
 use common::bauta::{Bauta, start_bauta, start_bauta_at};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, SharedBuffer, TIMEOUT, TestServer, field_text, numeric_field,
+    ALLOW_PRIVATE, SharedBuffer, TIMEOUT, TestServer, field_text, numeric_field, spawn_echo_target,
     spawn_tagged_udp_target, spawn_udp_echo_target, spawn_udp_target,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -263,6 +263,97 @@ async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
         .filter(|line| field_text(line, "port") == port)
         .count();
     assert_eq!(asked, 1, "the server was asked about the refused target");
+}
+
+/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and
+/// returns the socket once the answer is success.
+async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
+    let SocketAddr::V4(target) = target else {
+        panic!("an IPv4 target");
+    };
+    let mut socket = TcpStream::connect(bauta.addr)
+        .await
+        .expect("reach the listener");
+    socket
+        .write_all(&[5, 1, 0])
+        .await
+        .expect("send the greeting");
+    let mut method = [0; 2];
+    socket
+        .read_exact(&mut method)
+        .await
+        .expect("read the method");
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(&target.ip().octets());
+    request.extend_from_slice(&target.port().to_be_bytes());
+    socket.write_all(&request).await.expect("send the request");
+    let mut reply = [0; 10];
+    tokio::time::timeout(TIMEOUT, socket.read_exact(&mut reply))
+        .await
+        .expect("the reply must arrive")
+        .expect("read the reply");
+    assert_eq!(reply[..2], [5, 0], "success");
+    socket
+}
+
+/// The flows of every association together stop at the link's bound, and a
+/// `CONNECT` made then gets its tunnel at once.
+///
+/// The server allows the bound and two more tunnels on one connection. The
+/// first association fills the bound. The second one's two targets are then
+/// dropped, and counted under a reason of their own. Without the shared bound
+/// they would take the last two tunnels, and the server would refuse the
+/// `CONNECT` with 503. Last, the first association opens a new target by
+/// ending its own flow used longest ago.
+#[tokio::test]
+async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
+    let log = SharedBuffer::shared("volto=debug");
+    let bound = volto::client::MAX_UDP_FLOWS;
+    let server = TestServer::start_with(&format!(
+        "[limits]\nmax_targets_per_conn = {}\n{ALLOW_PRIVATE}",
+        bound + 2
+    ))
+    .await;
+    let mut targets = Vec::new();
+    for _ in 0..bound + 3 {
+        targets.push(spawn_udp_echo_target().await);
+    }
+    let bauta = start_bauta(&server, "unused").await;
+    let (_first, first_relay) = associate(&bauta).await;
+    let (second, second_relay) = associate(&bauta).await;
+    let first_socket = client_socket().await;
+    let second_socket = client_socket().await;
+
+    for &target in &targets[..bound] {
+        send(&first_socket, first_relay, target, b"fill").await;
+        assert_eq!(receive(&first_socket).await, (target, b"fill".to_vec()));
+    }
+
+    let mark = log.mark();
+    for &target in &targets[bound..bound + 2] {
+        send(&second_socket, second_relay, target, b"over").await;
+    }
+    assert_silent(&second_socket).await;
+
+    let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
+    tunnel.write_all(b"tcp").await.expect("write");
+    let mut back = [0; 3];
+    tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut back))
+        .await
+        .expect("the echo must arrive")
+        .expect("the tunnel is open");
+    assert_eq!(&back, b"tcp");
+
+    let newest = targets[bound + 2];
+    send(&first_socket, first_relay, newest, b"new").await;
+    assert_eq!(receive(&first_socket).await, (newest, b"new".to_vec()));
+
+    drop(second);
+    log.wait_for_line(
+        mark,
+        &["udp association ended", "flows=0 ", "dropped_no_slot=2 "],
+    )
+    .await;
 }
 
 /// Closing the association's TCP connection ends its flows, and the server

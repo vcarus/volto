@@ -35,6 +35,22 @@ use link::Link;
 /// descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
+/// The most UDP flows the client keeps open at once, over every association
+/// together.
+///
+/// Each flow holds one request stream and one tunnel on the server until it
+/// ends, and the TCP tunnels need both as well. A `volto` server allows 256
+/// tunnels on one connection by default (`limits.max_targets_per_conn`) and
+/// 1024 streams (`limits.max_streams_bidi`). 128 is half of the smaller, so
+/// with the server's defaults the flows leave at least 128 tunnels for
+/// `CONNECT`. It is still far more targets than most programs use at once: a
+/// resolver, a game server or a QUIC server is one each.
+///
+/// A server whose limit is 128 or lower can still be filled by flows. Until
+/// flows end, a new `CONNECT` then waits up to the client's idle timeout of
+/// 30 s for a stream and is reset, or is refused with 503 and reset.
+pub const MAX_UDP_FLOWS: usize = 128;
+
 /// The SOCKS5 listener and the link behind it.
 pub struct Client {
     listener: TcpListener,
