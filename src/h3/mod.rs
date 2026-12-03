@@ -28,6 +28,8 @@
 //!   datagrams that arrive before their session.
 //! * [`request`]: a decoded field section checked and turned into a request.
 //! * [`stream`]: one request stream, from its HEADERS to its last byte.
+//! * `answers`: the count of answers being written on a connection, the room
+//!   in the send window it opens, and the hold it puts on relays (D136).
 //!
 //! The integration suite's client is built on these same modules
 //! (`tests/common/h3client.rs`). Only the `interop` CI job, which drives the
@@ -49,6 +51,7 @@
 //!   code, which is what that call sends. Every operation still in flight then
 //!   fails on its own.
 
+pub(crate) mod answers;
 pub mod connection;
 mod control;
 pub mod error;

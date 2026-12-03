@@ -264,6 +264,7 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     let handle = Handle {
         quic: server.clone(),
         idle: Duration::from_secs(5),
+        send_window: 10_000_000,
         shared: Arc::new(Shared {
             router: Arc::new(Router::new(routed.clone())),
             ..Shared::default()

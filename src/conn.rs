@@ -153,7 +153,11 @@ pub async fn handle(
     // handshake needs a deadline of its own is on
     // `h3api::Connection::handshake`.
     let idle = generation.config.limits.max_idle_timeout();
-    let mut connection = h3api::Connection::handshake(quic, idle, dropped_datagrams).await?;
+    // The send window `quic/transport.rs` gives every connection, which the
+    // HTTP/3 layer raises while an answer is written and then restores (D136).
+    let mut connection =
+        h3api::Connection::handshake(quic, idle, crate::quic::SEND_WINDOW, dropped_datagrams)
+            .await?;
 
     // The view of the peer's SETTINGS handed to the context is the connection's
     // own state rather than a copy of it; `h3api::Connection::peer_settings`

@@ -64,6 +64,7 @@ use tracing::debug;
 use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
 
+use super::answers::Answers;
 use super::control::{critical_stream_closed, serve_stream};
 use super::error::{Code, ConnectionError, Violation};
 use super::frame::{self, BufferBudget};
@@ -211,6 +212,9 @@ pub(crate) struct Shared {
     /// Its own `Arc` because every [`DatagramReceiver`] holds it too, to take
     /// its entry out of the routing table when it is dropped.
     router: Arc<Router>,
+    /// The answers being written on the connection, which open room in its
+    /// send window and hold its relays (D136).
+    pub(super) answers: Answers,
     /// Why this endpoint closed the connection, if it did.
     local_error: OnceLock<Violation>,
     /// Whether a control stream has already been accepted (RFC 9114 §6.2.1).
@@ -302,6 +306,12 @@ pub(crate) struct Handle {
     /// involved. A peer that cannot finish within the time it may stay silent
     /// will not finish.
     pub(super) idle: Duration,
+    /// The connection's send window for relay data, as
+    /// [`Connection::handshake`] was given it.
+    ///
+    /// [`super::answers::Answering`] raises the window above this while an
+    /// answer is being written, and puts it back to this afterwards.
+    pub(super) send_window: u64,
     pub(super) shared: Arc<Shared>,
 }
 
@@ -313,6 +323,8 @@ impl Handle {
         Self {
             quic,
             idle: Duration::from_secs(5),
+            // quinn's default, which is the value the server sets.
+            send_window: 10_000_000,
             shared: Arc::new(Shared::default()),
         }
     }
@@ -518,9 +530,14 @@ impl Connection {
     /// Datagram it drops rather than delivers. The caller supplies it and keeps
     /// a clone, because the count is read for the connection's closing log
     /// line, which is written after everything constructed here is gone.
+    ///
+    /// `send_window` is the send window the transport gave the connection.
+    /// It is the value the window returns to after an answer has been written
+    /// in the room above it (D136).
     pub async fn handshake(
         quic: quicapi::Connection,
         within: Duration,
+        send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
     ) -> Result<Self, ConnectionError> {
         // The peer's SETTINGS are due from here on: its handshake was over
@@ -530,6 +547,7 @@ impl Connection {
         let handle = Handle {
             quic,
             idle: within,
+            send_window,
             shared: Arc::new(Shared {
                 router: Arc::new(Router::new(dropped_datagrams)),
                 ..Shared::default()

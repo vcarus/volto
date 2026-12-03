@@ -379,6 +379,13 @@ const QUINN_DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 1_250_000;
 /// accepted decision, not an oversight. Lifting the outbound cap to match would
 /// add roughly 1.6 GiB of theoretical worst case across `max_connections` (256 by
 /// default) in exchange for throughput we cannot measure a need for.
+///
+/// This is the window relay data gets, and all of it. While an answer to a
+/// request is being written, the HTTP/3 layer raises the connection's window
+/// by [`crate::h3api::ANSWER_ROOM`] and holds relays, so the answer does not
+/// wait for bulk downloads to free this window (D136). The bound on what one
+/// connection holds unacknowledged is therefore this value plus that room
+/// while an answer is being written, and this value otherwise.
 pub const SEND_WINDOW: u64 = 10_000_000;
 
 /// How long after a black-hole detection the next MTU search starts.

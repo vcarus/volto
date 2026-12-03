@@ -33,7 +33,9 @@
 //! this way: the TCP relay and the UDP capsule path.
 
 use bytes::{Bytes, BytesMut};
+use tokio::sync::watch;
 
+use super::answers::Answering;
 use super::connection::{DatagramReceiver, Handle};
 use super::error::{Code, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
@@ -112,9 +114,10 @@ impl Resolver {
             }
         };
 
+        let writer = Writer::new(&handle, send);
         let mut stream = Stream {
             handle,
-            writer: Writer { send },
+            writer,
             frames,
         };
 
@@ -288,6 +291,34 @@ fn frame_header(kind: u64, payload_len: usize) -> Bytes {
     header.freeze()
 }
 
+/// One `write_chunks` call on `send`, polled only while no answer is being
+/// written on the connection (D136).
+///
+/// Every poll reads `gate` and keeps its read lock while it polls quinn. An
+/// answer raises the window under the write lock of the same count, so a write
+/// is never admitted into the room kept for answers. `None` means an answer
+/// had started, and nothing of `frame` was written in this call.
+///
+/// Cancel-safe, as `write_chunks` is: what is left of the frame stays in
+/// `frame`.
+async fn write_unless_answering(
+    send: &mut quicapi::SendStream,
+    gate: &watch::Receiver<usize>,
+    frame: &mut [Bytes],
+) -> Option<Result<(), StreamError>> {
+    let mut write = std::pin::pin!(send.write_chunks(frame));
+    std::future::poll_fn(|cx| {
+        let count = gate.borrow();
+        if *count > 0 {
+            return std::task::Poll::Ready(None);
+        }
+        let polled = write.as_mut().poll(cx);
+        drop(count);
+        polled.map(|written| Some(written.map(drop).map_err(StreamError::from)))
+    })
+    .await
+}
+
 /// A bidirectional request stream.
 pub struct Stream {
     handle: Handle,
@@ -391,11 +422,21 @@ impl Stream {
     /// what RFC 9114 §8.1 gives H3_REQUEST_CANCELLED for. "The request
     /// or its response (including pushed response) is cancelled." Only the
     /// stream ends; the connection carries on serving everything else on it.
+    ///
+    /// # Room for the answer
+    ///
+    /// The answer is counted on its connection for the whole call, the lapsed
+    /// path included (D136). While it is counted, the connection's send window
+    /// has room above what relays may fill, and relays hold their next write.
+    /// So the answer does not wait for bulk downloads on the same connection
+    /// to free the window. This is the only way out of this module to answer a
+    /// request, so every 200 and every refusal is counted.
     pub async fn respond_within(
         &mut self,
         status: Status,
         fields: Fields,
     ) -> Result<(), RespondError> {
+        let _answering = Answering::start(&self.handle);
         match tokio::time::timeout(self.handle.idle, self.respond_with(status, fields)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(RespondError::Failed(error)),
@@ -481,9 +522,27 @@ pub enum RespondError {
 /// The sending half of a split request stream.
 pub struct Writer {
     send: quicapi::SendStream,
+    /// The count of answers being written on the connection, which
+    /// [`Self::send_data_in_place`] waits on to give way to them (D136).
+    answers: watch::Receiver<usize>,
+    /// The same count, read under its lock on every poll of a write.
+    ///
+    /// A second receiver because waiting needs `&mut` and reading needs `&`,
+    /// and one `select!` does both at once.
+    gate: watch::Receiver<usize>,
 }
 
 impl Writer {
+    /// The sending side of a request stream on the connection of `handle`.
+    fn new(handle: &Handle, send: quicapi::SendStream) -> Self {
+        let answers = handle.shared.answers.subscribe();
+        Self {
+            send,
+            gate: answers.clone(),
+            answers,
+        }
+    }
+
     /// Sends `block` as one DATA frame, applying the peer's flow-control
     /// backpressure.
     ///
@@ -506,12 +565,58 @@ impl Writer {
     /// truncation legal, and a FIN in its place is the connection error that
     /// sentence names.
     ///
+    /// # Giving way to an answer
+    ///
+    /// While an answer is being written on the same connection, this does not
+    /// write. The answer has room above the connection's send window, and a
+    /// relay that wrote during the answer would take that room (D136).
+    ///
+    /// So the frame is written in steps. Each step first waits until no answer
+    /// is being written, then calls quinn's `write_chunks`. If an answer
+    /// starts while the step is still waiting for quinn, the step is dropped
+    /// and the loop waits again. Dropping it is safe: quinn documents
+    /// `write_chunks` as cancel-safe ("If this does not resolve, no bytes were
+    /// written"), and it keeps what is left of the frame in the frame's own
+    /// `Bytes`. The steps change nothing in the paragraph above: a caller that
+    /// abandons this call may still leave a truncated frame behind.
+    ///
+    /// The notice that an answer started is not enough on its own. Raising the
+    /// window wakes every relay that quinn holds as blocked, and a woken relay
+    /// can poll its write before that notice reaches it. So every poll of the
+    /// write first reads the count, and holds the count's read lock while it
+    /// polls quinn. The raise takes the count's write lock. So no relay write
+    /// is admitted once the room is open. Both sides take the count's lock
+    /// before quinn's, so the two locks are always taken in the same order.
+    ///
     /// # Panics
     ///
     /// If `block` holds nothing behind its room: a caller with no payload has
     /// reached EOF and has no frame to send.
     pub async fn send_data_in_place(&mut self, block: BytesMut) -> Result<(), StreamError> {
-        self.send.write_chunk(frame::seal_data(block)).await?;
+        let Self {
+            send,
+            answers,
+            gate,
+        } = self;
+        let mut frame = [frame::seal_data(block)];
+        while !frame[0].is_empty() {
+            // An error means the count's sender is gone, so the connection is
+            // gone. The write below then fails with the connection's error.
+            let _ = answers.wait_for(|count| *count == 0).await.map(drop);
+            tokio::select! {
+                biased;
+                // An answer started. The `Ok` pattern turns this arm off if
+                // the connection is gone, so the loop does not spin on it.
+                Ok(()) = async { answers.wait_for(|count| *count > 0).await.map(drop) } => {}
+                // `None` is an answer that started before this arm heard of
+                // it: go round the loop and wait.
+                written = write_unless_answering(send, gate, &mut frame) => {
+                    if let Some(written) = written {
+                        written?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -837,9 +942,10 @@ pub(crate) fn read_stream(
 ) -> Stream {
     let handle = Handle::for_tests(quic);
     let frames = FrameReader::on_request_stream(recv, handle.budget());
+    let writer = Writer::new(&handle, send);
     Stream {
         handle,
-        writer: Writer { send },
+        writer,
         frames,
     }
 }
