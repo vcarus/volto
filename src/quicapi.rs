@@ -53,6 +53,11 @@ pub use quinn::{
     TransportConfig, default_runtime,
 };
 
+// The client side of an endpoint: the configuration `crate::tls::client_config`
+// returns, and the error `Endpoint::connect` returns before any packet is sent.
+#[doc(no_inline)]
+pub use quinn::{ClientConfig, ConnectError};
+
 // Provider seams: the socket the endpoint runs on, which `crate::gate` wraps.
 #[doc(no_inline)]
 pub use quinn::{AsyncUdpSocket, UdpPoller};
@@ -96,13 +101,14 @@ pub mod crypto {
     //!
     //! [`Side`], [`TransportError`] and [`TransportParameters`] sit at
     //! quinn-proto's root and in its `transport_parameters` module. They are
-    //! here because the signatures of [`Session`] and [`ServerConfig`] carry
-    //! them.
+    //! here because the signatures of [`Session`], [`ServerConfig`] and
+    //! [`ClientConfig`] carry them. [`ClientConfig::start_session`] also
+    //! returns [`super::ConnectError`], which is exported once, at the root.
 
     #[doc(no_inline)]
     pub use quinn_proto::crypto::{
-        CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey, ServerConfig,
-        Session, UnsupportedVersion,
+        ClientConfig, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, PacketKey,
+        ServerConfig, Session, UnsupportedVersion,
     };
     #[doc(no_inline)]
     pub use quinn_proto::transport_parameters::TransportParameters;
@@ -116,10 +122,6 @@ pub mod crypto {
     #[cfg(test)]
     pub(crate) use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 }
-
-/// For the tests in `src/` that build a client endpoint.
-#[cfg(test)]
-pub(crate) use quinn::ClientConfig;
 
 /// A peer's application close with `code` and `reason`, as a connection
 /// reports it.
