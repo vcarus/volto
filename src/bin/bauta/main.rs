@@ -10,7 +10,6 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use tracing::{info, warn};
 use volto::client::Client;
 use volto::client::config::Config;
 
@@ -61,19 +60,10 @@ async fn run(config: Config) -> Result<()> {
 
     // `bauta` has no reload, so the means to replace the filter is dropped.
     volto::subscriber::init_tracing(&config.log_level)?;
-    for warning in &config.warnings {
-        warn!(log_id = "9yb31u25", "{warning}");
-    }
-
-    let client = Client::bind(config).await?;
-    info!(
-        log_id = "rsrl181d",
-        version = env!("CARGO_PKG_VERSION"),
-        listen = %client.local_addr()?,
-        "bauta is listening for SOCKS5 clients"
-    );
-    client.run(termination(terminate, interrupt)).await;
-    info!(log_id = "9fl3u4f6", "bauta stopped");
+    Client::bind(config)
+        .await?
+        .run(termination(terminate, interrupt))
+        .await;
     Ok(())
 }
 

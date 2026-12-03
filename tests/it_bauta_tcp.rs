@@ -411,6 +411,82 @@ async fn check_config_accepts_a_good_file_and_refuses_a_bad_one() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("not a loopback address"));
 }
 
+/// The client's own lines survive a filter that keeps only the `volto`
+/// target: a configuration warning, the listening line and the stop line.
+///
+/// The filter rule refuses only filters that turn the `volto` target off, so
+/// these lines must be under it. The interop judge finds the SOCKS5 port in
+/// the listening line.
+#[cfg(unix)]
+#[test]
+fn the_clients_own_lines_survive_a_volto_only_filter() {
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = TempDir::new("bauta-lines");
+    let text = format!(
+        "[server]\n\
+         address = \"127.0.0.1:9\"\n\
+         sni = \"localhost\"\n\
+         certificate_sha256 = \"{}\"\n\
+         [auth]\n\
+         username = \"user1\"\n\
+         password = \"unused\"\n\
+         [socks5]\n\
+         listen = \"127.0.0.1:0\"\n\
+         [log]\n\
+         level = \"volto=debug\"\n",
+        "00".repeat(32)
+    );
+    let config = write_config(&dir, &text);
+    // Readable by others, so that loading the file writes a warning.
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644))
+        .expect("open the file to others");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bauta"))
+        .args(["--config", path(&config)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start bauta");
+    // Read on a thread, so that a missing line is a failure after TIMEOUT
+    // and not a wait for ever.
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let (lines, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut log = String::new();
+    while !log.contains("bauta is listening for SOCKS5 clients") {
+        match read.recv_timeout(TIMEOUT) {
+            Ok(line) => log.push_str(&(line + "\n")),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("no listening line within {TIMEOUT:?}:\n{log}");
+            }
+        }
+    }
+    kill_process(Pid::from_child(&child), Signal::TERM).expect("send SIGTERM");
+    let ended = child.wait().expect("bauta ends");
+    log.extend(read.iter().map(|line| line + "\n"));
+    assert!(ended.success(), "{log}");
+
+    for line in [
+        "the [auth] password in clear text",
+        "bauta is listening for SOCKS5 clients",
+        "bauta stopped",
+    ] {
+        assert!(log.contains(line), "{line:?} is missing:\n{log}");
+    }
+}
+
 /// `--version` names the binary and the crate's version.
 #[test]
 fn version_names_the_binary_and_its_version() {

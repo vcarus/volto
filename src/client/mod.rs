@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use crate::h3api::Fields;
 use config::Config;
@@ -59,18 +59,32 @@ pub struct Client {
 }
 
 impl Client {
-    /// Binds the SOCKS5 listener and the QUIC endpoint. No connection to the
-    /// server is opened until the first request.
+    /// Logs the configuration's warnings, then binds the SOCKS5 listener and
+    /// the QUIC endpoint, and logs the listener's address. No connection to
+    /// the server is opened until the first request.
+    ///
+    /// The client's own lines are written here, under the `volto` target, so
+    /// that every log filter the configuration accepts keeps them.
     pub async fn bind(config: Config) -> Result<Self> {
+        for warning in &config.warnings {
+            warn!(log_id = "9yb31u25", "{warning}");
+        }
         let endpoint = crate::quic::client_endpoint(config.server, config.tls)?;
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("failed to bind socks5.listen = {}", config.listen))?;
-        Ok(Self {
+        let client = Self {
             listener,
             link: Arc::new(Link::new(endpoint, config.server, config.sni)),
             credentials: Arc::new(config.credentials),
-        })
+        };
+        info!(
+            log_id = "rsrl181d",
+            version = env!("CARGO_PKG_VERSION"),
+            listen = %client.local_addr()?,
+            "bauta is listening for SOCKS5 clients"
+        );
+        Ok(client)
     }
 
     /// The address the SOCKS5 listener is bound to.
@@ -109,5 +123,6 @@ impl Client {
         self.link.close();
         tunnels.shutdown().await;
         self.link.closed().await;
+        info!(log_id = "9fl3u4f6", "bauta stopped");
     }
 }
