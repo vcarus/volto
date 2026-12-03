@@ -58,9 +58,6 @@ use path::DatagramPath;
 /// Path prefix of the RFC 9298 §2 default URI template.
 pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 
-/// The `:protocol` token that asks for a UDP tunnel (RFC 9298 §3).
-pub(super) const CONNECT_UDP: &str = "connect-udp";
-
 /// Establishes a UDP tunnel for a `connect-udp` request and runs it.
 pub async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
     let Some((socket, inbound)) = establish(req, &mut stream, ctx).await else {

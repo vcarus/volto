@@ -179,13 +179,55 @@ impl Quota {
     }
 }
 
+/// How many times over a connection may spend `unanswered_packet_budget` before
+/// its sessions are closed instead of muted.
+///
+/// The per-session budget is the RFC 9298 §7 mitigation and it is the right unit
+/// for one conversation: a handshake that legitimately needs several packets
+/// before the first reply must not break, and the default of 64 is generous for
+/// exactly that reason. What it does not bound is how many conversations a
+/// connection may start, so this multiplier is what turns the mitigation into a
+/// bound.
+///
+/// Eight, because a client with several targets that are slow or unreachable at
+/// once is ordinary (a resolver that is down, a peer-to-peer application
+/// probing a stale address list), and one that has spent eight full session
+/// budgets without a single target ever answering is not doing that any more.
+/// The product is what a connection can reflect at silent targets in its whole
+/// life: 512 packets at the defaults, where the per-session budget alone sets no
+/// limit. A client that wants another allowance pays for another handshake,
+/// which is the price this server charges everywhere else.
+///
+/// Not a configuration key. `unanswered_packet_budget` already carries the
+/// meaning "how much this proxy will send into silence", an operator who
+/// changes it moves both halves together, and zero switches both off. A second
+/// key would be a second thing to get wrong for a bound that is a multiple of
+/// the first (D86 counts the configuration surface as a cost).
+pub const CONNECTION_UNANSWERED_MULTIPLIER: u32 = 8;
+
+// A multiplier of one would make the connection's allowance the session's, so
+// a client could reflect its whole budget again at every new session and the
+// bound this constant exists to add would not exist.
+const _: () = assert!(CONNECTION_UNANSWERED_MULTIPLIER >= 2);
+
+// The product is taken with `saturating_mul`, which is right for a value an
+// operator chose but would be silent for the shipped one: a default that
+// saturated would mean the connection budget is `u32::MAX` rather than eight
+// session budgets, and the arithmetic in the constant's doc above would be
+// wrong.
+const _: () = assert!(
+    crate::config::DEFAULT_UNANSWERED_PACKET_BUDGET
+        .checked_mul(CONNECTION_UNANSWERED_MULTIPLIER)
+        .is_some()
+);
+
 /// Packets one connection's UDP sessions may send towards targets that have
 /// never answered (RFC 9298 §7).
 ///
 /// Two halves from one number, `[security] unanswered_packet_budget`. The
 /// per-session half ([`Self::per_session`]) is what RFC 9298 §7 asks for, and
 /// it is recreated by opening a session; the connection's half,
-/// [`super::CONNECTION_UNANSWERED_MULTIPLIER`] session budgets created with the
+/// [`CONNECTION_UNANSWERED_MULTIPLIER`] session budgets created with the
 /// connection, is the bound.
 ///
 /// **A session whose target answers repays what that session spent**, and
@@ -225,7 +267,7 @@ impl Unanswered {
     pub(crate) fn new(per_session: u32) -> Self {
         // Saturating for a value an operator chose; the shipped default is
         // asserted not to saturate beside the multiplier.
-        let total = per_session.saturating_mul(super::CONNECTION_UNANSWERED_MULTIPLIER);
+        let total = per_session.saturating_mul(CONNECTION_UNANSWERED_MULTIPLIER);
         Self {
             per_session,
             remaining: AtomicU32::new(total),

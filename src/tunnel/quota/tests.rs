@@ -185,7 +185,7 @@ const CAP: u32 = 100;
 #[test]
 fn a_refund_returns_a_sessions_own_charge_and_no_more() {
     const BUDGET: u32 = 3;
-    const TOTAL: u32 = BUDGET * super::super::CONNECTION_UNANSWERED_MULTIPLIER;
+    const TOTAL: u32 = BUDGET * CONNECTION_UNANSWERED_MULTIPLIER;
 
     let unanswered = Unanswered::new(BUDGET);
     for _ in 0..TOTAL {
@@ -229,7 +229,7 @@ fn the_connections_unanswered_total_is_spent_exactly_once() {
     const BUDGET: u32 = 3;
 
     let unanswered = Unanswered::new(BUDGET);
-    for packet in 0..BUDGET * super::super::CONNECTION_UNANSWERED_MULTIPLIER {
+    for packet in 0..BUDGET * CONNECTION_UNANSWERED_MULTIPLIER {
         assert!(
             unanswered.charge(),
             "packet {packet} is inside the connection's total"

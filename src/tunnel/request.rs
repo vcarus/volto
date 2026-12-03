@@ -2,7 +2,8 @@
 
 use crate::h3api::{Method, Request};
 
-use super::udp;
+/// The `:protocol` token that asks for a UDP tunnel (RFC 9298 §3).
+const CONNECT_UDP: &str = "connect-udp";
 
 /// How a request should be handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +32,7 @@ pub(crate) fn route(req: &Request) -> Route<'_> {
 
     match req.protocol.as_deref() {
         None => Route::Tcp,
-        Some(udp::CONNECT_UDP) => Route::ConnectUdp,
+        Some(CONNECT_UDP) => Route::ConnectUdp,
         Some(protocol) => Route::UnsupportedProtocol(protocol),
     }
 }
@@ -211,7 +212,7 @@ pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
 mod tests {
     use super::*;
     use crate::h3api::FieldValue;
-    use crate::tunnel::tcp;
+    use crate::tunnel::{tcp, udp};
 
     fn connect_with_protocol(protocol: Option<&str>) -> Request {
         let mut req = Request::new(Method::Connect);
