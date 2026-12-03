@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -40,7 +41,7 @@ pub(super) async fn run(
     link: &Link,
     credentials: &Fields,
 ) {
-    let Some(connection) = link.connection().await else {
+    let Some(mut connection) = link.connection().await else {
         let _ = local
             .write_all(&socks5::reply(socks5::GENERAL_FAILURE, socks5::NO_ADDRESS))
             .await;
@@ -61,7 +62,8 @@ pub(super) async fn run(
     let mut tunnel = Tunnel::default();
     let ended = tunnel
         .carry(
-            &connection,
+            &mut connection,
+            link,
             authority,
             credentials,
             &mut local.socket,
@@ -124,19 +126,22 @@ impl Tunnel {
     /// Sends the CONNECT for `authority` and relays both directions until
     /// both have ended.
     ///
-    /// On a failure the stream is reset here, and the caller resets the local
-    /// socket.
+    /// On a failure the stream is reset here. The local socket is reset by
+    /// the drop of the caller's [`Local`].
+    ///
+    /// `connection` may be replaced by another from `link`, as
+    /// [`send_connect`] describes. The caller holds it until the tunnel ends.
     async fn carry(
         &mut self,
-        connection: &ClientConnection,
+        connection: &mut Arc<ClientConnection>,
+        link: &Link,
         authority: &str,
         credentials: &Fields,
         local: &mut TcpStream,
         early: &[u8],
     ) -> Result<(), Failure> {
         let started = Instant::now();
-        let (mut writer, pending) = connection
-            .connect(authority, credentials)
+        let (mut writer, pending) = send_connect(connection, link, authority, credentials)
             .await
             .map_err(Failure::Stream)?;
         let (mut read, mut write) = local.split();
@@ -154,6 +159,32 @@ impl Tunnel {
             writer.reset(Code::H3_REQUEST_CANCELLED);
         }
         carried.map(drop)
+    }
+}
+
+/// Sends the CONNECT for `authority` on `connection`.
+///
+/// The link hands out a connection only while it takes requests, but a
+/// GOAWAY may arrive before the request is opened. The request is then
+/// refused here with nothing sent, and the SOCKS5 client has already been
+/// told it succeeded. So the link is asked once more, and `connection`
+/// becomes the one it gives. That happens once, not in a loop. A request the
+/// server itself refused or reset is not sent again.
+async fn send_connect(
+    connection: &mut Arc<ClientConnection>,
+    link: &Link,
+    authority: &str,
+    credentials: &Fields,
+) -> Result<(Writer, PendingResponse), StreamError> {
+    match connection.connect(authority, credentials).await {
+        Err(error) if refused_by_goaway(&error) => {
+            let Some(next) = link.connection().await else {
+                return Err(error);
+            };
+            *connection = next;
+            connection.connect(authority, credentials).await
+        }
+        sent => sent,
     }
 }
 
@@ -224,6 +255,50 @@ impl fmt::Display for Outcome<'_> {
             Err(Failure::Refused(status)) => write!(f, "refused with {status}"),
             Err(Failure::Stream(error)) => write!(f, "stream failed: {error}"),
             Err(Failure::Local(error)) => write!(f, "local socket failed: {error}"),
+        }
+    }
+}
+
+/// Whether `error` is the refusal [`ClientConnection::connect`] gives, with
+/// nothing sent, on a connection that has received GOAWAY.
+///
+/// `connect` reports that refusal as a local error with H3_REQUEST_REJECTED,
+/// and no other local error of `connect` has that code. A reset by the server
+/// is a `RemoteTerminate`, whatever its code, so it is never taken for this.
+fn refused_by_goaway(error: &StreamError) -> bool {
+    matches!(error, StreamError::Local(violation) if violation.code() == Code::H3_REQUEST_REJECTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h3api::{ConnectionError, Violation};
+
+    /// Only the local refusal after GOAWAY is retried. A reset by the server
+    /// is not, whatever its code, and nor is any other failure.
+    #[test]
+    fn only_the_local_refusal_after_goaway_is_retried() {
+        let goaway = StreamError::Local(Violation::stream(
+            Code::H3_REQUEST_REJECTED,
+            "the server has sent GOAWAY",
+        ));
+        assert!(refused_by_goaway(&goaway));
+
+        for other in [
+            StreamError::RemoteTerminate {
+                code: Code::H3_REQUEST_REJECTED,
+            },
+            StreamError::Local(Violation::stream(
+                Code::H3_REQUEST_CANCELLED,
+                "no request stream could be opened within one idle timeout",
+            )),
+            StreamError::Local(Violation::stream(
+                Code::H3_MESSAGE_ERROR,
+                "an :authority that is not an authority",
+            )),
+            StreamError::Connection(ConnectionError::Timeout),
+        ] {
+            assert!(!refused_by_goaway(&other), "{other}");
         }
     }
 }
