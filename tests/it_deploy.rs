@@ -1053,6 +1053,46 @@ fn the_embedded_key_accepts_a_signature_made_with_the_release_key() {
     assert!(stdout_of(&output).contains("signature verified"));
 }
 
+/// The key the script names as the next one is the key the releases after the
+/// change will be signed with.
+///
+/// The fixture is the same list signed with that key, whose private half no
+/// test can reach either. When the change is complete the key moves to
+/// `RELEASE_SIGNER`, `RELEASE_SIGNER_NEXT` becomes empty, and this fixture
+/// replaces `SHA256SUMS.sig`.
+#[test]
+fn the_embedded_next_key_accepts_a_signature_made_with_the_next_release_key() {
+    let fixture = repo_root().join("tests/fixtures/release-signature");
+    let output = verify_signature(
+        &install_root("embedded-next-key"),
+        None,
+        &fixture.join("SHA256SUMS"),
+        &fixture.join("SHA256SUMS.next.sig"),
+    );
+
+    assert!(
+        output.status.success(),
+        "RELEASE_SIGNER_NEXT in script/deploy.sh no longer verifies the fixture \
+         signed by the next release key: {}",
+        stderr_of(&output)
+    );
+    assert!(stdout_of(&output).contains("signature verified"));
+
+    // With the trusted key replaced, neither embedded key counts.
+    let dir = scratch_tree("deploy", "next-key-replaced", &[]);
+    let other = generate_key(&dir, "other");
+    let output = verify_signature(
+        &dir,
+        Some(&other),
+        &fixture.join("SHA256SUMS"),
+        &fixture.join("SHA256SUMS.next.sig"),
+    );
+    assert!(
+        !output.status.success(),
+        "VOLTO_DEPLOY_SIGNER must replace both embedded keys"
+    );
+}
+
 /// The four ways a signature can be wrong, each refused, beside the one way it
 /// is right. Run through `--verify-signature`, which calls the function the
 /// install path calls.
@@ -1179,10 +1219,18 @@ fn download(name: &str, sums: impl Fn(&str) -> String, signer: Option<&str>) -> 
 /// script's own `signature_is_valid` beside it. The last line of standard
 /// output reports whether the function recorded a verified signature.
 fn verify_release(download: &Download, allow_unsigned: bool) -> Output {
+    verify_release_naming_next(download, "", allow_unsigned)
+}
+
+/// [`verify_release`] with `next` as `RELEASE_SIGNER_NEXT`, the key that is
+/// replacing the trusted one; empty is no change of key under way.
+fn verify_release_naming_next(download: &Download, next: &str, allow_unsigned: bool) -> Output {
     let signature_is_valid = shell_function_body("script/deploy.sh", "signature_is_valid");
+    let release_signature_is_valid =
+        shell_function_body("script/deploy.sh", "release_signature_is_valid");
     let prelude = format!(
-        "{signature_is_valid}\n}}\n\
-         RELEASE_SIGNER='{}'\nSIGN_NAMESPACE={SIGN_NAMESPACE}\n\
+        "{signature_is_valid}\n}}\n{release_signature_is_valid}\n}}\n\
+         RELEASE_SIGNER='{}'\nRELEASE_SIGNER_NEXT='{next}'\nSIGN_NAMESPACE={SIGN_NAMESPACE}\n\
          TMP='{}'\nNAME={ARCHIVE}\nTAG=v9.9.9\n\
          ALLOW_UNSIGNED={}\nRELEASE_IS_SIGNED=0\n\
          trap 'echo \"signed=$RELEASE_IS_SIGNED\"' EXIT",
@@ -1225,6 +1273,61 @@ fn a_signed_release_whose_archive_matches_its_list_is_accepted() {
     assert!(
         stdout.ends_with("signed=1\n"),
         "a verified signature must be recorded: {stdout}"
+    );
+}
+
+/// While a change of key is under way the script names a second key, and a
+/// release signed with either is installed.
+///
+/// The release here is signed by `stranger`. Named as `RELEASE_SIGNER_NEXT` it
+/// is accepted, and the run says which key signed. Not named, the same release
+/// is refused, and so is a release signed by a third key while `stranger` is
+/// named: the second line adds one key and nothing else.
+#[test]
+fn a_release_signed_with_the_next_key_is_accepted_only_while_that_key_is_named() {
+    let honest = |digest: &str| format!("{digest}  {ARCHIVE}.tar.gz\n");
+    let by_next = download("verify-next", honest, Some("stranger"));
+    let next = fs::read_to_string(by_next.dir.join("stranger.pub")).unwrap();
+    let next = next.trim();
+
+    let output = verify_release_naming_next(&by_next, next, false);
+    assert!(
+        output.status.success(),
+        "a release signed with the key named as next must verify: {}",
+        stderr_of(&output)
+    );
+    let stdout = stdout_of(&output);
+    assert!(
+        stdout.contains("SHA256SUMS is signed by the release key")
+            && stdout.contains("the signature is by RELEASE_SIGNER_NEXT")
+            && stdout.ends_with("signed=1\n"),
+        "the run must record the signature and say which key made it: {stdout}"
+    );
+
+    let output = verify_release(&by_next, false);
+    assert!(
+        !output.status.success(),
+        "the same release must be refused once no next key is named"
+    );
+
+    // The release key's own signature says nothing about a next key.
+    let by_current = download("verify-current-beside-next", honest, Some("trusted"));
+    let output = verify_release_naming_next(&by_current, next, false);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(!stdout_of(&output).contains("RELEASE_SIGNER_NEXT"));
+
+    // A third key, with a next key named.
+    let third = generate_key(&by_next.dir, "third");
+    let by_third = download("verify-third", honest, Some("stranger"));
+    let output = verify_release_naming_next(&by_third, &third, false);
+    assert!(
+        !output.status.success(),
+        "naming a next key must not admit a key that is neither"
+    );
+    assert!(
+        stderr_of(&output).contains("is not signed by the release key"),
+        "{}",
+        stderr_of(&output)
     );
 }
 
@@ -1382,6 +1485,22 @@ fn the_trusted_key_is_a_literal_and_only_a_signed_release_replaces_the_script() 
         assignments[0].starts_with("RELEASE_SIGNER='ssh-ed25519 ") && !assignments[0].contains('$'),
         "RELEASE_SIGNER is a literal key, not an expansion: {}",
         assignments[0]
+    );
+    let next: Vec<&&str> = code
+        .iter()
+        .filter(|line| line.contains("RELEASE_SIGNER_NEXT="))
+        .collect();
+    assert_eq!(
+        next.len(),
+        1,
+        "RELEASE_SIGNER_NEXT is assigned once: {next:?}"
+    );
+    assert!(
+        (next[0] == &"RELEASE_SIGNER_NEXT=''"
+            || next[0].starts_with("RELEASE_SIGNER_NEXT='ecdsa-sha2-nistp384 "))
+            && !next[0].contains('$'),
+        "RELEASE_SIGNER_NEXT is empty or a literal key, not an expansion: {}",
+        next[0]
     );
 
     // The installed copy of the script is replaced from the release in one

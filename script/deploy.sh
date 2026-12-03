@@ -9,8 +9,9 @@
 # acquire_lock, the ownership of /etc/volto at converge_ownership.
 #
 # A release is trusted for one reason: its SHA256SUMS carries a signature made
-# with the release key, whose public half is RELEASE_SIGNER below. The checksum
-# only ties the tarball to that signed list. What the signature does and does
+# with the release key, whose public half is RELEASE_SIGNER below, or with the
+# key that is replacing it, RELEASE_SIGNER_NEXT. The checksum only ties the
+# tarball to that signed list. What the signature does and does
 # not vouch for: docs/deployment.md#the-release-signature
 #
 # --allow-unsigned installs a release from before FIRST_SIGNED_VERSION, whose
@@ -68,9 +69,17 @@ ALLOW_UNSIGNED=0
 
 # The public half of the release key, in OpenSSH form. Every release's
 # SHA256SUMS is signed with the private half, under the namespace below. This
-# line is the only trust anchor: the installed copy of this script is owned by
-# root, and a new key reaches a host inside a release the old key signed.
+# line and the next are the only trust anchors: the installed copy of this
+# script is owned by root, and a new key reaches a host inside a release the
+# old key signed.
 RELEASE_SIGNER='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChpIMVExa8wenp/vVCQr8t/7Vt2vt00byMqvX9Csbee'
+# The key that is replacing RELEASE_SIGNER, or empty when no change is under
+# way. Its signature is accepted as RELEASE_SIGNER's is. A change of key takes
+# two releases. The first is signed with RELEASE_SIGNER and names the new key
+# here, so a host that installs it trusts both. The second is signed with the
+# new key and names it as RELEASE_SIGNER. A host that skips the first cannot
+# verify the second and installs the first by --tag.
+RELEASE_SIGNER_NEXT='ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBEyetWeS5D8UZVaS1bRjdMYCmPZWljVsT1lQpJ5EOB07qgNTbR0T85mHb7rIwHZHY7hbb64SQTEwjnY2ptGUNHxfGbX1ZEhGmL3Py6Mf9gsp5d3I3/gjkpLj21VLdFAvqg=='
 # The sshsig namespace, which keeps a signature made for anything else (a git
 # commit, a login) from being presented as a release signature.
 SIGN_NAMESPACE=volto-release
@@ -90,6 +99,7 @@ TAG_WAS_RESOLVED=0
 # Set once the release being installed has had its signature verified. Only
 # then does this script replace its installed copy from the release.
 RELEASE_IS_SIGNED=0
+SIGNED_BY=""
 INSTALL_ARGS=()
 # The first-install password, from -w or the environment. It reaches the
 # installer through that call's environment, never through its arguments:
@@ -322,6 +332,20 @@ signature_is_valid() {
     return "$status"
 }
 
+# True when the file $2 is a signature over the file $1 made by RELEASE_SIGNER
+# or, while a change of key is under way, by RELEASE_SIGNER_NEXT. Sets SIGNED_BY
+# to `current` or `next`.
+release_signature_is_valid() {
+    SIGNED_BY=""
+    if signature_is_valid "$RELEASE_SIGNER" "$1" "$2"; then
+        SIGNED_BY=current
+    elif [ -n "$RELEASE_SIGNER_NEXT" ] && signature_is_valid "$RELEASE_SIGNER_NEXT" "$1" "$2"; then
+        SIGNED_BY=next
+    else
+        return 1
+    fi
+}
+
 # Verifies the downloaded release in $TMP: the signature over SHA256SUMS, then
 # the archive $NAME.tar.gz against the one line of that list that names it.
 # Ends the run on any failure. Sets RELEASE_IS_SIGNED when a signature was
@@ -344,10 +368,12 @@ verify_release() {
     local line expected actual
 
     if [ -f "$TMP/SHA256SUMS.sig" ]; then
-        signature_is_valid "$RELEASE_SIGNER" "$TMP/SHA256SUMS" "$TMP/SHA256SUMS.sig" ||
+        release_signature_is_valid "$TMP/SHA256SUMS" "$TMP/SHA256SUMS.sig" ||
             die "SHA256SUMS in $TAG is not signed by the release key -- refusing to install it"
         RELEASE_IS_SIGNED=1
         note "SHA256SUMS is signed by the release key"
+        [ "$SIGNED_BY" = current ] ||
+            note "the signature is by RELEASE_SIGNER_NEXT, the key that is replacing the release key"
     elif [ "$ALLOW_UNSIGNED" -eq 1 ]; then
         note "$TAG carries no SHA256SUMS.sig; continuing because --allow-unsigned was given"
     else
@@ -676,16 +702,20 @@ fi
 # The same function the install path calls, on two files somebody already has.
 # It is how the release is checked before it is published, and how a test
 # reaches the verification without root or the network. VOLTO_DEPLOY_SIGNER
-# replaces the key here and nowhere else: the install path below reads
-# RELEASE_SIGNER and no variable, so the environment cannot change which key a
-# host trusts.
+# replaces both keys here and nowhere else: the install path below reads
+# RELEASE_SIGNER and RELEASE_SIGNER_NEXT and no variable, so the environment
+# cannot change which key a host trusts.
 if [ "$VERIFY_ONLY" -eq 1 ]; then
     [ "$ARGUMENT_COUNT" -eq 3 ] ||
         die "--verify-signature takes two files and no other option: it checks a signature and deploys nothing"
     command -v ssh-keygen >/dev/null 2>&1 || die "ssh-keygen is required"
     [ -f "$VERIFY_SUMS" ] || die "no such file: $VERIFY_SUMS"
     [ -f "$VERIFY_SIG" ] || die "no such file: $VERIFY_SIG"
-    signature_is_valid "${VOLTO_DEPLOY_SIGNER:-$RELEASE_SIGNER}" "$VERIFY_SUMS" "$VERIFY_SIG" ||
+    if [ -n "${VOLTO_DEPLOY_SIGNER:-}" ]; then
+        signature_is_valid "$VOLTO_DEPLOY_SIGNER" "$VERIFY_SUMS" "$VERIFY_SIG"
+    else
+        release_signature_is_valid "$VERIFY_SUMS" "$VERIFY_SIG"
+    fi ||
         die "$VERIFY_SIG is not the release key's signature over $VERIFY_SUMS"
     echo "signature verified: $VERIFY_SIG over $VERIFY_SUMS"
     exit 0
