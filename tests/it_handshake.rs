@@ -706,18 +706,26 @@ async fn a_full_server_makes_a_newcomer_validate_its_address_before_it_evicts() 
         .expect("a client that answers the Retry must still be admitted");
 
     // The client's ClientHello carries an X25519MLKEM768 share and spans two
-    // Initial datagrams. Each arrives without a token and is answered with a
-    // Retry of its own, because the server keeps nothing between them; the
-    // client acts on the first (RFC 9000 §17.2.5.2: "A client MUST accept and
-    // process at most one Retry packet for each connection attempt"). What
-    // comes back with the token draws none.
-    let unvalidated = unvalidated.load(Ordering::Relaxed);
-    assert!(unvalidated >= 1, "the newcomer's first flight has no token");
-    assert_eq!(
+    // Initial datagrams, both without a token. quinn holds the second for the
+    // first one's `Incoming` while that is still undecided and drops it with
+    // the Retry; if the second arrives after the decision it is a new
+    // `Incoming` and gets a Retry of its own. So the first flight draws one
+    // Retry or two, by timing, and the client acts on the first (RFC 9000
+    // §17.2.5.2: "A client MUST accept and process at most one Retry packet
+    // for each connection attempt"). What comes back with the token draws
+    // none, which is what the upper bound holds.
+    let (retries, unvalidated) = (
         retries.load(Ordering::Relaxed),
-        unvalidated,
-        "a full server must answer each Initial datagram without a token with one Retry, \
-         and nothing that carries its token with another"
+        unvalidated.load(Ordering::Relaxed),
+    );
+    assert!(
+        retries >= 1,
+        "a full server must answer an unvalidated newcomer with a Retry"
+    );
+    assert!(
+        retries <= unvalidated,
+        "{retries} Retry packets for {unvalidated} Initial datagrams without a token: \
+         a datagram that carries the token must not draw another"
     );
     // And the Retry really is a step on the way to eviction rather than a
     // substitute for it: the slot changed hands.
