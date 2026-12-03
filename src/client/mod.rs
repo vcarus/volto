@@ -80,8 +80,8 @@ impl Client {
             .context("failed to read the SOCKS5 listener's address")
     }
 
-    /// Serves SOCKS5 clients until `stop` completes, then ends every tunnel
-    /// and association, and closes the connection with H3_NO_ERROR.
+    /// Serves SOCKS5 clients until `stop` completes, then closes every
+    /// connection with H3_NO_ERROR and ends every tunnel and association.
     pub async fn run(self, stop: impl Future<Output = ()>) {
         let mut tunnels = JoinSet::new();
         tokio::pin!(stop);
@@ -102,9 +102,12 @@ impl Client {
                 Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
             }
         }
-        // The tunnels go first: each holds its connection, and a connection
-        // that received GOAWAY is closed by the drop of its last tunnel.
+        // The connections close before any task is aborted. An aborted task
+        // drops its request stream, and on an open connection that drop
+        // finishes the stream: the server would pass a clean end to the
+        // target, and a UDP flow could leave half a capsule followed by a FIN.
+        self.link.close();
         tunnels.shutdown().await;
-        self.link.close().await;
+        self.link.closed().await;
     }
 }

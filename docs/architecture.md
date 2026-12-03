@@ -221,7 +221,7 @@ The client's QUIC settings are the server's defaults with four changes: an idle 
 
 ### One SOCKS5 connection
 
-A name in a SOCKS5 request is passed to the server as a name, so the server resolves it and `bauta` never does. For a `CONNECT`, `tcp.rs` takes a connection from the link and answers the SOCKS5 client with success at once. It then sends the CONNECT request, and the bytes that arrived after the SOCKS5 request as its first DATA frame. The upload starts without waiting for the response. The download direction waits for it. A response other than 2xx, a reset stream, a lost connection or a failed local socket closes the local socket with a reset. A clean end is passed on as a clean end: the local EOF finishes the request stream, and the end of the stream shuts down the local socket's write side.
+A name in a SOCKS5 request is passed to the server as a name, so the server resolves it and `bauta` never does. For a `CONNECT`, `tcp.rs` takes a connection from the link and answers the SOCKS5 client with success at once. It then sends the CONNECT request, and the bytes that arrived after the SOCKS5 request as its first DATA frame. The upload starts without waiting for the response. The download direction waits for it. A response other than 2xx, a reset stream, a lost connection or a failed local socket closes the local socket with a reset. So does the client's stop, which first closes every connection to the server, so that no tunnel it cuts off reaches either end as a clean end. A clean end is passed on as a clean end: the local EOF finishes the request stream, and the end of the stream shuts down the local socket's write side.
 
 ### One UDP association
 

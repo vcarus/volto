@@ -333,6 +333,52 @@ async fn a_stopped_client_ends_its_run() {
         .expect("the run did not panic");
 }
 
+/// A tunnel cut off in the middle of a transfer by the client's stop ends as
+/// a reset at both ends, never as a clean end.
+///
+/// The target sends the start of a response and then reads, and reports how
+/// its read ended. The local socket has read that start when the client
+/// stops.
+#[tokio::test]
+async fn a_stop_in_the_middle_of_a_transfer_resets_both_ends() {
+    let server = TestServer::start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the target");
+    let target = listener.local_addr().expect("the target's address");
+    let ended = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("the tunnel's connection");
+        socket.write_all(b"partial").await.expect("write");
+        let mut rest = Vec::new();
+        tokio::time::timeout(TIMEOUT, socket.read_to_end(&mut rest))
+            .await
+            .expect("the target's read must end")
+    });
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (mut socket, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    let mut start = [0; 7];
+    tokio::time::timeout(TIMEOUT, socket.read_exact(&mut start))
+        .await
+        .expect("the start must arrive")
+        .expect("read the start");
+
+    bauta
+        .stop
+        .take()
+        .expect("not stopped yet")
+        .send(())
+        .expect("the client runs");
+
+    let mut rest = Vec::new();
+    let local = tokio::time::timeout(TIMEOUT, socket.read_to_end(&mut rest))
+        .await
+        .expect("the local read must end");
+    assert!(local.is_err(), "the local side read a clean end: {local:?}");
+    let target = ended.await.expect("the target task");
+    assert!(target.is_err(), "the target read a clean end: {target:?}");
+}
+
 /// Runs the `bauta` binary with `args`.
 fn run_bauta(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_bauta"))

@@ -6,11 +6,12 @@
 //! a connection is open, so that a server that cannot be reached is a SOCKS5
 //! failure and not a silent close.
 //!
-//! After the answer, every way the tunnel can fail closes the local socket
-//! with a reset: a refused CONNECT, a reset stream, a lost connection and a
-//! local socket that failed. A clean end in one direction is passed on as a
-//! clean end: the local EOF finishes the stream, and the stream's end shuts
-//! down the local write side.
+//! After the answer, every way the tunnel can end other than a clean end
+//! closes the local socket with a reset: a refused CONNECT, a reset stream, a
+//! lost connection, a local socket that failed, and the task's abort when the
+//! client stops. A clean end in one direction is passed on as a clean end:
+//! the local EOF finishes the stream, and the stream's end shuts down the
+//! local write side.
 
 use std::fmt;
 use std::io;
@@ -53,13 +54,21 @@ pub(super) async fn run(
         return;
     }
 
+    let mut local = Local {
+        socket: local,
+        clean: false,
+    };
     let mut tunnel = Tunnel::default();
     let ended = tunnel
-        .carry(&connection, authority, credentials, &mut local, early)
+        .carry(
+            &connection,
+            authority,
+            credentials,
+            &mut local.socket,
+            early,
+        )
         .await;
-    if ended.is_err() {
-        let _ = local.set_zero_linger();
-    }
+    local.clean = ended.is_ok();
     debug!(
         authority,
         response_ms = %crate::logfmt::or_dash(tunnel.answered.map(|time| time.as_millis())),
@@ -68,6 +77,25 @@ pub(super) async fn run(
         ended = %Outcome(&ended),
         "tunnel ended"
     );
+}
+
+/// The local socket of a tunnel whose SOCKS5 answer has gone out.
+///
+/// The drop resets the socket unless `clean` is set, so that a task aborted
+/// in the middle of a transfer resets it too. A plain drop would send a FIN,
+/// and the local client would read a clean end of a cut-off transfer.
+struct Local {
+    socket: TcpStream,
+    /// Whether both directions of the tunnel ended cleanly.
+    clean: bool,
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        if !self.clean {
+            let _ = self.socket.set_zero_linger();
+        }
+    }
 }
 
 /// What one tunnel carried, for its log line.

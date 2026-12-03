@@ -30,6 +30,10 @@
 //! while an answer is being written (D136). It is named here so that the
 //! documentation of `quic::SEND_WINDOW` can state the bound with it.
 //!
+//! [`varint`] turns a [`Code`] into the QUIC error code that carries it, for
+//! a caller that closes a connection or a stream through quinn directly, as
+//! the client does when it closes its endpoint.
+//!
 //! The layer has two halves. [`Connection`] is the server half, which the
 //! proxy uses. [`ClientConnection`] is the client half, which sends
 //! classic and extended CONNECT requests. A client request's [`Writer`] is
@@ -39,7 +43,6 @@
 //! [`PeerSettings`], [`DatagramReceiver`] and the error types are the same
 //! types on both halves.
 
-pub use crate::h3::MAX_FIELD_SECTION_SIZE;
 pub use crate::h3::answers::ANSWER_ROOM;
 pub use crate::h3::client::{
     ClientConnection, ConnectResponse, DatagramSender, ExtendedConnect, PendingResponse,
@@ -49,6 +52,7 @@ pub use crate::h3::error::{Code, ConnectionError, StreamError};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
 pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
+pub use crate::h3::{MAX_FIELD_SECTION_SIZE, varint};
 
 /// Connection close code used when a peer exhausts its authentication attempts.
 ///

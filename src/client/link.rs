@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{error, info};
 
-use crate::h3api::ClientConnection;
+use crate::h3api::{self, ClientConnection, Code};
 use crate::quicapi;
 use crate::tls::HandshakeData;
 
@@ -202,14 +202,17 @@ impl Link {
         Ok(connection)
     }
 
-    /// Closes the connection, and waits a moment for the close to leave.
+    /// Closes every connection the link has opened with H3_NO_ERROR: the
+    /// current one, and any that received GOAWAY and still carries tunnels.
     ///
-    /// A connection that received GOAWAY is closed by the drop of the
-    /// tunnels that hold it, which the caller ends first.
-    pub(super) async fn close(&self) {
-        if let Some(current) = self.state.lock().await.current.take() {
-            current.close("bauta is stopping");
-        }
+    /// Closing the endpoint closes all of them in one call.
+    pub(super) fn close(&self) {
+        self.endpoint
+            .close(h3api::varint(Code::H3_NO_ERROR), b"bauta is stopping");
+    }
+
+    /// Waits a moment for the closes [`Link::close`] started to leave.
+    pub(super) async fn closed(&self) {
         let _ = tokio::time::timeout(
             crate::shutdown::CLOSE_FLUSH_TIMEOUT,
             self.endpoint.wait_idle(),
