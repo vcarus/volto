@@ -165,8 +165,10 @@ impl Config {
                 .context("server.ech_config is not base64")?;
             settings.ech_config_list = Some(list.to_vec());
         }
-        let tls =
-            crate::tls::client_config(settings).context("server.ech_config cannot be used")?;
+        // The error of `client_config` names the part that failed, such as the
+        // ECHConfigList, so the context names only the table.
+        let tls = crate::tls::client_config(settings)
+            .context("the TLS configuration cannot be built from [server]")?;
 
         let credentials = basic_credentials(&file.auth)?;
 
@@ -366,7 +368,11 @@ mod tests {
 
         // Base64 that decodes to no ECHConfigList libssl reads.
         let error = refusal(&file("ech_config = \"AAAA\"", ""));
-        assert!(error.contains("cannot be used"), "{error}");
+        assert!(
+            error.contains("the TLS configuration cannot be built from [server]"),
+            "{error}"
+        );
+        assert!(error.contains("ech_config_list"), "{error}");
     }
 
     #[test]
