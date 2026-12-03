@@ -1,5 +1,9 @@
 //! One server-side HTTP/3 connection: SETTINGS, the control stream, GOAWAY.
 //!
+//! The state and the tasks below are shared with the client half
+//! ([`super::client`]). The few places where a rule depends on which end this
+//! is read `Role` from the connection's shared state.
+//!
 //! # Shape
 //!
 //! A connection is three things:
@@ -119,17 +123,35 @@ const REQUEST_STREAM_STEP: u64 = 4;
 /// once per session.
 pub const PEER_SETTINGS_WAIT: Duration = Duration::from_millis(333);
 
-/// What the peer's SETTINGS say about HTTP Datagrams, and whether the frame
-/// has been read.
+/// Which end of the connection this endpoint is.
+///
+/// Read at the few places where RFC 9114 gives the two ends different rules:
+/// which SETTINGS this endpoint sends, which reader the peer's control stream
+/// gets, what a push stream from the peer means, and what CANCEL_PUSH,
+/// MAX_PUSH_ID and GOAWAY from the peer may carry (`super::control`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Role {
+    /// The server half: [`Connection`].
+    #[default]
+    Server,
+    /// The client half: [`super::client::ClientConnection`].
+    Client,
+}
+
+/// What the peer's SETTINGS say about HTTP Datagrams and extended CONNECT,
+/// and whether the frame has been read.
 ///
 /// A live view, not a copy: the reader of the peer's control stream writes
-/// both halves, and every holder sees them change. The sessions in
+/// every part of it, and every holder sees them change. The sessions in
 /// `tunnel::udp` hold one through their connection's context.
 #[derive(Clone, Debug)]
 pub struct PeerSettings {
     /// Whether the peer advertised `SETTINGS_H3_DATAGRAM = 1`. The
     /// connection's own flag, [`Shared::peer_datagrams`].
     datagrams: Arc<AtomicBool>,
+    /// Whether the peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`. The
+    /// connection's own flag, [`Shared::peer_connect_protocol`].
+    connect_protocol: Arc<AtomicBool>,
     /// True once the peer's SETTINGS frame has been read, whatever it said.
     read: watch::Receiver<bool>,
     /// When [`Self::read`] stops waiting: [`PEER_SETTINGS_WAIT`] after the
@@ -153,8 +175,32 @@ impl PeerSettings {
         self.datagrams.load(Ordering::Relaxed)
     }
 
-    /// Waits until the peer's SETTINGS frame has been read, or until
-    /// [`PEER_SETTINGS_WAIT`] after the handshake, whichever comes first.
+    /// Whether the peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`.
+    ///
+    /// Only a server sends this setting, so only the client half reads it. A
+    /// client may send an extended CONNECT only once it is true:
+    ///
+    //= https://www.rfc-editor.org/rfc/rfc8441#section-3
+    //# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+    //# client MAY use the Extended CONNECT as defined in this document when
+    //# creating new streams.
+    ///
+    /// RFC 9220 §3 applies that rule to HTTP/3: "The semantics of the
+    /// pseudo-header fields and setting are identical to those in HTTP/2 as
+    /// defined in \[RFC8441\]."
+    ///
+    /// Until the peer's SETTINGS have been read it is `false`, as
+    /// [`Self::datagrams`] is.
+    pub fn connect_protocol(&self) -> bool {
+        self.connect_protocol.load(Ordering::Relaxed)
+    }
+
+    /// Waits until the peer's SETTINGS frame has been read, or until the
+    /// connection's bound on that wait has passed, whichever comes first.
+    ///
+    /// The server's bound is [`PEER_SETTINGS_WAIT`] after the handshake. The
+    /// client's is one idle timeout after its handshake
+    /// ([`super::client::ClientConnection::peer_settings`] says why).
     ///
     /// Returns at once when either has already happened. It reports nothing:
     /// the caller reads [`Self::datagrams`] afterwards, which says `false`
@@ -174,6 +220,7 @@ impl PeerSettings {
         let (_, read) = watch::channel(true);
         Self {
             datagrams: Arc::new(AtomicBool::new(datagrams)),
+            connect_protocol: Arc::new(AtomicBool::new(false)),
             read,
             wait_until: tokio::time::Instant::now(),
         }
@@ -190,10 +237,25 @@ impl PeerSettings {
 /// Connection state that outlives any one stream or task.
 #[derive(Default)]
 pub(crate) struct Shared {
+    /// Which end of the connection this endpoint is. The default is the
+    /// server.
+    pub(super) role: Role,
     /// Whether the peer's SETTINGS enabled HTTP Datagrams (RFC 9297 §2.1.1).
     ///
     /// Its own `Arc` because every [`PeerSettings`] holds it.
     peer_datagrams: Arc<AtomicBool>,
+    /// Whether the peer's SETTINGS enabled extended CONNECT (RFC 8441 §3).
+    ///
+    /// Written only when this endpoint is the client. Its own `Arc` because
+    /// every [`PeerSettings`] holds it.
+    peer_connect_protocol: Arc<AtomicBool>,
+    /// The identifier of the last GOAWAY the peer sent, if it sent one.
+    ///
+    /// The one record of it: the control stream's rule that the identifier
+    /// never grows reads it here (`super::control`). A watch, so that the
+    /// client half can hand out receivers
+    /// ([`super::client::ClientConnection::goaway`]).
+    peer_goaway: watch::Sender<Option<u64>>,
     /// Whether the peer's SETTINGS frame has been read, whatever it said.
     ///
     /// A watch and not a second flag, because a request waits on it
@@ -243,9 +305,39 @@ impl Shared {
     pub(super) fn peer_settings(&self, wait_until: tokio::time::Instant) -> PeerSettings {
         PeerSettings {
             datagrams: self.peer_datagrams.clone(),
+            connect_protocol: self.peer_connect_protocol.clone(),
             read: self.settings_read.subscribe(),
             wait_until,
         }
+    }
+
+    /// Records that the peer's SETTINGS enabled extended CONNECT.
+    ///
+    /// Called before [`Self::settings_arrived`], so a request that the
+    /// arrival wakes reads the flag as the frame set it.
+    pub(super) fn connect_protocol_arrived(&self) {
+        self.peer_connect_protocol.store(true, Ordering::Relaxed);
+    }
+
+    /// Records the identifier of a GOAWAY the peer sent.
+    pub(super) fn goaway_arrived(&self, identifier: u64) {
+        self.peer_goaway.send_replace(Some(identifier));
+    }
+
+    /// A receiver of the identifier of the peer's last GOAWAY.
+    pub(super) fn goaway(&self) -> watch::Receiver<Option<u64>> {
+        self.peer_goaway.subscribe()
+    }
+
+    /// The identifier of the peer's last GOAWAY, if it has sent one.
+    pub(super) fn goaway_received(&self) -> Option<u64> {
+        *self.peer_goaway.borrow()
+    }
+
+    /// Lets go of every held datagram ([`Router::close_routes`]), for the
+    /// drop of either half's connection.
+    pub(super) fn close_routes(&self) {
+        self.router.close_routes();
     }
 
     /// Records that the peer's SETTINGS frame has been read, and whether it
@@ -404,7 +496,7 @@ impl Handle {
 
     /// Interprets a QUIC connection failure, restoring our own reason if the
     /// connection ended because [`Self::fail`] closed it.
-    fn interpret(&self, error: quicapi::ConnectionError) -> ConnectionError {
+    pub(super) fn interpret(&self, error: quicapi::ConnectionError) -> ConnectionError {
         match (&error, self.shared.local_error.get()) {
             (quicapi::ConnectionError::LocallyClosed, Some(violation)) => {
                 ConnectionError::Local(violation.clone())
@@ -462,7 +554,7 @@ impl Handle {
     async fn open_critical_streams(&self) -> Result<[quicapi::SendStream; 3], ConnectionError> {
         // The control stream goes out first, so that a peer reading streams in
         // the order they arrive sees SETTINGS before anything else.
-        let settings = super::settings::settings_payload();
+        let settings = super::settings::settings_payload(self.shared.role);
         let mut preface = BytesMut::with_capacity(settings.len() + 2 * VARINT_MAX_LEN);
         put_varint(&mut preface, STREAM_CONTROL);
         frame::put_header(&mut preface, frame::SETTINGS, len_u64(settings.len()));
@@ -478,6 +570,60 @@ impl Handle {
         let decoder = self.open_typed(STREAM_QPACK_DECODER).await?;
 
         Ok([control, encoder, decoder])
+    }
+
+    /// The part of the HTTP/3 handshake that both halves share: a handle with
+    /// `role` in its state, and this endpoint's three critical streams opened
+    /// with the SETTINGS of that role.
+    ///
+    /// `within` bounds the opening, for the reason [`Connection::handshake`]
+    /// gives under "The deadline", and is the handle's idle bound afterwards.
+    /// `send_window` and `dropped_datagrams` are kept on the handle as
+    /// [`Connection::handshake`] describes them.
+    pub(super) async fn start(
+        quic: quicapi::Connection,
+        within: Duration,
+        send_window: u64,
+        dropped_datagrams: Arc<AtomicU64>,
+        role: Role,
+    ) -> Result<(Self, [quicapi::SendStream; 3]), ConnectionError> {
+        let handle = Self {
+            quic,
+            idle: within,
+            send_window,
+            shared: Arc::new(Shared {
+                role,
+                router: Arc::new(Router::new(dropped_datagrams)),
+                ..Shared::default()
+            }),
+        };
+
+        let opened = tokio::time::timeout(within, handle.open_critical_streams()).await;
+
+        // A peer that does not let these streams be created breaks this MUST:
+        //
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
+        //# Therefore, the transport parameters sent by both clients
+        //# and servers MUST allow the peer to create at least three
+        //# unidirectional streams.
+        //
+        // RFC 9114 names no code for it, so the code is our own choice.
+        // §8.1 defines H3_STREAM_CREATION_ERROR for the other direction, a
+        // stream the peer created that this endpoint will not accept (quoted
+        // on `serve_stream`). It is used here because it is the registered
+        // code about stream creation, so it tells the peer which half of the
+        // handshake failed.
+        let streams = match opened {
+            Ok(streams) => streams?,
+            Err(_) => {
+                return Err(handle.fail(Violation::connection(
+                    Code::H3_STREAM_CREATION_ERROR,
+                    "the HTTP/3 handshake did not complete within one idle timeout",
+                )));
+            }
+        };
+
+        Ok((handle, streams))
     }
 }
 
@@ -544,40 +690,8 @@ impl Connection {
         // before this endpoint's was.
         let settings_wait_until = tokio::time::Instant::now() + PEER_SETTINGS_WAIT;
 
-        let handle = Handle {
-            quic,
-            idle: within,
-            send_window,
-            shared: Arc::new(Shared {
-                router: Arc::new(Router::new(dropped_datagrams)),
-                ..Shared::default()
-            }),
-        };
-
-        let opened = tokio::time::timeout(within, handle.open_critical_streams()).await;
-
-        // A peer that does not let these streams be created breaks this MUST:
-        //
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
-        //# Therefore, the transport parameters sent by both clients
-        //# and servers MUST allow the peer to create at least three
-        //# unidirectional streams.
-        //
-        // RFC 9114 names no code for it, so the code is our own choice.
-        // §8.1 defines H3_STREAM_CREATION_ERROR for the other direction, a
-        // stream the peer created that this endpoint will not accept (quoted
-        // on `serve_stream`). It is used here because it is the registered
-        // code about stream creation, so it tells the peer which half of the
-        // handshake failed.
-        let [control, encoder, decoder] = match opened {
-            Ok(streams) => streams?,
-            Err(_) => {
-                return Err(handle.fail(Violation::connection(
-                    Code::H3_STREAM_CREATION_ERROR,
-                    "the HTTP/3 handshake did not complete within one idle timeout",
-                )));
-            }
-        };
+        let (handle, [control, encoder, decoder]) =
+            Handle::start(quic, within, send_window, dropped_datagrams, Role::Server).await?;
 
         let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
         let peer = tokio::spawn(serve_peer(handle.clone(), stopped));
@@ -783,7 +897,7 @@ fn next_request_id(last_accepted: Option<u64>) -> u64 {
 /// `stopped` is [`stop_requested`] over this endpoint's three critical streams.
 /// A STOP_SENDING found once the connection is already closing is not a
 /// violation, for the reason `critical_stream_closed` gives.
-async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
+pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
     let mut streams = JoinSet::new();
     let mut stopped = std::pin::pin!(stopped);
 
@@ -864,7 +978,7 @@ async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
 /// without a STOP_SENDING never completes this: an error is the connection
 /// ending, and `Ok(None)` needs a finish, which this endpoint never sends on
 /// these streams.
-async fn stop_requested<F>(control: F, encoder: F, decoder: F) -> String
+pub(super) async fn stop_requested<F>(control: F, encoder: F, decoder: F) -> String
 where
     F: Future<Output = Result<Option<quicapi::VarInt>, quicapi::StoppedError>>,
 {

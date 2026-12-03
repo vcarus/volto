@@ -27,9 +27,17 @@
 //! [`ANSWER_ROOM`] is the room this layer adds to a connection's send window
 //! while an answer is being written (D136). It is named here so that the
 //! documentation of `quic::SEND_WINDOW` can state the bound with it.
+//!
+//! The layer has two halves. [`Connection`] is the server half, which the
+//! proxy uses. [`ClientConnection`] is the client half, which sends classic
+//! CONNECT requests. A client request's [`Writer`] is handed out before its
+//! response, and [`PendingResponse::response`] turns the response into a
+//! [`ConnectResponse`]. [`Writer`], [`Reader`], [`PeerSettings`] and the
+//! error types are the same types on both halves.
 
 pub use crate::h3::MAX_FIELD_SECTION_SIZE;
 pub use crate::h3::answers::ANSWER_ROOM;
+pub use crate::h3::client::{ClientConnection, ConnectResponse, PendingResponse};
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};

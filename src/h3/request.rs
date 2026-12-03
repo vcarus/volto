@@ -244,7 +244,7 @@ fn uri_scheme(scheme: &[u8]) -> Result<&str, Violation> {
 /// refuses a userinfo, an unbracketed IPv6 literal and a port that is not a
 /// port. It answers each of them with a 400 rather than a stream error, which
 /// tells a client more.
-fn uri_authority(authority: &[u8]) -> Result<&str, Violation> {
+pub(super) fn uri_authority(authority: &[u8]) -> Result<&str, Violation> {
     let invalid = || malformed("an :authority that is not an authority");
 
     // RFC 9114 §4.3.1 requires a non-empty one, and this is the only pseudo-
@@ -471,7 +471,7 @@ fn trim_optional_whitespace_in_place(value: &mut Vec<u8>) {
 ///
 /// An owned name becomes the stored name, shrunk to its length, which can
 /// reallocate. A static-table name is copied, which is a few bytes.
-fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
+pub(super) fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
     match name {
         Cow::Borrowed(name) => message::field_name(name).map(Box::from),
         Cow::Owned(name) => {
@@ -490,7 +490,7 @@ fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
 /// An owned value is trimmed in place and becomes the stored value, shrunk as
 /// [`FieldValue::from_vec`] says. A static-table value is copied, which is a
 /// few bytes.
-fn owned_field_value(value: Cow<'static, [u8]>) -> Option<FieldValue> {
+pub(super) fn owned_field_value(value: Cow<'static, [u8]>) -> Option<FieldValue> {
     match value {
         Cow::Borrowed(value) => FieldValue::parse(trim_optional_whitespace(value)),
         Cow::Owned(mut value) => {

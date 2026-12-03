@@ -1,0 +1,987 @@
+use std::assert_matches;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BytesMut;
+
+use super::*;
+use crate::h3::connection::Connection;
+use crate::h3::frame::{
+    CANCEL_PUSH, DATA, DATA_HEADER_ROOM, GOAWAY, HEADERS, MAX_PUSH_ID, PUSH_PROMISE, SETTINGS,
+    put_header,
+};
+use crate::h3::message::{FieldValue, Method};
+use crate::h3::settings::{SETTING_ENABLE_CONNECT_PROTOCOL, SETTING_H3_DATAGRAM};
+use crate::varint::{len_u64, put_varint};
+
+/// How long any one step may take before the test fails rather than waits.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The idle bound both halves are given. Shorter than [`TIMEOUT`], so a wait
+/// that only the bound ends still ends inside a test's patience.
+const IDLE: Duration = Duration::from_secs(3);
+
+/// quinn's default send window, which is the value the server sets.
+const WINDOW: u64 = 10_000_000;
+
+/// The authority every test request names. Nothing connects to it.
+const AUTHORITY: &str = "example.test:443";
+
+/// The first reserved frame type of RFC 9114 §7.2.8.
+const GREASE: u64 = 0x21;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// The client half on `quic`.
+async fn client_on(quic: quicapi::Connection) -> ClientConnection {
+    ClientConnection::handshake(quic, IDLE, WINDOW, Arc::default())
+        .await
+        .expect("the client handshake")
+}
+
+/// The server half on `quic`.
+async fn server_on(quic: quicapi::Connection) -> Connection {
+    Connection::handshake(quic, IDLE, WINDOW, Arc::default())
+        .await
+        .expect("the server handshake")
+}
+
+/// The client half and the server half over one loopback connection.
+async fn both_halves() -> (ClientConnection, Connection) {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    tokio::join!(client_on(client), server_on(server))
+}
+
+/// One frame of `kind` carrying `payload`, as the wire carries it.
+fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
+    let mut wire = BytesMut::new();
+    put_header(&mut wire, kind, len_u64(payload.len()));
+    wire.extend_from_slice(payload);
+    wire.to_vec()
+}
+
+/// One varint, as a frame payload.
+fn varint_payload(value: u64) -> Vec<u8> {
+    let mut payload = BytesMut::new();
+    put_varint(&mut payload, value);
+    payload.to_vec()
+}
+
+/// A SETTINGS frame carrying `pairs`.
+fn settings(pairs: &[(u64, u64)]) -> Vec<u8> {
+    let mut payload = BytesMut::new();
+    for &(identifier, value) in pairs {
+        put_varint(&mut payload, identifier);
+        put_varint(&mut payload, value);
+    }
+    frame(SETTINGS, &payload)
+}
+
+/// The SETTINGS a well-behaved server sends.
+fn server_settings() -> Vec<u8> {
+    settings(&[
+        (SETTING_ENABLE_CONNECT_PROTOCOL, 1),
+        (SETTING_H3_DATAGRAM, 1),
+    ])
+}
+
+/// A HEADERS frame carrying `lines` as a static-table-only encoder writes
+/// them. The encoder copies any bytes, so a test can write lines no
+/// conformant server would.
+fn headers(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut block = BytesMut::new();
+    qpack::encode(&mut block, lines.iter().copied());
+    frame(HEADERS, &block)
+}
+
+/// A block for [`Writer::send_data_in_place`]: the room, then `payload`.
+fn block(payload: &[u8]) -> BytesMut {
+    let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + payload.len());
+    block.resize(DATA_HEADER_ROOM, 0);
+    block.extend_from_slice(payload);
+    block
+}
+
+/// Reads `reader` until `want` bytes have arrived.
+async fn read_exactly(reader: &mut Reader, want: usize) -> Vec<u8> {
+    let mut got = Vec::new();
+    while got.len() < want {
+        let piece = tokio::time::timeout(TIMEOUT, reader.recv_data())
+            .await
+            .expect("the bytes must arrive")
+            .expect("the stream is well formed")
+            .expect("the stream does not end before the bytes");
+        got.extend_from_slice(&piece);
+    }
+    got
+}
+
+/// The client half over a loopback connection whose server side the test
+/// writes by hand, frame by frame.
+struct Raw {
+    client: ClientConnection,
+    server: quicapi::Connection,
+}
+
+/// One CONNECT from the client, as both ends hold it.
+struct Exchange {
+    /// The client's sending side, held so the stream stays open.
+    _writer: Writer,
+    /// `None` once [`Exchange::response`] has taken it.
+    pending: Option<PendingResponse>,
+    /// The server's sending side of the request stream.
+    send: quicapi::SendStream,
+    /// The server's receiving side, held so the stream stays open.
+    _recv: quicapi::RecvStream,
+}
+
+impl Raw {
+    async fn start() -> Self {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        Self {
+            client: client_on(client).await,
+            server,
+        }
+    }
+
+    /// Opens a unidirectional stream from the server and writes `bytes` on
+    /// it, the stream type included.
+    async fn uni(&self, bytes: &[u8]) -> quicapi::SendStream {
+        let mut send = self.server.open_uni().await.expect("open a stream");
+        send.write_all(bytes).await.expect("write the stream");
+        send
+    }
+
+    /// Opens the server's control stream and writes `frames` behind its type.
+    async fn control(&self, frames: &[u8]) -> quicapi::SendStream {
+        let mut bytes = vec![0x00];
+        bytes.extend_from_slice(frames);
+        self.uni(&bytes).await
+    }
+
+    /// The code the client closed the connection with.
+    async fn closed_with(&self) -> Code {
+        let closed = tokio::time::timeout(TIMEOUT, self.server.closed())
+            .await
+            .expect("the client must close the connection");
+        let quicapi::ConnectionError::ApplicationClosed(close) = closed else {
+            panic!("expected an application close, got {closed}");
+        };
+        Code::new(close.error_code.into_inner())
+    }
+
+    /// Sends a CONNECT from the client and accepts it on the server.
+    async fn request(&self) -> Exchange {
+        let (writer, pending) = self
+            .client
+            .connect(AUTHORITY, &Fields::new())
+            .await
+            .expect("send the CONNECT");
+        let (send, recv) = tokio::time::timeout(TIMEOUT, self.server.accept_bi())
+            .await
+            .expect("the request must arrive")
+            .expect("accept the request stream");
+        Exchange {
+            _writer: writer,
+            pending: Some(pending),
+            send,
+            _recv: recv,
+        }
+    }
+
+    /// Answers a fresh request with `wire` and returns what the client made
+    /// of it, with the exchange.
+    async fn answer(&self, wire: &[u8]) -> (Result<ConnectResponse, StreamError>, Exchange) {
+        let mut exchange = self.request().await;
+        exchange
+            .send
+            .write_all(wire)
+            .await
+            .expect("write the answer");
+        let response = exchange.response().await;
+        (response, exchange)
+    }
+
+    /// Answers a fresh request with `wire` and asserts that the client, while
+    /// reading it, closes the whole connection with `code`.
+    async fn assert_answer_closes(&self, wire: &[u8], code: Code) {
+        let (response, _exchange) = self.answer(wire).await;
+        match response {
+            Err(StreamError::Connection(_)) => {}
+            Err(other) => panic!("expected a connection error, got {other}"),
+            Ok(response) => panic!("expected a connection error, got a {}", response.status),
+        }
+        assert_eq!(self.closed_with().await, code);
+    }
+
+    /// Asserts that a fresh request on the connection still gets an answer,
+    /// which is what "the connection lives" means here.
+    async fn assert_alive(&self) {
+        let (response, _exchange) = self.answer(&headers(&[(b":status", b"200")])).await;
+        let response = response.expect("the connection still carries requests");
+        assert_eq!(response.status, Status::OK);
+    }
+}
+
+impl Exchange {
+    /// Reads the response on the client, once.
+    async fn response(&mut self) -> Result<ConnectResponse, StreamError> {
+        let pending = self.pending.take().expect("the response is read once");
+        tokio::time::timeout(TIMEOUT, pending.response())
+            .await
+            .expect("the client must reach a verdict")
+    }
+}
+
+/// The code of the STOP_SENDING the client sent on `send`'s stream.
+async fn stopped_with(send: &quicapi::SendStream) -> Code {
+    let stopped = tokio::time::timeout(TIMEOUT, send.stopped())
+        .await
+        .expect("the client must stop the response stream");
+    let code = stopped
+        .expect("the connection is still up")
+        .expect("a STOP_SENDING, not a finished stream");
+    Code::new(code.into_inner())
+}
+
+/// Asserts that `response` is the stream error `code`.
+#[track_caller]
+fn assert_stream_error(response: Result<ConnectResponse, StreamError>, code: Code) {
+    match response {
+        Err(StreamError::Local(violation)) => {
+            assert_eq!(violation.code(), code, "{violation}");
+            assert!(!violation.is_connection_error(), "{violation}");
+        }
+        Err(other) => panic!("expected a stream error {code}, got {other}"),
+        Ok(response) => panic!(
+            "expected a stream error {code}, got a {} response",
+            response.status
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Against the server half
+// ---------------------------------------------------------------------------
+
+/// The tunnel's first bytes go out behind the CONNECT, before the client has
+/// read the response, and reach the server in the order they were written.
+#[tokio::test]
+async fn early_bytes_reach_the_server_in_order_before_the_response_is_read() {
+    let (client, mut server) = both_halves().await;
+
+    let (mut writer, pending) = client
+        .connect(AUTHORITY, &Fields::new())
+        .await
+        .expect("send the CONNECT");
+    writer
+        .send_data_in_place(block(b"first "))
+        .await
+        .expect("write the first piece");
+    writer
+        .send_data_in_place(block(b"second"))
+        .await
+        .expect("write the second piece");
+
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request");
+    let (request, mut stream) = resolver.resolve().await.expect("a well-formed request");
+    assert_eq!(request.method, Method::Connect);
+    assert_eq!(request.authority.as_deref(), Some(AUTHORITY));
+    assert_eq!(request.scheme, None, "a classic CONNECT has no :scheme");
+    assert_eq!(request.path, None, "a classic CONNECT has no :path");
+
+    stream
+        .respond_within(Status::OK, Fields::new())
+        .await
+        .expect("answer the CONNECT");
+    let (mut server_writer, mut server_reader) = stream.split();
+    assert_eq!(read_exactly(&mut server_reader, 12).await, b"first second");
+
+    server_writer
+        .send_data_in_place(block(b"reply"))
+        .await
+        .expect("write the reply");
+
+    let response = tokio::time::timeout(TIMEOUT, pending.response())
+        .await
+        .expect("the response must arrive")
+        .expect("a well-formed response");
+    assert_eq!(response.status, Status::OK);
+    let mut tunnel = response.tunnel.expect("a 2xx opens the tunnel");
+    assert_eq!(read_exactly(&mut tunnel, 5).await, b"reply");
+}
+
+/// A refusal hands the caller the status and fields and no tunnel. The
+/// caller then resets its writer, and the server's reader meets
+/// H3_REQUEST_CANCELLED after the early bytes.
+#[tokio::test]
+async fn a_refused_request_gets_its_status_and_no_tunnel() {
+    let (client, mut server) = both_halves().await;
+
+    let mut credentials = Fields::new();
+    credentials.append(
+        "proxy-authorization",
+        FieldValue::from_static("Basic d3Jvbmc6d3Jvbmc="),
+    );
+    let (mut writer, pending) = client
+        .connect(AUTHORITY, &credentials)
+        .await
+        .expect("send the CONNECT");
+    writer
+        .send_data_in_place(block(b"lost"))
+        .await
+        .expect("write the early bytes");
+
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request");
+    let (request, mut stream) = resolver.resolve().await.expect("a well-formed request");
+    assert_eq!(
+        request
+            .fields
+            .get("proxy-authorization")
+            .map(FieldValue::as_bytes),
+        Some(&b"Basic d3Jvbmc6d3Jvbmc="[..]),
+        "the caller's fields go out after the pseudo-header fields"
+    );
+
+    let mut challenge = Fields::new();
+    challenge.append(
+        "proxy-authenticate",
+        FieldValue::from_static("Basic realm=\"volto\""),
+    );
+    stream
+        .respond_within(Status::PROXY_AUTHENTICATION_REQUIRED, challenge)
+        .await
+        .expect("refuse the CONNECT");
+    stream.finish().expect("finish the refusal");
+
+    let response = tokio::time::timeout(TIMEOUT, pending.response())
+        .await
+        .expect("the response must arrive")
+        .expect("a well-formed response");
+    assert_eq!(response.status, Status::PROXY_AUTHENTICATION_REQUIRED);
+    assert!(response.tunnel.is_none(), "a refusal opens no tunnel");
+    assert_eq!(
+        response
+            .fields
+            .get("proxy-authenticate")
+            .map(FieldValue::as_bytes),
+        Some(&b"Basic realm=\"volto\""[..])
+    );
+
+    // The sending side is the caller's to end.
+    writer.reset(Code::H3_REQUEST_CANCELLED);
+
+    let (_, mut server_reader) = stream.split();
+    let ended = loop {
+        match tokio::time::timeout(TIMEOUT, server_reader.recv_data())
+            .await
+            .expect("the request stream must end")
+        {
+            Ok(Some(_early)) => {}
+            Ok(None) => panic!("the request stream was finished, not reset"),
+            Err(error) => break error,
+        }
+    };
+    assert_matches!(
+        ended,
+        StreamError::RemoteTerminate { code } if code == Code::H3_REQUEST_CANCELLED,
+        "got {ended}"
+    );
+}
+
+/// The server's GOAWAY reaches the client's watcher with its identifier, and
+/// the client sends no new request afterwards (RFC 9114 §5.2).
+#[tokio::test]
+async fn a_goaway_from_the_server_reaches_the_watcher() {
+    let (client, mut server) = both_halves().await;
+    let mut goaway = client.goaway();
+    assert_eq!(*goaway.borrow(), None, "nothing yet");
+
+    let (_writer, _pending) = client
+        .connect(AUTHORITY, &Fields::new())
+        .await
+        .expect("send the CONNECT");
+    let _accepted = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request");
+
+    server.shutdown().await.expect("send GOAWAY");
+
+    let identifier = tokio::time::timeout(TIMEOUT, goaway.wait_for(Option::is_some))
+        .await
+        .expect("the GOAWAY must arrive")
+        .expect("the connection is up")
+        .expect("an identifier");
+    assert_eq!(identifier, 4, "the first request the server will not serve");
+
+    let refused = client.connect(AUTHORITY, &Fields::new()).await;
+    assert!(
+        refused.is_err(),
+        "no request may be sent after the server's GOAWAY"
+    );
+}
+
+/// A close by the client reaches the server as H3_NO_ERROR, which is a goodbye
+/// and not a violation.
+#[tokio::test]
+async fn a_close_by_the_client_reaches_the_server_as_no_error() {
+    let (client, mut server) = both_halves().await;
+
+    let local = client.close("done");
+    assert_matches!(
+        local,
+        ConnectionError::Local(ref violation) if violation.code() == Code::H3_NO_ERROR,
+        "got {local}"
+    );
+
+    let ended = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the close must arrive")
+        .err()
+        .expect("no request after a close");
+    assert_matches!(
+        ended,
+        ConnectionError::ApplicationClose { code } if code == Code::H3_NO_ERROR,
+        "got {ended}"
+    );
+}
+
+/// A close by the server reaches the client's wait for the end, as
+/// H3_NO_ERROR.
+#[tokio::test]
+async fn a_close_by_the_server_reaches_the_client_as_no_error() {
+    let (client, server) = both_halves().await;
+
+    let _ = server.close_quietly("done");
+
+    let ended = tokio::time::timeout(TIMEOUT, client.closed())
+        .await
+        .expect("the close must arrive");
+    assert_matches!(
+        ended,
+        ConnectionError::ApplicationClose { code } if code == Code::H3_NO_ERROR,
+        "got {ended}"
+    );
+}
+
+/// The server half's SETTINGS reach the client: datagrams and extended
+/// CONNECT are both on.
+#[tokio::test]
+async fn the_servers_settings_reach_the_client() {
+    let (client, _server) = both_halves().await;
+    let settings = client.peer_settings();
+
+    tokio::time::timeout(TIMEOUT, settings.read())
+        .await
+        .expect("the wait is bounded");
+
+    assert!(settings.datagrams());
+    assert!(settings.connect_protocol());
+}
+
+/// The client's SETTINGS reach the server half, which turns datagrams on.
+#[tokio::test]
+async fn the_clients_settings_reach_the_server() {
+    let (_client, server) = both_halves().await;
+    let settings = server.peer_settings();
+
+    tokio::time::timeout(TIMEOUT, settings.read())
+        .await
+        .expect("the wait is bounded");
+
+    assert!(settings.datagrams());
+}
+
+// ---------------------------------------------------------------------------
+// The server's control stream
+// ---------------------------------------------------------------------------
+
+/// RFC 9114 §6.2.1: the first frame must be SETTINGS.
+#[tokio::test]
+async fn a_control_stream_that_does_not_begin_with_settings_is_refused() {
+    let raw = Raw::start().await;
+    let _control = raw.control(&frame(GOAWAY, &varint_payload(0))).await;
+    assert_eq!(raw.closed_with().await, Code::H3_MISSING_SETTINGS);
+}
+
+/// RFC 9114 §7.2.4: SETTINGS is sent once.
+#[tokio::test]
+async fn a_second_settings_frame_is_refused() {
+    let raw = Raw::start().await;
+    let mut frames = server_settings();
+    frames.extend(server_settings());
+    let _control = raw.control(&frames).await;
+    assert_eq!(raw.closed_with().await, Code::H3_FRAME_UNEXPECTED);
+}
+
+/// RFC 9114 §7.2.1 and §7.2.2: no DATA and no HEADERS on a control stream.
+#[tokio::test]
+async fn data_or_headers_on_the_control_stream_are_refused() {
+    for kind in [DATA, HEADERS] {
+        let raw = Raw::start().await;
+        let mut frames = server_settings();
+        frames.extend(frame(kind, b"x"));
+        let _control = raw.control(&frames).await;
+        assert_eq!(
+            raw.closed_with().await,
+            Code::H3_FRAME_UNEXPECTED,
+            "frame type {kind:#x}"
+        );
+    }
+}
+
+/// RFC 9114 §7.2.5: a client refuses PUSH_PROMISE on the control stream.
+#[tokio::test]
+async fn a_push_promise_on_the_control_stream_is_refused() {
+    let raw = Raw::start().await;
+    let mut frames = server_settings();
+    frames.extend(frame(PUSH_PROMISE, &varint_payload(0)));
+    let _control = raw.control(&frames).await;
+    assert_eq!(raw.closed_with().await, Code::H3_FRAME_UNEXPECTED);
+}
+
+/// RFC 9114 §7.2.7: a server never sends MAX_PUSH_ID.
+#[tokio::test]
+async fn a_max_push_id_from_the_server_is_refused() {
+    let raw = Raw::start().await;
+    let mut frames = server_settings();
+    frames.extend(frame(MAX_PUSH_ID, &varint_payload(4)));
+    let _control = raw.control(&frames).await;
+    assert_eq!(raw.closed_with().await, Code::H3_FRAME_UNEXPECTED);
+}
+
+/// RFC 9114 §7.2.6: a server's GOAWAY names a client-initiated
+/// bidirectional stream, whose id is a multiple of four.
+#[tokio::test]
+async fn a_goaway_naming_another_kind_of_stream_is_refused() {
+    for identifier in [1, 2, 3, 6] {
+        let raw = Raw::start().await;
+        let mut frames = server_settings();
+        frames.extend(frame(GOAWAY, &varint_payload(identifier)));
+        let _control = raw.control(&frames).await;
+        assert_eq!(
+            raw.closed_with().await,
+            Code::H3_ID_ERROR,
+            "GOAWAY {identifier}"
+        );
+    }
+}
+
+/// RFC 9114 §5.2: a GOAWAY identifier may not grow.
+#[tokio::test]
+async fn a_goaway_that_grows_is_refused() {
+    let raw = Raw::start().await;
+    let mut goaway = raw.client.goaway();
+    let mut frames = server_settings();
+    frames.extend(frame(GOAWAY, &varint_payload(8)));
+    frames.extend(frame(GOAWAY, &varint_payload(4)));
+    frames.extend(frame(GOAWAY, &varint_payload(12)));
+    let _control = raw.control(&frames).await;
+    assert_eq!(raw.closed_with().await, Code::H3_ID_ERROR);
+    assert_eq!(
+        *goaway.borrow_and_update(),
+        Some(4),
+        "the watcher holds the last identifier that was allowed"
+    );
+}
+
+/// RFC 9114 §7.2.3: no push ID is allowed on a connection where this client
+/// sent no MAX_PUSH_ID, so every CANCEL_PUSH names one past the limit.
+#[tokio::test]
+async fn a_cancel_push_is_refused() {
+    let raw = Raw::start().await;
+    let mut frames = server_settings();
+    frames.extend(frame(CANCEL_PUSH, &varint_payload(0)));
+    let _control = raw.control(&frames).await;
+    assert_eq!(raw.closed_with().await, Code::H3_ID_ERROR);
+}
+
+/// RFC 9114 §6.2.1: the control stream may not close.
+#[tokio::test]
+async fn the_control_stream_closing_is_refused() {
+    let raw = Raw::start().await;
+    let mut control = raw.control(&server_settings()).await;
+    control.finish().expect("finish the control stream");
+    assert_eq!(raw.closed_with().await, Code::H3_CLOSED_CRITICAL_STREAM);
+}
+
+/// RFC 9114 §6.2.1: one control stream per peer.
+#[tokio::test]
+async fn a_second_control_stream_is_refused() {
+    let raw = Raw::start().await;
+    let _first = raw.control(&server_settings()).await;
+    let _second = raw.control(&server_settings()).await;
+    assert_eq!(raw.closed_with().await, Code::H3_STREAM_CREATION_ERROR);
+}
+
+/// RFC 8441 §3: the value is 0 or 1. Our rule makes any other value from a
+/// server a settings error.
+#[tokio::test]
+async fn an_enable_connect_protocol_outside_0_and_1_is_refused() {
+    let raw = Raw::start().await;
+    let _control = raw
+        .control(&settings(&[(SETTING_ENABLE_CONNECT_PROTOCOL, 2)]))
+        .await;
+    assert_eq!(raw.closed_with().await, Code::H3_SETTINGS_ERROR);
+}
+
+/// RFC 9114 §9: a frame of an unknown type on the control stream is passed
+/// over, and the stream goes on.
+#[tokio::test]
+async fn an_unknown_frame_on_the_control_stream_is_passed_over() {
+    let raw = Raw::start().await;
+    let mut goaway = raw.client.goaway();
+    let mut frames = server_settings();
+    frames.extend(frame(GREASE, b"padding"));
+    frames.extend(frame(GOAWAY, &varint_payload(0)));
+    let _control = raw.control(&frames).await;
+
+    let identifier = tokio::time::timeout(TIMEOUT, goaway.wait_for(Option::is_some))
+        .await
+        .expect("the GOAWAY behind the unknown frame must arrive")
+        .expect("the connection is up")
+        .expect("an identifier");
+    assert_eq!(identifier, 0);
+    assert!(raw.server.close_reason().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Streams the server opens
+// ---------------------------------------------------------------------------
+
+/// RFC 9114 §4.6: a push stream when this client sent no MAX_PUSH_ID.
+#[tokio::test]
+async fn a_push_stream_is_refused() {
+    let raw = Raw::start().await;
+    let _push = raw.uni(&[0x01, 0x00]).await;
+    assert_eq!(raw.closed_with().await, Code::H3_ID_ERROR);
+}
+
+/// RFC 9114 §6.1: a client refuses a bidirectional stream from the server.
+#[tokio::test]
+async fn a_bidirectional_stream_from_the_server_is_refused() {
+    let raw = Raw::start().await;
+    let (mut send, _recv) = raw.server.open_bi().await.expect("open a stream");
+    send.write_all(b"x").await.expect("write a byte");
+    assert_eq!(raw.closed_with().await, Code::H3_STREAM_CREATION_ERROR);
+}
+
+// ---------------------------------------------------------------------------
+// The response stream
+// ---------------------------------------------------------------------------
+
+/// RFC 9114 §7.2.5 with §4.6: no push ID is allowed, so a PUSH_PROMISE on a
+/// response stream names one past the limit.
+#[tokio::test]
+async fn a_push_promise_on_a_response_stream_is_refused() {
+    let raw = Raw::start().await;
+    raw.assert_answer_closes(&frame(PUSH_PROMISE, &varint_payload(0)), Code::H3_ID_ERROR)
+        .await;
+}
+
+/// RFC 9114 §4.1: DATA before any HEADERS is an invalid sequence.
+#[tokio::test]
+async fn data_before_the_response_is_refused() {
+    let raw = Raw::start().await;
+    raw.assert_answer_closes(&frame(DATA, b"early"), Code::H3_FRAME_UNEXPECTED)
+        .await;
+}
+
+/// RFC 9114 §4.1: an interim response carries no content, so DATA after one
+/// is an invalid sequence too.
+#[tokio::test]
+async fn data_after_an_interim_response_is_refused() {
+    let raw = Raw::start().await;
+    let mut wire = headers(&[(b":status", b"100")]);
+    wire.extend(frame(DATA, b"early"));
+    raw.assert_answer_closes(&wire, Code::H3_FRAME_UNEXPECTED)
+        .await;
+}
+
+/// RFC 9114 §7.2.4, §7.2.3, §7.2.7 and §7.2.6: SETTINGS, CANCEL_PUSH,
+/// MAX_PUSH_ID and GOAWAY belong on the control stream only.
+#[tokio::test]
+async fn control_frames_on_a_response_stream_are_refused() {
+    for wire in [
+        server_settings(),
+        frame(CANCEL_PUSH, &varint_payload(0)),
+        frame(MAX_PUSH_ID, &varint_payload(0)),
+        frame(GOAWAY, &varint_payload(0)),
+    ] {
+        let raw = Raw::start().await;
+        raw.assert_answer_closes(&wire, Code::H3_FRAME_UNEXPECTED)
+            .await;
+    }
+}
+
+/// RFC 9114 §4.1.2: a malformed response is a stream error. The client stops
+/// the response side and resets the request side, both with
+/// H3_MESSAGE_ERROR, and the connection carries on.
+#[tokio::test]
+async fn a_malformed_response_is_a_stream_error() {
+    let raw = Raw::start().await;
+    let _control = raw.control(&server_settings()).await;
+
+    for (lines, what) in [
+        (&[(&b"proxy-status"[..], &b"volto"[..])][..], "no :status"),
+        (&[(b":status", b"200"), (b":status", b"200")], "two :status"),
+        (
+            &[(b":status", b"200"), (b":method", b"CONNECT")],
+            "a request pseudo-header",
+        ),
+        (
+            &[(b"proxy-status", b"volto"), (b":status", b"200")],
+            "a pseudo-header after a field",
+        ),
+        (
+            &[(b":status", b"200"), (b"Proxy-Status", b"volto")],
+            "an uppercase name",
+        ),
+        (
+            &[(b":status", b"200"), (b"connection", b"close")],
+            "a connection-specific field",
+        ),
+        (&[(b":status", b"101")], "a 101"),
+    ] {
+        let (response, exchange) = raw.answer(&headers(lines)).await;
+        assert_stream_error(response, Code::H3_MESSAGE_ERROR);
+        assert_eq!(
+            stopped_with(&exchange.send).await,
+            Code::H3_MESSAGE_ERROR,
+            "{what}"
+        );
+    }
+
+    raw.assert_alive().await;
+}
+
+/// RFC 9110 §15.2: interim responses are read and passed over, and so are
+/// frames of unknown types, before the response and on the tunnel.
+#[tokio::test]
+async fn interim_responses_and_unknown_frames_are_passed_over() {
+    let raw = Raw::start().await;
+    let mut wire = frame(GREASE, b"padding");
+    wire.extend(headers(&[(b":status", b"100")]));
+    wire.extend(frame(GREASE, b""));
+    wire.extend(headers(&[(b":status", b"103"), (b"link", b"</>")]));
+    wire.extend(headers(&[(b":status", b"200")]));
+    wire.extend(frame(GREASE, b"more padding"));
+    wire.extend(frame(DATA, b"tunnel"));
+
+    let (response, _exchange) = raw.answer(&wire).await;
+    let response = response.expect("a well-formed response");
+    assert_eq!(response.status, Status::OK);
+    let mut tunnel = response.tunnel.expect("a 2xx opens the tunnel");
+    assert_eq!(read_exactly(&mut tunnel, 6).await, b"tunnel");
+}
+
+/// RFC 9114 §4.4: once the CONNECT has completed, only DATA may follow.
+#[tokio::test]
+async fn a_frame_other_than_data_on_the_tunnel_is_refused() {
+    let raw = Raw::start().await;
+    let mut wire = headers(&[(b":status", b"200")]);
+    wire.extend(frame(DATA, b"tunnel"));
+    wire.extend(headers(&[(b"trailer", b"x")]));
+
+    let (response, _exchange) = raw.answer(&wire).await;
+    let mut tunnel = response
+        .expect("a well-formed response")
+        .tunnel
+        .expect("a 2xx opens the tunnel");
+    assert_eq!(read_exactly(&mut tunnel, 6).await, b"tunnel");
+    let error = tokio::time::timeout(TIMEOUT, tunnel.recv_data())
+        .await
+        .expect("the frame must be judged")
+        .expect_err("a HEADERS frame on the tunnel");
+    assert_matches!(error, StreamError::Connection(_), "got {error}");
+    assert_eq!(raw.closed_with().await, Code::H3_FRAME_UNEXPECTED);
+}
+
+/// A response that is not 2xx is read without its body: the response side
+/// is stopped with H3_REQUEST_CANCELLED.
+#[tokio::test]
+async fn the_body_of_a_refusal_is_not_read() {
+    let raw = Raw::start().await;
+    let mut wire = headers(&[(b":status", b"403")]);
+    wire.extend(frame(DATA, b"a body nobody reads"));
+
+    let (response, exchange) = raw.answer(&wire).await;
+    let response = response.expect("a well-formed response");
+    assert_eq!(response.status, Status::FORBIDDEN);
+    assert!(response.tunnel.is_none());
+    assert_eq!(
+        stopped_with(&exchange.send).await,
+        Code::H3_REQUEST_CANCELLED
+    );
+    raw.assert_alive().await;
+}
+
+/// The field section size this client advertises is enforced on the frame
+/// that carries a response: a HEADERS frame announcing more is answered on
+/// its stream with H3_EXCESSIVE_LOAD, and the connection lives.
+#[tokio::test]
+async fn an_oversized_response_is_a_stream_error() {
+    let raw = Raw::start().await;
+    let mut wire = BytesMut::new();
+    put_header(&mut wire, HEADERS, MAX_FIELD_SECTION_SIZE + 1);
+
+    let (response, exchange) = raw.answer(&wire).await;
+    assert_stream_error(response, Code::H3_EXCESSIVE_LOAD);
+    assert_eq!(stopped_with(&exchange.send).await, Code::H3_EXCESSIVE_LOAD);
+    raw.assert_alive().await;
+}
+
+/// The same bound on the decoded size: a section inside the frame cap whose
+/// fields add up past the advertised size.
+#[tokio::test]
+async fn a_response_past_the_advertised_section_size_is_a_stream_error() {
+    let raw = Raw::start().await;
+    let long = vec![b'a'; 40 * 1024];
+    let wire = headers(&[(b":status", b"200"), (b"x-a", &long), (b"x-b", &long)]);
+
+    let (response, exchange) = raw.answer(&wire).await;
+    assert_stream_error(response, Code::H3_EXCESSIVE_LOAD);
+    assert_eq!(stopped_with(&exchange.send).await, Code::H3_EXCESSIVE_LOAD);
+    raw.assert_alive().await;
+}
+
+/// The zero QPACK table: a field line that names a dynamic entry closes the
+/// connection (RFC 9204 §2.2.3).
+#[tokio::test]
+async fn a_dynamic_table_reference_in_a_response_is_refused() {
+    let raw = Raw::start().await;
+    // The prefix of an empty table, then an Indexed Field Line with T = 0.
+    raw.assert_answer_closes(
+        &frame(HEADERS, &[0x00, 0x00, 0x80]),
+        Code::QPACK_DECOMPRESSION_FAILED,
+    )
+    .await;
+}
+
+/// A response stream that ends before its final response carries no
+/// response, which is a stream error.
+#[tokio::test]
+async fn a_response_stream_that_ends_early_is_a_stream_error() {
+    let raw = Raw::start().await;
+    let mut exchange = raw.request().await;
+    exchange
+        .send
+        .write_all(&headers(&[(b":status", b"100")]))
+        .await
+        .expect("write the interim response");
+    exchange.send.finish().expect("finish the stream");
+
+    let response = exchange.response().await;
+    assert_stream_error(response, Code::H3_MESSAGE_ERROR);
+    raw.assert_alive().await;
+}
+
+/// A reset in place of the response is reported with the server's code.
+#[tokio::test]
+async fn a_reset_in_place_of_the_response_is_reported() {
+    let raw = Raw::start().await;
+    let mut exchange = raw.request().await;
+    exchange
+        .send
+        .reset(varint(Code::H3_CONNECT_ERROR))
+        .expect("reset the stream");
+
+    let response = exchange.response().await;
+    match response {
+        Err(StreamError::RemoteTerminate { code }) => assert_eq!(code, Code::H3_CONNECT_ERROR),
+        Err(other) => panic!("expected the server's reset, got {other}"),
+        Ok(response) => panic!(
+            "expected the server's reset, got a {} response",
+            response.status
+        ),
+    }
+}
+
+/// A pending response dropped unread stops the response side with
+/// H3_REQUEST_CANCELLED (RFC 9114 §4.1.1).
+#[tokio::test]
+async fn a_pending_response_dropped_unread_cancels_the_request() {
+    let raw = Raw::start().await;
+    let mut exchange = raw.request().await;
+
+    drop(exchange.pending.take());
+    assert_eq!(
+        stopped_with(&exchange.send).await,
+        Code::H3_REQUEST_CANCELLED
+    );
+}
+
+/// A `response()` future dropped before the response arrives stops the
+/// response side with H3_REQUEST_CANCELLED too.
+#[tokio::test]
+async fn a_response_read_abandoned_midway_cancels_the_request() {
+    let raw = Raw::start().await;
+    let mut exchange = raw.request().await;
+
+    let pending = exchange.pending.take().expect("an unread response");
+    let abandoned = tokio::time::timeout(Duration::from_millis(50), pending.response()).await;
+    assert!(abandoned.is_err(), "no response was sent");
+    assert_eq!(
+        stopped_with(&exchange.send).await,
+        Code::H3_REQUEST_CANCELLED
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The request
+// ---------------------------------------------------------------------------
+
+/// An authority that a server would find malformed is not sent at all.
+#[tokio::test]
+async fn an_invalid_authority_is_not_sent() {
+    let raw = Raw::start().await;
+    for authority in ["", "exa mple.test:443", "example.test:443\r\nx: y"] {
+        let refused = raw.client.connect(authority, &Fields::new()).await;
+        assert!(refused.is_err(), "{authority:?} must not be sent");
+    }
+    raw.assert_alive().await;
+}
+
+/// The request carries `:method` and `:authority` and then the caller's
+/// fields, and nothing else.
+#[tokio::test]
+async fn the_request_carries_only_method_authority_and_the_callers_fields() {
+    let raw = Raw::start().await;
+    let mut fields = Fields::new();
+    fields.append("proxy-authorization", FieldValue::from_static("Basic eDp5"));
+    let (_writer, _pending) = raw
+        .client
+        .connect(AUTHORITY, &fields)
+        .await
+        .expect("send the CONNECT");
+    let (_send, recv) = raw.server.accept_bi().await.expect("accept the request");
+
+    let mut reader = FrameReader::new(recv, Arc::default());
+    let Some(Item::Frame(Frame::Headers(block))) =
+        reader.next().await.expect("a well-formed frame")
+    else {
+        panic!("the request begins with HEADERS");
+    };
+    let section = qpack::decode(&block, MAX_FIELD_SECTION_SIZE).expect("a decodable section");
+    let lines: Vec<(&[u8], &[u8])> = section
+        .iter()
+        .map(|field| (&field.name[..], &field.value[..]))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (&b":method"[..], &b"CONNECT"[..]),
+            (b":authority", AUTHORITY.as_bytes()),
+            (b"proxy-authorization", b"Basic eDp5"),
+        ]
+    );
+}

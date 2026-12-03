@@ -1,5 +1,6 @@
 //! The SETTINGS frame's payload (RFC 9114 §7.2.4): the identifiers this
-//! server knows, the payload it sends, and the parser of the peer's.
+//! module knows, the payloads the server and the client send, and the parser
+//! of the peer's.
 
 use std::collections::HashSet;
 
@@ -8,6 +9,7 @@ use bytes::BytesMut;
 use crate::varint::{peek_varint, put_varint};
 
 use super::MAX_FIELD_SECTION_SIZE;
+use super::connection::Role;
 use super::error::{Code, Violation};
 
 /// `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (RFC 9204 §5).
@@ -59,6 +61,14 @@ const RESERVED_HTTP2_SETTINGS: [u64; 5] = [0x00, 0x02, 0x03, 0x04, 0x05];
 pub struct Settings {
     /// `SETTINGS_H3_DATAGRAM = 1`.
     pub datagrams: bool,
+    /// The value of `SETTINGS_ENABLE_CONNECT_PROTOCOL` as it arrived, or 0 when
+    /// the setting was absent.
+    ///
+    /// Kept as the raw value because the two halves judge it differently. A
+    /// server ignores it, and a client refuses a value other than 0 or 1. The
+    /// reader of the control stream applies the rule of its role
+    /// (`super::control`).
+    pub connect_protocol: u64,
 }
 
 /// Parses a SETTINGS payload (RFC 9114 §7.2.4).
@@ -103,26 +113,12 @@ pub(super) fn parse_settings(mut payload: &[u8]) -> Result<Settings, Violation> 
             //# connection with error H3_SETTINGS_ERROR.
             SETTING_H3_DATAGRAM => settings.datagrams = boolean(identifier, value)?,
 
-            // RFC 9220 §3 gives this setting the semantics it has in HTTP/2,
-            // where RFC 8441 §3 constrains the value ("The value of the
-            // parameter MUST be 0 or 1") but says of the direction this
-            // server receives it in:
-            //
-            //= https://www.rfc-editor.org/rfc/rfc8441#section-3
-            //# Receipt of this parameter by a server does not have any impact.
-            //
-            // So the setting has no meaning here, whatever its value. Nothing
-            // in RFC 9114 §7.2.4 makes a malformed *value* of an otherwise
-            // ignored setting a connection error, and closing on one would drop
-            // tunnels over a field this server does not read. It is logged and
-            // ignored.
-            SETTING_ENABLE_CONNECT_PROTOCOL if value > 1 => tracing::debug!(
-                value,
-                "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL with a value other \
-                 than 0 or 1, which has no meaning at a server"
-            ),
+            // Recorded as it arrived. What a value other than 0 or 1 means
+            // depends on which end reads it, so `super::control` judges it.
+            SETTING_ENABLE_CONNECT_PROTOCOL => settings.connect_protocol = value,
+
             // Everything else is ignored: RFC 9114 §7.2.4 for an identifier
-            // this server does not understand, §7.2.4.1 for a reserved one.
+            // this endpoint does not understand, §7.2.4.1 for a reserved one.
             _ => {}
         }
     }
@@ -162,15 +158,57 @@ fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violatio
     Violation::connection(Code::H3_SETTINGS_ERROR, detail)
 }
 
-/// The SETTINGS frame this server sends, payload only.
+/// The SETTINGS frame an endpoint of `role` sends, payload only.
 ///
 /// Surge validates `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`
 /// and disconnects without them. The two QPACK settings are sent as zeroes on
 /// purpose: [`super::qpack`] says why they make a static-table-only decoder
 /// correct.
 ///
+/// # The client's settings
+///
+/// The client half sends the same settings less
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL`. Each of the others is sent for a reason
+/// that holds at a client too:
+///
+/// * The two QPACK settings are zero, which is their default:
+///
+//= https://www.rfc-editor.org/rfc/rfc9204#section-5
+//# SETTINGS_QPACK_MAX_TABLE_CAPACITY (0x01):  The default value is zero.
+///
+///   and the same section gives `SETTINGS_QPACK_BLOCKED_STREAMS` a default of
+///   zero as well. So sending them changes nothing on the wire's meaning. They
+///   are sent so that the client's frame states the zero table its decoder
+///   relies on ([`super::qpack`]), as the server's does.
+/// * `SETTINGS_MAX_FIELD_SECTION_SIZE` is what the client enforces on every
+///   response field section, the same [`MAX_FIELD_SECTION_SIZE`] the server
+///   enforces on requests. RFC 9114 §4.2.2 is how a peer learns of it:
+///
+//= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+//# If an implementation wishes to advise its peer of this limit, it can
+//# be conveyed as a number of bytes in the
+//# SETTINGS_MAX_FIELD_SECTION_SIZE parameter.
+///
+/// * `SETTINGS_H3_DATAGRAM = 1`, because the client half routes inbound HTTP
+///   Datagrams through the same router as the server, and because:
+///
+//= https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1
+//# It is RECOMMENDED that implementations that support receiving HTTP/3
+//# Datagrams always send the SETTINGS_H3_DATAGRAM setting with a value
+//# of 1, even if the application does not intend to use HTTP/3
+//# Datagrams.
+///
+/// * The reserved identifier `GREASE` stays, for the reason given on it.
+///
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` is left out. RFC 9220 §3 describes it as
+/// "a new HTTP/2 setting sent by a server to allow the client to use Extended
+/// CONNECT", and RFC 8441 §3 says what it means at the other end:
+///
+//= https://www.rfc-editor.org/rfc/rfc8441#section-3
+//# Receipt of this parameter by a server does not have any impact.
+///
 /// Not public: [`super::connection`] is the one caller.
-pub(super) fn settings_payload() -> BytesMut {
+pub(super) fn settings_payload(role: Role) -> BytesMut {
     /// One reserved identifier of the form 0x1f * N + 0x21, which RFC 9114
     /// §7.2.4.1 says endpoints SHOULD send so that peers keep exercising the
     /// rule that unknown identifiers are ignored.
@@ -187,6 +225,9 @@ pub(super) fn settings_payload() -> BytesMut {
         (SETTING_H3_DATAGRAM, 1),
         (GREASE, 0),
     ] {
+        if identifier == SETTING_ENABLE_CONNECT_PROTOCOL && role == Role::Client {
+            continue;
+        }
         put_varint(&mut payload, identifier);
         put_varint(&mut payload, value);
     }
@@ -208,7 +249,7 @@ mod tests {
 
     #[test]
     fn the_advertised_settings_are_the_ones_surge_checks_for() {
-        let payload = settings_payload();
+        let payload = settings_payload(Role::Server);
         let mut rest = &payload[..];
         let mut found = std::collections::HashMap::new();
 
@@ -234,7 +275,7 @@ mod tests {
     /// and duplicate rules included.
     #[test]
     fn our_own_settings_parse() {
-        let parsed = parse_settings(&settings_payload()).expect("parses");
+        let parsed = parse_settings(&settings_payload(Role::Server)).expect("parses");
         assert!(parsed.datagrams);
     }
 

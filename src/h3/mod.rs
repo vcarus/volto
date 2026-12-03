@@ -1,12 +1,15 @@
 //! HTTP/3 (RFC 9114) for a proxy, implemented in the tree.
 //!
-//! This is the server half of HTTP/3 only. It accepts request streams, decodes
-//! a request, sends a response, moves body bytes, and hands each inbound HTTP
-//! Datagram to the request stream it names. There is no client, no server
-//! push, no WebTransport, and no QPACK dynamic table. Each of them is either
-//! unreachable for a CONNECT proxy or refused as a protocol violation, so
-//! leaving them out costs no conformance. The reasons for an in-tree layer are
-//! in D75.
+//! There are two halves. The server half accepts request streams, decodes a
+//! request, sends a response, moves body bytes, and hands each inbound HTTP
+//! Datagram to the request stream it names. The client half ([`client`])
+//! performs the handshake as a client, sends classic CONNECT requests, reads
+//! their responses, and moves the tunnel's bytes. Both halves share the
+//! connection's state and tasks ([`connection`]), and each applies the rules
+//! of its own role. There is no server push, no WebTransport, and no QPACK
+//! dynamic table. Each of them is either unreachable for a CONNECT proxy or
+//! refused as a protocol violation, so leaving them out costs no conformance.
+//! The reasons for an in-tree layer are in D75.
 //!
 //! # Layout
 //!
@@ -16,8 +19,8 @@
 //! * [`qpack`]: RFC 9204 field sections against the static table.
 //! * [`frame`]: RFC 9114 §7 framing, incremental and copy-free for DATA, with
 //!   one bounded read-ahead on a tunnel ([`frame::READ_AHEAD_CHUNKS`]).
-//! * [`settings`]: the SETTINGS payload this server sends and the parser of
-//!   the peer's (RFC 9114 §7.2.4).
+//! * [`settings`]: the SETTINGS payload each half sends and the parser of the
+//!   peer's (RFC 9114 §7.2.4).
 //! * [`message`]: what a request and a response are made of: a status, a
 //!   method, field lines.
 //! * [`connection`]: the connection: the handshake, GOAWAY, and the task that
@@ -27,14 +30,19 @@
 //! * `router`: inbound HTTP Datagram routing (RFC 9297), and the hold for
 //!   datagrams that arrive before their session.
 //! * [`request`]: a decoded field section checked and turned into a request.
+//! * [`response`]: a decoded field section checked and turned into a
+//!   response, for the client half.
+//! * [`client`]: the client half: the handshake as a client, a CONNECT, and
+//!   the reading of its response.
 //! * [`stream`]: one request stream, from its HEADERS to its last byte.
 //! * `answers`: the count of answers being written on a connection, the room
 //!   in the send window it opens, and the hold it puts on relays (D136).
 //!
 //! The integration suite's client is built on these same modules
-//! (`tests/common/h3client.rs`). Only the `interop` CI job, which drives the
-//! server with independent clients, checks that this server reads the wire
-//! the way a peer does.
+//! (`tests/common/h3client.rs`), and so is the client half. Only the `interop`
+//! CI job, which drives the server with independent clients, checks that this
+//! server reads the wire the way a peer does. Nothing independent checks the
+//! client half yet.
 //!
 //! # Design rules
 //!
@@ -52,6 +60,7 @@
 //!   fails on its own.
 
 pub(crate) mod answers;
+pub mod client;
 pub mod connection;
 mod control;
 pub mod error;
@@ -60,6 +69,7 @@ pub mod huffman;
 pub mod message;
 pub mod qpack;
 pub mod request;
+pub mod response;
 mod router;
 pub mod settings;
 pub mod stream;

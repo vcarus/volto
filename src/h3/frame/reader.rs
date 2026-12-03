@@ -156,6 +156,26 @@ impl FrameReader {
         Self::with_kind(recv, StreamKind::Request, budget)
     }
 
+    /// A reader for the server's control stream as the client half reads it
+    /// ([`StreamKind::ClientControl`]).
+    pub(in crate::h3) fn on_client_control(
+        recv: quicapi::RecvStream,
+        budget: Arc<BufferBudget>,
+    ) -> Self {
+        Self::with_kind(recv, StreamKind::ClientControl, budget)
+    }
+
+    /// A reader for the response side of a request the client half sent
+    /// ([`StreamKind::Response`]).
+    ///
+    /// Becomes a tunnel's reader once [`Self::connect_completed`] is called.
+    pub(in crate::h3) fn on_response_stream(
+        recv: quicapi::RecvStream,
+        budget: Arc<BufferBudget>,
+    ) -> Self {
+        Self::with_kind(recv, StreamKind::Response, budget)
+    }
+
     /// Whether this stream has handed out a SETTINGS frame that parsed.
     pub(in crate::h3) fn settings_seen(&self) -> bool {
         self.decoder.settings_seen

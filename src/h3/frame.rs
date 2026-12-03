@@ -405,23 +405,22 @@ pub enum Frame {
     PushPromise,
 }
 
-/// Which of this server's streams a decoder is reading.
+/// Which stream a decoder is reading.
 ///
 /// RFC 9114 states most of its frame rules as "on any other stream" or "once
 /// the CONNECT method has completed", so the same frame type is ordinary on one
 /// stream and a connection error on the next. This is what a decoder knows about
-/// which of the four it is serving, and the module-private `misplaced` is the
-/// whole of the rule.
+/// which stream it is serving, and the module-private `misplaced` is the whole
+/// of the rule.
 ///
 /// Public for the reason [`FrameDecoder`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
-    /// A stream on which every frame type this server parses may appear.
+    /// A stream on which every frame type this module parses may appear.
     ///
-    /// The permissive kind, and the one a *client* wants for a response stream:
-    /// the suite's client (`tests/common/h3client.rs`) is built on this module.
-    /// Nothing is refused by type alone here; which frames are allowed *when* is
-    /// the caller's to track.
+    /// The permissive kind, for the suite's client (`tests/common/h3client.rs`),
+    /// which is built on this module. Nothing is refused by type alone here;
+    /// which frames are allowed *when* is the caller's to track.
     Control,
     /// The peer's control stream as this server reads it (RFC 9114 §6.2.1).
     ///
@@ -435,6 +434,13 @@ pub enum StreamKind {
     Request,
     /// A request stream whose CONNECT has completed (RFC 9114 §4.4).
     Tunnel,
+    /// The server's control stream as the client half reads it (RFC 9114
+    /// §6.2.1): [`Self::ServerControl`]'s rules, plus the two frames a client
+    /// refuses there.
+    ClientControl,
+    /// The response side of a request the client half sent, until its
+    /// response is final. A 2xx turns it into [`Self::Tunnel`].
+    Response,
 }
 
 /// Where the decoder is in the frame sequence.
@@ -508,7 +514,8 @@ pub struct FrameDecoder {
     stream: StreamKind,
     /// Whether this decoder has handed out a SETTINGS frame that parsed.
     ///
-    /// Only [`StreamKind::ServerControl`] reads it. It is set when the frame is
+    /// Only [`StreamKind::ServerControl`] and [`StreamKind::ClientControl`]
+    /// read it. It is set when the frame is
     /// handed out, so the next frame header is judged against it. A SETTINGS
     /// whose payload was refused never sets it. A fresh decoder has not seen
     /// SETTINGS, which is the first-frame rule's starting point (RFC 9114
@@ -517,7 +524,8 @@ pub struct FrameDecoder {
     /// Reserved or unknown frames skipped so far while this was a request
     /// stream (RFC 9114 §10.5).
     ///
-    /// Counted only in [`StreamKind::Request`], and [`MAX_SKIPPED_FRAMES`] says
+    /// Counted only in [`StreamKind::Request`] and [`StreamKind::Response`],
+    /// and [`MAX_SKIPPED_FRAMES`] says
     /// why the unit is frames rather than bytes. A tunnel's skips are DATA's
     /// equals under §4.4 and have their own reader. The control stream's are
     /// deliberately not counted: greasing it is what §7.2.8 invites, and the
@@ -572,6 +580,9 @@ impl FrameDecoder {
     /// "completed" means in that section. From here a HEADERS frame is a
     /// connection error like every other known type but DATA, refused from its
     /// header.
+    ///
+    /// On the client half it is called once a 2xx answering a CONNECT has been
+    /// read, and the same rules apply to the server's side of the tunnel.
     pub fn connect_completed(&mut self) {
         self.stream = StreamKind::Tunnel;
     }
@@ -682,18 +693,24 @@ impl FrameDecoder {
     ///
     /// A plain stream error, so it gets a bare reset and not the 431
     /// ([`Violation::field_section_too_large`] says why).
+    ///
+    /// The client half counts on a response stream the same way, with its
+    /// own wording, until the response is final.
     fn count_skip(&mut self) -> Result<(), Violation> {
-        if self.stream == StreamKind::Request {
-            self.skipped = self.skipped.saturating_add(1);
-            if self.skipped > MAX_SKIPPED_FRAMES {
-                return Err(Violation::stream(
-                    Code::H3_EXCESSIVE_LOAD,
-                    format!(
-                        "more than {MAX_SKIPPED_FRAMES} reserved or unknown frames were skipped \
-                         on this request stream before a request arrived"
-                    ),
-                ));
-            }
+        let before = match self.stream {
+            StreamKind::Request => "a request arrived",
+            StreamKind::Response => "a final response arrived",
+            _ => return Ok(()),
+        };
+        self.skipped = self.skipped.saturating_add(1);
+        if self.skipped > MAX_SKIPPED_FRAMES {
+            return Err(Violation::stream(
+                Code::H3_EXCESSIVE_LOAD,
+                format!(
+                    "more than {MAX_SKIPPED_FRAMES} reserved or unknown frames were skipped \
+                     on this request stream before {before}"
+                ),
+            ));
         }
         Ok(())
     }
@@ -782,8 +799,9 @@ fn unexpected(detail: &'static str) -> Violation {
 /// returned whole rather than as a reason phrase for the caller to wrap.
 ///
 /// `settings_seen` is whether the decoder has already handed out a SETTINGS
-/// frame. Only [`StreamKind::ServerControl`] reads it; the comments in its arm
-/// state the ordering, which `it_frameseq` models.
+/// frame. Only the two control-stream kinds read it; the comments in the
+/// [`StreamKind::ServerControl`] arm state the ordering, which `it_frameseq`
+/// models.
 fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Violation> {
     match stream {
         // Nothing: the permissive kind, built for a client's response stream.
@@ -921,6 +939,85 @@ fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Viola
         StreamKind::Tunnel => {
             BufferedKind::from_type(kind).map(|_| unexpected(NON_DATA_FRAME_ON_A_TUNNEL))
         }
+
+        // The client half never sends MAX_PUSH_ID, so no push ID is ever
+        // allowed on its connections. Several rules in the two arms below
+        // turn on that fact.
+        StreamKind::ClientControl => match kind {
+            // The first-frame rule comes first, as on the server's reading of
+            // a control stream, so it is left to that arm.
+            _ if !settings_seen => misplaced(StreamKind::ServerControl, false, kind),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
+            //# If a PUSH_PROMISE frame is received on the control stream, the client
+            //# MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
+            PUSH_PROMISE => Some(unexpected("a PUSH_PROMISE frame on the control stream")),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+            //# A server MUST NOT send a MAX_PUSH_ID frame.  A client MUST treat the
+            //# receipt of a MAX_PUSH_ID frame as a connection error of type
+            //# H3_FRAME_UNEXPECTED.
+            MAX_PUSH_ID => Some(unexpected("a MAX_PUSH_ID frame from a server")),
+
+            // DATA, HEADERS and a second SETTINGS are refused for the same
+            // reasons, with the same quotes, as on the server's reading.
+            _ => misplaced(StreamKind::ServerControl, settings_seen, kind),
+        },
+
+        StreamKind::Response => match kind {
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+            //# Receipt of an invalid sequence of frames MUST be treated as a
+            //# connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
+            //# frame before any HEADERS frame, or a HEADERS or DATA frame after the
+            //# trailing HEADERS frame, is considered invalid.
+            //
+            // These rules apply only until the response is final. A 2xx makes
+            // the stream a tunnel, and any other final status stops the
+            // reading. So a DATA frame here comes before the final response:
+            // before any HEADERS, or after an interim response, which §4.1
+            // says does "not contain content".
+            DATA => Some(unexpected("a DATA frame before the final response")),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+            //# If an endpoint receives a SETTINGS frame on a
+            //# different stream, the endpoint MUST respond with a connection
+            //# error of type H3_FRAME_UNEXPECTED.
+            SETTINGS => Some(unexpected("a SETTINGS frame on a request stream")),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+            //# Receiving a
+            //# CANCEL_PUSH frame on a stream other than the control stream MUST
+            //# be treated as a connection error of type H3_FRAME_UNEXPECTED.
+            CANCEL_PUSH => Some(unexpected("a CANCEL_PUSH frame on a request stream")),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
+            //# Receipt
+            //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
+            //# connection error of type H3_FRAME_UNEXPECTED.
+            MAX_PUSH_ID => Some(unexpected("a MAX_PUSH_ID frame on a request stream")),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
+            //# A client MUST treat a GOAWAY frame on a stream other than
+            //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
+            GOAWAY => Some(unexpected("a GOAWAY frame on a request stream")),
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
+            //# A client MUST treat
+            //# receipt of a PUSH_PROMISE frame that contains a larger push ID than
+            //# the client has advertised as a connection error of H3_ID_ERROR.
+            //
+            // This client advertises no push ID at all, so every push ID is
+            // larger than what it advertised. The verdict needs no payload,
+            // and is given from the frame header.
+            PUSH_PROMISE => Some(Violation::connection(
+                Code::H3_ID_ERROR,
+                "a PUSH_PROMISE frame on a connection where no push was allowed",
+            )),
+
+            // HEADERS is what a response is made of. An unknown type is
+            // skipped under §9.
+            _ => None,
+        },
     }
 }
 

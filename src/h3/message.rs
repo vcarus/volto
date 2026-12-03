@@ -58,15 +58,26 @@ impl Status {
     /// `None` for anything that is not three digits with a non-zero first one,
     /// which is the shape of every code RFC 9110 §15 defines.
     ///
-    /// A server reads no responses, so this exists for the suite's client. It is
-    /// here rather than there because a status is a status at both ends of the
-    /// wire.
+    /// A server reads no responses, so this exists for the client half
+    /// ([`super::response`]) and the suite's client. A status is a status at
+    /// both ends of the wire.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let digits: [u8; 3] = bytes.try_into().ok()?;
         if digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
             return None;
         }
         Some(Self(digits))
+    }
+
+    /// Whether this is an interim response, a 1xx (RFC 9110 §15.2).
+    pub fn is_informational(&self) -> bool {
+        self.0[0] == b'1'
+    }
+
+    /// Whether this is a 2xx, the class that opens a CONNECT tunnel (RFC 9114
+    /// §4.4).
+    pub fn is_successful(&self) -> bool {
+        self.0[0] == b'2'
     }
 
     /// The three digits, as `:status` carries them.

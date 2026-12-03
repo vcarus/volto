@@ -285,7 +285,7 @@ async fn read_request(frames: &mut FrameReader) -> Result<Request, frame::Error>
 /// A fresh buffer per frame. quinn keeps a chunk until the peer acknowledges
 /// it, so a buffer kept for reuse would still be shared at the next frame and
 /// would allocate again on every frame anyway.
-fn frame_header(kind: u64, payload_len: usize) -> Bytes {
+pub(super) fn frame_header(kind: u64, payload_len: usize) -> Bytes {
     let mut header = BytesMut::with_capacity(2 * VARINT_MAX_LEN);
     frame::put_header(&mut header, kind, crate::varint::len_u64(payload_len));
     header.freeze()
@@ -530,7 +530,7 @@ pub struct Writer {
 
 impl Writer {
     /// The sending side of a request stream on the connection of `handle`.
-    fn new(handle: &Handle, send: quicapi::SendStream) -> Self {
+    pub(super) fn new(handle: &Handle, send: quicapi::SendStream) -> Self {
         Self {
             send,
             answers: handle.shared.answers.subscribe(),
@@ -701,6 +701,17 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// The receiving half of a client's request stream whose CONNECT has
+    /// completed: `frames` already applies RFC 9114 §4.4's rules
+    /// ([`FrameReader::connect_completed`]).
+    pub(super) fn for_tunnel(handle: Handle, frames: FrameReader) -> Self {
+        Self {
+            handle,
+            frames,
+            deferred: None,
+        }
+    }
+
     /// Reads the next chunk of body data.
     ///
     /// `Ok(None)` means the peer finished its sending side: for a CONNECT

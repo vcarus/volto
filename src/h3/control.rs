@@ -10,8 +10,8 @@ use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, peek_varint, varint_len_of_first};
 
 use super::connection::{
-    Handle, OnceStream, STREAM_CONTROL, STREAM_PUSH, STREAM_QPACK_DECODER, STREAM_QPACK_ENCODER,
-    Shared,
+    Handle, OnceStream, Role, STREAM_CONTROL, STREAM_PUSH, STREAM_QPACK_DECODER,
+    STREAM_QPACK_ENCODER, Shared,
 };
 use super::error::{Code, StreamError, Violation};
 use super::frame::{self, BufferBudget, Frame, FrameReader, Item};
@@ -80,10 +80,25 @@ pub(super) async fn serve_stream(handle: Handle, mut recv: quicapi::RecvStream) 
         //# Only servers can push; if a server receives a client-initiated push
         //# stream, this MUST be treated as a connection error of type
         //# H3_STREAM_CREATION_ERROR.
-        STREAM_PUSH => {
+        STREAM_PUSH if handle.shared.role == Role::Server => {
             handle.fail(Violation::connection(
                 Code::H3_STREAM_CREATION_ERROR,
                 "a client opened a push stream",
+            ));
+        }
+
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.6
+        //# A client MUST treat receipt of a push stream as a connection
+        //# error of type H3_ID_ERROR when no MAX_PUSH_ID frame has been sent or
+        //# when the stream references a push ID that is greater than the maximum
+        //# push ID.
+        //
+        // The client half never sends MAX_PUSH_ID, so every push stream is
+        // refused, before its push ID is read.
+        STREAM_PUSH => {
+            handle.fail(Violation::connection(
+                Code::H3_ID_ERROR,
+                "a push stream on a connection where no push was allowed",
             ));
         }
 
@@ -110,7 +125,10 @@ pub(super) async fn serve_stream(handle: Handle, mut recv: quicapi::RecvStream) 
 /// Reads the peer's control stream until the connection ends.
 async fn serve_control(handle: &Handle, recv: quicapi::RecvStream) {
     // Not the connection's budget; [`BufferBudget::unshared`] says why.
-    let mut frames = FrameReader::on_server_control(recv, BufferBudget::unshared());
+    let mut frames = match handle.shared.role {
+        Role::Server => FrameReader::on_server_control(recv, BufferBudget::unshared()),
+        Role::Client => FrameReader::on_client_control(recv, BufferBudget::unshared()),
+    };
     let mut control = Control::default();
 
     // The two endings RFC 9114 §6.2.1 forbids, as a detail string for
@@ -210,8 +228,6 @@ pub(super) fn critical_stream_closed(
 /// argument.
 #[derive(Debug, Default)]
 struct Control {
-    /// The last GOAWAY identifier the peer sent.
-    goaway: Option<u64>,
     /// The largest push ID the peer has allowed (RFC 9114 §7.2.7), if any.
     ///
     /// Kept only to enforce that it never shrinks: this server never pushes,
@@ -239,6 +255,13 @@ impl Control {
     fn accept(&mut self, item: Item, seen: bool, shared: &Shared) -> Result<(), Violation> {
         match (item, seen) {
             (Item::Frame(Frame::Settings(settings)), false) => {
+                match shared.role {
+                    Role::Server => server_connect_protocol(settings.connect_protocol),
+                    Role::Client => client_connect_protocol(settings.connect_protocol)?,
+                }
+                if settings.connect_protocol == 1 {
+                    shared.connect_protocol_arrived();
+                }
                 shared.settings_arrived(settings.datagrams);
                 Ok(())
             }
@@ -258,18 +281,59 @@ impl Control {
             }
 
             (Item::Frame(Frame::Goaway(identifier)), true) => {
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
+                //# In the server-to-client direction, it carries a QUIC stream ID for a client-
+                //# initiated bidirectional stream encoded as a variable-length integer.
+                //# A client MUST treat receipt of a GOAWAY frame containing a stream ID
+                //# of any other type as a connection error of type H3_ID_ERROR.
+                //
+                // RFC 9000 §2.1 numbers a client-initiated bidirectional stream
+                // with the two low bits clear, so its ID is a multiple of four.
+                // A client's GOAWAY carries a push ID instead, which has no such
+                // shape, so the server reads none.
+                if shared.role == Role::Client && identifier % 4 != 0 {
+                    return Err(Violation::connection(
+                        Code::H3_ID_ERROR,
+                        format!(
+                            "a GOAWAY naming stream {identifier}, which is not a \
+                             client-initiated bidirectional stream"
+                        ),
+                    ));
+                }
+
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
                 //# Receiving a GOAWAY containing a larger identifier than
                 //# previously received MUST be treated as a connection error of
                 //# type H3_ID_ERROR.
-                if self.goaway.is_some_and(|previous| identifier > previous) {
+                if shared
+                    .goaway_received()
+                    .is_some_and(|previous| identifier > previous)
+                {
                     return Err(Violation::connection(
                         Code::H3_ID_ERROR,
                         format!("a GOAWAY identifier that grew to {identifier}"),
                     ));
                 }
-                self.goaway = Some(identifier);
+                shared.goaway_arrived(identifier);
                 Ok(())
+            }
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+            //# If a CANCEL_PUSH frame is received that
+            //# references a push ID greater than currently allowed on the
+            //# connection, this MUST be treated as a connection error of type
+            //# H3_ID_ERROR.
+            //
+            // The client half never sends MAX_PUSH_ID, so no push ID is allowed
+            // and every CANCEL_PUSH names one past the limit.
+            (Item::Frame(Frame::CancelPush(push_id)), true) if shared.role == Role::Client => {
+                Err(Violation::connection(
+                    Code::H3_ID_ERROR,
+                    format!(
+                        "a CANCEL_PUSH for push ID {push_id} on a connection where no push \
+                         was allowed"
+                    ),
+                ))
             }
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
@@ -283,6 +347,14 @@ impl Control {
                 Code::H3_ID_ERROR,
                 format!("a CANCEL_PUSH for push ID {push_id}, which was never promised"),
             )),
+
+            // `frame::misplaced` refuses a MAX_PUSH_ID from a
+            // server at its header, with RFC 9114 §7.2.7's quote, so the
+            // client half never gets here. This arm repeats the verdict so
+            // that the match stays total without a panic.
+            (Item::Frame(Frame::MaxPushId(_)), true) if shared.role == Role::Client => {
+                Err(unexpected("a MAX_PUSH_ID frame from a server"))
+            }
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
             //# A MAX_PUSH_ID frame cannot reduce the maximum push ID; receipt of
@@ -303,6 +375,54 @@ impl Control {
             (_, true) => Err(unexpected("a frame the control stream does not carry")),
         }
     }
+}
+
+/// What a server does with the value of `SETTINGS_ENABLE_CONNECT_PROTOCOL` a
+/// client sent: nothing, and a debug line for a value outside 0 and 1.
+///
+/// RFC 9220 §3 gives this setting the semantics it has in HTTP/2, where RFC
+/// 8441 §3 constrains the value ("The value of the parameter MUST be 0 or 1")
+/// but says of the direction a server receives it in:
+///
+//= https://www.rfc-editor.org/rfc/rfc8441#section-3
+//# Receipt of this parameter by a server does not have any impact.
+///
+/// So the setting has no meaning at a server, whatever its value. Nothing in
+/// RFC 9114 §7.2.4 makes a malformed *value* of an otherwise ignored setting a
+/// connection error, and closing on one would drop tunnels over a field this
+/// server does not read. It is logged and ignored.
+fn server_connect_protocol(value: u64) {
+    if value > 1 {
+        debug!(
+            value,
+            "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL with a value other \
+             than 0 or 1, which has no meaning at a server"
+        );
+    }
+}
+
+/// What the client half does with the value of
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` a server sent: refuses a value outside
+/// 0 and 1.
+///
+//= https://www.rfc-editor.org/rfc/rfc8441#section-3
+//# The new parameter name is SETTINGS_ENABLE_CONNECT_PROTOCOL.  The
+//# value of the parameter MUST be 0 or 1.
+///
+/// RFC 8441 names no error for a value outside that, and RFC 9220 §3 adds
+/// none for HTTP/3. Our rule is to close the connection with
+/// H3_SETTINGS_ERROR, the code RFC 9114 §8.1 defines for "an error in the
+/// payload of a SETTINGS frame". Unlike at a server, the value has a meaning
+/// here: 1 allows extended CONNECT. A server that sends 2 has broken the one
+/// rule on the value, and a client cannot tell what it meant.
+fn client_connect_protocol(value: u64) -> Result<(), Violation> {
+    if value > 1 {
+        return Err(Violation::connection(
+            Code::H3_SETTINGS_ERROR,
+            format!("SETTINGS_ENABLE_CONNECT_PROTOCOL with the value {value}, not 0 or 1"),
+        ));
+    }
+    Ok(())
 }
 
 /// Which of the peer's two QPACK streams (RFC 9204 §4.2) is being read.

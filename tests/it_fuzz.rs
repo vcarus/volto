@@ -651,6 +651,22 @@ fn refused_on(kind: StreamKind) -> &'static [u64] {
             frame::MAX_PUSH_ID,
             frame::PUSH_PROMISE,
         ],
+        // The server's control stream as the client half reads it. Empty for
+        // the reason `ServerControl` is: on a fresh decoder every refusal is
+        // H3_MISSING_SETTINGS.
+        StreamKind::ClientControl => &[],
+        // A response stream before its final response. DATA is refused there
+        // too (RFC 9114 §4.1: DATA before the final response's HEADERS is an
+        // invalid sequence). PUSH_PROMISE is refused as well, but with
+        // H3_ID_ERROR (RFC 9114 §7.2.5), so it is not in this list of
+        // H3_FRAME_UNEXPECTED refusals.
+        StreamKind::Response => &[
+            frame::DATA,
+            frame::SETTINGS,
+            frame::GOAWAY,
+            frame::CANCEL_PUSH,
+            frame::MAX_PUSH_ID,
+        ],
     }
 }
 
@@ -717,6 +733,8 @@ fn any_stream_kind() -> impl Strategy<Value = StreamKind> {
         StreamKind::ServerControl,
         StreamKind::Request,
         StreamKind::Tunnel,
+        StreamKind::ClientControl,
+        StreamKind::Response,
     ])
 }
 
@@ -1081,7 +1099,9 @@ proptest! {
     /// would answer `Incomplete` here rather than refusing.
     #[test]
     fn a_frame_the_stream_may_not_carry_is_refused_from_its_header(
-        kind in prop::sample::select(vec![StreamKind::Request, StreamKind::Tunnel]),
+        kind in prop::sample::select(
+            vec![StreamKind::Request, StreamKind::Tunnel, StreamKind::Response],
+        ),
         choice in any::<u8>(),
         length in prop_oneof![
             3 => any_varint(),
@@ -1095,6 +1115,13 @@ proptest! {
     ) {
         let refused = refused_on(kind);
         let refused_kind = refused[usize::from(choice) % refused.len()];
+
+        // A response stream refuses DATA too, so only skipped types may come
+        // before the frame under test there.
+        let before: Vec<FrameSpec> = before
+            .into_iter()
+            .filter(|spec| kind != StreamKind::Response || spec.kind != frame::DATA)
+            .collect();
 
         let mut bytes = frame_bytes(&before);
         let mut header = BytesMut::new();

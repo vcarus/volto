@@ -3,7 +3,10 @@ use bytes::Bytes;
 use super::*;
 
 fn settings(datagrams: bool) -> Item {
-    Item::Frame(Frame::Settings(crate::h3::settings::Settings { datagrams }))
+    Item::Frame(Frame::Settings(crate::h3::settings::Settings {
+        datagrams,
+        connect_protocol: 0,
+    }))
 }
 
 #[test]
