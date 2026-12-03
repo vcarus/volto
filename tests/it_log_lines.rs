@@ -572,6 +572,27 @@ const ACCOUNTED: &[Accounted] = &[
                  is not logged again, so a server that stays unreachable writes \
                  one line.",
     },
+    Accounted {
+        id: "9yb31u25",
+        file: "bin/bauta/main.rs",
+        message: "{warning}",
+        bound: Bound::Lifecycle,
+        reason: "One per warning the loaded configuration produced, at startup.",
+    },
+    Accounted {
+        id: "rsrl181d",
+        file: "bin/bauta/main.rs",
+        message: "bauta is listening for SOCKS5 clients",
+        bound: Bound::Lifecycle,
+        reason: "Once, when the client has bound its listener.",
+    },
+    Accounted {
+        id: "9fl3u4f6",
+        file: "bin/bauta/main.rs",
+        message: "bauta stopped",
+        bound: Bound::Lifecycle,
+        reason: "The last line the client writes, after SIGTERM or SIGINT.",
+    },
 ];
 
 /// The macros a production log line is written with, named up to the `!`.
