@@ -1314,7 +1314,7 @@ fn rustls_quic_session(config: &Arc<rustls::ClientConfig>) -> rustls::quic::Clie
 /// 1200-byte datagram can ask for; a two-packet flight carries the
 /// X25519MLKEM768 ClientHello Surge sends. The handshake is the server half
 /// of one TLS 1.3 handshake through `tls::ProbeSession` with a rustls client
-/// offering X25519MLKEM768 first, an ECDSA P-256 certificate as
+/// offering X25519MLKEM768 first, an ECDSA P-384 certificate as
 /// `install-selfsigned.sh` makes, and no ECH; QUIC packet protection and
 /// quinn's own work are not in it.
 #[test]
@@ -1468,10 +1468,15 @@ fn bench_gate_cost_per_first_flight() {
         totals.cpu.as_secs_f64() * 1e6 / flights as f64
     );
 
-    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("a self-signed certificate");
-    let cert = issued.cert.der().clone();
-    let server = probe_server_config(&cert, &issued.signing_key.serialize_der(), None)
+    let signing_key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("a P-384 key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("certificate parameters")
+        .self_signed(&signing_key)
+        .expect("a self-signed certificate")
+        .der()
+        .clone();
+    let server = probe_server_config(&cert, &signing_key.serialize_der(), None)
         .expect("a server configuration");
     let client = rustls_quic_client(None, &surge, Some(&cert));
     let params = [0x01, 0x01, 0x00];

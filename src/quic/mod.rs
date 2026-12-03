@@ -48,6 +48,8 @@ struct PeerInfo {
     server_name: Option<String>,
     /// Whether the handshake ran on an accepted ECH extension.
     ech: bool,
+    /// The key exchange group the handshake used.
+    group: Option<&'static str>,
 }
 
 /// Extracts loggable handshake metadata from an established connection.
@@ -56,15 +58,16 @@ fn peer_info(conn: &quicapi::Connection) -> PeerInfo {
         .handshake_data()
         .and_then(|data| data.downcast::<HandshakeData>().ok());
 
-    let (alpn, server_name, ech) = match handshake {
+    let (alpn, server_name, ech, group) = match handshake {
         Some(data) => (
             data.protocol
                 .as_deref()
                 .map(|p| String::from_utf8_lossy(p).into_owned()),
             data.server_name,
             data.ech_accepted,
+            data.group,
         ),
-        None => (None, None, false),
+        None => (None, None, false, None),
     };
 
     PeerInfo {
@@ -72,6 +75,7 @@ fn peer_info(conn: &quicapi::Connection) -> PeerInfo {
         alpn,
         server_name,
         ech,
+        group,
     }
 }
 
@@ -817,6 +821,9 @@ async fn establish(
         // Whether this handshake used ECH. The startup line's `ech=` says
         // whether a key is loaded.
         ech = peer.ech,
+        // Every group the server accepts is post-quantum (D137), so this
+        // says which one a client chose.
+        group = %crate::logfmt::or_dash(peer.group),
         // At this point the estimate comes from the handshake samples alone;
         // the close logs carry the lifetime smoothed value.
         rtt_ms = quic.rtt().as_millis(),

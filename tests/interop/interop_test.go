@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -61,6 +62,32 @@ const deniedPort = 25
 func dialProxy(t *testing.T, ctx context.Context) *masque.ClientConn {
 	t.Helper()
 
+	conn, err := dialQUIC(t, ctx, nil)
+	if err != nil {
+		t.Fatalf("QUIC handshake with %s failed: %v", os.Getenv(envAddr), err)
+	}
+	return clientOn(t, conn)
+}
+
+// clientOn wraps an established QUIC connection in masque-go's client and
+// closes the connection when the test ends.
+func clientOn(t *testing.T, conn *quic.Conn) *masque.ClientConn {
+	t.Helper()
+
+	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
+	client, err := (&masque.Transport{}).NewClientConn(conn)
+	if err != nil {
+		t.Fatalf("HTTP/3 client connection: %v", err)
+	}
+	return client
+}
+
+// dialQUIC runs the QUIC handshake with the server under test and returns its
+// result. curves is the key exchange groups the client offers, in that order;
+// nil leaves Go's own list, which starts with X25519MLKEM768.
+func dialQUIC(t *testing.T, ctx context.Context, curves []tls.CurveID) (*quic.Conn, error) {
+	t.Helper()
+
 	addr := os.Getenv(envAddr)
 	if addr == "" {
 		t.Fatalf("%s is not set: this suite tests a server started by CI, it does not start one", envAddr)
@@ -79,26 +106,17 @@ func dialProxy(t *testing.T, ctx context.Context) *masque.ClientConn {
 		t.Fatalf("%s = %q contains no certificate", envCert, certPath)
 	}
 
-	conn, err := quic.DialAddr(ctx, addr, &tls.Config{
-		RootCAs:    roots,
-		ServerName: sni(),
-		NextProtos: []string{http3.NextProtoH3},
+	return quic.DialAddr(ctx, addr, &tls.Config{
+		RootCAs:          roots,
+		ServerName:       sni(),
+		NextProtos:       []string{http3.NextProtoH3},
+		CurvePreferences: curves,
 	}, &quic.Config{
 		EnableDatagrams: true,
 		// Large enough that a tunnelled QUIC handshake would still fit; also
 		// what masque-go's own Transport defaults to.
 		InitialPacketSize: 1350,
 	})
-	if err != nil {
-		t.Fatalf("QUIC handshake with %s failed: %v", addr, err)
-	}
-	t.Cleanup(func() { _ = conn.CloseWithError(0, "") })
-
-	client, err := (&masque.Transport{}).NewClientConn(conn)
-	if err != nil {
-		t.Fatalf("HTTP/3 client connection: %v", err)
-	}
-	return client
 }
 
 // sni is the name to validate the server certificate against.
@@ -268,6 +286,70 @@ func TestSingleSessionRoundTrips(t *testing.T) {
 		if string(reply) != string(want) {
 			t.Fatalf("round %d: reply = %q, want %q", i, reply, want)
 		}
+	}
+}
+
+// Each hybrid group of RFC 10024 completes a handshake and carries a session,
+// from a client that offers that group alone.
+//
+// Go's TLS is the one client here that implements all three. The server's own
+// test suite runs X25519MLKEM768 and SecP256r1MLKEM768 from rustls, which has
+// no SecP384r1MLKEM1024, so this is the only test of that group.
+func TestEachHybridGroupCarriesASession(t *testing.T) {
+	for _, group := range []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024} {
+		t.Run(group.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			conn, err := dialQUIC(t, ctx, []tls.CurveID{group})
+			if err != nil {
+				t.Fatalf("QUIC handshake offering %s alone: %v", group, err)
+			}
+			client := clientOn(t, conn)
+			if got := conn.ConnectionState().TLS.CurveID; got != group {
+				t.Fatalf("negotiated group = %s, want %s", got, group)
+			}
+
+			target := startEchoTarget(t, 0xC0)
+			session, rsp, err := client.Dial(newRequest(t, ctx, proxyTemplate(t), target))
+			if err != nil {
+				t.Fatalf("CONNECT-UDP to %s: %v", target, err)
+			}
+			defer session.Close()
+			if rsp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rsp.StatusCode)
+			}
+
+			payload := []byte("volto-interop-" + group.String())
+			reply := exchange(t, session, payload)
+			if want := append([]byte{0xC0}, payload...); string(reply) != string(want) {
+				t.Fatalf("reply = %q, want %q", reply, want)
+			}
+		})
+	}
+}
+
+// A client that offers classical groups only is refused in the handshake.
+//
+// The server accepts post-quantum key agreement and nothing else. The three
+// groups here are what a TLS 1.3 client without ML-KEM offers, and the answer
+// is a handshake_failure alert, which QUIC carries as CRYPTO_ERROR 0x100 + 40
+// (RFC 9001, Section 4.8).
+func TestClassicalKeyExchangeIsRefused(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+
+	conn, err := dialQUIC(t, ctx, []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384})
+	if err == nil {
+		_ = conn.CloseWithError(0, "")
+		t.Fatalf("the handshake completed on %s; want it refused", conn.ConnectionState().TLS.CurveID)
+	}
+	var refused *quic.TransportError
+	if !errors.As(err, &refused) {
+		t.Fatalf("handshake error = %v (%T), want a QUIC transport error", err, err)
+	}
+	if want := quic.TransportErrorCode(0x100 + 40); refused.ErrorCode != want {
+		t.Fatalf("error code = %#x, want %#x (handshake_failure): %v", uint64(refused.ErrorCode), uint64(want), err)
 	}
 }
 

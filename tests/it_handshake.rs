@@ -509,7 +509,7 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
         "the stalled client must have heard nothing from the server"
     );
 
-    let (counted, retries) = retry_counting_relay(server.addr).await;
+    let (counted, retries, _) = retry_counting_relay(server.addr).await;
     let admitted = client_endpoint(&server.ca, &["h3"]);
     let _connection = finish_connect(&admitted, counted)
         .await
@@ -699,16 +699,25 @@ async fn a_full_server_makes_a_newcomer_validate_its_address_before_it_evicts() 
     // the newcomer below is entitled to displace.
     let parked = H3Client::connect(&server).await;
 
-    let (relay, retries) = retry_counting_relay(server.addr).await;
+    let (relay, retries, unvalidated) = retry_counting_relay(server.addr).await;
     let endpoint = client_endpoint(&server.ca, &["h3"]);
     let _connection = finish_connect(&endpoint, relay)
         .await
         .expect("a client that answers the Retry must still be admitted");
 
+    // The client's ClientHello carries an X25519MLKEM768 share and spans two
+    // Initial datagrams. Each arrives without a token and is answered with a
+    // Retry of its own, because the server keeps nothing between them; the
+    // client acts on the first (RFC 9000 §17.2.5.2: "A client MUST accept and
+    // process at most one Retry packet for each connection attempt"). What
+    // comes back with the token draws none.
+    let unvalidated = unvalidated.load(Ordering::Relaxed);
+    assert!(unvalidated >= 1, "the newcomer's first flight has no token");
     assert_eq!(
         retries.load(Ordering::Relaxed),
-        1,
-        "a full server must answer an unvalidated newcomer with exactly one Retry"
+        unvalidated,
+        "a full server must answer each Initial datagram without a token with one Retry, \
+         and nothing that carries its token with another"
     );
     // And the Retry really is a step on the way to eviction rather than a
     // substitute for it: the slot changed hands.
@@ -726,7 +735,7 @@ async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
 
     let parked = H3Client::connect(&server).await;
 
-    let (relay, retries) = retry_counting_relay(server.addr).await;
+    let (relay, retries, _) = retry_counting_relay(server.addr).await;
     let endpoint = client_endpoint(&server.ca, &["h3"]);
     let _connection = finish_connect(&endpoint, relay)
         .await
@@ -760,7 +769,7 @@ async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
 async fn a_client_that_has_connected_before_evicts_without_a_retry() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}")).await;
 
-    let (relay, retries) = retry_counting_relay(server.addr).await;
+    let (relay, retries, _) = retry_counting_relay(server.addr).await;
     let endpoint = client_endpoint(&server.ca, &["h3"]);
 
     // First contact, on a server with its slot free: nothing to evict, no Retry,
@@ -804,7 +813,7 @@ async fn a_client_that_has_connected_before_evicts_without_a_retry() {
 /// because the roster frees the slot whether or not the victim hears about it.
 ///
 /// So this watches the victim rather than the newcomer. The relay carries the
-/// client's first datagram and no more, so the server never sees the client's
+/// client's first flight and no more, so the server never sees the client's
 /// Finished and stays in `Connecting`, while the client — which completes on the
 /// server's flight — is left with a connection to watch. What arrives on it is
 /// the close the eviction sends, well inside the handshake deadline of one idle
@@ -820,7 +829,7 @@ async fn a_client_that_has_connected_before_evicts_without_a_retry() {
 async fn a_connection_still_handshaking_hears_about_its_eviction() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}")).await;
 
-    let relay = deaf_after_the_first_packet(server.addr).await;
+    let relay = deaf_after_the_first_flight(server.addr).await;
     let endpoint = client_endpoint(&server.ca, &["h3"]);
     let stalled = finish_connect(&endpoint, relay)
         .await
@@ -1009,20 +1018,24 @@ async fn one_way_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     (relay.addr, dropped)
 }
 
-/// Carries the client's first datagram to `server` and nothing after it, while
+/// Carries the client's first flight to `server` and nothing after it, while
 /// carrying everything the server sends back.
+///
+/// The first flight is two datagrams: the test client's ClientHello carries an
+/// X25519MLKEM768 share, which does not fit one Initial packet, and the server
+/// accepts no client whose ClientHello is smaller (D137).
 ///
 /// The asymmetry is the point. The client's Initial gets through, so the server
 /// builds a connection and takes a slot for it; the client's Finished does not,
 /// so the server's handshake never completes and the slot stays held. The other
 /// direction is left open because the client is the observer here — a peer that
 /// cannot hear the server cannot report what the server did.
-async fn deaf_after_the_first_packet(server: SocketAddr) -> SocketAddr {
-    let mut forwarded = false;
+async fn deaf_after_the_first_flight(server: SocketAddr) -> SocketAddr {
+    let mut forwarded = 0;
     udp_relay(server, move |leg, _| match leg {
         Leg::FromServer => Relayed::Forward,
-        Leg::FromClient if !forwarded => {
-            forwarded = true;
+        Leg::FromClient if forwarded < 2 => {
+            forwarded += 1;
             Relayed::Forward
         }
         Leg::FromClient => Relayed::Drop,
@@ -1032,23 +1045,53 @@ async fn deaf_after_the_first_packet(server: SocketAddr) -> SocketAddr {
 }
 
 /// Carries packets both ways between one client and `server`, counting the
-/// Retry packets the server sends.
+/// Retry packets the server sends and the Initial datagrams the client sends
+/// without a token.
 ///
 /// A Retry is the one server packet a test can recognise without any keys,
 /// which is what makes this an on-wire observation rather than a reading of the
 /// server's own state — and it has to be observed here, because quinn's client
 /// answers a Retry without telling the application anything at all.
-async fn retry_counting_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+async fn retry_counting_relay(
+    server: SocketAddr,
+) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let retries = Arc::new(AtomicUsize::new(0));
-    let counter = retries.clone();
+    let unvalidated = Arc::new(AtomicUsize::new(0));
+    let (retry_counter, unvalidated_counter) = (retries.clone(), unvalidated.clone());
     let relay = udp_relay(server, move |leg, datagram| {
         if leg == Leg::FromServer && is_retry(datagram) {
-            counter.fetch_add(1, Ordering::Relaxed);
+            retry_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        if leg == Leg::FromClient && initial_token_length(datagram) == Some(0) {
+            unvalidated_counter.fetch_add(1, Ordering::Relaxed);
         }
         Relayed::Forward
     })
     .await;
-    (relay.addr, retries)
+    (relay.addr, retries, unvalidated)
+}
+
+/// The Token Length of the QUIC version 1 Initial packet `datagram` starts
+/// with, or `None` when it starts with anything else.
+///
+/// RFC 9000 §17.2.2 lays an Initial out as the first byte (`0b1100xxxx`: long
+/// header, fixed bit, type 0), the version, the two connection IDs each behind
+/// a length byte, and then "Token Length (i)", a variable-length integer whose
+/// two top bits give its size (§16).
+fn initial_token_length(datagram: &[u8]) -> Option<u64> {
+    if datagram.first()? & 0xf0 != 0xc0 || datagram.get(1..5)? != [0x00, 0x00, 0x00, 0x01] {
+        return None;
+    }
+    let dcid_len = usize::from(*datagram.get(5)?);
+    let scid_len = usize::from(*datagram.get(6 + dcid_len)?);
+    let at = 7 + dcid_len + scid_len;
+    let first = *datagram.get(at)?;
+    let size = 1usize << (first >> 6);
+    let mut value = u64::from(first & 0x3f);
+    for byte in datagram.get(at + 1..at + size)? {
+        value = (value << 8) | u64::from(*byte);
+    }
+    Some(value)
 }
 
 /// Whether `datagram` starts with a QUIC version 1 Retry packet.

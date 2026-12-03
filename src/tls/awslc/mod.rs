@@ -81,23 +81,38 @@ pub(crate) struct HandshakeData {
     pub(crate) server_name: Option<String>,
     /// Whether libssl accepted ECH on this handshake.
     pub(crate) ech_accepted: bool,
+    /// The name of the key exchange group the handshake used, as libssl
+    /// spells it (`X25519MLKEM768`), or `None` for a group it has no name for.
+    pub(crate) group: Option<&'static str>,
 }
 
-/// The groups this server accepts.
+/// The groups this server accepts: post-quantum key agreement and nothing
+/// else (D137). A client that offers none of them gets a `handshake_failure`
+/// alert from libssl, and no classical group is left to fall back to.
 ///
-/// The set the rustls server accepted (aws-lc-rs's `DEFAULT_KX_GROUPS`
-/// without `prefer-post-quantum`, D102). The order here decides nothing:
-/// libssl, like rustls, takes the first group in the client's
-/// `supported_groups` that is in this set (`tls1_get_shared_group`, which
-/// walks the client's list first unless `SSL_OP_CIPHER_SERVER_PREFERENCE` is
-/// set, and it is not), and asks for a new key share with a HelloRetryRequest
-/// when the client sent none for it.
+/// The first three are the hybrids of RFC 10024, whose abstract reads: "This
+/// document defines three hybrid key agreement mechanisms for TLS 1.3 --
+/// X25519MLKEM768, SecP256r1MLKEM768, and SecP384r1MLKEM1024 -- that combine
+/// the post-quantum ML-KEM (Module-Lattice-Based Key Encapsulation Mechanism)
+/// with an ECDHE (Ephemeral Elliptic Curve Diffie-Hellman) exchange." The
+/// fourth is ML-KEM-1024 alone, the parameter set CNSA 2.0 names for key
+/// establishment. The values are RFC 10024 §7's and AWS-LC's `SSL_GROUP_*`.
+///
+/// The order here decides nothing: libssl takes the first group in the
+/// client's `supported_groups` that is in this set (`tls1_get_shared_group`,
+/// which walks the client's list first unless
+/// `SSL_OP_CIPHER_SERVER_PREFERENCE` is set, and it is not), and asks for a
+/// new key share with a HelloRetryRequest when the client sent none for it.
 const GROUPS: [u16; 4] = [
     0x11ec, // X25519MLKEM768
-    0x001d, // X25519
-    0x0017, // secp256r1
-    0x0018, // secp384r1
+    0x11ed, // SecP384r1MLKEM1024
+    0x11eb, // SecP256r1MLKEM768
+    0x0202, // MLKEM1024
 ];
+const _: () = assert!(sys::SSL_GROUP_X25519_MLKEM768 == 0x11ec);
+const _: () = assert!(sys::SSL_GROUP_SECP384R1_MLKEM1024 == 0x11ed);
+const _: () = assert!(sys::SSL_GROUP_SECP256R1_MLKEM768 == 0x11eb);
+const _: () = assert!(sys::SSL_GROUP_MLKEM1024 == 0x0202);
 /// TLS 1.3 as a protocol version number.
 const TLS13: u16 = 0x0304;
 const _: () = assert!(sys::TLS1_3_VERSION == 0x0304);
@@ -1075,7 +1090,8 @@ impl crypto::Session for Session {
         let mut len = 0u32;
         // SAFETY: `self.ssl` is valid; AWS-LC writes a pointer into its own
         // buffer (or null) and a length, and the bytes are copied at once.
-        let (protocol, server_name, ech_accepted) = unsafe {
+        // The group name is a static string, like the ones `log_handshake` reads.
+        let (protocol, server_name, ech_accepted, group) = unsafe {
             let ssl = self.ssl.as_ptr();
             sys::SSL_get0_alpn_selected(ssl, &mut protocol, &mut len);
             let protocol = match usize::try_from(len) {
@@ -1084,12 +1100,18 @@ impl crypto::Session for Session {
                 }
                 _ => None,
             };
-            (protocol, server_name(ssl), sys::SSL_ech_accepted(ssl) == 1)
+            (
+                protocol,
+                server_name(ssl),
+                sys::SSL_ech_accepted(ssl) == 1,
+                static_str(sys::SSL_get_group_name(sys::SSL_get_group_id(ssl))),
+            )
         };
         Some(Box::new(HandshakeData {
             protocol,
             server_name,
             ech_accepted,
+            group,
         }))
     }
 

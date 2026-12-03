@@ -38,7 +38,7 @@ prepare_certificate() {
     if openssl x509 -checkend 3600 -noout -in "$work/cert.pem" 2>/dev/null; then
         return 0
     fi
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 \
         -keyout "$work/key.pem" -out "$work/cert.pem" \
         -days 1 -nodes -subj "/CN=$VOLTO_SNI" \
         -addext "subjectAltName=DNS:$VOLTO_SNI"

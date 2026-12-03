@@ -38,7 +38,7 @@ Every request carries HTTP Basic credentials, which are checked in constant time
 
 | Layer | What volto uses |
 |---|---|
-| TLS 1.3 | AWS-LC's libssl. Key exchange X25519MLKEM768, X25519, P-256 or P-384. No session tickets and no 0-RTT. Optional Encrypted Client Hello. |
+| TLS 1.3 | AWS-LC's libssl. Post-quantum key exchange only: X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 or ML-KEM-1024. No session tickets and no 0-RTT. Optional Encrypted Client Hello. |
 | QUIC | [quinn](https://github.com/quinn-rs/quinn), with volto's own BBR congestion controller. |
 | HTTP/3 and QPACK | In-tree (`src/h3/`), limited to what a CONNECT proxy needs. |
 | Before the handshake | A packet filter under QUIC drops, with no reply, a handshake that names none of the configured hosts, that carries an ECH extension no key opens, or that carries no ECH when ECH is required. It is off until one of those is configured. |
@@ -51,10 +51,12 @@ volto does not implement CONNECT-IP (RFC 9484), traffic obfuscation, or a web ad
 
 | Client | How it connects |
 |---|---|
-| **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. |
+| **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. Needs a Surge that offers X25519MLKEM768; Surge for Mac 6.13.0 does. |
 | **sing-box** 1.15.0 or newer | An `http` outbound with `"version": 3`. The installer prints the outbound. |
-| **Apple's relay client** | `NERelay` or `ProxyConfiguration(relayHops:)`, tested on macOS 15. It sends no ECH, so it needs `require_ech` off. |
+| **Apple's relay client** | `NERelay` or `ProxyConfiguration(relayHops:)`. It sends no ECH, so it needs `require_ech` off. Needs a system whose TLS offers a post-quantum group, which macOS 15 does not. |
 | sing-box `masque-client`, Xray `masque` | Do not connect: both speak CONNECT-IP. |
+
+Since 2.0.0 the server accepts post-quantum key exchange only, so a client whose TLS has no ML-KEM group is refused in the handshake.
 
 [Clients](docs/deployment.md#clients) explains each field.
 

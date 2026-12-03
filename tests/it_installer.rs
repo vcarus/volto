@@ -2299,7 +2299,7 @@ fn a_certificate_name_that_is_not_a_host_name_is_refused() {
 ///
 /// RFC 8446 section 4.4.2.2 asks that "the digitalSignature bit MUST be set if
 /// the Key Usage extension is present". keyEncipherment is the RSA key
-/// transport bit, which a P-256 key cannot perform.
+/// transport bit, which an EC key cannot perform.
 #[test]
 fn the_generated_certificate_asserts_only_digital_signature() {
     let root = host_root("key-usage");

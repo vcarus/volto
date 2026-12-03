@@ -48,8 +48,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use common::{
     ALLOW_PRIVATE, CLIENT_IDLE, GATE_LOCALHOST, Leg, Offer, Relayed, SharedBuffer, TIMEOUT,
-    TempDir, TestServer, bulk_alpn, client_endpoint, endpoint_from, impatient_transport,
-    nameless_crypto, roots_of, rustls_client, udp_answer, udp_answers, udp_relay,
+    TempDir, TestServer, bulk_alpn, endpoint_from, impatient_transport, nameless_crypto, roots_of,
+    rustls_client, udp_answer, udp_answers, udp_relay,
 };
 use rustls::crypto::SupportedKxGroup;
 use rustls::crypto::aws_lc_rs::kx_group;
@@ -1201,6 +1201,10 @@ async fn a_real_quinn_first_flight_to_an_ip_literal_carries_no_name() {
 
 /// The first datagram a quinn client sends when asking for `name`, under a
 /// certificate for [`REAL_NAME`].
+///
+/// The client offers [`small_groups`], so that its ClientHello fits one
+/// Initial packet unless `alpn` makes it larger. The socket never answers, so
+/// it does not matter that no server here would accept that group.
 async fn quinn_first_flight(name: &str, alpn: &[&str]) -> Vec<u8> {
     let sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
@@ -1209,7 +1213,15 @@ async fn quinn_first_flight(name: &str, alpn: &[&str]) -> Vec<u8> {
 
     let issued = rcgen::generate_simple_self_signed(vec![REAL_NAME.to_owned()])
         .expect("a self-signed certificate");
-    let endpoint = client_endpoint(&issued.cert.der().clone(), alpn);
+    let endpoint = endpoint_from(
+        rustls_client(
+            &Offer::Plain,
+            Some(&small_groups()),
+            roots_of(&issued.cert.der().clone()),
+            alpn,
+        ),
+        None,
+    );
     let handshake = tokio::spawn(endpoint.connect(addr, name).expect("start connecting"));
 
     let mut buffer = vec![0u8; 2048];
@@ -1649,7 +1661,9 @@ fn surge_groups() -> Vec<&'static dyn SupportedKxGroup> {
     ]
 }
 
-/// X25519 alone, for an ECH ClientHello that fits one Initial packet.
+/// X25519 alone, for a ClientHello that fits one Initial packet. The server
+/// accepts no such client (D137), so this is for what the gate reads and not
+/// for a handshake.
 fn small_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![kx_group::X25519]
 }
@@ -3187,23 +3201,23 @@ async fn a_datagram_that_disagrees_with_itself_leaves_the_server_answering() {
         .expect("a client with the list still connects");
 }
 
-/// A HelloRetryRequest under ECH: the client offers SecP256r1MLKEM768 first
+/// A HelloRetryRequest under ECH: the client offers ML-KEM-768 alone first
 /// and sends only that share, which this server does not accept, so libssl
-/// asks for an X25519 share with a HelloRetryRequest. The second ClientHello
+/// asks for an X25519MLKEM768 share with a HelloRetryRequest. The second ClientHello
 /// travels in Initial packets addressed to the server's connection ID, which
 /// the gate cannot open and passes, and ECH is kept across both (the
 /// provider's `a_hello_retry_request_keeps_ech`). Under `require_ech`.
 ///
 /// The server's "TLS handshake complete" line says the retry happened: the
-/// group it names is X25519, which the client sent no share of in its first
-/// ClientHello. The key's config_id, 43, is used by no other test here, which
+/// group it names is X25519MLKEM768, which the client sent no share of in its
+/// first ClientHello. The key's config_id, 43, is used by no other test here, which
 /// is how the line is told apart from the lines of the tests beside it.
 #[tokio::test]
 async fn a_hello_retry_request_under_ech_completes_through_the_hold() {
     let log = SharedBuffer::shared(LOG_FILTER);
     let key = ech_key(43);
     let (server, _keys) = ech_server(&key, true, &["localhost"]).await;
-    let groups = [kx_group::SECP256R1MLKEM768, kx_group::X25519];
+    let groups = [kx_group::MLKEM768, kx_group::X25519MLKEM768];
     let mark = log.mark();
     handshake_with(&server, &Offer::Ech(key.config_list()), &groups)
         .await
@@ -3211,7 +3225,7 @@ async fn a_hello_retry_request_under_ech_completes_through_the_hold() {
     let line = log
         .wait_for_line(mark, &["TLS handshake complete", "ech_config_id=43 "])
         .await;
-    assert!(line.contains("group=X25519 "), "{line}");
+    assert!(line.contains("group=X25519MLKEM768 "), "{line}");
     assert!(line.contains("ech_accepted=true"), "{line}");
 }
 

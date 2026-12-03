@@ -31,11 +31,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{
-    ALLOW_PRIVATE, CLIENT_IDLE, GATE_LOCALHOST, H3Client, Leg, Relay, Relayed, SharedBuffer,
-    TestServer, bulk_alpn, client_endpoint, client_endpoint_with_transport, echoes,
+    ALLOW_PRIVATE, CLIENT_IDLE, GATE_LOCALHOST, H3Client, Leg, Offer, Relay, Relayed, SharedBuffer,
+    TestServer, bulk_alpn, client_endpoint, client_endpoint_with_transport, echoes, endpoint_from,
     finish_connect_as, impatient_transport, is_version_negotiation, open_tcp_tunnel,
-    open_udp_session, spawn_echo_target, spawn_udp_echo_target, udp_answer, udp_answers,
-    udp_answers_on, udp_relay, udp_round_trip, version_probe,
+    open_udp_session, roots_of, rustls_client, spawn_echo_target, spawn_udp_echo_target,
+    udp_answer, udp_answers, udp_answers_on, udp_relay, udp_round_trip, version_probe,
 };
 use rustls::pki_types::CertificateDer;
 use volto::quicapi;
@@ -69,7 +69,28 @@ fn impatient_offering(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::E
     client_endpoint_with_transport(ca, alpn, impatient_transport())
 }
 
-/// Asserts that asking for `name` gets no answer of any kind.
+/// [`impatient`] with a ClientHello that fits one Initial packet: it offers
+/// X25519 alone, where the common client's X25519MLKEM768 share makes its
+/// ClientHello span two.
+///
+/// One packet is what the gate reads without an ECH key, so this is the client
+/// whose name the gate itself judges; a larger ClientHello is passed to the
+/// second gate (section "The second gate" below). The server accepts no
+/// X25519 client (D137), which does not matter to a test that expects silence.
+fn impatient_in_one_packet(ca: &CertificateDer<'static>) -> quicapi::Endpoint {
+    endpoint_from(
+        rustls_client(
+            &Offer::Plain,
+            Some(&[rustls::crypto::aws_lc_rs::kx_group::X25519]),
+            roots_of(ca),
+            &["h3"],
+        ),
+        Some(impatient_transport()),
+    )
+}
+
+/// Asserts that asking for `name` in a one-packet ClientHello gets no answer
+/// of any kind.
 ///
 /// Written as a synchronous function returning a future so that
 /// `#[track_caller]` survives to the poll that panics (D66).
@@ -77,7 +98,7 @@ fn impatient_offering(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::E
 fn assert_silent<'a>(server: &'a TestServer, name: &'a str) -> impl Future<Output = ()> + 'a {
     let caller = Location::caller();
     async move {
-        let endpoint = impatient(&server.ca);
+        let endpoint = impatient_in_one_packet(&server.ca);
         let error = finish_connect_as(&endpoint, server.addr, name)
             .await
             .expect_err("a name the gate does not know must not complete a handshake");
@@ -130,7 +151,7 @@ async fn a_handshake_naming_another_host_is_dropped_without_a_reply() {
 #[tokio::test]
 async fn a_handshake_carrying_no_server_name_is_dropped_without_a_reply() {
     let server = TestServer::start_with_certificate_names(GATE_LOCALHOST, &[OTHER]).await;
-    let endpoint = impatient(&server.ca);
+    let endpoint = impatient_in_one_packet(&server.ca);
 
     let error = finish_connect_as(&endpoint, server.addr, "127.0.0.1")
         .await

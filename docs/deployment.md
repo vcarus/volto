@@ -85,7 +85,7 @@ To install without the installer, follow the manual steps under [systemd](#syste
 
 ### What the installer does
 
-`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-256 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and a terminal is attached, it asks for the certificate name.
+`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and a terminal is attached, it asks for the certificate name.
 
 It refuses input it cannot carry through unchanged:
 
@@ -115,7 +115,9 @@ A stock Ubuntu image has no `ufw`, so there the first line prints `command not f
 
 ## Clients
 
-volto needs no setting for a particular client. Each client sends HTTP Basic credentials on every request, CONNECT for TCP and CONNECT-UDP for UDP. Clients that speak CONNECT-IP (RFC 9484), such as sing-box's `masque-client` endpoint and Xray's `masque` outbound, cannot connect.
+volto needs no setting for a particular client. Each client sends HTTP Basic credentials on every request, CONNECT for TCP and CONNECT-UDP for UDP.
+
+**A client must offer a post-quantum key exchange group.** Since 2.0.0 the server accepts X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 and ML-KEM-1024, and no classical group alone. A client whose TLS offers none of them is refused with a `handshake_failure` alert, which the server logs at debug level as `QUIC handshake failed`. Surge for Mac 6.13.0 offers X25519MLKEM768, and so does sing-box 1.15, through Go's TLS. Each `connection established` line names the group a client chose in `group=`. Clients that speak CONNECT-IP (RFC 9484), such as sing-box's `masque-client` endpoint and Xray's `masque` outbound, cannot connect.
 
 ### Surge
 
@@ -185,7 +187,9 @@ The `interop` CI job drives volto with the sing-box release that `tests/interop/
 
 ### Apple's relay client
 
-Apple's own relay client also works with volto. The client is the one behind `NERelay` and the `com.apple.relay.managed` profile payload, and `Network.framework` exposes it to a single process as `ProxyConfiguration(relayHops:)`. What was tested is that last form, on macOS 15: TCP through CONNECT, UDP through CONNECT-UDP, and an HTTP/3 fetch carried by a CONNECT-UDP session. A configuration profile on a device was not tested.
+Apple's own relay client also works with volto. The client is the one behind `NERelay` and the `com.apple.relay.managed` profile payload, and `Network.framework` exposes it to a single process as `ProxyConfiguration(relayHops:)`. What was tested is that last form, on macOS 15 against volto 1.x: TCP through CONNECT, UDP through CONNECT-UDP, and an HTTP/3 fetch carried by a CONNECT-UDP session. A configuration profile on a device was not tested.
+
+**It needs a system whose TLS offers a post-quantum group.** The TLS of macOS 15.8 offers x25519, secp256r1, secp384r1 and secp521r1 (read from a `URLSession` ClientHello), none of which volto accepts since 2.0.0, so the client on that system does not connect. A newer system was not tested.
 
 - **Give it an HTTP/3 relay URL only.** volto has no HTTP/2 listener, so leave the HTTP/2 URL unset.
 - **The host of the relay URL is both the address the client dials and the SNI it sends.** There is no separate setting like Surge's `sni=`. Use a host name, not an IP literal: a URL with an IP literal sends no SNI, and a non-empty [`expected_sni`](configuration.md#security) drops that handshake. The name must be in `expected_sni` when the list is non-empty, the certificate must cover it, and the client must trust the certificate. Behind a UDP relay, the name's DNS record points at the relay.
@@ -209,11 +213,11 @@ The right choice when you own a domain and want clients to need no extra configu
 sudo apt install -y certbot python3-certbot-dns-cloudflare   # or your provider's plugin
 sudo certbot certonly \
   --dns-cloudflare --dns-cloudflare-credentials /root/.secrets/cloudflare.ini \
-  --key-type ecdsa \
+  --key-type ecdsa --elliptic-curve secp384r1 \
   -d example.com
 ```
 
-`--key-type ecdsa` is not only a performance preference. Until a client's address is validated, QUIC lets a server send at most three times the bytes it received (RFC 9000 §8.1, roughly a 3600-byte budget). An RSA chain can exceed that and cost the handshake an extra round trip; an ECDSA chain fits comfortably.
+`--key-type ecdsa` is not only a performance preference. Until a client's address is validated, QUIC lets a server send at most three times the bytes it received (RFC 9000 §8.1, roughly a 3600-byte budget). An RSA chain can exceed that and cost the handshake an extra round trip; an ECDSA chain fits comfortably. `--elliptic-curve secp384r1` asks for a P-384 key where certbot's default is P-256.
 
 The symlinks under `/etc/letsencrypt/live/` are readable by root only, so rather than pointing volto at them, have the renewal hook copy the files into `/etc/volto` and reload:
 
@@ -236,7 +240,7 @@ The right choice for a handful of your own devices when maintaining a domain and
 The installer generates this certificate; see [Installing](#installing). Generating the certificate by hand instead:
 
 ```sh
-sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+sudo openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 \
   -keyout /etc/volto/key.pem -out /etc/volto/cert.pem \
   -days 3650 -nodes \
   -subj "/CN=volto.internal" \

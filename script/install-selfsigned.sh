@@ -753,7 +753,10 @@ else
     # -- therefore leaves the configured paths holding the pair that already
     # worked, which is the pair the next restart has to load.
     #
-    # EC P-256: smaller handshake than RSA, and universally supported by TLS 1.3.
+    # EC P-384: a smaller handshake than RSA, supported by every TLS 1.3
+    # client, and the curve to use for certificates until post-quantum
+    # signatures are deployed. `-sha384` signs it with the hash that pairs with
+    # the curve; openssl's default is SHA-256 whatever the key.
     # The SAN is what actually gets matched -- a bare CN has not been accepted for
     # years -- so it must be present even though the name is fictional.
     #
@@ -779,7 +782,7 @@ else
     done
     (
         umask 077
-        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -sha384 \
             -keyout "$KEY.new" -out "$CERT.new" \
             -days "$CERT_DAYS" -nodes \
             -subj "/CN=$SNI" \

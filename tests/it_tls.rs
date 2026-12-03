@@ -108,9 +108,10 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     let line = one_line(&buffer, mark, "TLS handshake complete");
     assert!(line.contains("ech_accepted=false"), "{line}");
     assert!(line.contains("outer_sni=localhost"), "{line}");
-    // The common test client lists X25519 first (rustls's default order), and
-    // the server takes the client's first choice.
-    assert!(line.contains("group=X25519 "), "{line}");
+    // The common test client lists X25519MLKEM768 first (rustls with
+    // `prefer-post-quantum`), and the server takes the client's first choice
+    // among the groups it accepts.
+    assert!(line.contains("group=X25519MLKEM768"), "{line}");
     drop(client);
     drop(server);
 
@@ -142,7 +143,7 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     // The access path saw the inner name.
     let established = one_line(&buffer, mark, "connection established");
     assert!(
-        established.contains("server_name=localhost ech=true "),
+        established.contains("server_name=localhost ech=true group=X25519MLKEM768 "),
         "{established}"
     );
     drop(client);
@@ -155,7 +156,7 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     assert!(one_line(&buffer, mark, "TLS handshake complete").contains("ech_accepted=false"));
     let established = one_line(&buffer, mark, "connection established");
     assert!(
-        established.contains("server_name=localhost ech=false "),
+        established.contains("server_name=localhost ech=false group=X25519MLKEM768 "),
         "{established}"
     );
     drop(client);

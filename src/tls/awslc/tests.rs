@@ -734,8 +734,8 @@ fn ech_opens_exactly_when_libssl_accepts_it() {
     assert!(other.opens(&body, &ech), "but it opens under its own key");
 }
 
-/// The client lists X25519 first and sends only its share; a server that does
-/// not offer X25519 picks X25519MLKEM768, the first group both support, and
+/// The client lists X25519 first and sends only its share; the server does
+/// not accept X25519, picks X25519MLKEM768, the first group both support, and
 /// asks for its share with a HelloRetryRequest.
 fn x25519_first() -> Vec<&'static dyn SupportedKxGroup> {
     vec![
@@ -752,7 +752,7 @@ fn a_hello_retry_request_keeps_ech() {
     let id = identity();
     let key = ech_key(1);
     let outcome = run(
-        server(&id, Some(&key), &[0x11ec, 0x0017], &[]),
+        server(&id, Some(&key), &GROUPS, &[]),
         Some(enable(&key.config_list())),
         x25519_first(),
     );
@@ -786,7 +786,6 @@ type Case = (
 fn the_second_ech_line_refuses_ech_it_did_not_accept_before_anything_is_sent() {
     let id = identity();
     let key = ech_key(1);
-    const HRR_GROUPS: [u16; 2] = [0x11ec, 0x0017];
     let cases: Vec<Case> = vec![
         ("GREASE", Some(grease()), pq_first(), &GROUPS),
         (
@@ -805,7 +804,7 @@ fn the_second_ech_line_refuses_ech_it_did_not_accept_before_anything_is_sent() {
             "another key across a HelloRetryRequest",
             Some(enable(&ech_key(2).config_list())),
             x25519_first(),
-            &HRR_GROUPS,
+            &GROUPS,
         ),
     ];
     for (what, ech, groups, server_groups) in cases {
@@ -926,19 +925,19 @@ fn refused_before_anything(outcome: &Outcome, what: &str) {
 
 /// The client shape `it_gate_shapes::a_hello_retry_request_under_ech_completes_through_the_hold`
 /// uses draws a HelloRetryRequest from the production group list: it offers
-/// SecP256r1MLKEM768 first, which this server does not accept, and X25519
-/// second, for which it sent no share.
+/// ML-KEM-768 alone first, which this server does not accept, and
+/// X25519MLKEM768 second, for which it sent no share.
 #[test]
-fn a_client_offering_secp256r1mlkem768_first_draws_a_hello_retry_request() {
+fn a_client_offering_mlkem768_first_draws_a_hello_retry_request() {
     let id = identity();
     let key = ech_key(1);
     let outcome = run(
         server(&id, Some(&key), &GROUPS, &[]),
         Some(enable(&key.config_list())),
-        vec![kx_group::SECP256R1MLKEM768, kx_group::X25519],
+        vec![kx_group::MLKEM768, kx_group::X25519MLKEM768],
     );
     assert!(outcome.hello_retry, "{outcome:?}");
-    assert_eq!(outcome.group, 0x001d, "X25519 after the retry");
+    assert_eq!(outcome.group, 0x11ec, "X25519MLKEM768 after the retry");
     assert!(
         outcome.ech_accepted && outcome.server_done && outcome.client_done,
         "{outcome:?}"
@@ -952,7 +951,7 @@ fn a_hello_retry_request_keeps_a_rejection() {
     let key = ech_key(1);
     let other = ech_key(2);
     let outcome = run(
-        libssl_alone(&id, &key, &[0x11ec, 0x0017], &[]),
+        libssl_alone(&id, &key, &GROUPS, &[]),
         Some(enable(&other.config_list())),
         x25519_first(),
     );
@@ -1141,15 +1140,15 @@ fn each_of_the_three_cipher_suites_completes() {
     }
 }
 
-/// Each group the rustls server accepted is accepted here, from a client that
-/// offers only it.
+/// Each accepted group that rustls implements completes, from a client that
+/// offers only it. rustls has no SecP384r1MLKEM1024; the masque-go interop
+/// suite runs that one from Go's TLS (`TestSecP384r1MLKEM1024`).
 #[test]
-fn each_of_the_four_groups_completes() {
+fn each_accepted_group_completes() {
     for group in [
         kx_group::X25519MLKEM768,
-        kx_group::X25519,
-        kx_group::SECP256R1,
-        kx_group::SECP384R1,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::MLKEM1024,
     ] {
         let recorder = Arc::new(Recorder::default());
         let client = client_config(None, vec![group], recorder.clone());
@@ -1160,6 +1159,42 @@ fn each_of_the_four_groups_completes() {
             group.name()
         );
         assert_eq!(outcome.group, u16::from(group.name()));
+    }
+}
+
+/// A client without a post-quantum group is refused with
+/// `handshake_failure(40)` before the server writes anything: the classical
+/// groups one at a time, the three together as a client without ML-KEM lists
+/// them, and ML-KEM-768 alone, which is post-quantum and not in the list.
+#[test]
+fn a_client_without_an_accepted_group_is_refused() {
+    for groups in [
+        vec![kx_group::X25519],
+        vec![kx_group::SECP256R1],
+        vec![kx_group::SECP384R1],
+        vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        vec![kx_group::MLKEM768],
+    ] {
+        let names: Vec<_> = groups.iter().map(|group| group.name()).collect();
+        let recorder = Arc::new(Recorder::default());
+        let client = client_config(None, groups, recorder.clone());
+        let outcome = plain(client, &recorder);
+        assert!(
+            !outcome.server_done && !outcome.client_done,
+            "{names:?}: {outcome:?}"
+        );
+        assert!(
+            outcome.server_messages.is_empty(),
+            "{names:?}: the server wrote {:?}",
+            outcome.server_messages
+        );
+        assert!(
+            outcome
+                .server_error
+                .as_deref()
+                .is_some_and(|e| e.contains("error 40")),
+            "{names:?}: {outcome:?}"
+        );
     }
 }
 
