@@ -157,7 +157,9 @@ pub struct TestServer {
     /// Fires the graceful shutdown, exactly as the SIGTERM handler does.
     trigger: Trigger,
     /// Replaces the running configuration, exactly as the SIGHUP handler does.
-    reload: ReloadHandle,
+    ///
+    /// `None` only inside [`TestServer::restart`].
+    reload: Option<ReloadHandle>,
     /// How many connections the endpoint holds; see
     /// [`TestServer::open_connections`].
     open_connections: Box<dyn Fn() -> usize + Send + Sync>,
@@ -305,7 +307,7 @@ impl TestServer {
             key,
             log_extra: log_extra.to_owned(),
             trigger,
-            reload,
+            reload: Some(reload),
             open_connections,
             unserved: Some(server),
             task: None,
@@ -331,7 +333,11 @@ impl TestServer {
 
     /// Applies the configuration file, exactly as the `SIGHUP` handler does.
     pub fn reload(&self) -> anyhow::Result<()> {
-        self.reload.reload(&self.config_path).map(|_| ())
+        self.reload
+            .as_ref()
+            .expect("a server is bound")
+            .reload(&self.config_path)
+            .map(|_| ())
     }
 
     /// How many connections the server's endpoint holds now, those in their
@@ -363,6 +369,44 @@ impl TestServer {
             .expect("the server stopped within the timeout")
             .expect("the server task did not panic");
         assert_eq!(stopped, Stopped::Shutdown, "the accept loop's ending");
+    }
+
+    /// Shuts the server down gracefully, waits for it to stop, and starts a
+    /// new one on the same address with the same certificate and
+    /// configuration file.
+    ///
+    /// The old endpoint's socket may outlive its task for a moment, so the
+    /// bind is retried until [`TIMEOUT`].
+    pub async fn restart(&mut self) {
+        self.shutdown();
+        self.wait_until_stopped(STOP_TIMEOUT).await;
+
+        let text = std::fs::read_to_string(&self.config_path).expect("read config");
+        let text = text.replace(
+            "listen = \"127.0.0.1:0\"",
+            &format!("listen = \"{}\"", self.addr),
+        );
+        std::fs::write(&self.config_path, text).expect("rewrite config");
+        let config = Arc::new(Config::load(&self.config_path).expect("the test config must load"));
+
+        // Both hold a clone of the old endpoint, which keeps its socket open.
+        self.reload = None;
+        self.open_connections = Box::new(|| 0);
+
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let server = loop {
+            match Server::bind(config.clone()) {
+                Ok(server) => break server,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("rebind {}: {error:#}", self.addr),
+            }
+        };
+        self.trigger = server.shutdown_trigger();
+        self.reload = Some(server.reload_handle());
+        self.open_connections = Box::new(server.open_connections());
+        self.task = Some(tokio::spawn(async move { server.run().await }));
     }
 }
 
