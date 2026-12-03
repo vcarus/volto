@@ -395,9 +395,9 @@ async fn a_key_update_carries_data_both_ways() {
     );
 }
 
-/// A configuration that cannot work is refused when it is built: no ALPN
-/// protocol, an empty one, a list libssl cannot read, and a list with no
-/// ECHConfig this client can use.
+/// A configuration that cannot work is refused when it is built: an
+/// ECHConfigList libssl cannot read, and one with no ECHConfig this client
+/// can use.
 #[test]
 fn a_configuration_that_cannot_work_is_refused_when_built() {
     let pin = [0u8; 32];
@@ -405,16 +405,6 @@ fn a_configuration_that_cannot_work_is_refused_when_built() {
         Ok(_) => panic!("built"),
         Err(error) => format!("{error:#}"),
     };
-    let text = refused(ClientSettings {
-        alpn: Vec::new(),
-        ..ClientSettings::new(pin)
-    });
-    assert!(text.contains("no ALPN protocol"), "{text}");
-    let text = refused(ClientSettings {
-        alpn: vec![Vec::new()],
-        ..ClientSettings::new(pin)
-    });
-    assert!(text.contains("1 to 255 bytes"), "{text}");
     let text = refused(ClientSettings {
         ech_config_list: Some(vec![0x00, 0x03, 0xfe, 0x0d, 0x00]),
         ..ClientSettings::new(pin)

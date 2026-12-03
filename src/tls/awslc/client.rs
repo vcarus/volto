@@ -24,8 +24,7 @@ use tracing::warn;
 use super::ffi::{self, SslCtx};
 use super::keys::Version;
 use super::{
-    GROUPS, KeyLog, Level, OP_NO_TICKET, Origin, Session, Shared, TLS13, lock, on_keylog,
-    session_index, shared, start,
+    GROUPS, Level, OP_NO_TICKET, Origin, Session, Shared, TLS13, lock, session_index, shared, start,
 };
 use crate::hello;
 use crate::quicapi::crypto::{self, Side, TransportParameters};
@@ -47,26 +46,19 @@ pub struct ClientSettings {
     /// its DER encoding. It is the only thing the client checks about the
     /// certificate.
     pub fingerprint: [u8; FINGERPRINT_LEN],
-    /// The ALPN protocols to offer, in order of preference.
-    pub alpn: Vec<Vec<u8>>,
     /// An ECHConfigList: what `volto ech-config` prints, base64-decoded. With
     /// one, the client offers ECH and fails every handshake on which the
     /// server did not accept it.
     pub ech_config_list: Option<Vec<u8>>,
-    /// Whether to append TLS secrets to the file `SSLKEYLOGFILE` names, as the
-    /// server's `[log] keylog` does.
-    pub keylog: bool,
 }
 
 impl ClientSettings {
     /// Settings for a server whose leaf certificate has `fingerprint`, with
-    /// ALPN `h3`, no ECH and no keylog.
+    /// no ECH.
     pub fn new(fingerprint: [u8; FINGERPRINT_LEN]) -> Self {
         Self {
             fingerprint,
-            alpn: vec![b"h3".to_vec()],
             ech_config_list: None,
-            keylog: false,
         }
     }
 }
@@ -75,10 +67,9 @@ impl ClientSettings {
 /// `Endpoint::set_default_client_config`.
 ///
 /// A configuration that cannot work fails here rather than on every
-/// connection: an empty or malformed ALPN list, and an ECHConfigList that
-/// libssl does not read or that holds no ECHConfig it can use. libssl would
-/// skip ECH for the second without a word, which would break the rule that a
-/// client given ECH never runs without it.
+/// connection: an ECHConfigList that libssl does not read, or that holds no
+/// ECHConfig it can use. libssl would skip ECH for the second without a word,
+/// which would break the rule that a client given ECH never runs without it.
 pub fn client_config(settings: ClientSettings) -> Result<quicapi::ClientConfig> {
     Ok(quicapi::ClientConfig::new(ClientConfig::new(settings)?))
 }
@@ -87,13 +78,12 @@ pub fn client_config(settings: ClientSettings) -> Result<quicapi::ClientConfig> 
 pub(super) struct ClientConfig {
     ctx: SslCtx,
     fingerprint: [u8; FINGERPRINT_LEN],
-    /// The ALPN list in its wire form: each protocol after a length byte.
-    alpn: Vec<u8>,
     ech_config_list: Option<Vec<u8>>,
-    /// Where the keylog callback writes, when keylog is on. Each session
-    /// copies it into its `Shared`, where the callback reads it.
-    keylog: Option<Arc<KeyLog>>,
 }
+
+/// The ALPN list the client offers, in its wire form: `h3` after its length
+/// byte. The client speaks HTTP/3 and nothing else.
+const ALPN: &[u8] = b"\x02h3";
 
 /// Placeholder transport parameters for the session [`ClientConfig::new`]
 /// starts to check the configuration: max_idle_timeout = 0. libssl refuses
@@ -102,7 +92,6 @@ const CHECK_PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
 
 impl ClientConfig {
     fn new(settings: ClientSettings) -> Result<Arc<Self>> {
-        let alpn = alpn_wire(&settings.alpn)?;
         ffi::clear_errors();
         // Here as well as in `start`, so that building the configuration
         // fails with the reason rather than every connection.
@@ -113,13 +102,12 @@ impl ClientConfig {
             unsafe { sys::SSL_CTX_new(sys::TLS_method()) },
             "SSL_CTX_new",
         )?;
-        let keylog = settings.keylog.then(KeyLog::from_env).flatten();
 
         // SAFETY (every call on `ctx` in this block): `ctx` is a valid SSL_CTX
         // that no SSL has been made from and no other thread can see, so
         // configuring it cannot race. Every pointer passed is valid for the
-        // duration of its call, and AWS-LC copies what it keeps. The two
-        // callbacks are `extern "C"` functions that live for the whole
+        // duration of its call, and AWS-LC copies what it keeps. The
+        // callback is an `extern "C"` function that lives for the whole
         // program.
         unsafe {
             // TLS 1.3 and nothing else. RFC 9001 §4.2: "An endpoint MUST
@@ -149,17 +137,12 @@ impl ClientConfig {
             // The certificate check replaces libssl's chain building and name
             // check. `SSL_VERIFY_PEER` makes a refusal end the handshake.
             sys::SSL_CTX_set_custom_verify(ctx.as_ptr(), sys::SSL_VERIFY_PEER, Some(check_pin));
-            if keylog.is_some() {
-                sys::SSL_CTX_set_keylog_callback(ctx.as_ptr(), Some(on_keylog));
-            }
         }
 
         let config = Arc::new(Self {
             ctx,
             fingerprint: settings.fingerprint,
-            alpn,
             ech_config_list: settings.ech_config_list,
-            keylog,
         });
         // One session, started and dropped, runs every per-session call on
         // this configuration, so a list libssl refuses fails here.
@@ -184,29 +167,6 @@ impl ClientConfig {
     pub(super) fn offers_ech(&self) -> bool {
         self.ech_config_list.is_some()
     }
-}
-
-/// The ALPN list in its wire form, refusing a list QUIC cannot use.
-///
-/// libssl's client requires the server to select a protocol under QUIC
-/// (`ext_alpn_parse_serverhello`), so an empty list could never complete.
-fn alpn_wire(protocols: &[Vec<u8>]) -> Result<Vec<u8>> {
-    ensure!(!protocols.is_empty(), "no ALPN protocol to offer");
-    let mut wire = Vec::new();
-    for protocol in protocols {
-        let len = u8::try_from(protocol.len())
-            .ok()
-            .filter(|len| *len > 0)
-            .with_context(|| {
-                format!(
-                    "the ALPN protocol {:?} is not 1 to 255 bytes long",
-                    String::from_utf8_lossy(protocol)
-                )
-            })?;
-        wire.push(len);
-        wire.extend_from_slice(protocol);
-    }
-    Ok(wire)
 }
 
 /// What a client sends as SNI for `server_name`, or the error quinn reports.
@@ -268,7 +228,6 @@ impl Session {
         encoded: &[u8],
     ) -> Result<Self> {
         let shared = Shared {
-            keylog: config.keylog.clone(),
             pinned: Some(config.fingerprint),
             ..Shared::default()
         };
@@ -284,8 +243,7 @@ impl Session {
                 )?;
             }
             // `ssl.h`: this one "returns zero on success and one on failure".
-            if sys::SSL_set_alpn_protos(ssl.as_ptr(), config.alpn.as_ptr(), config.alpn.len()) != 0
-            {
+            if sys::SSL_set_alpn_protos(ssl.as_ptr(), ALPN.as_ptr(), ALPN.len()) != 0 {
                 bail!("SSL_set_alpn_protos failed: {}", ffi::error_stack());
             }
             // Off by default; set here so that the rule does not rest on a

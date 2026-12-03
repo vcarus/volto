@@ -273,7 +273,7 @@ pub(crate) struct Shared {
     ///
     /// Its own `Arc` because every [`DatagramReceiver`] holds it too, to take
     /// its entry out of the routing table when it is dropped.
-    router: Arc<Router>,
+    pub(super) router: Arc<Router>,
     /// The answers being written on the connection, which open room in its
     /// send window and hold its relays (D136).
     pub(super) answers: Answers,
@@ -332,12 +332,6 @@ impl Shared {
     /// The identifier of the peer's last GOAWAY, if it has sent one.
     pub(super) fn goaway_received(&self) -> Option<u64> {
         *self.peer_goaway.borrow()
-    }
-
-    /// Lets go of every held datagram ([`Router::close_routes`]), for the
-    /// drop of either half's connection.
-    pub(super) fn close_routes(&self) {
-        self.router.close_routes();
     }
 
     /// Records that the peer's SETTINGS frame has been read, and whether it

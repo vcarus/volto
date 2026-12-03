@@ -23,8 +23,8 @@
 //! libssl calls back into Rust from inside `SSL_do_handshake` and
 //! `SSL_process_quic_post_handshake`: the five QUIC method callbacks, the ALPN
 //! and ClientHello callbacks on a server, the certificate callback
-//! [`client::check_pin`] on a client, and the keylog callback when keylog is
-//! on. Those that need per-connection state reach it through the `SSL`'s
+//! [`client::check_pin`] on a client, and the keylog callback on a server
+//! when keylog is on. Those that need per-connection state reach it through the `SSL`'s
 //! ex_data slot, which holds the address of the session's `Arc<Mutex<Shared>>`
 //! allocation. A callback locks that mutex for the length of its own body; the session locks it only between libssl calls, never
 //! across one, so the lock is never taken twice on one thread. The two
@@ -476,7 +476,8 @@ struct Shared {
     alert: Option<u8>,
     /// A failure inside a callback that has no TLS alert of its own.
     failure: Option<String>,
-    /// Where the keylog callback writes, copied from the configuration.
+    /// Where the keylog callback writes, copied from the server's
+    /// configuration. `None` on a client.
     keylog: Option<Arc<KeyLog>>,
     /// On a client, the SHA-256 fingerprint the certificate callback checks
     /// the server's leaf against, copied from the configuration. `None` on a

@@ -326,7 +326,7 @@ impl Drop for ClientConnection {
             b"connection closed by the client",
         );
         self.peer.abort();
-        self.handle.shared.close_routes();
+        self.handle.shared.router.close_routes();
     }
 }
 
