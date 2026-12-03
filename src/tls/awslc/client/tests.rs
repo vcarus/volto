@@ -1,0 +1,450 @@
+//! The client side on real loopback connections.
+//!
+//! Most servers here run quinn's rustls provider, so the two ends of a
+//! handshake run different TLS code (D139). The ECH rows run this crate's own
+//! server, because rustls has no server-side ECH.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
+use zeroize::Zeroizing;
+
+use super::super::{Builder, EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
+use super::{ClientConfig, ClientSettings, client_config};
+use crate::quicapi;
+use crate::quicapi::crypto::Session as _;
+
+/// The ceiling on any one exchange in these tests. Loopback handshakes take
+/// milliseconds; this only fails a test that hangs.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A certificate for `localhost` and its key, as DER.
+struct Identity {
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
+fn identity() -> Identity {
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .expect("generate a certificate");
+    Identity {
+        cert: issued.cert.der().to_vec(),
+        key: issued.signing_key.serialize_der(),
+    }
+}
+
+/// The SHA-256 of `der`, as the client is configured with it.
+fn fingerprint(der: &[u8]) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);
+    digest.as_ref().try_into().expect("32 bytes")
+}
+
+/// A quinn server on rustls for `id`, offering ALPN `h3` and the key exchange
+/// groups `groups`.
+fn rustls_server(
+    id: &Identity,
+    groups: Vec<&'static dyn SupportedKxGroup>,
+) -> quicapi::ServerConfig {
+    let provider = Arc::new(CryptoProvider {
+        kx_groups: groups,
+        ..provider::default_provider()
+    });
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(id.key.clone().into());
+    let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![id.cert.clone().into()], key)
+        .expect("certificate and key");
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    quicapi::ServerConfig::with_crypto(Arc::new(
+        quicapi::crypto::QuicServerConfig::try_from(crypto).expect("quic tls"),
+    ))
+}
+
+/// The default rustls server, which lists X25519MLKEM768 among its groups.
+fn default_rustls_server(id: &Identity) -> quicapi::ServerConfig {
+    rustls_server(id, provider::default_provider().kx_groups)
+}
+
+/// This crate's server for `id`, with the ECH keys `ech` and the second ECH
+/// line on or off.
+fn our_server(
+    id: &Identity,
+    ech: Option<&Arc<EchKey>>,
+    refuse_unaccepted_ech: bool,
+) -> quicapi::ServerConfig {
+    let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
+    let config: ServerConfig = Builder {
+        refuse_unaccepted_ech,
+        ..Builder::new(vec![id.cert.clone()], Zeroizing::new(id.key.clone()), ech)
+    }
+    .build()
+    .expect("build the server");
+    quicapi::ServerConfig::with_crypto(Arc::new(config))
+}
+
+fn ech_key(config_id: u8) -> Arc<EchKey> {
+    Arc::new(EchKey::generate("public.example", config_id, 32).expect("an ECH key"))
+}
+
+/// A client configuration pinned to `id`'s certificate, with `ech` as its
+/// ECHConfigList.
+fn client(id: &Identity, ech: Option<Vec<u8>>) -> quicapi::ClientConfig {
+    client_config(ClientSettings {
+        ech_config_list: ech,
+        ..ClientSettings::new(fingerprint(&id.cert))
+    })
+    .expect("a client configuration")
+}
+
+/// What one handshake gave each end.
+struct Ends {
+    client: Result<quicapi::Connection, quicapi::ConnectionError>,
+    server: Option<quicapi::Connection>,
+    /// Kept so the connections stay open while a test uses them.
+    _endpoints: (quicapi::Endpoint, quicapi::Endpoint),
+}
+
+/// Runs one handshake from `client` to a fresh endpoint on `server`. With
+/// `retry`, the server answers a first Initial whose address it has not
+/// validated with a Retry.
+async fn handshake(
+    server: quicapi::ServerConfig,
+    client: quicapi::ClientConfig,
+    retry: bool,
+) -> Ends {
+    let bind: SocketAddr = "127.0.0.1:0".parse().expect("bind address");
+    let server = quicapi::Endpoint::server(server, bind).expect("server endpoint");
+    let addr = server.local_addr().expect("server address");
+    let accepting = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            loop {
+                let incoming = server.accept().await?;
+                if retry && !incoming.remote_address_validated() {
+                    incoming.retry().expect("a first Initial may be retried");
+                    continue;
+                }
+                return incoming.await.ok();
+            }
+        })
+    };
+    let endpoint = quicapi::Endpoint::client(bind).expect("client endpoint");
+    let client = tokio::time::timeout(
+        TIMEOUT,
+        endpoint
+            .connect_with(client, addr, "localhost")
+            .expect("start connecting"),
+    )
+    .await
+    .expect("the client's handshake ended in time");
+    // A server whose handshake failed has nothing more to accept, so the
+    // accept loop is not awaited past the ceiling.
+    let server_side = tokio::time::timeout(Duration::from_secs(2), accepting)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
+    Ends {
+        client,
+        server: server_side,
+        _endpoints: (server, endpoint),
+    }
+}
+
+/// What a connection's handshake data says.
+fn data_of(connection: &quicapi::Connection) -> HandshakeData {
+    *connection
+        .handshake_data()
+        .expect("handshake data")
+        .downcast::<HandshakeData>()
+        .expect("the provider's type")
+}
+
+/// The client error's text, which is what a user of the client reads.
+fn refusal(ends: &Ends) -> String {
+    match &ends.client {
+        Ok(_) => panic!("the handshake completed"),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// Opens a stream from the client and sends `ask`; the server reads it and
+/// answers `answer`. Each end checks what it got.
+async fn round_trip(
+    client: &quicapi::Connection,
+    server: &quicapi::Connection,
+    ask: &[u8],
+    answer: &[u8],
+) {
+    let (mut send, mut recv) = client.open_bi().await.expect("open a stream");
+    send.write_all(ask).await.expect("the client writes");
+    send.finish().expect("the client finishes");
+    let (mut server_send, mut server_recv) = tokio::time::timeout(TIMEOUT, server.accept_bi())
+        .await
+        .expect("the server accepted in time")
+        .expect("the server accepts the stream");
+    let got = server_recv
+        .read_to_end(1024)
+        .await
+        .expect("the server reads");
+    assert_eq!(got, ask);
+    server_send
+        .write_all(answer)
+        .await
+        .expect("the server writes");
+    server_send.finish().expect("the server finishes");
+    let got = tokio::time::timeout(TIMEOUT, recv.read_to_end(1024))
+        .await
+        .expect("the answer arrived in time")
+        .expect("the client reads");
+    assert_eq!(got, answer);
+}
+
+/// The client completes against a rustls server: `h3` is negotiated, the
+/// handshake data says so, and a stream carries bytes both ways.
+#[tokio::test]
+async fn the_client_completes_a_handshake_with_a_rustls_server() {
+    let id = identity();
+    let ends = handshake(default_rustls_server(&id), client(&id, None), false).await;
+    let connection = ends.client.as_ref().expect("the client completes");
+    let server = ends.server.as_ref().expect("the server completes");
+    let data = data_of(connection);
+    assert_eq!(data.protocol.as_deref(), Some(&b"h3"[..]));
+    assert_eq!(data.server_name.as_deref(), Some("localhost"));
+    assert!(!data.ech_accepted);
+    // The client offers post-quantum groups only, and rustls takes the first.
+    assert_eq!(data.group, Some("X25519MLKEM768"));
+    round_trip(connection, server, b"ping", b"pong").await;
+}
+
+/// A certificate whose fingerprint is not the pinned one fails the handshake
+/// with `bad_certificate(42)`, and the failure says it was not the pinned one.
+#[tokio::test]
+async fn a_certificate_that_is_not_the_pinned_one_is_refused() {
+    let id = identity();
+    let other = identity();
+    let ends = handshake(default_rustls_server(&id), client(&other, None), false).await;
+    let text = refusal(&ends);
+    assert!(text.contains("not the pinned one"), "{text}");
+    assert!(text.contains("error 42"), "bad_certificate: {text}");
+    assert!(ends.server.is_none());
+}
+
+/// With an ECHConfigList of this crate's server, ECH is accepted on both ends.
+#[tokio::test]
+async fn ech_is_accepted_on_both_ends_against_our_server() {
+    let id = identity();
+    let key = ech_key(1);
+    let ends = handshake(
+        our_server(&id, Some(&key), true),
+        client(&id, Some(key.config_list())),
+        false,
+    )
+    .await;
+    let connection = ends.client.as_ref().expect("the client completes");
+    let server = ends.server.as_ref().expect("the server completes");
+    assert!(data_of(connection).ech_accepted, "the client's view");
+    let seen = data_of(server);
+    assert!(seen.ech_accepted, "the server's view");
+    assert_eq!(
+        seen.server_name.as_deref(),
+        Some("localhost"),
+        "the inner name"
+    );
+    round_trip(connection, server, b"inner", b"accepted").await;
+}
+
+/// With the list of another key, the handshake fails. Our server with its
+/// second ECH line on refuses before it answers; with the line off it answers
+/// on the outer ClientHello with retry configurations, and the client fails
+/// and says they were offered.
+#[tokio::test]
+async fn ech_under_another_key_fails() {
+    let id = identity();
+    let key = ech_key(1);
+    let other = ech_key(2);
+
+    let ends = handshake(
+        our_server(&id, Some(&key), true),
+        client(&id, Some(other.config_list())),
+        false,
+    )
+    .await;
+    let text = refusal(&ends);
+    assert!(ends.server.is_none(), "{text}");
+
+    let ends = handshake(
+        our_server(&id, Some(&key), false),
+        client(&id, Some(other.config_list())),
+        false,
+    )
+    .await;
+    let text = refusal(&ends);
+    assert!(text.contains("did not accept ECH"), "{text}");
+    assert!(text.contains("offered retry configurations"), "{text}");
+    assert!(text.contains("error 121"), "ech_required: {text}");
+}
+
+/// rustls has no server-side ECH, so it ignores the extension. The client
+/// fails rather than going on without ECH, and says no retry configurations
+/// were offered.
+#[tokio::test]
+async fn a_client_with_ech_fails_against_a_server_without_ech() {
+    let id = identity();
+    let key = ech_key(1);
+    let ends = handshake(
+        default_rustls_server(&id),
+        client(&id, Some(key.config_list())),
+        false,
+    )
+    .await;
+    let text = refusal(&ends);
+    assert!(text.contains("did not accept ECH"), "{text}");
+    assert!(text.contains("no retry configurations"), "{text}");
+}
+
+/// A server that answers the first Initial with a Retry: the client checks
+/// the Retry's tag and completes.
+#[tokio::test]
+async fn the_client_completes_after_a_retry() {
+    let id = identity();
+    let ends = handshake(default_rustls_server(&id), client(&id, None), true).await;
+    let connection = ends.client.as_ref().expect("the client completes");
+    let server = ends.server.as_ref().expect("the server completes");
+    round_trip(connection, server, b"after", b"retry").await;
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// RFC 9001 Appendix A.4, the Retry packet, whose last 16 bytes are the tag,
+/// sent in answer to an Initial to `8394c8f03e515708`. It is accepted as it
+/// is and refused with any one of its bits changed.
+#[test]
+fn is_valid_retry_accepts_appendix_a4_and_refuses_any_bit_changed() {
+    let id = identity();
+    let config = ClientConfig::new(ClientSettings::new(fingerprint(&id.cert))).expect("a config");
+    let session = super::Session::client(config, Version::V1, None, &super::CHECK_PARAMS)
+        .expect("a client session");
+    let odcid = quicapi::ConnectionId::new(&hex("8394c8f03e515708"));
+    let retry = hex("ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba");
+    // The header up to the Source Connection ID: first byte, version, the two
+    // connection IDs with their lengths. The token and the tag follow it.
+    let header_len = 1 + 4 + 1 + 1 + 8;
+    let (header, payload) = retry.split_at(header_len);
+    assert!(session.is_valid_retry(&odcid, header, payload));
+
+    for bit in 0..retry.len() * 8 {
+        let mut changed = retry.clone();
+        changed[bit / 8] ^= 1 << (bit % 8);
+        let (header, payload) = changed.split_at(header_len);
+        assert!(
+            !session.is_valid_retry(&odcid, header, payload),
+            "bit {bit} changed and the tag still matches"
+        );
+    }
+    // A payload too short to hold a tag is refused, not read past.
+    assert!(!session.is_valid_retry(&odcid, header, &payload[..15]));
+}
+
+/// A server that offers only X25519, a classical group, cannot complete with
+/// this client, which offers post-quantum groups only.
+#[tokio::test]
+async fn a_server_with_only_a_classical_group_cannot_complete() {
+    let id = identity();
+    let ends = handshake(
+        rustls_server(&id, vec![kx_group::X25519]),
+        client(&id, None),
+        false,
+    )
+    .await;
+    let text = refusal(&ends);
+    assert!(ends.server.is_none(), "{text}");
+}
+
+/// A key update after the handshake: both ends move to the next 1-RTT keys
+/// and a stream still carries bytes both ways, three generations in a row,
+/// started by the client and then by the server.
+#[tokio::test]
+async fn a_key_update_carries_data_both_ways() {
+    let id = identity();
+    let ends = handshake(default_rustls_server(&id), client(&id, None), false).await;
+    let connection = ends.client.as_ref().expect("the client completes");
+    let server = ends.server.as_ref().expect("the server completes");
+    round_trip(connection, server, b"before", b"update").await;
+    for generation in 0..3u8 {
+        connection.force_key_update();
+        round_trip(connection, server, &[b'c', generation], &[b's', generation]).await;
+        server.force_key_update();
+        round_trip(connection, server, &[b'C', generation], &[b'S', generation]).await;
+    }
+    assert!(
+        connection.close_reason().is_none(),
+        "{:?}",
+        connection.close_reason()
+    );
+}
+
+/// A configuration that cannot work is refused when it is built: no ALPN
+/// protocol, an empty one, a list libssl cannot read, and a list with no
+/// ECHConfig this client can use.
+#[test]
+fn a_configuration_that_cannot_work_is_refused_when_built() {
+    let pin = [0u8; 32];
+    let refused = |settings: ClientSettings| match client_config(settings) {
+        Ok(_) => panic!("built"),
+        Err(error) => format!("{error:#}"),
+    };
+    let text = refused(ClientSettings {
+        alpn: Vec::new(),
+        ..ClientSettings::new(pin)
+    });
+    assert!(text.contains("no ALPN protocol"), "{text}");
+    let text = refused(ClientSettings {
+        alpn: vec![Vec::new()],
+        ..ClientSettings::new(pin)
+    });
+    assert!(text.contains("1 to 255 bytes"), "{text}");
+    let text = refused(ClientSettings {
+        ech_config_list: Some(vec![0x00, 0x03, 0xfe, 0x0d, 0x00]),
+        ..ClientSettings::new(pin)
+    });
+    assert!(text.contains("SSL_set1_ech_config_list"), "{text}");
+
+    // One ECHConfig of a version this client does not speak: libssl reads the
+    // list and skips the config, so it would send no ECH.
+    let mut list = ech_key(1).config_list();
+    // The version follows the list's two length bytes.
+    list[2..4].copy_from_slice(&0xfe0cu16.to_be_bytes());
+    let text = refused(ClientSettings {
+        ech_config_list: Some(list),
+        ..ClientSettings::new(pin)
+    });
+    assert!(text.contains("would not offer ECH"), "{text}");
+}
+
+/// An IP address is not sent as SNI; a name that is not a DNS name is refused
+/// before any packet is sent.
+#[test]
+fn the_server_name_becomes_sni_only_when_it_is_a_dns_name() {
+    assert_eq!(super::sni("127.0.0.1").ok(), Some(None));
+    assert_eq!(super::sni("::1").ok(), Some(None));
+    assert_eq!(
+        super::sni("localhost").ok().flatten().as_deref(),
+        Some(c"localhost")
+    );
+    assert!(matches!(
+        super::sni("bad name"),
+        Err(quicapi::ConnectError::InvalidServerName(_))
+    ));
+}

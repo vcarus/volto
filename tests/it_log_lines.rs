@@ -542,6 +542,16 @@ const ACCOUNTED: &[Accounted] = &[
                  and the keep-alive's own sampler writes the 1st, 2nd, 4th failure \
                  and so on. No peer can cause one.",
     },
+    Accounted {
+        id: "36uj2u7o",
+        file: "tls/awslc/client.rs",
+        message: "TLS: a client session could not start",
+        bound: Bound::PerConnection,
+        reason: "At most once per connection the client starts, and before any \
+                 packet is sent, so no peer can cause one. Building the client \
+                 configuration already ran every call that could fail here, so \
+                 what is left is an allocation failure inside AWS-LC.",
+    },
 ];
 
 /// The macros a production log line is written with, named up to the `!`.

@@ -1,5 +1,5 @@
-//! The server's TLS: volto's own quinn crypto provider on AWS-LC's libssl
-//! (D115).
+//! volto's own quinn crypto provider on AWS-LC's libssl (D115), for the server
+//! and for the client (D139).
 //!
 //! rustls has client-side ECH only, so the server runs its handshakes on
 //! libssl from the same `aws-lc-sys` build that backs aws-lc-rs, which
@@ -7,7 +7,9 @@
 //! hands over traffic secrets per encryption level through BoringSSL's QUIC
 //! method table; [`keys`] turns those into quinn's packet and header keys.
 //! This module implements quinn-proto's `crypto::ServerConfig` and
-//! `crypto::Session` over it.
+//! `crypto::Session` over it. The client side, in [`client`], implements
+//! `crypto::ClientConfig` and runs the same [`Session`] as a client, so a
+//! release build of either end compiles no rustls.
 //!
 //! The D106 second SNI gate and the second line behind the socket gate's ECH
 //! rules (D115) are the ClientHello callback [`judge_client_hello`].
@@ -20,13 +22,16 @@
 //!
 //! libssl calls back into Rust from inside `SSL_do_handshake` and
 //! `SSL_process_quic_post_handshake`: the five QUIC method callbacks, the ALPN
-//! and ClientHello callbacks, and the keylog callback when keylog is on. Those
-//! that need per-connection state reach it through the `SSL`'s ex_data slot,
-//! which holds the address of the session's `Arc<Mutex<Shared>>`
+//! and ClientHello callbacks on a server, the certificate callback
+//! [`client::check_pin`] on a client, and the keylog callback when keylog is
+//! on. Those that need per-connection state reach it through the `SSL`'s
+//! ex_data slot, which holds the address of the session's `Arc<Mutex<Shared>>`
 //! allocation. A callback locks that mutex for the length of its own body; the session locks it only between libssl calls, never
 //! across one, so the lock is never taken twice on one thread. The two
-//! callbacks that need the configuration (ALPN, ClientHello) receive the
-//! address of the `ServerConfig`'s `Arc<CtxData>` allocation as their `arg`.
+//! callbacks that need the server's configuration (ALPN, ClientHello) receive
+//! the address of the `ServerConfig`'s `Arc<CtxData>` allocation as their
+//! `arg`. The certificate callback has no `arg`: the fingerprint it checks is
+//! copied into `Shared` when the session starts.
 //!
 //! An `Arc` rather than a `Box` holds each of the two, because a `Box` asserts
 //! unique ownership of what it points at, and a raw pointer into it that
@@ -37,6 +42,7 @@
 //! inside one aborts the process. None of them calls anything that panics on
 //! peer input.
 
+mod client;
 mod ech;
 mod ffi;
 mod keys;
@@ -52,6 +58,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use aws_lc_sys as sys;
+use subtle::ConstantTimeEq as _;
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -65,19 +72,22 @@ use crate::quicapi::crypto::{
 };
 use crate::quicapi::{ConnectionId, TransportErrorCode};
 
+pub use client::{ClientSettings, client_config};
 pub use ech::{EchKey, EchKeySet};
 use ffi::{Ssl, SslCtx};
 pub(crate) use keys::ClientInitialKeys;
 use keys::{Secret, Suite, Version};
 
 /// What a finished handshake reports to `quic::peer_info`, which downcasts
-/// `Session::handshake_data` to this type.
+/// `Session::handshake_data` to this type. A client session reports the same
+/// type.
 #[derive(Debug)]
 pub(crate) struct HandshakeData {
     /// The negotiated ALPN identifier.
     pub(crate) protocol: Option<Vec<u8>>,
     /// The SNI the client sent, if it is a DNS name (see `server_name`). The
-    /// inner ClientHello's name when ECH was accepted.
+    /// inner ClientHello's name when ECH was accepted. On a client, the name
+    /// this client sent, which is the inner name when it offered ECH.
     pub(crate) server_name: Option<String>,
     /// Whether libssl accepted ECH on this handshake.
     pub(crate) ech_accepted: bool,
@@ -124,6 +134,14 @@ const _: () = assert!(sys::SSL_OP_NO_TICKET == 0x4000);
 /// TLS alerts this module sends or falls back to (RFC 8446 §6).
 const ALERT_INTERNAL_ERROR: u8 = 80;
 const _: () = assert!(sys::SSL_AD_INTERNAL_ERROR == 80);
+/// The alert libssl's client sends when the server did not accept its ECH
+/// (`do_finish_client_handshake`), and in no other case. RFC 9849 §6.1.6: "If
+/// both authentication and the handshake complete successfully, the client
+/// MUST perform the processing described below and then abort the connection
+/// with an "ech_required" alert before sending any application data to the
+/// server."
+const ALERT_ECH_REQUIRED: u8 = 121;
+const _: () = assert!(sys::SSL_AD_ECH_REQUIRED == 121);
 const ALERT_UNRECOGNIZED_NAME: c_int = sys::SSL_AD_UNRECOGNIZED_NAME;
 /// The alert the second ECH line refuses with. RFC 8446 §6.2:
 /// "handshake_failure: Receipt of a "handshake_failure" alert message
@@ -459,6 +477,10 @@ struct Shared {
     failure: Option<String>,
     /// Where the keylog callback writes, copied from the configuration.
     keylog: Option<Arc<KeyLog>>,
+    /// On a client, the SHA-256 fingerprint the certificate callback checks
+    /// the server's leaf against, copied from the configuration. `None` on a
+    /// server.
+    pinned: Option<[u8; 32]>,
 }
 
 static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
@@ -882,14 +904,22 @@ impl crypto::ServerConfig for ServerConfig {
     }
 }
 
-/// One server handshake and the connection's TLS state after it.
+/// The configuration a session was made from, which also says the side it
+/// runs as. The session holds it so that the SSL_CTX and the callback data its
+/// SSL uses live at least as long as the SSL.
+enum Origin {
+    Server(#[expect(dead_code, reason = "held for its lifetime, never read")] Arc<ServerConfig>),
+    Client(Arc<client::ClientConfig>),
+}
+
+/// One handshake, on either side, and the connection's TLS state after it.
 struct Session {
     // Field order is drop order: the SSL goes first, while `shared` (which its
-    // ex_data points at) and `config` (whose SSL_CTX and callback data it uses)
+    // ex_data points at) and `origin` (whose SSL_CTX and callback data it uses)
     // are still alive. `SSL_free` calls none of the callbacks either way.
     ssl: Ssl,
     shared: Arc<Mutex<Shared>>,
-    _config: Arc<ServerConfig>,
+    origin: Origin,
     version: Version,
     /// The highest level whose keys quinn holds.
     ///
@@ -906,7 +936,9 @@ struct Session {
     got_handshake_data: bool,
     /// Whether the `TLS handshake complete` debug line is enabled, read once
     /// when the session starts. When it is off, the outer ClientHello is not
-    /// kept and the handshake's results are not read for the line.
+    /// kept and the handshake's results are not read for the line. Always off
+    /// on a client: the line and the outer ClientHello it reports are the
+    /// server's.
     debug_line: bool,
     /// Initial-level CRYPTO bytes, kept until the outer ClientHello is whole,
     /// and never more than [`hello::MAX_INITIAL_FLIGHT`], past which nothing is
@@ -922,57 +954,81 @@ struct OuterHello {
     ech: Option<hello::EchOuter>,
 }
 
+/// A new SSL on `ctx` for `side`, with the QUIC method table, the transport
+/// parameters `encoded`, and `shared` in its ex_data slot.
+fn start(
+    ctx: &SslCtx,
+    side: Side,
+    shared: Shared,
+    version: Version,
+    encoded: &[u8],
+) -> Result<(Ssl, Arc<Mutex<Shared>>)> {
+    ffi::clear_errors();
+    let index = session_index()?;
+    // SAFETY: `ctx` is a configured SSL_CTX; SSL_new takes its own reference
+    // to it and returns a new SSL or null.
+    let ssl = Ssl::from_ptr(unsafe { sys::SSL_new(ctx.as_ptr()) }, "SSL_new")?;
+    let shared = Arc::new(Mutex::new(shared));
+    // SAFETY: `ssl` is fresh and owned here. The QUIC method table is a
+    // static; AWS-LC copies the transport parameters. `index` is not negative
+    // (`session_index`), so `SSL_set_ex_data` does not abort. The ex_data
+    // value is the address of the `Shared` allocation, which the caller's
+    // `Session` keeps alive until after the SSL is freed (field order of
+    // `Session`).
+    unsafe {
+        match side {
+            Side::Server => {
+                sys::SSL_set_accept_state(ssl.as_ptr());
+                // libssl frees the handshake configuration (certificate and
+                // key references, ALPN list, local transport parameters,
+                // groups) once the handshake completes, since TLS 1.3 never
+                // renegotiates (`ssl_maybe_shed_handshake_config`). Every call
+                // this session makes afterwards reads `ssl->s3` or the
+                // established session, and a post-handshake message on a
+                // server ends in an alert (`tls13_post_handshake`), so none of
+                // them needs it. A client keeps its configuration: what it
+                // reads after the handshake has not been checked against a
+                // shed one.
+                sys::SSL_set_shed_handshake_config(ssl.as_ptr(), 1);
+            }
+            Side::Client => sys::SSL_set_connect_state(ssl.as_ptr()),
+        }
+        ffi::check(
+            sys::SSL_set_quic_method(ssl.as_ptr(), &QUIC_METHOD),
+            "SSL_set_quic_method",
+        )?;
+        ffi::check(
+            sys::SSL_set_quic_transport_params(ssl.as_ptr(), encoded.as_ptr(), encoded.len()),
+            "SSL_set_quic_transport_params",
+        )?;
+        // Drafts 29 to 32 carry the transport parameters under the draft
+        // codepoint, as rustls's `quic::Version::V1Draft` does.
+        sys::SSL_set_quic_use_legacy_codepoint(
+            ssl.as_ptr(),
+            c_int::from(version == Version::Draft),
+        );
+        let ptr = Arc::as_ptr(&shared).cast_mut().cast::<c_void>();
+        ffi::check(
+            sys::SSL_set_ex_data(ssl.as_ptr(), index, ptr),
+            "SSL_set_ex_data",
+        )?;
+    }
+    Ok((ssl, shared))
+}
+
 impl Session {
+    /// A server session on `config`, with `encoded` as the server's own
+    /// transport parameters.
     fn new(config: Arc<ServerConfig>, version: Version, encoded: &[u8]) -> Result<Self> {
-        ffi::clear_errors();
-        let index = session_index()?;
-        // SAFETY: `config.ctx` is a configured SSL_CTX; SSL_new takes its own
-        // reference to it and returns a new SSL or null.
-        let ssl = Ssl::from_ptr(unsafe { sys::SSL_new(config.ctx.as_ptr()) }, "SSL_new")?;
-        let shared = Arc::new(Mutex::new(Shared {
+        let shared = Shared {
             keylog: config.keylog.clone(),
             ..Shared::default()
-        }));
-        // SAFETY: `ssl` is fresh and owned here. The QUIC method table is a
-        // static; AWS-LC copies the transport parameters. `index` is not
-        // negative (`session_index`), so `SSL_set_ex_data` does not abort. The
-        // ex_data value is the address of the `Shared` allocation, which
-        // `shared` keeps alive until after the SSL is freed (field order of
-        // `Session`).
-        unsafe {
-            sys::SSL_set_accept_state(ssl.as_ptr());
-            // libssl frees the handshake configuration (certificate and key
-            // references, ALPN list, local transport parameters, groups) once
-            // the handshake completes, since TLS 1.3 never renegotiates
-            // (`ssl_maybe_shed_handshake_config`). Every call this session
-            // makes afterwards reads `ssl->s3` or the established session, and
-            // a post-handshake message on a server ends in an alert
-            // (`tls13_post_handshake`), so none of them needs it.
-            sys::SSL_set_shed_handshake_config(ssl.as_ptr(), 1);
-            ffi::check(
-                sys::SSL_set_quic_method(ssl.as_ptr(), &QUIC_METHOD),
-                "SSL_set_quic_method",
-            )?;
-            ffi::check(
-                sys::SSL_set_quic_transport_params(ssl.as_ptr(), encoded.as_ptr(), encoded.len()),
-                "SSL_set_quic_transport_params",
-            )?;
-            // Drafts 29 to 32 carry the transport parameters under the draft
-            // codepoint, as rustls's `quic::Version::V1Draft` does.
-            sys::SSL_set_quic_use_legacy_codepoint(
-                ssl.as_ptr(),
-                c_int::from(version == Version::Draft),
-            );
-            let ptr = Arc::as_ptr(&shared).cast_mut().cast::<c_void>();
-            ffi::check(
-                sys::SSL_set_ex_data(ssl.as_ptr(), index, ptr),
-                "SSL_set_ex_data",
-            )?;
-        }
+        };
+        let (ssl, shared) = start(&config.ctx, Side::Server, shared, version, encoded)?;
         Ok(Self {
             ssl,
             shared,
-            _config: config,
+            origin: Origin::Server(config),
             version,
             level: Level::Initial,
             next: None,
@@ -982,6 +1038,20 @@ impl Session {
             initial: Vec::new(),
             outer: None,
         })
+    }
+
+    /// The side this session runs as.
+    fn side(&self) -> Side {
+        match self.origin {
+            Origin::Server(_) => Side::Server,
+            Origin::Client(_) => Side::Client,
+        }
+    }
+
+    /// Whether this is a client that offered ECH. Such a client never
+    /// completes a handshake on which ECH was not accepted.
+    fn requires_ech(&self) -> bool {
+        matches!(&self.origin, Origin::Client(config) if config.offers_ech())
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
@@ -995,6 +1065,7 @@ impl Session {
             let shared = self.lock();
             (shared.alert, shared.failure.clone())
         };
+        let failure = failure.or_else(|| self.ech_rejection(alert));
         let alert = alert.unwrap_or(ALERT_INTERNAL_ERROR);
         let detail = failure.unwrap_or(errors);
         TransportError {
@@ -1002,6 +1073,39 @@ impl Session {
             frame: None,
             reason: format!("TLS ({what}): {detail}"),
         }
+    }
+
+    /// The failure text for a client whose ECH the server did not accept, or
+    /// `None` for any other failure.
+    ///
+    /// libssl's client sends `ech_required` in exactly that case, after it
+    /// has checked the server's certificate on the outer handshake and set the
+    /// flag that lets `SSL_get0_ech_retry_configs` be called
+    /// (`do_finish_client_handshake`). A server never sends that alert, so a
+    /// server session always gets `None`. Our rule: this client does not
+    /// retry with the server's retry configurations, although RFC 9849 §6.1.6
+    /// says it SHOULD. A changed key is a configuration change for the
+    /// operator to make, so the text only says whether any were offered.
+    fn ech_rejection(&self, alert: Option<u8>) -> Option<String> {
+        if self.side() != Side::Client || alert != Some(ALERT_ECH_REQUIRED) {
+            return None;
+        }
+        let mut configs = std::ptr::null();
+        let mut len = 0usize;
+        // SAFETY: `self.ssl` is valid. libssl sent `ech_required`, so the
+        // handshake ended in `SSL_R_ECH_REJECTED` and the flag the getter
+        // requires is set. The getter writes a pointer into the handshake's
+        // own buffer and its length; only the length is read.
+        unsafe { sys::SSL_get0_ech_retry_configs(self.ssl.as_ptr(), &mut configs, &mut len) };
+        let offered = if len > 0 {
+            format!("it offered retry configurations ({len} bytes), which this client does not use")
+        } else {
+            "it offered no retry configurations".to_owned()
+        };
+        Some(format!(
+            "the server did not accept ECH, and this client does not continue without it; \
+             {offered}"
+        ))
     }
 
     /// Keeps Initial-level bytes until the outer ClientHello can be read.
@@ -1056,7 +1160,6 @@ impl Session {
     }
 
     /// Whether ECH was accepted on this handshake.
-    #[cfg(test)]
     fn ech_accepted(&self) -> bool {
         // SAFETY: `self.ssl` is valid; the getter only reads.
         unsafe { sys::SSL_ech_accepted(self.ssl.as_ptr()) == 1 }
@@ -1116,7 +1219,9 @@ impl crypto::Session for Session {
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
-        // No client certificates are asked for.
+        // A server asks for no client certificate. A client checks the
+        // server's certificate by its fingerprint during the handshake
+        // (`client::check_pin`) and has nothing further to report.
         None
     }
 
@@ -1153,6 +1258,20 @@ impl crypto::Session for Session {
             // SAFETY: as above.
             let rc = unsafe { sys::SSL_do_handshake(self.ssl.as_ptr()) };
             if rc == 1 {
+                // A client whose ECH the server rejected never gets here:
+                // libssl fails it first (`ech_rejection`). The case left is an
+                // ECHConfigList that was never offered, which
+                // `client::ClientConfig::new` already refuses. This guard
+                // holds the rule even if that check is wrong.
+                if self.requires_ech() && !self.ech_accepted() {
+                    return Err(TransportError {
+                        code: TransportErrorCode::crypto(ALERT_INTERNAL_ERROR),
+                        frame: None,
+                        reason: "TLS: the handshake completed without ECH, and this client \
+                                 does not continue without it"
+                            .into(),
+                    });
+                }
                 self.handshaking = false;
                 self.log_handshake();
             } else {
@@ -1182,11 +1301,15 @@ impl crypto::Session for Session {
         }
 
         if !self.got_handshake_data {
-            // The handshake data is ready once libssl has processed the first
-            // ClientHello. Under QUIC that always leaves a protocol selected:
-            // libssl negotiates ALPN before it can next wait for input, and a
-            // ClientHello without a protocol in common fails above. The server
-            // name is set earlier in the same step, so it never decides.
+            // On a server, the handshake data is ready once libssl has
+            // processed the first ClientHello. Under QUIC that always leaves a
+            // protocol selected: libssl negotiates ALPN before it can next
+            // wait for input, and a ClientHello without a protocol in common
+            // fails above. The server name is set earlier in the same step, so
+            // it never decides. On a client, a protocol is selected once
+            // libssl has read the server's EncryptedExtensions, and a server
+            // that selected none fails above (`ext_alpn_parse_serverhello`
+            // requires ALPN under QUIC).
             let mut protocol = std::ptr::null();
             let mut len = 0u32;
             // SAFETY: as in `handshake_data`; only the length is read.
@@ -1211,8 +1334,11 @@ impl crypto::Session for Session {
             }
             std::slice::from_raw_parts(ptr, len)
         };
+        // quinn-proto reads the peer's parameters as the side doing the
+        // reading, which is how it refuses server-only parameters from a
+        // client.
         Ok(Some(TransportParameters::read(
-            Side::Server,
+            self.side(),
             &mut std::io::Cursor::new(params),
         )?))
     }
@@ -1247,6 +1373,13 @@ impl crypto::Session for Session {
         // forbids decrypting it earlier in any case: "Endpoints in either role
         // MUST NOT decrypt 1-RTT packets from their peer prior to completing
         // the handshake."
+        //
+        // A client gets both 1-RTT secrets in one step. After the server's
+        // Finished is verified, libssl writes the client's Finished and then
+        // installs the write and the read secret together
+        // (`do_complete_second_flight`). That Finished is handed over here
+        // with the 1-RTT keys, and it belongs to the Handshake space, as
+        // above.
         let i = next.index();
         // Taken together or not at all, so a lone secret waits for its pair.
         if shared.write[i].is_none() || shared.read[i].is_none() {
@@ -1273,14 +1406,27 @@ impl crypto::Session for Session {
         Some(keys)
     }
 
-    fn is_valid_retry(
-        &self,
-        _orig_dst_cid: &ConnectionId,
-        _header: &[u8],
-        _payload: &[u8],
-    ) -> bool {
-        // A client-side check; this provider is a server.
-        false
+    /// Whether a Retry packet's Retry Integrity Tag is the one RFC 9001 §5.8
+    /// computes over it. quinn-proto calls this on a client only, and it
+    /// passes the packet as `header` and `payload`, the payload being the
+    /// Retry Token followed by the tag.
+    ///
+    /// RFC 9001 §5.8: "The Retry Pseudo-Packet is not sent over the wire. It
+    /// is computed by taking the transmitted Retry packet, removing the Retry
+    /// Integrity Tag, and prepending the two following fields:", which are the
+    /// ODCID Length and the Original Destination Connection ID that
+    /// [`keys::retry_tag`] prepends. The two tags are compared in constant
+    /// time.
+    fn is_valid_retry(&self, orig_dst_cid: &ConnectionId, header: &[u8], payload: &[u8]) -> bool {
+        let Some(tag_at) = payload.len().checked_sub(16) else {
+            return false;
+        };
+        let (token, tag) = payload.split_at(tag_at);
+        let mut packet = Vec::with_capacity(header.len() + token.len());
+        packet.extend_from_slice(header);
+        packet.extend_from_slice(token);
+        let expected = keys::retry_tag(self.version, orig_dst_cid, &packet);
+        expected[..].ct_eq(tag).into()
     }
 
     fn export_keying_material(
