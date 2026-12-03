@@ -16,6 +16,7 @@
 // allow: the scaffolding counts numbers these binaries chose themselves.
 #![allow(clippy::as_conversions)]
 
+pub mod bauta;
 pub mod h3client;
 pub mod huffman;
 pub mod rawstream;

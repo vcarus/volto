@@ -13,100 +13,18 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use common::bauta::{config_text, start_bauta, start_bauta_at, write_config};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
     spawn_echo_target,
 };
-use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
-use volto::client::Client;
-use volto::client::config::Config;
 use volto::h3api::{Connection, Fields, Status};
 
 /// The SOCKS5 reply code for success.
 const SUCCEEDED: u8 = 0;
-
-/// A running `bauta`, stopped when dropped.
-struct Bauta {
-    /// The SOCKS5 listener.
-    addr: SocketAddr,
-    /// Completes `Client::run`'s stop future.
-    stop: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-    /// Holds the configuration file.
-    _dir: TempDir,
-}
-
-impl Drop for Bauta {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// The SHA-256 fingerprint of `ca` in lowercase hex, without colons.
-fn fingerprint(ca: &CertificateDer<'_>) -> String {
-    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, ca.as_ref())
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// A configuration file for a `bauta` in front of the server at `addr` whose
-/// certificate is `ca`, with `password` and a SOCKS5 listener on `listen`.
-fn config_text(addr: SocketAddr, ca: &CertificateDer<'_>, password: &str, listen: &str) -> String {
-    format!(
-        "[server]\n\
-         address = \"{}\"\n\
-         sni = \"localhost\"\n\
-         certificate_sha256 = \"{}\"\n\
-         [auth]\n\
-         username = \"user1\"\n\
-         password = \"{password}\"\n\
-         [socks5]\n\
-         listen = \"{listen}\"\n\
-         [log]\n\
-         level = \"debug\"\n",
-        addr,
-        fingerprint(ca),
-    )
-}
-
-/// Writes `text` to a file in `dir` and returns its path.
-fn write_config(dir: &TempDir, text: &str) -> std::path::PathBuf {
-    let path = dir.path().join("bauta.toml");
-    std::fs::write(&path, text).expect("write the configuration");
-    path
-}
-
-/// Starts a `bauta` in front of `server` that sends `password`.
-async fn start_bauta(server: &TestServer, password: &str) -> Bauta {
-    start_bauta_at(server.addr, &server.ca, password).await
-}
-
-/// Starts a `bauta` in front of the server at `addr` whose certificate is
-/// `ca`, sending `password`.
-async fn start_bauta_at(addr: SocketAddr, ca: &CertificateDer<'_>, password: &str) -> Bauta {
-    let dir = TempDir::new("bauta");
-    let path = write_config(&dir, &config_text(addr, ca, password, "127.0.0.1:0"));
-    let config = Config::load(&path).expect("the configuration loads");
-    let client = Client::bind(config).await.expect("bind the client");
-    let addr = client.local_addr().expect("the listener's address");
-    let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(client.run(async move {
-        let _ = stopped.await;
-    }));
-    Bauta {
-        addr,
-        stop: Some(stop),
-        task,
-        _dir: dir,
-    }
-}
 
 /// Opens a SOCKS5 connection through `proxy` to `host`:`port`, a domain name,
 /// and returns the socket and the reply code.

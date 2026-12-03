@@ -1,0 +1,426 @@
+//! `bauta`'s UDP path, against the real server.
+//!
+//! Each test opens a SOCKS5 UDP association through a `bauta` in front of a
+//! [`TestServer`], and sends datagrams to UDP targets on loopback through it.
+//! The server is volto's own, so these tests check that the two ends agree;
+//! they do not check the client against an independent server.
+
+mod common;
+
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::bauta::{Bauta, start_bauta, start_bauta_at};
+use common::rawstream::{H3_NO_ERROR, application_close};
+use common::{
+    ALLOW_PRIVATE, SharedBuffer, TIMEOUT, TestServer, field_text, numeric_field,
+    spawn_tagged_udp_target, spawn_udp_echo_target, spawn_udp_target,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpStream, UdpSocket};
+use volto::datagram;
+use volto::h3api::{Connection, Fields, Status};
+
+/// How long a test waits for a datagram that must not come.
+const SILENCE: Duration = Duration::from_millis(500);
+
+/// Opens a UDP association through `bauta`, and returns its TCP connection
+/// and the address the association takes datagrams on.
+async fn associate(bauta: &Bauta) -> (TcpStream, SocketAddr) {
+    let mut control = TcpStream::connect(bauta.addr)
+        .await
+        .expect("reach the listener");
+    control
+        .write_all(&[5, 1, 0])
+        .await
+        .expect("send the greeting");
+    let mut method = [0; 2];
+    control
+        .read_exact(&mut method)
+        .await
+        .expect("read the method");
+    assert_eq!(method, [5, 0], "the method needs no authentication");
+
+    // UDP ASSOCIATE, with the address 0.0.0.0:0 the client does not know yet.
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("send the request");
+    let mut reply = [0; 10];
+    tokio::time::timeout(TIMEOUT, control.read_exact(&mut reply))
+        .await
+        .expect("the reply must arrive")
+        .expect("read the reply");
+    assert_eq!(reply[..4], [5, 0, 0, 1], "success, with an IPv4 address");
+    let [a, b, c, d, high, low] = [reply[4], reply[5], reply[6], reply[7], reply[8], reply[9]];
+    let relay = SocketAddr::from((Ipv4Addr::new(a, b, c, d), u16::from_be_bytes([high, low])));
+    assert!(relay.ip().is_loopback(), "{relay}");
+    (control, relay)
+}
+
+/// A UDP socket on loopback, for the SOCKS5 client's side.
+async fn client_socket() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a client socket")
+}
+
+/// Sends `payload` to `target`, an IPv4 address, through the association at
+/// `relay`.
+async fn send(socket: &UdpSocket, relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
+    let SocketAddr::V4(target) = target else {
+        panic!("an IPv4 target");
+    };
+    let mut datagram = vec![0, 0, 0, 1];
+    datagram.extend_from_slice(&target.ip().octets());
+    datagram.extend_from_slice(&target.port().to_be_bytes());
+    datagram.extend_from_slice(payload);
+    socket
+        .send_to(&datagram, relay)
+        .await
+        .expect("send a datagram");
+}
+
+/// The next datagram on `socket`, as the target its header names and its
+/// payload.
+async fn receive(socket: &UdpSocket) -> (SocketAddr, Vec<u8>) {
+    let mut datagram = vec![0; 65536];
+    let (length, _) = tokio::time::timeout(TIMEOUT, socket.recv_from(&mut datagram))
+        .await
+        .expect("a datagram must arrive")
+        .expect("receive a datagram");
+    assert_eq!(
+        datagram[..4],
+        [0, 0, 0, 1],
+        "a header naming an IPv4 target"
+    );
+    let ip = Ipv4Addr::new(datagram[4], datagram[5], datagram[6], datagram[7]);
+    let port = u16::from_be_bytes([datagram[8], datagram[9]]);
+    (
+        SocketAddrV4::new(ip, port).into(),
+        datagram[10..length].to_vec(),
+    )
+}
+
+/// Asserts that nothing arrives on `socket` for [`SILENCE`].
+async fn assert_silent(socket: &UdpSocket) {
+    let mut datagram = vec![0; 65536];
+    let arrived = tokio::time::timeout(SILENCE, socket.recv_from(&mut datagram)).await;
+    assert!(arrived.is_err(), "nothing must arrive: {arrived:?}");
+}
+
+/// One datagram goes to the target, and its reply comes back with a header
+/// that names the target.
+#[tokio::test]
+async fn one_datagram_goes_out_and_back() {
+    let server = TestServer::start().await;
+    let target = spawn_udp_echo_target().await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    send(&socket, relay, target, b"ping").await;
+    assert_eq!(receive(&socket).await, (target, b"ping".to_vec()));
+}
+
+/// Many datagrams cross in both directions. The order they arrive in is not
+/// asserted. Each round stays under the queue of one flow.
+///
+/// One round trip opens the flow first. A burst on a flow whose session the
+/// server has not set up yet is cut to the few datagrams the server holds
+/// for a session that has not claimed them (`EARLY_DATAGRAMS`), as UDP may.
+#[tokio::test]
+async fn many_datagrams_cross_in_both_directions() {
+    let server = TestServer::start().await;
+    let target = spawn_udp_echo_target().await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    send(&socket, relay, target, b"open").await;
+    assert_eq!(receive(&socket).await, (target, b"open".to_vec()));
+
+    for round in 0..8 {
+        let sent: HashSet<Vec<u8>> = (0..25)
+            .map(|nth| format!("round {round} datagram {nth}").into_bytes())
+            .collect();
+        for payload in &sent {
+            send(&socket, relay, target, payload).await;
+        }
+        let mut received = HashSet::new();
+        while received.len() < sent.len() {
+            let (from, payload) = receive(&socket).await;
+            assert_eq!(from, target);
+            received.insert(payload);
+        }
+        assert_eq!(received, sent, "round {round}");
+    }
+}
+
+/// A payload too large for a QUIC datagram travels as a capsule on the
+/// request stream, before the response and after it, and reaches the target
+/// whole.
+#[tokio::test]
+async fn a_payload_larger_than_a_quic_datagram_carries() {
+    let server = TestServer::start().await;
+    // The reply is the length received, which fits in a datagram. A reply as
+    // large as the payload would be dropped by the server (RFC 9298 §6.1).
+    let target = spawn_udp_target(|packet| {
+        Some(
+            u32::try_from(packet.len())
+                .expect("a UDP payload")
+                .to_be_bytes()
+                .to_vec(),
+        )
+    })
+    .await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    for length in [4000_u32, 9000] {
+        let payload = vec![0xa5; usize::try_from(length).expect("a length")];
+        send(&socket, relay, target, &payload).await;
+        assert_eq!(
+            receive(&socket).await,
+            (target, length.to_be_bytes().to_vec())
+        );
+    }
+}
+
+/// Two targets in one association, and two associations, each get only
+/// their own replies, under the header of the target that sent them.
+#[tokio::test]
+async fn two_targets_and_two_associations_do_not_cross() {
+    let server = TestServer::start().await;
+    let targets = [
+        (spawn_tagged_udp_target(b'a').await, b'a'),
+        (spawn_tagged_udp_target(b'b').await, b'b'),
+    ];
+    let bauta = start_bauta(&server, "unused").await;
+    let (_first, first_relay) = associate(&bauta).await;
+    let (_second, second_relay) = associate(&bauta).await;
+    let associations = [
+        (client_socket().await, first_relay, "first"),
+        (client_socket().await, second_relay, "second"),
+    ];
+
+    for round in 0..20 {
+        for (socket, relay, name) in &associations {
+            for (target, _) in targets {
+                send(socket, *relay, target, format!("{name} {round}").as_bytes()).await;
+            }
+        }
+        for (socket, _, name) in &associations {
+            let expected: HashSet<(SocketAddr, Vec<u8>)> = targets
+                .iter()
+                .map(|&(target, tag)| {
+                    (
+                        target,
+                        [&[tag], format!("{name} {round}").as_bytes()].concat(),
+                    )
+                })
+                .collect();
+            let mut received = HashSet::new();
+            for _ in 0..expected.len() {
+                received.insert(receive(socket).await);
+            }
+            assert_eq!(received, expected, "{name} association, round {round}");
+        }
+    }
+}
+
+/// A target the server refuses gets no reply and costs the association
+/// nothing: the next target still works. The refusal is kept, so the server
+/// is asked about the refused target once, not once per datagram.
+#[tokio::test]
+async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
+    let log = SharedBuffer::shared("volto=debug");
+    let mark = log.mark();
+    let refused = spawn_udp_echo_target().await;
+    let server = TestServer::start_with(&format!(
+        "[security]\nallow_private_networks = true\ndenied_ports = [{}]\n",
+        refused.port()
+    ))
+    .await;
+    let target = spawn_udp_echo_target().await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    send(&socket, relay, refused, b"refused").await;
+    assert_silent(&socket).await;
+    send(&socket, relay, refused, b"refused again").await;
+    send(&socket, relay, target, b"allowed").await;
+    assert_eq!(receive(&socket).await, (target, b"allowed".to_vec()));
+    assert_silent(&socket).await;
+
+    let port = refused.port().to_string();
+    let asked = log
+        .lines_since(mark, &["target port denied by policy"])
+        .into_iter()
+        .filter(|line| field_text(line, "port") == port)
+        .count();
+    assert_eq!(asked, 1, "the server was asked about the refused target");
+}
+
+/// Closing the association's TCP connection ends its flows, and the server
+/// sees each of its sessions finished.
+#[tokio::test]
+async fn the_association_ends_with_its_tcp_connection() {
+    let log = SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let targets = [spawn_udp_echo_target().await, spawn_udp_echo_target().await];
+    let bauta = start_bauta(&server, "unused").await;
+    let mark = log.mark();
+    let (control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    let mut sessions = Vec::new();
+    for target in targets {
+        send(&socket, relay, target, b"open").await;
+        assert_eq!(receive(&socket).await, (target, b"open".to_vec()));
+        let established = log
+            .wait_for_line(
+                mark,
+                &[
+                    "udp session established",
+                    &format!(" port={} ", target.port()),
+                ],
+            )
+            .await;
+        sessions.push((
+            field_text(&established, "remote").to_owned(),
+            numeric_field(&established, "stream_id"),
+        ));
+    }
+
+    drop(control);
+    for (remote, stream_id) in sessions {
+        log.wait_for_line(
+            mark,
+            &[
+                "udp session closed",
+                &format!("remote={remote} "),
+                &format!(" stream_id={stream_id} "),
+                "ended=finished",
+            ],
+        )
+        .await;
+    }
+}
+
+/// A server restarted between two datagrams is reached on a new connection,
+/// and the second datagram gets its reply.
+#[tokio::test]
+async fn a_restarted_server_is_reached_on_a_new_connection() {
+    let mut server = TestServer::start_with(&format!("shutdown_grace = 0\n{ALLOW_PRIVATE}")).await;
+    let target = spawn_udp_echo_target().await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    send(&socket, relay, target, b"before").await;
+    assert_eq!(receive(&socket).await, (target, b"before".to_vec()));
+
+    server.restart().await;
+
+    send(&socket, relay, target, b"after").await;
+    assert_eq!(receive(&socket).await, (target, b"after".to_vec()));
+}
+
+/// Once an address has sent, a datagram from any other address is ignored.
+#[tokio::test]
+async fn a_datagram_from_another_address_is_ignored() {
+    let server = TestServer::start().await;
+    let target = spawn_udp_echo_target().await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let client = client_socket().await;
+    let other = client_socket().await;
+
+    send(&client, relay, target, b"first").await;
+    assert_eq!(receive(&client).await, (target, b"first".to_vec()));
+
+    send(&other, relay, target, b"other").await;
+    assert_silent(&other).await;
+    send(&client, relay, target, b"second").await;
+    assert_eq!(
+        receive(&client).await,
+        (target, b"second".to_vec()),
+        "the other address's datagram went nowhere"
+    );
+}
+
+/// After a GOAWAY, a flow that is already open goes on. Once the association
+/// has ended and nothing else holds the connection, the client closes it.
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in
+/// the GOAWAY test of `it_bauta_tcp`: volto closes a drained connection
+/// itself, so only a server that waits shows whether the client closes. This
+/// one answers the one request 200 and echoes its datagrams. It sends GOAWAY
+/// before the first echo, then echoes the second datagram, then waits.
+#[tokio::test]
+async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
+    let (endpoint, ca) = common::h3_server_endpoint();
+    let addr = endpoint.local_addr().expect("the server's address");
+    let server = tokio::spawn(async move {
+        let quic = endpoint
+            .accept()
+            .await
+            .expect("an incoming connection")
+            .await
+            .expect("the QUIC handshake");
+        let mut connection = Connection::handshake(
+            quic.clone(),
+            TIMEOUT,
+            volto::quic::SEND_WINDOW,
+            Arc::default(),
+        )
+        .await
+        .expect("the HTTP/3 handshake");
+        let (_request, mut stream) = connection
+            .accept()
+            .await
+            .expect("a request")
+            .resolve()
+            .await
+            .expect("the request's headers");
+        let mut inbound = stream.datagrams().expect("the first claim");
+        stream
+            .respond_within(Status::OK, Fields::default())
+            .await
+            .expect("the 200");
+        let quarter_stream_id = datagram::quarter_stream_id(stream.id());
+        for round in 0..2 {
+            let payload = tokio::time::timeout(TIMEOUT, inbound.recv())
+                .await
+                .expect("a datagram must arrive")
+                .expect("the claim is held");
+            if round == 0 {
+                connection.shutdown().await.expect("the GOAWAY");
+            }
+            quic.send_datagram(datagram::encode_udp_payload(quarter_stream_id, &payload))
+                .expect("echo the datagram");
+        }
+        // The endpoint and the connection stay alive until the client closes.
+        let (code, _reason) = application_close(&quic, TIMEOUT).await;
+        drop((stream, connection, endpoint));
+        code
+    });
+
+    let bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    // The server half connects to no target, so any address will do.
+    let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53));
+
+    send(&socket, relay, target, b"before").await;
+    assert_eq!(receive(&socket).await, (target, b"before".to_vec()));
+    send(&socket, relay, target, b"after").await;
+    assert_eq!(receive(&socket).await, (target, b"after".to_vec()));
+
+    drop(control);
+    assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
+}
