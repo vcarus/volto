@@ -3,6 +3,9 @@
 # aioquic, then sing-box, then curl) against a locally built volto, mirroring the
 # `interop` job in .github/workflows/ci.yml step for step so a local pass
 # predicts a CI pass.
+# After masque-go it runs a fifth suite (bauta/), which turns the roles
+# around: it drives the locally built bauta, this crate's client, against a
+# server of quic-go and Go's crypto/tls that the suite starts itself.
 # The certificate, the configuration and the readiness wait are not mirrored
 # but shared: both this script and that job call ./serve.sh for them.
 #
@@ -86,7 +89,14 @@ export VOLTO_ECH_CONFIG VOLTO_ECH_OTHER_CONFIG
 # masque-go. `-count=1` defeats Go's test result cache, which knows nothing
 # about the server on the other end -- a restored entry would pass this suite
 # without a single packet being sent.
-(cd "$ROOT/tests/interop" && go test -v -count=1 -timeout 120s ./...)
+# The root package alone: `./...` would take in bauta/ as well, which runs
+# in the next step.
+(cd "$ROOT/tests/interop" && go test -v -count=1 -timeout 120s .)
+
+# bauta against the quic-go judge, in the same module. It needs no server
+# from this script, only the binary. `-count=1` for the reason above.
+(cd "$ROOT/tests/interop" \
+    && VOLTO_BAUTA="$ROOT/target/debug/bauta" go test -v -count=1 -timeout 120s ./bauta)
 
 # aioquic, in a virtualenv rebuilt when its requirements change or when it no
 # longer imports. Where no wheel fits the local Python, pip builds cryptography
@@ -128,4 +138,4 @@ VOLTO_CURL="$WORK/curl/bin/curl" python3 "$ROOT/tests/interop/curl/interop_test.
 "$ROOT/tests/interop/serve.sh" check "$WORK/server.log"
 "$ROOT/tests/interop/serve.sh" check "$WORK/server-ech.log"
 
-echo "interop: all four suites green"
+echo "interop: all five suites green"
