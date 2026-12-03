@@ -135,7 +135,7 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         "0",
         "volto=off",
         "volto=0",
-        "crate::quic=off",
+        "volto::quic=off",
         "info,volto=off",
         "quinn=off",
     ] {
