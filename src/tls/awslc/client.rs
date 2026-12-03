@@ -299,9 +299,14 @@ impl Session {
 /// server that holds the certificate but not its private key cannot complete.
 ///
 /// A refusal sends `bad_certificate` and leaves a failure text that names the
-/// pin. When the server did not accept ECH, libssl runs the outer handshake to
-/// its end and calls this callback on it too; the handshake then fails on the
-/// ECH rejection whatever this callback decided.
+/// pin.
+///
+/// When the server did not accept ECH, libssl runs the outer handshake and
+/// calls this callback on its certificate too. If this callback refuses, the
+/// handshake ends there, with `bad_certificate` and the text that names the
+/// pin. If it accepts, libssl ends the handshake with `ech_required`, and the
+/// failure text says that the server did not accept ECH
+/// (`Session::ech_rejection`).
 ///
 /// # Safety
 ///

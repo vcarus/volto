@@ -24,9 +24,10 @@
 //! `SSL_process_quic_post_handshake`: the five QUIC method callbacks, the ALPN
 //! and ClientHello callbacks on a server, the certificate callback
 //! [`client::check_pin`] on a client, and the keylog callback on a server
-//! when keylog is on. Those that need per-connection state reach it through the `SSL`'s
-//! ex_data slot, which holds the address of the session's `Arc<Mutex<Shared>>`
-//! allocation. A callback locks that mutex for the length of its own body; the session locks it only between libssl calls, never
+//! when keylog is on. Those that need per-connection state reach it through
+//! the `SSL`'s ex_data slot, which holds the address of the session's
+//! `Arc<Mutex<Shared>>` allocation. A callback locks that mutex for the length
+//! of its own body; the session locks it only between libssl calls, never
 //! across one, so the lock is never taken twice on one thread. The two
 //! callbacks that need the server's configuration (ALPN, ClientHello) receive
 //! the address of the `ServerConfig`'s `Arc<CtxData>` allocation as their
@@ -263,8 +264,8 @@ impl<'a> Builder<'a> {
             self.certs[0].as_slice(),
         ))?;
         ffi::clear_errors();
-        // Here as well as in `Session::new`, so that startup and a reload fail
-        // with the reason rather than every connection.
+        // Here as well as in `start`, so that startup and a reload fail with
+        // the reason rather than every connection.
         session_index()?;
         // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns
         // a new context or null, which `from_ptr` turns into an error.
@@ -393,9 +394,12 @@ static SESSION_INDEX: OnceLock<c_int> = OnceLock::new();
 ///
 /// `SSL_get_ex_new_index` returns -1 when its allocation fails, and
 /// `SSL_set_ex_data` aborts the process on a negative index
-/// (`CRYPTO_set_ex_data`). So a failure is an error here, which `Builder::build`
-/// and `Session::new` return before any SSL is given the index, and it is not
-/// cached: the next call asks again.
+/// (`CRYPTO_set_ex_data`). So a failure is an error here, and it is not
+/// cached: the next call asks again. Three callers return the error. `start`
+/// returns it before any SSL is given the index, and every session is made
+/// through `start`. `Builder::build` and `client::ClientConfig::new` return
+/// it earlier, so that a configuration fails with the reason rather than
+/// every connection.
 fn session_index() -> Result<c_int> {
     #[cfg(test)]
     if tests::EX_INDEX_FAILS.with(std::cell::Cell::get) {
@@ -497,9 +501,11 @@ static QUIC_METHOD: sys::SSL_QUIC_METHOD = sys::SSL_QUIC_METHOD {
 ///
 /// # Safety
 ///
-/// `ssl` must be a valid SSL. When it was made by [`Session::new`], its ex_data
-/// slot holds the address of that session's `Shared`, which lives as long as
-/// the SSL does; any other SSL's slot is null.
+/// `ssl` must be a valid SSL. When it was made by [`start`], its ex_data slot
+/// holds the address of that session's `Shared`, which lives as long as the
+/// SSL does. Every session is made through `start`: a server's by
+/// [`Session::new`], and a client's by `Session::client`. Any other SSL's
+/// slot is null.
 unsafe fn shared<'a>(ssl: *const sys::SSL) -> Option<&'a Mutex<Shared>> {
     // Without an index no session was made, so no SSL holds a `Shared`.
     let index = *SESSION_INDEX.get()?;

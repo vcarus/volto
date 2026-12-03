@@ -725,8 +725,7 @@ async fn control_frames_on_a_response_stream_are_refused() {
 }
 
 /// RFC 9114 §4.1.2: a malformed response is a stream error. The client stops
-/// the response side and resets the request side, both with
-/// H3_MESSAGE_ERROR, and the connection carries on.
+/// the receiving side with H3_MESSAGE_ERROR, and the connection carries on.
 #[tokio::test]
 async fn a_malformed_response_is_a_stream_error() {
     let raw = Raw::start().await;

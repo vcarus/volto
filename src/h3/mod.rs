@@ -3,13 +3,14 @@
 //! There are two halves. The server half accepts request streams, decodes a
 //! request, sends a response, moves body bytes, and hands each inbound HTTP
 //! Datagram to the request stream it names. The client half ([`client`])
-//! performs the handshake as a client, sends classic CONNECT requests, reads
-//! their responses, and moves the tunnel's bytes. Both halves share the
-//! connection's state and tasks ([`connection`]), and each applies the rules
-//! of its own role. There is no server push, no WebTransport, and no QPACK
-//! dynamic table. Each of them is either unreachable for a CONNECT proxy or
-//! refused as a protocol violation, so leaving them out costs no conformance.
-//! The reasons for an in-tree layer are in D75.
+//! performs the handshake as a client, sends classic and extended CONNECT
+//! requests, reads their responses, and moves the tunnel's bytes and HTTP
+//! Datagrams. Both halves share the connection's state and tasks
+//! ([`connection`]), and each applies the rules of its own role. There is no
+//! server push, no WebTransport, and no QPACK dynamic table. Each of them is
+//! either unreachable for a CONNECT proxy or refused as a protocol violation,
+//! so leaving them out costs no conformance. The reasons for an in-tree layer
+//! are in D75.
 //!
 //! # Layout
 //!
@@ -32,8 +33,8 @@
 //! * [`request`]: a decoded field section checked and turned into a request.
 //! * [`response`]: a decoded field section checked and turned into a
 //!   response, for the client half.
-//! * [`client`]: the client half: the handshake as a client, a CONNECT, and
-//!   the reading of its response.
+//! * [`client`]: the client half: the handshake as a client, a classic or
+//!   extended CONNECT, and the reading of its response.
 //! * [`stream`]: one request stream, from its HEADERS to its last byte.
 //! * `answers`: the count of answers being written on a connection, the room
 //!   in the send window it opens, and the hold it puts on relays (D136).
@@ -41,8 +42,10 @@
 //! The integration suite's client is built on these same modules
 //! (`tests/common/h3client.rs`), and so is the client half. Only the `interop`
 //! CI job, which drives the server with independent clients, checks that this
-//! server reads the wire the way a peer does. Nothing independent checks the
-//! client half yet.
+//! server reads the wire the way a peer does. The `bauta` binary is built on
+//! the client half. The same job runs that binary against independent
+//! servers (`tests/interop/bauta/`): quic-go's HTTP/3 server for classic
+//! CONNECT, and masque-go's proxy for CONNECT-UDP.
 //!
 //! # Design rules
 //!

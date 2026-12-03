@@ -73,6 +73,9 @@ impl ClientConnection {
     }
 
     /// A live view of the server's SETTINGS.
+    ///
+    /// Its [`PeerSettings::read`] waits until one idle timeout after the
+    /// handshake at most. That method says why the bound is this long.
     pub fn peer_settings(&self) -> PeerSettings {
         self.handle.shared.peer_settings(self.settings_wait_until)
     }

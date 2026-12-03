@@ -199,8 +199,16 @@ impl PeerSettings {
     /// connection's bound on that wait has passed, whichever comes first.
     ///
     /// The server's bound is [`PEER_SETTINGS_WAIT`] after the handshake. The
-    /// client's is one idle timeout after its handshake
-    /// ([`super::client::ClientConnection::peer_settings`] says why).
+    /// client's is one idle timeout after its handshake.
+    ///
+    /// The client waits longer because it has no way around a missing frame.
+    /// A server without the client's SETTINGS can still serve a session, with
+    /// capsules on the request stream. A client without the server's SETTINGS
+    /// cannot send an extended CONNECT at all
+    /// ([`super::client::ClientConnection::extended_connect`]). So the client
+    /// waits as long as this layer waits for anything the peer must send
+    /// (`Handle::idle`). That is also enough time for a lost packet that
+    /// carried the frame to be sent again.
     ///
     /// Returns at once when either has already happened. It reports nothing:
     /// the caller reads [`Self::datagrams`] afterwards, which says `false`
@@ -208,8 +216,11 @@ impl PeerSettings {
     /// that do not allow datagrams, and the caller acts the same on both.
     pub async fn read(&self) {
         let mut read = self.read.clone();
-        // The error is the sender dropped, which is the connection gone. The
-        // caller finds that out from the stream it is about to write to.
+        // An error means the sender was dropped. At a server that means the
+        // connection is gone, and the caller finds that out from the stream it
+        // is about to write to. At a client the sender lives as long as the
+        // `ClientConnection`, so `extended_connect` waits on the connection's
+        // end beside this.
         let _ = tokio::time::timeout_at(self.wait_until, read.wait_for(|read| *read)).await;
     }
 
@@ -246,8 +257,9 @@ pub(crate) struct Shared {
     peer_datagrams: Arc<AtomicBool>,
     /// Whether the peer's SETTINGS enabled extended CONNECT (RFC 8441 §3).
     ///
-    /// Written only when this endpoint is the client. Its own `Arc` because
-    /// every [`PeerSettings`] holds it.
+    /// Both roles write it when the peer's SETTINGS carry the value 1. Only
+    /// the client reads it. Its own `Arc` because every [`PeerSettings`]
+    /// holds it.
     peer_connect_protocol: Arc<AtomicBool>,
     /// The identifier of the last GOAWAY the peer sent, if it sent one.
     ///
