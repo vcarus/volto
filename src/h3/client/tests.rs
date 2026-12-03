@@ -12,6 +12,7 @@ use crate::h3::frame::{
 };
 use crate::h3::message::{FieldValue, Method};
 use crate::h3::settings::{SETTING_ENABLE_CONNECT_PROTOCOL, SETTING_H3_DATAGRAM};
+use crate::h3::stream::Stream;
 use crate::varint::{len_u64, put_varint};
 
 /// How long any one step may take before the test fails rather than waits.
@@ -984,4 +985,155 @@ async fn the_request_carries_only_method_authority_and_the_callers_fields() {
             (b"proxy-authorization", b"Basic eDp5"),
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Extended CONNECT with HTTP Datagrams
+// ---------------------------------------------------------------------------
+
+/// The `:protocol` and `:path` every extended CONNECT in these tests sends,
+/// to [`AUTHORITY`]. This module gives them no meaning.
+const PROTOCOL: &str = "example-protocol";
+const PATH: &str = "/example/path/";
+
+/// Sends an extended CONNECT and accepts it on the server half, which has
+/// not answered it yet.
+async fn extended_exchange(
+    client: &ClientConnection,
+    server: &mut Connection,
+) -> (ExtendedConnect, Stream) {
+    let request = client
+        .extended_connect(PROTOCOL, AUTHORITY, PATH, &Fields::new())
+        .await
+        .expect("send the extended CONNECT");
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request");
+    let (_, stream) = resolver.resolve().await.expect("a well-formed request");
+    (request, stream)
+}
+
+/// The server half reads the extended CONNECT with every pseudo-header field
+/// as sent, and the caller's fields after them.
+#[tokio::test]
+async fn an_extended_connect_is_read_by_the_server_half() {
+    let (client, mut server) = both_halves().await;
+    let mut fields = Fields::new();
+    fields.append("proxy-authorization", FieldValue::from_static("Basic eDp5"));
+
+    let _request = client
+        .extended_connect(PROTOCOL, AUTHORITY, PATH, &fields)
+        .await
+        .expect("send the extended CONNECT");
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request");
+    let (request, _stream) = resolver.resolve().await.expect("a well-formed request");
+
+    assert_eq!(request.method, Method::Connect);
+    assert_eq!(request.protocol.as_deref(), Some(PROTOCOL));
+    assert_eq!(request.scheme.as_deref(), Some("https"));
+    assert_eq!(request.authority.as_deref(), Some(AUTHORITY));
+    assert_eq!(request.path.as_deref(), Some(PATH));
+    assert_eq!(request.query, None);
+    assert_eq!(
+        request
+            .fields
+            .get("proxy-authorization")
+            .map(FieldValue::as_bytes),
+        Some(&b"Basic eDp5"[..]),
+        "the caller's fields follow the request's own"
+    );
+}
+
+/// Without both SETTINGS the request is refused here, with an error that
+/// names them, and nothing reaches the server. A server that sends no
+/// SETTINGS at all is waited for within the bound, then refused the same way.
+#[tokio::test]
+async fn an_extended_connect_is_refused_without_the_settings_that_allow_it() {
+    for control in [
+        Some(settings(&[(SETTING_H3_DATAGRAM, 1)])),
+        Some(settings(&[(SETTING_ENABLE_CONNECT_PROTOCOL, 1)])),
+        None,
+    ] {
+        let raw = Raw::start().await;
+        let _control = match &control {
+            Some(frames) => Some(raw.control(frames).await),
+            None => None,
+        };
+
+        let refused = tokio::time::timeout(
+            TIMEOUT,
+            raw.client
+                .extended_connect(PROTOCOL, AUTHORITY, PATH, &Fields::new()),
+        )
+        .await
+        .expect("the wait for SETTINGS is bounded");
+        match refused {
+            Err(StreamError::Local(violation)) => {
+                assert!(violation.to_string().contains("SETTINGS"), "{violation}");
+            }
+            Err(other) => panic!("expected a local refusal, got {other}"),
+            Ok(_) => panic!("the request was sent"),
+        }
+        let sent = tokio::time::timeout(Duration::from_millis(200), raw.server.accept_bi()).await;
+        assert!(sent.is_err(), "no request stream reaches the server");
+    }
+}
+
+/// A datagram sent before the response reaches the server half's stream
+/// once it claims its datagrams.
+#[tokio::test]
+async fn a_datagram_sent_before_the_response_reaches_the_server_half() {
+    let (client, mut server) = both_halves().await;
+    let request = client
+        .extended_connect(PROTOCOL, AUTHORITY, PATH, &Fields::new())
+        .await
+        .expect("send the extended CONNECT");
+    assert!(request.outbound.send(b"early"), "a short payload fits");
+
+    let resolver = tokio::time::timeout(TIMEOUT, server.accept())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request");
+    let (_, mut stream) = resolver.resolve().await.expect("a well-formed request");
+    let mut inbound = stream.datagrams().expect("the first claim");
+    let payload = tokio::time::timeout(TIMEOUT, inbound.recv())
+        .await
+        .expect("the datagram must arrive")
+        .expect("the claim is held");
+    assert_eq!(&payload[..], b"early");
+}
+
+/// A datagram the server sends before its response is delivered to the
+/// request, which then reads its response as usual.
+#[tokio::test]
+async fn a_datagram_from_the_server_before_the_response_is_delivered() {
+    let (client_quic, server_quic) = crate::quic::tests::default_loopback_pair().await;
+    let (client, mut server) = tokio::join!(client_on(client_quic), server_on(server_quic.clone()));
+    let (mut request, mut stream) = extended_exchange(&client, &mut server).await;
+
+    server_quic
+        .send_datagram(datagram::encode_udp_payload(
+            datagram::quarter_stream_id(stream.id()),
+            b"before",
+        ))
+        .expect("send the datagram");
+    let payload = tokio::time::timeout(TIMEOUT, request.inbound.recv())
+        .await
+        .expect("the datagram must arrive")
+        .expect("the claim is held");
+    assert_eq!(&payload[..], b"before");
+
+    stream
+        .respond_within(Status::OK, Fields::new())
+        .await
+        .expect("answer the extended CONNECT");
+    let response = tokio::time::timeout(TIMEOUT, request.response.response())
+        .await
+        .expect("the response must arrive")
+        .expect("a well-formed response");
+    assert!(response.tunnel.is_some(), "a 2xx opens the tunnel");
 }

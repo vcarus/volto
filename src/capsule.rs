@@ -23,7 +23,8 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::datagram::MAX_UDP_PAYLOAD;
+use crate::datagram::{CONTEXT_ID_UDP_PAYLOAD, MAX_UDP_PAYLOAD};
+use crate::h3api::{Code, DATA_HEADER_ROOM};
 use crate::varint::{self, TypeLength};
 
 /// DATAGRAM capsule type (RFC 9297 §3.5).
@@ -52,8 +53,9 @@ pub const MAX_DATAGRAM_CAPSULE_VALUE: u64 = 8 + varint::len_u64(MAX_UDP_PAYLOAD)
 
 /// Why a capsule sequence could not be decoded.
 ///
-/// The CONNECT-UDP tunnel answers each of these by resetting the stream, and
-/// the variant decides the code. [`Error::MalformedDatagram`] draws
+/// Both ends of a CONNECT-UDP tunnel answer each of these by resetting the
+/// stream, and the variant decides the code ([`Error::code`]).
+/// [`Error::MalformedDatagram`] draws
 /// `H3_MESSAGE_ERROR`: RFC 9297 §3.3 says "a Capsule payload that terminates
 /// before the end of the identified fields MUST be treated as it if were a
 /// malformed or incomplete message", and RFC 9114 §4.1.2 answers one with that
@@ -71,6 +73,16 @@ pub enum Error {
     },
     /// A DATAGRAM capsule's value ended before its Context ID.
     MalformedDatagram,
+}
+
+impl Error {
+    /// The code the stream is reset with for this error.
+    pub fn code(self) -> Code {
+        match self {
+            Self::MalformedDatagram => Code::H3_MESSAGE_ERROR,
+            Self::DatagramTooLarge { .. } => Code::H3_DATAGRAM_ERROR,
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -327,6 +339,25 @@ pub fn put_datagram_header(mut header: &mut [u8], context_id: u64, payload_len: 
 /// The Capsule Length of a DATAGRAM capsule: the Context ID and the payload.
 fn datagram_value_len(context_id: u64, payload_len: usize) -> u64 {
     varint::len_u64(varint::varint_len(context_id) + payload_len)
+}
+
+/// `payload` as the block `Writer::send_data_in_place` takes:
+/// [`DATA_HEADER_ROOM`] bytes of room, then a DATAGRAM capsule with Context
+/// ID 0 that carries a copy of `payload`.
+///
+/// For a payload with no room for the headers in front of it. A server
+/// session writes the headers in front of its packet instead, when its block
+/// left room for them.
+pub fn udp_payload_block(payload: &[u8]) -> BytesMut {
+    let header = datagram_header_len(CONTEXT_ID_UDP_PAYLOAD, payload.len());
+    let mut block = BytesMut::zeroed(DATA_HEADER_ROOM + header);
+    put_datagram_header(
+        &mut block[DATA_HEADER_ROOM..],
+        CONTEXT_ID_UDP_PAYLOAD,
+        payload.len(),
+    );
+    block.extend_from_slice(payload);
+    block
 }
 
 /// Encodes a DATAGRAM capsule (RFC 9297 §3.5) into a buffer of its own.

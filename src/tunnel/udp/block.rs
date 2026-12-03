@@ -261,14 +261,7 @@ impl PacketBlock {
         let front = h3api::DATA_HEADER_ROOM + header;
 
         let Some(skip) = self.room.checked_sub(front) else {
-            let mut frame = BytesMut::zeroed(front);
-            capsule::put_datagram_header(
-                &mut frame[h3api::DATA_HEADER_ROOM..],
-                datagram::CONTEXT_ID_UDP_PAYLOAD,
-                self.len,
-            );
-            frame.extend_from_slice(self.payload());
-            return frame;
+            return capsule::udp_payload_block(self.payload());
         };
 
         let room = self.room;

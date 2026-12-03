@@ -15,9 +15,11 @@
 //! of the stream it belongs to, so the layer that owns request streams is the
 //! layer that can hand it to the right one. A session claims its share with
 //! [`Stream::datagrams`] and holds it for as long as it holds the
-//! [`DatagramReceiver`] (D79). Sending is the one half that stays outside:
-//! `tunnel::udp` writes datagrams straight onto the `quicapi::Connection` it
-//! already holds for the send-buffer and datagram-size questions it asks.
+//! [`DatagramReceiver`] (D79). On the server, sending is the one half that
+//! stays outside: `tunnel::udp` writes datagrams straight onto the
+//! `quicapi::Connection` it already holds for the send-buffer and
+//! datagram-size questions it asks. The client half sends through a
+//! [`DatagramSender`].
 //!
 //! [`DATA_HEADER_ROOM`] is the one number about frame layout a caller needs:
 //! the TCP relay leaves that many bytes in front of each read, and
@@ -29,15 +31,19 @@
 //! documentation of `quic::SEND_WINDOW` can state the bound with it.
 //!
 //! The layer has two halves. [`Connection`] is the server half, which the
-//! proxy uses. [`ClientConnection`] is the client half, which sends classic
-//! CONNECT requests. A client request's [`Writer`] is handed out before its
-//! response, and [`PendingResponse::response`] turns the response into a
-//! [`ConnectResponse`]. [`Writer`], [`Reader`], [`PeerSettings`] and the
-//! error types are the same types on both halves.
+//! proxy uses. [`ClientConnection`] is the client half, which sends
+//! classic and extended CONNECT requests. A client request's [`Writer`] is
+//! handed out before its response, and [`PendingResponse::response`] turns
+//! the response into a [`ConnectResponse`]. An extended CONNECT request comes
+//! as an [`ExtendedConnect`], with its datagrams. [`Writer`], [`Reader`],
+//! [`PeerSettings`], [`DatagramReceiver`] and the error types are the same
+//! types on both halves.
 
 pub use crate::h3::MAX_FIELD_SECTION_SIZE;
 pub use crate::h3::answers::ANSWER_ROOM;
-pub use crate::h3::client::{ClientConnection, ConnectResponse, PendingResponse};
+pub use crate::h3::client::{
+    ClientConnection, ConnectResponse, DatagramSender, ExtendedConnect, PendingResponse,
+};
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};

@@ -1,5 +1,6 @@
-//! The client half of HTTP/3: the handshake as a client, and classic CONNECT
-//! requests whose tunnel bytes may be written before the response arrives.
+//! The client half of HTTP/3: the handshake as a client, classic CONNECT
+//! requests whose tunnel bytes may be written before the response arrives,
+//! and extended CONNECT requests whose HTTP Datagrams may be sent before it.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -9,9 +10,9 @@ use bytes::BytesMut;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::quicapi;
+use crate::{datagram, quicapi};
 
-use super::connection::{Handle, PeerSettings, Role, serve_peer, stop_requested};
+use super::connection::{DatagramReceiver, Handle, PeerSettings, Role, serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::message::{Fields, Status};
@@ -111,30 +112,8 @@ impl ClientConnection {
         authority: &str,
         fields: &Fields,
     ) -> Result<(Writer, PendingResponse), StreamError> {
-        //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
-        //# Endpoints MUST NOT initiate new requests or promise new pushes on the
-        //# connection after receipt of a GOAWAY frame from the peer.
-        if self.handle.shared.goaway_received().is_some() {
-            return Err(StreamError::Local(Violation::stream(
-                Code::H3_REQUEST_REJECTED,
-                "the server has sent GOAWAY, so no new request is sent on this connection",
-            )));
-        }
-
         let authority = uri_authority(authority.as_bytes())?;
-        let idle = self.handle.idle;
-
-        let (mut send, recv) = match tokio::time::timeout(idle, self.handle.quic.open_bi()).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(error)) => return Err(StreamError::Connection(self.handle.interpret(error))),
-            Err(_elapsed) => {
-                return Err(StreamError::Local(Violation::stream(
-                    Code::H3_REQUEST_CANCELLED,
-                    "no request stream could be opened within one idle timeout",
-                )));
-            }
-        };
-        let mut frames = FrameReader::on_response_stream(recv, self.handle.budget());
+        let (send, frames) = self.open_request().await?;
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.4
         //# A CONNECT request MUST be constructed as follows:
@@ -146,19 +125,149 @@ impl ClientConnection {
         //# *  The :authority pseudo-header field contains the host and port to
         //#    connect to (equivalent to the authority-form of the request-target
         //#    of CONNECT requests; see Section 7.1 of [HTTP]).
-        //
-        // The caller's fields follow the two pseudo-header fields, as RFC 9114
-        // §4.3 requires. Credentials are among them; this module does not
-        // read them.
+        self.send_request(
+            send,
+            frames,
+            &[
+                (b":method", b"CONNECT"),
+                (b":authority", authority.as_bytes()),
+            ],
+            fields,
+        )
+        .await
+    }
+
+    /// Sends an extended CONNECT whose `:protocol` is `protocol`, to
+    /// `authority` and `path`, with `fields` after the pseudo-header fields.
+    /// The request carries HTTP Datagrams.
+    ///
+    /// This module gives `protocol` and `path` no meaning. The caller builds
+    /// them, and any field its protocol needs, such as `capsule-protocol`.
+    ///
+    /// The request is sent only if the server's SETTINGS allow it. A fresh
+    /// connection may not have read them yet, so this waits for them first,
+    /// within the bound of [`Self::peer_settings`]. Without both settings
+    /// below the request is refused here, and nothing is sent:
+    ///
+    //= https://www.rfc-editor.org/rfc/rfc8441#section-3
+    //# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+    //# client MAY use the Extended CONNECT as defined in this document when
+    //# creating new streams.
+    ///
+    /// RFC 9220 §3 carries that rule over to HTTP/3: "The semantics of the
+    /// pseudo-header fields and setting are identical to those in HTTP/2 as
+    /// defined in \[RFC8441\]."
+    ///
+    //= https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1
+    //# QUIC DATAGRAM frames MUST NOT be sent until the SETTINGS_H3_DATAGRAM
+    //# setting has been both sent and received with a value of 1.
+    ///
+    /// The second is required as well, so that every [`DatagramSender`] may
+    /// send at once. This client sends `SETTINGS_H3_DATAGRAM = 1` itself.
+    ///
+    /// The request's datagram route is claimed before its HEADERS frame is
+    /// sent, so a datagram the server sends before its response is kept in
+    /// [`ExtendedConnect::inbound`]. Returns once the HEADERS frame is handed
+    /// to QUIC, as [`Self::connect`] does, and the request ends without a
+    /// tunnel in the same ways.
+    pub async fn extended_connect(
+        &self,
+        protocol: &str,
+        authority: &str,
+        path: &str,
+        fields: &Fields,
+    ) -> Result<ExtendedConnect, StreamError> {
+        let settings = self.peer_settings();
+        settings.read().await;
+        if !(settings.connect_protocol() && settings.datagrams()) {
+            return Err(StreamError::Local(Violation::stream(
+                Code::H3_REQUEST_REJECTED,
+                "the server's SETTINGS do not allow an extended CONNECT with datagrams: it must \
+                 send both SETTINGS_ENABLE_CONNECT_PROTOCOL = 1 and SETTINGS_H3_DATAGRAM = 1",
+            )));
+        }
+        let authority = uri_authority(authority.as_bytes())?;
+
+        let (send, frames) = self.open_request().await?;
+        let quarter_stream_id = datagram::quarter_stream_id(send.id().into());
+        // A stream just opened has no claim on it yet, so this is the first.
+        let inbound = self
+            .handle
+            .register_datagrams(quarter_stream_id)
+            .expect("a new request stream's datagrams are unclaimed");
+
+        //= https://www.rfc-editor.org/rfc/rfc8441#section-4
+        //# On requests that contain the :protocol pseudo-header field, the
+        //# :scheme and :path pseudo-header fields of the target URI (see
+        //# Section 5) MUST also be included.
+        let (writer, response) = self
+            .send_request(
+                send,
+                frames,
+                &[
+                    (b":method", b"CONNECT"),
+                    (b":protocol", protocol.as_bytes()),
+                    (b":scheme", b"https"),
+                    (b":path", path.as_bytes()),
+                    (b":authority", authority.as_bytes()),
+                ],
+                fields,
+            )
+            .await?;
+        Ok(ExtendedConnect {
+            writer,
+            response,
+            inbound,
+            outbound: DatagramSender {
+                quic: self.handle.quic.clone(),
+                quarter_stream_id,
+            },
+        })
+    }
+
+    /// Opens a request stream, within one idle timeout, unless the server has
+    /// sent GOAWAY.
+    async fn open_request(&self) -> Result<(quicapi::SendStream, FrameReader), StreamError> {
+        //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
+        //# Endpoints MUST NOT initiate new requests or promise new pushes on the
+        //# connection after receipt of a GOAWAY frame from the peer.
+        if self.handle.shared.goaway_received().is_some() {
+            return Err(StreamError::Local(Violation::stream(
+                Code::H3_REQUEST_REJECTED,
+                "the server has sent GOAWAY, so no new request is sent on this connection",
+            )));
+        }
+
+        match tokio::time::timeout(self.handle.idle, self.handle.quic.open_bi()).await {
+            Ok(Ok((send, recv))) => Ok((
+                send,
+                FrameReader::on_response_stream(recv, self.handle.budget()),
+            )),
+            Ok(Err(error)) => Err(StreamError::Connection(self.handle.interpret(error))),
+            Err(_elapsed) => Err(StreamError::Local(Violation::stream(
+                Code::H3_REQUEST_CANCELLED,
+                "no request stream could be opened within one idle timeout",
+            ))),
+        }
+    }
+
+    /// Sends a request's HEADERS frame on a stream [`Self::open_request`]
+    /// opened: `lines`, then the caller's `fields`, within one idle timeout.
+    ///
+    /// The caller's fields follow the request's own, which put every
+    /// pseudo-header field first, as RFC 9114 §4.3 requires. Credentials are
+    /// among the caller's fields; this module does not read them.
+    async fn send_request(
+        &self,
+        mut send: quicapi::SendStream,
+        mut frames: FrameReader,
+        lines: &[(&[u8], &[u8])],
+        fields: &Fields,
+    ) -> Result<(Writer, PendingResponse), StreamError> {
         let mut block = BytesMut::new();
         qpack::encode(
             &mut block,
-            [
-                (&b":method"[..], &b"CONNECT"[..]),
-                (b":authority", authority.as_bytes()),
-            ]
-            .into_iter()
-            .chain(
+            lines.iter().copied().chain(
                 fields
                     .iter()
                     .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
@@ -166,7 +275,7 @@ impl ClientConnection {
         );
         let mut chunks = [frame_header(frame::HEADERS, block.len()), block.freeze()];
 
-        match tokio::time::timeout(idle, send.write_all_chunks(&mut chunks)).await {
+        match tokio::time::timeout(self.handle.idle, send.write_all_chunks(&mut chunks)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 frames.stop(Code::H3_REQUEST_CANCELLED);
@@ -234,6 +343,47 @@ pub struct ConnectResponse {
     /// side is already stopped. The sending side is the caller's to reset
     /// with [`Writer::reset`], as [`ClientConnection::connect`] describes.
     pub tunnel: Option<Reader>,
+}
+
+/// An extended CONNECT request whose response has not been read yet
+/// ([`ClientConnection::extended_connect`]).
+pub struct ExtendedConnect {
+    /// The request stream's sending side.
+    pub writer: Writer,
+    /// The response. After a 2xx its tunnel is the stream's receiving side.
+    pub response: PendingResponse,
+    /// The HTTP Datagrams the server sends for this request.
+    pub inbound: DatagramReceiver,
+    /// Sends HTTP Datagrams for this request.
+    pub outbound: DatagramSender,
+}
+
+/// Sends the HTTP Datagrams of one extended CONNECT request, in QUIC
+/// DATAGRAM frames (RFC 9297 §2.1).
+///
+/// It sends at once, also before the response has arrived. Whether the
+/// protocol allows that is the caller's to know. A request that is then
+/// refused has lost them.
+pub struct DatagramSender {
+    quic: quicapi::Connection,
+    quarter_stream_id: u64,
+}
+
+impl DatagramSender {
+    /// Sends `payload` with Context ID 0 in one QUIC DATAGRAM frame.
+    ///
+    /// `false` when it was not sent: it does not fit in one, the server's
+    /// transport parameters allow no QUIC datagrams, or the connection has
+    /// ended. The caller may then send it as a DATAGRAM capsule on the
+    /// request stream.
+    pub fn send(&self, payload: &[u8]) -> bool {
+        self.quic
+            .send_datagram(datagram::encode_udp_payload(
+                self.quarter_stream_id,
+                payload,
+            ))
+            .is_ok()
+    }
 }
 
 impl PendingResponse {
