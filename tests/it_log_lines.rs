@@ -39,8 +39,8 @@
 //!
 //! Comments are excluded, so the prose explaining a line does not count as the
 //! line. `#[cfg(test)]` items are excluded, and so is a file its parent
-//! declares under `#[cfg(test)]`, so the binary's syslog-formatter test in
-//! `bin/volto/subscriber/tests.rs` — which writes one event per level on
+//! declares under `#[cfg(test)]`, so the syslog-formatter test in
+//! `subscriber/tests.rs` — which writes one event per level on
 //! purpose — is not mistaken for something a peer can reach.
 //!
 //! # What this gate does *not* claim
@@ -229,7 +229,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "retzfd0c",
-        file: "bin/volto/subscriber.rs",
+        file: "subscriber.rs",
         message: "log.level changed, and the new filter is in force",
         bound: Bound::Lifecycle,
         reason: "At most one per successful reload, and only when the operator's \
@@ -238,7 +238,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "7xbev1yj",
-        file: "bin/volto/subscriber.rs",
+        file: "subscriber.rs",
         message: "log.level changed, but RUST_LOG is set and overrides it; the filter in \
                   force is unchanged. Unset RUST_LOG in the service environment and restart \
                   for log.level to apply.",
@@ -249,7 +249,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "u0squu9v",
-        file: "bin/volto/subscriber.rs",
+        file: "subscriber.rs",
         message: "log.level could not be applied; the filter in force is unchanged",
         bound: Bound::Lifecycle,
         reason: "At most one per successful reload whose log.level differs from \
@@ -258,7 +258,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "c3n8kq2w",
-        file: "bin/volto/subscriber.rs",
+        file: "subscriber.rs",
         message: "RUST_LOG is set but is not a valid filter, so it was ignored; \
                   log.level is in force instead. Fix or unset RUST_LOG and restart.",
         bound: Bound::Lifecycle,

@@ -1,9 +1,13 @@
 //! The tracing subscriber: the filter `RUST_LOG` or `log.level` chooses, its
 //! replacement on a reload, and the syslog priority prefix for the journal.
+//!
+//! Both binaries install it, so `volto` and `bauta` write the same format.
 
 use std::ffi::OsStr;
 use std::fmt;
 
+use crate::config::FilterRefusal;
+use crate::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 use anyhow::{Context, Result, bail};
 use tracing::{Event, Subscriber, warn};
 #[cfg(unix)]
@@ -12,8 +16,6 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
-use volto::config::FilterRefusal;
-use volto::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 
 /// Installs the tracing subscriber.
 ///
@@ -28,15 +30,13 @@ use volto::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 /// exists, so startup fails the way a refused configuration does.
 ///
 /// Under systemd each line additionally carries a syslog priority prefix; see
-/// [`JournalPriority`]. In a terminal the output is unchanged.
+/// `JournalPriority`. In a terminal the output is unchanged.
 ///
 /// The filter is installed so that it can be replaced, and the means to
-/// replace it is returned for [`watch_for_reload`], which applies a reloaded
-/// `log.level` with it. A `RUST_LOG` that chose the filter here keeps it for
-/// the life of the process.
-///
-/// [`watch_for_reload`]: crate::signals::watch_for_reload
-pub(super) fn init_tracing(level: &str) -> Result<LogFilter> {
+/// replace it is returned for the server's `SIGHUP` handler, which applies a
+/// reloaded `log.level` with it. A `RUST_LOG` that chose the filter here keeps
+/// it for the life of the process.
+pub fn init_tracing(level: &str) -> Result<LogFilter> {
     let chosen = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), level)?;
 
     // A log line that cannot be written is dropped and nothing is said about
@@ -99,14 +99,12 @@ type ReplaceFilter =
 
 /// What a reload needs to apply `log.level` to the installed subscriber.
 ///
-/// Made by [`init_tracing`] and owned by [`watch_for_reload`], which is the
-/// only code that replaces the filter. The filter decides which lines are
-/// written, and whether a configuration warning is also copied to stderr;
+/// Made by [`init_tracing`] and owned by the server's `SIGHUP` handler, which
+/// is the only code that replaces the filter. The filter decides which lines
+/// are written, and whether a configuration warning is also copied to stderr;
 /// nothing that serves a connection reads it (D131).
-///
-/// [`watch_for_reload`]: crate::signals::watch_for_reload
 #[cfg(unix)]
-pub(super) struct LogFilter {
+pub struct LogFilter {
     /// Replaces the installed filter.
     replace: ReplaceFilter,
     /// The `RUST_LOG` text that chose the filter at startup, or `None` when
@@ -126,7 +124,7 @@ impl LogFilter {
         Self {
             replace,
             rust_log,
-            level: volto::config::normalise_filter(level),
+            level: crate::config::normalise_filter(level),
         }
     }
 
@@ -144,8 +142,8 @@ impl LogFilter {
     /// to fail to build. If it fails, or the replacement does, the filter in
     /// force stays and the level kept here does too, so the next reload tries
     /// again.
-    pub(super) fn apply(&mut self, level: &str) {
-        let level = volto::config::normalise_filter(level);
+    pub fn apply(&mut self, level: &str) {
+        let level = crate::config::normalise_filter(level);
         if level == self.level {
             return;
         }
@@ -188,7 +186,7 @@ impl LogFilter {
 
 /// Without `SIGHUP` there is no reload to apply a level, so nothing is kept.
 #[cfg(not(unix))]
-pub(super) struct LogFilter;
+pub struct LogFilter;
 
 #[cfg(not(unix))]
 impl LogFilter {
@@ -198,7 +196,7 @@ impl LogFilter {
 }
 
 /// The filter [`chosen_filter`] picked, and what picked it.
-pub(super) struct ChosenFilter {
+pub struct ChosenFilter {
     /// The filter to install.
     filter: EnvFilter,
     /// The normalised `RUST_LOG` text when `RUST_LOG` supplied the filter, and
@@ -206,14 +204,14 @@ pub(super) struct ChosenFilter {
     rust_log: Option<String>,
     /// The reason to report when a set `RUST_LOG` was ignored for
     /// `log.level`.
-    pub(super) ignored: Option<String>,
+    pub ignored: Option<String>,
 }
 
 /// The filter `log.level` gives: its text as
-/// [`volto::config::normalise_filter`] returns it, which is the text the shared
+/// [`crate::config::normalise_filter`] returns it, which is the text the shared
 /// rule judged. Startup and a reload build it here, so the two cannot differ.
 fn level_filter(level: &str) -> Result<EnvFilter> {
-    EnvFilter::try_new(volto::config::normalise_filter(level))
+    EnvFilter::try_new(crate::config::normalise_filter(level))
         .with_context(|| format!("log.level = {level:?} is not a valid filter"))
 }
 
@@ -221,10 +219,10 @@ fn level_filter(level: &str) -> Result<EnvFilter> {
 /// `log.level`, with what chose it and the reason to report when a set
 /// `RUST_LOG` was ignored.
 ///
-/// Either text is installed as [`volto::config::normalise_filter`] returns it,
+/// Either text is installed as [`crate::config::normalise_filter`] returns it,
 /// which is the text the shared rule judged. Split from [`init_tracing`] so a
 /// test can ask the filter what it enables without installing it.
-pub(super) fn chosen_filter(rust_log: Option<&OsStr>, level: &str) -> Result<ChosenFilter> {
+pub fn chosen_filter(rust_log: Option<&OsStr>, level: &str) -> Result<ChosenFilter> {
     match filter_source(rust_log) {
         FilterSource::Config => Ok(ChosenFilter {
             filter: level_filter(level)?,
@@ -277,7 +275,7 @@ enum FilterSource {
 /// environment, which this binary's tests share across threads. The value is
 /// taken as an argument rather than read here for the same reason.
 ///
-/// The rule is `volto::config::filter_refusal`, the one `log.level` is held to,
+/// The rule is `crate::config::filter_refusal`, the one `log.level` is held to,
 /// so a bare word must be one of the five level names and nothing may turn the
 /// `volto` target off. The value is normalised first, as `log.level` is, and
 /// the normalised text is what is parsed, judged and installed. One thing
@@ -291,9 +289,9 @@ fn filter_source(rust_log: Option<&OsStr>) -> FilterSource {
     let Some(text) = raw.to_str() else {
         return FilterSource::InvalidRustLog("RUST_LOG is not valid UTF-8".to_owned());
     };
-    let text = volto::config::normalise_filter(text);
+    let text = crate::config::normalise_filter(text);
     let parsed = tracing_subscriber::EnvFilter::try_new(&text);
-    match (volto::config::filter_refusal("RUST_LOG", &text), parsed) {
+    match (crate::config::filter_refusal("RUST_LOG", &text), parsed) {
         (Some(FilterRefusal::NotALevel(reason)), _) => FilterSource::InvalidRustLog(reason),
         (_, Err(error)) => FilterSource::InvalidRustLog(error.to_string()),
         (Some(FilterRefusal::Silences(reason)), Ok(_)) => FilterSource::Refused(reason),
@@ -315,7 +313,7 @@ fn filter_source(rust_log: Option<&OsStr>) -> FilterSource {
 /// exactly one line per event, which is what makes writing the prefix once per
 /// event the same thing as writing it at the start of the line, the only place
 /// systemd looks for it.
-pub(super) struct JournalPriority<F>(F);
+struct JournalPriority<F>(F);
 
 impl<S, N, F> FormatEvent<S, N> for JournalPriority<F>
 where

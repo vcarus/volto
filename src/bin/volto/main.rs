@@ -7,7 +7,6 @@
 
 mod diagnostics;
 mod signals;
-mod subscriber;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,13 +17,13 @@ use clap::{Parser, Subcommand};
 use tracing::{Level, error, info};
 use volto::config::Config;
 use volto::quic::{Server, Stopped};
+use volto::subscriber::{chosen_filter, init_tracing};
 use volto::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 
 use crate::diagnostics::{report_config_check, report_diagnostics};
 use crate::signals::watch_for_signals;
 #[cfg(unix)]
 use crate::signals::{Signals, watch_for_reload};
-use crate::subscriber::{chosen_filter, init_tracing};
 
 // mimalloc on the musl targets, `System` elsewhere. `volto::alloc` says why.
 #[global_allocator]
@@ -120,10 +119,9 @@ enum Command {
 /// and exits 1. Under the shipped unit that line goes to the journal, which
 /// files a line without a prefix at `SyslogLevel=`, whose default is info, so
 /// `journalctl -p warning` would not show why a start failed. The subscriber's
-/// [`JournalPriority`] cannot help here: a configuration error happens before
-/// the subscriber exists, and nothing else on this path goes through it.
-///
-/// [`JournalPriority`]: subscriber::JournalPriority
+/// priority prefix (`volto::subscriber`) cannot help here: a configuration
+/// error happens before the subscriber exists, and nothing else on this path
+/// goes through it.
 fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,

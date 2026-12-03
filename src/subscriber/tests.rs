@@ -135,7 +135,7 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         "0",
         "volto=off",
         "volto=0",
-        "volto::quic=off",
+        "crate::quic=off",
         "info,volto=off",
         "quinn=off",
     ] {
@@ -185,7 +185,7 @@ fn an_accepted_filter_with_spaces_enables_this_servers_lines() {
         assert_eq!(chosen.ignored, None, "RUST_LOG={rust_log:?}");
         assert_eq!(
             chosen.rust_log.as_deref(),
-            Some(volto::config::normalise_filter(rust_log).as_str()),
+            Some(crate::config::normalise_filter(rust_log).as_str()),
             "RUST_LOG={rust_log:?} chose the filter"
         );
         assert!(

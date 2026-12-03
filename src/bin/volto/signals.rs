@@ -10,7 +10,7 @@ use tracing::{info, warn};
 use volto::shutdown::Trigger;
 
 #[cfg(unix)]
-use crate::subscriber::LogFilter;
+use volto::subscriber::LogFilter;
 
 /// The signal streams [`run`] creates before it does anything else.
 ///

@@ -22,6 +22,7 @@
 //! * [`quicapi`]: the facade over quinn, and the only file that names it.
 //! * [`congestion`]: the default `bbr` controller, volto's own.
 //! * [`shutdown`]: the graceful-shutdown signal shared by endpoint and connections.
+//! * [`subscriber`]: the log subscriber both binaries install.
 //! * [`systemd`]: the service manager's notification protocol: readiness and
 //!   the watchdog's keep-alive.
 //! * [`h3`]: HTTP/3 (RFC 9114) for a proxy: framing, QPACK, the control
@@ -87,6 +88,7 @@ pub mod policy;
 pub mod quic;
 pub mod quicapi;
 pub mod shutdown;
+pub mod subscriber;
 pub mod systemd;
 pub mod tls;
 pub mod tunnel;
