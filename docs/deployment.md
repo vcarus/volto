@@ -51,7 +51,7 @@ The piped copy of `deploy.sh` is trusted as far as the repository is, because it
 Static musl builds for `x86_64` and `aarch64` are on the [releases page](https://github.com/vcarus/volto/releases), named `volto-<version>-<arch>-unknown-linux-musl.tar.gz`, where `<arch>` is what `uname -m` prints. Each archive unpacks to the binary, `LICENSE`, `README.md`, `script/` and `docs/`, so the installer runs from it and the pages the scripts name are on the host:
 
 ```sh
-version=1.9.0                  # whatever the releases page shows
+version=2.0.0                  # whatever the releases page shows
 name="volto-${version}-$(uname -m)-unknown-linux-musl"
 base="https://github.com/vcarus/volto/releases/download/v${version}"
 
