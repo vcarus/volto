@@ -8,8 +8,10 @@
 //! A connection stops taking new tunnels when it ends or when the server sends
 //! GOAWAY. The next request then opens a new connection. A connection that
 //! ended takes its tunnels with it. A connection that received GOAWAY keeps
-//! its tunnels: each tunnel holds the connection, and the last one to end
-//! closes it.
+//! its tunnels: the link lets go of it when the GOAWAY arrives, so only its
+//! tunnels hold it, and the last one to end closes it. Without that, a
+//! connection with no tunnel would stay open on its keep-alive, and a server
+//! that waits for its clients to close would never finish its drain.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -43,15 +45,17 @@ pub(super) struct Link {
     server: SocketAddr,
     sni: String,
     /// Held across an attempt, so that requests arriving during it wait for
-    /// its result instead of starting attempts of their own.
-    state: Mutex<State>,
+    /// its result instead of starting attempts of their own. Shared with the
+    /// task [`Link::release_after_goaway`] starts.
+    state: Arc<Mutex<State>>,
 }
 
 /// The connection and the record of failed attempts.
 #[derive(Default)]
 struct State {
-    /// The connection new tunnels go to. It may have ended or received GOAWAY
-    /// since it was stored; [`ClientConnection::takes_requests`] says.
+    /// The connection new tunnels go to. A GOAWAY clears it, but a request
+    /// may arrive before that has happened, and the connection may also have
+    /// ended; [`ClientConnection::takes_requests`] says whether it takes one.
     current: Option<Arc<ClientConnection>>,
     /// After a failed attempt: when the next may start, and the wait that
     /// came before it.
@@ -68,7 +72,7 @@ impl Link {
             endpoint,
             server,
             sni,
-            state: Mutex::default(),
+            state: Arc::default(),
         }
     }
 
@@ -90,6 +94,7 @@ impl Link {
 
         match self.open().await {
             Ok(connection) => {
+                self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
                 *state = State {
                     current: Some(connection.clone()),
@@ -116,6 +121,35 @@ impl Link {
                 None
             }
         }
+    }
+
+    /// Starts a task that clears [`State::current`] once `connection` has
+    /// received GOAWAY, if it is still stored there.
+    ///
+    /// The task holds no reference to the connection, so after the GOAWAY
+    /// only the connection's tunnels hold it. The watch receiver reports its
+    /// sender gone once the connection and every stream of it are dropped, so
+    /// the task ends with the connection.
+    fn release_after_goaway(&self, connection: &ClientConnection) {
+        let mut goaway = connection.goaway();
+        let state = Arc::downgrade(&self.state);
+        tokio::spawn(async move {
+            // An identifier, or the sender gone: either way the connection
+            // takes no new request.
+            let _ = goaway.wait_for(Option::is_some).await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut state = state.lock().await;
+            // A newer connection stored meanwhile takes requests and stays.
+            if state
+                .current
+                .as_ref()
+                .is_some_and(|current| !current.takes_requests())
+            {
+                state.current = None;
+            }
+        });
     }
 
     /// Runs the QUIC and the HTTP/3 handshakes, within [`HANDSHAKE_TIMEOUT`].

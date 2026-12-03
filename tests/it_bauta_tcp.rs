@@ -11,7 +11,9 @@ mod common;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
+use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
     spawn_echo_target,
@@ -23,6 +25,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use volto::client::Client;
 use volto::client::config::Config;
+use volto::h3api::{Connection, Fields, Status};
 
 /// The SOCKS5 reply code for success.
 const SUCCEEDED: u8 = 0;
@@ -53,9 +56,9 @@ fn fingerprint(ca: &CertificateDer<'_>) -> String {
         .collect()
 }
 
-/// A configuration file for a `bauta` in front of `server`, with `password`
-/// and a SOCKS5 listener on `listen`.
-fn config_text(server: &TestServer, password: &str, listen: &str) -> String {
+/// A configuration file for a `bauta` in front of the server at `addr` whose
+/// certificate is `ca`, with `password` and a SOCKS5 listener on `listen`.
+fn config_text(addr: SocketAddr, ca: &CertificateDer<'_>, password: &str, listen: &str) -> String {
     format!(
         "[server]\n\
          address = \"{}\"\n\
@@ -68,8 +71,8 @@ fn config_text(server: &TestServer, password: &str, listen: &str) -> String {
          listen = \"{listen}\"\n\
          [log]\n\
          level = \"debug\"\n",
-        server.addr,
-        fingerprint(&server.ca),
+        addr,
+        fingerprint(ca),
     )
 }
 
@@ -82,8 +85,14 @@ fn write_config(dir: &TempDir, text: &str) -> std::path::PathBuf {
 
 /// Starts a `bauta` in front of `server` that sends `password`.
 async fn start_bauta(server: &TestServer, password: &str) -> Bauta {
+    start_bauta_at(server.addr, &server.ca, password).await
+}
+
+/// Starts a `bauta` in front of the server at `addr` whose certificate is
+/// `ca`, sending `password`.
+async fn start_bauta_at(addr: SocketAddr, ca: &CertificateDer<'_>, password: &str) -> Bauta {
     let dir = TempDir::new("bauta");
-    let path = write_config(&dir, &config_text(server, password, "127.0.0.1:0"));
+    let path = write_config(&dir, &config_text(addr, ca, password, "127.0.0.1:0"));
     let config = Config::load(&path).expect("the configuration loads");
     let client = Client::bind(config).await.expect("bind the client");
     let addr = client.local_addr().expect("the listener's address");
@@ -309,6 +318,57 @@ async fn after_goaway_a_new_request_goes_to_a_new_connection() {
     assert_eq!(echo(&mut socket, b"three").await, b"three");
 }
 
+/// After a GOAWAY, the client closes the connection once no tunnel holds it,
+/// even when no request follows.
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, not
+/// [`TestServer`]. volto closes a connection itself once its last tunnel has
+/// ended after GOAWAY, so only a server that waits shows whether the client
+/// closes. This one answers the one request 502, sends GOAWAY and waits.
+#[tokio::test]
+async fn after_goaway_the_client_closes_the_connection_no_tunnel_holds() {
+    let (endpoint, ca) = common::h3_server_endpoint();
+    let addr = endpoint.local_addr().expect("the server's address");
+    let server = tokio::spawn(async move {
+        let quic = endpoint
+            .accept()
+            .await
+            .expect("an incoming connection")
+            .await
+            .expect("the QUIC handshake");
+        let mut connection = Connection::handshake(
+            quic.clone(),
+            TIMEOUT,
+            volto::quic::SEND_WINDOW,
+            Arc::default(),
+        )
+        .await
+        .expect("the HTTP/3 handshake");
+        let (_request, mut stream) = connection
+            .accept()
+            .await
+            .expect("a request")
+            .resolve()
+            .await
+            .expect("the request's headers");
+        stream
+            .respond_within(Status::BAD_GATEWAY, Fields::default())
+            .await
+            .expect("the 502");
+        connection.shutdown().await.expect("the GOAWAY");
+        // The endpoint and the connection stay alive until the client closes.
+        let (code, _reason) = application_close(&quic, TIMEOUT).await;
+        drop((connection, endpoint));
+        code
+    });
+
+    let bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (mut socket, reply) = connect_to(bauta.addr, spawn_echo_target().await).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_reset(&mut socket).await;
+    assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
+}
+
 /// Two tunnels at once each get their own bytes back.
 #[tokio::test]
 async fn two_tunnels_at_once_do_not_cross() {
@@ -370,12 +430,18 @@ async fn check_config_accepts_a_good_file_and_refuses_a_bad_one() {
     let server = TestServer::start().await;
     let dir = TempDir::new("bauta-check");
 
-    let good = write_config(&dir, &config_text(&server, "unused", "127.0.0.1:1"));
+    let good = write_config(
+        &dir,
+        &config_text(server.addr, &server.ca, "unused", "127.0.0.1:1"),
+    );
     let output = run_bauta(&["--config", path(&good), "--check-config"]);
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("loads and validates"));
 
-    let bad = write_config(&dir, &config_text(&server, "unused", "0.0.0.0:1080"));
+    let bad = write_config(
+        &dir,
+        &config_text(server.addr, &server.ca, "unused", "0.0.0.0:1080"),
+    );
     let output = run_bauta(&["--config", path(&bad), "--check-config"]);
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("not a loopback address"));
