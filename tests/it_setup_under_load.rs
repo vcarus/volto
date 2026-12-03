@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TestServer, connect_request, spawn_echo_target,
+    ALLOW_PRIVATE, DELIBERATE, H3Client, SharedBuffer, TestServer, connect_request, echoes,
+    open_tcp_tunnel, spawn_echo_target,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket};
@@ -388,6 +389,48 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
 
 /// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of
 /// bulk counts, on a 4 MB/s path with 60 ms each way.
+/// An answer the client does not take holds the relays of its own connection
+/// until it lapses, and no longer.
+///
+/// Relays give way to an answer for as long as it is being written. The write
+/// is bounded by one idle timeout (`Stream::respond_within`), so that is also
+/// the longest a relay is held. The client here grants four bytes per stream.
+/// A 200 is a HEADERS frame of five bytes, so on a stream the client never
+/// reads the answer stays one byte short. The tunnel opened before it must
+/// carry data again once that answer has lapsed. The lower bound on the wait
+/// is what shows the answer was stuck: without it the test would pass on a
+/// 200 that fitted the window.
+#[tokio::test]
+async fn relays_resume_when_an_answer_nobody_takes_lapses() {
+    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let echo = spawn_echo_target().await;
+
+    let mut transport = quicapi::TransportConfig::default();
+    transport.stream_receive_window(4u32.into());
+    // The server's idle timeout must not be what ends anything here.
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let mut client = H3Client::connect_with_transport(&server, transport).await;
+
+    let mut tunnel = open_tcp_tunnel(&mut client, &echo.to_string()).await;
+    echoes(&mut tunnel, b"before").await;
+
+    // Held and never read, so its 200 cannot be written in full.
+    let _unread = client
+        .send
+        .send_request(connect_request(&echo.to_string()))
+        .await
+        .expect("send the CONNECT whose answer is not read");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let asked = Instant::now();
+    echoes(&mut tunnel, b"after").await;
+    let waited = asked.elapsed();
+    assert!(
+        waited >= Duration::from_secs(1),
+        "the relay was not held behind the answer: the echo took {waited:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a matrix that takes minutes"]
 async fn time_to_the_200_beside_bulk_downloads() {
