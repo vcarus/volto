@@ -146,8 +146,10 @@ impl ClientConnection {
     ///
     /// The request is sent only if the server's SETTINGS allow it. A fresh
     /// connection may not have read them yet, so this waits for them first,
-    /// within the bound of [`Self::peer_settings`]. Without both settings
-    /// below the request is refused here, and nothing is sent:
+    /// within the bound of [`Self::peer_settings`]. If the connection ends
+    /// during the wait, the request fails with the connection's error.
+    /// Without both settings below the request is refused here, and nothing
+    /// is sent:
     ///
     //= https://www.rfc-editor.org/rfc/rfc8441#section-3
     //# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
@@ -178,7 +180,14 @@ impl ClientConnection {
         fields: &Fields,
     ) -> Result<ExtendedConnect, StreamError> {
         let settings = self.peer_settings();
-        settings.read().await;
+        // The wait on `settings` does not end with the connection, because
+        // this connection holds the sender it waits on. So the end of the
+        // connection is waited on beside it, and checked first.
+        tokio::select! {
+            biased;
+            error = self.closed() => return Err(StreamError::Connection(error)),
+            () = settings.read() => {}
+        }
         if !(settings.connect_protocol() && settings.datagrams()) {
             return Err(StreamError::Local(Violation::stream(
                 Code::H3_REQUEST_REJECTED,
@@ -299,7 +308,7 @@ impl ClientConnection {
     }
 
     /// Waits for the connection to end, and says why it ended.
-    pub async fn closed(&self) -> ConnectionError {
+    async fn closed(&self) -> ConnectionError {
         let error = self.handle.quic.closed().await;
         self.handle.interpret(error)
     }

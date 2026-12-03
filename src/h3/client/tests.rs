@@ -1083,6 +1083,35 @@ async fn an_extended_connect_is_refused_without_the_settings_that_allow_it() {
     }
 }
 
+/// A server that completes the handshake and closes the connection before it
+/// sends SETTINGS ends the wait for them. The request fails with the
+/// connection's error at once, not after the bound and not as a refusal over
+/// SETTINGS.
+#[tokio::test]
+async fn an_extended_connect_fails_with_the_connection_when_it_ends_before_the_settings() {
+    let raw = Raw::start().await;
+    let fields = Fields::new();
+    let request = raw
+        .client
+        .extended_connect(PROTOCOL, AUTHORITY, PATH, &fields);
+    let close = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        raw.server.close(varint(Code::H3_NO_ERROR), b"gone");
+    };
+
+    // A third of the bound: the wait for SETTINGS would still be running.
+    let (failed, ()) = tokio::time::timeout(IDLE / 3, async { tokio::join!(request, close) })
+        .await
+        .expect("the end of the connection must end the wait");
+    match failed {
+        Err(StreamError::Connection(ConnectionError::ApplicationClose { code })) => {
+            assert_eq!(code, Code::H3_NO_ERROR);
+        }
+        Err(other) => panic!("expected the connection's error, got {other}"),
+        Ok(_) => panic!("the request was sent"),
+    }
+}
+
 /// A datagram sent before the response reaches the server half's stream
 /// once it claims its datagrams.
 #[tokio::test]
