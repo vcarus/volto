@@ -20,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/quic-go/masque-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/yosida95/uritemplate/v3"
 )
 
 // The credentials the judge accepts.
@@ -38,12 +40,13 @@ const (
 )
 
 // judge is an HTTP/3 server made of quic-go and Go's crypto/tls that serves
-// classic CONNECT (RFC 9114 section 4.4).
+// classic CONNECT (RFC 9114 section 4.4), and CONNECT-UDP (RFC 9298) through
+// masque-go's proxy.
 //
-// It answers in the order that section describes: it dials the target first,
-// and answers 200 only once the target has connected, or 502 when the target
-// refuses. A request without the right Proxy-Authorization is answered 407
-// before any dial.
+// It answers classic CONNECT in the order that section describes: it dials
+// the target first, and answers 200 only once the target has connected, or
+// 502 when the target refuses. A request without the right
+// Proxy-Authorization is answered 407 before any dial.
 type judge struct {
 	// addr is the UDP address, kept across a restart.
 	addr string
@@ -57,6 +60,14 @@ type judge struct {
 	// then never answered. Atomic, because a test sets it while the judge
 	// serves.
 	holdAnswer atomic.Bool
+
+	// template is the default template of RFC 9298 section 2 for j.addr.
+	template *uritemplate.Template
+	proxy    masque.Proxy
+	// udpRequests counts the CONNECT-UDP requests served.
+	udpRequests atomic.Int64
+	// udpOpen counts the CONNECT-UDP requests that have not ended.
+	udpOpen sync.WaitGroup
 
 	server *http3.Server
 	socket net.PacketConn
@@ -114,7 +125,14 @@ func (j *judge) start(t *testing.T) {
 	}
 	j.addr = socket.LocalAddr().String()
 	j.socket = socket
-	j.server = &http3.Server{Handler: j, TLSConfig: http3.ConfigureTLSConfig(j.tls)}
+	// `bauta` names the server by its SNI and its port.
+	_, port, _ := net.SplitHostPort(j.addr)
+	j.template = uritemplate.MustNew("https://localhost:" + port + "/.well-known/masque/udp/{target_host}/{target_port}/")
+	j.server = &http3.Server{
+		Handler:         j,
+		TLSConfig:       http3.ConfigureTLSConfig(j.tls),
+		EnableDatagrams: true,
+	}
 	go j.server.Serve(socket)
 }
 
@@ -137,13 +155,17 @@ func (j *judge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	j.mu.Unlock()
 
 	// quic-go sets Proto to the :protocol of an extended CONNECT.
-	if r.Method != http.MethodConnect || r.Proto != "HTTP/3.0" {
+	if r.Method != http.MethodConnect || r.Proto != "HTTP/3.0" && r.Proto != "connect-udp" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	if r.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+password)) {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="judge"`)
 		w.WriteHeader(http.StatusProxyAuthRequired)
+		return
+	}
+	if r.Proto == "connect-udp" {
+		j.proxyUDP(w, r)
 		return
 	}
 	// quic-go's request body reads the stream itself, with no buffer of its
@@ -163,6 +185,22 @@ func (j *judge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.(http.Flusher).Flush()
 	relay(w.(http3.HTTPStreamer).HTTPStream(), target.(*net.TCPConn))
+}
+
+// proxyUDP serves a CONNECT-UDP request with masque-go's proxy. The proxy
+// answers 200 once it has a UDP socket for the target, and returns once the
+// request stream has ended.
+func (j *judge) proxyUDP(w http.ResponseWriter, r *http.Request) {
+	j.udpRequests.Add(1)
+	j.udpOpen.Add(1)
+	defer j.udpOpen.Done()
+
+	parsed, err := masque.ParseProxyRequest(r, j.template)
+	if err != nil {
+		w.WriteHeader(err.(*masque.ProxyRequestParseError).HTTPStatus)
+		return
+	}
+	_ = j.proxy.Proxy(w, parsed)
 }
 
 // relay copies both directions until both have ended. The end of one

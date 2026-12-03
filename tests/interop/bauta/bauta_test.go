@@ -4,7 +4,8 @@
 // Every other test of `bauta` runs it against volto, which shares its HTTP/3
 // and its TLS. Here the server is the judge in judge_test.go: quic-go's HTTP/3
 // and Go's crypto/tls, serving classic CONNECT in the order RFC 9114 section
-// 4.4 describes, with the 200 sent only after the target has connected.
+// 4.4 describes, with the 200 sent only after the target has connected, and
+// CONNECT-UDP through masque-go's proxy. The UDP cases are in udp_test.go.
 // `bauta` answers its SOCKS5 client before the server answers. In the
 // early-bytes case the judge holds its answer until those first bytes have
 // arrived, so the case fails if `bauta` waits for the 200.

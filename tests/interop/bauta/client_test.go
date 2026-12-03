@@ -2,8 +2,10 @@ package bauta
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -129,10 +131,25 @@ func startBauta(t *testing.T, config bautaConfig) string {
 	return ""
 }
 
+// The SOCKS5 commands used here (RFC 1928 section 4).
+const (
+	connect      = 1
+	udpAssociate = 3
+)
+
 // socks5 opens a SOCKS5 connection through proxy to target, and returns it
-// with the reply code. The connection is closed when the test ends, and every
-// read and write on it is bound by timeout.
+// with the reply code.
 func socks5(t *testing.T, proxy string, target netip.AddrPort) (*net.TCPConn, byte) {
+	t.Helper()
+
+	conn, reply := request(t, proxy, connect, target)
+	return conn, reply[1]
+}
+
+// request sends a SOCKS5 request with command and target through proxy, and
+// returns the connection with the reply. The connection is closed when the
+// test ends, and every read and write on it is bound by timeout.
+func request(t *testing.T, proxy string, command byte, target netip.AddrPort) (*net.TCPConn, []byte) {
 	t.Helper()
 
 	conn, err := net.Dial("tcp", proxy)
@@ -151,16 +168,91 @@ func socks5(t *testing.T, proxy string, target netip.AddrPort) (*net.TCPConn, by
 		t.Fatalf("method = %x (%v), want 0500", method, err)
 	}
 
-	// CONNECT to an IPv4 address.
-	ip := target.Addr().As4()
-	request := append([]byte{5, 1, 0, 1}, ip[:]...)
-	request = binary.BigEndian.AppendUint16(request, target.Port())
+	// Every address here is IPv4, so the reply is 10 bytes.
 	reply := make([]byte, 10)
-	if _, err := conn.Write(request); err != nil {
+	if _, err := conn.Write(append([]byte{5, command, 0}, address(target)...)); err != nil {
 		t.Fatalf("sending the request: %v", err)
 	}
 	if _, err := io.ReadFull(conn, reply); err != nil || reply[0] != 5 {
 		t.Fatalf("reply = %x (%v), want a SOCKS5 reply", reply, err)
 	}
-	return conn.(*net.TCPConn), reply[1]
+	return conn.(*net.TCPConn), reply
+}
+
+// address encodes an IPv4 target as SOCKS5 writes it: the type 1, the
+// address and the port (RFC 1928 section 5).
+func address(target netip.AddrPort) []byte {
+	ip := target.Addr().As4()
+	return binary.BigEndian.AppendUint16(append([]byte{1}, ip[:]...), target.Port())
+}
+
+// parseAddress reads an IPv4 address in the form address writes, and says
+// whether b starts with one.
+func parseAddress(b []byte) (netip.AddrPort, bool) {
+	if len(b) < 7 || b[0] != 1 {
+		return netip.AddrPort{}, false
+	}
+	return netip.AddrPortFrom(netip.AddrFrom4([4]byte(b[1:5])), binary.BigEndian.Uint16(b[5:7])), true
+}
+
+// association is a SOCKS5 UDP association (RFC 1928 section 7): the TCP
+// connection it lasts as long as, and a UDP socket connected to the address
+// `bauta` named in its reply.
+type association struct {
+	control *net.TCPConn
+	relay   *net.UDPConn
+}
+
+// associate opens a UDP association through proxy. Both of its sockets are
+// closed when the test ends.
+func associate(t *testing.T, proxy string) association {
+	t.Helper()
+
+	// The client does not say which address it will send from.
+	control, reply := request(t, proxy, udpAssociate, netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+	relay, ok := parseAddress(reply[3:])
+	if reply[1] != succeeded || !ok {
+		t.Fatalf("UDP ASSOCIATE reply = %x, want success with an IPv4 address", reply)
+	}
+	socket, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(relay))
+	if err != nil {
+		t.Fatalf("a UDP socket for %s: %v", relay, err)
+	}
+	t.Cleanup(func() { _ = socket.Close() })
+	return association{control: control, relay: socket}
+}
+
+// send sends payload to target, behind the SOCKS5 UDP header: two reserved
+// bytes, the fragment number 0, and the address.
+func (a association) send(t *testing.T, target netip.AddrPort, payload []byte) {
+	t.Helper()
+
+	header := append([]byte{0, 0, 0}, address(target)...)
+	if _, err := a.relay.Write(append(header, payload...)); err != nil {
+		t.Fatalf("sending %d bytes to %s: %v", len(payload), target, err)
+	}
+}
+
+// receive reads the next datagram before deadline, and returns the target its
+// header names with its payload. ok is false if the deadline passes first.
+func (a association) receive(t *testing.T, deadline time.Time) (target netip.AddrPort, payload []byte, ok bool) {
+	t.Helper()
+
+	datagram := make([]byte, 2048)
+	_ = a.relay.SetReadDeadline(deadline)
+	n, err := a.relay.Read(datagram)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return netip.AddrPort{}, nil, false
+	}
+	if err != nil {
+		t.Fatalf("reading from the association: %v", err)
+	}
+	datagram = datagram[:n]
+	if bytes.HasPrefix(datagram, []byte{0, 0, 0}) {
+		target, ok = parseAddress(datagram[3:])
+	}
+	if !ok {
+		t.Fatalf("datagram = %x, want a SOCKS5 UDP header with an IPv4 address", datagram)
+	}
+	return target, datagram[10:], true
 }
