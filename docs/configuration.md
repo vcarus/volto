@@ -41,7 +41,7 @@ users = [{ username = "user1", password = "…" }]
 
 ### Encrypted Client Hello
 
-With `ech_key` set, a client that holds the server's ECHConfigList can encrypt its ClientHello, so the name it asks for travels inside the encryption and only the ECHConfig's public name is in the clear. A client without the list still connects as before, unless [`[security].require_ech`](#security) is on. A client that cannot be given the list, such as [Apple's relay client](deployment.md#apples-relay-client), connects only while it is off.
+With `ech_key` set, a client that holds the server's ECHConfigList can encrypt its ClientHello, so the name it asks for travels inside the encryption and only the ECHConfig's public name is in the clear. A client without the list still connects as before, unless [`[security].require_ech`](#security) is on. A client that cannot be given the list connects only while it is off.
 
 The server never publishes the ECHConfigList: an operator hands it to each client. That makes the key a credential the server can check before it answers anything, and the SNI gate does exactly that. It holds a new handshake's first packets until the ClientHello is complete, opens the ECH extension with the key, and only then lets the handshake reach QUIC and TLS.
 
@@ -354,7 +354,7 @@ Nothing is bound, connected or resolved, nothing is written, and no journal is r
 
 An unknown key is refused, and the file is refused *whole* rather than the one key: nothing else in it takes effect, so this is a startup failure and not a warning. Two consequences, and they are not symmetric.
 
-**Upgrading is safe, with one kind of exception.** A key a later release adds takes its documented default when the file does not mention it, and nothing ever rewrites `/etc/volto/config.toml`: not `script/deploy.sh` on an update, not `install-selfsigned.sh` on a re-run. No key has been renamed or removed. Two accepted values of `congestion_control` have been removed: `"bbr-capped"` in v1.3.0 and `"bbr-uncapped"` in v1.8.0 (documented under [What is stable from v1.0.0](#what-is-stable-from-v100)). A file that sets either is refused at startup, and apart from those two values a file written for any earlier release still loads.
+**Upgrading is safe, with one kind of exception.** A key a later release adds takes its documented default when the file does not mention it, and nothing ever rewrites `/etc/volto/config.toml`: not `script/deploy.sh` on an update, not `install-selfsigned.sh` on a re-run. No key has been renamed or removed. Two accepted values of `congestion_control` have been removed: `"bbr-capped"` in v1.3.0 and `"bbr-uncapped"` in v1.8.0 (documented under [What is stable](#what-is-stable)). A file that sets either is refused at startup, and apart from those two values a file written for any earlier release still loads.
 
 **Rolling back is not.** A file that names a key the older binary does not know stops it from starting at all, which is the one moment that costs the most: a rollback is only ever run when something is already wrong. The failure looks like this in the journal, and it names the file, the line and the column but not the key. A parse error redacts every quoted segment of the parser's message, because the same message can quote a password, and a key is quoted the same way:
 
@@ -386,10 +386,12 @@ Everything else has been there since v0.1.0. `mtu_upper_bound` is the one that m
 
 **Why the rejection stays.** Ignoring unknown keys would make rollback a non-event, and it would also make one typo dangerous rather than merely wrong. Every misspelled key falls back to a default; for `[auth].users` that default is the empty list, and an empty user list is an open proxy. A configuration that silently drops its credentials is a worse failure than a service that refuses to start, so the refusal stands and the rollback cost is paid in this section instead.
 
-### What is stable from v1.0.0
+### What is stable
 
-Configuration keys and the command-line arguments are stable within 1.x, under four rules. A key keeps its name and its meaning. A file written for any earlier 1.x release still loads. A documented default can move in a minor release when the release note says so, and the old value stays settable. A key is removed only after at least one minor release has warned about it at startup.
+Configuration keys and the command-line arguments are stable within a major version, from v1.0.0 on, under four rules. A key keeps its name and its meaning. A file written for any earlier release of the same major version still loads. A documented default can move in a minor release when the release note says so, and the old value stays settable. A key is removed only after at least one minor release has warned about it at startup.
 
 Under the third rule, v1.2.0 lowered the documented default of `mtu_upper_bound` from 1452 to 1436 (the MTU paragraphs under [Notes that matter in practice](#notes-that-matter-in-practice) say why); a host that relied on 1452 can set it explicitly. Two changes are exceptions to the rules: v1.3.0 removed the value `bbr-capped` of `congestion_control` and v1.8.0 the value `bbr-uncapped`, each without a warning release. A file that writes either is refused at startup with an unknown-variant error that gives its line and column, and the fix is to write `bbr` or to remove the line. A new key keeps taking its documented default when the file does not mention it, which is what makes the upgrade half of this section a no-op.
+
+v2.0.0 is a major release because of TLS, not because of the configuration. It renamed and removed no key and moved no default, and a file written for any 1.x release loads on it. What changed is which clients complete a handshake: the server accepts post-quantum key exchange only, as [Clients](deployment.md#clients) describes. No key brings the classical groups back, and the way back is the previous release, installed as [Rolling back](deployment.md#rolling-back) describes.
 
 Two things are deliberately outside that promise. Log line shapes are not an interface: fields are added, reworded and moved between levels as the operational picture changes, and a parser built on them is built on something that moves. Neither is the `volto` library API: the crate is a library so that the tests and the fuzz targets can reach the parsers and the bounds directly, and every item it exposes exists for them.

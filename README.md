@@ -51,14 +51,23 @@ volto does not implement CONNECT-IP (RFC 9484), traffic obfuscation, or a web ad
 
 | Client | How it connects |
 |---|---|
-| **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. Needs a Surge that offers X25519MLKEM768; Surge for Mac 6.13.0 does. |
+| **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. Tested with Surge for Mac 6.13.0. |
 | **sing-box** 1.15.0 or newer | An `http` outbound with `"version": 3`. The installer prints the outbound. |
-| **Apple's relay client** | `NERelay` or `ProxyConfiguration(relayHops:)`. It sends no ECH, so it needs `require_ech` off. Needs a system whose TLS offers a post-quantum group, which macOS 15 does not. |
 | sing-box `masque-client`, Xray `masque` | Do not connect: both speak CONNECT-IP. |
-
-Since 2.0.0 the server accepts post-quantum key exchange only, so a client whose TLS has no ML-KEM group is refused in the handshake.
+| A client whose TLS has no ML-KEM group | Does not connect: volto accepts post-quantum key exchange only. |
 
 [Clients](docs/deployment.md#clients) explains each field.
+
+### Recommended setup
+
+| Choice | Recommended |
+|---|---|
+| Key exchange | X25519MLKEM768. Both clients above offer it first, so there is nothing to set. |
+| Certificate | EC P-384, signed with SHA-384. The installer makes one. |
+| Trust | The certificate's SHA-256 fingerprint, pinned in each client. A public CA when you own a domain. |
+| Encrypted Client Hello | On, and `require_ech = true` once every client holds the list. |
+
+[Recommended setup](docs/deployment.md#recommended-setup) gives the reason for each row.
 
 ## Deploy
 
@@ -110,7 +119,7 @@ Once every client connects with ECH, `require_ech = true` under `[security]` mak
 
 ### Configure
 
-Only `[server]` is required. [script/config.example.toml](script/config.example.toml) is the commented example the installer starts from, and [docs/configuration.md](docs/configuration.md) is the reference for every key. From v1.0.0 on, configuration keys and command-line arguments are stable within 1.x ([the rules](docs/configuration.md#what-is-stable-from-v100)).
+Only `[server]` is required. [script/config.example.toml](script/config.example.toml) is the commented example the installer starts from, and [docs/configuration.md](docs/configuration.md) is the reference for every key. Configuration keys and command-line arguments are stable within a major version, and a file written for 1.x loads on 2.x ([the rules](docs/configuration.md#what-is-stable)).
 
 ## Documentation
 

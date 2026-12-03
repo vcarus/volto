@@ -117,7 +117,19 @@ A stock Ubuntu image has no `ufw`, so there the first line prints `command not f
 
 volto needs no setting for a particular client. Each client sends HTTP Basic credentials on every request, CONNECT for TCP and CONNECT-UDP for UDP.
 
-**A client must offer a post-quantum key exchange group.** Since 2.0.0 the server accepts X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 and ML-KEM-1024, and no classical group alone. A client whose TLS offers none of them is refused with a `handshake_failure` alert, which the server logs at debug level as `QUIC handshake failed`. Surge for Mac 6.13.0 offers X25519MLKEM768, and so does sing-box 1.15, through Go's TLS. Each `connection established` line names the group a client chose in `group=`. Clients that speak CONNECT-IP (RFC 9484), such as sing-box's `masque-client` endpoint and Xray's `masque` outbound, cannot connect.
+**A client must offer a post-quantum key exchange group.** The server accepts X25519MLKEM768, SecP384r1MLKEM1024, SecP256r1MLKEM768 and ML-KEM-1024, and no classical group alone. A client whose TLS offers none of them is refused with a `handshake_failure` alert, which the server logs at debug level as `QUIC handshake failed`. Each `connection established` line names the group a client chose in `group=`.
+
+Two kinds of client cannot connect. One speaks CONNECT-IP (RFC 9484): sing-box's `masque-client` endpoint and Xray's `masque` outbound. The other has no ML-KEM group in its TLS. The system TLS of macOS 15 is one: a `URLSession` ClientHello there offers x25519, secp256r1, secp384r1 and secp521r1. So Apple's relay client (`NERelay`) on that system, which releases before 2.0.0 served, does not connect.
+
+### Recommended setup
+
+| Choice | Recommended | Why |
+|---|---|---|
+| Key exchange | X25519MLKEM768 | It is the one hybrid group that RFC 10024 registers as recommended, and Surge and sing-box offer it first with its key share, so the handshake takes no extra round trip and the client needs no setting. The server follows the client's order. A client under a policy that asks for P-384 with ML-KEM-1024 can offer SecP384r1MLKEM1024 instead. |
+| Certificate key | EC P-384, signed with SHA-384 | The installer and the commands under [Certificates](#certificates) make this pair. An RSA chain can exceed what QUIC lets a server send before the client's address is validated. A post-quantum ML-DSA certificate is not recommended yet: Surge for Mac 6.13.0 refuses one, because it offers no ML-DSA signature algorithm. |
+| Trust | A pinned fingerprint for your own devices, a public CA when you own a domain | See [Certificates](#certificates). Never `skip-cert-verify`. |
+| Encrypted Client Hello | On, with `require_ech = true` once every client holds the list | The name the client asks for is then encrypted, and the port answers nobody without the list. See [Encrypted Client Hello](#encrypted-client-hello). |
+| Client versions | Surge for Mac 6.13.0, sing-box 1.15.0 or newer | These are the versions tested against this release. |
 
 ### Surge
 
@@ -184,22 +196,6 @@ It goes into the `outbounds` array of a sing-box configuration. The smallest con
   With it, sing-box passes a server that runs with `require_ech = true`.
 
 The `interop` CI job drives volto with the sing-box release that `tests/interop/singbox/go.mod` pins, through an outbound of this shape; [Testing](architecture.md#testing) lists what it checks. sing-box's mobile applications and its `tun` inbound were not tested.
-
-### Apple's relay client
-
-Apple's own relay client also works with volto. The client is the one behind `NERelay` and the `com.apple.relay.managed` profile payload, and `Network.framework` exposes it to a single process as `ProxyConfiguration(relayHops:)`. What was tested is that last form, on macOS 15 against volto 1.x: TCP through CONNECT, UDP through CONNECT-UDP, and an HTTP/3 fetch carried by a CONNECT-UDP session. A configuration profile on a device was not tested.
-
-**It needs a system whose TLS offers a post-quantum group.** The TLS of macOS 15.8 offers x25519, secp256r1, secp384r1 and secp521r1 (read from a `URLSession` ClientHello), none of which volto accepts since 2.0.0, so the client on that system does not connect. A newer system was not tested.
-
-- **Give it an HTTP/3 relay URL only.** volto has no HTTP/2 listener, so leave the HTTP/2 URL unset.
-- **The host of the relay URL is both the address the client dials and the SNI it sends.** There is no separate setting like Surge's `sni=`. Use a host name, not an IP literal: a URL with an IP literal sends no SNI, and a non-empty [`expected_sni`](configuration.md#security) drops that handshake. The name must be in `expected_sni` when the list is non-empty, the certificate must cover it, and the client must trust the certificate. Behind a UDP relay, the name's DNS record points at the relay.
-- **Send the credentials as an additional header field** on the relay: `Proxy-Authorization: Basic <base64 of user:password>`.
-- **The URI template needs no setting.** A relay URL without a path makes the client use `/.well-known/masque/udp/{host}/{port}/`, which volto accepts.
-- **The client offers `proxy-quic-forwarding: ?1`.** volto does not implement that extension and ignores the field, and the client carries on without it.
-- **It works only with `require_ech = false`.** A relay configuration has no setting for an ECHConfigList, and the client sends no ECH extension. With a [`server.ech_key`](configuration.md#encrypted-client-hello) set and `require_ech` off it connects as before, judged by `expected_sni`. With `require_ech = true` every handshake of it is dropped without a reply, and the device reports only a timeout. A server that serves this client and Surge together therefore keeps `require_ech` off. Should a version of the client send an ECH extension of its own, such as GREASE, the gate drops that handshake too, because no configured key opens it, whatever `require_ech` says.
-- **Pin a certificate, not a raw public key.** With raw public keys set, the client accepts only the raw public key certificate type of RFC 7250, which volto's TLS does not offer, and the handshake fails. Use a certificate the device trusts.
-
-This client sends the first UDP payload in the same flight as its CONNECT-UDP request. volto holds that datagram until the session exists; see [Notes that matter in practice](configuration.md#notes-that-matter-in-practice).
 
 ## Certificates
 
@@ -327,7 +323,7 @@ With `[security].require_ech = true`, a handshake that carries no ECH extension 
 1. Configure every client with `ech-config` and check that each one connects. The startup and reload lines report `ech=true` once the key is loaded, and each `connection established` line reports `ech=true` for a client that used the list and `ech=false` for one that did not. Wait until no `ech=false` line is left.
 2. Set `require_ech = true` and reload. The reload line then reports `require_ech=true`.
 
-A client without `ech-config` then times out without an error message on either side, except this server's debug log, which names the reason for each dropped handshake. That includes every client that cannot be given the list at all, such as [Apple's relay client](#apples-relay-client): leave `require_ech` off while one of those uses the server. `require_ech` without `server.ech_key` is refused at startup, by `--check-config` and on reload, and so is a reload that removes the key while it is on. A rotation under `require_ech` follows the same steps, and a client holding either key's list connects throughout it.
+A client without `ech-config` then times out without an error message on either side, except this server's debug log, which names the reason for each dropped handshake. That includes every client that cannot be given the list at all: leave `require_ech` off while one of those uses the server. `require_ech` without `server.ech_key` is refused at startup, by `--check-config` and on reload, and so is a reload that removes the key while it is on. A rotation under `require_ech` follows the same steps, and a client holding either key's list connects throughout it.
 
 ## Running behind a UDP relay
 
