@@ -63,12 +63,20 @@ fn blinded(datagram: &[u8]) -> Vec<u8> {
     blinded
 }
 
-/// `datagram` masked, which for more than 16 bytes is not `datagram`.
+/// `datagram` masked by its sender, which for more than 16 bytes is not
+/// `datagram`.
 fn masked(datagram: &[u8]) -> Vec<u8> {
     let mut masked = datagram.to_vec();
     keys().mask(&mut masked);
     assert!(datagram.len() <= IV_LEN || masked != datagram, "masked");
     masked
+}
+
+/// `datagram` unmasked by its receiver.
+fn unmasked(datagram: &[u8]) -> Vec<u8> {
+    let mut unmasked = datagram.to_vec();
+    keys().unmask(&mut unmasked);
+    unmasked
 }
 
 /// `length` bytes that are no QUIC header: the first byte has the long
@@ -138,13 +146,49 @@ fn received_at(layer: &Layer, datagram: &[u8], now: u32) -> Vec<u8> {
 // The mask
 // ---------------------------------------------------------------------------
 
+/// The receiver undoes what the sender did, for a long and a short header,
+/// and the sender undoes what the receiver did, for any bytes.
 #[test]
-fn the_mask_is_its_own_inverse_and_keeps_the_tail() {
-    let datagram = noise(1200, 7);
-    let once = masked(&datagram);
-    assert_ne!(once[..1184], datagram[..1184], "the body is masked");
-    assert_eq!(once[1184..], datagram[1184..], "the last 16 bytes stay");
-    assert_eq!(masked(&once), datagram, "twice is the input");
+fn unmasking_a_masked_datagram_gives_it_back_and_keeps_the_tail() {
+    for datagram in [noise(1200, 7), short(&client_cid(), 1200)] {
+        let once = masked(&datagram);
+        assert_ne!(once[..32], datagram[..32], "the head is masked");
+        assert_eq!(once[1184..], datagram[1184..], "the last 16 bytes stay");
+        assert!(unmasked(&once) == datagram, "unmasked is the input");
+    }
+    for seed in 0..=255 {
+        let mut bytes = noise(300, seed);
+        bytes[0] = seed;
+        assert!(masked(&unmasked(&bytes)) == bytes, "{seed}");
+    }
+}
+
+/// The receiver unmasks the head and the rest of a long-header datagram in
+/// two calls, the rest under the counter [`past_head`] gives. That equals the
+/// one call over the whole body that the sender makes, for any IV, including
+/// those whose counter carries out of its low 32 bits and out of all 128.
+#[test]
+fn the_head_and_the_rest_in_two_calls_equal_the_body_in_one() {
+    let keys = keys();
+    let low_word_full = {
+        let mut iv = [7; IV_LEN];
+        iv[12..].fill(0xff);
+        iv
+    };
+    for iv in [[0; IV_LEN], [0xff; IV_LEN], low_word_full, [0x5a; IV_LEN]] {
+        let mut whole = noise(1184, 4);
+        let mut split = whole.clone();
+        keys.xor(&mut whole, iv);
+        let (head, rest) = split.split_at_mut(HEAD_LEN);
+        keys.xor(head, iv);
+        keys.xor(rest, past_head(iv));
+        assert!(whole == split, "{iv:?}");
+    }
+    assert_eq!(past_head([0xff; IV_LEN]), {
+        let mut iv = [0; IV_LEN];
+        iv[15] = 1;
+        iv
+    });
 }
 
 #[test]
@@ -154,6 +198,32 @@ fn sixteen_bytes_or_fewer_are_not_masked() {
         assert_eq!(masked(&datagram), datagram, "{length}");
     }
     assert_ne!(masked(&noise(17, 3)), noise(17, 3), "17 bytes are");
+}
+
+/// After a short header comes only the output of header protection and of the
+/// AEAD, so the mask covers the first 32 bytes of the datagram and no more.
+/// A body shorter than that is masked whole.
+#[test]
+fn a_short_header_is_masked_in_its_first_32_bytes_only() {
+    let datagram = short(&client_cid(), 1200);
+    let once = masked(&datagram);
+    assert_ne!(once[..32], datagram[..32], "the head is masked");
+    assert!(once[32..] == datagram[32..], "the rest is as quinn sent it");
+    let brief = short(&client_cid(), 40);
+    let once = masked(&brief);
+    assert_ne!(once[..24], brief[..24], "a short body is masked whole");
+    assert_eq!(once[24..], brief[24..], "the tail stays");
+}
+
+/// A long header can be followed by further packets with headers of their
+/// own, so the whole body of its datagram is masked.
+#[test]
+fn a_long_header_is_masked_whole() {
+    let datagram = initial(&first_id(NOW, 9), 1200);
+    let once = masked(&datagram);
+    for (index, block) in once[..1184].chunks(16).enumerate() {
+        assert_ne!(block, &datagram[index * 16..][..block.len()], "{index}");
+    }
 }
 
 #[test]
@@ -243,12 +313,12 @@ fn each_datagram_of_a_gro_buffer_is_judged_on_its_own() {
 fn changed_only_what_it_identifies(before: &[u8], after: &[u8]) -> Result<(), TestCaseError> {
     if after != before {
         let own = own();
-        let unmasked = masked(before);
+        let opened = unmasked(before);
         prop_assert!(!plain(&own, before));
-        prop_assert!(plain(&own, &unmasked));
-        if after != unmasked {
-            prop_assert!(first_initial(&own, &unmasked));
-            prop_assert_eq!(after, &blinded(&unmasked)[..]);
+        prop_assert!(plain(&own, &opened));
+        if after != opened {
+            prop_assert!(first_initial(&own, &opened));
+            prop_assert_eq!(after, &blinded(&opened)[..]);
         }
     }
     Ok(())
@@ -565,9 +635,7 @@ async fn answers_to(flight: &[Vec<u8>]) -> Vec<Duration> {
 async fn a_good_first_flight_is_answered_at_once() {
     let flight = first_flight(keys().first_ids()).await;
     assert!(flight.len() >= 2, "{}", flight.len());
-    let mut first = flight[..2].to_vec();
-    keys().mask(&mut first[0]);
-    keys().mask(&mut first[1]);
+    let first = [unmasked(&flight[0]), unmasked(&flight[1])];
     assert_eq!(first[0][5], 16);
     assert_eq!(first[0][6..22], first[1][6..22], "one connection ID");
     let answers = answers_to(&flight[..2]).await;

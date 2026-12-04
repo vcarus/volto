@@ -71,7 +71,7 @@ The TLS layer refuses the same ClientHellos a second time, in case the gate ever
 
 ### Obfuscation
 
-With `obfuscation_key` set, every UDP datagram between `bauta` and the server is masked, so that a pattern matcher on the path cannot recognise the datagrams as QUIC. No QUIC version, packet type or connection ID stays readable. Nothing is added, so a masked datagram has the length of the QUIC datagram it carries. The server tells a masked datagram from a plain one by the datagram itself, so the same port goes on serving every other client as before. A server without the key builds none of this.
+With `obfuscation_key` set, every UDP datagram between `bauta` and the server is masked, so that a pattern matcher on the path cannot recognise the datagrams as QUIC. After a long header the mask covers every byte but the last 16. After a short header it covers the first 32 bytes, which hold the whole header, and the bytes after them are already the output of QUIC's encryption. No QUIC version, packet type or connection ID stays readable, and every byte on the wire is either masked or already ciphertext. Nothing is added, so a masked datagram has the length of the QUIC datagram it carries. The server tells a masked datagram from a plain one by the datagram itself, so the same port goes on serving every other client as before. A server without the key builds none of this.
 
 It is not a security layer. Confidentiality and integrity stay those of QUIC and TLS. Someone who learns the key learns only that the datagrams are QUIC.
 

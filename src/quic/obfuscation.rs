@@ -8,12 +8,25 @@
 //!
 //! # The mask
 //!
-//! The last 16 bytes of a datagram are the IV, and every byte before them is
-//! XORed with an AES-256-CTR keystream under that IV. The last 16 bytes do not
-//! change, so the receiver finds the same IV, and masking a masked datagram
-//! gives the datagram back. Nothing is added or removed: a masked datagram has
-//! the length quinn gave it, so MTU, GSO and GRO work as without the mask. A
-//! datagram of 16 bytes or fewer is not changed.
+//! The last 16 bytes of a datagram are the IV, and the bytes before them, the
+//! body, are XORed with an AES-256-CTR keystream under that IV. When the
+//! datagram's first packet has a long header, the whole body is masked, since
+//! packets coalesced behind it carry headers of their own. When it has a short
+//! header, only the first [`HEAD_LEN`] bytes of the body are masked: they hold
+//! the whole header, and every byte after it is the output of header
+//! protection and of the AEAD (RFC 9001 section 5.4.1: "Header protection is
+//! applied after packet protection is applied"). A short-header packet is the
+//! last of its datagram, so nothing follows it. No QUIC version, packet type or
+//! connection ID stays readable, and every byte on the wire is either masked
+//! or already ciphertext.
+//!
+//! The sender reads the form bit of the first byte before it masks. The
+//! receiver unmasks the first [`HEAD_LEN`] bytes, reads the form bit there,
+//! and unmasks the rest only for a long header, with the keystream continued
+//! where the head ended ([`past_head`]). The last 16 bytes do not change, so
+//! the receiver finds the same IV. Nothing is added or removed: a masked
+//! datagram has the length quinn gave it, so MTU, GSO and GRO work as without
+//! the mask. A datagram of 16 bytes or fewer is not changed.
 //!
 //! An IV must not repeat under one key. Every datagram quinn sends towards a
 //! masked peer ends in the AEAD tag of its last packet, because quinn pads a
@@ -21,7 +34,8 @@
 //! `PacketBuilder::pad_to` and `PacketBuilder::finish`). The one exception is
 //! a Stateless Reset, which ends in a token fixed per connection ID. The
 //! server never sends one (`super::cid`), and [`Keys::client_endpoint_config`]
-//! says how `bauta` sends at most one.
+//! says how `bauta` sends at most one. A Stateless Reset starts as a short
+//! header does, and is masked as one.
 //!
 //! The mask is not a security layer. Confidentiality and integrity stay
 //! QUIC's, and a holder of the key learns only that the datagrams are QUIC.
@@ -34,10 +48,10 @@
 //! admitted, which the next section describes. A received datagram is
 //! plain when its first packet is a version 1 long header, or a short header
 //! addressed to a connection ID the server's own generator made. Otherwise its
-//! first block is unmasked into a copy, and the same two tests are applied to
-//! the copy; if one passes, the datagram is unmasked in place. Anything else
-//! goes up exactly as it arrived, so the gate and quinn treat it as they did
-//! without the key.
+//! first [`HEAD_LEN`] bytes are unmasked into a copy, and the same two tests
+//! are applied to the copy; if one passes, the datagram is unmasked in place,
+//! with no byte passed through AES twice. Anything else goes up exactly as it
+//! arrived, so the gate and quinn treat it as they did without the key.
 //!
 //! A datagram is masked on its way out when its first packet is a version 1
 //! long header or a short header addressed to a connection ID `bauta`'s
@@ -110,9 +124,23 @@ use crate::quicapi::{
 /// The bytes at the end of a datagram that are the IV of its mask.
 const IV_LEN: usize = 16;
 
-/// The bytes of a masked datagram the server unmasks into a copy to judge it:
-/// one AES block, which holds every byte [`header`] reads.
-const HEAD_LEN: usize = 16;
+/// The bytes at the start of a datagram's body that the mask always covers,
+/// and all it covers after a short header: two AES blocks.
+///
+/// A short header is at most 25 bytes. RFC 9000 section 17.3.1 draws it as
+/// "Header Form (1) = 0" and five more bits of the first byte, then
+/// "Destination Connection ID (0..160)" and "Packet Number (8..32)", in bits,
+/// and says "The Packet Number field is 1 to 4 bytes long." That is one byte,
+/// at most 20 and at most 4. RFC 9000 section 12.2: "A packet with a short
+/// header does not include a length, so it can only be the last packet
+/// included in a UDP datagram." The head also holds every byte [`header`]
+/// reads and every byte of a first Initial the server judges
+/// ([`Layer::admit`]).
+const HEAD_LEN: usize = 32;
+
+/// [`HEAD_LEN`] in AES blocks, which is how far the counter has moved when
+/// the head is masked.
+const HEAD_BLOCKS: u128 = 2;
 
 /// The length of every connection ID either end's generator makes.
 const CID_LEN: usize = 8;
@@ -274,11 +302,29 @@ impl Keys {
         config
     }
 
-    /// Masks `datagram` in place, or unmasks it: the operation is its own
-    /// inverse.
+    /// Masks `datagram` in place, as its sender: the whole body after a long
+    /// header, the head of the body after a short one.
     fn mask(&self, datagram: &mut [u8]) {
+        let long = is_long(datagram);
         if let Some((body, iv)) = split(datagram) {
-            self.xor(body, iv);
+            let end = if long {
+                body.len()
+            } else {
+                body.len().min(HEAD_LEN)
+            };
+            self.xor(&mut body[..end], iv);
+        }
+    }
+
+    /// Unmasks `datagram` in place, as its receiver: the head of the body,
+    /// then the rest when the head shows a long header.
+    fn unmask(&self, datagram: &mut [u8]) {
+        if let Some((body, iv)) = split(datagram) {
+            let (head, rest) = body.split_at_mut(body.len().min(HEAD_LEN));
+            self.xor(head, iv);
+            if is_long(head) {
+                self.xor(rest, past_head(iv));
+            }
         }
     }
 
@@ -328,6 +374,29 @@ fn split(datagram: &mut [u8]) -> Option<(&mut [u8], [u8; IV_LEN])> {
         .filter(|&body| body > 0)?;
     let (body, iv) = datagram.split_at_mut(body);
     Some((body, (&*iv).try_into().ok()?))
+}
+
+/// Whether `datagram` starts with a long header.
+fn is_long(datagram: &[u8]) -> bool {
+    datagram
+        .first()
+        .is_some_and(|first| first & LONG_HEADER_FORM != 0)
+}
+
+/// The counter block at which the keystream of `iv` continues after
+/// [`HEAD_LEN`] bytes.
+///
+/// aws-lc's `AES_ctr128_encrypt`, under aws-lc-rs's counter mode, adds one to
+/// the whole 16-byte counter block per block of keystream, read as a
+/// big-endian number and carried across all 16 bytes (`ctr128_inc`, and
+/// `CRYPTO_ctr128_encrypt_ctr32` with `ctr96_inc` for the carry out of the
+/// low 32 bits, in `crypto/fipsmodule/modes/ctr.c`). The keystream after the
+/// head is therefore the keystream of the IV plus [`HEAD_BLOCKS`], modulo
+/// 2^128.
+fn past_head(iv: [u8; IV_LEN]) -> [u8; IV_LEN] {
+    u128::from_be_bytes(iv)
+        .wrapping_add(HEAD_BLOCKS)
+        .to_be_bytes()
 }
 
 /// The kind of a datagram's first packet that the layer reads.
@@ -517,7 +586,7 @@ impl Layer {
     /// Initial needs it when it is `None`.
     fn receive(&self, meta: &RecvMeta, buf: &mut [u8], now: &mut Option<u32>) {
         each_datagram(meta, buf, |datagram| match &self.side {
-            Side::Client => self.keys.mask(datagram),
+            Side::Client => self.keys.unmask(datagram),
             Side::Server { own, tails } => {
                 if let Some(tail) = self.unmask_if_masked(own, datagram)
                     && first_initial(own, datagram)
@@ -541,14 +610,18 @@ impl Layer {
             return None;
         }
         let (body, iv) = split(datagram)?;
-        let mut head = [0; HEAD_LEN];
-        let head = &mut head[..body.len().min(HEAD_LEN)];
-        head.copy_from_slice(&body[..head.len()]);
-        self.keys.xor(head, iv);
-        if !plain(own, head) {
+        let (head, rest) = body.split_at_mut(body.len().min(HEAD_LEN));
+        let mut copy = [0; HEAD_LEN];
+        let copy = &mut copy[..head.len()];
+        copy.copy_from_slice(head);
+        self.keys.xor(copy, iv);
+        if !plain(own, copy) {
             return None;
         }
-        self.keys.xor(body, iv);
+        head.copy_from_slice(copy);
+        if is_long(head) {
+            self.keys.xor(rest, past_head(iv));
+        }
         Some(iv)
     }
 
