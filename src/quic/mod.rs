@@ -3,6 +3,7 @@
 mod cid;
 #[cfg(target_os = "macos")]
 mod nw;
+mod obfuscation;
 mod reload;
 mod roster;
 mod socket;
@@ -207,6 +208,9 @@ pub struct Server {
     /// The ECH keys the server was bound with, for the startup line. A reload
     /// reports its own in the reload line.
     ech: Option<Arc<crate::tls::EchKeySet>>,
+    /// The `[server] obfuscation_key` the socket was built with, for the
+    /// startup line and for the reload, which cannot change it.
+    obfuscation: Option<crate::config::ObfuscationKey>,
 }
 
 impl Server {
@@ -229,6 +233,11 @@ impl Server {
     /// not `[security] expected_sni` is set, because the list is reloadable and
     /// the socket is not: with an empty list every datagram passes through
     /// untouched, and a `SIGHUP` can then turn the gate on without a restart.
+    ///
+    /// With `[server] obfuscation_key`, the layer of `obfuscation` sits
+    /// between the runtime's socket and the gate, and the endpoint's
+    /// connection ID generator is keyed with the value that layer tells the
+    /// server's own connection IDs by. Without the key neither is built.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
         let (quic_config, ech, policy) = server_config(&config)?;
         // The other copy, the one every accept runs a connection on. Taken here
@@ -252,13 +261,24 @@ impl Server {
             .wrap_udp_socket(socket)
             .context("failed to hand the UDP socket to the async runtime")?;
 
+        // The mask sits under the gate, so the gate judges unmasked
+        // datagrams. Without the key there is no layer.
+        let obfuscation = config.server.obfuscation_key.clone();
+        let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation {
+            None => (socket, None),
+            Some(key) => {
+                let (masked, own_cids) = obfuscation::Obfuscated::server(socket, key)?;
+                (Arc::new(masked), Some(own_cids))
+            }
+        };
+
         let expected = Expected::new(policy);
         let socket = Arc::new(Gate::new(socket, expected.clone()));
 
         // quinn's default endpoint configuration, with the one change that
         // the endpoint never sends a Stateless Reset; `cid` says why and how.
         let endpoint = quicapi::Endpoint::new_with_abstract_socket(
-            cid::endpoint_config(),
+            cid::endpoint_config(own_cids),
             Some(quic_config),
             socket,
             runtime,
@@ -282,6 +302,7 @@ impl Server {
             },
             listen: config.server.listen,
             ech,
+            obfuscation,
             live: Arc::new(RwLock::new(live)),
             roster: Roster::new(),
             resolver,
@@ -321,6 +342,7 @@ impl Server {
             swap: self.swap.clone(),
             requested_buffers: self.requested_buffers,
             listen: self.listen,
+            obfuscation: self.obfuscation.clone(),
         }
     }
 
@@ -404,6 +426,8 @@ impl Server {
             ech_public_name = %crate::logfmt::or_dash(self.ech.as_ref().map(|e| e.current().public_name())),
             // Whether the gate drops every handshake without ECH (D115).
             require_ech = config.security.require_ech,
+            // Whether the datagrams of `bauta` are masked (`obfuscation`).
+            obfuscation = self.obfuscation.is_some(),
             "accepting QUIC connections"
         );
 
@@ -782,23 +806,29 @@ impl Server {
 /// `tls`, whose packets `datapath` carries.
 ///
 /// It starts on a [`client_socket`] of `server`'s family, IPv4 for a name, on
-/// no interface. It has no SNI gate, which is the server's. The endpoint
-/// configuration is quinn's default: the reason the server's differs is the
-/// server's (`cid`).
+/// no interface. It has no SNI gate, which is the server's. Without
+/// `obfuscation` the endpoint configuration is quinn's default: the reason the
+/// server's differs is the server's (`cid`). With it, every socket under the
+/// endpoint is masked and the configuration is the one
+/// `obfuscation::Keys::client_endpoint_config` gives.
 pub(crate) fn client_endpoint(
     server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
     datapath: Datapath,
+    obfuscation: Option<&crate::config::ObfuscationKey>,
 ) -> Result<ClientEndpoint> {
     let bound = Binding {
         ipv6: server.is_some_and(|server| server.is_ipv6()),
         interface: None,
     };
-    let runtime = quicapi::default_runtime()
-        .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
-    let socket = client_socket(bound.ipv6, bound.interface)?;
+    let carriage = Carriage::new(obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key))))?;
+    let config = carriage.keys.as_deref().map_or_else(
+        quicapi::EndpointConfig::default,
+        obfuscation::Keys::client_endpoint_config,
+    );
+    let socket = carriage.socket(client_socket(bound.ipv6, bound.interface)?)?;
     let mut endpoint =
-        quicapi::Endpoint::new(quicapi::EndpointConfig::default(), None, socket, runtime)
+        quicapi::Endpoint::new_with_abstract_socket(config, None, socket, carriage.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
     tls.transport_config(Arc::new(transport::client_transport_config()?));
     endpoint.set_default_client_config(tls);
@@ -806,13 +836,59 @@ pub(crate) fn client_endpoint(
         Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
         #[cfg(target_os = "macos")]
         Datapath::NetworkFramework => Carrier::Flows(
-            nw::Flows::new(&endpoint, server)
+            nw::Flows::new(&endpoint, &carriage, server)
                 .context("failed to open the client's first Network.framework flow")?,
         ),
         #[cfg(not(target_os = "macos"))]
         Datapath::NetworkFramework => anyhow::bail!("the Network.framework datapath needs macOS"),
     };
-    Ok(ClientEndpoint { endpoint, carrier })
+    Ok(ClientEndpoint {
+        endpoint,
+        carriage,
+        carrier,
+    })
+}
+
+/// The one place that decides what a socket is wrapped in before it goes
+/// under the client's endpoint: the mask of `obfuscation` when `[server]
+/// obfuscation_key` is set, and nothing otherwise.
+///
+/// Every socket the endpoint takes comes through it: the first one, the new
+/// socket of a retarget ([`rebind_socket`]), each Network.framework flow and
+/// the socket of the fallback (`nw`). Without the key it changes nothing that
+/// quinn would do: `Endpoint::new` and `Endpoint::rebind` are
+/// `runtime.wrap_udp_socket` followed by `new_with_abstract_socket` and
+/// `rebind_abstract` (quinn 0.11.12 `src/endpoint.rs`), and this is the same
+/// runtime the endpoint runs on.
+#[derive(Clone)]
+pub(crate) struct Carriage {
+    runtime: Arc<dyn quicapi::Runtime>,
+    keys: Option<Arc<obfuscation::Keys>>,
+}
+
+impl Carriage {
+    /// On quinn's runtime, masking under `keys` if there are any.
+    fn new(keys: Option<Arc<obfuscation::Keys>>) -> Result<Self> {
+        let runtime = quicapi::default_runtime()
+            .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
+        Ok(Self { runtime, keys })
+    }
+
+    /// `socket`, masked if the client masks.
+    fn wrap(&self, socket: Arc<dyn quicapi::AsyncUdpSocket>) -> Arc<dyn quicapi::AsyncUdpSocket> {
+        match &self.keys {
+            None => socket,
+            Some(keys) => Arc::new(obfuscation::Obfuscated::client(socket, keys.clone())),
+        }
+    }
+
+    /// A std `socket` on the runtime, masked if the client masks.
+    fn socket(
+        &self,
+        socket: std::net::UdpSocket,
+    ) -> std::io::Result<Arc<dyn quicapi::AsyncUdpSocket>> {
+        Ok(self.wrap(self.runtime.wrap_udp_socket(socket)?))
+    }
 }
 
 /// What carries a client endpoint's packets, as `[server] datapath` names it.
@@ -848,6 +924,7 @@ pub(crate) struct Target {
 /// The client's endpoint, and the one owner of what carries its packets.
 pub(crate) struct ClientEndpoint {
     endpoint: quicapi::Endpoint,
+    carriage: Carriage,
     carrier: Carrier,
 }
 
@@ -871,10 +948,15 @@ impl ClientEndpoint {
         match &self.carrier {
             Carrier::Socket(bound) => {
                 let mut bound = bound.lock().unwrap_or_else(PoisonError::into_inner);
-                rebind_socket(&self.endpoint, &mut bound, Binding::of(target))
+                rebind_socket(
+                    &self.endpoint,
+                    &self.carriage,
+                    &mut bound,
+                    Binding::of(target),
+                )
             }
             #[cfg(target_os = "macos")]
-            Carrier::Flows(flows) => flows.retarget(&self.endpoint, target).await,
+            Carrier::Flows(flows) => flows.retarget(&self.endpoint, &self.carriage, target).await,
         }
     }
 
@@ -914,13 +996,18 @@ impl Binding {
     }
 }
 
-/// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, unless
-/// `bound` says its socket is one already.
-fn rebind_socket(endpoint: &quicapi::Endpoint, bound: &mut Binding, wanted: Binding) -> Result<()> {
+/// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, through
+/// `carriage`, unless `bound` says its socket is one already.
+fn rebind_socket(
+    endpoint: &quicapi::Endpoint,
+    carriage: &Carriage,
+    bound: &mut Binding,
+    wanted: Binding,
+) -> Result<()> {
     if *bound != wanted {
-        let socket = client_socket(wanted.ipv6, wanted.interface)?;
+        let socket = carriage.socket(client_socket(wanted.ipv6, wanted.interface)?)?;
         endpoint
-            .rebind(socket)
+            .rebind_abstract(socket)
             .context("failed to move the endpoint to the new socket")?;
         *bound = wanted;
     }

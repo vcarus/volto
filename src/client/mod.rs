@@ -83,7 +83,13 @@ impl Client {
             config::Address::Ip(address) => Some(address),
             config::Address::Name { .. } => None,
         };
-        let endpoint = crate::quic::client_endpoint(server, config.tls, config.datapath)?;
+        let obfuscation = config.obfuscation_key.is_some();
+        let endpoint = crate::quic::client_endpoint(
+            server,
+            config.tls,
+            config.datapath,
+            config.obfuscation_key.as_ref(),
+        )?;
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("failed to bind socks5.listen = {}", config.listen))?;
@@ -96,6 +102,8 @@ impl Client {
             log_id = "rsrl181d",
             version = VERSION,
             listen = %client.local_addr()?,
+            // Whether every datagram to the server is masked.
+            obfuscation,
             "bauta is listening for SOCKS5 clients"
         );
         Ok(client)

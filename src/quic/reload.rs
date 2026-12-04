@@ -145,6 +145,9 @@ pub struct ReloadHandle {
     /// The other two, which are startup-only for the same reason; see
     /// [`RequestedBuffers`].
     pub(super) requested_buffers: RequestedBuffers,
+    /// The `[server] obfuscation_key` the socket was built with, which a
+    /// reload cannot change either.
+    pub(super) obfuscation: Option<crate::config::ObfuscationKey>,
 }
 
 impl ReloadHandle {
@@ -281,6 +284,20 @@ impl ReloadHandle {
                 configured = %config.server.listen,
                 "server.listen changed, but a reload cannot move the listening socket; \
                  the server is still bound where it started. Restart to apply it."
+            );
+        }
+
+        // The same no-op as `listen`: the layer that masks is built with the
+        // socket, and the endpoint's connection ID generator with it. Only
+        // whether a key is set is logged; a key is never written.
+        if config.server.obfuscation_key != self.obfuscation {
+            warn!(
+                log_id = "q3vx8n2d",
+                bound = self.obfuscation.is_some(),
+                configured = config.server.obfuscation_key.is_some(),
+                "server.obfuscation_key changed, but a reload cannot change the key the \
+                 socket was built with; the server keeps the key it started with. Restart \
+                 to apply it."
             );
         }
 

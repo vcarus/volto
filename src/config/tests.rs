@@ -150,6 +150,48 @@ fn debug_output_redacts_passwords() {
     assert!(rendered.contains("user1"), "{rendered}");
 }
 
+/// The base64 of the bytes 0 to 31, a well-formed `obfuscation_key`.
+pub(crate) const OBFUSCATION_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// A well-formed `obfuscation_key` loads as its 32 bytes, and `Debug` shows
+/// none of it.
+#[test]
+fn an_obfuscation_key_loads_and_debug_hides_it() {
+    assert_eq!(parse("").server.obfuscation_key, None);
+    let cfg = parse(&format!("obfuscation_key = \"{OBFUSCATION_KEY}\""));
+    let key = cfg.server.obfuscation_key.as_ref().expect("a key");
+    let expected: Vec<u8> = (0..32).collect();
+    assert_eq!(key.bytes()[..], expected[..]);
+    let rendered = format!("{cfg:?}");
+    assert!(!rendered.contains(OBFUSCATION_KEY), "{rendered}");
+    assert!(
+        rendered.contains("ObfuscationKey(<redacted>)"),
+        "{rendered}"
+    );
+}
+
+/// A value that is not base64 of exactly 32 bytes is refused with an error
+/// that names the key and does not quote the value.
+#[test]
+fn a_malformed_obfuscation_key_is_refused_without_quoting_it() {
+    for value in [
+        "not base64!",
+        // 31 and 33 zero bytes.
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "",
+    ] {
+        let text = with_server(&format!("obfuscation_key = \"{value}\""));
+        let err = toml::from_str::<Config>(&text).expect_err("must be refused");
+        let rendered = format!("{:#}", parse_error(Path::new("c.toml"), &text, &err));
+        assert!(
+            rendered.contains("server.obfuscation_key is not base64 of exactly 32 bytes"),
+            "{rendered}"
+        );
+        assert!(value.is_empty() || !rendered.contains(value), "{rendered}");
+    }
+}
+
 /// A budget that is not a whole number of seconds is a typo, and must fail at
 /// startup rather than silently becoming a default.
 #[test]
@@ -472,8 +514,8 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert_eq!(keylog, log.keylog);
 
     // `listen`, `cert` and `key` are the operator's own and have no default
-    // to be compared against; `alpn` and `shutdown_grace` do, and `ech_key`
-    // and `ech_previous_key` default to none.
+    // to be compared against; `alpn` and `shutdown_grace` do, and `ech_key`,
+    // `ech_previous_key` and `obfuscation_key` default to none.
     let Server {
         listen: _,
         cert: _,
@@ -482,6 +524,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
         shutdown_grace,
         ech_key,
         ech_previous_key,
+        obfuscation_key,
     } = cfg.server.clone();
 
     assert_eq!(alpn, default_alpn());
@@ -495,6 +538,10 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert!(
         ech_previous_key.is_some() && ech_previous_key != ech_key,
         "the example documents server.ech_previous_key with a path of its own"
+    );
+    assert!(
+        obfuscation_key.is_some(),
+        "the example documents server.obfuscation_key with a value"
     );
 }
 

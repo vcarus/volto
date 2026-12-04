@@ -48,7 +48,7 @@ use tracing::{debug, warn};
 use volto_nwflow::{Error, Event, Flow, Handler, Sender};
 
 use self::decide::{Action, Decide, FIRST_FLOW};
-use super::{Binding, Datapath, Target};
+use super::{Binding, Carriage, Datapath, Target};
 use crate::logfmt::or_dash;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{self, AsyncUdpSocket, UdpPoller};
@@ -114,9 +114,12 @@ pub(crate) struct Flows(Mutex<Option<Supervised>>);
 impl Flows {
     /// The datapath of `endpoint`, on a first flow to `server` at once. For a
     /// server named by a host name, `None`, the endpoint stays on its plain
-    /// socket until the first [`Flows::retarget`] names an address.
+    /// socket until the first [`Flows::retarget`] names an address. Every
+    /// flow and the fallback's socket go under the endpoint through
+    /// `carriage`.
     pub(crate) fn new(
         endpoint: &quicapi::Endpoint,
+        carriage: &Carriage,
         server: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let first = server.map(|remote| Target {
@@ -124,7 +127,7 @@ impl Flows {
             interface: None,
         });
         let supervised = first
-            .map(|target| supervise(endpoint, target))
+            .map(|target| supervise(endpoint, carriage, target))
             .transpose()?;
         Ok(Self(Mutex::new(supervised)))
     }
@@ -134,6 +137,7 @@ impl Flows {
     pub(crate) async fn retarget(
         &self,
         endpoint: &quicapi::Endpoint,
+        carriage: &Carriage,
         target: Target,
     ) -> anyhow::Result<()> {
         let targets = {
@@ -141,7 +145,7 @@ impl Flows {
             match &*supervised {
                 Some(supervised) => supervised.targets.clone(),
                 None => {
-                    *supervised = Some(supervise(endpoint, target)?);
+                    *supervised = Some(supervise(endpoint, carriage, target)?);
                     return Ok(());
                 }
             }
@@ -179,9 +183,13 @@ impl Drop for Supervised {
 
 /// Moves `endpoint` to a first flow to `target`, and starts the supervisor
 /// that moves it from then on.
-fn supervise(endpoint: &quicapi::Endpoint, target: Target) -> io::Result<Supervised> {
+fn supervise(
+    endpoint: &quicapi::Endpoint,
+    carriage: &Carriage,
+    target: Target,
+) -> io::Result<Supervised> {
     let (reports, inbox) = mpsc::unbounded_channel();
-    let supervisor = Supervisor::new(endpoint, target, reports)?;
+    let supervisor = Supervisor::new(endpoint, carriage, target, reports)?;
     let (targets, retargets) = mpsc::unbounded_channel();
     let fallen_back = Arc::new(AtomicBool::new(false));
     let task = tokio::spawn(supervisor.run(inbox, retargets, fallen_back.clone()));
@@ -195,6 +203,9 @@ fn supervise(endpoint: &quicapi::Endpoint, target: Target) -> io::Result<Supervi
 /// The task that carries out [`Decide`]'s actions.
 struct Supervisor {
     endpoint: quicapi::Endpoint,
+    /// What every flow and the fallback's socket go under the endpoint
+    /// through.
+    carriage: Carriage,
     /// Where the current flow and every candidate go.
     target: Target,
     reports: Reports,
@@ -206,11 +217,17 @@ struct Supervisor {
 impl Supervisor {
     /// Moves `endpoint` to a first flow to `target`, whose socket reports to
     /// `reports`.
-    fn new(endpoint: &quicapi::Endpoint, target: Target, reports: Reports) -> io::Result<Self> {
+    fn new(
+        endpoint: &quicapi::Endpoint,
+        carriage: &Carriage,
+        target: Target,
+        reports: Reports,
+    ) -> io::Result<Self> {
         let first = NwSocket::open(target, FIRST_FLOW, reports.clone())?;
-        endpoint.rebind_abstract(first.clone())?;
+        endpoint.rebind_abstract(carriage.wrap(first.clone()))?;
         Ok(Self {
             endpoint: endpoint.clone(),
+            carriage: carriage.clone(),
             target,
             reports,
             current: first,
@@ -246,12 +263,16 @@ impl Supervisor {
         }
         fallen_back.store(true, Ordering::Relaxed);
         let Self {
-            endpoint, target, ..
+            endpoint,
+            carriage,
+            target,
+            ..
         } = self;
         let mut bound = Binding::of(target);
         while let Some((target, answer)) = retargets.recv().await {
             let _ = answer.send(super::rebind_socket(
                 &endpoint,
+                &carriage,
                 &mut bound,
                 Binding::of(target),
             ));
@@ -272,7 +293,8 @@ impl Supervisor {
                 or_dash(target.interface)
             )
         })?;
-        self.endpoint.rebind_abstract(next.clone())?;
+        self.endpoint
+            .rebind_abstract(self.carriage.wrap(next.clone()))?;
         debug!(
             flow = id,
             remote = %target.remote,
@@ -331,7 +353,10 @@ impl Supervisor {
                     |path: &Option<volto_nwflow::Path>| path.as_ref().and_then(|path| path.local);
                 // An `NwSocket` always has a local address, the one thing
                 // `rebind_abstract` can fail on.
-                if let Err(error) = self.endpoint.rebind_abstract(next.clone()) {
+                if let Err(error) = self
+                    .endpoint
+                    .rebind_abstract(self.carriage.wrap(next.clone()))
+                {
                     debug!(flow = id, %error, "the endpoint could not move to the new flow");
                     return false;
                 }
@@ -370,7 +395,8 @@ impl Supervisor {
     fn fall_back(&self) -> anyhow::Result<SocketAddr> {
         let bound = Binding::of(self.target);
         let socket = super::client_socket(bound.ipv6, bound.interface)?;
-        self.endpoint.rebind(socket)?;
+        self.endpoint
+            .rebind_abstract(self.carriage.socket(socket)?)?;
         Ok(self.endpoint.local_addr()?)
     }
 }

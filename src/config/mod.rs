@@ -622,6 +622,62 @@ pub struct Server {
     /// [`crate::tls::EchKeySet`].
     #[serde(default)]
     pub ech_previous_key: Option<PathBuf>,
+    /// The key that masks every datagram between `bauta` and this server, or
+    /// none. Read at startup only; see [`ObfuscationKey`].
+    #[serde(default)]
+    pub obfuscation_key: Option<ObfuscationKey>,
+}
+
+/// `[server] obfuscation_key`: 32 bytes, written in the file as base64, which
+/// the server and `bauta` share.
+///
+/// With it, the datagrams between the two ends are masked so that a pattern
+/// matcher on the path cannot recognise them as QUIC (`crate::quic::obfuscation`).
+/// Both configuration files take it under the same name.
+///
+/// The bytes are cleared when the value is dropped. `Debug` prints none of
+/// them, and a value that is not one is refused with an error that names the
+/// key and does not quote the value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ObfuscationKey(zeroize::Zeroizing<[u8; OBFUSCATION_KEY_LEN]>);
+
+/// The length of [`ObfuscationKey`] in bytes.
+pub const OBFUSCATION_KEY_LEN: usize = 32;
+
+impl ObfuscationKey {
+    /// The key's bytes.
+    pub(crate) fn bytes(&self) -> &[u8; OBFUSCATION_KEY_LEN] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ObfuscationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ObfuscationKey(<redacted>)")
+    }
+}
+
+impl<'de> Deserialize<'de> for ObfuscationKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use zeroize::Zeroize as _;
+
+        let mut text = String::deserialize(deserializer)?;
+        let decoded = crate::auth::decode_base64(text.as_bytes());
+        text.zeroize();
+        // The message has no quote character in it, because `parse_error`
+        // redacts every quoted segment of a parser message.
+        let refused = || {
+            serde::de::Error::custom(format!(
+                "server.obfuscation_key is not base64 of exactly {OBFUSCATION_KEY_LEN} bytes"
+            ))
+        };
+        let decoded = decoded
+            .filter(|bytes| bytes.len() == OBFUSCATION_KEY_LEN)
+            .ok_or_else(refused)?;
+        let mut key = zeroize::Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
+        key.copy_from_slice(&decoded);
+        Ok(Self(key))
+    }
 }
 
 /// `[log]`: logging settings.

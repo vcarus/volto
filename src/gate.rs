@@ -225,9 +225,10 @@ mod seam;
 #[doc(hidden)]
 pub use hold::Dropped;
 use hold::{Arrival, Memory};
+pub(crate) use initial::{DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1};
 use initial::{
-    DCID_LENGTH_OFFSET, INITIAL_PACKET_TYPE, InitialHeader, LONG_HEADER_FORM, LONG_PACKET_TYPE,
-    QUIC_V1, Refused, Stream, coalesced_frames, crypto_frames, decrypt,
+    INITIAL_PACKET_TYPE, InitialHeader, LONG_PACKET_TYPE, Refused, Stream, coalesced_frames,
+    crypto_frames, decrypt,
 };
 #[doc(hidden)]
 pub use seam::{
@@ -1070,8 +1071,10 @@ pub enum Refusal {
 /// Exactly how quinn's own receive loop walks a GRO run: `len` bytes of buffer
 /// holding datagrams `stride` bytes apart, the last one possibly shorter. A
 /// datagram the gate holds or refuses is blinded where it lies rather than cut
-/// out, so the strides stay as they were; see the module documentation.
-fn each_datagram(meta: &RecvMeta, buf: &mut [u8], screen: impl FnMut(&mut [u8])) {
+/// out, so the strides stay as they were; see the module documentation. The
+/// obfuscation layer under the gate walks a buffer the same way
+/// (`crate::quic::obfuscation`).
+pub(crate) fn each_datagram(meta: &RecvMeta, buf: &mut [u8], screen: impl FnMut(&mut [u8])) {
     // `len` is at most the buffer's length, so the slice is in range, and a
     // zero stride, which `chunks_mut` would panic on, is read as one.
     let len = meta.len.min(buf.len());

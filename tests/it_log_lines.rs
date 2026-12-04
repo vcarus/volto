@@ -372,6 +372,17 @@ const ACCOUNTED: &[Accounted] = &[
                  with; a reload starts with SIGHUP.",
     },
     Accounted {
+        id: "q3vx8n2d",
+        file: "quic/reload.rs",
+        message: "server.obfuscation_key changed, but a reload cannot change the key the \
+                  socket was built with; the server keeps the key it started with. Restart \
+                  to apply it.",
+        bound: Bound::Lifecycle,
+        reason: "At most one per reload, and only when the operator's own file sets, \
+                 removes or replaces the key the server started with; a reload starts \
+                 with SIGHUP.",
+    },
+    Accounted {
         id: "om0np2q6",
         file: "quic/reload.rs",
         message: "a startup-only socket buffer changed, but a reload cannot resize the \

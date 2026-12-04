@@ -45,12 +45,12 @@ pub use quinn::{
     ReadToEndError, SendDatagramError, StoppedError, TransportErrorCode, WriteError,
 };
 
-// The endpoint, the handshake it accepts, and the configuration `crate::quic`
-// builds for both.
+// The endpoint, the handshake it accepts, the configuration `crate::quic`
+// builds for both, and the runtime that turns a socket into the endpoint's.
 #[doc(no_inline)]
 pub use quinn::{
-    Connecting, Endpoint, EndpointConfig, IdleTimeout, Incoming, MtuDiscoveryConfig, ServerConfig,
-    TransportConfig, default_runtime,
+    Connecting, Endpoint, EndpointConfig, IdleTimeout, Incoming, MtuDiscoveryConfig, Runtime,
+    ServerConfig, TransportConfig, default_runtime,
 };
 
 // The client side of an endpoint: the configuration `crate::tls::client_config`

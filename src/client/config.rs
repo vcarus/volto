@@ -11,6 +11,7 @@
 //! certificate_sha256 = "AB:CD:..."
 //! ech_config = "AEX+DQBB..."   # optional
 //! datapath = "socket"          # optional; "network-framework" on macOS
+//! obfuscation_key = "AAEC..."  # optional; the server's key
 //!
 //! [auth]
 //! username = "user1"
@@ -37,6 +38,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
+use crate::config::ObfuscationKey;
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
 use crate::quicapi;
@@ -78,6 +80,9 @@ struct Server {
     /// What carries the packets to the server.
     #[serde(default)]
     datapath: Datapath,
+    /// The key the server's `[server] obfuscation_key` also holds, or none.
+    #[serde(default)]
+    obfuscation_key: Option<ObfuscationKey>,
 }
 
 /// `[auth]`: the HTTP Basic credentials every CONNECT carries.
@@ -174,6 +179,8 @@ pub struct Config {
     pub(crate) tls: quicapi::ClientConfig,
     /// What carries the packets to the server.
     pub(crate) datapath: Datapath,
+    /// The key that masks every datagram to and from the server, or none.
+    pub(crate) obfuscation_key: Option<ObfuscationKey>,
     /// The fields every CONNECT carries: `proxy-authorization` with the
     /// credentials.
     pub(crate) credentials: Fields,
@@ -260,6 +267,7 @@ impl Config {
             sni: server.sni,
             tls,
             datapath: server.datapath,
+            obfuscation_key: server.obfuscation_key,
             credentials,
             listen,
             log_level: file.log.level,
@@ -400,6 +408,7 @@ mod tests {
             Some(&b"Basic dXNlcjE6czNjcmV0"[..])
         );
         assert!(config.warnings.is_empty());
+        assert!(config.obfuscation_key.is_none());
     }
 
     #[test]
@@ -590,6 +599,18 @@ mod tests {
     fn a_log_level_the_server_refuses_is_refused() {
         let text = file("", "").replace("\"debug\"", "\"warning\"");
         assert!(refusal(&text).contains("log.level"));
+    }
+
+    #[test]
+    fn an_obfuscation_key_loads_and_a_malformed_one_is_refused_unquoted() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let config = parse(&file(&format!("obfuscation_key = \"{key}\""), "")).expect("valid");
+        assert_eq!(config.obfuscation_key.expect("a key").bytes()[31], 31);
+        for value in ["not base64!", &key[4..]] {
+            let error = refusal(&file(&format!("obfuscation_key = \"{value}\""), ""));
+            assert!(error.contains("obfuscation_key is not base64"), "{error}");
+            assert!(!error.contains(value), "{error}");
+        }
     }
 
     #[test]

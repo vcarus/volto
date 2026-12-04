@@ -38,6 +38,7 @@ users = [{ username = "user1", password = "…" }]
 | `shutdown_grace` | seconds | `5` | How long established tunnels may finish after SIGTERM. Range 0..3600, where `0` closes every tunnel at once. [Graceful shutdown](deployment.md#graceful-shutdown) gives why the default is short, how long the whole exit can take and the `TimeoutStopSec` that needs |
 | `ech_key` | path | none | ECH key file written by `volto ech-keygen`. Without it the server is plain TLS 1.3; with it the server also accepts Encrypted Client Hello, and drops a handshake whose ECH extension no configured key opens without any reply. See [Encrypted Client Hello](#encrypted-client-hello) |
 | `ech_previous_key` | path | none | The previous ECH key file during a key rotation, in the format `ech_key` takes. A handshake under this key is still accepted, and its ECHConfigList is not sent to anyone. Needs `ech_key` and a config_id other than that key's, and is refused otherwise, at startup, by `--check-config` and on reload. Reloadable. See [Rotating the key](#rotating-the-key) |
+| `obfuscation_key` | string | none | A key shared with `bauta`: base64 of exactly 32 bytes. With it, every datagram between `bauta` and the server is masked so that a pattern matcher on the path cannot recognise it as QUIC. Other clients on the same port are served as before. A value that is not base64 of 32 bytes is refused at startup, by `--check-config` and on reload, and the error does not quote it. Read at startup only: a reload that finds it changed, set or removed keeps the key the server started with and logs that a restart is needed |
 
 ### Encrypted Client Hello
 
@@ -381,6 +382,7 @@ which is what `script/deploy.sh` does on your behalf, but only for a release tha
 | `[security].require_ech` | v1.6.0 |
 | `[server].ech_previous_key` | v1.7.0 |
 | `[limits].answer_before_connect` | v1.9.0 |
+| `[server].obfuscation_key` | v2.1.0 |
 
 Everything else has been there since v0.1.0. `mtu_upper_bound` is the one that matters in practice, because the shipped example sets it and every install made by `install-selfsigned.sh` is derived from that example, so a host first installed at v0.4.5 or later carries it whether or not anyone chose it.
 

@@ -13,10 +13,10 @@ use crate::tls::ClientInitialKeys;
 use crate::varint::peek_varint;
 
 /// The QUIC version this server speaks, as it appears in a long header.
-pub(super) const QUIC_V1: u32 = 0x0000_0001;
+pub(crate) const QUIC_V1: u32 = 0x0000_0001;
 
 /// Header Form bit: set on a long header, clear on a short one (RFC 9000 §17).
-pub(super) const LONG_HEADER_FORM: u8 = 0x80;
+pub(crate) const LONG_HEADER_FORM: u8 = 0x80;
 
 /// Long Packet Type bits of the first byte (RFC 9000 §17.2).
 pub(super) const LONG_PACKET_TYPE: u8 = 0x30;
@@ -27,7 +27,7 @@ pub(super) const INITIAL_PACKET_TYPE: u8 = 0x00;
 /// Offset of the Destination Connection ID Length field in a long header.
 ///
 /// One byte of flags plus four of version (RFC 9000 §17.2).
-pub(super) const DCID_LENGTH_OFFSET: usize = 5;
+pub(crate) const DCID_LENGTH_OFFSET: usize = 5;
 
 /// The QUIC frame types an Initial packet may carry (RFC 9000 §17.2.2).
 const FRAME_PADDING: u64 = 0x00;

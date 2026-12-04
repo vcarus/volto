@@ -620,6 +620,7 @@ mod plain_retarget {
         let endpoint = ClientEndpoint {
             endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
                 .expect("an endpoint"),
+            carriage: Carriage::new(None).expect("a runtime"),
             carrier: Carrier::Socket(std::sync::Mutex::new(Binding {
                 ipv6: false,
                 interface: None,
