@@ -44,6 +44,23 @@ pub const DATAPATHS: &[&str] = if cfg!(target_os = "macos") {
     &["socket"]
 };
 
+/// An `obfuscation_key`: base64 of the bytes 0 to 31.
+pub const OBFUSCATION_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// Another `obfuscation_key`: base64 of the bytes 32 to 63.
+pub const OTHER_OBFUSCATION_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+
+/// The `[server]` line that sets `key` as `obfuscation_key`, in a server's
+/// file or in `bauta`'s.
+pub fn obfuscation(key: &str) -> String {
+    format!("obfuscation_key = \"{key}\"\n")
+}
+
+/// `text`, a `bauta` configuration, with `key` as its `obfuscation_key`.
+pub fn with_obfuscation(text: &str, key: &str) -> String {
+    text.replacen("[server]\n", &format!("[server]\n{}", obfuscation(key)), 1)
+}
+
 /// The SHA-256 fingerprint of `ca` in lowercase hex, without colons.
 fn fingerprint(ca: &CertificateDer<'_>) -> String {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, ca.as_ref())

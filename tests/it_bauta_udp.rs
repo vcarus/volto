@@ -12,11 +12,15 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::bauta::{Bauta, DATAPATHS, start_bauta, start_bauta_at, start_bauta_on};
+use common::bauta::{
+    Bauta, DATAPATHS, OBFUSCATION_KEY, config_text_on, obfuscation, start_bauta, start_bauta_at,
+    start_bauta_on, start_bauta_with, with_obfuscation,
+};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, SharedBuffer, TIMEOUT, TestServer, field_text, numeric_field, spawn_echo_target,
-    spawn_tagged_udp_target, spawn_udp_echo_target, spawn_udp_target,
+    ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, field_text, numeric_field,
+    open_udp_session, spawn_echo_target, spawn_tagged_udp_target, spawn_udp_echo_target,
+    spawn_udp_target, udp_round_trip,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -126,6 +130,42 @@ async fn one_datagram_goes_out_and_back() {
         assert_eq!(
             receive(&socket).await,
             (target, b"ping".to_vec()),
+            "{datapath}"
+        );
+    }
+}
+
+/// A server with an `obfuscation_key` and a `bauta` with the same key carry a
+/// UDP association on each datapath, while a plain client on the same port
+/// carries a UDP session at the same time.
+#[tokio::test]
+async fn a_masked_bauta_and_a_plain_client_carry_udp_on_one_port() {
+    let server =
+        TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await;
+    let target = spawn_udp_echo_target().await;
+    let mut plain = H3Client::connect(&server).await;
+    let (quarter_stream_id, _session) = open_udp_session(&mut plain, &server, target).await;
+    for datapath in DATAPATHS {
+        let text = config_text_on(
+            server.addr,
+            &server.ca,
+            "unused",
+            "127.0.0.1:0",
+            Some(datapath),
+        );
+        let bauta = start_bauta_with(
+            TempDir::new("bauta-masked-udp"),
+            &with_obfuscation(&text, OBFUSCATION_KEY),
+        )
+        .await;
+        let (_control, relay) = associate(&bauta).await;
+        let socket = client_socket().await;
+        send(&socket, relay, target, b"masked").await;
+        let plain_answer = udp_round_trip(&plain, quarter_stream_id, b"plain").await;
+        assert_eq!(&plain_answer[..], b"plain");
+        assert_eq!(
+            receive(&socket).await,
+            (target, b"masked".to_vec()),
             "{datapath}"
         );
     }

@@ -14,12 +14,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use common::bauta::{
-    DATAPATHS, config_text, start_bauta, start_bauta_at, start_bauta_on, write_config,
+    DATAPATHS, OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, config_text, config_text_on, obfuscation,
+    start_bauta, start_bauta_at, start_bauta_on, start_bauta_with, with_obfuscation, write_config,
 };
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
-    spawn_echo_target,
+    ALLOW_PRIVATE, H3Client, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
+    echoes, open_tcp_tunnel, spawn_echo_target,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -113,6 +114,65 @@ async fn a_tunnel_carries_bytes_both_ways_and_ends_cleanly() {
         assert_eq!(echo(&mut socket, b"again").await, b"again");
         finish(&mut socket).await;
     }
+}
+
+/// A server with an `obfuscation_key` and a `bauta` with the same key carry a
+/// tunnel on each datapath, while a plain client on the same port carries one
+/// at the same time.
+#[tokio::test]
+async fn a_masked_bauta_and_a_plain_client_share_the_port() {
+    let server =
+        TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await;
+    let target = spawn_echo_target().await;
+    let mut plain = H3Client::connect(&server).await;
+    let mut plain_tunnel = open_tcp_tunnel(&mut plain, &target.to_string()).await;
+    for datapath in DATAPATHS {
+        let text = config_text_on(
+            server.addr,
+            &server.ca,
+            "unused",
+            "127.0.0.1:0",
+            Some(datapath),
+        );
+        let text = with_obfuscation(&text, OBFUSCATION_KEY);
+        let bauta = start_bauta_with(TempDir::new("bauta-masked"), &text).await;
+        let (mut socket, reply) = connect_to(bauta.addr, target).await;
+        assert_eq!(reply, SUCCEEDED, "{datapath}");
+        echoes(&mut plain_tunnel, b"plain, beside the masked").await;
+        assert_eq!(echo(&mut socket, b"masked").await, b"masked", "{datapath}");
+        echoes(&mut plain_tunnel, b"plain, after the masked").await;
+        finish(&mut socket).await;
+    }
+}
+
+/// A `bauta` whose key the server does not share gets no connection: one
+/// with another key, and one with a key in front of a server without one.
+/// A `bauta` without a key is served by a server with one.
+#[tokio::test]
+async fn only_matching_keys_connect_and_no_key_is_served_as_before() {
+    let masked =
+        TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await;
+    let plain = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let start = async |server: &TestServer, key: Option<&str>| {
+        let text = config_text(server.addr, &server.ca, "unused", "127.0.0.1:0");
+        let text = key.map_or(text.clone(), |key| with_obfuscation(&text, key));
+        start_bauta_with(TempDir::new("bauta-keys"), &text).await
+    };
+
+    let unkeyed = start(&masked, None).await;
+    let (mut socket, reply) = connect_to(unkeyed.addr, target).await;
+    assert_eq!(reply, SUCCEEDED, "no key in front of a server with one");
+    assert_eq!(echo(&mut socket, b"plain").await, b"plain");
+
+    let other = start(&masked, Some(OTHER_OBFUSCATION_KEY)).await;
+    let keyed = start(&plain, Some(OBFUSCATION_KEY)).await;
+    let ((_, other), (_, keyed)) = tokio::join!(
+        connect_to(other.addr, target),
+        connect_to(keyed.addr, target)
+    );
+    assert_ne!(other, SUCCEEDED, "another key");
+    assert_ne!(keyed, SUCCEEDED, "a key in front of a server without one");
 }
 
 /// With a connection open, the SOCKS5 answer does not wait for the server.

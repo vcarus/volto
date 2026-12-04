@@ -1211,3 +1211,40 @@ async fn a_rewritten_config_keeps_the_log_keys_the_server_started_with() {
         "the rewritten config dropped the [log] keys; it was:\n{text}"
     );
 }
+
+/// `[server] obfuscation_key` is a startup key: a reload that sets, removes
+/// or replaces it is accepted, keeps the key the socket was built with, and
+/// says so without writing either key. A reload that keeps it says nothing.
+#[tokio::test]
+async fn a_reload_cannot_change_the_obfuscation_key() {
+    use common::bauta::{OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, obfuscation};
+
+    let server =
+        TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await;
+    let warning = "server.obfuscation_key changed, but a reload cannot change the key";
+
+    for (extra, warned, configured) in [
+        (obfuscation(OBFUSCATION_KEY), false, true),
+        (obfuscation(OTHER_OBFUSCATION_KEY), true, true),
+        (String::new(), true, false),
+    ] {
+        server.rewrite_config(&format!("{extra}{ALLOW_PRIVATE}"));
+        let (reloaded, logs) = reload_capturing_logs(&server);
+        reloaded.expect("a startup-only key is not a reason to refuse a whole reload");
+        let line = logs.lines().find(|line| line.contains(warning));
+        assert_eq!(line.is_some(), warned, "{extra}: {logs}");
+        if let Some(line) = line {
+            assert!(line.contains("WARN"), "{line}");
+            assert!(line.contains("bound=true"), "{line}");
+            assert!(line.contains(&format!("configured={configured}")), "{line}");
+        }
+        assert!(!logs.contains(OBFUSCATION_KEY), "{logs}");
+        assert!(!logs.contains(OTHER_OBFUSCATION_KEY), "{logs}");
+
+        // A plain client is served as before.
+        let mut client = H3Client::connect(&server).await;
+        let target = spawn_echo_target().await;
+        let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+        echoes(&mut stream, b"after the reload").await;
+    }
+}
