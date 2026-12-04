@@ -1,0 +1,348 @@
+//! One UDP flow over Apple's Network.framework, behind a safe interface.
+//!
+//! The flow is a connected `nw_connection` to one address. Every callback of
+//! [`Handler`] runs on the flow's private serial dispatch queue, one at a time.
+//! The C side is `shim.c`; this file holds the FFI and the ownership around it.
+//! The handler lives as long as the shim, which frees itself once the
+//! framework holds no block that can run on the flow's queue.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::ffi::{CStr, CString, c_int, c_void};
+use std::fmt;
+use std::io;
+use std::marker::PhantomData;
+use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU32;
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+mod ffi {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+
+    /// The shim's flow, opaque here.
+    #[repr(C)]
+    pub struct Shim {
+        _opaque: [u8; 0],
+    }
+
+    pub const READY: c_int = 1;
+    pub const WAITING: c_int = 2;
+    pub const FAILED: c_int = 3;
+    pub const VIABLE: c_int = 4;
+    pub const NOT_VIABLE: c_int = 5;
+    pub const RECV_ERROR: c_int = 6;
+    pub const BETTER_PATH: c_int = 7;
+    pub const NO_BETTER_PATH: c_int = 8;
+
+    /// `struct nwshim_path`. Both strings are NUL-terminated by the shim.
+    #[repr(C)]
+    pub struct Path {
+        pub interface: [u8; 32],
+        pub local_ip: [u8; 64],
+        pub local_port: u16,
+        pub max_datagram: u32,
+    }
+
+    /// `struct nwshim_callbacks`.
+    #[repr(C)]
+    pub struct Callbacks {
+        pub ctx: *mut c_void,
+        pub recv: extern "C" fn(*mut c_void, *const u8, usize),
+        pub recv_end: extern "C" fn(*mut c_void),
+        pub event: extern "C" fn(*mut c_void, c_int, c_int, c_int, *const Path) -> c_int,
+        pub drain: extern "C" fn(*mut c_void, *mut Shim),
+        pub sent: extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int,
+        pub release: extern "C" fn(*mut c_void),
+    }
+
+    unsafe extern "C" {
+        pub fn nwshim_open(
+            remote_ip: *const c_char,
+            remote_port: u16,
+            interface: c_uint,
+            recv_outstanding: c_uint,
+            cb: *const Callbacks,
+        ) -> *mut Shim;
+        pub fn nwshim_drain_soon(s: *mut Shim);
+        pub fn nwshim_send(s: *mut Shim, buf: *const u8, len: usize);
+        pub fn nwshim_close(s: *mut Shim);
+    }
+}
+
+/// An error the framework reported: its `nw_error_domain_t` and code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub domain: i32,
+    pub code: i32,
+}
+
+/// `nw_error_domain_posix`.
+const POSIX: i32 = 1;
+
+impl Error {
+    /// The POSIX error number, when the error is one.
+    #[must_use]
+    pub fn posix(self) -> Option<i32> {
+        (self.domain == POSIX).then_some(self.code)
+    }
+
+    /// `None` for the shim's "no error" of domain 0 and code 0.
+    fn from_raw(domain: c_int, code: c_int) -> Option<Self> {
+        (domain != 0 || code != 0).then_some(Self { domain, code })
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let domain = match self.domain {
+            POSIX => "POSIX",
+            2 => "DNS",
+            3 => "TLS",
+            _ => "unknown domain",
+        };
+        write!(f, "{domain} error {}", self.code)
+    }
+}
+
+/// The path a ready flow runs on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Path {
+    /// The name of the path's first interface, empty when it names none.
+    pub interface: String,
+    /// The flow's local endpoint, `None` when the path reports none.
+    pub local: Option<SocketAddr>,
+    /// The largest datagram the path takes.
+    pub max_datagram: usize,
+}
+
+/// What the framework reports about the flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Ready(Path),
+    Waiting(Option<Error>),
+    /// The flow failed. No event follows, and no receive is posted again.
+    Failed(Option<Error>),
+    Viable(bool),
+    /// Whether the framework sees a better path than the flow's.
+    BetterPath(bool),
+    /// A receive failed. The shim posts it again only after a datagram
+    /// arrives, so receives that fail in a row stop after the number kept
+    /// posted.
+    ReceiveError(Option<Error>),
+}
+
+/// The callbacks of one flow. Each runs on the flow's queue, so none may
+/// block, and a panic in one aborts the process.
+pub trait Handler: Send + Sync + 'static {
+    /// One datagram. The slice is the framework's buffer and lives only for
+    /// the call.
+    fn received(&self, datagram: &[u8]);
+    /// After the run of [`Handler::received`] calls the queue had ready.
+    fn received_all(&self);
+    /// Returns whether to ask for a [`Handler::drain`].
+    fn event(&self, event: Event) -> bool;
+    /// Asked for by [`Flow::drain_soon`]: send what is queued through `out`.
+    /// Everything sent in one call goes in one `nw_connection_batch`.
+    fn drain(&self, out: &mut Sender<'_>);
+    /// The `count` datagrams of one drain have completed, with the error of
+    /// the last one. Returns whether to ask for another drain.
+    fn sent(&self, count: usize, error: Option<Error>) -> bool;
+}
+
+/// One open flow. Dropping it cancels the flow and does not wait, so it may
+/// happen inside a callback. No callback starts once the flow's queue sees the
+/// drop; one already running on that queue may still call the handler, which
+/// lives until the shim releases it.
+pub struct Flow<H: Handler> {
+    raw: NonNull<ffi::Shim>,
+    _handler: PhantomData<Arc<H>>,
+}
+
+// SAFETY: the shim's entry point that `Flow` calls from `&self`
+// (`nwshim_drain_soon`) is safe from any thread, and `nwshim_close` runs
+// once, from `drop`, on any thread.
+unsafe impl<H: Handler> Send for Flow<H> {}
+// SAFETY: as for `Send`.
+unsafe impl<H: Handler> Sync for Flow<H> {}
+
+impl<H: Handler> Flow<H> {
+    /// Opens a flow to `remote` with `receives` receives kept posted. The
+    /// state arrives later, as events.
+    ///
+    /// With `interface`, the flow is held to that interface's type (Wi-Fi,
+    /// wired, cellular or loopback): the framework has no public call that
+    /// requires one interface by its index without a path update first.
+    ///
+    /// # Errors
+    ///
+    /// When `receives` is 0, `interface` does not exist or has no such type,
+    /// the framework refuses the endpoint or the connection, or memory runs
+    /// out.
+    pub fn open(
+        remote: SocketAddr,
+        interface: Option<NonZeroU32>,
+        receives: u32,
+        handler: Arc<H>,
+    ) -> io::Result<Self> {
+        let ip = CString::new(remote.ip().to_string()).map_err(io::Error::other)?;
+        let handler = Arc::into_raw(handler);
+        let callbacks = ffi::Callbacks {
+            ctx: handler.cast_mut().cast(),
+            recv: recv::<H>,
+            recv_end: recv_end::<H>,
+            event: event::<H>,
+            drain: drain::<H>,
+            sent: sent::<H>,
+            release: release::<H>,
+        };
+        // SAFETY: `ip` is NUL-terminated and `callbacks` lives through the
+        // call, which copies it. The shim gives `ctx` back through `release`
+        // once, after its last callback, and the trampolines take it as
+        // `*const H`.
+        let raw = unsafe {
+            ffi::nwshim_open(
+                ip.as_ptr(),
+                remote.port(),
+                interface.map_or(0, NonZeroU32::get),
+                receives,
+                &raw const callbacks,
+            )
+        };
+        let Some(raw) = NonNull::new(raw) else {
+            let error = io::Error::last_os_error();
+            // SAFETY: a shim that returns NULL keeps no `ctx` and makes no
+            // callback, so this is the one owner of the `Arc` made above.
+            drop(unsafe { Arc::from_raw(handler) });
+            return Err(error);
+        };
+        Ok(Self {
+            raw,
+            _handler: PhantomData,
+        })
+    }
+
+    /// Asks for one [`Handler::drain`] on the flow's queue, and returns at
+    /// once.
+    pub fn drain_soon(&self) {
+        // SAFETY: `raw` is open until `drop`.
+        unsafe { ffi::nwshim_drain_soon(self.raw.as_ptr()) }
+    }
+}
+
+impl<H: Handler> Drop for Flow<H> {
+    fn drop(&mut self) {
+        // SAFETY: `raw` is open, and this is the one close; `raw` is not
+        // used after it.
+        unsafe { ffi::nwshim_close(self.raw.as_ptr()) }
+    }
+}
+
+/// Sends datagrams inside one [`Handler::drain`].
+pub struct Sender<'a> {
+    raw: NonNull<ffi::Shim>,
+    _drain: PhantomData<&'a mut ffi::Shim>,
+}
+
+impl Sender<'_> {
+    /// Sends one datagram. The bytes are copied before this returns.
+    pub fn send(&mut self, datagram: &[u8]) {
+        // SAFETY: a `Sender` exists only inside the shim's drain callback,
+        // where `nwshim_send` is allowed, and the slice is valid for the call.
+        unsafe { ffi::nwshim_send(self.raw.as_ptr(), datagram.as_ptr(), datagram.len()) }
+    }
+}
+
+/// The handler behind a callback's `ctx`.
+///
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and the shim has
+/// not yet called `release`.
+unsafe fn handler<'a, H: Handler>(ctx: *mut c_void) -> &'a H {
+    // SAFETY: by the contract, `ctx` came from `Arc::into_raw` and the `Arc`
+    // is alive.
+    unsafe { &*ctx.cast_const().cast::<H>() }
+}
+
+extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: usize) {
+    // SAFETY: the shim passes its `ctx` before `release`, and `data` points at
+    // `len` bytes that live for the call.
+    let (handler, datagram) = unsafe { (handler::<H>(ctx), std::slice::from_raw_parts(data, len)) };
+    handler.received(datagram);
+}
+
+extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
+    // SAFETY: the shim passes its `ctx` before `release`.
+    unsafe { handler::<H>(ctx) }.received_all();
+}
+
+extern "C" fn event<H: Handler>(
+    ctx: *mut c_void,
+    event: c_int,
+    domain: c_int,
+    code: c_int,
+    path: *const ffi::Path,
+) -> c_int {
+    let error = Error::from_raw(domain, code);
+    let event = match event {
+        // SAFETY: the shim passes a valid path with every ready event, and
+        // it lives for the call.
+        ffi::READY => Event::Ready(path_from(unsafe { &*path })),
+        ffi::WAITING => Event::Waiting(error),
+        ffi::FAILED => Event::Failed(error),
+        ffi::VIABLE => Event::Viable(true),
+        ffi::NOT_VIABLE => Event::Viable(false),
+        ffi::RECV_ERROR => Event::ReceiveError(error),
+        ffi::BETTER_PATH => Event::BetterPath(true),
+        ffi::NO_BETTER_PATH => Event::BetterPath(false),
+        _ => return 0,
+    };
+    // SAFETY: the shim passes its `ctx` before `release`.
+    c_int::from(unsafe { handler::<H>(ctx) }.event(event))
+}
+
+extern "C" fn drain<H: Handler>(ctx: *mut c_void, s: *mut ffi::Shim) {
+    let Some(raw) = NonNull::new(s) else { return };
+    let mut out = Sender {
+        raw,
+        _drain: PhantomData,
+    };
+    // SAFETY: the shim passes its `ctx` before `release`.
+    unsafe { handler::<H>(ctx) }.drain(&mut out);
+}
+
+extern "C" fn sent<H: Handler>(
+    ctx: *mut c_void,
+    count: usize,
+    domain: c_int,
+    code: c_int,
+) -> c_int {
+    // SAFETY: the shim passes its `ctx` before `release`.
+    c_int::from(unsafe { handler::<H>(ctx) }.sent(count, Error::from_raw(domain, code)))
+}
+
+extern "C" fn release<H: Handler>(ctx: *mut c_void) {
+    // SAFETY: the shim calls this once, after its last callback, with the
+    // `ctx` that `Flow::open` made from `Arc::into_raw`.
+    drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
+}
+
+fn path_from(raw: &ffi::Path) -> Path {
+    let text = |bytes: &[u8]| {
+        CStr::from_bytes_until_nul(bytes)
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let local = text(&raw.local_ip)
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, raw.local_port));
+    Path {
+        interface: text(&raw.interface),
+        local,
+        max_datagram: usize::try_from(raw.max_datagram).unwrap_or(usize::MAX),
+    }
+}

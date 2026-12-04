@@ -1,0 +1,12 @@
+[package]
+name = "volto-nwflow"
+version = "0.0.0"
+edition = "2024"
+description = "One UDP flow over Apple's Network.framework, for volto's client on macOS"
+license = "MIT"
+publish = false
+
+# `cc` compiles `shim.c`. It is already in the root's graph through aws-lc-sys,
+# so the lock gains an edge and no crate.
+[build-dependencies]
+cc = "1"
