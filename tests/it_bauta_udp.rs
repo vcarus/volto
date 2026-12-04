@@ -16,7 +16,7 @@ use common::bauta::{
     Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, obfuscation, start_bauta,
     start_bauta_at, start_bauta_on, start_bauta_with, with_obfuscation,
 };
-use common::forwarder::{Forwarder, Loss};
+use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, echoes, field_text,
@@ -197,6 +197,66 @@ async fn echo_through(tunnel: &mut TcpStream, payload: &[u8]) {
         .expect("the echo must arrive")
         .expect("read the echo");
     assert!(back == payload, "the echo is the payload");
+}
+
+/// A pattern matcher on the path between a masked `bauta` and the server
+/// cannot recognise the datagrams as QUIC, while they carry a TCP tunnel and
+/// a UDP association.
+///
+/// No datagram starts with a version 1 long header, and no datagram has the
+/// version 1 at bytes 1 to 4 whatever its first byte.
+///
+/// The first byte, over at least 2000 datagrams, takes more than 192 values,
+/// and has its top bit set in at least a quarter of them. The mask makes the
+/// byte uniform. The chance that 2000 uniform bytes miss 64 values or more is
+/// below C(256, 64) * (3/4)^2000, which is under 2^-600, and the chance that
+/// fewer than a quarter have the top bit is below e^-250 (Hoeffding), so
+/// neither bound fails by chance. Unmasked, the top bit is the long header
+/// bit, which only the few packets of a handshake have.
+#[tokio::test]
+async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic() {
+    let server = masked_server().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let bauta = masked_bauta_via(&server, &forwarder).await;
+
+    let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
+    echo_through(&mut tunnel, &vec![0x5a; 2 * 1024 * 1024]).await;
+    let target = spawn_udp_echo_target().await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    for round in 0..64_u8 {
+        send(&socket, relay, target, &[round; 200]).await;
+        assert_eq!(receive(&socket).await, (target, vec![round; 200]));
+    }
+
+    let recorded = forwarder.recorded();
+    assert!(recorded.len() >= 2000, "{} datagrams", recorded.len());
+    for (direction, datagram) in &recorded {
+        let version_1 = datagram.get(1..5) == Some(&[0, 0, 0, 1][..]);
+        let long = datagram.first().is_some_and(|first| first & 0x80 != 0);
+        assert!(
+            !(long && version_1),
+            "a version 1 long header {direction:?}"
+        );
+        assert!(!version_1, "version 1 at bytes 1 to 4 {direction:?}");
+    }
+    let first_bytes: HashSet<u8> = recorded
+        .iter()
+        .filter_map(|(_, datagram)| datagram.first().copied())
+        .collect();
+    assert!(first_bytes.len() > 192, "{} values", first_bytes.len());
+    let top_bit = recorded
+        .iter()
+        .filter(|(_, datagram)| datagram.first().is_some_and(|first| first & 0x80 != 0))
+        .count();
+    assert!(
+        top_bit * 4 >= recorded.len(),
+        "{top_bit} of {}",
+        recorded.len()
+    );
+    for direction in [Direction::ToServer, Direction::ToClient] {
+        assert!(recorded.iter().any(|(each, _)| *each == direction));
+    }
 }
 
 /// Sends `flight` to `server` from a new socket, asserts that nothing comes
