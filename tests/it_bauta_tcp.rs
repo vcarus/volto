@@ -175,6 +175,125 @@ async fn an_unreachable_server_is_a_socks5_failure() {
     assert_ne!(reply, SUCCEEDED);
 }
 
+/// A stand-in for `surge-cli` in `dir` that runs `body`, after it has written
+/// its arguments to the file `asked` beside it. Returns its path.
+#[cfg(target_os = "macos")]
+fn surge_cli(dir: &TempDir, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let path = dir.path().join("surge-cli");
+    let script = format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/asked\"\n{body}\n");
+    std::fs::write(&path, script).expect("write the script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("make the script executable");
+    path
+}
+
+/// The configuration of a `bauta` in front of `server` that names it
+/// `example.com` and asks the program at `cli` about it.
+#[cfg(target_os = "macos")]
+fn named_config(server: &TestServer, cli: &Path) -> String {
+    let text = config_text(server.addr, &server.ca, "unused", "127.0.0.1:0");
+    let address = server.addr.to_string();
+    let name = format!("example.com:{}", server.addr.port());
+    format!(
+        "{}[surge]\ncli = \"{}\"\n",
+        text.replace(&address, &name),
+        cli.display()
+    )
+}
+
+/// With a host name as the server's address, the client asks Surge's program
+/// for the name's address and for the primary interface, binds to that
+/// interface, and its line says what it used.
+///
+/// The script answers `127.0.0.1` and `lo0`. The name is `example.com`, which
+/// is not where the test server is, so a tunnel works only if the client used
+/// the answer.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_host_name_is_reached_at_the_address_surge_gives() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let dir = TempDir::new("bauta-name");
+    let cli = surge_cli(
+        &dir,
+        r#"case "$*" in
+  "dns lookup example.com") printf 'Domain: example.com\nA: 127.0.0.1\nAAAA: (none)\n' ;;
+  "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n  Primary IPv6 interface: lo0\n' ;;
+  *) echo "Error: not a question this script answers" >&2; exit 1 ;;
+esac"#,
+    );
+    let text = named_config(&server, &cli);
+    let asked = dir.path().join("asked");
+    let mark = log.mark();
+    let bauta = common::bauta::start_bauta_with(dir, &text).await;
+
+    let (mut socket, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut socket, b"named").await, b"named");
+    finish(&mut socket).await;
+
+    assert_eq!(
+        std::fs::read_to_string(&asked).expect("the script was run"),
+        "dns lookup example.com\ndump summary\n"
+    );
+    log.wait_for_line(
+        mark,
+        &[
+            "connected to the server",
+            &format!("server=example.com:{}", server.addr.port()),
+            "address=127.0.0.1 ",
+            "interface=lo0 ",
+        ],
+    )
+    .await;
+}
+
+/// A program that fails, or that is not there, fails the attempt, and the
+/// client's line gives the reason.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_failing_surge_is_the_reason_the_client_gives() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+
+    let dir = TempDir::new("bauta-name-fails");
+    let cli = surge_cli(&dir, "echo 'Error: Surge is not running here' >&2; exit 1");
+    let text = named_config(&server, &cli);
+    let mark = log.mark();
+    let bauta = common::bauta::start_bauta_with(dir, &text).await;
+    let (_socket, reply) = connect_to(bauta.addr, target).await;
+    assert_ne!(reply, SUCCEEDED);
+    log.wait_for_line(
+        mark,
+        &[
+            "cannot connect to the server",
+            &format!("{} dns lookup example.com` failed", cli.display()),
+            "Error: Surge is not running here",
+        ],
+    )
+    .await;
+
+    let dir = TempDir::new("bauta-name-missing");
+    let cli = dir.path().join("no-such-program");
+    let text = named_config(&server, &cli);
+    let mark = log.mark();
+    let bauta = common::bauta::start_bauta_with(dir, &text).await;
+    let (_socket, reply) = connect_to(bauta.addr, target).await;
+    assert_ne!(reply, SUCCEEDED);
+    log.wait_for_line(
+        mark,
+        &[
+            "cannot connect to the server",
+            &format!("cannot run surge.cli = {}", cli.display()),
+        ],
+    )
+    .await;
+}
+
 /// A server restarted between two requests is reached on a new connection.
 #[tokio::test]
 async fn a_restarted_server_is_reached_on_a_new_connection() {

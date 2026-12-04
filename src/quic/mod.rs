@@ -7,6 +7,7 @@ mod socket;
 mod transport;
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -773,26 +774,15 @@ impl Server {
     }
 }
 
-/// A QUIC client endpoint for a server at `server`, with the client's
-/// transport parameters and `tls`.
+/// A QUIC client endpoint on `socket`, with the client's transport
+/// parameters and `tls`.
 ///
-/// The socket is bound to the wildcard address of `server`'s family and asks
-/// for the buffer sizes the server's socket asks for (D56). It has no SNI gate,
-/// which is the server's. The endpoint configuration is quinn's default: the
-/// reason the server's differs is the server's (`cid`).
+/// It has no SNI gate, which is the server's. The endpoint configuration is
+/// quinn's default: the reason the server's differs is the server's (`cid`).
 pub(crate) fn client_endpoint(
-    server: SocketAddr,
+    socket: std::net::UdpSocket,
     mut tls: quicapi::ClientConfig,
 ) -> Result<quicapi::Endpoint> {
-    let wildcard: std::net::IpAddr = if server.is_ipv4() {
-        std::net::Ipv4Addr::UNSPECIFIED.into()
-    } else {
-        std::net::Ipv6Addr::UNSPECIFIED.into()
-    };
-    let socket = std::net::UdpSocket::bind((wildcard, 0))
-        .context("failed to bind the client's UDP socket")?;
-    SocketBuffers::request(&socket, &crate::config::Limits::default());
-
     let runtime = quicapi::default_runtime()
         .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
     let mut endpoint =
@@ -801,6 +791,62 @@ pub(crate) fn client_endpoint(
     tls.transport_config(Arc::new(transport::client_transport_config()?));
     endpoint.set_default_client_config(tls);
     Ok(endpoint)
+}
+
+/// A UDP socket for the client, on the wildcard address of IPv6 or of IPv4,
+/// asking for the buffer sizes the server's socket asks for (D56).
+///
+/// With `interface`, the socket sends and receives through that interface
+/// alone (`IP_BOUND_IF` or `IPV6_BOUND_IF` on macOS), whatever the routing
+/// table says. An IPv6 socket takes IPv6 only.
+pub(crate) fn client_socket(
+    ipv6: bool,
+    interface: Option<NonZeroU32>,
+) -> Result<std::net::UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+
+    let (domain, wildcard) = if ipv6 {
+        (Domain::IPV6, std::net::Ipv6Addr::UNSPECIFIED.into())
+    } else {
+        (Domain::IPV4, std::net::Ipv4Addr::UNSPECIFIED.into())
+    };
+    let socket =
+        Socket::new(domain, Type::DGRAM, None).context("failed to open the client's UDP socket")?;
+    if ipv6 {
+        socket
+            .set_only_v6(true)
+            .context("failed to make the client's UDP socket IPv6 only")?;
+    }
+    if interface.is_some() {
+        if ipv6 {
+            socket.bind_device_by_index_v6(interface)
+        } else {
+            socket.bind_device_by_index_v4(interface)
+        }
+        .context("failed to bind the client's UDP socket to its interface")?;
+    }
+    socket
+        .bind(&SocketAddr::new(wildcard, 0).into())
+        .context("failed to bind the client's UDP socket")?;
+    let socket = std::net::UdpSocket::from(socket);
+    SocketBuffers::request(&socket, &crate::config::Limits::default());
+    Ok(socket)
+}
+
+/// The index of the network interface called `name`.
+#[cfg(target_os = "macos")]
+pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
+    nix::net::if_::if_nametoindex(name)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .with_context(|| format!("this host has no network interface called {name}"))
+}
+
+/// Never called: only macOS accepts a server address that is a host name,
+/// which is what an interface is looked up for.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
+    anyhow::bail!("looking up the network interface {name} needs macOS")
 }
 
 /// Completes one connection's QUIC handshake within `deadline`, and says so

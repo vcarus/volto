@@ -12,8 +12,13 @@
 //! tunnels hold it, and the last one to end closes it. Without that, a
 //! connection with no tunnel would stay open on its keep-alive, and a server
 //! that waits for its clients to close would never finish its drain.
+//!
+//! When the server's address is a host name, each attempt first asks Surge for
+//! the name's address and the interface to send through, and moves the
+//! endpoint to a socket bound to that interface unless it is on one already.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,11 +27,15 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{error, info};
 
+use super::config::Address;
+use super::surge;
 use crate::h3api::{self, ClientConnection, Code};
+use crate::logfmt::or_dash;
 use crate::quicapi;
 use crate::tls::HandshakeData;
 
-/// How long the QUIC and HTTP/3 handshakes may take together.
+/// How long an attempt may take: the questions to Surge for a name, and the
+/// QUIC and HTTP/3 handshakes.
 ///
 /// A request that finds no connection waits this long at most before its
 /// SOCKS5 client is told the server cannot be reached.
@@ -42,7 +51,7 @@ const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
 /// The connection to the server.
 pub(super) struct Link {
     endpoint: quicapi::Endpoint,
-    server: SocketAddr,
+    server: Address,
     sni: String,
     /// The server's authority as a UDP proxy, which every CONNECT-UDP request
     /// names: the SNI and the server's port.
@@ -69,15 +78,25 @@ struct State {
     /// The reason of the last failure that was logged. A failure with the same
     /// reason is not logged again until an attempt succeeds.
     logged: Option<String>,
+    /// What the endpoint's socket is bound to, once an attempt for a name has
+    /// bound it.
+    socket: Option<Binding>,
+}
+
+/// The family and the interface of a socket bound to an interface.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    ipv6: bool,
+    interface: NonZeroU32,
 }
 
 impl Link {
     /// A link to `server` over `endpoint`, sending `sni`.
-    pub(super) fn new(endpoint: quicapi::Endpoint, server: SocketAddr, sni: String) -> Self {
+    pub(super) fn new(endpoint: quicapi::Endpoint, server: Address, sni: String) -> Self {
         Self {
             endpoint,
-            server,
             proxy: format!("{sni}:{}", server.port()),
+            server,
             sni,
             state: Arc::default(),
             udp_flows: Arc::new(Semaphore::new(super::MAX_UDP_FLOWS)),
@@ -111,12 +130,13 @@ impl Link {
             return None;
         }
 
-        match self.open().await {
+        match self.open(&mut state.socket).await {
             Ok(connection) => {
                 self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
                 *state = State {
                     current: Some(connection.clone()),
+                    socket: state.socket,
                     ..State::default()
                 };
                 Some(connection)
@@ -171,11 +191,25 @@ impl Link {
         });
     }
 
-    /// Runs the QUIC and the HTTP/3 handshakes, within [`HANDSHAKE_TIMEOUT`].
-    async fn open(&self) -> Result<ClientConnection> {
-        let started = Instant::now();
-        let (connection, handshake) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let quic = self.endpoint.connect(self.server, &self.sni)?.await?;
+    /// Runs one attempt within [`HANDSHAKE_TIMEOUT`]. For a name it asks
+    /// Surge where the server is and moves the endpoint to a socket on that
+    /// interface; then it runs the QUIC and the HTTP/3 handshakes.
+    async fn open(&self, socket: &mut Option<Binding>) -> Result<ClientConnection> {
+        let (connection, handshake, route, took) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let (remote, route) = match &self.server {
+                Address::Ip(address) => (*address, None),
+                Address::Name { name, port, cli } => {
+                    let route = surge::route(cli, name).await?;
+                    let wanted = Binding {
+                        ipv6: route.address.is_ipv6(),
+                        interface: crate::quic::interface_index(&route.interface)?,
+                    };
+                    rebind(&self.endpoint, socket, wanted)?;
+                    (SocketAddr::new(route.address, *port), Some(route))
+                }
+            };
+            let started = Instant::now();
+            let quic = self.endpoint.connect(remote, &self.sni)?.await?;
             let handshake = quic
                 .handshake_data()
                 .and_then(|data| data.downcast::<HandshakeData>().ok());
@@ -186,17 +220,19 @@ impl Link {
                 Arc::default(),
             )
             .await?;
-            anyhow::Ok((connection, handshake))
+            anyhow::Ok((connection, handshake, route, started.elapsed()))
         })
         .await
-        .context("the handshake did not finish in time")??;
+        .context("the attempt did not finish in time")??;
 
         info!(
             log_id = "rz70dow1",
             server = %self.server,
-            handshake_ms = started.elapsed().as_millis(),
+            address = %or_dash(route.as_ref().map(|route| route.address)),
+            interface = %or_dash(route.as_ref().map(|route| &route.interface)),
+            handshake_ms = took.as_millis(),
             ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
-            group = %crate::logfmt::or_dash(handshake.and_then(|data| data.group)),
+            group = %or_dash(handshake.and_then(|data| data.group)),
             "connected to the server"
         );
         Ok(connection)
@@ -218,5 +254,96 @@ impl Link {
             self.endpoint.wait_idle(),
         )
         .await;
+    }
+}
+
+/// Moves `endpoint` to a new socket of `wanted`'s family, bound to `wanted`'s
+/// interface, unless `bound` says its socket is one already.
+///
+/// quinn moves the endpoint's open connections to the new socket with it.
+fn rebind(
+    endpoint: &quicapi::Endpoint,
+    bound: &mut Option<Binding>,
+    wanted: Binding,
+) -> Result<()> {
+    if *bound != Some(wanted) {
+        let socket = crate::quic::client_socket(wanted.ipv6, Some(wanted.interface))?;
+        endpoint
+            .rebind(socket)
+            .context("failed to move the endpoint to the new socket")?;
+        *bound = Some(wanted);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    fn index(name: &str) -> NonZeroU32 {
+        crate::quic::interface_index(name).expect("an interface")
+    }
+
+    /// An interface of this host other than `lo0`. Binding a socket to it
+    /// needs no address on it, and the test sends nothing.
+    fn another_interface() -> NonZeroU32 {
+        let lo0 = index("lo0").get();
+        nix::net::if_::if_nameindex()
+            .expect("the list of interfaces")
+            .iter()
+            .map(|interface| interface.index())
+            .find(|&index| index != lo0)
+            .and_then(NonZeroU32::new)
+            .expect("a second interface")
+    }
+
+    /// A new socket has a new local address: a new port, or the other family
+    /// for a change of family. So a local address that stays the same is a
+    /// socket that stayed.
+    #[tokio::test]
+    async fn the_socket_is_replaced_when_the_family_or_the_interface_changes() {
+        let tls = crate::tls::client_config(crate::tls::ClientSettings::new([0; 32]))
+            .expect("a TLS configuration");
+        let socket = crate::quic::client_socket(false, None).expect("a socket");
+        let endpoint = crate::quic::client_endpoint(socket, tls).expect("an endpoint");
+        let (lo0, other) = (index("lo0"), another_interface());
+        let mut bound = None;
+        let mut before = endpoint.local_addr().expect("the local address");
+        for (ipv6, interface, replaced) in [
+            (false, lo0, true),
+            (false, lo0, false),
+            (true, lo0, true),
+            (true, lo0, false),
+            (true, other, true),
+            (false, other, true),
+            (false, lo0, true),
+        ] {
+            let wanted = Binding { ipv6, interface };
+            rebind(&endpoint, &mut bound, wanted).expect("the rebind");
+            let after = endpoint.local_addr().expect("the local address");
+            assert_eq!(after.is_ipv6(), ipv6, "{after}");
+            assert_eq!(after != before, replaced, "{before} then {after}");
+            assert!(bound == Some(wanted));
+            before = after;
+        }
+    }
+
+    /// The socket a rebind uses is bound to its interface, and one of IPv6
+    /// takes IPv6 only.
+    #[test]
+    fn the_new_socket_is_bound_to_its_interface() {
+        let lo0 = index("lo0");
+        let v4 = crate::quic::client_socket(false, Some(lo0)).expect("a socket");
+        let v4 = socket2::SockRef::from(&v4);
+        assert_eq!(v4.device_index_v4().expect("IP_BOUND_IF"), Some(lo0));
+
+        let v6 = crate::quic::client_socket(true, Some(lo0)).expect("a socket");
+        let v6 = socket2::SockRef::from(&v6);
+        assert_eq!(v6.device_index_v6().expect("IPV6_BOUND_IF"), Some(lo0));
+        assert!(v6.only_v6().expect("IPV6_V6ONLY"));
+
+        let unbound = crate::quic::client_socket(false, None).expect("a socket");
+        let unbound = socket2::SockRef::from(&unbound);
+        assert_eq!(unbound.device_index_v4().expect("IP_BOUND_IF"), None);
     }
 }

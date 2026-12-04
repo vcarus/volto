@@ -7,6 +7,7 @@
 //! * `socks5`: the SOCKS5 wire format.
 //! * `handshake`: one SOCKS5 connection, up to its command.
 //! * `link`: the QUIC connection to the server, and its replacement.
+//! * `surge`: what the client asks Surge when the server's address is a name.
 //! * `tcp`: one tunnel.
 //! * `udp`: one UDP association.
 
@@ -14,6 +15,7 @@ pub mod config;
 mod handshake;
 mod link;
 mod socks5;
+mod surge;
 mod tcp;
 mod udp;
 
@@ -69,7 +71,11 @@ impl Client {
         for warning in &config.warnings {
             warn!(log_id = "9yb31u25", "{warning}");
         }
-        let endpoint = crate::quic::client_endpoint(config.server, config.tls)?;
+        // A name starts on IPv4, with no interface; each attempt for a name
+        // moves the endpoint to the socket Surge's answer needs.
+        let ipv6 = matches!(config.server, config::Address::Ip(SocketAddr::V6(_)));
+        let socket = crate::quic::client_socket(ipv6, None)?;
+        let endpoint = crate::quic::client_endpoint(socket, config.tls)?;
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("failed to bind socks5.listen = {}", config.listen))?;

@@ -1,12 +1,12 @@
 //! The configuration file of `bauta`.
 //!
-//! The file is TOML in four tables, and every table refuses a key it does not
-//! know, as the server's file does. `[log]` may be left out; the other three
-//! are required.
+//! The file is TOML in five tables, and every table refuses a key it does not
+//! know, as the server's file does. `[surge]` and `[log]` may be left out; the
+//! other three are required.
 //!
 //! ```toml
 //! [server]
-//! address = "192.0.2.1:443"
+//! address = "192.0.2.1:443"   # or "proxy.example.com:443"
 //! sni = "proxy.example.com"
 //! certificate_sha256 = "AB:CD:..."
 //! ech_config = "AEX+DQBB..."   # optional
@@ -18,6 +18,9 @@
 //! [socks5]
 //! listen = "127.0.0.1:1080"
 //!
+//! [surge]                      # read only when the address is a host name
+//! cli = "/Applications/Surge.app/Contents/Applications/surge-cli"
+//!
 //! [log]
 //! level = "info"
 //! ```
@@ -26,8 +29,9 @@
 //! cannot work is refused by `--check-config` and not by the first
 //! connection.
 
+use std::fmt;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -39,6 +43,9 @@ use crate::tls::ClientSettings;
 /// The log filter when `[log] level` is absent, as on the server.
 const DEFAULT_LOG_LEVEL: &str = "info";
 
+/// Where Surge installs its command line program.
+const DEFAULT_SURGE_CLI: &str = "/Applications/Surge.app/Contents/Applications/surge-cli";
+
 /// The file as written.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +54,8 @@ struct File {
     auth: Auth,
     socks5: Socks5,
     #[serde(default)]
+    surge: Surge,
+    #[serde(default)]
     log: Log,
 }
 
@@ -54,9 +63,8 @@ struct File {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Server {
-    /// An IP address and a port. A host name is refused: behind Surge's
-    /// `external` policy it would be resolved through Surge itself.
-    address: SocketAddr,
+    /// An IP address and a port, or a host name and a port.
+    address: String,
     /// The name sent as SNI.
     sni: String,
     /// The SHA-256 fingerprint of the server's certificate, as `openssl x509
@@ -82,6 +90,23 @@ struct Socks5 {
     listen: SocketAddr,
 }
 
+/// `[surge]`: how `bauta` asks Surge about a server address that is a host
+/// name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Surge {
+    /// The path of Surge's command line program.
+    cli: PathBuf,
+}
+
+impl Default for Surge {
+    fn default() -> Self {
+        Self {
+            cli: DEFAULT_SURGE_CLI.into(),
+        }
+    }
+}
+
 /// `[log]`: the log filter.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,12 +122,46 @@ impl Default for Log {
     }
 }
 
+/// The server's address, as `server.address` gives it.
+pub(crate) enum Address {
+    /// An IP address and a port, used as they are.
+    Ip(SocketAddr),
+    /// A host name and a port. Every connection attempt asks Surge, through
+    /// the program at `cli`, for the name's address and for the interface to
+    /// send through.
+    Name {
+        name: String,
+        port: u16,
+        cli: PathBuf,
+    },
+}
+
+impl Address {
+    /// The port of the server.
+    pub(crate) fn port(&self) -> u16 {
+        match self {
+            Self::Ip(address) => address.port(),
+            Self::Name { port, .. } => *port,
+        }
+    }
+}
+
+/// As the file wrote it.
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(address) => address.fmt(f),
+            Self::Name { name, port, .. } => write!(f, "{name}:{port}"),
+        }
+    }
+}
+
 /// A loaded and checked configuration.
 ///
 /// Not `Debug`: the credentials hold the password.
 pub struct Config {
     /// The server's address.
-    pub(crate) server: SocketAddr,
+    pub(crate) server: Address,
     /// The name the client sends as SNI.
     pub(crate) sni: String,
     /// The client's TLS: the certificate pin, ALPN `h3`, and ECH when the file
@@ -150,6 +209,7 @@ impl Config {
             toml::from_str(text).map_err(|error| crate::config::parse_error(path, text, &error))?;
 
         let server = file.server;
+        let address = parse_address(&server.address, file.surge)?;
         ensure!(
             crate::names::host_name(&server.sni).is_some(),
             "server.sni = {:?} is not a DNS host name",
@@ -183,7 +243,7 @@ impl Config {
         crate::config::validate_log_level(&file.log.level)?;
 
         Ok(Self {
-            server: server.address,
+            server: address,
             sni: server.sni,
             tls,
             credentials,
@@ -192,6 +252,34 @@ impl Config {
             warnings: Vec::new(),
         })
     }
+}
+
+/// `server.address` as an IP address and a port, or as a host name and a
+/// port. A host name takes the program of `surge` with it.
+fn parse_address(text: &str, surge: Surge) -> Result<Address> {
+    if let Ok(address) = text.parse() {
+        return Ok(Address::Ip(address));
+    }
+    let (name, port) = text
+        .rsplit_once(':')
+        .and_then(|(name, port)| Some((name, port.parse().ok()?)))
+        .with_context(|| {
+            format!("server.address = {text:?} is neither an IP address and a port nor a host name and a port")
+        })?;
+    ensure!(
+        crate::names::host_name(name).is_some(),
+        "server.address = {text:?} does not start with a DNS host name"
+    );
+    ensure!(
+        cfg!(target_os = "macos"),
+        "server.address = {text:?} is a host name, which needs macOS: bauta asks Surge for the \
+         name's address, and Surge runs on macOS. Give an IP address here"
+    );
+    Ok(Address::Name {
+        name: name.to_owned(),
+        port,
+        cli: surge.cli,
+    })
 }
 
 /// The 32 bytes of a fingerprint written as 64 hexadecimal digits, in either
@@ -283,7 +371,9 @@ mod tests {
     fn every_key_reaches_the_configuration() {
         let ech = format!("ech_config = \"{}\"", ech_config());
         let config = parse(&file(&ech, "")).expect("a valid file");
-        assert_eq!(config.server, "192.0.2.1:443".parse().expect("an address"));
+        assert!(
+            matches!(config.server, Address::Ip(address) if address.to_string() == "192.0.2.1:443")
+        );
         assert_eq!(config.sni, "proxy.example.com");
         assert_eq!(config.listen, "127.0.0.1:1080".parse().expect("an address"));
         assert_eq!(config.log_level, "debug");
@@ -314,10 +404,74 @@ mod tests {
         assert!(refusal(&file("", "[extra]\n")).contains("unknown field"));
     }
 
+    /// `file` with `server.address` set to `address`, and `extra` appended.
+    fn file_at(address: &str, extra: &str) -> String {
+        file("", extra).replace("192.0.2.1:443", address)
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
-    fn a_host_name_is_not_a_server_address() {
-        let text = file("", "").replace("192.0.2.1:443", "proxy.example.com:443");
-        assert!(refusal(&text).contains("line 2"), "{}", refusal(&text));
+    fn a_host_name_is_a_server_address() {
+        let config = parse(&file_at("proxy.example.com:8443", "")).expect("a valid file");
+        let Address::Name { name, port, cli } = &config.server else {
+            panic!("a name is read as a name");
+        };
+        assert_eq!(name, "proxy.example.com");
+        assert_eq!(*port, 8443);
+        assert_eq!(cli, Path::new(DEFAULT_SURGE_CLI));
+        assert_eq!(config.server.to_string(), "proxy.example.com:8443");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_host_name_is_refused_away_from_macos() {
+        let error = refusal(&file_at("proxy.example.com:8443", ""));
+        assert!(error.contains("needs macOS"), "{error}");
+    }
+
+    #[test]
+    fn an_address_that_is_neither_an_ip_nor_a_name_is_refused() {
+        for address in ["proxy.example.com", "proxy.example.com:https", "192.0.2.1"] {
+            let error = refusal(&file_at(address, ""));
+            assert!(
+                error.contains("neither an IP address and a port nor a host name and a port"),
+                "{address}: {error}"
+            );
+        }
+        for address in [
+            ":443",
+            "not a name:443",
+            "-proxy.example.com:443",
+            "proxy..example.com:443",
+        ] {
+            let error = refusal(&file_at(address, ""));
+            assert!(
+                error.contains("not start with a DNS host name"),
+                "{address}: {error}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_surge_table_names_the_program() {
+        let text = file_at(
+            "proxy.example.com:443",
+            "[surge]\ncli = \"/opt/surge-cli\"\n",
+        );
+        let config = parse(&text).expect("a valid file");
+        let Address::Name { cli, .. } = &config.server else {
+            panic!("a name is read as a name");
+        };
+        assert_eq!(cli, Path::new("/opt/surge-cli"));
+    }
+
+    #[test]
+    fn the_surge_table_is_held_to_its_keys() {
+        let error = refusal(&file("", "[surge]\ntypo = 1\n"));
+        assert!(error.contains("unknown field"), "{error}");
+        let error = refusal(&file("", "[surge]\n"));
+        assert!(error.contains("missing field"), "{error}");
     }
 
     #[test]

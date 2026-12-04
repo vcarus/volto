@@ -118,6 +118,8 @@ tokio = { version = "1.50", features = [
     "signal",
     "time",
     "sync",
+    # `bauta` runs `surge-cli` for a server address that is a host name.
+    "process",
 ] }
 
 bytes = "1"
@@ -176,7 +178,9 @@ rustix = { version = "1", default-features = false, features = [
 # setter is a `&self` method: reaching it would mean constructing a
 # `UdpSocketState` -- a whole batch of setsockopts -- purely to call the same
 # one-line `socket2::SockRef` wrapper quinn repeats when it wraps the socket.
-socket2 = "0.6"
+# `all` adds `bind_device_by_index_v4` and `_v6`, with which `bauta` binds its
+# socket to the interface Surge names (`IP_BOUND_IF` on macOS).
+socket2 = { version = "0.6", features = ["all"] }
 
 # `getaddrinfo` with an address family hint, which `std` cannot pass. With
 # `ip_family_preference` at `ipv4` or `ipv6`, `src/net.rs` asks for the
@@ -204,6 +208,15 @@ dns-lookup = "4.0.2"
 # adds CPU cost, and CPU cost is the reason this dependency exists.
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+
+# `if_nametoindex`, for the interface `bauta` binds its socket to when the
+# server address is a host name. `IP_BOUND_IF` takes an index and Surge names
+# the interface. rustix's `name_to_index` is Linux only, socket2 has no lookup,
+# and `src/` writes no `unsafe` outside the TLS provider (`lib.rs`). macOS only,
+# because only there is a name accepted, so no Linux build compiles it. It adds
+# `nix` and `memoffset` to the lock file; its other dependencies are there.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["net"] }
 
 # The volto half of the QPACK/Huffman differential oracle: a filter that turns
 # bytes into this server's verdict about them, so that `tests/interop/difforacle`

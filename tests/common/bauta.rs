@@ -79,8 +79,17 @@ pub async fn start_bauta(server: &TestServer, password: &str) -> Bauta {
 /// Starts a `bauta` in front of the server at `addr` whose certificate is
 /// `ca`, sending `password`.
 pub async fn start_bauta_at(addr: SocketAddr, ca: &CertificateDer<'_>, password: &str) -> Bauta {
-    let dir = TempDir::new("bauta");
-    let path = write_config(&dir, &config_text(addr, ca, password, "127.0.0.1:0"));
+    start_bauta_with(
+        TempDir::new("bauta"),
+        &config_text(addr, ca, password, "127.0.0.1:0"),
+    )
+    .await
+}
+
+/// Starts a `bauta` with the configuration `text`, written to a file in
+/// `dir`, which the returned value holds.
+pub async fn start_bauta_with(dir: TempDir, text: &str) -> Bauta {
+    let path = write_config(&dir, text);
     let config = Config::load(&path).expect("the configuration loads");
     let client = Client::bind(config).await.expect("bind the client");
     let addr = client.local_addr().expect("the listener's address");
