@@ -53,18 +53,17 @@ volto does not implement CONNECT-IP (RFC 9484), traffic obfuscation, or a web ad
 |---|---|
 | **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. Tested with Surge for Mac 6.13.0. |
 | **sing-box** 1.15.0 or newer | An `http` outbound with `"version": 3`. The installer prints the outbound. |
-| sing-box `masque-client`, Xray `masque` | Do not connect: both speak CONNECT-IP. |
-| A client whose TLS has no ML-KEM group | Does not connect: volto accepts post-quantum key exchange only. |
+| [**bauta**](docs/bauta.md) (macOS) | This repository's own client: a SOCKS5 listener that Surge's `external` policy starts. It sends a new tunnel's first bytes without waiting for the server's answer. Built from source. |
+
+Do not connect: sing-box's `masque-client` and Xray's `masque` (both speak CONNECT-IP), and any client whose TLS has no ML-KEM group (volto accepts post-quantum key exchange only).
 
 [Clients](docs/deployment.md#clients) explains each field.
-
-This repository also builds a client, `bauta`: a SOCKS5 listener that Surge's `external` policy starts on a Mac. It sends a new tunnel's first bytes without waiting for the server's answer. [bauta](docs/deployment.md#bauta) covers building and setting it up.
 
 ### Recommended setup
 
 | Choice | Recommended |
 |---|---|
-| Key exchange | X25519MLKEM768. Both clients above offer it first, so there is nothing to set. |
+| Key exchange | X25519MLKEM768. All the clients above offer it first, so there is nothing to set. |
 | Certificate | EC P-384, signed with SHA-384. The installer makes one. |
 | Trust | The certificate's SHA-256 fingerprint, pinned in each client. A public CA when you own a domain. |
 | Encrypted Client Hello | On, and `require_ech = true` once every client holds the list. |
@@ -127,9 +126,10 @@ Only `[server]` is required. [script/config.example.toml](script/config.example.
 
 | Page | What is in it |
 |---|---|
-| [The manual](https://vcarus.github.io/volto/) | The three pages below as one searchable book, rebuilt from `main` on every push. |
+| [The manual](https://vcarus.github.io/volto/) | The four pages below as one searchable book, rebuilt from `main` on every push. |
 | [docs/deployment.md](docs/deployment.md) | Installing, clients, certificates, ECH, relays, updating and rollback, systemd, firewall, reloads, resource limits, fail2ban, building from source. |
 | [docs/configuration.md](docs/configuration.md) | Every key, its default, and what it costs to change. Log lines, `--check-config` and `--diagnostics`. |
+| [docs/bauta.md](docs/bauta.md) | The client `bauta`: building it, setting it up under Surge, its configuration file and its log. |
 | [docs/architecture.md](docs/architecture.md) | How a request becomes a tunnel, the in-tree HTTP/3 layer, and how the code is tested. |
 | [API docs](https://vcarus.github.io/volto/api/) | The crate's rustdoc, rebuilt from `main` on every push. |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability privately. |

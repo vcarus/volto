@@ -395,18 +395,3 @@ Under the third rule, v1.2.0 lowered the documented default of `mtu_upper_bound`
 v2.0.0 is a major release because of TLS, not because of the configuration. It renamed and removed no key and moved no default, and a file written for any 1.x release loads on it. What changed is which clients complete a handshake: the server accepts post-quantum key exchange only, as [Clients](deployment.md#clients) describes. No key brings the classical groups back, and the way back is the previous release, installed as [Rolling back](deployment.md#rolling-back) describes.
 
 Two things are deliberately outside that promise. Log line shapes are not an interface: fields are added, reworded and moved between levels as the operational picture changes, and a parser built on them is built on something that moves. Neither is the `volto` library API: the crate is a library so that the tests and the fuzz targets can reach the parsers and the bounds directly, and every item it exposes exists for them.
-
-## The bauta configuration file
-
-`bauta`, the client under [bauta](deployment.md#bauta), reads one TOML file, named with `--config` or `-c`. It has four tables. `[server]`, `[auth]` and `[socks5]` are required, and `[log]` may be left out. Every table refuses a key it does not know, as the server's file does. Loading the file also builds the TLS configuration, so an ECHConfigList that cannot be used is refused at load time and by `--check-config`.
-
-| Key | Type | Default | Meaning |
-|---|---|---|---|
-| `server.address` | string | required | The server's IP address and port, e.g. `"203.0.113.10:443"`. A host name is refused |
-| `server.sni` | string | required | The name sent as SNI. It must be a DNS host name, so an IP address is refused. When the server's [`expected_sni`](#security) is not empty, the name must be on that list |
-| `server.certificate_sha256` | string | required | The SHA-256 fingerprint of the server's certificate, as `openssl x509 -noout -fingerprint -sha256` prints it: 64 hexadecimal digits in either case, with or without a colon between each pair. It is the only check made on the certificate |
-| `server.ech_config` | string | none | The ECHConfigList in base64, as `volto ech-config` prints it. With it, every handshake offers ECH and fails when the server does not accept ECH. A value that is not base64, or that holds no ECHConfig the client can use, is refused |
-| `auth.username` | string | required | The username of one [`[auth].users`](#auth) entry on the server. A colon is refused (RFC 7617) |
-| `auth.password` | string | required | That entry's password |
-| `socks5.listen` | string | required | The address and port of the SOCKS5 listener, e.g. `"127.0.0.1:1080"`. It must be a loopback address, IPv4 or IPv6, because the listener has no authentication |
-| `log.level` | string | `"info"` | The log filter, held to the rule of the server's [`level`](#log). `RUST_LOG`, if set, overrides it, as on the server |

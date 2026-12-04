@@ -19,6 +19,7 @@ One command on a fresh Ubuntu host downloads, verifies, installs and starts the 
 
 - [Configuration](configuration.md): every key, its default, and what it costs to change.
 - [Deployment](deployment.md): installing, clients, certificates, ECH, relays, updating and rollback, systemd, firewall, reloads, resource limits, fail2ban, building from source.
+- [bauta](bauta.md): the client this repository builds, its setup under Surge, its configuration file and its log.
 - [Architecture](architecture.md): how a request becomes a tunnel, the in-tree HTTP/3 layer, and how the code is tested.
 
 ## Reference

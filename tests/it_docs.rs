@@ -90,8 +90,9 @@ use volto::config::Config;
 /// `docs/SUMMARY.md` is deliberately *not* here; [`EXEMPT`] carries it and the
 /// reason. That the two lists together account for every `*.md` under `docs/`
 /// is itself a test, [`every_page_under_docs_is_read_or_exempt_by_name`].
-const DOC_PAGES: [&str; 4] = [
+const DOC_PAGES: [&str; 5] = [
     "architecture.md",
+    "bauta.md",
     "configuration.md",
     "deployment.md",
     "index.md",

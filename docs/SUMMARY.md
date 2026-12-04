@@ -4,6 +4,7 @@
 
 - [Configuration](configuration.md)
 - [Deployment](deployment.md)
+- [bauta](bauta.md)
 - [Architecture](architecture.md)
 
 <!-- The reference links -- the API documentation, the repository, the releases

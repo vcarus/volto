@@ -24,6 +24,6 @@ git-repository-url = "https://github.com/vcarus/volto"
 site-url = "/volto/"
 default-theme = "light"
 preferred-dark-theme = "navy"
-# Collapse the table of contents to its top level; the book is four pages and
+# Collapse the table of contents to its top level; the book is five pages and
 # the sections inside them are long.
 fold = { enable = true, level = 0 }

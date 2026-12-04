@@ -207,7 +207,7 @@ The facade re-exports and does not wrap, so the types and their behaviour are qu
 
 ## The client
 
-`src/client/` is `bauta`, the client described under [bauta](deployment.md#bauta), and `src/bin/bauta/` is its command line. It shares the server's code where both ends do the same work: the QUIC transport in `quic/`, the client half of the HTTP/3 layer through `h3api`, the datagram and capsule codecs, the congestion controller, and the client side of the TLS provider in `tls/awslc/`. That TLS side checks the server's certificate by its SHA-256 fingerprint alone. libssl still checks the server's CertificateVerify signature against that certificate's key.
+`src/client/` is `bauta`, the client described in [bauta](bauta.md), and `src/bin/bauta/` is its command line. It shares the server's code where both ends do the same work: the QUIC transport in `quic/`, the client half of the HTTP/3 layer through `h3api`, the datagram and capsule codecs, the congestion controller, and the client side of the TLS provider in `tls/awslc/`. That TLS side checks the server's certificate by its SHA-256 fingerprint alone. libssl still checks the server's CertificateVerify signature against that certificate's key.
 
 The modules:
 
