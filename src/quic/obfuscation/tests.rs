@@ -54,12 +54,16 @@ fn initial_ending(dcid: &[u8], last: u8) -> Vec<u8> {
     bytes
 }
 
-/// `datagram` masked by its sender, which for more than 16 bytes is not
-/// `datagram`.
+/// `datagram` masked by its sender.
+///
+/// The result can equal `datagram` when the keystream bytes it is XORed with
+/// are zero. For a body of `n` bytes that happens once in 2^(8n). A test that
+/// needs a change asserts it itself: on a fixed input, whose keystream under
+/// [`KEY`] is fixed, or on a drawn body of 16 bytes or more, where the chance
+/// is 2^-128 or less.
 fn masked(datagram: &[u8]) -> Vec<u8> {
     let mut masked = datagram.to_vec();
     keys().mask(&mut masked);
-    assert!(datagram.len() <= IV_LEN || masked != datagram, "masked");
     masked
 }
 
@@ -276,6 +280,20 @@ fn the_server_passes_what_it_cannot_identify_byte_for_byte() {
     }
 }
 
+/// A datagram of 17 bytes has one byte of body, and the mask XORs it with
+/// one byte of keystream. That byte is zero for one IV in 256, and this
+/// datagram's IV is one of them under [`KEY`]. The datagram then arrives as
+/// it was sent, as plain QUIC, and the server passes it up untouched.
+#[test]
+fn a_datagram_the_mask_leaves_unchanged_goes_up_as_plain_quic() {
+    let mut datagram = initial(&[1, 205, 164, 250], 10);
+    datagram.extend_from_slice(&[147, 223, 10, 132, 116, 41, 255]);
+    assert_eq!(datagram.len(), IV_LEN + 1);
+    let arriving = masked(&datagram);
+    assert_eq!(arriving, datagram, "the keystream byte is zero");
+    assert_eq!(received(&server(), &arriving), datagram);
+}
+
 #[test]
 fn each_datagram_of_a_gro_buffer_is_judged_on_its_own() {
     let stride = 120;
@@ -355,8 +373,13 @@ proptest! {
         changed_only_what_it_identifies(&arriving, &once)?;
         let twice = received(&layer, &arriving);
         changed_only_what_it_identifies(&arriving, &twice)?;
-        // 16 bytes or fewer are not masked, so they arrive as plain QUIC.
-        let unmasked = datagram.len() <= IV_LEN;
+        // The mask leaves a body of 16 bytes or more unchanged with a chance
+        // of 2^-128 or less.
+        prop_assert!(datagram.len() < 2 * IV_LEN || arriving != datagram, "masked");
+        // 16 bytes or fewer are not masked, and a short body can meet
+        // keystream bytes that are all zero. Either datagram arrives as plain
+        // QUIC and goes up untouched.
+        let unmasked = arriving == datagram;
         let good = first && ahead(NOW, time).unsigned_abs() <= WINDOW;
         prop_assert_eq!(once == datagram, unmasked || good);
         prop_assert!(once == datagram || once == arriving, "refused as it arrived");
