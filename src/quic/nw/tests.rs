@@ -645,7 +645,7 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
     };
     let supervisor = Supervisor::new(&client, target, reports.clone()).unwrap();
     let (_targets, retargets) = mpsc::unbounded_channel();
-    let supervisor = tokio::spawn(supervisor.run(inbox, retargets));
+    let supervisor = tokio::spawn(supervisor.run(inbox, retargets, Arc::default()));
 
     let (connection, accepted) = tokio::join!(
         async { client.connect(address, "localhost").unwrap().await.unwrap() },

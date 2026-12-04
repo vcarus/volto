@@ -77,8 +77,7 @@ impl Client {
             config::Address::Ip(address) => Some(address),
             config::Address::Name { .. } => None,
         };
-        let endpoint =
-            crate::quic::client_endpoint(server, config.tls, crate::quic::Datapath::default())?;
+        let endpoint = crate::quic::client_endpoint(server, config.tls, config.datapath)?;
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("failed to bind socks5.listen = {}", config.listen))?;

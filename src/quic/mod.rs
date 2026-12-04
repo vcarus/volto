@@ -8,6 +8,7 @@ mod roster;
 mod socket;
 mod transport;
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::pin::Pin;
@@ -814,7 +815,7 @@ pub(crate) fn client_endpoint(
     Ok(ClientEndpoint { endpoint, carrier })
 }
 
-/// What carries a client endpoint's packets.
+/// What carries a client endpoint's packets, as `[server] datapath` names it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Datapath {
@@ -824,6 +825,16 @@ pub(crate) enum Datapath {
     /// A plain UDP socket, the default everywhere else.
     #[cfg_attr(not(target_os = "macos"), default)]
     Socket,
+}
+
+/// As the configuration names it.
+impl fmt::Display for Datapath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NetworkFramework => "network-framework",
+            Self::Socket => "socket",
+        })
+    }
 }
 
 /// Where the client endpoint's packets go: the server's address, and the
@@ -864,6 +875,16 @@ impl ClientEndpoint {
             }
             #[cfg(target_os = "macos")]
             Carrier::Flows(flows) => flows.retarget(&self.endpoint, target).await,
+        }
+    }
+
+    /// What carries the endpoint's packets now: the socket after a fallback
+    /// from Network.framework.
+    pub(crate) fn datapath(&self) -> Datapath {
+        match &self.carrier {
+            Carrier::Socket(_) => Datapath::Socket,
+            #[cfg(target_os = "macos")]
+            Carrier::Flows(flows) => flows.datapath(),
         }
     }
 }

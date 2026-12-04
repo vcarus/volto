@@ -13,7 +13,9 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use common::bauta::{config_text, start_bauta, start_bauta_at, write_config};
+use common::bauta::{
+    DATAPATHS, config_text, start_bauta, start_bauta_at, start_bauta_on, write_config,
+};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
@@ -95,18 +97,21 @@ async fn finish(socket: &mut TcpStream) {
     assert!(rest.is_empty(), "nothing after the echo: {rest:?}");
 }
 
-/// A tunnel carries bytes both ways, and the client's EOF ends it cleanly.
+/// A tunnel carries bytes both ways, and the client's EOF ends it cleanly,
+/// on each datapath.
 #[tokio::test]
 async fn a_tunnel_carries_bytes_both_ways_and_ends_cleanly() {
     let server = TestServer::start().await;
     let target = spawn_echo_target().await;
-    let bauta = start_bauta(&server, "unused").await;
+    for datapath in DATAPATHS {
+        let bauta = start_bauta_on(&server, datapath).await;
 
-    let (mut socket, reply) = connect_to(bauta.addr, target).await;
-    assert_eq!(reply, SUCCEEDED);
-    assert_eq!(echo(&mut socket, b"hello").await, b"hello");
-    assert_eq!(echo(&mut socket, b"again").await, b"again");
-    finish(&mut socket).await;
+        let (mut socket, reply) = connect_to(bauta.addr, target).await;
+        assert_eq!(reply, SUCCEEDED, "{datapath}");
+        assert_eq!(echo(&mut socket, b"hello").await, b"hello");
+        assert_eq!(echo(&mut socket, b"again").await, b"again");
+        finish(&mut socket).await;
+    }
 }
 
 /// With a connection open, the SOCKS5 answer does not wait for the server.
@@ -190,10 +195,20 @@ fn surge_cli(dir: &TempDir, body: &str) -> std::path::PathBuf {
 }
 
 /// The configuration of a `bauta` in front of `server` that names it
-/// `example.com` and asks the program at `cli` about it.
+/// `example.com` and asks the program at `cli` about it, on `datapath`, or on
+/// the run's datapath for `None`.
 #[cfg(target_os = "macos")]
-fn named_config(server: &TestServer, cli: &Path) -> String {
-    let text = config_text(server.addr, &server.ca, "unused", "127.0.0.1:0");
+fn named_config(server: &TestServer, cli: &Path, datapath: Option<&str>) -> String {
+    let text = match datapath {
+        Some(_) => common::bauta::config_text_on(
+            server.addr,
+            &server.ca,
+            "unused",
+            "127.0.0.1:0",
+            datapath,
+        ),
+        None => config_text(server.addr, &server.ca, "unused", "127.0.0.1:0"),
+    };
     let address = server.addr.to_string();
     let name = format!("example.com:{}", server.addr.port());
     format!(
@@ -205,7 +220,7 @@ fn named_config(server: &TestServer, cli: &Path) -> String {
 
 /// With a host name as the server's address, the client asks Surge's program
 /// for the name's address and for the primary interface, binds to that
-/// interface, and its line says what it used.
+/// interface, and its line says what it used, on each datapath.
 ///
 /// The script answers `127.0.0.1` and `lo0`. The name is `example.com`, which
 /// is not where the test server is, so a tunnel works only if the client used
@@ -216,39 +231,42 @@ async fn a_host_name_is_reached_at_the_address_surge_gives() {
     let log = common::SharedBuffer::shared("volto=debug");
     let server = TestServer::start().await;
     let target = spawn_echo_target().await;
-    let dir = TempDir::new("bauta-name");
-    let cli = surge_cli(
-        &dir,
-        r#"case "$*" in
+    for datapath in DATAPATHS {
+        let dir = TempDir::new("bauta-name");
+        let cli = surge_cli(
+            &dir,
+            r#"case "$*" in
   "dns lookup example.com") printf 'Domain: example.com\nA: 127.0.0.1\nAAAA: (none)\n' ;;
   "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n  Primary IPv6 interface: lo0\n' ;;
   *) echo "Error: not a question this script answers" >&2; exit 1 ;;
 esac"#,
-    );
-    let text = named_config(&server, &cli);
-    let asked = dir.path().join("asked");
-    let mark = log.mark();
-    let bauta = common::bauta::start_bauta_with(dir, &text).await;
+        );
+        let text = named_config(&server, &cli, Some(datapath));
+        let asked = dir.path().join("asked");
+        let mark = log.mark();
+        let bauta = common::bauta::start_bauta_with(dir, &text).await;
 
-    let (mut socket, reply) = connect_to(bauta.addr, target).await;
-    assert_eq!(reply, SUCCEEDED);
-    assert_eq!(echo(&mut socket, b"named").await, b"named");
-    finish(&mut socket).await;
+        let (mut socket, reply) = connect_to(bauta.addr, target).await;
+        assert_eq!(reply, SUCCEEDED, "{datapath}");
+        assert_eq!(echo(&mut socket, b"named").await, b"named");
+        finish(&mut socket).await;
 
-    assert_eq!(
-        std::fs::read_to_string(&asked).expect("the script was run"),
-        "dns lookup example.com\ndump summary\n"
-    );
-    log.wait_for_line(
-        mark,
-        &[
-            "connected to the server",
-            &format!("server=example.com:{}", server.addr.port()),
-            "address=127.0.0.1 ",
-            "interface=lo0 ",
-        ],
-    )
-    .await;
+        assert_eq!(
+            std::fs::read_to_string(&asked).expect("the script was run"),
+            "dns lookup example.com\ndump summary\n"
+        );
+        log.wait_for_line(
+            mark,
+            &[
+                "connected to the server",
+                &format!("server=example.com:{}", server.addr.port()),
+                "address=127.0.0.1 ",
+                "interface=lo0 ",
+                &format!("datapath={datapath} "),
+            ],
+        )
+        .await;
+    }
 }
 
 /// A program that fails, or that is not there, fails the attempt, and the
@@ -262,7 +280,7 @@ async fn a_failing_surge_is_the_reason_the_client_gives() {
 
     let dir = TempDir::new("bauta-name-fails");
     let cli = surge_cli(&dir, "echo 'Error: Surge is not running here' >&2; exit 1");
-    let text = named_config(&server, &cli);
+    let text = named_config(&server, &cli, None);
     let mark = log.mark();
     let bauta = common::bauta::start_bauta_with(dir, &text).await;
     let (_socket, reply) = connect_to(bauta.addr, target).await;
@@ -279,7 +297,7 @@ async fn a_failing_surge_is_the_reason_the_client_gives() {
 
     let dir = TempDir::new("bauta-name-missing");
     let cli = dir.path().join("no-such-program");
-    let text = named_config(&server, &cli);
+    let text = named_config(&server, &cli, None);
     let mark = log.mark();
     let bauta = common::bauta::start_bauta_with(dir, &text).await;
     let (_socket, reply) = connect_to(bauta.addr, target).await;

@@ -1,5 +1,5 @@
-//! The client's QUIC socket over Network.framework, the datapath of the client
-//! on macOS.
+//! The client's QUIC socket over Network.framework, the datapath
+//! `[server] datapath = "network-framework"` chooses, which is macOS's default.
 //!
 //! An [`NwSocket`] is one flow to a [`Target`] for its whole life: the
 //! server's address, and the interface the flow is held to, if any.
@@ -36,6 +36,7 @@ use std::io::{self, IoSliceMut};
 use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Instant;
@@ -47,7 +48,7 @@ use tracing::{debug, warn};
 use volto_nwflow::{Error, Event, Flow, Handler, Sender};
 
 use self::decide::{Action, Decide, FIRST_FLOW};
-use super::{Binding, Target};
+use super::{Binding, Datapath, Target};
 use crate::logfmt::or_dash;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{self, AsyncUdpSocket, UdpPoller};
@@ -150,6 +151,15 @@ impl Flows {
         targets.send((target, answer)).map_err(|_| ended())?;
         answered.await.map_err(|_| ended())?
     }
+
+    /// The socket after the fallback, and Network.framework before it.
+    pub(crate) fn datapath(&self) -> Datapath {
+        let supervised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*supervised {
+            Some(supervised) if supervised.fallen_back.load(Ordering::Relaxed) => Datapath::Socket,
+            _ => Datapath::NetworkFramework,
+        }
+    }
 }
 
 /// The supervisor's task, aborted when this is dropped: it holds a clone of
@@ -157,6 +167,8 @@ impl Flows {
 struct Supervised {
     targets: mpsc::UnboundedSender<Retarget>,
     task: AbortHandle,
+    /// Set by the supervisor once the endpoint is on a plain socket for good.
+    fallen_back: Arc<AtomicBool>,
 }
 
 impl Drop for Supervised {
@@ -171,10 +183,12 @@ fn supervise(endpoint: &quicapi::Endpoint, target: Target) -> io::Result<Supervi
     let (reports, inbox) = mpsc::unbounded_channel();
     let supervisor = Supervisor::new(endpoint, target, reports)?;
     let (targets, retargets) = mpsc::unbounded_channel();
-    let task = tokio::spawn(supervisor.run(inbox, retargets));
+    let fallen_back = Arc::new(AtomicBool::new(false));
+    let task = tokio::spawn(supervisor.run(inbox, retargets, fallen_back.clone()));
     Ok(Supervised {
         targets,
         task: task.abort_handle(),
+        fallen_back,
     })
 }
 
@@ -205,12 +219,14 @@ impl Supervisor {
         })
     }
 
-    /// Runs until it is aborted. After the fallback the endpoint is on a plain
-    /// socket for good, and a target moves it as on the plain datapath.
+    /// Runs until it is aborted. After the fallback, which it marks in
+    /// `fallen_back`, the endpoint is on a plain socket for good, and a target
+    /// moves it as on the plain datapath.
     async fn run(
         mut self,
         mut inbox: mpsc::UnboundedReceiver<(FlowId, Report)>,
         mut retargets: mpsc::UnboundedReceiver<Retarget>,
+        fallen_back: Arc<AtomicBool>,
     ) {
         'flows: loop {
             let tick = self.decide.next_tick();
@@ -228,6 +244,7 @@ impl Supervisor {
                 }
             }
         }
+        fallen_back.store(true, Ordering::Relaxed);
         let Self {
             endpoint, target, ..
         } = self;

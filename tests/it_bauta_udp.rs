@@ -12,7 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::bauta::{Bauta, start_bauta, start_bauta_at};
+use common::bauta::{Bauta, DATAPATHS, start_bauta, start_bauta_at, start_bauta_on};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, SharedBuffer, TIMEOUT, TestServer, field_text, numeric_field, spawn_echo_target,
@@ -112,17 +112,23 @@ async fn assert_silent(socket: &UdpSocket) {
 }
 
 /// One datagram goes to the target, and its reply comes back with a header
-/// that names the target.
+/// that names the target, on each datapath.
 #[tokio::test]
 async fn one_datagram_goes_out_and_back() {
     let server = TestServer::start().await;
     let target = spawn_udp_echo_target().await;
-    let bauta = start_bauta(&server, "unused").await;
-    let (_control, relay) = associate(&bauta).await;
-    let socket = client_socket().await;
+    for datapath in DATAPATHS {
+        let bauta = start_bauta_on(&server, datapath).await;
+        let (_control, relay) = associate(&bauta).await;
+        let socket = client_socket().await;
 
-    send(&socket, relay, target, b"ping").await;
-    assert_eq!(receive(&socket).await, (target, b"ping".to_vec()));
+        send(&socket, relay, target, b"ping").await;
+        assert_eq!(
+            receive(&socket).await,
+            (target, b"ping".to_vec()),
+            "{datapath}"
+        );
+    }
 }
 
 /// Many datagrams cross in both directions. The order they arrive in is not

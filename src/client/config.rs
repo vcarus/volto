@@ -10,6 +10,7 @@
 //! sni = "proxy.example.com"
 //! certificate_sha256 = "AB:CD:..."
 //! ech_config = "AEX+DQBB..."   # optional
+//! datapath = "socket"          # optional; "network-framework" on macOS
 //!
 //! [auth]
 //! username = "user1"
@@ -37,6 +38,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 use crate::h3api::{FieldValue, Fields};
+use crate::quic::Datapath;
 use crate::quicapi;
 use crate::tls::ClientSettings;
 
@@ -73,6 +75,9 @@ struct Server {
     /// The base64 ECHConfigList that `volto ech-config` prints, or none.
     #[serde(default)]
     ech_config: Option<String>,
+    /// What carries the packets to the server.
+    #[serde(default)]
+    datapath: Datapath,
 }
 
 /// `[auth]`: the HTTP Basic credentials every CONNECT carries.
@@ -167,6 +172,8 @@ pub struct Config {
     /// The client's TLS: the certificate pin, ALPN `h3`, and ECH when the file
     /// gives an ECHConfigList.
     pub(crate) tls: quicapi::ClientConfig,
+    /// What carries the packets to the server.
+    pub(crate) datapath: Datapath,
     /// The fields every CONNECT carries: `proxy-authorization` with the
     /// credentials.
     pub(crate) credentials: Fields,
@@ -229,6 +236,12 @@ impl Config {
         // ECHConfigList, so the context names only the table.
         let tls = crate::tls::client_config(settings)
             .context("the TLS configuration cannot be built from [server]")?;
+        ensure!(
+            cfg!(target_os = "macos") || server.datapath == Datapath::Socket,
+            "server.datapath = \"{}\" needs macOS, the only system with Network.framework. \
+             Give \"socket\" or leave the key out",
+            server.datapath
+        );
 
         let credentials = basic_credentials(&file.auth)?;
 
@@ -246,6 +259,7 @@ impl Config {
             server: address,
             sni: server.sni,
             tls,
+            datapath: server.datapath,
             credentials,
             listen,
             log_level: file.log.level,
@@ -386,6 +400,35 @@ mod tests {
             Some(&b"Basic dXNlcjE6czNjcmV0"[..])
         );
         assert!(config.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_datapath_is_the_framework_on_macos_and_the_socket_elsewhere() {
+        let default = parse(&file("", "")).expect("a valid file").datapath;
+        let expected = if cfg!(target_os = "macos") {
+            Datapath::NetworkFramework
+        } else {
+            Datapath::Socket
+        };
+        assert_eq!(default, expected);
+        let socket = parse(&file("datapath = \"socket\"", "")).expect("a valid file");
+        assert_eq!(socket.datapath, Datapath::Socket);
+        assert!(refusal(&file("datapath = \"nw\"", "")).contains("unknown variant"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn network_framework_is_a_datapath_on_macos() {
+        let text = file("datapath = \"network-framework\"", "");
+        let config = parse(&text).expect("a valid file");
+        assert_eq!(config.datapath, Datapath::NetworkFramework);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn network_framework_is_refused_away_from_macos() {
+        let error = refusal(&file("datapath = \"network-framework\"", ""));
+        assert!(error.contains("needs macOS"), "{error}");
     }
 
     #[test]

@@ -2,6 +2,9 @@
 //!
 //! The client's SOCKS5 listener runs in the test's runtime. A test speaks
 //! SOCKS5 to it, as Surge does.
+//!
+//! A `bauta` runs on the default datapath, Network.framework on macOS, unless
+//! the test names one or [`DATAPATH_VARIABLE`] is set for the run.
 
 use std::net::SocketAddr;
 
@@ -30,6 +33,17 @@ impl Drop for Bauta {
     }
 }
 
+/// The variable that has every `bauta` a test starts without naming a
+/// datapath run on the one it names, such as `socket`. Only the tests read it.
+pub const DATAPATH_VARIABLE: &str = "VOLTO_TEST_DATAPATH";
+
+/// The datapaths of this system, for a test that runs on each.
+pub const DATAPATHS: &[&str] = if cfg!(target_os = "macos") {
+    &["network-framework", "socket"]
+} else {
+    &["socket"]
+};
+
 /// The SHA-256 fingerprint of `ca` in lowercase hex, without colons.
 fn fingerprint(ca: &CertificateDer<'_>) -> String {
     aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, ca.as_ref())
@@ -40,15 +54,30 @@ fn fingerprint(ca: &CertificateDer<'_>) -> String {
 }
 
 /// A configuration file for a `bauta` in front of the server at `addr` whose
-/// certificate is `ca`, with `password` and a SOCKS5 listener on `listen`.
+/// certificate is `ca`, with `password` and a SOCKS5 listener on `listen`, on
+/// the datapath [`DATAPATH_VARIABLE`] names or else the default.
 pub fn config_text(
     addr: SocketAddr,
     ca: &CertificateDer<'_>,
     password: &str,
     listen: &str,
 ) -> String {
+    let datapath = std::env::var(DATAPATH_VARIABLE).ok();
+    config_text_on(addr, ca, password, listen, datapath.as_deref())
+}
+
+/// [`config_text`] on `datapath`, or on the default for `None`.
+pub fn config_text_on(
+    addr: SocketAddr,
+    ca: &CertificateDer<'_>,
+    password: &str,
+    listen: &str,
+    datapath: Option<&str>,
+) -> String {
+    let datapath = datapath.map_or_else(String::new, |name| format!("datapath = \"{name}\"\n"));
     format!(
         "[server]\n\
+         {datapath}\
          address = \"{}\"\n\
          sni = \"localhost\"\n\
          certificate_sha256 = \"{}\"\n\
@@ -84,6 +113,18 @@ pub async fn start_bauta_at(addr: SocketAddr, ca: &CertificateDer<'_>, password:
         &config_text(addr, ca, password, "127.0.0.1:0"),
     )
     .await
+}
+
+/// Starts a `bauta` in front of `server` on `datapath`.
+pub async fn start_bauta_on(server: &TestServer, datapath: &str) -> Bauta {
+    let text = config_text_on(
+        server.addr,
+        &server.ca,
+        "unused",
+        "127.0.0.1:0",
+        Some(datapath),
+    );
+    start_bauta_with(TempDir::new("bauta"), &text).await
 }
 
 /// Starts a `bauta` with the configuration `text`, written to a file in

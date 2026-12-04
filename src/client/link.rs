@@ -221,6 +221,7 @@ impl Link {
             server = %self.server,
             address = %or_dash(route.as_ref().map(|route| route.address)),
             interface = %or_dash(route.as_ref().map(|route| &route.interface)),
+            datapath = %self.endpoint.datapath(),
             handshake_ms = took.as_millis(),
             ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
             group = %or_dash(handshake.and_then(|data| data.group)),
