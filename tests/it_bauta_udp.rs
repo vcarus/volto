@@ -19,10 +19,10 @@ use common::bauta::{
 use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, client_endpoint, echoes,
-    field_text, finish_connect, numeric_field, open_tcp_tunnel, open_udp_session,
-    spawn_echo_target, spawn_tagged_udp_target, spawn_udp_echo_target, spawn_udp_target,
-    udp_round_trip,
+    ALLOW_PRIVATE, GATE_LOCALHOST, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer,
+    client_endpoint, echoes, field_text, finish_connect, numeric_field, open_tcp_tunnel,
+    open_udp_session, spawn_echo_target, spawn_tagged_udp_target, spawn_udp_echo_target,
+    spawn_udp_target, udp_round_trip,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -179,6 +179,21 @@ async fn masked_server() -> TestServer {
     TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await
 }
 
+/// [`masked_server`] with the SNI gate on, which refuses a long header of any
+/// version but 1. A datagram the server cannot identify then draws nothing:
+/// quinn drops a short header for no connection without a reply, since the
+/// server sends no Stateless Reset.
+async fn gated_masked_server() -> TestServer {
+    TestServer::start_with(&format!("{}{GATE_LOCALHOST}", obfuscation(OBFUSCATION_KEY))).await
+}
+
+/// Whether `datagram` is a Version Negotiation packet: a long header with
+/// version 0 (RFC 9000 section 17.2.1).
+fn is_version_negotiation(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|first| first & 0x80 != 0)
+        && datagram.get(1..5) == Some(&[0, 0, 0, 0][..])
+}
+
 /// A `bauta` with the server's key that reaches `server` through `forwarder`.
 async fn masked_bauta_via(server: &TestServer, forwarder: &Forwarder) -> Bauta {
     let text = config_text(forwarder.addr, &server.ca, "unused", "127.0.0.1:0");
@@ -260,10 +275,10 @@ async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic
     }
 }
 
-/// Sends `flight` to `server` from a new socket, asserts that nothing comes
-/// back within [`SILENCE`], and that the server logged each datagram as a
-/// replay.
-async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) {
+/// Sends `flight` to `server` from a new socket, asserts that the server
+/// logged each datagram as a replay, and returns what came back until nothing
+/// came for [`SILENCE`].
+async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mark = log.mark();
     let prober = client_socket().await;
     for datagram in flight {
@@ -272,7 +287,11 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) {
             .await
             .expect("send the replay");
     }
-    assert_silent(&prober).await;
+    let mut answers = Vec::new();
+    let mut buf = vec![0; 65536];
+    while let Ok(received) = tokio::time::timeout(SILENCE, prober.recv(&mut buf)).await {
+        answers.push(buf[..received.expect("receive")].to_vec());
+    }
     let remote = format!("remote={}", prober.local_addr().expect("an address"));
     let refused = log.lines_since(mark, &["dropping a masked first Initial", &remote]);
     assert_eq!(refused.len(), flight.len(), "{refused:?}");
@@ -281,29 +300,30 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) {
             .iter()
             .all(|line| line.contains("reason=\"replay\""))
     );
+    answers
 }
 
 /// The first flight of a masked `bauta`, recorded on the path and sent again
-/// from another socket, draws no datagram from the server, and the server
-/// logs each datagram as a replay. A plain client on the same port goes on
-/// working throughout.
+/// from another socket to a server with the SNI gate, draws no datagram from
+/// the server, and the server logs each datagram as a replay. A plain client
+/// on the same port goes on working throughout.
 ///
-/// The replay is sent twice. While `bauta`'s connection is open, quinn routes
-/// an Initial with that connection's first connection ID to the connection,
-/// which has no Initial keys left and drops it, and the connection goes on.
-/// Once the connection has ended and its drain is over, quinn has forgotten
-/// that ID and would answer the replay as a new handshake, and only the set
-/// of admitted tails refuses it. The drain lasts three probe timeouts, under
-/// 100 ms on loopback, and the test waits a second after the closing line.
+/// The server passes a refused datagram up as it arrived, as bytes it cannot
+/// identify, and the gate and quinn answer such bytes with nothing. The
+/// replay is sent twice: while `bauta`'s connection is open, and once the
+/// connection has ended and its drain is over, when quinn has forgotten its
+/// connection IDs and would answer an admitted replay as a new handshake. The
+/// drain lasts three probe timeouts, under 100 ms on loopback, and the test
+/// waits a second after the closing line.
 ///
 /// The server answers a first flight it admits on loopback within
 /// milliseconds (the unit test `a_good_first_flight_is_answered_at_once`
-/// asserts under 100 ms), so [`SILENCE`] is several times that. Its
-/// ClientHello has a post-quantum key share, so the flight is two datagrams.
+/// bounds it), so [`SILENCE`] is many times that. Its ClientHello has a
+/// post-quantum key share, so the flight is at least two datagrams.
 #[tokio::test]
 async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     let log = SharedBuffer::shared("volto=debug");
-    let server = masked_server().await;
+    let server = gated_masked_server().await;
     let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
     let mut bauta = masked_bauta_via(&server, &forwarder).await;
     let target = spawn_echo_target().await;
@@ -315,7 +335,7 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
 
     let flight = forwarder.first_flight();
     assert_eq!(flight.len(), 2, "a ClientHello in two datagrams");
-    replay(&log, &server, &flight).await;
+    assert_eq!(replay(&log, &server, &flight).await, NONE);
     echo_through(&mut tunnel, b"after").await;
     echoes(&mut plain_tunnel, b"plain, after").await;
 
@@ -331,8 +351,39 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     log.wait_for_line(mark, &["connection closed", &remote])
         .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    replay(&log, &server, &flight).await;
+    assert_eq!(replay(&log, &server, &flight).await, NONE);
     echoes(&mut plain_tunnel, b"plain, at the end").await;
+}
+
+/// No answer, as [`replay`] returns them.
+const NONE: [Vec<u8>; 0] = [];
+
+/// A replayed first flight never draws the handshake from a server without
+/// the SNI gate either.
+///
+/// The refused datagrams go up as they arrived. quinn answers a long header
+/// of an unknown version in a datagram of 1200 bytes or more with a Version
+/// Negotiation packet, as it answers noise, and a masked first byte has the
+/// long header bit about half the time. That is all that may come back.
+#[tokio::test]
+async fn a_replayed_first_flight_draws_no_handshake_from_a_server_without_the_gate() {
+    let log = SharedBuffer::shared("volto=debug");
+    let server = masked_server().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let bauta = masked_bauta_via(&server, &forwarder).await;
+    let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
+    echo_through(&mut tunnel, b"before").await;
+
+    let flight = forwarder.first_flight();
+    for answer in replay(&log, &server, &flight).await {
+        assert!(
+            is_version_negotiation(&answer),
+            "{} bytes, starting {:02x?}",
+            answer.len(),
+            &answer[..answer.len().min(5)]
+        );
+    }
+    echo_through(&mut tunnel, b"after").await;
 }
 
 /// A masked handshake completes and the server refuses none of its first

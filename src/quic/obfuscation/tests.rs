@@ -55,14 +55,6 @@ fn initial_ending(dcid: &[u8], last: u8) -> Vec<u8> {
     bytes
 }
 
-/// `datagram` as the server hands it to quinn when it refuses it.
-fn blinded(datagram: &[u8]) -> Vec<u8> {
-    let mut blinded = datagram.to_vec();
-    blind(&mut blinded);
-    assert_ne!(blinded, datagram, "blinding changes a long header");
-    blinded
-}
-
 /// `datagram` masked by its sender, which for more than 16 bytes is not
 /// `datagram`.
 fn masked(datagram: &[u8]) -> Vec<u8> {
@@ -309,17 +301,13 @@ fn each_datagram_of_a_gro_buffer_is_judged_on_its_own() {
 
 /// Checks what the server's layer did to one datagram, `before` as it
 /// arrived and `after` as quinn gets it: nothing, or the datagram unmasked
-/// into plain QUIC, or unmasked into a first Initial and blinded.
+/// into plain QUIC.
 fn changed_only_what_it_identifies(before: &[u8], after: &[u8]) -> Result<(), TestCaseError> {
     if after != before {
         let own = own();
-        let opened = unmasked(before);
         prop_assert!(!plain(&own, before));
-        prop_assert!(plain(&own, &opened));
-        if after != opened {
-            prop_assert!(first_initial(&own, &opened));
-            prop_assert_eq!(after, &blinded(&opened)[..]);
-        }
+        prop_assert_eq!(after, &unmasked(before)[..]);
+        prop_assert!(plain(&own, after));
     }
     Ok(())
 }
@@ -372,7 +360,8 @@ proptest! {
         let unmasked = datagram.len() <= IV_LEN;
         let good = first && ahead(NOW, time).unsigned_abs() <= WINDOW;
         prop_assert_eq!(once == datagram, unmasked || good);
-        prop_assert_eq!(twice == datagram, unmasked);
+        prop_assert!(once == datagram || once == arriving, "refused as it arrived");
+        prop_assert_eq!(twice, arriving, "a second copy is refused as it arrived");
     }
 }
 
@@ -397,15 +386,17 @@ fn a_first_id_carries_its_time_under_a_tag() {
     }
 }
 
+/// A refused first datagram goes up byte for byte as it arrived, like any
+/// datagram the layer cannot identify.
 #[test]
 fn a_masked_first_initial_is_admitted_once() {
     let layer = server();
     let first = initial(&first_id(NOW, 1), 1200);
-    assert_eq!(received(&layer, &masked(&first)), first);
-    assert_eq!(received(&layer, &masked(&first)), blinded(&first));
-    assert_eq!(
-        received_at(&layer, &masked(&first), NOW + 100),
-        blinded(&first),
+    let arriving = masked(&first);
+    assert_eq!(received(&layer, &arriving), first);
+    assert!(received(&layer, &arriving) == arriving, "a replay");
+    assert!(
+        received_at(&layer, &arriving, NOW + 100) == arriving,
         "the same datagram later in the window"
     );
 }
@@ -420,13 +411,30 @@ fn a_first_initial_outside_the_window_is_refused() {
         (0, false),
     ] {
         let first = initial(&first_id(time, 2), 1200);
-        let want = if admitted {
-            first.clone()
-        } else {
-            blinded(&first)
-        };
-        assert_eq!(received(&server(), &masked(&first)), want, "{time}");
+        let arriving = masked(&first);
+        let want = if admitted { first } else { arriving.clone() };
+        assert!(received(&server(), &arriving) == want, "{time}");
     }
+}
+
+/// While the set of tails is full, a good first datagram is refused, and
+/// goes up as it arrived.
+#[test]
+fn a_first_initial_at_a_full_set_is_refused_as_it_arrived() {
+    let layer = server();
+    let Side::Server { tails, .. } = &layer.side else {
+        unreachable!("a server")
+    };
+    {
+        let mut tails = tails.lock().expect("the set");
+        for index in 0..MAX_TAILS {
+            let mut tail = [0; IV_LEN];
+            tail[..8].copy_from_slice(&index.to_le_bytes());
+            tails.admit(NOW, tail, NOW).expect("room");
+        }
+    }
+    let arriving = masked(&initial(&first_id(NOW, 8), 1200));
+    assert!(received(&layer, &arriving) == arriving);
 }
 
 #[test]
@@ -447,12 +455,8 @@ fn a_wrong_tag_and_an_id_of_another_length_are_refused() {
         &first_id(NOW, 3)[..15],
         &[first_id(NOW, 3), [0; 16]].concat()[..20],
     ] {
-        let first = initial(id, 1200);
-        assert_eq!(
-            received(&server(), &masked(&first)),
-            blinded(&first),
-            "{id:?}"
-        );
+        let arriving = masked(&initial(id, 1200));
+        assert!(received(&server(), &arriving) == arriving, "{id:?}");
     }
 }
 
@@ -576,8 +580,25 @@ async fn first_flight(first: Arc<dyn Fn() -> ConnectionId + Send + Sync>) -> Vec
 /// since quinn sends its first flight as soon as it reads the ClientHello.
 const SILENCE: Duration = Duration::from_secs(1);
 
-/// No answer, as [`answers_to`] counts them.
+/// No answer, as [`handshake_answers`] counts them.
 const NONE: [Duration; 0] = [];
+
+/// When each answer in `answers` that is not a Version Negotiation packet
+/// arrived.
+///
+/// These servers have no SNI gate, so quinn answers a long header of an
+/// unknown version in a datagram of 1200 bytes or more with a Version
+/// Negotiation packet. A refused first datagram goes up as it arrived, as
+/// bytes the server cannot identify, and its masked first byte has the long
+/// header bit about half the time. Such an answer is what noise draws, and is
+/// no handshake.
+fn handshake_answers(answers: &[(Duration, Vec<u8>)]) -> Vec<Duration> {
+    answers
+        .iter()
+        .filter(|(_, datagram)| !(is_long(datagram) && datagram.get(1..5) == Some(&[0; 4][..])))
+        .map(|(at, _)| *at)
+        .collect()
+}
 
 /// A server endpoint on loopback with the layer under [`KEY`], as
 /// `Server::bind` builds one, and its client configuration.
@@ -599,10 +620,10 @@ fn masked_server() -> (crate::quicapi::Endpoint, crate::quicapi::ClientConfig) {
     (server, client_config)
 }
 
-/// When each datagram a masked server sends back to a fresh socket that sends
-/// it `flight` arrives, counted from the send, until none arrives for
-/// [`SILENCE`].
-async fn answers_to(flight: &[Vec<u8>]) -> Vec<Duration> {
+/// Each datagram a masked server sends back to a fresh socket that sends it
+/// `flight`, with when it arrived, counted from the send, until none arrives
+/// for [`SILENCE`].
+async fn answers_to(flight: &[Vec<u8>]) -> Vec<(Duration, Vec<u8>)> {
     let (server, _) = masked_server();
     let address = server.local_addr().expect("an address");
     let accepting = tokio::spawn(async move {
@@ -619,11 +640,9 @@ async fn answers_to(flight: &[Vec<u8>]) -> Vec<Duration> {
     }
     let mut answers = Vec::new();
     let mut buf = [0; 2048];
-    while tokio::time::timeout(SILENCE, prober.recv(&mut buf))
-        .await
-        .is_ok()
-    {
-        answers.push(sent.elapsed());
+    while let Ok(received) = tokio::time::timeout(SILENCE, prober.recv(&mut buf)).await {
+        let length = received.expect("receive");
+        answers.push((sent.elapsed(), buf[..length].to_vec()));
     }
     accepting.abort();
     answers
@@ -641,13 +660,13 @@ async fn a_good_first_flight_is_answered_at_once() {
     let first = [unmasked(&flight[0]), unmasked(&flight[1])];
     assert_eq!(first[0][5], 16);
     assert_eq!(first[0][6..22], first[1][6..22], "one connection ID");
-    let answers = answers_to(&flight[..2]).await;
+    let answers = handshake_answers(&answers_to(&flight[..2]).await);
     assert!(!answers.is_empty());
     assert!(answers[0] < SILENCE / 10, "{answers:?}");
 }
 
 #[tokio::test]
-async fn a_first_flight_outside_the_window_draws_nothing() {
+async fn a_first_flight_outside_the_window_draws_no_handshake() {
     for skew in [-i64::from(WINDOW) - 60, i64::from(WINDOW) + 60] {
         let keys = keys();
         let time = u32::try_from(i64::from(unix_seconds()) + skew).expect("a time");
@@ -655,12 +674,13 @@ async fn a_first_flight_outside_the_window_draws_nothing() {
             ConnectionId::new(&keys.first_id(time, [5; NONCE_LEN]))
         }))
         .await;
-        assert_eq!(answers_to(&flight[..2]).await, NONE, "{skew}");
+        let answers = handshake_answers(&answers_to(&flight[..2]).await);
+        assert_eq!(answers, NONE, "{skew}");
     }
 }
 
 #[tokio::test]
-async fn a_first_flight_with_a_wrong_tag_or_an_eight_byte_id_draws_nothing() {
+async fn a_first_flight_with_a_wrong_tag_or_an_eight_byte_id_draws_no_handshake() {
     let keys = keys();
     let wrong = Arc::new(move || {
         let mut id = keys.first_id(unix_seconds(), [6; NONCE_LEN]);
@@ -668,9 +688,11 @@ async fn a_first_flight_with_a_wrong_tag_or_an_eight_byte_id_draws_nothing() {
         ConnectionId::new(&id)
     });
     let flight = first_flight(wrong).await;
-    assert_eq!(answers_to(&flight[..2]).await, NONE, "a wrong tag");
+    let answers = handshake_answers(&answers_to(&flight[..2]).await);
+    assert_eq!(answers, NONE, "a wrong tag");
     let flight = first_flight(Arc::new(|| ConnectionId::new(&[8; 8]))).await;
-    assert_eq!(answers_to(&flight[..2]).await, NONE, "eight bytes");
+    let answers = handshake_answers(&answers_to(&flight[..2]).await);
+    assert_eq!(answers, NONE, "eight bytes");
 }
 
 /// A masked client's handshake completes when its ClientHello spans two

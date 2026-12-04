@@ -76,10 +76,15 @@
 //! not make only if that ID is [`FIRST_ID_LEN`] bytes long, its tag verifies,
 //! its time is within [`WINDOW`] of the server's clock, and the datagram's
 //! last 16 bytes are not among the [`Tails`] it admitted and still holds.
-//! Anything else is blinded as the gate blinds a datagram it refuses, so
-//! quinn drops it without a reply. A refusal writes one line at DEBUG, which
-//! a sender repeats at will (D97), with the reason, so that a wrong clock can
-//! be told from a wrong key.
+//! Anything else goes up as it arrived, masked, like any datagram the layer
+//! cannot identify, so it never draws the handshake. Its fate is that of
+//! noise: a server without the SNI gate answers a long header of an unknown
+//! version with a Version Negotiation packet, whether or not the key is set,
+//! and the gate refuses it. Blinding it instead would make its silence differ
+//! from the answer noise draws, which would tell a prober that the server
+//! recognised those bytes. A refusal writes one line at DEBUG, which a sender
+//! repeats at will (D97), with the reason, so that a wrong clock can be told
+//! from a wrong key.
 //!
 //! The tail and not the connection ID tells a replay. A client sends its
 //! first Initial again under the same connection ID with a new packet number,
@@ -113,7 +118,7 @@ use zeroize::Zeroizing;
 
 use crate::config::{OBFUSCATION_KEY_LEN, ObfuscationKey};
 use crate::gate::{
-    DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1, blind, each_datagram, starts_with_an_initial,
+    DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1, each_datagram, starts_with_an_initial,
 };
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{
@@ -594,56 +599,72 @@ impl Layer {
         each_datagram(meta, buf, |datagram| match &self.side {
             Side::Client => self.keys.unmask(datagram),
             Side::Server { own, tails } => {
-                if let Some(tail) = self.unmask_if_masked(own, datagram)
-                    && first_initial(own, datagram)
-                    && let Err(refused) = self.admit(tails, datagram, tail, now)
-                {
-                    log_refused(meta.addr, refused);
-                    blind(datagram);
-                }
+                self.unmask_if_identified(own, tails, meta, datagram, now)
             }
         });
     }
 
     /// The server's receive rule for one datagram; the module documentation
-    /// gives it. The datagram's tail when it unmasked it.
-    fn unmask_if_masked(
+    /// gives it. The datagram is judged on an unmasked copy of its first
+    /// [`HEAD_LEN`] bytes, and changed only if it is identified.
+    ///
+    /// A first Initial the server refuses goes up as it arrived, like any
+    /// bytes the layer cannot identify. Its fate is then that of noise: the
+    /// gate and quinn treat it as they treat any datagram that is not QUIC of
+    /// this server, and it never draws the handshake.
+    fn unmask_if_identified(
         &self,
         own: &HashedConnectionIdGenerator,
+        tails: &Mutex<Tails>,
+        meta: &RecvMeta,
         datagram: &mut [u8],
-    ) -> Option<[u8; IV_LEN]> {
+        now: &mut Option<u32>,
+    ) {
         if plain(own, datagram) {
-            return None;
+            return;
         }
-        let (body, iv) = split(datagram)?;
+        let Some((body, iv)) = split(datagram) else {
+            return;
+        };
         let (head, rest) = body.split_at_mut(body.len().min(HEAD_LEN));
+        // The copy holds the datagram's first bytes as the sender wrote them:
+        // the head of the body unmasked, then the start of the tail when the
+        // body is shorter than the copy.
         let mut copy = [0; HEAD_LEN];
-        let copy = &mut copy[..head.len()];
-        copy.copy_from_slice(head);
-        self.keys.xor(copy, iv);
+        let copy = &mut copy[..(head.len() + IV_LEN).min(HEAD_LEN)];
+        let (opened, tail) = copy.split_at_mut(head.len());
+        opened.copy_from_slice(head);
+        tail.copy_from_slice(&iv[..tail.len()]);
+        self.keys.xor(opened, iv);
         if !plain(own, copy) {
-            return None;
+            return;
         }
-        head.copy_from_slice(copy);
+        if first_initial(own, copy)
+            && let Err(refused) = self.admit(tails, copy, iv, now)
+        {
+            log_refused(meta.addr, refused);
+            return;
+        }
+        head.copy_from_slice(&copy[..head.len()]);
         if is_long(head) {
             self.keys.xor(rest, past_head(iv));
         }
-        Some(iv)
     }
 
-    /// Whether the server admits `datagram`, an unmasked first Initial of a
-    /// masked client that ends in `tail`; the module documentation gives the
-    /// rule.
+    /// Whether the server admits the datagram that ends in `tail` and starts
+    /// with `head`, the unmasked first bytes of a first Initial of a masked
+    /// client; the module documentation gives the rule. The connection ID it
+    /// reads ends within the first 26 bytes.
     fn admit(
         &self,
         tails: &Mutex<Tails>,
-        datagram: &[u8],
+        head: &[u8],
         tail: [u8; IV_LEN],
         now: &mut Option<u32>,
     ) -> Result<(), Refused> {
-        let length = datagram.get(DCID_LENGTH_OFFSET).copied().unwrap_or(0);
+        let length = head.get(DCID_LENGTH_OFFSET).copied().unwrap_or(0);
         let start = DCID_LENGTH_OFFSET + 1;
-        let id = datagram
+        let id = head
             .get(start..start + usize::from(length))
             .and_then(|id| <&[u8; FIRST_ID_LEN]>::try_from(id).ok())
             .ok_or(Refused::Length(length))?;

@@ -1103,10 +1103,8 @@ pub(crate) fn starts_with_an_initial(datagram: &[u8]) -> bool {
 /// the packet type, the token or the payload, so the rejection does not depend
 /// on anything else in the packet being well formed, and the decoder answers
 /// it by returning rather than by replying. A datagram too short to hold that
-/// byte is one quinn already drops without a reply. The obfuscation layer
-/// under the gate blinds a refused first Initial with it
-/// (`crate::quic::obfuscation`).
-pub(crate) fn blind(datagram: &mut [u8]) {
+/// byte is one quinn already drops without a reply.
+fn blind(datagram: &mut [u8]) {
     if let Some(length) = datagram.get_mut(DCID_LENGTH_OFFSET) {
         *length = IMPOSSIBLE_CID_LENGTH;
     }

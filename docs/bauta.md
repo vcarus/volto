@@ -71,7 +71,7 @@ Set `"socket"` to compare the two, to go back to the plain socket, or when the f
 
 When the server has an [`obfuscation_key`](configuration.md#obfuscation), put the same value in `server.obfuscation_key`. Every datagram to and from the server is then masked, so that a pattern matcher on the path cannot recognise the datagrams as QUIC. With a key the server does not share, `bauta` gets no connection.
 
-The clock of the Mac and the server's clock must agree within two minutes. The server checks the time `bauta` writes into the first packet of each connection, and drops that packet without a reply when the two clocks differ by more. Each attempt then fails as if the server were down, and the `cannot connect to the server` line is written. The server's `debug` log names the reason, as [Obfuscation](configuration.md#obfuscation) describes. Connections already open are not affected.
+The clock of the Mac and the server's clock must agree within two minutes. The server checks the time `bauta` writes into the first packet of each connection, and when the two clocks differ by more it treats that packet as bytes it cannot identify, which never draw the handshake. Each attempt then fails as if the server were down, and the `cannot connect to the server` line is written. The server's `debug` log names the reason, as [Obfuscation](configuration.md#obfuscation) describes. Connections already open are not affected.
 
 ### Checking the file
 
