@@ -211,6 +211,9 @@ pub struct Server {
     /// The `[server] obfuscation_key` the socket was built with, for the
     /// startup line and for the reload, which cannot change it.
     obfuscation: Option<crate::config::ObfuscationKey>,
+    /// What that key expands into, shared with the socket's layer, for
+    /// [`Server::admitted_by_obfuscation`].
+    obfuscation_keys: Option<Arc<obfuscation::Keys>>,
 }
 
 impl Server {
@@ -264,10 +267,13 @@ impl Server {
         // The mask sits under the gate, so the gate judges unmasked
         // datagrams. Without the key there is no layer.
         let obfuscation = config.server.obfuscation_key.clone();
-        let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation {
+        let obfuscation_keys = obfuscation
+            .as_ref()
+            .map(|key| Arc::new(obfuscation::Keys::new(key)));
+        let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation_keys {
             None => (socket, None),
-            Some(key) => {
-                let (masked, own_cids) = obfuscation::Obfuscated::server(socket, key)?;
+            Some(keys) => {
+                let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone())?;
                 (Arc::new(masked), Some(own_cids))
             }
         };
@@ -303,6 +309,7 @@ impl Server {
             listen: config.server.listen,
             ech,
             obfuscation,
+            obfuscation_keys,
             live: Arc::new(RwLock::new(live)),
             roster: Roster::new(),
             resolver,
@@ -528,8 +535,9 @@ impl Server {
 
         // Taking somebody else's slot is a privilege, and a source address
         // that has proved nothing does not have it; [`retry_or_refuse`] says
-        // why.
-        if !incoming.remote_address_validated() {
+        // why. A first datagram the obfuscation layer admitted has proved what
+        // a Retry would; [`Self::admitted_by_obfuscation`] says why.
+        if !incoming.remote_address_validated() && !self.admitted_by_obfuscation(&incoming) {
             retry_or_refuse(incoming, live, max_connections);
             return None;
         }
@@ -569,6 +577,23 @@ impl Server {
             return None;
         }
         Some(incoming)
+    }
+
+    /// Whether `incoming` starts with a first datagram of `bauta`, which a
+    /// full server treats as coming from a validated address.
+    ///
+    /// The obfuscation layer admitted that datagram as fresh, from a holder
+    /// of the key, and once (`obfuscation`), which is what a Retry would
+    /// establish. A Retry would also add a packet the layer cannot judge:
+    /// `bauta`'s next Initial would be addressed to a connection ID the server
+    /// made, which the layer does not judge, so a replay of it would draw an
+    /// answer. The original Destination Connection ID tells such an arrival,
+    /// because only a holder of the key can write one whose tag verifies.
+    /// Without `[server] obfuscation_key` this is always false.
+    fn admitted_by_obfuscation(&self, incoming: &quicapi::Incoming) -> bool {
+        self.obfuscation_keys
+            .as_ref()
+            .is_some_and(|keys| keys.is_first_id(&incoming.orig_dst_cid()))
     }
 
     /// The generation one new connection runs on, and the handshake that runs

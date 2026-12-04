@@ -386,11 +386,14 @@ fn a_first_id_carries_its_time_under_a_tag() {
     let id = keys.first_id(NOW, [1, 2, 3, 4]);
     assert_eq!(id[..8], [0x6b, 0x49, 0xd2, 0x00, 1, 2, 3, 4]);
     assert_eq!(keys.time_of(&id), Some(NOW));
+    assert!(keys.is_first_id(&id));
+    assert!(!keys.is_first_id(&id[..15]), "another length");
     assert_ne!(id, keys.first_id(NOW, [1, 2, 3, 5]), "the nonce is signed");
     for byte in 0..FIRST_ID_LEN {
         let mut changed = id;
         changed[byte] ^= 1;
         assert_eq!(keys.time_of(&changed), None, "byte {byte}");
+        assert!(!keys.is_first_id(&changed), "byte {byte}");
     }
 }
 
@@ -585,7 +588,7 @@ fn masked_server() -> (crate::quicapi::Endpoint, crate::quicapi::ClientConfig) {
     let socket = runtime
         .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
         .expect("wrap");
-    let (masked, own) = Obfuscated::server(socket, &configured_key()).expect("the layer");
+    let (masked, own) = Obfuscated::server(socket, keys()).expect("the layer");
     let server = crate::quicapi::Endpoint::new_with_abstract_socket(
         crate::quic::cid::endpoint_config(Some(own)),
         Some(server_config),

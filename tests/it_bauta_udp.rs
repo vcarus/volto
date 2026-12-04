@@ -19,9 +19,10 @@ use common::bauta::{
 use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, echoes, field_text,
-    numeric_field, open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_tagged_udp_target,
-    spawn_udp_echo_target, spawn_udp_target, udp_round_trip,
+    ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, client_endpoint, echoes,
+    field_text, finish_connect, numeric_field, open_tcp_tunnel, open_udp_session,
+    spawn_echo_target, spawn_tagged_udp_target, spawn_udp_echo_target, spawn_udp_target,
+    udp_round_trip,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -359,6 +360,64 @@ async fn a_handshake_completes_when_a_first_datagram_is_lost() {
         let refused = log.lines_since(mark, &["dropping a masked first Initial", &remote]);
         assert!(refused.is_empty(), "{loss:?}: {refused:?}");
     }
+}
+
+/// Whether `datagram` starts with a QUIC version 1 Retry packet: the first
+/// byte of a long header of type 3 (RFC 9000 section 17.2.5), and version 1.
+fn is_retry(datagram: &[u8]) -> bool {
+    datagram.first().is_some_and(|first| first & 0xf0 == 0xf0)
+        && datagram.get(1..5) == Some(&[0, 0, 0, 1][..])
+}
+
+/// At `max_connections`, a server with `obfuscation_key` asks a plain
+/// newcomer for a Retry, and evicts for a masked `bauta` at once.
+///
+/// The layer admitted `bauta`'s first datagram as fresh and from a holder of
+/// the key, once, which is what a Retry would establish. So the server treats
+/// it as a validated address: the forwarder sees no Retry, the server logs no
+/// request to validate, and `bauta` takes the slot of the plain newcomer,
+/// which never authenticated. The server's first answer to `bauta` is its
+/// handshake flight, at least 1200 bytes, where a Retry carries no padding.
+#[tokio::test]
+async fn a_full_server_asks_a_plain_newcomer_for_a_retry_and_not_a_masked_bauta() {
+    let log = SharedBuffer::shared("volto=debug");
+    let server = TestServer::start_with(&format!(
+        "{}[limits]\nmax_connections = 1\n{ALLOW_PRIVATE}",
+        obfuscation(OBFUSCATION_KEY)
+    ))
+    .await;
+    // Holds the one slot and never authenticates.
+    let _parked = H3Client::connect(&server).await;
+
+    let plain = Forwarder::start(server.addr, Loss::Nothing).await;
+    let endpoint = client_endpoint(&server.ca, &["h3"]);
+    let _newcomer = finish_connect(&endpoint, plain.addr)
+        .await
+        .expect("a plain newcomer is admitted after its Retry");
+    assert!(
+        plain
+            .recorded()
+            .iter()
+            .any(|(direction, datagram)| *direction == Direction::ToClient && is_retry(datagram)),
+        "a plain newcomer at a full server draws a Retry"
+    );
+
+    let masked = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mark = log.mark();
+    let bauta = masked_bauta_via(&server, &masked).await;
+    let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
+    echo_through(&mut tunnel, b"in the plain newcomer's slot").await;
+    let remote = format!("remote={}", masked.server_side);
+    let asked = log.lines_since(mark, &["asking an unvalidated address", &remote]);
+    assert!(asked.is_empty(), "{asked:?}");
+    let evicted = log.lines_since(mark, &["evicting the oldest connection", &remote]);
+    assert_eq!(evicted.len(), 1, "{evicted:?}");
+    let (_, answer) = masked
+        .recorded()
+        .into_iter()
+        .find(|(direction, _)| *direction == Direction::ToClient)
+        .expect("an answer");
+    assert!(answer.len() >= 1200, "{} bytes", answer.len());
 }
 
 /// Many datagrams cross in both directions. The order they arrive in is not

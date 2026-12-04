@@ -263,6 +263,12 @@ impl Keys {
         id
     }
 
+    /// Whether `id` is a first connection ID of `bauta`: [`FIRST_ID_LEN`]
+    /// bytes whose tag verifies. Only a holder of the key can write one.
+    pub(crate) fn is_first_id(&self, id: &[u8]) -> bool {
+        <&[u8; FIRST_ID_LEN]>::try_from(id).is_ok_and(|id| self.time_of(id).is_some())
+    }
+
     /// The time in `id`, a first connection ID, when its tag verifies.
     fn time_of(&self, id: &[u8; FIRST_ID_LEN]) -> Option<u32> {
         let (signed, tag) = id.split_at(TIME_LEN + NONCE_LEN);
@@ -724,14 +730,11 @@ impl Obfuscated {
         Self::new(inner, keys, Side::Client)
     }
 
-    /// The server's socket `inner` under the mask of `key`, and the key the
+    /// The server's socket `inner` under the mask of `keys`, and the key the
     /// endpoint's connection ID generator has to be built with, which the
     /// layer tells the server's own connection IDs by. The key is drawn at
     /// random, as quinn draws its default generator's.
-    pub(crate) fn server(
-        inner: Arc<dyn AsyncUdpSocket>,
-        key: &ObfuscationKey,
-    ) -> Result<(Self, u64)> {
+    pub(crate) fn server(inner: Arc<dyn AsyncUdpSocket>, keys: Arc<Keys>) -> Result<(Self, u64)> {
         let mut own = [0; 8];
         crate::tls::random_bytes(&mut own)?;
         let own = u64::from_le_bytes(own);
@@ -739,7 +742,7 @@ impl Obfuscated {
             own: HashedConnectionIdGenerator::from_key(own),
             tails: Mutex::default(),
         };
-        Ok((Self::new(inner, Arc::new(Keys::new(key)), side), own))
+        Ok((Self::new(inner, keys, side), own))
     }
 }
 
