@@ -150,8 +150,12 @@ fn debug_output_redacts_passwords() {
     assert!(rendered.contains("user1"), "{rendered}");
 }
 
-/// The base64 of the bytes 0 to 31, a well-formed `obfuscation_key`.
+/// The base64 of the bytes 0 to 31, a well-formed `obfuscation_key`, and the
+/// one the crate's unit tests mask under.
 pub(crate) const OBFUSCATION_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// The value `script/config.example.toml` writes for `obfuscation_key`.
+const EXAMPLE_PLACEHOLDER_OBFUSCATION_KEY: &str = "replace-me-with-the-output-of-openssl-rand";
 
 /// A well-formed `obfuscation_key` loads as its 32 bytes, and `Debug` shows
 /// none of it.
@@ -439,6 +443,14 @@ fn the_example_documents_every_key_and_pins_every_default() {
         );
     }
 
+    // The example's `obfuscation_key` is a placeholder the server refuses, so
+    // that no copy of the file carries a usable key.
+    let refused = toml::from_str::<Config>(&text).expect_err("the placeholder is refused");
+    assert!(
+        refused.to_string().contains("server.obfuscation_key"),
+        "{refused}"
+    );
+    let text = text.replace(EXAMPLE_PLACEHOLDER_OBFUSCATION_KEY, OBFUSCATION_KEY);
     let cfg: Config =
         toml::from_str(&text).expect("the example with every key uncommented must still parse");
     assert_valid_apart_from_certs(&cfg, "the example with every key uncommented");

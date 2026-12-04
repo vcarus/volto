@@ -60,7 +60,9 @@ key = "/etc/volto/privkey.pem"
 # on the path cannot recognise it as QUIC. A client without the key is served
 # as before on the same port. Read at startup only: a reload that finds it
 # changed keeps the old one and says a restart is needed. Not set by default.
-#obfuscation_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+# Make one with: openssl rand -base64 32
+# The value below is a placeholder, which the server refuses.
+#obfuscation_key = "replace-me-with-the-output-of-openssl-rand"
 
 [auth]
 # Credentials accepted on every CONNECT request, as HTTP Basic.

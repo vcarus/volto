@@ -61,9 +61,11 @@
 //! Negotiation packet is, is never masked.
 //!
 //! Both tests rest on the 40-bit signature of quinn's
-//! `HashedConnectionIdGenerator`. A plain client's connection ID passes the
-//! test for `bauta`'s by chance once in 2^40, and the cost is one packet that
-//! client cannot read, which QUIC sends again.
+//! `HashedConnectionIdGenerator`. A plain client's 8-byte connection ID
+//! passes the test for `bauta`'s by chance once in 2^40. The send rule
+//! matches per connection ID, so the server then masks every packet it sends
+//! to that ID, the client cannot read them, and that connection fails. The
+//! client's next connection draws other IDs.
 //!
 //! # A replayed first packet
 //!
@@ -190,15 +192,21 @@ const WINDOW: u32 = 120;
 /// admitted, and it leaves once the clock is [`WINDOW`] past its time and past
 /// the time of every tail before it, each of which was admitted no later. 4096
 /// tails in 240 seconds are 17 admitted first datagrams per second. The
-/// `bauta`s of one key send one or two per connection attempt and one more
-/// each time quinn sends its first Initial again, which is far fewer. The set
-/// takes about 160 KiB at most.
+/// `bauta`s of one key send one or two per connection attempt, and as many
+/// again each time quinn sends its first flight again: a ClientHello in two
+/// datagrams is two more tails. That is far fewer. The set takes about 220 KiB
+/// at most: a `VecDeque` of 4096 entries of 20 bytes, about 80 KiB, and a
+/// `HashSet` of 8192 buckets of 17 bytes, about 136 KiB.
 const MAX_TAILS: usize = 4096;
 
 /// Longer than any endpoint lives, and short enough that quinn's
 /// `last + min_reset_interval` cannot overflow. std's `Instant` on macOS and
 /// on Linux holds the seconds since boot in an `i64` (`CLOCK_UPTIME_RAW` and
 /// `CLOCK_MONOTONIC`), and this adds 2^32 seconds, about 136 years, to it.
+///
+/// The cost: after its one reset, `bauta` resets no connection of the server
+/// that it has dropped without a close. The server then holds each such
+/// connection until its idle timeout.
 const ONE_RESET: Duration = Duration::from_secs(1 << 32);
 
 /// What `[server] obfuscation_key` expands into, once per process.
@@ -303,7 +311,9 @@ impl Keys {
     /// server configuration, which a client endpoint always is. Both are held
     /// by `stateless_reset`'s one check, which sends nothing while `last +
     /// min_reset_interval > now`. With [`ONE_RESET`] as the interval the
-    /// endpoint sends one reset, whose tail occurs once, as a tag does.
+    /// endpoint sends one reset, whose tail occurs once, as a tag does. After
+    /// it, a connection of the server that `bauta` dropped without a close is
+    /// not reset, and lives on the server until the server's idle timeout.
     pub(crate) fn client_endpoint_config(&self) -> EndpointConfig {
         let mut config = EndpointConfig::default();
         let key = self.client_ids;
@@ -329,7 +339,7 @@ impl Keys {
 
     /// Unmasks `datagram` in place, as its receiver: the head of the body,
     /// then the rest when the head shows a long header.
-    fn unmask(&self, datagram: &mut [u8]) {
+    pub(super) fn unmask(&self, datagram: &mut [u8]) {
         if let Some((body, iv)) = split(datagram) {
             let (head, rest) = body.split_at_mut(body.len().min(HEAD_LEN));
             self.xor(head, iv);
@@ -484,9 +494,12 @@ enum Refused {
 
 /// Logs one refused masked first Initial.
 ///
-/// DEBUG: a sender repeats it at will (D97). The fields are a reason, a
-/// length and a number of seconds, so the line carries no byte of the key and
-/// none a sender chose.
+/// DEBUG: a sender repeats it at will (D97). The fields are the remote
+/// address, which any sender can choose, a reason, and one number: the
+/// length of the connection ID or the seconds between the two clocks. The
+/// length is a byte of the unmasked datagram, and the seconds come from a time
+/// under a tag that verified, so only a holder of the key can choose either.
+/// No field carries a byte of the key.
 fn log_refused(remote: SocketAddr, refused: Refused) {
     match refused {
         Refused::Length(length) => debug!(
@@ -528,9 +541,15 @@ fn log_refused(remote: SocketAddr, refused: Refused) {
 /// A tail leaves only once the time in its datagram is no longer acceptable:
 /// the server's clock is more than [`WINDOW`] ahead of it. Tails leave in the
 /// order they came, so one whose time is older than an earlier one's waits
-/// for that one to leave. A tail is therefore never forgotten while its
-/// datagram could be admitted again. A clock stepped back keeps every tail
-/// longer, which refuses nothing that should pass.
+/// for that one to leave. With a steady clock a tail is therefore never
+/// forgotten while its datagram could be admitted again.
+///
+/// A clock stepped forward by more than [`WINDOW`] lets every tail go at the
+/// next admission, as a restart empties the set. After the clock is stepped
+/// back, a datagram recorded in the two minutes before the step can be
+/// admitted once. Remembering the highest clock seen would close that, and
+/// would let one transient forward error of the clock refuse every `bauta`
+/// for as long as the error was large, with nothing to show why.
 ///
 /// When [`MAX_TAILS`] are held, a new first datagram is refused until a tail
 /// leaves. Letting the oldest tail go instead would make its datagram

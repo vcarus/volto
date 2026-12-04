@@ -1215,9 +1215,15 @@ async fn a_rewritten_config_keeps_the_log_keys_the_server_started_with() {
 /// `[server] obfuscation_key` is a startup key: a reload that sets, removes
 /// or replaces it is accepted, keeps the key the socket was built with, and
 /// says so without writing either key. A reload that keeps it says nothing.
+/// After each reload a plain client and a `bauta` with the original key are
+/// both served.
 #[tokio::test]
 async fn a_reload_cannot_change_the_obfuscation_key() {
-    use common::bauta::{OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, obfuscation};
+    use common::bauta::{
+        OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, config_text, obfuscation, start_bauta_with,
+        tcp_connect, with_obfuscation,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let server =
         TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await;
@@ -1246,5 +1252,21 @@ async fn a_reload_cannot_change_the_obfuscation_key() {
         let target = spawn_echo_target().await;
         let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
         echoes(&mut stream, b"after the reload").await;
+
+        // So is a `bauta` with the key the server started with.
+        let text = config_text(server.addr, &server.ca, "unused", "127.0.0.1:0");
+        let bauta = start_bauta_with(
+            common::TempDir::new("bauta-reload"),
+            &with_obfuscation(&text, OBFUSCATION_KEY),
+        )
+        .await;
+        let mut tunnel = tcp_connect(&bauta, target).await;
+        tunnel.write_all(b"masked").await.expect("write");
+        let mut back = [0; 6];
+        tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut back))
+            .await
+            .expect("the echo must arrive")
+            .expect("read the echo");
+        assert_eq!(&back, b"masked", "{extra}");
     }
 }

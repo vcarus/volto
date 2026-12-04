@@ -78,8 +78,10 @@ const READING: (&str, &str) = (
 /// dependency, would reach it through. `clock_gettime_dynamic`, `RealtimeCoarse`
 /// and `RealtimeAlarm` are the other `rustix` names for the same clock. They are
 /// listed on their own because an identifier entry matches only a whole
-/// identifier (see [`names`]).
-const WALL_CLOCK: [&str; 12] = [
+/// identifier (see [`names`]). `UnixTime::now(` is the call of
+/// `rustls-pki-types`, already a dependency, that reads the wall clock and
+/// returns its own type, which certificate checks take.
+const WALL_CLOCK: [&str; 13] = [
     "SystemTime",
     "UNIX_EPOCH",
     "chrono",
@@ -92,6 +94,7 @@ const WALL_CLOCK: [&str; 12] = [
     "Realtime",
     "RealtimeCoarse",
     "RealtimeAlarm",
+    "UnixTime::now(",
 ];
 
 /// Whether `code` names the [`WALL_CLOCK`] entry `entry`.

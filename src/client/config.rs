@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn an_obfuscation_key_loads_and_a_malformed_one_is_refused_unquoted() {
-        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let key = crate::config::tests::OBFUSCATION_KEY;
         let config = parse(&file(&format!("obfuscation_key = \"{key}\""), "")).expect("valid");
         assert_eq!(config.obfuscation_key.expect("a key").bytes()[31], 31);
         for value in ["not base64!", &key[4..]] {

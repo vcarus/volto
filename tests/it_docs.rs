@@ -376,6 +376,14 @@ fn every_configuration_key_is_documented_and_every_documented_key_parses() {
         let value = example
             .get(&(table.clone(), key.clone()))
             .unwrap_or_else(|| panic!("[{table}].{key} has no value in the example"));
+        // The example's `obfuscation_key` is a placeholder the server
+        // refuses, so that no copy of the file carries a usable key. A value
+        // of the right form, base64 of 32 zero bytes, stands in for it.
+        let value = if (table.as_str(), key.as_str()) == ("server", "obfuscation_key") {
+            "\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\""
+        } else {
+            value.as_str()
+        };
         document.push_str(&format!("{key} = {value}\n"));
     }
 

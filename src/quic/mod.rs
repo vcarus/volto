@@ -826,6 +826,14 @@ impl Server {
     }
 }
 
+/// Unmasks `datagram` in place as `bauta` and the server unmask what they
+/// receive under `key` (`obfuscation`), for the tests that read the wire
+/// between them. Nothing in the crate calls it.
+#[doc(hidden)]
+pub fn unmask(key: &crate::config::ObfuscationKey, datagram: &mut [u8]) {
+    obfuscation::Keys::new(key).unmask(datagram);
+}
+
 /// A QUIC client endpoint for a server at `server`, or for a server named by
 /// a host name when it is `None`, with the client's transport parameters and
 /// `tls`, whose packets `datapath` carries.
@@ -847,17 +855,17 @@ pub(crate) fn client_endpoint(
         ipv6: server.is_some_and(|server| server.is_ipv6()),
         interface: None,
     };
-    let carriage = Carriage::new(obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key))))?;
-    let config = carriage.keys.as_deref().map_or_else(
+    let sockets = ClientSockets::new(obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key))))?;
+    let config = sockets.keys.as_deref().map_or_else(
         quicapi::EndpointConfig::default,
         obfuscation::Keys::client_endpoint_config,
     );
-    let socket = carriage.socket(client_socket(bound.ipv6, bound.interface)?)?;
+    let socket = sockets.wrap_std(client_socket(bound.ipv6, bound.interface)?)?;
     let mut endpoint =
-        quicapi::Endpoint::new_with_abstract_socket(config, None, socket, carriage.runtime.clone())
+        quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
     tls.transport_config(Arc::new(transport::client_transport_config()?));
-    if let Some(keys) = &carriage.keys {
+    if let Some(keys) = &sockets.keys {
         tls.initial_dst_cid_provider(keys.first_ids());
     }
     endpoint.set_default_client_config(tls);
@@ -865,7 +873,7 @@ pub(crate) fn client_endpoint(
         Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
         #[cfg(target_os = "macos")]
         Datapath::NetworkFramework => Carrier::Flows(
-            nw::Flows::new(&endpoint, &carriage, server)
+            nw::Flows::new(&endpoint, &sockets, server)
                 .context("failed to open the client's first Network.framework flow")?,
         ),
         #[cfg(not(target_os = "macos"))]
@@ -873,14 +881,14 @@ pub(crate) fn client_endpoint(
     };
     Ok(ClientEndpoint {
         endpoint,
-        carriage,
+        sockets,
         carrier,
     })
 }
 
-/// The one place that decides what a socket is wrapped in before it goes
-/// under the client's endpoint: the mask of `obfuscation` when `[server]
-/// obfuscation_key` is set, and nothing otherwise.
+/// The one place that puts a socket under the client's endpoint, masked by
+/// `obfuscation` when `[server] obfuscation_key` is set, and as it is
+/// otherwise.
 ///
 /// Every socket the endpoint takes comes through it: the first one, the new
 /// socket of a retarget ([`rebind_socket`]), each Network.framework flow and
@@ -890,12 +898,12 @@ pub(crate) fn client_endpoint(
 /// `rebind_abstract` (quinn 0.11.12 `src/endpoint.rs`), and this is the same
 /// runtime the endpoint runs on.
 #[derive(Clone)]
-pub(crate) struct Carriage {
+pub(crate) struct ClientSockets {
     runtime: Arc<dyn quicapi::Runtime>,
     keys: Option<Arc<obfuscation::Keys>>,
 }
 
-impl Carriage {
+impl ClientSockets {
     /// On quinn's runtime, masking under `keys` if there are any.
     fn new(keys: Option<Arc<obfuscation::Keys>>) -> Result<Self> {
         let runtime = quicapi::default_runtime()
@@ -912,7 +920,7 @@ impl Carriage {
     }
 
     /// A std `socket` on the runtime, masked if the client masks.
-    fn socket(
+    fn wrap_std(
         &self,
         socket: std::net::UdpSocket,
     ) -> std::io::Result<Arc<dyn quicapi::AsyncUdpSocket>> {
@@ -953,7 +961,7 @@ pub(crate) struct Target {
 /// The client's endpoint, and the one owner of what carries its packets.
 pub(crate) struct ClientEndpoint {
     endpoint: quicapi::Endpoint,
-    carriage: Carriage,
+    sockets: ClientSockets,
     carrier: Carrier,
 }
 
@@ -979,13 +987,13 @@ impl ClientEndpoint {
                 let mut bound = bound.lock().unwrap_or_else(PoisonError::into_inner);
                 rebind_socket(
                     &self.endpoint,
-                    &self.carriage,
+                    &self.sockets,
                     &mut bound,
                     Binding::of(target),
                 )
             }
             #[cfg(target_os = "macos")]
-            Carrier::Flows(flows) => flows.retarget(&self.endpoint, &self.carriage, target).await,
+            Carrier::Flows(flows) => flows.retarget(&self.endpoint, &self.sockets, target).await,
         }
     }
 
@@ -1026,17 +1034,20 @@ impl Binding {
 }
 
 /// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, through
-/// `carriage`, unless `bound` says its socket is one already.
+/// `sockets`, unless `bound` says its socket is one already.
 fn rebind_socket(
     endpoint: &quicapi::Endpoint,
-    carriage: &Carriage,
+    sockets: &ClientSockets,
     bound: &mut Binding,
     wanted: Binding,
 ) -> Result<()> {
     if *bound != wanted {
-        let socket = carriage.socket(client_socket(wanted.ipv6, wanted.interface)?)?;
-        endpoint
-            .rebind_abstract(socket)
+        let socket = client_socket(wanted.ipv6, wanted.interface)?;
+        // `Endpoint::rebind` wraps the socket and moves the endpoint in one
+        // call, and so does this, with one context for either failure.
+        sockets
+            .wrap_std(socket)
+            .and_then(|socket| endpoint.rebind_abstract(socket))
             .context("failed to move the endpoint to the new socket")?;
         *bound = wanted;
     }

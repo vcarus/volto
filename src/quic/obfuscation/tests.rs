@@ -4,9 +4,8 @@ use proptest::prelude::*;
 use serde::Deserialize as _;
 
 use super::*;
-
-/// The key every test masks under: the bytes 0 to 31.
-const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+// The key every test masks under: the bytes 0 to 31.
+use crate::config::tests::OBFUSCATION_KEY as KEY;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 
@@ -544,7 +543,7 @@ fn a_full_set_refuses_until_a_tail_leaves() {
 
 #[test]
 fn the_clock_reads_the_unix_time() {
-    // 2026-12-01 and 2100-01-01, in Unix seconds.
+    // 2026-11-18 and 2100-01-01, in Unix seconds.
     assert!((1_795_000_000..4_102_444_800).contains(&unix_seconds()));
 }
 
@@ -577,7 +576,8 @@ async fn first_flight(first: Arc<dyn Fn() -> ConnectionId + Send + Sync>) -> Vec
 
 /// How long a test waits for an answer that must not come. A masked server
 /// on loopback answers a first flight it admits within a few milliseconds,
-/// since quinn sends its first flight as soon as it reads the ClientHello.
+/// since quinn sends its first flight as soon as it reads the ClientHello;
+/// `a_good_first_flight_is_answered_at_once` holds it under half of this.
 const SILENCE: Duration = Duration::from_secs(1);
 
 /// No answer, as [`handshake_answers`] counts them.
@@ -650,8 +650,8 @@ async fn answers_to(flight: &[Vec<u8>]) -> Vec<(Duration, Vec<u8>)> {
 
 /// The control of the two tests after it, which differ from it in the first
 /// connection ID alone: a first flight `bauta`'s provider makes now is
-/// answered, well within [`SILENCE`]. The ClientHello of the loopback
-/// configuration has a post-quantum key share, so the flight is two
+/// answered, within half of [`SILENCE`]. The ClientHello of the loopback
+/// configuration has a post-quantum key share, so the flight starts with two
 /// datagrams under one 16-byte connection ID.
 #[tokio::test]
 async fn a_good_first_flight_is_answered_at_once() {
@@ -662,7 +662,10 @@ async fn a_good_first_flight_is_answered_at_once() {
     assert_eq!(first[0][6..22], first[1][6..22], "one connection ID");
     let answers = handshake_answers(&answers_to(&flight[..2]).await);
     assert!(!answers.is_empty());
-    assert!(answers[0] < SILENCE / 10, "{answers:?}");
+    // The other tests read silence after waiting [`SILENCE`]. That reading
+    // holds while an answer comes in half that time, which a loaded runner
+    // in a debug build meets with room to spare.
+    assert!(answers[0] < SILENCE / 2, "{answers:?}");
 }
 
 #[tokio::test]
@@ -916,7 +919,7 @@ async fn a_masked_connection_survives_a_move_to_a_new_socket() {
         ipv6: false,
         interface: None,
     };
-    rebind_socket(&client.endpoint, &client.carriage, &mut bound, wanted).expect("the move");
+    rebind_socket(&client.endpoint, &client.sockets, &mut bound, wanted).expect("the move");
     let after = client.local_addr().unwrap();
     assert_ne!(after.port(), before.port());
 

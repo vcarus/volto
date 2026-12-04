@@ -83,12 +83,13 @@ impl ConnectionIdGenerator for NoStatelessReset {
 /// quinn's default endpoint configuration with [`NoStatelessReset`] as its
 /// connection ID generator. Always installed; there is no configuration key.
 ///
-/// With `obfuscation`, the generator under the wrapper is keyed with it
-/// rather than with a key of its own, so that the obfuscation layer can tell
-/// the server's connection IDs by the same key (`super::obfuscation`).
-pub(crate) fn endpoint_config(obfuscation: Option<u64>) -> quicapi::EndpointConfig {
+/// With `own_ids_key`, the key of the server's own connection IDs, the
+/// generator under the wrapper is keyed with it rather than with a key of its
+/// own, so that the obfuscation layer can tell the server's connection IDs by
+/// the same key (`super::obfuscation`).
+pub(crate) fn endpoint_config(own_ids_key: Option<u64>) -> quicapi::EndpointConfig {
     let mut config = quicapi::EndpointConfig::default();
-    config.cid_generator(move || match obfuscation {
+    config.cid_generator(move || match own_ids_key {
         None => Box::new(NoStatelessReset::new()),
         Some(key) => Box::new(NoStatelessReset(HashedConnectionIdGenerator::from_key(key))),
     });

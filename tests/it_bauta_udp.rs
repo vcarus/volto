@@ -14,15 +14,15 @@ use std::time::Duration;
 
 use common::bauta::{
     Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, obfuscation, start_bauta,
-    start_bauta_at, start_bauta_on, start_bauta_with, with_obfuscation,
+    start_bauta_at, start_bauta_on, start_bauta_with, tcp_connect, unmasked, with_obfuscation,
 };
 use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, GATE_LOCALHOST, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer,
-    client_endpoint, echoes, field_text, finish_connect, numeric_field, open_tcp_tunnel,
-    open_udp_session, spawn_echo_target, spawn_tagged_udp_target, spawn_udp_echo_target,
-    spawn_udp_target, udp_round_trip,
+    client_endpoint, echoes, field_text, finish_connect, is_version_negotiation, numeric_field,
+    open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_tagged_udp_target,
+    spawn_udp_echo_target, spawn_udp_target, udp_round_trip,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -187,13 +187,6 @@ async fn gated_masked_server() -> TestServer {
     TestServer::start_with(&format!("{}{GATE_LOCALHOST}", obfuscation(OBFUSCATION_KEY))).await
 }
 
-/// Whether `datagram` is a Version Negotiation packet: a long header with
-/// version 0 (RFC 9000 section 17.2.1).
-fn is_version_negotiation(datagram: &[u8]) -> bool {
-    datagram.first().is_some_and(|first| first & 0x80 != 0)
-        && datagram.get(1..5) == Some(&[0, 0, 0, 0][..])
-}
-
 /// A `bauta` with the server's key that reaches `server` through `forwarder`.
 async fn masked_bauta_via(server: &TestServer, forwarder: &Forwarder) -> Bauta {
     let text = config_text(forwarder.addr, &server.ca, "unused", "127.0.0.1:0");
@@ -222,13 +215,15 @@ async fn echo_through(tunnel: &mut TcpStream, payload: &[u8]) {
 /// No datagram starts with a version 1 long header, and no datagram has the
 /// version 1 at bytes 1 to 4 whatever its first byte.
 ///
-/// The first byte, over at least 2000 datagrams, takes more than 192 values,
-/// and has its top bit set in at least a quarter of them. The mask makes the
-/// byte uniform. The chance that 2000 uniform bytes miss 64 values or more is
-/// below C(256, 64) * (3/4)^2000, which is under 2^-600, and the chance that
-/// fewer than a quarter have the top bit is below e^-250 (Hoeffding), so
-/// neither bound fails by chance. Unmasked, the top bit is the long header
-/// bit, which only the few packets of a handshake have.
+/// The first byte, over at least 2000 datagrams, takes more than 192 values.
+/// In each direction, over at least 500 datagrams, it has its top bit set in
+/// at least a quarter of them. The mask makes the byte uniform. The chance
+/// that 2000 uniform bytes miss 64 values or more is below C(256, 64) *
+/// (3/4)^2000, which is under 2^-600, and the chance that fewer than a
+/// quarter of 500 have the top bit is below e^-62 (Hoeffding), so neither
+/// bound fails by chance. Unmasked, the top bit is the long header bit, which
+/// only the few packets of a handshake have, so a direction left unmasked
+/// fails the second bound.
 #[tokio::test]
 async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic() {
     let server = masked_server().await;
@@ -261,17 +256,23 @@ async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic
         .filter_map(|(_, datagram)| datagram.first().copied())
         .collect();
     assert!(first_bytes.len() > 192, "{} values", first_bytes.len());
-    let top_bit = recorded
-        .iter()
-        .filter(|(_, datagram)| datagram.first().is_some_and(|first| first & 0x80 != 0))
-        .count();
-    assert!(
-        top_bit * 4 >= recorded.len(),
-        "{top_bit} of {}",
-        recorded.len()
-    );
     for direction in [Direction::ToServer, Direction::ToClient] {
-        assert!(recorded.iter().any(|(each, _)| *each == direction));
+        let firsts: Vec<u8> = recorded
+            .iter()
+            .filter(|(each, _)| *each == direction)
+            .filter_map(|(_, datagram)| datagram.first().copied())
+            .collect();
+        let top_bit = firsts.iter().filter(|first| **first & 0x80 != 0).count();
+        assert!(
+            firsts.len() >= 500,
+            "{direction:?}: {} datagrams",
+            firsts.len()
+        );
+        assert!(
+            top_bit * 4 >= firsts.len(),
+            "{direction:?}: {top_bit} of {}",
+            firsts.len()
+        );
     }
 }
 
@@ -333,9 +334,15 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     let mut plain_tunnel = open_tcp_tunnel(&mut plain, &target.to_string()).await;
     echoes(&mut plain_tunnel, b"plain, before").await;
 
+    // A ClientHello in two datagrams under one 16-byte connection ID, and
+    // whatever a loaded runner had `bauta` send again before the answer.
     let flight = forwarder.first_flight();
-    assert_eq!(flight.len(), 2, "a ClientHello in two datagrams");
-    assert_eq!(replay(&log, &server, &flight).await, NONE);
+    assert!(flight.len() >= 2, "{} datagrams", flight.len());
+    let first = [unmasked(&flight[0]), unmasked(&flight[1])];
+    assert_eq!(first[0][5], 16, "a first connection ID");
+    assert_eq!(first[0][1..22], first[1][1..22], "one connection ID");
+    let flight = &flight[..2];
+    assert_eq!(replay(&log, &server, flight).await, NONE);
     echo_through(&mut tunnel, b"after").await;
     echoes(&mut plain_tunnel, b"plain, after").await;
 
@@ -351,7 +358,7 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     log.wait_for_line(mark, &["connection closed", &remote])
         .await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(replay(&log, &server, &flight).await, NONE);
+    assert_eq!(replay(&log, &server, flight).await, NONE);
     echoes(&mut plain_tunnel, b"plain, at the end").await;
 }
 
@@ -375,7 +382,8 @@ async fn a_replayed_first_flight_draws_no_handshake_from_a_server_without_the_ga
     echo_through(&mut tunnel, b"before").await;
 
     let flight = forwarder.first_flight();
-    for answer in replay(&log, &server, &flight).await {
+    assert!(flight.len() >= 2, "{} datagrams", flight.len());
+    for answer in replay(&log, &server, &flight[..2]).await {
         assert!(
             is_version_negotiation(&answer),
             "{} bytes, starting {:02x?}",
@@ -609,37 +617,6 @@ async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
         .filter(|line| field_text(line, "port") == port)
         .count();
     assert_eq!(asked, 1, "the server was asked about the refused target");
-}
-
-/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and
-/// returns the socket once the answer is success.
-async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
-    let SocketAddr::V4(target) = target else {
-        panic!("an IPv4 target");
-    };
-    let mut socket = TcpStream::connect(bauta.addr)
-        .await
-        .expect("reach the listener");
-    socket
-        .write_all(&[5, 1, 0])
-        .await
-        .expect("send the greeting");
-    let mut method = [0; 2];
-    socket
-        .read_exact(&mut method)
-        .await
-        .expect("read the method");
-    let mut request = vec![5, 1, 0, 1];
-    request.extend_from_slice(&target.ip().octets());
-    request.extend_from_slice(&target.port().to_be_bytes());
-    socket.write_all(&request).await.expect("send the request");
-    let mut reply = [0; 10];
-    tokio::time::timeout(TIMEOUT, socket.read_exact(&mut reply))
-        .await
-        .expect("the reply must arrive")
-        .expect("read the reply");
-    assert_eq!(reply[..2], [5, 0], "success");
-    socket
 }
 
 /// The flows of every association together stop at the link's bound, and a

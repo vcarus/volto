@@ -9,12 +9,14 @@
 use std::net::SocketAddr;
 
 use rustls::pki_types::CertificateDer;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use volto::client::Client;
 use volto::client::config::Config;
 
-use super::{TempDir, TestServer};
+use super::{TIMEOUT, TempDir, TestServer};
 
 /// A running `bauta`, stopped when dropped.
 pub struct Bauta {
@@ -59,6 +61,49 @@ pub fn obfuscation(key: &str) -> String {
 /// `text`, a `bauta` configuration, with `key` as its `obfuscation_key`.
 pub fn with_obfuscation(text: &str, key: &str) -> String {
     text.replacen("[server]\n", &format!("[server]\n{}", obfuscation(key)), 1)
+}
+
+/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and
+/// returns the socket once the answer is success.
+pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
+    let SocketAddr::V4(target) = target else {
+        panic!("an IPv4 target");
+    };
+    let mut socket = TcpStream::connect(bauta.addr)
+        .await
+        .expect("reach the listener");
+    socket
+        .write_all(&[5, 1, 0])
+        .await
+        .expect("send the greeting");
+    let mut method = [0; 2];
+    socket
+        .read_exact(&mut method)
+        .await
+        .expect("read the method");
+    let mut request = vec![5, 1, 0, 1];
+    request.extend_from_slice(&target.ip().octets());
+    request.extend_from_slice(&target.port().to_be_bytes());
+    socket.write_all(&request).await.expect("send the request");
+    let mut reply = [0; 10];
+    tokio::time::timeout(TIMEOUT, socket.read_exact(&mut reply))
+        .await
+        .expect("the reply must arrive")
+        .expect("read the reply");
+    assert_eq!(reply[..2], [5, 0], "success");
+    socket
+}
+
+/// `datagram`, recorded on the wire under [`OBFUSCATION_KEY`], as its
+/// receiver unmasks it.
+pub fn unmasked(datagram: &[u8]) -> Vec<u8> {
+    use serde::Deserialize as _;
+
+    let text = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(OBFUSCATION_KEY);
+    let key = volto::config::ObfuscationKey::deserialize(text).expect("a key");
+    let mut datagram = datagram.to_vec();
+    volto::quic::unmask(&key, &mut datagram);
+    datagram
 }
 
 /// The SHA-256 fingerprint of `ca` in lowercase hex, without colons.

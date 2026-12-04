@@ -643,8 +643,8 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
         remote: address,
         interface: None,
     };
-    let carriage = Carriage::new(None).unwrap();
-    let supervisor = Supervisor::new(&client, &carriage, target, reports.clone()).unwrap();
+    let sockets = ClientSockets::new(None).unwrap();
+    let supervisor = Supervisor::new(&client, &sockets, target, reports.clone()).unwrap();
     let (_targets, retargets) = mpsc::unbounded_channel();
     let supervisor = tokio::spawn(supervisor.run(inbox, retargets, Arc::default()));
 
@@ -726,8 +726,8 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
         )
     };
     let first = at(4443, None);
-    let carriage = Carriage::new(None).unwrap();
-    let mut supervisor = Supervisor::new(&client, &carriage, first, reports).unwrap();
+    let sockets = ClientSockets::new(None).unwrap();
+    let mut supervisor = Supervisor::new(&client, &sockets, first, reports).unwrap();
 
     supervisor.retarget(first).unwrap();
     assert_eq!(current(&supervisor), (FIRST_FLOW, first));
