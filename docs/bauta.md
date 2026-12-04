@@ -67,6 +67,12 @@ This needs macOS and Surge running. On another system a name is refused when the
 
 Set `"socket"` to compare the two, to go back to the plain socket, or when the fallback line appears. Each connection's `connected to the server` line says which one carried it.
 
+### Obfuscation
+
+When the server has an [`obfuscation_key`](configuration.md#obfuscation), put the same value in `server.obfuscation_key`. Every datagram to and from the server is then masked, so that a pattern matcher on the path cannot recognise the datagrams as QUIC. With a key the server does not share, `bauta` gets no connection.
+
+The clock of the Mac and the server's clock must agree within two minutes. The server checks the time `bauta` writes into the first packet of each connection, and drops that packet without a reply when the two clocks differ by more. Each attempt then fails as if the server were down, and the `cannot connect to the server` line is written. The server's `debug` log names the reason, as [Obfuscation](configuration.md#obfuscation) describes. Connections already open are not affected.
+
 ### Checking the file
 
 `--check-config` reads and checks the file, and exits without opening a socket:
@@ -90,7 +96,7 @@ A good file prints one line on stdout and exits 0. A bad one prints the reason o
 
 ## Logs
 
-`bauta` writes its log to stdout. Surge sends the process's stdout and stderr to `/tmp/Surge-External-NAME.log`, where `NAME` is the policy's name. Each new connection to the server writes `connected to the server` with `server=`, the address as configured, `datapath=`, which is `network-framework` or `socket`, and `handshake_ms=`, `ech=` and `group=`. After the fallback `datapath=` is `socket`. For a host name it also gives the address and the interface in use, in `address=` and `interface=`; for an IP address both are `-`. A failed attempt writes `cannot connect to the server` with the reason, and a failure with the same reason is not written again until a connection succeeds. At `debug`, each tunnel writes `tunnel ended` and each UDP association writes `udp association ended`, with what it carried.
+`bauta` writes its log to stdout. Surge sends the process's stdout and stderr to `/tmp/Surge-External-NAME.log`, where `NAME` is the policy's name. The `bauta is listening for SOCKS5 clients` line written at start carries `obfuscation=`, which is `true` when `server.obfuscation_key` is set. Each new connection to the server writes `connected to the server` with `server=`, the address as configured, `datapath=`, which is `network-framework` or `socket`, and `handshake_ms=`, `ech=` and `group=`. After the fallback `datapath=` is `socket`. For a host name it also gives the address and the interface in use, in `address=` and `interface=`; for an IP address both are `-`. A failed attempt writes `cannot connect to the server` with the reason, and a failure with the same reason is not written again until a connection succeeds. At `debug`, each tunnel writes `tunnel ended` and each UDP association writes `udp association ended`, with what it carried.
 
 ## The configuration file
 
@@ -103,7 +109,7 @@ A good file prints one line on stdout and exits 0. A bad one prints the reason o
 | `server.certificate_sha256` | string | required | The SHA-256 fingerprint of the server's certificate, as `openssl x509 -noout -fingerprint -sha256` prints it: 64 hexadecimal digits in either case, with or without a colon between each pair. It is the only check made on the certificate |
 | `server.datapath` | string | `"network-framework"` on macOS, `"socket"` elsewhere | What carries the datagrams to the server: Network.framework flows or a plain UDP socket. `"network-framework"` is accepted on macOS only; see [The datapath](#the-datapath) |
 | `server.ech_config` | string | none | The ECHConfigList in base64, as `volto ech-config` prints it. With it, every handshake offers ECH and fails when the server does not accept ECH. A value that is not base64, or that holds no ECHConfig the client can use, is refused |
-| `server.obfuscation_key` | string | none | The key of the server's [`obfuscation_key`](configuration.md#server), base64 of exactly 32 bytes. With it, every datagram to and from the server is masked so that a pattern matcher on the path cannot recognise it as QUIC. Both ends must have the same key, or no connection is made. A value that is not base64 of 32 bytes is refused, and the error does not quote it |
+| `server.obfuscation_key` | string | none | The key of the server's [`obfuscation_key`](configuration.md#server), base64 of exactly 32 bytes. With it, every datagram to and from the server is masked so that a pattern matcher on the path cannot recognise it as QUIC. Both ends must have the same key, or no connection is made, and the clocks of both hosts must agree within two minutes; see [Obfuscation](#obfuscation). A value that is not base64 of 32 bytes is refused, and the error does not quote it |
 | `auth.username` | string | required | The username of one [`[auth].users`](configuration.md#auth) entry on the server. A colon is refused (RFC 7617) |
 | `auth.password` | string | required | That entry's password |
 | `socks5.listen` | string | required | The address and port of the SOCKS5 listener, e.g. `"127.0.0.1:1080"`. It must be a loopback address, IPv4 or IPv6, because the listener has no authentication |

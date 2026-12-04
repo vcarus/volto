@@ -45,7 +45,7 @@ Every request carries HTTP Basic credentials, which are checked in constant time
 | Policy | Private and loopback addresses and port 25 are refused by default, and this host's own addresses always. Tunnels, name lookups and unanswered UDP packets are capped per connection. |
 | Operations | `SIGHUP` reloads the configuration as a whole or not at all. `SIGTERM` drains with GOAWAY. systemd `Type=notify` and a watchdog. |
 
-volto does not implement CONNECT-IP (RFC 9484), traffic obfuscation, or a web admin panel. [docs/architecture.md](docs/architecture.md) follows a request through the code.
+volto does not implement CONNECT-IP (RFC 9484) or a web admin panel. Its one form of traffic obfuscation is a mask on the datagrams between `bauta` and the server, under [Obfuscation](docs/configuration.md#obfuscation). [docs/architecture.md](docs/architecture.md) follows a request through the code.
 
 ## Clients
 
