@@ -33,6 +33,12 @@ use crate::h3api::Fields;
 use config::Config;
 use link::Link;
 
+/// `bauta`'s own version, which follows Semantic Versioning.
+///
+/// It moves independently of the crate's version, which is the server's. It
+/// is never sent to the server.
+pub const VERSION: &str = "0.1.0";
+
 /// The pause after a failed accept, so that a listener out of file
 /// descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -88,7 +94,7 @@ impl Client {
         };
         info!(
             log_id = "rsrl181d",
-            version = env!("CARGO_PKG_VERSION"),
+            version = VERSION,
             listen = %client.local_addr()?,
             "bauta is listening for SOCKS5 clients"
         );
@@ -132,5 +138,23 @@ impl Client {
         tunnels.shutdown().await;
         self.link.closed().await;
         info!(log_id = "9fl3u4f6", "bauta stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VERSION;
+
+    #[test]
+    fn version_is_three_numbers_without_leading_zeros() {
+        let parts: Vec<&str> = VERSION.split('.').collect();
+        assert_eq!(parts.len(), 3, "{VERSION}");
+        for part in parts {
+            assert!(
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
+                "{VERSION}"
+            );
+            assert!(part == "0" || !part.starts_with('0'), "{VERSION}");
+        }
     }
 }

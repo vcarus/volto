@@ -23,6 +23,7 @@ use common::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use volto::client::VERSION;
 use volto::h3api::{Connection, Fields, Status};
 
 /// The SOCKS5 reply code for success.
@@ -537,7 +538,10 @@ async fn check_config_accepts_a_good_file_and_refuses_a_bad_one() {
     );
     let output = run_bauta(&["--config", path(&good), "--check-config"]);
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("loads and validates"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains(&format!("loads and validates on bauta {VERSION}"))
+    );
 
     let bad = write_config(
         &dir,
@@ -624,14 +628,14 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     }
 }
 
-/// `--version` names the binary and the crate's version.
+/// `--version` names the binary and its own version, not the crate's.
 #[test]
 fn version_names_the_binary_and_its_version() {
     let output = run_bauta(&["--version"]);
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        format!("bauta {}", env!("CARGO_PKG_VERSION"))
+        format!("bauta {VERSION}")
     );
 }
 

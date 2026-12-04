@@ -84,6 +84,10 @@ A good file prints one line on stdout and exits 0. A bad one prints the reason o
 - Its SOCKS5 listener accepts a loopback address only, and has no authentication.
 - With `ech_config` set, a server that does not accept ECH ends the handshake, and `bauta` makes no retry, neither without ECH nor with the server's retry configurations.
 
+## Version
+
+`bauta` has a version number of its own, separate from the server's. `bauta --version` prints it, and the `bauta is listening for SOCKS5 clients` line written at start carries it as `version=`. While it is below 1.0, a configuration key may change between minor versions.
+
 ## Logs
 
 `bauta` writes its log to stdout. Surge sends the process's stdout and stderr to `/tmp/Surge-External-NAME.log`, where `NAME` is the policy's name. Each new connection to the server writes `connected to the server` with `server=`, the address as configured, `datapath=`, which is `network-framework` or `socket`, and `handshake_ms=`, `ech=` and `group=`. After the fallback `datapath=` is `socket`. For a host name it also gives the address and the interface in use, in `address=` and `interface=`; for an IP address both are `-`. A failed attempt writes `cannot connect to the server` with the reason, and a failure with the same reason is not written again until a connection succeeds. At `debug`, each tunnel writes `tunnel ended` and each UDP association writes `udp association ended`, with what it carried.

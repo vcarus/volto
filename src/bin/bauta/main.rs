@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
-use volto::client::Client;
 use volto::client::config::Config;
+use volto::client::{Client, VERSION};
 
 /// Command line arguments.
 #[derive(Debug, Parser)]
 #[command(
     name = "bauta",
-    version,
+    version = VERSION,
     about = "SOCKS5 client that carries each connection as a CONNECT tunnel to a volto server"
 )]
 struct Cli {
@@ -39,9 +39,8 @@ fn main() -> Result<()> {
             eprintln!("warning: {warning}");
         }
         println!(
-            "{}: loads and validates on bauta {}",
-            cli.config.display(),
-            env!("CARGO_PKG_VERSION")
+            "{}: loads and validates on bauta {VERSION}",
+            cli.config.display()
         );
         return Ok(());
     }
