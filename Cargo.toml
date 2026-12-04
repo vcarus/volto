@@ -209,14 +209,20 @@ dns-lookup = "4.0.2"
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
 
+[target.'cfg(target_os = "macos")'.dependencies]
 # `if_nametoindex`, for the interface `bauta` binds its socket to when the
 # server address is a host name. `IP_BOUND_IF` takes an index and Surge names
 # the interface. rustix's `name_to_index` is Linux only, socket2 has no lookup,
 # and `src/` writes no `unsafe` outside the TLS provider (`lib.rs`). macOS only,
 # because only there is a name accepted, so no Linux build compiles it. It adds
 # `nix` and `memoffset` to the lock file; its other dependencies are there.
-[target.'cfg(target_os = "macos")'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["net"] }
+# The client's Network.framework datapath: QUIC datagrams through
+# Network.framework flows in place of a UDP socket (`src/quic/nw.rs`), chosen by
+# `[server] datapath` in bauta's file. The crate holds the FFI and the C shim,
+# so `src/` gains no `unsafe` and no build script. macOS only, so no Linux
+# build compiles it.
+volto-nwflow = { path = "nwflow" }
 
 # The volto half of the QPACK/Huffman differential oracle: a filter that turns
 # bytes into this server's verdict about them, so that `tests/interop/difforacle`

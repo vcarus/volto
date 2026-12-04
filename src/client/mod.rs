@@ -71,11 +71,14 @@ impl Client {
         for warning in &config.warnings {
             warn!(log_id = "9yb31u25", "{warning}");
         }
-        // A name starts on IPv4, with no interface; each attempt for a name
-        // moves the endpoint to the socket Surge's answer needs.
-        let ipv6 = matches!(config.server, config::Address::Ip(SocketAddr::V6(_)));
-        let socket = crate::quic::client_socket(ipv6, None)?;
-        let endpoint = crate::quic::client_endpoint(socket, config.tls)?;
+        // A name has no address until an attempt asks Surge, and each attempt
+        // then retargets the endpoint to the answer.
+        let server = match config.server {
+            config::Address::Ip(address) => Some(address),
+            config::Address::Name { .. } => None,
+        };
+        let endpoint =
+            crate::quic::client_endpoint(server, config.tls, crate::quic::Datapath::default())?;
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("failed to bind socks5.listen = {}", config.listen))?;

@@ -593,6 +593,20 @@ const ACCOUNTED: &[Accounted] = &[
         bound: Bound::Lifecycle,
         reason: "The last line the client writes, after SIGTERM or SIGINT.",
     },
+    Accounted {
+        id: "n4w8fb2k",
+        file: "quic/nw.rs",
+        message: "Network.framework flows kept failing, so the client sends over a plain UDP socket from now on",
+        bound: Bound::Lifecycle,
+        reason: "Once per client endpoint, when it binds the plain socket that replaces the Network.framework datapath for good.",
+    },
+    Accounted {
+        id: "v7k2q9mx",
+        file: "quic/nw.rs",
+        message: "the plain UDP socket could not take over from the failed Network.framework flows, so the client carries nothing more",
+        bound: Bound::Lifecycle,
+        reason: "Once per client endpoint, in place of the line above, when the plain socket cannot be bound or put under the endpoint.",
+    },
 ];
 
 /// The macros a production log line is written with, named up to the `!`.

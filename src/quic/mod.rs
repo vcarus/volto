@@ -1,6 +1,8 @@
 //! The QUIC endpoint: transport parameters, the accept loop and peer metadata.
 
 mod cid;
+#[cfg(target_os = "macos")]
+mod nw;
 mod reload;
 mod roster;
 mod socket;
@@ -774,23 +776,134 @@ impl Server {
     }
 }
 
-/// A QUIC client endpoint on `socket`, with the client's transport
-/// parameters and `tls`.
+/// A QUIC client endpoint for a server at `server`, or for a server named by
+/// a host name when it is `None`, with the client's transport parameters and
+/// `tls`, whose packets `datapath` carries.
 ///
-/// It has no SNI gate, which is the server's. The endpoint configuration is
-/// quinn's default: the reason the server's differs is the server's (`cid`).
+/// It starts on a [`client_socket`] of `server`'s family, IPv4 for a name, on
+/// no interface. It has no SNI gate, which is the server's. The endpoint
+/// configuration is quinn's default: the reason the server's differs is the
+/// server's (`cid`).
 pub(crate) fn client_endpoint(
-    socket: std::net::UdpSocket,
+    server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
-) -> Result<quicapi::Endpoint> {
+    datapath: Datapath,
+) -> Result<ClientEndpoint> {
+    let bound = Binding {
+        ipv6: server.is_some_and(|server| server.is_ipv6()),
+        interface: None,
+    };
     let runtime = quicapi::default_runtime()
         .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
+    let socket = client_socket(bound.ipv6, bound.interface)?;
     let mut endpoint =
         quicapi::Endpoint::new(quicapi::EndpointConfig::default(), None, socket, runtime)
             .context("failed to build the client's QUIC endpoint")?;
     tls.transport_config(Arc::new(transport::client_transport_config()?));
     endpoint.set_default_client_config(tls);
-    Ok(endpoint)
+    let carrier = match datapath {
+        Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
+        #[cfg(target_os = "macos")]
+        Datapath::NetworkFramework => Carrier::Flows(
+            nw::Flows::new(&endpoint, server)
+                .context("failed to open the client's first Network.framework flow")?,
+        ),
+        #[cfg(not(target_os = "macos"))]
+        Datapath::NetworkFramework => anyhow::bail!("the Network.framework datapath needs macOS"),
+    };
+    Ok(ClientEndpoint { endpoint, carrier })
+}
+
+/// What carries a client endpoint's packets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Datapath {
+    /// Network.framework flows (`nw.rs`), on macOS only, and its default.
+    #[cfg_attr(target_os = "macos", default)]
+    NetworkFramework,
+    /// A plain UDP socket, the default everywhere else.
+    #[cfg_attr(not(target_os = "macos"), default)]
+    Socket,
+}
+
+/// Where the client endpoint's packets go: the server's address, and the
+/// interface they are held to, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub(crate) remote: SocketAddr,
+    pub(crate) interface: Option<NonZeroU32>,
+}
+
+/// The client's endpoint, and the one owner of what carries its packets.
+pub(crate) struct ClientEndpoint {
+    endpoint: quicapi::Endpoint,
+    carrier: Carrier,
+}
+
+/// What carries a client endpoint's packets, as built.
+enum Carrier {
+    /// A plain UDP socket, bound as this says.
+    Socket(std::sync::Mutex<Binding>),
+    /// Network.framework flows (`nw.rs`).
+    #[cfg(target_os = "macos")]
+    Flows(nw::Flows),
+}
+
+impl ClientEndpoint {
+    /// Has the endpoint's packets go to `target` from now on. The link calls
+    /// it before each connect to a server named by a host name.
+    ///
+    /// A plain socket is replaced when `target` has another family or
+    /// interface, and a Network.framework flow when it has another address or
+    /// interface; quinn moves the open connections to the replacement.
+    pub(crate) async fn retarget(&self, target: Target) -> Result<()> {
+        match &self.carrier {
+            Carrier::Socket(bound) => {
+                let mut bound = bound.lock().unwrap_or_else(PoisonError::into_inner);
+                rebind_socket(&self.endpoint, &mut bound, Binding::of(target))
+            }
+            #[cfg(target_os = "macos")]
+            Carrier::Flows(flows) => flows.retarget(&self.endpoint, target).await,
+        }
+    }
+}
+
+impl std::ops::Deref for ClientEndpoint {
+    type Target = quicapi::Endpoint;
+
+    fn deref(&self) -> &quicapi::Endpoint {
+        &self.endpoint
+    }
+}
+
+/// The family and the interface of a plain socket.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Binding {
+    ipv6: bool,
+    interface: Option<NonZeroU32>,
+}
+
+impl Binding {
+    /// The plain socket that sends to `target`.
+    fn of(target: Target) -> Self {
+        Self {
+            ipv6: target.remote.is_ipv6(),
+            interface: target.interface,
+        }
+    }
+}
+
+/// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, unless
+/// `bound` says its socket is one already.
+fn rebind_socket(endpoint: &quicapi::Endpoint, bound: &mut Binding, wanted: Binding) -> Result<()> {
+    if *bound != wanted {
+        let socket = client_socket(wanted.ipv6, wanted.interface)?;
+        endpoint
+            .rebind(socket)
+            .context("failed to move the endpoint to the new socket")?;
+        *bound = wanted;
+    }
+    Ok(())
 }
 
 /// A UDP socket for the client, on the wildcard address of IPv6 or of IPv4,

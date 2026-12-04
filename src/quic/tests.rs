@@ -518,11 +518,44 @@ pub(crate) async fn default_loopback_pair() -> (quicapi::Connection, quicapi::Co
 /// returned as the client's side and the server's.
 ///
 /// For the tests here and in `congestion` and `tunnel` that need a real
-/// connection. The certificate is generated here rather than taken from
-/// `tests/common`, which the lib target cannot reach.
+/// connection.
 pub(crate) async fn loopback_pair(
     transport: quicapi::TransportConfig,
 ) -> (quicapi::Connection, quicapi::Connection) {
+    let (server_config, client_config) = loopback_configs(transport);
+    let bind = "127.0.0.1:0".parse().expect("bind address");
+    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
+    let addr = server.local_addr().expect("local address");
+    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
+    client.set_default_client_config(client_config);
+
+    // Both sides have to be driven for either handshake to finish.
+    let (connection, accepted) = tokio::join!(
+        client.connect(addr, "localhost").expect("start connecting"),
+        async {
+            server
+                .accept()
+                .await
+                .expect("an incoming connection")
+                .await
+                .expect("the server side of the handshake")
+        }
+    );
+    (
+        connection.expect("the client side of the handshake"),
+        accepted,
+    )
+}
+
+/// A server configuration on a fresh self-signed certificate for `localhost`,
+/// whose transport is `transport`, and a client configuration that trusts it.
+/// Both speak `h3`.
+///
+/// The certificate is generated here rather than taken from `tests/common`,
+/// which the lib target cannot reach.
+pub(crate) fn loopback_configs(
+    transport: quicapi::TransportConfig,
+) -> (quicapi::ServerConfig, quicapi::ClientConfig) {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("generate a self-signed certificate");
     let certificate = issued.cert.der().clone();
@@ -549,29 +582,95 @@ pub(crate) async fn loopback_pair(
         .with_root_certificates(roots)
         .with_no_client_auth();
     client_crypto.alpn_protocols = vec![b"h3".to_vec()];
-
-    let bind = "127.0.0.1:0".parse().expect("bind address");
-    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
-    let addr = server.local_addr().expect("local address");
-    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
-    client.set_default_client_config(quicapi::ClientConfig::new(Arc::new(
+    let client_config = quicapi::ClientConfig::new(Arc::new(
         quicapi::crypto::QuicClientConfig::try_from(client_crypto).expect("quic tls"),
-    )));
+    ));
+    (server_config, client_config)
+}
 
-    // Both sides have to be driven for either handshake to finish.
-    let (connection, accepted) = tokio::join!(
-        client.connect(addr, "localhost").expect("start connecting"),
-        async {
-            server
-                .accept()
-                .await
-                .expect("an incoming connection")
-                .await
-                .expect("the server side of the handshake")
+/// The retarget of the plain datapath, and the socket it binds. macOS only,
+/// as a server named by a host name is.
+#[cfg(target_os = "macos")]
+mod plain_retarget {
+    use super::*;
+
+    fn index(name: &str) -> NonZeroU32 {
+        interface_index(name).expect("an interface")
+    }
+
+    /// An interface of this host other than `lo0`. Binding a socket to it
+    /// needs no address on it, and the test sends nothing.
+    fn another_interface() -> NonZeroU32 {
+        let lo0 = index("lo0").get();
+        nix::net::if_::if_nameindex()
+            .expect("the list of interfaces")
+            .iter()
+            .map(|interface| interface.index())
+            .find(|&index| index != lo0)
+            .and_then(NonZeroU32::new)
+            .expect("a second interface")
+    }
+
+    /// A new socket has a new local address: a new port, or the other family
+    /// for a change of family. So a local address that stays the same is a
+    /// socket that stayed. The server's address alone does not matter to a
+    /// plain socket.
+    #[tokio::test]
+    async fn the_socket_is_replaced_when_the_family_or_the_interface_changes() {
+        let endpoint = ClientEndpoint {
+            endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
+                .expect("an endpoint"),
+            carrier: Carrier::Socket(std::sync::Mutex::new(Binding {
+                ipv6: false,
+                interface: None,
+            })),
+        };
+        let (lo0, other) = (index("lo0"), another_interface());
+        let v4 = |last| SocketAddr::from(([127, 0, 0, last], 443));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 443));
+        let mut before = endpoint.local_addr().expect("the local address");
+        for (remote, interface, replaced) in [
+            (v4(1), lo0, true),
+            (v4(1), lo0, false),
+            (v4(2), lo0, false),
+            (v6, lo0, true),
+            (v6, lo0, false),
+            (v6, other, true),
+            (v4(1), other, true),
+            (v4(1), lo0, true),
+        ] {
+            let target = Target {
+                remote,
+                interface: Some(interface),
+            };
+            endpoint.retarget(target).await.expect("the retarget");
+            let after = endpoint.local_addr().expect("the local address");
+            assert_eq!(after.is_ipv6(), remote.is_ipv6(), "{after}");
+            assert_eq!(
+                after != before,
+                replaced,
+                "{target:?}: {before} then {after}"
+            );
+            before = after;
         }
-    );
-    (
-        connection.expect("the client side of the handshake"),
-        accepted,
-    )
+    }
+
+    /// The socket a retarget uses is bound to its interface, and one of IPv6
+    /// takes IPv6 only.
+    #[test]
+    fn the_new_socket_is_bound_to_its_interface() {
+        let lo0 = index("lo0");
+        let v4 = client_socket(false, Some(lo0)).expect("a socket");
+        let v4 = socket2::SockRef::from(&v4);
+        assert_eq!(v4.device_index_v4().expect("IP_BOUND_IF"), Some(lo0));
+
+        let v6 = client_socket(true, Some(lo0)).expect("a socket");
+        let v6 = socket2::SockRef::from(&v6);
+        assert_eq!(v6.device_index_v6().expect("IPV6_BOUND_IF"), Some(lo0));
+        assert!(v6.only_v6().expect("IPV6_V6ONLY"));
+
+        let unbound = client_socket(false, None).expect("a socket");
+        let unbound = socket2::SockRef::from(&unbound);
+        assert_eq!(unbound.device_index_v4().expect("IP_BOUND_IF"), None);
+    }
 }

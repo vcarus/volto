@@ -1509,7 +1509,15 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "volto-nwflow",
  "zeroize",
+]
+
+[[package]]
+name = "volto-nwflow"
+version = "0.0.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
