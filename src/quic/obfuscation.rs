@@ -506,29 +506,29 @@ fn log_refused(remote: SocketAddr, refused: Refused) {
             %remote,
             reason = "length",
             connection_id_length = length,
-            "dropping a masked first Initial: its connection ID is not the length bauta writes"
+            "refusing a masked first Initial: its connection ID is not the length bauta writes"
         ),
         Refused::Hmac => debug!(
             %remote,
             reason = "hmac",
-            "dropping a masked first Initial: the tag in its connection ID does not verify"
+            "refusing a masked first Initial: the tag in its connection ID does not verify"
         ),
         Refused::Time(seconds) => debug!(
             %remote,
             reason = "time",
             server_ahead_seconds = seconds,
-            "dropping a masked first Initial: its time is more than two minutes from the \
+            "refusing a masked first Initial: its time is more than two minutes from the \
              server's clock"
         ),
         Refused::Replay => debug!(
             %remote,
             reason = "replay",
-            "dropping a masked first Initial: the server admitted the same datagram before"
+            "refusing a masked first Initial: the server admitted the same datagram before"
         ),
         Refused::Full => debug!(
             %remote,
             reason = "full",
-            "dropping a masked first Initial: the server holds as many admitted first \
+            "refusing a masked first Initial: the server holds as many admitted first \
              datagrams as it may"
         ),
     }

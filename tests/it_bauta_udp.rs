@@ -294,7 +294,7 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> 
         answers.push(buf[..received.expect("receive")].to_vec());
     }
     let remote = format!("remote={}", prober.local_addr().expect("an address"));
-    let refused = log.lines_since(mark, &["dropping a masked first Initial", &remote]);
+    let refused = log.lines_since(mark, &["refusing a masked first Initial", &remote]);
     assert_eq!(refused.len(), flight.len(), "{refused:?}");
     assert!(
         refused
@@ -416,7 +416,7 @@ async fn a_handshake_completes_when_a_first_datagram_is_lost() {
         let mut tunnel = tcp_connect(&bauta, target).await;
         echo_through(&mut tunnel, b"after a loss").await;
         let remote = format!("remote={}", forwarder.server_side);
-        let refused = log.lines_since(mark, &["dropping a masked first Initial", &remote]);
+        let refused = log.lines_since(mark, &["refusing a masked first Initial", &remote]);
         assert!(refused.is_empty(), "{loss:?}: {refused:?}");
     }
 }
