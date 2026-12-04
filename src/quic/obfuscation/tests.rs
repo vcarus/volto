@@ -10,10 +10,14 @@ const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 
-fn keys() -> Arc<Keys> {
+/// [`KEY`], as the configuration holds it.
+fn configured_key() -> ObfuscationKey {
     let deserializer = serde::de::value::BorrowedStrDeserializer::<serde::de::value::Error>::new;
-    let key = ObfuscationKey::deserialize(deserializer(KEY)).expect("a key");
-    Arc::new(Keys::new(&key))
+    ObfuscationKey::deserialize(deserializer(KEY)).expect("a key")
+}
+
+fn keys() -> Arc<Keys> {
+    Arc::new(Keys::new(&configured_key()))
 }
 
 /// The generator of the server's own connection IDs in these tests.
@@ -21,11 +25,42 @@ fn own() -> HashedConnectionIdGenerator {
     HashedConnectionIdGenerator::from_key(0x5eed)
 }
 
+fn server_side() -> Side {
+    Side::Server {
+        own: own(),
+        tails: Mutex::default(),
+    }
+}
+
 fn server() -> Layer {
     Layer {
         keys: keys(),
-        side: Side::Server(own()),
+        side: server_side(),
     }
+}
+
+/// The server's clock in these tests, in Unix seconds.
+const NOW: u32 = 1_800_000_000;
+
+/// A first connection ID of `bauta` at `time`.
+fn first_id(time: u32, nonce: u8) -> [u8; FIRST_ID_LEN] {
+    keys().first_id(time, [nonce; NONCE_LEN])
+}
+
+/// A version 1 Initial addressed to `dcid` whose last byte is `last`, so
+/// that two of them differ in their tails.
+fn initial_ending(dcid: &[u8], last: u8) -> Vec<u8> {
+    let mut bytes = initial(dcid, 1200);
+    bytes[1199] = last;
+    bytes
+}
+
+/// `datagram` as the server hands it to quinn when it refuses it.
+fn blinded(datagram: &[u8]) -> Vec<u8> {
+    let mut blinded = datagram.to_vec();
+    blind(&mut blinded);
+    assert_ne!(blinded, datagram, "blinding changes a long header");
+    blinded
 }
 
 /// `datagram` masked, which for more than 16 bytes is not `datagram`.
@@ -86,10 +121,16 @@ fn meta(len: usize, stride: usize) -> RecvMeta {
     }
 }
 
-/// What the server's layer hands quinn for one datagram.
+/// What the server's layer hands quinn for one datagram, at [`NOW`].
 fn received(layer: &Layer, datagram: &[u8]) -> Vec<u8> {
+    received_at(layer, datagram, NOW)
+}
+
+/// What the server's layer hands quinn for one datagram when its clock reads
+/// `now`.
+fn received_at(layer: &Layer, datagram: &[u8], now: u32) -> Vec<u8> {
     let mut buf = datagram.to_vec();
-    layer.receive(&meta(buf.len(), buf.len()), &mut buf);
+    layer.receive(&meta(buf.len(), buf.len()), &mut buf, &mut Some(now));
     buf
 }
 
@@ -140,8 +181,10 @@ fn the_server_passes_plain_quic_untouched() {
 #[test]
 fn the_server_unmasks_what_it_identifies() {
     let layer = server();
-    let plain_initial = initial(&[9; 8], 1200);
-    assert_eq!(received(&layer, &masked(&plain_initial)), plain_initial);
+    let first = initial(&first_id(NOW, 1), 1200);
+    assert_eq!(received(&layer, &masked(&first)), first);
+    let later = initial(&server_cid(), 1200);
+    assert_eq!(received(&layer, &masked(&later)), later);
     let plain_short = short(&server_cid(), 60);
     assert_eq!(received(&layer, &masked(&plain_short)), plain_short);
     // The shortest short header the copy can judge: one byte of body past
@@ -178,7 +221,7 @@ fn each_datagram_of_a_gro_buffer_is_judged_on_its_own() {
     let plain = [
         short(&server_cid(), stride),
         short(&server_cid(), stride),
-        initial(&[4; 8], stride),
+        initial(&server_cid(), stride),
         noise(stride, 21),
         short(&server_cid(), 70),
     ];
@@ -190,8 +233,25 @@ fn each_datagram_of_a_gro_buffer_is_judged_on_its_own() {
         masked(&plain[4]),
     ];
     let mut buf = arriving.concat();
-    server().receive(&meta(buf.len(), stride), &mut buf);
+    server().receive(&meta(buf.len(), stride), &mut buf, &mut Some(NOW));
     assert_eq!(buf, plain.concat());
+}
+
+/// Checks what the server's layer did to one datagram, `before` as it
+/// arrived and `after` as quinn gets it: nothing, or the datagram unmasked
+/// into plain QUIC, or unmasked into a first Initial and blinded.
+fn changed_only_what_it_identifies(before: &[u8], after: &[u8]) -> Result<(), TestCaseError> {
+    if after != before {
+        let own = own();
+        let unmasked = masked(before);
+        prop_assert!(!plain(&own, before));
+        prop_assert!(plain(&own, &unmasked));
+        if after != unmasked {
+            prop_assert!(first_initial(&own, &unmasked));
+            prop_assert_eq!(after, &blinded(&unmasked)[..]);
+        }
+    }
+    Ok(())
 }
 
 proptest! {
@@ -206,22 +266,369 @@ proptest! {
         len in 0usize..1600,
     ) {
         let layer = server();
-        let own = own();
         let mut buf = bytes.clone();
-        layer.receive(&meta(len, stride), &mut buf);
+        layer.receive(&meta(len, stride), &mut buf, &mut Some(NOW));
         let walked = len.min(bytes.len());
         prop_assert_eq!(&buf[walked..], &bytes[walked..]);
         for (after, before) in buf[..walked]
             .chunks(stride.max(1))
             .zip(bytes[..walked].chunks(stride.max(1)))
         {
-            if after != before {
-                prop_assert!(!plain(&own, before));
-                prop_assert!(plain(&own, after));
-                prop_assert_eq!(after, &masked(before)[..]);
-            }
+            changed_only_what_it_identifies(before, after)?;
         }
     }
+
+    /// The same, for masked Initials with any connection ID up to 20 bytes,
+    /// a first connection ID of any time, and any body: the path of the first
+    /// Initial is in it. A first Initial reaches quinn unmasked only when its
+    /// ID is a first ID whose time is in the window, and only once.
+    #[test]
+    fn the_server_admits_only_a_good_first_initial_once(
+        id in proptest::collection::vec(any::<u8>(), 0..=20),
+        time in any::<u32>(),
+        first in any::<bool>(),
+        body in proptest::collection::vec(any::<u8>(), 0..1300),
+    ) {
+        let id = if first { first_id(time, 7).to_vec() } else { id };
+        let mut datagram = initial(&id, 6 + id.len());
+        datagram.extend_from_slice(&body);
+        let layer = server();
+        let arriving = masked(&datagram);
+        let once = received(&layer, &arriving);
+        changed_only_what_it_identifies(&arriving, &once)?;
+        let twice = received(&layer, &arriving);
+        changed_only_what_it_identifies(&arriving, &twice)?;
+        // 16 bytes or fewer are not masked, so they arrive as plain QUIC.
+        let unmasked = datagram.len() <= IV_LEN;
+        let good = first && ahead(NOW, time).unsigned_abs() <= WINDOW;
+        prop_assert_eq!(once == datagram, unmasked || good);
+        prop_assert_eq!(twice == datagram, unmasked);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A replayed first packet
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_first_id_carries_its_time_under_a_tag() {
+    let keys = keys();
+    let id = keys.first_id(NOW, [1, 2, 3, 4]);
+    assert_eq!(id[..8], [0x6b, 0x49, 0xd2, 0x00, 1, 2, 3, 4]);
+    assert_eq!(keys.time_of(&id), Some(NOW));
+    assert_ne!(id, keys.first_id(NOW, [1, 2, 3, 5]), "the nonce is signed");
+    for byte in 0..FIRST_ID_LEN {
+        let mut changed = id;
+        changed[byte] ^= 1;
+        assert_eq!(keys.time_of(&changed), None, "byte {byte}");
+    }
+}
+
+#[test]
+fn a_masked_first_initial_is_admitted_once() {
+    let layer = server();
+    let first = initial(&first_id(NOW, 1), 1200);
+    assert_eq!(received(&layer, &masked(&first)), first);
+    assert_eq!(received(&layer, &masked(&first)), blinded(&first));
+    assert_eq!(
+        received_at(&layer, &masked(&first), NOW + 100),
+        blinded(&first),
+        "the same datagram later in the window"
+    );
+}
+
+#[test]
+fn a_first_initial_outside_the_window_is_refused() {
+    for (time, admitted) in [
+        (NOW - WINDOW - 1, false),
+        (NOW + WINDOW + 1, false),
+        (NOW - WINDOW, true),
+        (NOW + WINDOW, true),
+        (0, false),
+    ] {
+        let first = initial(&first_id(time, 2), 1200);
+        let want = if admitted {
+            first.clone()
+        } else {
+            blinded(&first)
+        };
+        assert_eq!(received(&server(), &masked(&first)), want, "{time}");
+    }
+}
+
+#[test]
+fn a_wrong_tag_and_an_id_of_another_length_are_refused() {
+    let mut wrong = first_id(NOW, 3);
+    wrong[FIRST_ID_LEN - 1] ^= 0x80;
+    let under_another_key = {
+        let mut id = first_id(NOW, 3);
+        id[TIME_LEN + NONCE_LEN..].copy_from_slice(&[0x5a; TAG_LEN]);
+        id
+    };
+    for id in [
+        &wrong[..],
+        &under_another_key[..],
+        &[7; 8][..],
+        &client_cid()[..],
+        &[][..],
+        &first_id(NOW, 3)[..15],
+        &[first_id(NOW, 3), [0; 16]].concat()[..20],
+    ] {
+        let first = initial(id, 1200);
+        assert_eq!(
+            received(&server(), &masked(&first)),
+            blinded(&first),
+            "{id:?}"
+        );
+    }
+}
+
+/// A first Initial sent again carries a new packet number, and a ClientHello
+/// that spans two datagrams carries one connection ID in both. Each ends in
+/// its own tail, so each is admitted.
+#[test]
+fn datagrams_under_one_first_id_with_other_tails_are_admitted() {
+    let layer = server();
+    let id = first_id(NOW, 4);
+    for last in 0..4 {
+        let first = initial_ending(&id, last);
+        assert_eq!(received(&layer, &masked(&first)), first, "{last}");
+    }
+}
+
+/// An Initial addressed to one of the server's own connection IDs belongs to
+/// a handshake already admitted, and a plain one to a client without the key:
+/// neither is judged, however often it comes.
+#[test]
+fn later_and_plain_initials_are_not_judged() {
+    let layer = server();
+    let later = initial(&server_cid(), 1200);
+    let plain = initial(&[9; 8], 1200);
+    for _ in 0..3 {
+        assert_eq!(received(&layer, &masked(&later)), later);
+        assert_eq!(received(&layer, &plain), plain);
+    }
+}
+
+#[test]
+fn a_tail_is_held_until_its_time_leaves_the_window() {
+    let mut tails = Tails::default();
+    let tail = [1; IV_LEN];
+    assert_eq!(tails.admit(NOW, tail, NOW), Ok(()));
+    assert_eq!(tails.admit(NOW, tail, NOW + WINDOW), Err(Refused::Replay));
+    assert!(tails.held.contains(&tail), "held while acceptable");
+    // Another admission lets go of what may leave.
+    assert_eq!(tails.admit(NOW, [2; IV_LEN], NOW + WINDOW + 1), Ok(()));
+    assert!(!tails.held.contains(&tail), "gone once not acceptable");
+    assert_eq!(tails.order.len(), 1);
+    assert_eq!(tails.held.len(), 1);
+}
+
+/// Tails leave in the order they came, so one whose time is older than an
+/// earlier one's is held until that one leaves.
+#[test]
+fn a_tail_never_leaves_before_its_time_does() {
+    let mut tails = Tails::default();
+    assert_eq!(tails.admit(NOW + 60, [1; IV_LEN], NOW), Ok(()));
+    assert_eq!(tails.admit(NOW - 60, [2; IV_LEN], NOW), Ok(()));
+    // The second's time has left the window, the first's has not.
+    assert_eq!(
+        tails.admit(NOW - 60, [2; IV_LEN], NOW + WINDOW),
+        Err(Refused::Replay)
+    );
+    assert_eq!(tails.admit(NOW, [3; IV_LEN], NOW + WINDOW + 61), Ok(()));
+    assert_eq!(tails.held, HashSet::from([[3; IV_LEN]]));
+}
+
+/// A full set refuses a new first datagram until a tail leaves, and lets no
+/// held tail go early.
+#[test]
+fn a_full_set_refuses_until_a_tail_leaves() {
+    let mut tails = Tails::default();
+    let tail = |index: usize| {
+        let mut tail = [0; IV_LEN];
+        tail[..8].copy_from_slice(&index.to_le_bytes());
+        tail
+    };
+    for index in 0..MAX_TAILS {
+        assert_eq!(tails.admit(NOW, tail(index), NOW), Ok(()));
+    }
+    let next = tail(MAX_TAILS);
+    assert_eq!(tails.admit(NOW, next, NOW), Err(Refused::Full));
+    assert_eq!(tails.admit(NOW, next, NOW + WINDOW), Err(Refused::Full));
+    assert_eq!(
+        tails.admit(NOW, tail(0), NOW + WINDOW),
+        Err(Refused::Replay)
+    );
+    assert_eq!(tails.order.len(), MAX_TAILS);
+    assert_eq!(tails.admit(NOW + WINDOW, next, NOW + WINDOW + 1), Ok(()));
+    assert_eq!(tails.order.len(), 1);
+}
+
+#[test]
+fn the_clock_reads_the_unix_time() {
+    // 2026-12-01 and 2100-01-01, in Unix seconds.
+    assert!((1_795_000_000..4_102_444_800).contains(&unix_seconds()));
+}
+
+/// The datagrams a client endpoint whose first connection IDs come from
+/// `first` sends towards a server that never answers, masked: its first
+/// flight and what it sends again within a quarter second.
+async fn first_flight(first: Arc<dyn Fn() -> ConnectionId + Send + Sync>) -> Vec<Vec<u8>> {
+    let (_, mut client_config) =
+        crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
+    client_config.initial_dst_cid_provider(first);
+    let runtime = crate::quicapi::default_runtime().expect("a runtime");
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+    let client = crate::quicapi::Endpoint::new(EndpointConfig::default(), None, socket, runtime)
+        .expect("a client");
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let _connecting = client
+        .connect_with(client_config, silent.local_addr().unwrap(), "localhost")
+        .expect("a connection attempt");
+    let mut flight = Vec::new();
+    let mut buf = [0; 2048];
+    while let Ok(received) =
+        tokio::time::timeout(Duration::from_millis(250), silent.recv(&mut buf)).await
+    {
+        flight.push(masked(&buf[..received.expect("receive")]));
+    }
+    flight
+}
+
+/// How long a test waits for an answer that must not come. A masked server
+/// on loopback answers a first flight it admits within a few milliseconds,
+/// since quinn sends its first flight as soon as it reads the ClientHello.
+const SILENCE: Duration = Duration::from_secs(1);
+
+/// No answer, as [`answers_to`] counts them.
+const NONE: [Duration; 0] = [];
+
+/// A server endpoint on loopback with the layer under [`KEY`], as
+/// `Server::bind` builds one, and its client configuration.
+fn masked_server() -> (crate::quicapi::Endpoint, crate::quicapi::ClientConfig) {
+    let (server_config, client_config) =
+        crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
+    let runtime = crate::quicapi::default_runtime().expect("a runtime");
+    let socket = runtime
+        .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
+        .expect("wrap");
+    let (masked, own) = Obfuscated::server(socket, &configured_key()).expect("the layer");
+    let server = crate::quicapi::Endpoint::new_with_abstract_socket(
+        crate::quic::cid::endpoint_config(Some(own)),
+        Some(server_config),
+        Arc::new(masked),
+        runtime,
+    )
+    .expect("a server");
+    (server, client_config)
+}
+
+/// When each datagram a masked server sends back to a fresh socket that sends
+/// it `flight` arrives, counted from the send, until none arrives for
+/// [`SILENCE`].
+async fn answers_to(flight: &[Vec<u8>]) -> Vec<Duration> {
+    let (server, _) = masked_server();
+    let address = server.local_addr().expect("an address");
+    let accepting = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let prober = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let sent = tokio::time::Instant::now();
+    for datagram in flight {
+        prober.send_to(datagram, address).await.expect("send");
+    }
+    let mut answers = Vec::new();
+    let mut buf = [0; 2048];
+    while tokio::time::timeout(SILENCE, prober.recv(&mut buf))
+        .await
+        .is_ok()
+    {
+        answers.push(sent.elapsed());
+    }
+    accepting.abort();
+    answers
+}
+
+/// The control of the two tests after it, which differ from it in the first
+/// connection ID alone: a first flight `bauta`'s provider makes now is
+/// answered, well within [`SILENCE`]. The ClientHello of the loopback
+/// configuration has a post-quantum key share, so the flight is two
+/// datagrams under one 16-byte connection ID.
+#[tokio::test]
+async fn a_good_first_flight_is_answered_at_once() {
+    let flight = first_flight(keys().first_ids()).await;
+    assert!(flight.len() >= 2, "{}", flight.len());
+    let mut first = flight[..2].to_vec();
+    keys().mask(&mut first[0]);
+    keys().mask(&mut first[1]);
+    assert_eq!(first[0][5], 16);
+    assert_eq!(first[0][6..22], first[1][6..22], "one connection ID");
+    let answers = answers_to(&flight[..2]).await;
+    assert!(!answers.is_empty());
+    assert!(answers[0] < SILENCE / 10, "{answers:?}");
+}
+
+#[tokio::test]
+async fn a_first_flight_outside_the_window_draws_nothing() {
+    for skew in [-i64::from(WINDOW) - 60, i64::from(WINDOW) + 60] {
+        let keys = keys();
+        let time = u32::try_from(i64::from(unix_seconds()) + skew).expect("a time");
+        let flight = first_flight(Arc::new(move || {
+            ConnectionId::new(&keys.first_id(time, [5; NONCE_LEN]))
+        }))
+        .await;
+        assert_eq!(answers_to(&flight[..2]).await, NONE, "{skew}");
+    }
+}
+
+#[tokio::test]
+async fn a_first_flight_with_a_wrong_tag_or_an_eight_byte_id_draws_nothing() {
+    let keys = keys();
+    let wrong = Arc::new(move || {
+        let mut id = keys.first_id(unix_seconds(), [6; NONCE_LEN]);
+        id[FIRST_ID_LEN - 1] ^= 1;
+        ConnectionId::new(&id)
+    });
+    let flight = first_flight(wrong).await;
+    assert_eq!(answers_to(&flight[..2]).await, NONE, "a wrong tag");
+    let flight = first_flight(Arc::new(|| ConnectionId::new(&[8; 8]))).await;
+    assert_eq!(answers_to(&flight[..2]).await, NONE, "eight bytes");
+}
+
+/// A masked client's handshake completes when its ClientHello spans two
+/// datagrams under one first connection ID, as it does with the post-quantum
+/// key share of the loopback configuration.
+#[tokio::test]
+async fn a_handshake_with_its_client_hello_in_two_datagrams_completes() {
+    use crate::quic::{Datapath, client_endpoint};
+
+    let (server, client_config) = masked_server();
+    let address = server.local_addr().expect("an address");
+    let client = client_endpoint(
+        Some(address),
+        client_config,
+        Datapath::Socket,
+        Some(&configured_key()),
+    )
+    .expect("a client");
+    let handshake = async {
+        tokio::join!(
+            async { client.connect(address, "localhost").unwrap().await },
+            async { server.accept().await.unwrap().await },
+        )
+    };
+    let (connected, accepted) = tokio::time::timeout(Duration::from_secs(5), handshake)
+        .await
+        .expect("the handshake ends in time");
+    connected.expect("the client connects");
+    accepted.expect("the server accepts");
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +706,7 @@ fn sent(side: Side, contents: &[u8], segment_size: Option<usize>) -> Vec<u8> {
 }
 
 fn server_sends(contents: &[u8]) -> Vec<u8> {
-    sent(Side::Server(own()), contents, None)
+    sent(server_side(), contents, None)
 }
 
 #[test]
@@ -340,7 +747,7 @@ fn a_gso_transmit_keeps_its_segment_size_and_each_segment_its_own_tail() {
         short(&client_cid(), last),
     ];
     let contents = segments.concat();
-    let sent = sent(Side::Server(own()), &contents, Some(stride));
+    let sent = sent(server_side(), &contents, Some(stride));
     let want: Vec<u8> = segments
         .iter()
         .flat_map(|segment| masked(segment))
@@ -372,25 +779,15 @@ fn the_client_masks_and_unmasks_everything() {
 async fn a_masked_connection_survives_a_move_to_a_new_socket() {
     use crate::quic::{Binding, Datapath, client_endpoint, rebind_socket};
 
-    let (server_config, client_config) =
-        crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
-    let runtime = crate::quicapi::default_runtime().expect("a runtime");
-    let socket = runtime
-        .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
-        .expect("wrap");
-    let deserializer = serde::de::value::BorrowedStrDeserializer::<serde::de::value::Error>::new;
-    let key = ObfuscationKey::deserialize(deserializer(KEY)).expect("a key");
-    let (masked, own) = Obfuscated::server(socket, &key).expect("the layer");
-    let server = crate::quicapi::Endpoint::new_with_abstract_socket(
-        crate::quic::cid::endpoint_config(Some(own)),
-        Some(server_config),
-        Arc::new(masked),
-        runtime,
-    )
-    .expect("a server");
+    let (server, client_config) = masked_server();
     let address = server.local_addr().expect("an address");
-    let client = client_endpoint(Some(address), client_config, Datapath::Socket, Some(&key))
-        .expect("a client");
+    let client = client_endpoint(
+        Some(address),
+        client_config,
+        Datapath::Socket,
+        Some(&configured_key()),
+    )
+    .expect("a client");
 
     let (connection, accepted) = tokio::join!(
         async { client.connect(address, "localhost").unwrap().await.unwrap() },

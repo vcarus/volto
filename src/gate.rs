@@ -1086,8 +1086,9 @@ pub(crate) fn each_datagram(meta: &RecvMeta, buf: &mut [u8], screen: impl FnMut(
 /// type in every version quinn's endpoint accepts (QUIC v1 and the drafts 29
 /// to 34). The version is not read, so a long header of any other version with
 /// these bits counts too, and dropping that one changes nothing a closed
-/// endpoint would have done with it.
-fn starts_with_an_initial(datagram: &[u8]) -> bool {
+/// endpoint would have done with it. The obfuscation layer under the gate
+/// reads an Initial the same way (`crate::quic::obfuscation`).
+pub(crate) fn starts_with_an_initial(datagram: &[u8]) -> bool {
     datagram.first().is_some_and(|first| {
         first & LONG_HEADER_FORM != 0 && first & LONG_PACKET_TYPE == INITIAL_PACKET_TYPE
     })
@@ -1102,8 +1103,10 @@ fn starts_with_an_initial(datagram: &[u8]) -> bool {
 /// the packet type, the token or the payload, so the rejection does not depend
 /// on anything else in the packet being well formed, and the decoder answers
 /// it by returning rather than by replying. A datagram too short to hold that
-/// byte is one quinn already drops without a reply.
-fn blind(datagram: &mut [u8]) {
+/// byte is one quinn already drops without a reply. The obfuscation layer
+/// under the gate blinds a refused first Initial with it
+/// (`crate::quic::obfuscation`).
+pub(crate) fn blind(datagram: &mut [u8]) {
     if let Some(length) = datagram.get_mut(DCID_LENGTH_OFFSET) {
         *length = IMPOSSIBLE_CID_LENGTH;
     }

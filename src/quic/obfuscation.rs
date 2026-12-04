@@ -29,8 +29,9 @@
 //! # The server
 //!
 //! [`Obfuscated::server`] sits between the runtime's socket and the SNI gate,
-//! so the gate and quinn see unmasked datagrams. It keeps no state, and it
-//! judges each datagram by its first packet alone. A received datagram is
+//! so the gate and quinn see unmasked datagrams. It judges each datagram by
+//! its first packet alone. Its one state is the set of first datagrams it
+//! admitted, which the next section describes. A received datagram is
 //! plain when its first packet is a version 1 long header, or a short header
 //! addressed to a connection ID the server's own generator made. Otherwise its
 //! first block is unmasked into a copy, and the same two tests are applied to
@@ -50,11 +51,38 @@
 //! test for `bauta`'s by chance once in 2^40, and the cost is one packet that
 //! client cannot read, which QUIC sends again.
 //!
+//! # A replayed first packet
+//!
+//! A masked datagram recorded on the path and sent again from any address
+//! would draw the server's handshake flight, which is an answer to a prober.
+//! The connection ID of a client's first Initial is the client's own choice,
+//! so `bauta` writes into it the time and a tag only the key's holders can
+//! make ([`Keys::first_ids`]). The server admits a masked datagram that
+//! unmasks to a version 1 Initial addressed to a connection ID the server did
+//! not make only if that ID is [`FIRST_ID_LEN`] bytes long, its tag verifies,
+//! its time is within [`WINDOW`] of the server's clock, and the datagram's
+//! last 16 bytes are not among the [`Tails`] it admitted and still holds.
+//! Anything else is blinded as the gate blinds a datagram it refuses, so
+//! quinn drops it without a reply. A refusal writes one line at DEBUG, which
+//! a sender repeats at will (D97), with the reason, so that a wrong clock can
+//! be told from a wrong key.
+//!
+//! The tail and not the connection ID tells a replay. A client sends its
+//! first Initial again under the same connection ID with a new packet number,
+//! and a ClientHello with a post-quantum key share spans two datagrams under
+//! one connection ID. Both end in other tails. A replay ends in the same one.
+//! An Initial addressed to one of the server's own connection IDs belongs to
+//! a handshake the server already admitted, and is not judged again.
+//!
+//! The time is the wall clock, the one reading of it in this crate:
+//! [`unix_seconds`] says why.
+//!
 //! # The client
 //!
 //! [`Obfuscated::client`] masks every datagram it sends and unmasks every
 //! datagram it receives.
 
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -65,11 +93,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use aws_lc_rs::cipher::{AES_256, EncryptingKey, EncryptionContext, UnboundCipherKey};
-use aws_lc_rs::hkdf;
+use aws_lc_rs::{constant_time, hkdf, hmac};
+use tracing::debug;
 use zeroize::Zeroizing;
 
 use crate::config::{OBFUSCATION_KEY_LEN, ObfuscationKey};
-use crate::gate::{DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1, each_datagram};
+use crate::gate::{
+    DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1, blind, each_datagram, starts_with_an_initial,
+};
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{
     AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, EndpointConfig,
@@ -92,6 +123,45 @@ const MASK_LABEL: &[u8] = b"volto obfuscation mask";
 /// The HKDF label of the key of `bauta`'s connection ID generator.
 const CLIENT_IDS_LABEL: &[u8] = b"volto obfuscation client connection ids";
 
+/// The HKDF label of the HMAC key of `bauta`'s first connection IDs.
+const FIRST_IDS_LABEL: &[u8] = b"volto obfuscation first connection ids";
+
+/// The bytes of a first connection ID that hold the Unix time in seconds,
+/// big-endian, modulo 2^32.
+const TIME_LEN: usize = 4;
+
+/// The random bytes of a first connection ID, after the time.
+const NONCE_LEN: usize = 4;
+
+/// The bytes of HMAC-SHA256 over the time and the random bytes that end a
+/// first connection ID.
+const TAG_LEN: usize = 8;
+
+/// The length of the connection ID `bauta` writes into its first Initial.
+const FIRST_ID_LEN: usize = TIME_LEN + NONCE_LEN + TAG_LEN;
+
+/// How far, in seconds and either way, the time in a first connection ID may
+/// be from the server's clock.
+///
+/// It is wide enough for two clocks that NTP keeps, and for every first
+/// Initial quinn sends again during one attempt, which carries the time of the
+/// attempt's start and ends at the client's idle timeout of 30 seconds
+/// (`transport::CLIENT_IDLE_TIMEOUT`). It is narrow enough that a recorded
+/// first datagram is of no use to a prober two minutes later.
+const WINDOW: u32 = 120;
+
+/// The most tails [`Tails`] holds.
+///
+/// With a steady clock a tail leaves within `2 * WINDOW` seconds of its
+/// arrival. Its time is at most [`WINDOW`] ahead of the clock when it is
+/// admitted, and it leaves once the clock is [`WINDOW`] past its time and past
+/// the time of every tail before it, each of which was admitted no later. 4096
+/// tails in 240 seconds are 17 admitted first datagrams per second. The
+/// `bauta`s of one key send one or two per connection attempt and one more
+/// each time quinn sends its first Initial again, which is far fewer. The set
+/// takes about 160 KiB at most.
+const MAX_TAILS: usize = 4096;
+
 /// Longer than any endpoint lives, and short enough that quinn's
 /// `last + min_reset_interval` cannot overflow. std's `Instant` on macOS and
 /// on Linux holds the seconds since boot in an `i64` (`CLOCK_UPTIME_RAW` and
@@ -104,6 +174,8 @@ pub(crate) struct Keys {
     mask: EncryptingKey,
     /// The key of the generator of `bauta`'s connection IDs.
     client_ids: u64,
+    /// The HMAC-SHA256 key of `bauta`'s first connection IDs.
+    first_ids: hmac::Key,
 }
 
 impl Keys {
@@ -116,13 +188,60 @@ impl Keys {
         expand(&prk, MASK_LABEL, &mut *mask);
         let mut clients = Zeroizing::new([0; 8]);
         expand(&prk, CLIENT_IDS_LABEL, &mut *clients);
+        let mut first = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
+        expand(&prk, FIRST_IDS_LABEL, &mut *first);
         let mask = UnboundCipherKey::new(&AES_256, &*mask)
             .and_then(EncryptingKey::ctr)
             .expect("32 bytes are an AES-256 key");
         Self {
             mask,
             client_ids: u64::from_le_bytes(*clients),
+            first_ids: hmac::Key::new(hmac::HMAC_SHA256, &*first),
         }
+    }
+
+    /// quinn's provider of the Destination Connection ID of `bauta`'s first
+    /// Initial: [`Keys::first_id`] at the time [`unix_seconds`] reads, with
+    /// random bytes from the system.
+    ///
+    /// RFC 9000 section 7.2: "When an Initial packet is sent by a client that
+    /// has not previously received an Initial or Retry packet from the server,
+    /// the client populates the Destination Connection ID field with an
+    /// unpredictable value. This Destination Connection ID MUST be at least 8
+    /// bytes in length." The ID is 16 bytes. Its 4 bytes of time are
+    /// predictable. Its other 12 bytes, 4 random and 8 of a tag over them under
+    /// a key, are not predictable to anyone without the key.
+    pub(crate) fn first_ids(self: &Arc<Self>) -> Arc<dyn Fn() -> ConnectionId + Send + Sync> {
+        let keys = self.clone();
+        Arc::new(move || {
+            let mut nonce = [0; NONCE_LEN];
+            // aws-lc-rs reads the system's generator, which does not fail
+            // once the process runs, and quinn's provider cannot return an
+            // error.
+            crate::tls::random_bytes(&mut nonce).expect("the system's random number generator");
+            ConnectionId::new(&keys.first_id(unix_seconds(), nonce))
+        })
+    }
+
+    /// The first connection ID of `bauta` at Unix time `now` with the random
+    /// bytes `nonce`: the time, the nonce, and the first [`TAG_LEN`] bytes of
+    /// their HMAC.
+    fn first_id(&self, now: u32, nonce: [u8; NONCE_LEN]) -> [u8; FIRST_ID_LEN] {
+        let mut id = [0; FIRST_ID_LEN];
+        let (signed, tag) = id.split_at_mut(TIME_LEN + NONCE_LEN);
+        signed[..TIME_LEN].copy_from_slice(&now.to_be_bytes());
+        signed[TIME_LEN..].copy_from_slice(&nonce);
+        tag.copy_from_slice(&hmac::sign(&self.first_ids, signed).as_ref()[..TAG_LEN]);
+        id
+    }
+
+    /// The time in `id`, a first connection ID, when its tag verifies.
+    fn time_of(&self, id: &[u8; FIRST_ID_LEN]) -> Option<u32> {
+        let (signed, tag) = id.split_at(TIME_LEN + NONCE_LEN);
+        let want = hmac::sign(&self.first_ids, signed);
+        constant_time::verify_slices_are_equal(&want.as_ref()[..TAG_LEN], tag).ok()?;
+        let (time, _) = signed.split_first_chunk::<TIME_LEN>()?;
+        Some(u32::from_be_bytes(*time))
     }
 
     /// The generator of `bauta`'s connection IDs. It is a key and a lifetime,
@@ -245,12 +364,144 @@ fn header(datagram: &[u8]) -> Option<(Header, Option<ConnectionId>)> {
     Some((header, id.map(ConnectionId::new)))
 }
 
+/// The Unix time in seconds, modulo 2^32, from the wall clock.
+///
+/// This is the one reading of the wall clock in this crate, and
+/// `tests/it_clock.rs` allows it and no other. The refusal of a replayed
+/// first packet compares a time written by `bauta` with the clock of the
+/// server, and two hosts share no clock but the wall clock. The reading feeds
+/// no timer and no deadline, only the comparison against [`WINDOW`]. A clock
+/// that is wrong by more than the window makes the server silent to new
+/// connections of a `bauta` with the key until the clocks agree, and changes
+/// nothing else. A clock before 1970 reads as 0.
+fn unix_seconds() -> u32 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let [.., a, b, c, d] = since.map_or(0, |since| since.as_secs()).to_be_bytes();
+    u32::from_be_bytes([a, b, c, d])
+}
+
+/// How far the server's clock `now` is ahead of `time`, in seconds, read
+/// modulo 2^32 so that the count wraps in 2106 without a jump.
+fn ahead(now: u32, time: u32) -> i32 {
+    now.wrapping_sub(time).cast_signed()
+}
+
+/// Why the server refuses a masked first Initial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Its connection ID has this length, not [`FIRST_ID_LEN`].
+    Length(u8),
+    /// The tag in its connection ID does not verify.
+    Hmac,
+    /// Its time is outside [`WINDOW`]: the server's clock is this many
+    /// seconds ahead of it, or behind it when negative.
+    Time(i32),
+    /// Its tail is one the server admitted and still holds.
+    Replay,
+    /// [`Tails`] holds [`MAX_TAILS`] tails.
+    Full,
+}
+
+/// Logs one refused masked first Initial.
+///
+/// DEBUG: a sender repeats it at will (D97). The fields are a reason, a
+/// length and a number of seconds, so the line carries no byte of the key and
+/// none a sender chose.
+fn log_refused(remote: SocketAddr, refused: Refused) {
+    match refused {
+        Refused::Length(length) => debug!(
+            %remote,
+            reason = "length",
+            connection_id_length = length,
+            "dropping a masked first Initial: its connection ID is not the length bauta writes"
+        ),
+        Refused::Hmac => debug!(
+            %remote,
+            reason = "hmac",
+            "dropping a masked first Initial: the tag in its connection ID does not verify"
+        ),
+        Refused::Time(seconds) => debug!(
+            %remote,
+            reason = "time",
+            server_ahead_seconds = seconds,
+            "dropping a masked first Initial: its time is more than two minutes from the \
+             server's clock"
+        ),
+        Refused::Replay => debug!(
+            %remote,
+            reason = "replay",
+            "dropping a masked first Initial: the server admitted the same datagram before"
+        ),
+        Refused::Full => debug!(
+            %remote,
+            reason = "full",
+            "dropping a masked first Initial: the server holds as many admitted first \
+             datagrams as it may"
+        ),
+    }
+}
+
+/// The tails of the masked first datagrams the server admitted, each with
+/// the time in its connection ID, held so that the same datagram is not
+/// admitted twice.
+///
+/// A tail leaves only once the time in its datagram is no longer acceptable:
+/// the server's clock is more than [`WINDOW`] ahead of it. Tails leave in the
+/// order they came, so one whose time is older than an earlier one's waits
+/// for that one to leave. A tail is therefore never forgotten while its
+/// datagram could be admitted again. A clock stepped back keeps every tail
+/// longer, which refuses nothing that should pass.
+///
+/// When [`MAX_TAILS`] are held, a new first datagram is refused until a tail
+/// leaves. Letting the oldest tail go instead would make its datagram
+/// admissible again while its time is still acceptable, which is the replay
+/// this set exists to refuse. Only a sender with the key fills the set, since
+/// a tail enters only after its tag and time pass, and no `bauta` of one key
+/// comes near the bound. A sender that holds the key and fills it delays new
+/// connections of `bauta` and nothing else.
+#[derive(Debug, Default)]
+struct Tails {
+    /// Each held tail with its time, in the order they were admitted.
+    order: VecDeque<(u32, [u8; IV_LEN])>,
+    /// The same tails, to look one up.
+    held: HashSet<[u8; IV_LEN]>,
+}
+
+impl Tails {
+    /// Admits `tail`, of a datagram whose time is `time`, at the server's
+    /// clock `now`, after letting go of every tail that may leave.
+    fn admit(&mut self, time: u32, tail: [u8; IV_LEN], now: u32) -> Result<(), Refused> {
+        while let Some(&(oldest, gone)) = self.order.front()
+            && ahead(now, oldest) > WINDOW.cast_signed()
+        {
+            self.order.pop_front();
+            self.held.remove(&gone);
+        }
+        if self.held.contains(&tail) {
+            return Err(Refused::Replay);
+        }
+        if self.order.len() >= MAX_TAILS {
+            return Err(Refused::Full);
+        }
+        self.order.push_back((time, tail));
+        self.held.insert(tail);
+        Ok(())
+    }
+}
+
 /// Which end a layer is on.
 enum Side {
     /// `bauta`, which masks and unmasks every datagram.
     Client,
-    /// The server, with the generator of its own connection IDs.
-    Server(HashedConnectionIdGenerator),
+    /// The server.
+    Server {
+        /// The generator of the server's own connection IDs.
+        own: HashedConnectionIdGenerator,
+        /// The tails of the first datagrams it admitted. The lock is taken
+        /// only for a masked first Initial whose tag and time pass, never for
+        /// a packet of an open connection.
+        tails: Mutex<Tails>,
+    },
 }
 
 /// What one layer does to the datagrams that pass it, apart from the socket.
@@ -261,30 +512,72 @@ struct Layer {
 
 impl Layer {
     /// Unmasks every datagram of one received buffer that the layer
-    /// identifies as masked, in place.
-    fn receive(&self, meta: &RecvMeta, buf: &mut [u8]) {
+    /// identifies as masked, in place. `now` is the server's clock in Unix
+    /// seconds, read from [`unix_seconds`] the first time a masked first
+    /// Initial needs it when it is `None`.
+    fn receive(&self, meta: &RecvMeta, buf: &mut [u8], now: &mut Option<u32>) {
         each_datagram(meta, buf, |datagram| match &self.side {
             Side::Client => self.keys.mask(datagram),
-            Side::Server(own) => self.unmask_if_masked(own, datagram),
+            Side::Server { own, tails } => {
+                if let Some(tail) = self.unmask_if_masked(own, datagram)
+                    && first_initial(own, datagram)
+                    && let Err(refused) = self.admit(tails, datagram, tail, now)
+                {
+                    log_refused(meta.addr, refused);
+                    blind(datagram);
+                }
+            }
         });
     }
 
     /// The server's receive rule for one datagram; the module documentation
-    /// gives it.
-    fn unmask_if_masked(&self, own: &HashedConnectionIdGenerator, datagram: &mut [u8]) {
+    /// gives it. The datagram's tail when it unmasked it.
+    fn unmask_if_masked(
+        &self,
+        own: &HashedConnectionIdGenerator,
+        datagram: &mut [u8],
+    ) -> Option<[u8; IV_LEN]> {
         if plain(own, datagram) {
-            return;
+            return None;
         }
-        let Some((body, iv)) = split(datagram) else {
-            return;
-        };
+        let (body, iv) = split(datagram)?;
         let mut head = [0; HEAD_LEN];
         let head = &mut head[..body.len().min(HEAD_LEN)];
         head.copy_from_slice(&body[..head.len()]);
         self.keys.xor(head, iv);
-        if plain(own, head) {
-            self.keys.xor(body, iv);
+        if !plain(own, head) {
+            return None;
         }
+        self.keys.xor(body, iv);
+        Some(iv)
+    }
+
+    /// Whether the server admits `datagram`, an unmasked first Initial of a
+    /// masked client that ends in `tail`; the module documentation gives the
+    /// rule.
+    fn admit(
+        &self,
+        tails: &Mutex<Tails>,
+        datagram: &[u8],
+        tail: [u8; IV_LEN],
+        now: &mut Option<u32>,
+    ) -> Result<(), Refused> {
+        let length = datagram.get(DCID_LENGTH_OFFSET).copied().unwrap_or(0);
+        let start = DCID_LENGTH_OFFSET + 1;
+        let id = datagram
+            .get(start..start + usize::from(length))
+            .and_then(|id| <&[u8; FIRST_ID_LEN]>::try_from(id).ok())
+            .ok_or(Refused::Length(length))?;
+        let time = self.keys.time_of(id).ok_or(Refused::Hmac)?;
+        let now = *now.get_or_insert_with(unix_seconds);
+        let ahead = ahead(now, time);
+        if ahead.unsigned_abs() > WINDOW {
+            return Err(Refused::Time(ahead));
+        }
+        tails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(time, tail, now)
     }
 
     /// Whether a transmit whose contents begin with `first` is masked: on the
@@ -294,7 +587,7 @@ impl Layer {
     fn masks(&self, first: &[u8]) -> bool {
         match self.side {
             Side::Client => true,
-            Side::Server(_) => self.keys.for_a_client(first),
+            Side::Server { .. } => self.keys.for_a_client(first),
         }
     }
 
@@ -316,6 +609,17 @@ fn plain(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
     match header(datagram) {
         Some((Header::LongV1, _)) => true,
         Some((Header::Short, Some(id))) => own.validate(&id).is_ok(),
+        _ => false,
+    }
+}
+
+/// Whether `datagram` starts with a version 1 Initial addressed to a
+/// connection ID the server did not make: the first Initial of a client.
+fn first_initial(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
+    match header(datagram) {
+        Some((Header::LongV1, id)) => {
+            starts_with_an_initial(datagram) && !id.is_some_and(|id| own.validate(&id).is_ok())
+        }
         _ => false,
     }
 }
@@ -358,7 +662,10 @@ impl Obfuscated {
         let mut own = [0; 8];
         crate::tls::random_bytes(&mut own)?;
         let own = u64::from_le_bytes(own);
-        let side = Side::Server(HashedConnectionIdGenerator::from_key(own));
+        let side = Side::Server {
+            own: HashedConnectionIdGenerator::from_key(own),
+            tails: Mutex::default(),
+        };
         Ok((Self::new(inner, Arc::new(Keys::new(key)), side), own))
     }
 }
@@ -368,7 +675,7 @@ impl fmt::Debug for Obfuscated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let side = match self.layer.side {
             Side::Client => "client",
-            Side::Server(_) => "server",
+            Side::Server { .. } => "server",
         };
         f.debug_struct("Obfuscated")
             .field("inner", &self.inner)
@@ -407,8 +714,9 @@ impl AsyncUdpSocket for Obfuscated {
             Poll::Ready(Ok(count)) => count,
             other => return other,
         };
+        let mut now = None;
         for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
-            self.layer.receive(meta, buf);
+            self.layer.receive(meta, buf, &mut now);
         }
         Poll::Ready(Ok(count))
     }

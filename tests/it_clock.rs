@@ -8,8 +8,18 @@
 //! with it wherever the host says. A timeout measured against it would expire
 //! early, late, or in the past.
 //!
-//! There is no wall clock anywhere in `src/` today, and this is what keeps it
-//! that way. `SystemTime::now()` is the natural thing to reach for when a log
+//! There is one reading of the wall clock in `src/`, and this is what keeps it
+//! the only one. [`READING`] names it by its file and its code. The refusal of
+//! a replayed first packet between `bauta` and the server (`quic/obfuscation.rs`)
+//! compares a time written by one host with the clock of another, and two
+//! hosts share no clock but the wall clock. The reading feeds no timer and no
+//! deadline. It feeds one comparison against a window of two minutes. A clock
+//! that is wrong by more than the window makes the server silent to new
+//! connections of a `bauta` that holds the key, until the clocks agree, and
+//! affects nothing else. A second reading, in that file or in another, fails
+//! this test like any other.
+//!
+//! `SystemTime::now()` is the natural thing to reach for when a log
 //! line, a metric or a cache wants a date, and the mistake is not the reaching —
 //! it is that the value then gets compared to another one and becomes a
 //! decision.
@@ -42,7 +52,18 @@
 #[path = "common/scripts.rs"]
 mod scripts;
 
+use std::path::Path;
+
 use scripts::{code_lines, read_text, rust_files, source_root};
+
+/// The one reading of the wall clock allowed in `src/`: the file, relative to
+/// `src/`, and the line of code expected there, without its indentation. It is
+/// allowed once in that file and nowhere else. The module documentation says
+/// why.
+const READING: (&str, &str) = (
+    "quic/obfuscation.rs",
+    "let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);",
+);
 
 /// The identifiers that would put a wall-clock reading into this crate.
 ///
@@ -93,6 +114,33 @@ fn names(code: &str, entry: &str) -> bool {
     })
 }
 
+/// Every line of `text`, the file at `relative` under `src/`, that names a
+/// [`WALL_CLOCK`] entry, as `src/<file>:<line>: <entry>`. The first line in
+/// the file of [`READING`] that is its code is not one.
+fn offences(relative: &Path, text: &str) -> Vec<String> {
+    let mut allowed = relative == Path::new(READING.0);
+    let mut offences = Vec::new();
+    for (number, code) in code_lines(text).into_iter().enumerate() {
+        let Some(code) = code else {
+            continue;
+        };
+        if allowed && code.trim() == READING.1 {
+            allowed = false;
+            continue;
+        }
+        for identifier in WALL_CLOCK {
+            if names(&code, identifier) {
+                offences.push(format!(
+                    "src/{}:{}: {identifier}",
+                    relative.display(),
+                    number + 1
+                ));
+            }
+        }
+    }
+    offences
+}
+
 #[test]
 fn no_source_file_reads_the_wall_clock() {
     let root = source_root();
@@ -109,27 +157,10 @@ fn no_source_file_reads_the_wall_clock() {
         root.display()
     );
 
-    let mut offences = Vec::new();
-
-    for path in files {
-        let text = read_text(&path);
-
-        for (number, code) in code_lines(&text).into_iter().enumerate() {
-            let Some(code) = code else {
-                continue;
-            };
-            for identifier in WALL_CLOCK {
-                if names(&code, identifier) {
-                    let relative = path.trim_prefix(&root);
-                    offences.push(format!(
-                        "src/{}:{}: {identifier}",
-                        relative.display(),
-                        number + 1
-                    ));
-                }
-            }
-        }
-    }
+    let offences: Vec<String> = files
+        .iter()
+        .flat_map(|path| offences(path.trim_prefix(&root), &read_text(path)))
+        .collect();
 
     assert!(
         offences.is_empty(),
@@ -138,6 +169,37 @@ fn no_source_file_reads_the_wall_clock() {
          `tokio::time::Instant` for anything measured, and leave dates to the \
          tracing subscriber:\n  {}",
         offences.join("\n  ")
+    );
+}
+
+/// The one allowed reading passes in its file once, and nowhere else: the
+/// same line in another file fails, a second copy of it in its file fails,
+/// and another reading in its file fails.
+#[test]
+fn the_one_allowed_reading_is_allowed_once_and_only_in_its_file() {
+    let (file, reading) = READING;
+    let line = format!("    {reading}\n");
+    assert_eq!(offences(Path::new(file), &line), Vec::<String>::new());
+    assert_eq!(
+        offences(Path::new("quic/mod.rs"), &line),
+        [
+            "src/quic/mod.rs:1: SystemTime",
+            "src/quic/mod.rs:1: UNIX_EPOCH"
+        ]
+    );
+    assert_eq!(
+        offences(Path::new(file), &format!("{line}{line}")),
+        [
+            format!("src/{file}:2: SystemTime"),
+            format!("src/{file}:2: UNIX_EPOCH")
+        ]
+    );
+    assert_eq!(
+        offences(
+            Path::new(file),
+            &format!("{line}    let later = std::time::SystemTime::now();\n")
+        ),
+        [format!("src/{file}:2: SystemTime")]
     );
 }
 

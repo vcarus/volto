@@ -809,8 +809,9 @@ impl Server {
 /// no interface. It has no SNI gate, which is the server's. Without
 /// `obfuscation` the endpoint configuration is quinn's default: the reason the
 /// server's differs is the server's (`cid`). With it, every socket under the
-/// endpoint is masked and the configuration is the one
-/// `obfuscation::Keys::client_endpoint_config` gives.
+/// endpoint is masked, the configuration is the one
+/// `obfuscation::Keys::client_endpoint_config` gives, and the connection ID of
+/// a first Initial is the one `obfuscation::Keys::first_ids` makes.
 pub(crate) fn client_endpoint(
     server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
@@ -831,6 +832,9 @@ pub(crate) fn client_endpoint(
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, carriage.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
     tls.transport_config(Arc::new(transport::client_transport_config()?));
+    if let Some(keys) = &carriage.keys {
+        tls.initial_dst_cid_provider(keys.first_ids());
+    }
     endpoint.set_default_client_config(tls);
     let carrier = match datapath {
         Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),

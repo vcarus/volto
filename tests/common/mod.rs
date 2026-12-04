@@ -17,6 +17,7 @@
 #![allow(clippy::as_conversions)]
 
 pub mod bauta;
+pub mod forwarder;
 pub mod h3client;
 pub mod huffman;
 pub mod rawstream;

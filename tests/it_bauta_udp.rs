@@ -13,14 +13,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::bauta::{
-    Bauta, DATAPATHS, OBFUSCATION_KEY, config_text_on, obfuscation, start_bauta, start_bauta_at,
-    start_bauta_on, start_bauta_with, with_obfuscation,
+    Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, obfuscation, start_bauta,
+    start_bauta_at, start_bauta_on, start_bauta_with, with_obfuscation,
 };
+use common::forwarder::{Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, field_text, numeric_field,
-    open_udp_session, spawn_echo_target, spawn_tagged_udp_target, spawn_udp_echo_target,
-    spawn_udp_target, udp_round_trip,
+    ALLOW_PRIVATE, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer, echoes, field_text,
+    numeric_field, open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_tagged_udp_target,
+    spawn_udp_echo_target, spawn_udp_target, udp_round_trip,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -168,6 +169,135 @@ async fn a_masked_bauta_and_a_plain_client_carry_udp_on_one_port() {
             (target, b"masked".to_vec()),
             "{datapath}"
         );
+    }
+}
+
+/// A server with `obfuscation_key`, for the tests of the wire between it and a
+/// masked `bauta`.
+async fn masked_server() -> TestServer {
+    TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await
+}
+
+/// A `bauta` with the server's key that reaches `server` through `forwarder`.
+async fn masked_bauta_via(server: &TestServer, forwarder: &Forwarder) -> Bauta {
+    let text = config_text(forwarder.addr, &server.ca, "unused", "127.0.0.1:0");
+    start_bauta_with(
+        TempDir::new("bauta-wire"),
+        &with_obfuscation(&text, OBFUSCATION_KEY),
+    )
+    .await
+}
+
+/// Sends `payload` through `tunnel`, an echo, and asserts it comes back.
+async fn echo_through(tunnel: &mut TcpStream, payload: &[u8]) {
+    tunnel.write_all(payload).await.expect("write");
+    let mut back = vec![0; payload.len()];
+    tokio::time::timeout(TIMEOUT, tunnel.read_exact(&mut back))
+        .await
+        .expect("the echo must arrive")
+        .expect("read the echo");
+    assert!(back == payload, "the echo is the payload");
+}
+
+/// Sends `flight` to `server` from a new socket, asserts that nothing comes
+/// back within [`SILENCE`], and that the server logged each datagram as a
+/// replay.
+async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) {
+    let mark = log.mark();
+    let prober = client_socket().await;
+    for datagram in flight {
+        prober
+            .send_to(datagram, server.addr)
+            .await
+            .expect("send the replay");
+    }
+    assert_silent(&prober).await;
+    let remote = format!("remote={}", prober.local_addr().expect("an address"));
+    let refused = log.lines_since(mark, &["dropping a masked first Initial", &remote]);
+    assert_eq!(refused.len(), flight.len(), "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|line| line.contains("reason=\"replay\""))
+    );
+}
+
+/// The first flight of a masked `bauta`, recorded on the path and sent again
+/// from another socket, draws no datagram from the server, and the server
+/// logs each datagram as a replay. A plain client on the same port goes on
+/// working throughout.
+///
+/// The replay is sent twice. While `bauta`'s connection is open, quinn routes
+/// an Initial with that connection's first connection ID to the connection,
+/// which has no Initial keys left and drops it, and the connection goes on.
+/// Once the connection has ended and its drain is over, quinn has forgotten
+/// that ID and would answer the replay as a new handshake, and only the set
+/// of admitted tails refuses it. The drain lasts three probe timeouts, under
+/// 100 ms on loopback, and the test waits a second after the closing line.
+///
+/// The server answers a first flight it admits on loopback within
+/// milliseconds (the unit test `a_good_first_flight_is_answered_at_once`
+/// asserts under 100 ms), so [`SILENCE`] is several times that. Its
+/// ClientHello has a post-quantum key share, so the flight is two datagrams.
+#[tokio::test]
+async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
+    let log = SharedBuffer::shared("volto=debug");
+    let server = masked_server().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut bauta = masked_bauta_via(&server, &forwarder).await;
+    let target = spawn_echo_target().await;
+    let mut tunnel = tcp_connect(&bauta, target).await;
+    echo_through(&mut tunnel, b"before").await;
+    let mut plain = H3Client::connect(&server).await;
+    let mut plain_tunnel = open_tcp_tunnel(&mut plain, &target.to_string()).await;
+    echoes(&mut plain_tunnel, b"plain, before").await;
+
+    let flight = forwarder.first_flight();
+    assert_eq!(flight.len(), 2, "a ClientHello in two datagrams");
+    replay(&log, &server, &flight).await;
+    echo_through(&mut tunnel, b"after").await;
+    echoes(&mut plain_tunnel, b"plain, after").await;
+
+    let mark = log.mark();
+    drop(tunnel);
+    bauta
+        .stop
+        .take()
+        .expect("not stopped yet")
+        .send(())
+        .expect("the client runs");
+    let remote = format!("remote={}", forwarder.server_side);
+    log.wait_for_line(mark, &["connection closed", &remote])
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    replay(&log, &server, &flight).await;
+    echoes(&mut plain_tunnel, b"plain, at the end").await;
+}
+
+/// A masked handshake completes and the server refuses none of its first
+/// datagrams when the path loses, once, the first datagram from `bauta`, or
+/// the server's whole first flight.
+///
+/// With the server's flight lost, `bauta` has heard nothing, so it sends its
+/// first Initial again under its first connection ID, and the server has
+/// admitted that ID before. The packet number is new, so the tail is new and
+/// the datagram is admitted. With only the client's first datagram lost, the
+/// second one of its flight draws the server's acknowledgement, and `bauta`
+/// sends what was lost under the server's connection ID.
+#[tokio::test]
+async fn a_handshake_completes_when_a_first_datagram_is_lost() {
+    let log = SharedBuffer::shared("volto=debug");
+    let server = masked_server().await;
+    let target = spawn_echo_target().await;
+    for loss in [Loss::FirstToServer, Loss::FirstFlightToClient] {
+        let forwarder = Forwarder::start(server.addr, loss).await;
+        let mark = log.mark();
+        let bauta = masked_bauta_via(&server, &forwarder).await;
+        let mut tunnel = tcp_connect(&bauta, target).await;
+        echo_through(&mut tunnel, b"after a loss").await;
+        let remote = format!("remote={}", forwarder.server_side);
+        let refused = log.lines_since(mark, &["dropping a masked first Initial", &remote]);
+        assert!(refused.is_empty(), "{loss:?}: {refused:?}");
     }
 }
 
