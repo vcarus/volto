@@ -122,10 +122,10 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
-/// Groups that draw a HelloRetryRequest from the server: SecP256r1MLKEM768,
-/// which it does not accept, with the only key share, then X25519.
+/// Groups that draw a HelloRetryRequest from the server: X25519, which it does
+/// not accept alone, with the only key share, then X25519MLKEM768.
 fn retry_groups() -> Vec<&'static dyn SupportedKxGroup> {
-    vec![kx_group::SECP256R1MLKEM768, kx_group::X25519]
+    vec![kx_group::X25519, kx_group::X25519MLKEM768]
 }
 
 fn client_config(

@@ -30,6 +30,7 @@ bytes = "1"
 # workspace does not build, so this is the one edge to rustls here.
 rustls = { version = "0.23", default-features = false, features = [
     "aws_lc_rs",
+    "prefer-post-quantum",
     "std",
 ] }
 
