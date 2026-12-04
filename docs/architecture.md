@@ -212,7 +212,8 @@ The facade re-exports and does not wrap, so the types and their behaviour are qu
 The modules:
 
 - `config.rs` reads the file, and builds the TLS configuration and the `proxy-authorization` field every request carries.
-- `link.rs` holds the QUIC connection to the server. It opens none until the first SOCKS5 request needs one, because a server may close a connection on which no request has authenticated. After a failed attempt the next one waits 0.5 s, and each further failure doubles the wait up to 10 s. A `CONNECT` that arrives during the wait gets a SOCKS5 failure. After a GOAWAY, new requests go to a new connection, and the old one is closed when its last tunnel ends.
+- `link.rs` holds the QUIC connection to the server. It opens none until the first SOCKS5 request needs one, because a server may close a connection on which no request has authenticated. After a failed attempt the next one waits 0.5 s, and each further failure doubles the wait up to 10 s. A `CONNECT` that arrives during the wait gets a SOCKS5 failure. After a GOAWAY, new requests go to a new connection, and the old one is closed when its last tunnel ends. For a server address that is a host name, each attempt asks `surge.rs` where the server is, and moves the endpoint to a socket bound to the interface in the answer unless it is on one already.
+- `surge.rs` runs Surge's command line program for the address of a host name and for the primary interface, and reads its text answers.
 - `socks5.rs` is the SOCKS5 wire format, parsers and encoders only.
 - `handshake.rs` reads one SOCKS5 connection's greeting and request, which must arrive within 10 s. It accepts only the method "no authentication", carries `CONNECT` and `UDP ASSOCIATE`, and answers every other command "command not supported".
 - `tcp.rs` carries one `CONNECT`, and `udp.rs` one UDP association, with `udp/table.rs` and `udp/flow.rs`.
