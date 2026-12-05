@@ -684,10 +684,12 @@ async fn client_to_target(
     // made once per tunnel: at most `WRITE_BATCH_PIECES` handles.
     let mut batch: Vec<Bytes> = Vec::new();
 
-    // Two places can notice a teardown: the wait for the client's next chunk
-    // and the write of the ones already in hand. Both end this direction
-    // identically, so the reason is carried out of the loop and acted on once
-    // below.
+    // Every teardown leaves the loop with its reason: one the other pump
+    // raised, noticed in the wait for the client's next chunk or in the write
+    // of the ones already in hand, and one this pump raises itself. All of them
+    // end this direction identically, so the reason is acted on once below.
+    // The exception is a client abort, which returns through `client_aborted`
+    // without closing this direction, because the client has ended it.
     let reason = loop {
         let chunk = tokio::select! {
             biased;
@@ -720,7 +722,7 @@ async fn client_to_target(
                 // socket reset, so the target never sees a truncated batch
                 // followed by more of the tunnel: it sees the end of the
                 // connection. Every path out of this arm but a completed write
-                // returns, and drops `batch`.
+                // ends the pump, which drops `batch`.
                 //
                 // The client's own RESET_STREAM is the third thing that can
                 // end the wait, and it needs a branch of its own: the read
@@ -757,18 +759,14 @@ async fn client_to_target(
                         );
                         // The target is the party at fault, which is what the
                         // write-error arm below reports too.
-                        reader.stop_receiving(h3api::Code::H3_CONNECT_ERROR);
-                        state.send_replace(State::TornDown(Teardown::TargetError));
-                        return;
+                        break raise(state, Teardown::TargetError);
                     }
                 };
 
                 if let Err(error) = written {
                     // The target is gone (RST, EPIPE): the tunnel is broken.
                     debug!(%error, "write to target failed");
-                    reader.stop_receiving(h3api::Code::H3_CONNECT_ERROR);
-                    state.send_replace(State::TornDown(Teardown::TargetError));
-                    return;
+                    break raise(state, Teardown::TargetError);
                 }
             }
             // The client finished its sending side. Propagate it as a TCP FIN
@@ -789,10 +787,10 @@ async fn client_to_target(
         }
     };
 
-    // The other direction ended the tunnel abnormally. The reason is put on
-    // this half too. Leaving it to the `Reader` drop would stop the client with
-    // code 0, and the two halves would carry different verdicts on one event.
-    // On a half the client has already closed this is a no-op.
+    // The tunnel ended abnormally, by either pump's account, and the reason is
+    // put on this half. Leaving it to the `Reader` drop would stop the client
+    // with code 0, and the two halves would carry different verdicts on one
+    // event. On a half the client has already closed this is a no-op.
     reader.stop_receiving(reason.code());
 }
 
@@ -975,10 +973,12 @@ async fn target_to_client(
     let stopped = writer.stopped();
     tokio::pin!(stopped);
 
-    // The wait for the target's next read and the write of the bytes already
-    // in hand end this direction identically on a teardown, so the reason is
-    // carried out of the loop and acted on once below, as in
-    // `client_to_target`.
+    // Every teardown leaves the loop with its reason, as in
+    // `client_to_target`: one the other pump raised, noticed in the wait for
+    // the target's next read or in the write of the bytes already in hand, and
+    // one this pump raises itself. The two exceptions are the client aborts
+    // that arrive on the response direction (`stopped` and a failed send),
+    // which return without closing it, because the client has ended it.
     let reason = loop {
         ensure_window(&mut buf);
         // Room for the DATA frame header, so that the read lands behind it and
@@ -1057,15 +1057,11 @@ async fn target_to_client(
                             timeout_secs = budget.as_secs(),
                             "client stopped reading after its own FIN, cutting the tunnel"
                         );
-                        // Reset, because the abandoned write may have left a
-                        // truncated DATA frame.
-                        writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
                         abort_target(tcp_read.as_ref());
-                        // Nobody reads this: the other pump returned when the
-                        // client finished. It is written so that every exit
+                        // Nobody reads the state: the other pump returned when
+                        // the client finished. It is written so that every exit
                         // from this loop records why it left.
-                        state.send_replace(State::TornDown(Teardown::ClientAbort));
-                        return;
+                        break raise(state, Teardown::ClientAbort);
                     }
                 };
 
@@ -1090,15 +1086,15 @@ async fn target_to_client(
                 // The target reset the connection. RFC 9114 §4.4 maps this onto
                 // a stream reset with H3_CONNECT_ERROR.
                 debug!(%error, "read from target failed");
-                writer.reset(h3api::Code::H3_CONNECT_ERROR);
-                state.send_replace(State::TornDown(Teardown::TargetError));
-                return;
+                break raise(state, Teardown::TargetError);
             }
         }
     };
 
-    // Returning without a reset would drop the `Writer`, and a dropped
-    // `quinn::SendStream` finishes rather than resets.
+    // The reason is put on this half as a reset. Returning without one would
+    // drop the `Writer`, and a dropped `quinn::SendStream` finishes rather than
+    // resets. A reset also discards a DATA frame that an abandoned write may
+    // have left truncated.
     writer.reset(reason.code());
 }
 
@@ -1167,6 +1163,13 @@ fn abort_target(tcp: &TcpStream) {
         // tunnel broken.
         debug!(%error, "failed to arm a TCP reset on the target socket");
     }
+}
+
+/// Puts the teardown `reason` on the channel for the other pump, and returns
+/// it for the pump that raised it to close its own half with.
+fn raise(state: &watch::Sender<State>, reason: Teardown) -> Teardown {
+    state.send_replace(State::TornDown(reason));
+    reason
 }
 
 /// Resolves once either direction has asked for the tunnel to be torn down,
