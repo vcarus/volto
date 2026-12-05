@@ -4,9 +4,12 @@
 `cargo test --test it_replay` runs it, and so does
 `python3 tests/replay/shape_extract_test.py`. The fixture lines are
 made up: the addresses are from the documentation ranges and the names are
-under `.example`. Each line copies the message text and the field names of the
-statement it stands for, so a change to either in `src/` that the extractor
-does not follow shows up here.
+under `.example`. `FIXTURE` has one line for each message the extractor reads.
+Each line carries the `log_id`, level, target, message text and field names,
+in order, of the statement it stands for, and `FixtureLinesAreTheSourceLines`
+reads that statement out of `src/` and compares the two. So a message or a
+field changed in `src/` fails here until the fixture follows it, and the
+extractor is then checked against the line the server writes.
 """
 
 import os
@@ -19,16 +22,26 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import shape_extract  # noqa: E402
 
-# One process, two connections. The first has a target refused by policy and
-# is closed by this server for a protocol violation; the second is closed by
-# its peer with H3_GENERAL_PROTOCOL_ERROR.
+# One process, three connections, one line per message the extractor reads.
+# The first connection carries a tunnel of each kind, an oversize drop and an
+# eviction, and is closed by its peer; the second is closed by this server for
+# a protocol violation; the third is sent a GOAWAY and then closed by its peer
+# with H3_GENERAL_PROTOCOL_ERROR.
 FIXTURE = """\
-2026-11-28T10:00:00.000000Z  INFO volto::quic: accepting QUIC connections log_id="h3ld0001" version="1.8.6"
-2026-11-28T10:00:01.000000Z  INFO volto::quic: connection established log_id="7l4svyo3" remote=192.0.2.10:40000 alpn=h3 server_name=proxy.example ech=false rtt_ms=80
-2026-11-28T10:00:02.000000Z  INFO volto::tunnel: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" stream_id=0 host="mail.example" port=25 addresses=[198.51.100.7:25] refusals=1
-2026-11-28T10:00:03.000000Z  WARN volto::quic: connection closed with error log_id="9pds6tk6" remote=192.0.2.10:40000 remote_now=192.0.2.10:40000 error=closed by this server: H3_GENERAL_PROTOCOL_ERROR: a frame a request stream may not carry rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=1 dropped_datagrams=0
-2026-11-28T10:00:04.000000Z  INFO volto::quic: connection established log_id="7l4svyo3" remote=192.0.2.11:50001 alpn=h3 server_name=proxy.example ech=false rtt_ms=90
-2026-11-28T10:00:05.000000Z  WARN volto::quic: connection closed with error log_id="9pds6tk6" remote=192.0.2.11:50001 remote_now=192.0.2.11:50001 error=ApplicationClose: H3_GENERAL_PROTOCOL_ERROR rtt_ms=90 mtu=1350 mtu_black_holes=0 tunnels=0 dropped_datagrams=0
+2026-12-05T10:00:00.000000Z  INFO volto::quic::server: accepting QUIC connections log_id="77jqt7xj" version="2.1.0" listen=0.0.0.0:443 alpn=["h3"] expected_sni=[] grace_secs=5 so_rcvbuf=7340032 so_sndbuf=7340032 ech=true ech_config_id=7 ech_previous_config_id=- ech_public_name=public.example require_ech=true obfuscation=false
+2026-12-05T10:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.10:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T10:00:01.100000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.10:40000 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
+2026-12-05T10:00:01.200000Z  INFO volto::tunnel::udp::setup: udp session established log_id="uemzs420" remote=192.0.2.10:40000 stream_id=4 quarter_stream_id=1 host="dns.example" port=853 target=198.51.100.8:853 datagrams_at_setup=true resolve_ms=2 setup_ms=3
+2026-12-05T10:00:01.300000Z  INFO volto::tunnel::admit: every address of the target is a DNS blackhole log_id="t9hu0cd2" remote=192.0.2.10:40000 stream_id=8 host="ads.example" port=443 addresses=[0.0.0.0:443]
+2026-12-05T10:00:01.400000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.10:40000 stream_id=12 host="mail.example" port=25 addresses=[198.51.100.9:25, 198.51.100.10:25] refusals=1
+2026-12-05T10:00:01.500000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" quarter_stream_id=1 encoded_len=1400 limit=1180 mtu=1252 drops=1
+2026-12-05T10:00:01.600000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" stream_id=4 quarter_stream_id=1 space=100 len=1200 evictions=1
+2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.10:40000 remote_now=192.0.2.10:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=4 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:03.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.11:50001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=90
+2026-12-05T10:00:04.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.11:50001 remote_now=192.0.2.11:50001 error=closed by this server: H3_FRAME_UNEXPECTED: a frame a request stream may not carry rtt_ms=90 mtu=1350 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=4000 rx_bytes=3000 sent_packets=9 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:05.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.12:50002 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=85
+2026-12-05T10:00:06.000000Z  INFO volto::conn: sent GOAWAY, draining tunnels log_id="2rquy1sk" remote=192.0.2.12:50002 live_tunnels=0
+2026-12-05T10:00:07.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.12:50002 remote_now=192.0.2.12:50002 error=ApplicationClose: H3_GENERAL_PROTOCOL_ERROR rtt_ms=85 mtu=1350 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=4000 rx_bytes=3000 sent_packets=9 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 """
 
 
@@ -42,6 +55,9 @@ GRACE_CUT = """\
 2026-12-05T10:00:02.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.20:40000 remote_now=192.0.2.20:40000 error=closed rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=2 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 2026-12-05T10:00:03.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.21:51001 remote_now=192.0.2.21:51001 reason="grace_expired" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=3 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 """
+
+# Every fixture above, for the check against the source.
+FIXTURES = [FIXTURE, GRACE_CUT]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -62,16 +78,168 @@ def source(relative):
         return handle.read()
 
 
+# --------------------------------------------------------------------------
+# The statements in src/ the fixture lines stand for
+# --------------------------------------------------------------------------
+
+
+def module_of(path):
+    """`src/tunnel/udp/path.rs` to `volto::tunnel::udp::path`."""
+    parts = os.path.relpath(path, os.path.join(ROOT, "src"))[: -len(".rs")].split(os.sep)
+    if parts[-1] in ("mod", "lib"):
+        parts = parts[:-1]
+    return "::".join(["volto"] + parts)
+
+
+def skip_string(text, start):
+    """The index just past the string literal that opens at `start`."""
+    cursor = start + 1
+    while text[cursor] != '"':
+        cursor += 2 if text[cursor] == "\\" else 1
+    return cursor + 1
+
+
+def macro_arguments(text, open_paren):
+    """The top-level arguments of the macro call whose `(` is at `open_paren`.
+
+    Commas inside brackets and string literals do not split, and `//`
+    comments are left out.
+    """
+    items, current, depth, cursor = [], [], 0, open_paren + 1
+    while True:
+        char = text[cursor]
+        if char == '"':
+            end = skip_string(text, cursor)
+            current.append(text[cursor:end])
+            cursor = end
+            continue
+        if text.startswith("//", cursor):
+            cursor = text.index("\n", cursor)
+            continue
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        if char == "," and depth == 0:
+            items.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+        cursor += 1
+    tail = "".join(current).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def statement(log_id):
+    """`(level, target, message, field names)` of the statement with `log_id`.
+
+    Read from the source as `tracing` prints it: the level in capitals, the
+    target from the module path, the message with Rust's line continuations
+    joined, and the field names in the order the statement writes them.
+    """
+    needle = f'log_id = "{log_id}"'
+    for directory, _, names in os.walk(os.path.join(ROOT, "src")):
+        for name in sorted(names):
+            if not name.endswith(".rs"):
+                continue
+            path = os.path.join(directory, name)
+            with open(path) as handle:
+                text = handle.read()
+            at = text.find(needle)
+            if at < 0:
+                continue
+            opening = max(text.rfind(f"{level}!(", 0, at) for level in ("info", "warn"))
+            level = text[opening : text.index("!", opening)].upper()
+            items = macro_arguments(text, text.index("(", opening))
+            message = re.sub(r"\\\n\s*", "", items[-1][1:-1])
+            fields = []
+            for item in items[:-1]:
+                if item[0] in "%?":
+                    fields.append(item[1:].strip())
+                else:
+                    fields.append(item.split("=", 1)[0].strip())
+            return level, module_of(path), message, fields
+    raise AssertionError(f"no statement in src/ carries log_id {log_id}")
+
+
+class FixtureLinesAreTheSourceLines(unittest.TestCase):
+    """Each fixture line has the level, target, message and fields, in order,
+    of the statement in src/ that carries its `log_id`.
+
+    So a message reworded or a field renamed, added or moved in src/ fails
+    here, and the fixture has to be brought back to what the server writes
+    before the extractor is checked against it again.
+    """
+
+    def test_every_fixture_line_matches_its_statement(self):
+        for text in FIXTURES:
+            for line in text.splitlines():
+                match = shape_extract.LINE.match(line)
+                self.assertIsNotNone(match, line)
+                message, fields = shape_extract.split_fields(match.group("rest"))
+                log_id = shape_extract.unquote(fields["log_id"])
+                with self.subTest(log_id=log_id):
+                    self.assertEqual(
+                        (match.group("level"), match.group("target"), message, list(fields)),
+                        statement(log_id),
+                    )
+
+    def test_every_message_the_extractor_reads_has_a_fixture_line(self):
+        messages = [
+            shape_extract.split_fields(shape_extract.LINE.match(line).group("rest"))[0]
+            for line in FIXTURE.splitlines()
+        ]
+        for name in dir(shape_extract):
+            if name.startswith("MSG_"):
+                text = getattr(shape_extract, name)
+                with self.subTest(message=text):
+                    self.assertTrue(any(m.startswith(text) for m in messages))
+
+
 class CurrentLogShape(unittest.TestCase):
-    def test_a_policy_refusal_counts_as_a_tunnel_attempt(self):
-        # The INFO line carries a suffix about its sampling after the
-        # stable text; the DEBUG line between two INFO ones does not.
+    def test_each_tunnel_line_is_read_as_its_kind(self):
+        # The policy refusal's INFO line carries a suffix about its sampling
+        # after the stable text; the DEBUG line between two INFO ones does not.
         kinds = [tunnel["kind"] for tunnel in reconstructed()["tunnels"]]
-        self.assertEqual(kinds, ["policy_denied"])
+        self.assertEqual(kinds, ["tcp", "udp", "blackhole", "policy_denied"])
+
+    def test_the_tunnel_targets_are_read(self):
+        tunnels = reconstructed()["tunnels"]
+        self.assertEqual(
+            [tunnel["port_class"] for tunnel in tunnels], ["443", "853", "443", "other"]
+        )
+        self.assertEqual([tunnel["name_len"] for tunnel in tunnels], [11, 11, 11, 12])
 
     def test_a_close_this_server_decided_is_not_one_the_peer_reported(self):
         outcomes = [c.outcome for c in reconstructed()["connections"]]
-        self.assertEqual(outcomes, ["server_violation", "protocol_violation"])
+        self.assertEqual(outcomes, ["peer_close", "server_violation", "protocol_violation"])
+
+    def test_the_info_closing_line_is_read_whole(self):
+        connection = reconstructed()["connections"][0]
+        self.assertEqual(connection.outcome, "peer_close")
+        self.assertEqual(connection.tunnels, 4)
+        self.assertEqual((connection.tx_bytes, connection.rx_bytes), (52000, 31000))
+        self.assertEqual((connection.sent_packets, connection.lost_packets), (60, 1))
+        self.assertEqual((connection.rtt_open_ms, connection.rtt_close_ms), (80, 80))
+        self.assertEqual(connection.mtu, 1350)
+
+    def test_the_lifecycle_and_datagram_lines_are_counted(self):
+        world = reconstructed()
+        self.assertEqual(dict(world["versions"]), {"2.1.0": 1})
+        self.assertEqual(len(world["restarts"]), 1)
+        self.assertEqual(world["goaways"], 1)
+        self.assertEqual(world["oversize_drops"], 1)
+        self.assertEqual(world["datagram_evictions"], 1)
+
+    def test_the_joint_table_is_built_from_the_closing_lines(self):
+        world = reconstructed()
+        profile = shape_extract.build_profile("fixture", world, {}, [])
+        self.assertEqual(profile["connections"]["joint"]["connections"], 3)
+        self.assertEqual(profile["tunnels"]["reported_by_closing_lines"], 4)
 
     def test_the_grace_cut_has_one_name_in_every_release(self):
         outcomes = [c.outcome for c in reconstructed(GRACE_CUT)["connections"]]
