@@ -1470,6 +1470,67 @@ async fn a_refusal_ends_the_request_stream() {
     ends_with_no_body(&mut stream, "the 502 for a port nobody listens on").await;
 }
 
+/// The test client refuses the malformed responses RFC 9114 names, so a server
+/// that wrote one would fail every test that reads it.
+///
+/// Every response this suite reads through `H3Client` goes through
+/// `h3client::response_from`, including the 200 of every tunnel helper and
+/// every refusal asserted on by status. A server that put `:status` after
+/// `Proxy-Status` or `Capsule-Protocol`, or that added a connection-specific
+/// field to a refusal, would otherwise be read as a good response and pass on
+/// its status alone. No server here writes such a section, so the sections are
+/// handed to the judge directly.
+#[test]
+fn the_test_client_refuses_a_malformed_response() {
+    use std::borrow::Cow;
+    use volto::h3::qpack::Field;
+    use volto::h3api::{Code, StreamError};
+
+    fn field(name: &'static [u8], value: &'static [u8]) -> Field {
+        Field {
+            name: Cow::Borrowed(name),
+            value: Cow::Borrowed(value),
+        }
+    }
+
+    let well_formed = common::h3client::response_from(vec![
+        field(b":status", b"502"),
+        field(b"proxy-status", b"volto; error=connection_refused"),
+    ])
+    .expect("a status first and a field after it is a response");
+    assert_eq!(well_formed.status, Status::BAD_GATEWAY);
+
+    for (what, section) in [
+        (
+            // RFC 9114 §4.3: a pseudo-header field after a regular field.
+            ":status after a regular field",
+            vec![
+                field(b"proxy-status", b"volto; error=connection_refused"),
+                field(b":status", b"502"),
+            ],
+        ),
+        (
+            // RFC 9114 §4.2: a connection-specific field.
+            "a connection-specific field",
+            vec![field(b":status", b"502"), field(b"connection", b"close")],
+        ),
+        (
+            // RFC 9114 §4.5: no 101 in HTTP/3.
+            "a 101",
+            vec![field(b":status", b"101")],
+        ),
+    ] {
+        match common::h3client::response_from(section) {
+            Err(StreamError::Local(violation)) => assert_eq!(
+                violation.code(),
+                Code::H3_MESSAGE_ERROR,
+                "{what}: refused with the wrong code"
+            ),
+            other => panic!("{what}: the response must be refused as malformed, got {other:?}"),
+        }
+    }
+}
+
 /// Arms an address that black-holes SYNs, in the only portable way there is.
 ///
 /// A listening socket with the smallest possible backlog whose `accept` is never

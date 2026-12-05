@@ -47,14 +47,13 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use volto::h3::error::Violation;
 use volto::h3::frame::{self, BufferBudget, Frame, FrameReader, Item};
-use volto::h3::message;
 use volto::h3::qpack::{self, Field};
 use volto::h3::settings::{
     SETTING_ENABLE_CONNECT_PROTOCOL, SETTING_H3_DATAGRAM, SETTING_MAX_FIELD_SECTION_SIZE,
     SETTING_QPACK_BLOCKED_STREAMS, SETTING_QPACK_MAX_TABLE_CAPACITY,
 };
 use volto::h3::varint;
-use volto::h3api::{Code, FieldValue, Fields, Method, Request, Status, StreamError};
+use volto::h3api::{Code, Fields, Method, Request, Status, StreamError};
 use volto::quicapi;
 use volto::varint::{peek_varint, put_varint};
 
@@ -712,7 +711,7 @@ impl ClientStream {
         // be too large for it. `MAX_FIELD_SECTION_SIZE` is the *server's* bound
         // and `it_settings` asserts it on the wire rather than through this.
         let fields = qpack::decode(&block, u64::MAX).map_err(StreamError::Local)?;
-        let response = build_response(fields)?;
+        let response = response_from(fields)?;
         self.tunnel = self.connect && response.status.as_str().starts_with('2');
         Ok(response)
     }
@@ -1055,36 +1054,20 @@ fn section_size(fields: &[(Vec<u8>, Vec<u8>)]) -> u64 {
         .sum()
 }
 
-/// Turns a decoded field section into a response.
+/// Turns a decoded field section into a response, or refuses it as malformed
+/// with H3_MESSAGE_ERROR.
 ///
-/// The server is held to RFC 9114 §4.2 here as well as holding a client to it:
-/// a response field name that is not a lowercase token is refused rather than
-/// repaired, and the rule is `volto::h3::message`'s in both directions.
-fn build_response(section: Vec<Field>) -> Result<Response, StreamError> {
-    let mut status = None;
-    let mut fields = Fields::new();
-
-    for Field { name, value } in section {
-        if name.starts_with(b":") {
-            if &name[..] != b":status" {
-                return Err(malformed("a response pseudo-header other than :status"));
-            }
-            if status.is_some() {
-                return Err(malformed("a repeated :status"));
-            }
-            status = Some(Status::parse(&value).ok_or_else(|| malformed("an invalid :status"))?);
-            continue;
-        }
-
-        let name = message::field_name(&name).ok_or_else(|| malformed("an invalid field name"))?;
-        let value = FieldValue::parse(&value).ok_or_else(|| malformed("an invalid field value"))?;
-        fields.append(name, value);
-    }
-
-    Ok(Response {
-        status: status.ok_or_else(|| malformed("a response without :status"))?,
-        fields,
-    })
+/// The judge is `volto::h3::response::build_response`, the one the crate's own
+/// client half (`h3api::ClientConnection`, which `bauta` is built on) uses, so
+/// this client holds the server to RFC 9114 §4.2, §4.3 and §4.5 as strictly as
+/// `bauta` does. That function belongs to the client half only: the server
+/// writes its responses with other code, so the judge shares nothing with what
+/// it judges. Public so that a test can hand it a section no server here
+/// writes (`it_tcp::the_test_client_refuses_a_malformed_response`).
+pub fn response_from(section: Vec<Field>) -> Result<Response, StreamError> {
+    let (status, fields) =
+        volto::h3::response::build_response(section).map_err(StreamError::Local)?;
+    Ok(Response { status, fields })
 }
 
 /// The bytes of this client's control stream: its type, then SETTINGS.
@@ -1530,11 +1513,6 @@ fn convert(error: frame::Error) -> StreamError {
 /// A frame the server may not have sent here (RFC 9114 §4.1).
 fn unexpected(detail: &'static str) -> StreamError {
     StreamError::Local(Violation::connection(Code::H3_FRAME_UNEXPECTED, detail))
-}
-
-/// A response this client will not accept (RFC 9114 §4.1.2).
-fn malformed(detail: &'static str) -> StreamError {
-    StreamError::Local(Violation::stream(Code::H3_MESSAGE_ERROR, detail))
 }
 
 /// Drains `stream` until the server resets it, asserting the reset carries
