@@ -154,7 +154,7 @@
 //! batch is blinded, so quinn never sees it there. When the CRYPTO stream of a flight
 //! holds a whole ClientHello, the flight is judged, and either every datagram
 //! it held is released to quinn in the order they arrived, or all of them are
-//! dropped and nothing is sent. The judgement is `hold::judge`, whose rule
+//! dropped and nothing is sent. The judgement is `hold::judge_flight`, whose rule
 //! table admits an ECH extension a configured key opens unless it is a replay,
 //! drops one no configured key opens whatever `[security] require_ech` says (our own
 //! rule, a deviation from RFC 9849 §7.1), and judges a ClientHello without ECH

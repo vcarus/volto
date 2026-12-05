@@ -548,7 +548,7 @@ impl Memory {
             return self.drop_flight(index, why, report);
         }
 
-        match judge(
+        match judge_flight(
             self.hold.flights[index].stream.contiguous(),
             &self.policy,
             from,
@@ -635,7 +635,7 @@ impl Memory {
 /// libssl refuses for another reason (a session ID over 32 bytes, an odd
 /// cipher suite list, a duplicated extension, bytes after the message) is
 /// judged like any other, and libssl refuses it.
-fn judge(
+fn judge_flight(
     contiguous: &[u8],
     policy: &Policy,
     from: SocketAddr,
