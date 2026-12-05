@@ -1928,12 +1928,12 @@ fn ech_flight_after(crypto: &dyn quicapi::crypto::ServerConfig, key: &EchKey) ->
         .collect()
 }
 
+/// What became of each datagram fed, every drop, and what was released.
+type Fed = (Vec<Screened>, Vec<(SocketAddr, Dropped)>, Vec<Vec<u8>>);
+
 /// Feeds `datagrams` from one address under `require_ech` and returns what
 /// became of each, every drop, and what was released.
-fn screened_with_require_ech(
-    key: &Arc<EchKey>,
-    datagrams: &[Vec<u8>],
-) -> (Vec<Screened>, Vec<(SocketAddr, Dropped)>, Vec<Vec<u8>>) {
+fn screened_with_require_ech(key: &Arc<EchKey>, datagrams: &[Vec<u8>]) -> Fed {
     let mut screening = Screening::new(hold_policy(key, &["localhost"], true));
     let (screened, drops) = feed(&mut screening, Duration::ZERO, from(1), datagrams);
     let released = screening
