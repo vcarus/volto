@@ -13,7 +13,7 @@ use common::rawstream::{
     connect_udp_headers_frame, frame, read_frame, status_of, withheld_200_is_reset,
 };
 use common::{
-    ALLOW_PRIVATE, DELIBERATE, H3Client, TIMEOUT, TestServer, closed_udp_address,
+    ALLOW_PRIVATE, H3Client, IMPATIENT, TIMEOUT, TestServer, closed_udp_address,
     connect_udp_request, counted_at_least, open_udp_session, open_udp_session_to, respond_to,
     send_udp_payload, spawn_bursting_udp_target, spawn_flooding_udp_target,
     spawn_pushing_udp_target, spawn_silent_udp_target, spawn_tagged_udp_target,
@@ -1468,7 +1468,7 @@ async fn a_client_that_stops_reading_capsules_gets_the_stream_reset() {
 /// the Quarter Stream ID claim as well as the target socket.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_200_the_peer_will_not_take_is_reset() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
     let target = spawn_udp_echo_target().await;
 
     withheld_200_is_reset(
@@ -1498,7 +1498,7 @@ async fn a_session_200_the_peer_will_not_take_is_reset() {
 /// processed, before that connection's handshake began.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_200_never_landed_forwards_nothing() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
     let (target, received) = spawn_silent_udp_target().await;
 
     let (_endpoint, connection) = common::windowless_connection(&server).await;

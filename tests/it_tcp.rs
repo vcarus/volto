@@ -15,7 +15,7 @@ use common::rawstream::{
     status_of, withheld_200_is_reset,
 };
 use common::{
-    ALLOW_PRIVATE, ConnectionEnd, DELIBERATE, H3Client, RFC_ORDER, TIMEOUT, TestServer,
+    ALLOW_PRIVATE, ConnectionEnd, H3Client, IMPATIENT, RFC_ORDER, TIMEOUT, TestServer,
     assert_peer_reset, closed_address, connect_request, connect_until_accepted, echoes,
     finish_connect, h3_server_endpoint, open_tcp_tunnel, proxy_status, read_at_least, read_to_end,
     read_to_end_within, respond_to, send_and_respond, spawn_drain_then_reply_target,
@@ -1334,7 +1334,7 @@ async fn a_target_that_stops_reading_after_its_own_eof_is_cut() {
 /// (`rawstream::withheld_200_is_reset` says why).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tunnel_200_the_peer_will_not_take_is_reset() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
     let target = spawn_echo_target().await;
 
     withheld_200_is_reset(&server, connect_headers_frame(&target.to_string())).await;
@@ -1345,7 +1345,7 @@ async fn a_tunnel_200_the_peer_will_not_take_is_reset() {
 /// connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_200_the_peer_will_not_take_dials_nothing() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let target = listener.local_addr().expect("address");
 
@@ -1377,7 +1377,7 @@ async fn a_200_the_peer_will_not_take_dials_nothing() {
 /// (`a_200_the_peer_will_not_take_dials_nothing`).
 #[tokio::test]
 async fn the_target_of_a_200_the_peer_will_not_take_is_reset_too() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{RFC_ORDER}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{IMPATIENT}{RFC_ORDER}{ALLOW_PRIVATE}")).await;
     let (target, mut ended) = spawn_end_reporting_target().await;
 
     let (_endpoint, connection) = windowless_connection(&server).await;
