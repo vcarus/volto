@@ -1593,22 +1593,23 @@ pub async fn spawn_bursting_udp_target(count: u32, size: usize) -> SocketAddr {
 /// the server finishes its sending side.
 ///
 /// Returns the bytes read and whether the stream ended before `enough` did.
-/// The whole read is bounded by [`TIMEOUT`], not each chunk, so a stream that
+/// The whole read is bounded by `within`, not each chunk, so a stream that
 /// keeps delivering and never ends fails here too. `caller` is the test's
 /// location, captured by the public helper that called this (D66).
 async fn read_while(
     stream: &mut ClientStream,
     mut enough: impl FnMut(usize) -> bool,
+    within: Duration,
     caller: &'static Location<'static>,
 ) -> (Vec<u8>, bool) {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let deadline = tokio::time::Instant::now() + within;
     let mut out = Vec::new();
     while !enough(out.len()) {
         let chunk = tokio::time::timeout_at(deadline, stream.recv_data())
             .await
             .unwrap_or_else(|_| {
                 panic!(
-                    "the read at {caller} timed out after {} bytes and {TIMEOUT:?}",
+                    "the read at {caller} timed out after {} bytes and {within:?}",
                     out.len()
                 )
             })
@@ -1641,7 +1642,7 @@ pub async fn at_least(
     n: usize,
     caller: &'static Location<'static>,
 ) -> Vec<u8> {
-    let (out, ended) = read_while(stream, |read| read >= n, caller).await;
+    let (out, ended) = read_while(stream, |read| read >= n, TIMEOUT, caller).await;
     assert!(
         !ended,
         "the stream read at {caller} ended after {} of {n} bytes",
@@ -1653,8 +1654,21 @@ pub async fn at_least(
 /// Reads from a client stream until the server finishes its sending side.
 #[track_caller]
 pub fn read_to_end(stream: &mut ClientStream) -> impl Future<Output = Vec<u8>> + '_ {
+    read_to_end_within(stream, TIMEOUT)
+}
+
+/// [`read_to_end`] with the whole read bounded by `within` rather than
+/// [`TIMEOUT`].
+///
+/// For the test of the bound itself, which would otherwise wait out
+/// [`TIMEOUT`] by construction.
+#[track_caller]
+pub fn read_to_end_within(
+    stream: &mut ClientStream,
+    within: Duration,
+) -> impl Future<Output = Vec<u8>> + '_ {
     let caller = Location::caller();
-    async move { read_while(stream, |_| false, caller).await.0 }
+    async move { read_while(stream, |_| false, within, caller).await.0 }
 }
 
 /// Sends `payload` through an open tunnel and asserts the target echoes it.
@@ -1712,7 +1726,7 @@ pub async fn close_and_drain_at(
     stream
         .finish()
         .unwrap_or_else(|error| panic!("the stream finished at {caller} was gone: {error}"));
-    read_while(stream, |_| false, caller).await.0
+    read_while(stream, |_| false, TIMEOUT, caller).await.0
 }
 
 /// A TCP target that echoes every chunk straight back.

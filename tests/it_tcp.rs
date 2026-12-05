@@ -18,9 +18,9 @@ use common::{
     ALLOW_PRIVATE, ConnectionEnd, DELIBERATE, H3Client, RFC_ORDER, TIMEOUT, TestServer,
     assert_peer_reset, closed_address, connect_request, connect_until_accepted, echoes,
     finish_connect, h3_server_endpoint, open_tcp_tunnel, proxy_status, read_at_least, read_to_end,
-    respond_to, send_and_respond, spawn_drain_then_reply_target, spawn_echo_target,
-    spawn_end_reporting_target, spawn_flood_then_reset_target, spawn_reset_after_read_target,
-    windowless_connection,
+    read_to_end_within, respond_to, send_and_respond, spawn_drain_then_reply_target,
+    spawn_echo_target, spawn_end_reporting_target, spawn_flood_then_reset_target,
+    spawn_reset_after_read_target, windowless_connection,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -2152,17 +2152,22 @@ async fn a_trailer_section_sent_before_the_connect_is_answered_ends_the_connecti
 ///
 /// A harness check: the read is bounded as a whole, so a regression that kept
 /// a stream open behind a talkative target fails the test that read it rather
-/// than holding it until the target stops.
+/// than holding it until the target stops. The bound is one second rather than
+/// [`TIMEOUT`] (`read_to_end_within`), so the test does not wait out ten; every
+/// byte still arrives well inside it, so only a bound on the whole read can end
+/// the read.
 #[tokio::test]
 #[should_panic(expected = "timed out after")]
 async fn read_to_end_is_bounded_as_a_whole() {
+    const WITHIN: Duration = Duration::from_secs(1);
+
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
     let target = listener.local_addr().expect("target address");
     // One byte every 200 ms, for three times the bound and then no more, so
     // only a bound on the whole read can end the read below in time.
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.expect("the proxy connects");
-        for _ in 0..(3 * TIMEOUT.as_millis() / 200) {
+        for _ in 0..(3 * WITHIN.as_millis() / 200) {
             if socket.write_all(b".").await.is_err() {
                 return;
             }
@@ -2174,7 +2179,7 @@ async fn read_to_end_is_bounded_as_a_whole() {
     let mut client = H3Client::connect(&server).await;
     let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
 
-    let outer = tokio::time::timeout(2 * TIMEOUT, read_to_end(&mut stream)).await;
+    let outer = tokio::time::timeout(2 * WITHIN, read_to_end_within(&mut stream, WITHIN)).await;
     panic!(
         "read_to_end was not bounded: {} bytes",
         outer.map_or(0, |read| read.len())
