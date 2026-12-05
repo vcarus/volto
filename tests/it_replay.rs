@@ -112,30 +112,37 @@
 //!
 //! Almost nothing, on purpose: this is a measurement, and a measurement that
 //! fails the build when production shifts is worse than no measurement. The
-//! three assertions that are here are the ones a replay is uniquely able to
-//! make, and none of them is about a rate:
+//! assertions that are here are the ones a replay is uniquely able to make,
+//! and none of them is about a rate:
 //!
 //! * **No close this server decided on.** The plan closes some connections with
 //!   H3_GENERAL_PROTOCOL_ERROR on purpose, because production does. A close the
 //!   *server* decided on is different in kind: it means it found fault with a
 //!   client that commits no offence, and that is exactly the signal this
 //!   harness exists to catch. A close the peer decided on with a code the plan
-//!   never sends fails too, as the harness misreporting what it drove.
+//!   never sends fails too, as the harness misreporting what it drove, and so
+//!   does a transport error either end found in the other: every transport
+//!   ending but a stateless reset, which the harness's own endpoint churn causes.
 //! * **No dropped datagrams.** Every UDP session's datagrams must reach it. A
 //!   datagram for a Quarter Stream ID no session claims, or one a full queue
-//!   could not take, shows up here. A Quarter-Stream-ID mix-up does not: a
-//!   misrouted datagram is delivered to the wrong session rather than dropped,
-//!   and the cross-talk check below is what catches it.
+//!   could not take, shows up here. A Quarter-Stream-ID mix-up in the server's
+//!   answers does not, and the cross-talk check below is what catches it.
 //!
-//!   This is the one assertion the path relaxes, and it is relaxed to the shape
-//!   the path can cause and no further. A session sends its next packet only
+//!   The path relaxes this assertion, to the shape the path can cause and no
+//!   further. A session sends its next packet only
 //!   once the last was answered and gives up on the first answer that does not
 //!   come back, so a lossy path can cost each session exactly one drop -- the
 //!   packet it gets away after the server's `udp_session_timeout` has reclaimed
 //!   the session. A shaped run is therefore held to one drop per session where
 //!   an unshaped one is still held to zero. Production's own 0.038 drops per
 //!   connection are this phenomenon.
-//! * **No cross-talk.** Every tunnel's echo carries that tunnel's own tag.
+//! * **No cross-talk.** Every tunnel's echo carries that tunnel's own tag, and
+//!   no answer arrives under a Quarter Stream ID no session of its connection
+//!   ever claimed (see `Router`): a misrouted answer lands on another session
+//!   or, far more often with UDP this rare, on an id nothing holds.
+//! * **No lost UDP answer on an unshaped run.** Loopback loses nothing, so a
+//!   session left waiting for an answer is the server's doing. This is the
+//!   other assertion the path relaxes: a shaped run is not held to it.
 
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its
 // allow: the capture arithmetic is over numbers this file counted itself.
@@ -149,7 +156,7 @@ mod netem;
 #[path = "replay/shape.rs"]
 mod shape;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -371,6 +378,8 @@ struct Tally {
     udp_sessions: AtomicU64,
     udp_round_trips: AtomicU64,
     udp_lost: AtomicU64,
+    /// Answers for a session that had already been released. See [`Router`].
+    udp_late: AtomicU64,
     crosstalk: AtomicU64,
     bytes_echoed: AtomicU64,
 
@@ -463,17 +472,37 @@ impl Tally {
 /// reading it directly would steal each other's packets and every answer would
 /// look like cross-talk. So each replayed connection runs one reader that routes
 /// by Quarter Stream ID, exactly as the server's own `serve_peer` does.
+///
+/// The router also tells a misrouted answer from a late one. An answer for a
+/// session that has been released is late, which is normal. An answer for a
+/// Quarter Stream ID no session of this connection ever claimed was sent under
+/// the wrong id, and is counted as cross-talk: with UDP under one percent of
+/// tunnels, two sessions are rarely open on one connection at once, so a
+/// misroute usually lands on an id nothing holds rather than on another
+/// session.
 #[derive(Clone)]
 struct Router {
-    sessions: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>,
+    routes: Arc<Mutex<Routes>>,
+}
+
+#[derive(Default)]
+struct Routes {
+    /// The sessions open now.
+    sessions: HashMap<u64, mpsc::Sender<Bytes>>,
+    /// Every Quarter Stream ID a session of this connection has claimed.
+    claimed: HashSet<u64>,
 }
 
 impl Router {
+    fn new() -> Self {
+        Self {
+            routes: Arc::new(Mutex::new(Routes::default())),
+        }
+    }
+
     fn spawn(quic: quicapi::Connection, tally: Arc<Tally>) -> Self {
-        let router = Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-        };
-        let sessions = router.sessions.clone();
+        let router = Self::new();
+        let reader = router.clone();
 
         tokio::spawn(async move {
             while let Ok(raw) = quic.read_datagram().await {
@@ -484,38 +513,73 @@ impl Router {
                 if decoded.context_id != datagram::CONTEXT_ID_UDP_PAYLOAD {
                     continue;
                 }
-                let sender = sessions
-                    .lock()
-                    .expect("router lock")
-                    .get(&decoded.quarter_stream_id)
-                    .cloned();
-                // A session that has already closed gets no delivery: its
-                // answer arriving late is normal, and is not the cross-talk
-                // this run looks for.
-                if let Some(sender) = sender {
-                    let _ = sender.try_send(decoded.payload);
-                }
+                reader.route(decoded.quarter_stream_id, decoded.payload, &tally);
             }
         });
 
         router
     }
 
+    /// Hands one arriving payload to the session that claimed its Quarter
+    /// Stream ID, or counts it as late or misrouted.
+    fn route(&self, quarter_stream_id: u64, payload: Bytes, tally: &Tally) {
+        let sender = {
+            let routes = self.routes.lock().expect("router lock");
+            match routes.sessions.get(&quarter_stream_id) {
+                Some(sender) => sender.clone(),
+                None if routes.claimed.contains(&quarter_stream_id) => {
+                    tally.bump(&tally.udp_late);
+                    return;
+                }
+                None => {
+                    tally.bump(&tally.crosstalk);
+                    return;
+                }
+            }
+        };
+        let _ = sender.try_send(payload);
+    }
+
     fn claim(&self, quarter_stream_id: u64) -> mpsc::Receiver<Bytes> {
         let (sender, receiver) = mpsc::channel(16);
-        self.sessions
-            .lock()
-            .expect("router lock")
-            .insert(quarter_stream_id, sender);
+        let mut routes = self.routes.lock().expect("router lock");
+        routes.sessions.insert(quarter_stream_id, sender);
+        routes.claimed.insert(quarter_stream_id);
         receiver
     }
 
     fn release(&self, quarter_stream_id: u64) {
-        self.sessions
+        self.routes
             .lock()
             .expect("router lock")
+            .sessions
             .remove(&quarter_stream_id);
     }
+}
+
+/// An answer under a Quarter Stream ID no session of the connection ever
+/// claimed is a misroute, and counts as cross-talk. One for a session that has
+/// been released is a late answer, and does not.
+#[test]
+fn the_router_counts_an_answer_for_an_id_never_claimed_as_crosstalk() {
+    let tally = Tally::default();
+    let router = Router::new();
+
+    let mut inbound = router.claim(1);
+    router.route(1, Bytes::from_static(b"answer"), &tally);
+    assert_eq!(inbound.try_recv().ok(), Some(Bytes::from_static(b"answer")));
+
+    router.release(1);
+    router.route(1, Bytes::from_static(b"late"), &tally);
+    assert_eq!(tally.crosstalk.load(Ordering::Relaxed), 0, "a late answer");
+    assert_eq!(tally.udp_late.load(Ordering::Relaxed), 1);
+
+    router.route(2, Bytes::from_static(b"misrouted"), &tally);
+    assert_eq!(
+        tally.crosstalk.load(Ordering::Relaxed),
+        1,
+        "an answer for an id no session claimed"
+    );
 }
 
 // --------------------------------------------------------------------------
@@ -748,6 +812,14 @@ async fn run_tunnel(
                         } else {
                             tally.bump(&tally.udp_round_trips);
                         }
+                    }
+                    // A connection that went away under the session, by a
+                    // restart burst or by its own planned close, is counted
+                    // as a TCP transfer cut short is. Only an answer missing
+                    // on a connection that is still open is lost.
+                    Ok(None) | Err(_) if quic.close_reason().is_some() => {
+                        tally.bump(&tally.tunnels_aborted);
+                        break;
                     }
                     Ok(None) | Err(_) => {
                         tally.bump(&tally.udp_lost);
@@ -1101,7 +1173,8 @@ struct LabLog {
     /// it go when the connection ends, so an ephemeral port comes back round to
     /// a fresh endpoint that answers a straggling packet the way RFC 9000 §10.3
     /// says an endpoint with no matching connection should. It is the harness's
-    /// churn, not the server's doing, so it is reported rather than asserted on.
+    /// churn, not the server's doing, so the run lets it pass. Every other text
+    /// here fails the run ([`Self::transport_endings_that_are_news`]).
     transport_endings: BTreeMap<String, u64>,
     tunnels: u64,
     dropped_datagrams: u64,
@@ -1145,6 +1218,21 @@ impl LabLog {
         if black_holes > 0 {
             self.connections_with_black_holes += 1;
         }
+    }
+
+    /// The transport endings that neither end of a replay should cause: every
+    /// one but the stateless reset [`Self::transport_endings`] explains.
+    ///
+    /// `aborted by peer: ...` is the client's QUIC stack closing because it
+    /// found fault with the server, and a transport error the server raised
+    /// itself is its QUIC stack finding fault with the client. Either is the
+    /// news this run exists to catch.
+    fn transport_endings_that_are_news(&self) -> Vec<String> {
+        self.transport_endings
+            .keys()
+            .filter(|ending| ending.as_str() != "reset by peer")
+            .cloned()
+            .collect()
     }
 
     /// The middle of a set of samples, or zero if there are none.
@@ -1211,6 +1299,54 @@ fn read_log(text: &str) -> LabLog {
     }
 
     log
+}
+
+/// Closing lines in the shape `src/quic/close.rs` writes them, one per bucket
+/// `read_log` files them in. The addresses are documentation ones.
+const CLOSING_LINES: &str = "\
+2026-12-05T10:00:01.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.1:51001 remote_now=192.0.2.1:51001 reason=\"idle\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=3 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.2:40002 remote_now=192.0.2.2:40002 reason=\"grace_expired\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=1 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:03.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.3:40003 remote_now=192.0.2.3:40003 error=closed by this server: H3_FRAME_UNEXPECTED: a frame a request stream may not carry rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:04.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.4:40004 remote_now=192.0.2.4:40004 error=ApplicationClose: H3_GENERAL_PROTOCOL_ERROR rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:05.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.5:40005 remote_now=192.0.2.5:40005 error=ApplicationClose: H3_REQUEST_CANCELLED rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:06.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.6:40006 remote_now=192.0.2.6:40006 error=reset by peer rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:07.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.7:40007 remote_now=192.0.2.7:40007 error=aborted by peer: received more data than permitted in advertised data limits rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+";
+
+/// Each closing line lands in its own bucket, and only the stateless reset
+/// is a transport ending the run lets pass.
+#[test]
+fn read_log_files_each_closing_line_by_who_decided_it() {
+    let log = read_log(CLOSING_LINES);
+
+    assert_eq!(log.closed, 7);
+    assert_eq!(log.tunnels, 4);
+    let mut reasons: Vec<_> = log.by_reason.iter().collect();
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        [(&"grace_expired".to_owned(), &1), (&"idle".to_owned(), &1)]
+    );
+    assert_eq!(
+        log.server_decided,
+        ["closed by this server: H3_FRAME_UNEXPECTED: a frame a request stream may not carry"]
+    );
+    assert_eq!(log.violations, 1);
+    assert_eq!(
+        log.unexpected_peer_codes,
+        ["ApplicationClose: H3_REQUEST_CANCELLED"]
+    );
+    assert_eq!(
+        log.transport_endings.keys().collect::<Vec<_>>(),
+        [
+            "aborted by peer: received more data than permitted in advertised data limits",
+            "reset by peer"
+        ]
+    );
+    assert_eq!(
+        log.transport_endings_that_are_news(),
+        ["aborted by peer: received more data than permitted in advertised data limits"]
+    );
 }
 
 /// `shape_extract.py` still reads the log lines the server writes now.
@@ -1439,10 +1575,11 @@ async fn production_shapes_are_replayed() {
          tunnels opened (200)  {}\n\
          tunnels refused       {} {:?}\n\
          tunnels failed        {}\n\
-         transfers aborted     {}  (a restart burst tearing one down mid-flight)\n\
+         transfers aborted     {}  (the connection closed under one: a restart burst, or its own\n\
+         \x20                     planned close while a transfer or a UDP exchange ran)\n\
          transfers completed   {} ({} bytes echoed)\n\
          blackholes            {} closed empty, {} carried data\n\
-         udp sessions          {} ({} round trips, {} lost)\n\
+         udp sessions          {} ({} round trips, {} lost, {} late answers)\n\
          cross-talk            {}\n",
         elapsed.as_secs_f64(),
         tally.connections_started.load(Ordering::Relaxed),
@@ -1475,6 +1612,7 @@ async fn production_shapes_are_replayed() {
         tally.udp_sessions.load(Ordering::Relaxed),
         tally.udp_round_trips.load(Ordering::Relaxed),
         tally.udp_lost.load(Ordering::Relaxed),
+        tally.udp_late.load(Ordering::Relaxed),
         tally.crosstalk.load(Ordering::Relaxed),
     );
 
@@ -1621,7 +1759,8 @@ async fn production_shapes_are_replayed() {
     // the authentication budget -- is news, because this client commits neither
     // offence. A close the *peer* decided on with a code the plan never sends
     // would be the harness lying about what it drove. A transport ending is
-    // neither: see `LabLog::transport_endings`.
+    // news unless it is the stateless reset the harness's own churn causes:
+    // see `LabLog::transport_endings`.
     //
     // The floor under all three comes first, and it is here for the reason
     // `it_log_lines` and `it_clock` keep theirs: everything below is satisfied
@@ -1652,6 +1791,12 @@ async fn production_shapes_are_replayed() {
         Vec::<String>::new(),
         "a connection was closed with an application code this run never sends"
     );
+    assert_eq!(
+        summary.transport_endings_that_are_news(),
+        Vec::<String>::new(),
+        "a connection ended on a transport error one of its two ends found in the \
+         other, which neither end of this run should give cause for"
+    );
     // Inbound datagram drops. A shaped lab reproduces them, and the shape is
     // precise enough to bound.
     // A CONNECT-UDP session here sends its next packet only once the last one
@@ -1661,11 +1806,11 @@ async fn production_shapes_are_replayed() {
     // can arrive at a Quarter Stream ID nothing claims any more. One drop per
     // session is therefore the whole of what a path can cause. A routing fault
     // that drops datagrams in proportion to the datagrams sent rather than to
-    // the sessions opened stays caught. A Quarter-Stream-ID mix-up delivers
-    // rather than drops, and is the cross-talk check's to catch.
+    // the sessions opened stays caught. A Quarter-Stream-ID mix-up in the
+    // server's answers is the cross-talk check's to catch, below.
     //
     // The relaxation is the shaping and nothing else: an unshaped run is still
-    // held to zero.
+    // held to zero, and to no lost answer, since loopback loses none.
     let udp_sessions = tally.udp_sessions.load(Ordering::Relaxed);
     match &shaper {
         None => assert_eq!(
@@ -1682,9 +1827,20 @@ async fn production_shapes_are_replayed() {
             summary.dropped_datagrams,
         ),
     }
+    if shaper.is_none() {
+        assert_eq!(
+            tally.udp_lost.load(Ordering::Relaxed),
+            0,
+            "a CONNECT-UDP session waited out an answer that never came, on a path \
+             that cannot lose one"
+        );
+    }
+    // Both a tunnel handed another tunnel's bytes and an answer under an id no
+    // session of its connection claimed (`Router::route`).
     assert_eq!(
         tally.crosstalk.load(Ordering::Relaxed),
         0,
-        "a tunnel was handed another tunnel's data"
+        "a tunnel was handed another tunnel's data, or an answer arrived under a \
+         Quarter Stream ID no session of its connection claimed"
     );
 }
