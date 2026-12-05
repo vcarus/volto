@@ -19,42 +19,144 @@ fn indentation(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
 
+// ---------------------------------------------------------------------------
+// The one reader of the YAML files under .github/
+// ---------------------------------------------------------------------------
+
+/// The code lines of the YAML file at `relative` in the checkout, in order.
+///
+/// A blank line and a comment line are dropped, and so is a shell comment
+/// inside a `run:` block, which reads the same. A command spread over lines
+/// with trailing backslashes is folded into one line first. Each line keeps
+/// its indentation, which is how [`nested`] finds a job or a step. Every test
+/// that reads a workflow, a composite action or `.github/dependabot.yml` reads
+/// it through this, so text in a comment never satisfies a check. The one
+/// exception is [`every_copy_of_the_msrv_is_the_one_cargo_toml_declares`],
+/// which holds the prose copies of the MSRV as well, and one of them is a
+/// comment in `ci.yml`.
+fn yaml_code(relative: &str) -> Vec<String> {
+    read_text(&repo_root().join(relative))
+        .replace("\\\n", " ")
+        .lines()
+        .filter(|line| {
+            let code = line.trim();
+            !code.is_empty() && !code.starts_with('#')
+        })
+        .map(|line| line.trim_end().to_owned())
+        .collect()
+}
+
+/// [`yaml_code`] of `.github/dependabot.yml`, each line trimmed.
+fn dependabot_code() -> Vec<String> {
+    yaml_code(".github/dependabot.yml")
+        .iter()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// [`yaml_code`] of `.github/workflows/<name>`.
+fn workflow_code(name: &str) -> Vec<String> {
+    yaml_code(&format!(".github/workflows/{name}"))
+}
+
+/// The lines nested under `lines[at]`: the lines after it, up to the first
+/// one indented no deeper.
+fn nested(lines: &[String], at: usize) -> &[String] {
+    let depth = indentation(&lines[at]);
+    let end = lines[at + 1..]
+        .iter()
+        .position(|line| indentation(line) <= depth)
+        .map_or(lines.len(), |end| at + 1 + end);
+    &lines[at + 1..end]
+}
+
+/// The lines of `job` in `.github/workflows/<name>`, with their indentation.
+fn job_lines(name: &str, job: &str) -> Vec<String> {
+    let code = workflow_code(name);
+    let header = format!("  {job}:");
+    let at = code
+        .iter()
+        .position(|line| *line == header)
+        .unwrap_or_else(|| panic!(".github/workflows/{name} has no `{job}` job"));
+    nested(&code, at).to_vec()
+}
+
+/// The code lines of `job` in `.github/workflows/<name>`, each trimmed.
+fn job_code(name: &str, job: &str) -> Vec<String> {
+    job_lines(name, job)
+        .iter()
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// The steps under the first `steps:` key of `lines`, each as its lines
+/// trimmed. `what` names the file or job in a failure.
+fn steps_in(lines: &[String], what: &str) -> Vec<Vec<String>> {
+    let start = lines
+        .iter()
+        .position(|line| line.trim() == "steps:")
+        .unwrap_or_else(|| panic!("{what} has no `steps:`"));
+    let body = nested(lines, start);
+    let depth = body
+        .first()
+        .filter(|line| line.trim_start().starts_with("- "))
+        .map(|line| indentation(line))
+        .unwrap_or_else(|| panic!("the steps of {what} are empty"));
+
+    let mut steps: Vec<Vec<String>> = Vec::new();
+    for line in body {
+        if indentation(line) == depth && line.trim_start().starts_with("- ") {
+            steps.push(Vec::new());
+        }
+        if let Some(step) = steps.last_mut() {
+            step.push(line.trim().to_owned());
+        }
+    }
+    steps
+}
+
+/// The steps of the composite action in `.github/actions/<name>/action.yml`.
+fn composite_steps(name: &str) -> Vec<Vec<String>> {
+    let relative = format!(".github/actions/{name}/action.yml");
+    steps_in(&yaml_code(&relative), &relative)
+}
+
+/// The steps of `job` in `.github/workflows/<name>`.
+fn job_steps(name: &str, job: &str) -> Vec<Vec<String>> {
+    steps_in(
+        &job_lines(name, job),
+        &format!("the `{job}` job of .github/workflows/{name}"),
+    )
+}
+
+/// The `uses:` reference of `step`, if it has one.
+fn step_uses(step: &[String]) -> Option<&str> {
+    step.iter().find_map(|line| {
+        line.strip_prefix("- uses: ")
+            .or_else(|| line.strip_prefix("uses: "))
+    })
+}
+
 /// The `cp` commands of the `Package` step of the `build` job in
 /// `release.yml`, each as its list of words with quotes removed.
 ///
-/// A step ends at the next line indented no deeper than its `- name:` line,
-/// and the job ends at the next line indented no deeper than its key, so a
-/// `cp` in any other step or job is not read. A `cp` invocation may be spread
-/// over several lines with trailing backslashes; those are folded into one
-/// line first.
+/// A `cp` in any other step or job is not read. A `cp` invocation may be
+/// spread over several lines with trailing backslashes, which [`yaml_code`]
+/// folds into one.
 fn package_copies() -> Vec<Vec<String>> {
     let workflow = repo_root().join(".github/workflows/release.yml");
-    let text = read_text(&workflow).replace("\\\n", " ");
-    let lines: Vec<&str> = text.lines().collect();
-
-    let job = lines
+    let steps = job_steps("release.yml", "build");
+    let step = steps
         .iter()
-        .position(|line| *line == "  build:")
-        .unwrap_or_else(|| panic!("{} has no `build` job", workflow.display()));
-    let job_end = lines[job + 1..]
-        .iter()
-        .position(|line| !line.trim().is_empty() && indentation(line) <= 2)
-        .map_or(lines.len(), |end| job + 1 + end);
-    let step = (job..job_end)
-        .find(|at| lines[*at].trim() == "- name: Package")
+        .find(|step| step[0] == "- name: Package")
         .unwrap_or_else(|| {
             panic!(
                 "the `build` job of {} has no `Package` step",
                 workflow.display()
             )
         });
-    let depth = indentation(lines[step]);
-    let step_end = lines[step + 1..job_end]
-        .iter()
-        .position(|line| !line.trim().is_empty() && indentation(line) <= depth)
-        .map_or(job_end, |end| step + 1 + end);
 
-    let copies: Vec<Vec<String>> = lines[step + 1..step_end]
+    let copies: Vec<Vec<String>> = step
         .iter()
         .map(|line| line.trim())
         .filter(|line| line.starts_with("cp "))
@@ -260,8 +362,7 @@ const RELEASE_BUILD_USES: &str = "uses: ./.github/actions/release-build";
 /// The `target:` list under `matrix:` in `.github/workflows/<name>`, in order.
 fn matrix_targets(name: &str) -> Vec<String> {
     let path = repo_root().join(".github/workflows").join(name);
-    let text = read_text(&path);
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = workflow_code(name);
 
     let matrix = lines
         .iter()
@@ -349,10 +450,8 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
         );
 
         assert!(
-            !read_text(&path)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.starts_with('#'))
+            !workflow_code(name)
+                .iter()
                 .any(|line| line.contains("houseabsolute/actions-rust-cross")),
             "{} names the cross-build action itself; the release build is the \
              one in .github/actions/{RELEASE_BUILD}",
@@ -372,16 +471,16 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
     let (under_push, under_pull_request) = cross_trigger_halves();
     for (key, half) in [("push", &under_push), ("pull_request", &under_pull_request)] {
         assert_eq!(
-            half.matches(&entry).count(),
+            half.iter().filter(|line| **line == entry).count(),
             1,
             "cross.yml must list `{entry}` once in its `{key}` paths filter, or a \
              change to the release build runs nothing"
         );
     }
 
-    let dependabot = read_text(&repo_root().join(".github/dependabot.yml"));
+    let dependabot = dependabot_code();
     assert!(
-        dependabot.contains(&format!("- \"/.github/actions/{RELEASE_BUILD}\"\n")),
+        dependabot.contains(&format!("- \"/.github/actions/{RELEASE_BUILD}\"")),
         ".github/dependabot.yml does not watch /.github/actions/{RELEASE_BUILD}, so \
          the action it pins would never be updated"
     );
@@ -502,10 +601,8 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
     for name in ["release.yml", "cross.yml"] {
         let path = repo_root().join(".github/workflows").join(name);
         assert!(
-            !read_text(&path)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.starts_with('#'))
+            !workflow_code(name)
+                .iter()
                 .any(|line| line.contains("readelf")),
             "{} runs readelf itself; the strip check is the one in \
              .github/actions/{RELEASE_BUILD}",
@@ -521,12 +618,11 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
 /// tarballs it uploads.
 #[test]
 fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
-    let text = read_text(&repo_root().join(".github/workflows/release.yml"));
-    let code: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.starts_with('#'))
+    let code: Vec<String> = workflow_code("release.yml")
+        .iter()
+        .map(|line| line.trim().to_owned())
         .collect();
+    let code: Vec<&str> = code.iter().map(String::as_str).collect();
 
     for needle in [
         "draft: true",
@@ -572,27 +668,17 @@ fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
 /// describes: a pull request that only the `push` filter named would run the
 /// check after the merge that needed it. Exact counts rather than minima here,
 /// because "one on each side" is the whole property.
-/// `.github/workflows/cross.yml` split at its `pull_request:` trigger: the
-/// `push` half, then the `pull_request` half.
-fn cross_trigger_halves() -> (String, String) {
-    let text = read_text(&repo_root().join(".github/workflows/cross.yml"));
-    let (push, pull_request) = text
-        .split_once("\n  pull_request:")
-        .expect("cross.yml carries no `pull_request:` trigger");
-    (push.to_owned(), pull_request.to_owned())
-}
-
 #[test]
 fn editing_release_yml_triggers_the_cross_workflow() {
     let entry = "- .github/workflows/release.yml";
     let (under_push, under_pull_request) = cross_trigger_halves();
 
-    for (half, key, text) in [
+    for (half, key, lines) in [
         ("push", "push", under_push),
         ("pull request", "pull_request", under_pull_request),
     ] {
         assert_eq!(
-            text.matches(entry).count(),
+            lines.iter().filter(|line| *line == entry).count(),
             1,
             "cross.yml must list `.github/workflows/release.yml` in its `{key}` paths \
              filter exactly once, and the {half} half does not. Without it, the \
@@ -602,30 +688,27 @@ fn editing_release_yml_triggers_the_cross_workflow() {
     }
 }
 
-/// The code lines of `job` in `.github/workflows/<name>`: comments dropped,
-/// each trimmed, and a command spread over lines with trailing backslashes
-/// folded into one.
-fn job_code(name: &str, job: &str) -> Vec<String> {
-    let path = repo_root().join(".github/workflows").join(name);
-    let text = read_text(&path).replace("\\\n", " ");
-    let lines: Vec<&str> = text.lines().collect();
-
-    let header = format!("  {job}:");
-    let start = lines
+/// The code lines of `.github/workflows/<name>` nested under its trigger
+/// `key` (`push`, `pull_request`), each trimmed.
+fn trigger_code(name: &str, key: &str) -> Vec<String> {
+    let code = workflow_code(name);
+    let header = format!("  {key}:");
+    let at = code
         .iter()
         .position(|line| *line == header)
-        .unwrap_or_else(|| panic!("{} has no `{job}` job", path.display()));
-    let end = lines[start + 1..]
+        .unwrap_or_else(|| panic!("{name} carries no `{key}:` trigger"));
+    nested(&code, at)
         .iter()
-        .position(|line| !line.trim().is_empty() && indentation(line) <= 2)
-        .map_or(lines.len(), |end| start + 1 + end);
-
-    lines[start + 1..end]
-        .iter()
-        .map(|line| line.trim())
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_owned)
+        .map(|line| line.trim().to_owned())
         .collect()
+}
+
+/// The `push` and the `pull_request` triggers of `.github/workflows/cross.yml`.
+fn cross_trigger_halves() -> (Vec<String>, Vec<String>) {
+    (
+        trigger_code("cross.yml", "push"),
+        trigger_code("cross.yml", "pull_request"),
+    )
 }
 
 /// The release gate counts only a push run on `main`.
@@ -672,52 +755,6 @@ fn the_release_gate_counts_only_a_push_run_on_main() {
             "the release gate counts a run as green without `{condition}`: {green}"
         );
     }
-}
-
-/// The steps of the composite action in `.github/actions/<name>/action.yml`,
-/// each as its lines.
-fn composite_steps(name: &str) -> Vec<Vec<String>> {
-    let path = repo_root()
-        .join(".github/actions")
-        .join(name)
-        .join("action.yml");
-    let text = read_text(&path);
-    let lines: Vec<&str> = text.lines().collect();
-
-    let start = lines
-        .iter()
-        .position(|line| line.trim() == "steps:")
-        .unwrap_or_else(|| panic!("{} has no `steps:`", path.display()));
-    let depth = lines[start + 1..]
-        .iter()
-        .find(|line| line.trim_start().starts_with("- "))
-        .map(|line| indentation(line))
-        .unwrap_or_else(|| panic!("the steps of {} are empty", path.display()));
-
-    let mut steps: Vec<Vec<String>> = Vec::new();
-    for line in &lines[start + 1..] {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if indentation(line) < depth {
-            break;
-        }
-        if indentation(line) == depth && line.trim_start().starts_with("- ") {
-            steps.push(Vec::new());
-        }
-        if let Some(step) = steps.last_mut() {
-            step.push(line.trim().to_owned());
-        }
-    }
-    steps
-}
-
-/// The `uses:` reference of `step`, if it has one.
-fn step_uses(step: &[String]) -> Option<&str> {
-    step.iter().find_map(|line| {
-        line.strip_prefix("- uses: ")
-            .or_else(|| line.strip_prefix("uses: "))
-    })
 }
 
 /// The cached packages are saved straight after apt wrote them.
@@ -857,9 +894,13 @@ fn every_release_target_is_built_in_an_image_pinned_by_digest() {
         );
     }
 
-    let dependabot = read_text(&root.join(".github/dependabot.yml"));
+    const WATCH_CROSS_IMAGES: [&str; 2] = [
+        "- package-ecosystem: docker",
+        "directory: \"/.github/cross\"",
+    ];
+    let dependabot = dependabot_code();
     assert!(
-        dependabot.contains("- package-ecosystem: docker\n    directory: \"/.github/cross\""),
+        dependabot.windows(2).any(|pair| pair == WATCH_CROSS_IMAGES),
         ".github/dependabot.yml does not watch /.github/cross, so the pinned images \
          would never be updated"
     );
@@ -870,7 +911,7 @@ fn every_release_target_is_built_in_an_image_pinned_by_digest() {
     for entry in ["- Cross.toml", "- .github/cross/**"] {
         for (key, half) in [("push", &under_push), ("pull_request", &under_pull_request)] {
             assert_eq!(
-                half.matches(entry).count(),
+                half.iter().filter(|line| *line == entry).count(),
                 1,
                 "cross.yml must list `{entry}` once in its `{key}` paths filter"
             );
@@ -906,11 +947,9 @@ const AUTO_MERGED_MANIFESTS: [&str; 5] = [
 fn auto_merge_reaches_only_the_interop_manifests() {
     let root = repo_root();
     let name = "dependabot-auto-merge.yml";
-    let text = read_text(&root.join(".github/workflows").join(name));
-    let code: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    let code: Vec<String> = workflow_code(name)
+        .iter()
+        .map(|line| line.trim().to_owned())
         .collect();
 
     let trigger: Vec<&str> = code
@@ -942,7 +981,7 @@ fn auto_merge_reaches_only_the_interop_manifests() {
         "the allow list in the step of {name} is not the list of interop manifests"
     );
 
-    let dependabot = read_text(&root.join(".github/dependabot.yml"));
+    let dependabot = dependabot_code();
     for manifest in AUTO_MERGED_MANIFESTS {
         assert!(
             root.join(manifest).is_file(),
@@ -952,7 +991,7 @@ fn auto_merge_reaches_only_the_interop_manifests() {
             .rsplit_once('/')
             .map_or("", |(directory, _)| directory);
         assert!(
-            dependabot.contains(&format!("directory: \"/{directory}\"\n")),
+            dependabot.contains(&format!("directory: \"/{directory}\"")),
             "{name} lists {manifest}, and .github/dependabot.yml does not watch /{directory}"
         );
     }
@@ -962,7 +1001,7 @@ fn auto_merge_reaches_only_the_interop_manifests() {
         "{name} uses an action; it holds a write token and is to run nothing but `gh`"
     );
     assert!(
-        !text.contains("pull_request_target"),
+        !code.iter().any(|line| line.contains("pull_request_target")),
         "{name} must run on `pull_request`, where a fork gets a read-only token"
     );
     assert!(
@@ -1005,11 +1044,11 @@ fn auto_merge_reaches_only_the_interop_manifests() {
 fn every_push_to_main_keys_its_concurrency_group_on_the_commit() {
     for (file, prefix) in [("ci.yml", "group: ci-"), ("cross.yml", "group: cross-")] {
         let path = repo_root().join(".github/workflows").join(file);
-        let text = read_text(&path);
+        let code = workflow_code(file);
 
-        let group = text
-            .lines()
-            .map(str::trim)
+        let group = code
+            .iter()
+            .map(|line| line.trim())
             .find(|line| line.starts_with(prefix))
             .unwrap_or_else(|| {
                 panic!(
@@ -1050,10 +1089,10 @@ fn every_push_to_main_keys_its_concurrency_group_on_the_commit() {
 #[test]
 fn only_runs_of_main_share_the_pages_deployment_group() {
     let path = repo_root().join(".github/workflows/docs.yml");
-    let text = read_text(&path);
+    let code = workflow_code("docs.yml");
     let line = |key: &str| {
-        text.lines()
-            .map(str::trim)
+        code.iter()
+            .map(|line| line.trim())
             .find(|line| line.starts_with(key))
             .unwrap_or_else(|| panic!("{} carries no `{key}` line", path.display()))
             .to_owned()
@@ -1098,9 +1137,8 @@ fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
         }
     };
 
-    let ci = read_text(&repo_root().join(".github/workflows/ci.yml"));
-    let floor: usize = ci
-        .lines()
+    let floor: usize = workflow_code("ci.yml")
+        .iter()
         .find_map(|line| line.trim().strip_prefix("[ \"$count\" -ge "))
         .and_then(|rest| rest.split_whitespace().next())
         .expect("ci.yml's shellcheck step carries a `[ \"$count\" -ge N ]` floor")
@@ -1709,11 +1747,10 @@ fn the_fuzz_lockfile_records_the_current_crate_version() {
 
 /// The value of `NIGHTLY:` under `env:` in `.github/workflows/<name>`.
 fn workflow_nightly(name: &str) -> String {
-    let path = repo_root().join(".github/workflows").join(name);
-    read_text(&path)
-        .lines()
+    workflow_code(name)
+        .iter()
         .find_map(|line| line.trim().strip_prefix("NIGHTLY: "))
-        .unwrap_or_else(|| panic!("{} sets no `NIGHTLY:`", path.display()))
+        .unwrap_or_else(|| panic!(".github/workflows/{name} sets no `NIGHTLY:`"))
         .to_owned()
 }
 
@@ -1783,13 +1820,7 @@ fn fuzz_target_files() -> BTreeSet<String> {
 /// jobs a pull request runs, so they are pinned whole.
 #[test]
 fn the_fuzz_smoke_job_runs_every_target() {
-    let workflow = read_text(&repo_root().join(".github/workflows/fuzz.yml"));
-    let (_, pull_request) = workflow
-        .split_once("\n  pull_request:")
-        .expect("fuzz.yml carries no `pull_request:` trigger");
-    let (pull_request, _) = pull_request
-        .split_once("\n  workflow_dispatch:")
-        .expect("fuzz.yml's `pull_request:` trigger is no longer followed by `workflow_dispatch:`");
+    let pull_request = trigger_code("fuzz.yml", "pull_request");
     for path in [
         "- fuzz/**",
         "- .github/workflows/fuzz.yml",
@@ -1798,7 +1829,7 @@ fn the_fuzz_smoke_job_runs_every_target() {
         "- Cargo.lock",
     ] {
         assert!(
-            pull_request.lines().any(|line| line.trim() == path),
+            pull_request.iter().any(|line| line == path),
             "fuzz.yml's `pull_request` paths no longer list `{path}`"
         );
     }
@@ -1866,13 +1897,17 @@ fn the_fuzz_smoke_job_runs_every_target() {
 #[test]
 fn the_fuzz_filter_withholds_the_failing_input_in_every_form() {
     let root = repo_root();
-    let workflow = read_text(&root.join(".github/workflows/fuzz.yml"));
+    let workflow = workflow_code("fuzz.yml");
     assert!(
-        workflow.contains("run 2>&1 | awk -f fuzz/withhold-input.awk ;;"),
+        workflow
+            .iter()
+            .any(|line| line.contains("run 2>&1 | awk -f fuzz/withhold-input.awk ;;")),
         "fuzz.yml pipes the withheld targets through the filter this test runs"
     );
     assert!(
-        workflow.contains("export RUST_BACKTRACE=1"),
+        workflow
+            .iter()
+            .any(|line| line.contains("export RUST_BACKTRACE=1")),
         "the trace is all the filter keeps of a panic, so the run asks for one"
     );
 
@@ -2036,10 +2071,10 @@ fn the_asan_job_fails_when_its_library_filter_runs_no_test() {
 /// same `WITHHELD` list.
 #[test]
 fn the_corpus_minimisation_runs_with_the_runs_limits_and_filter() {
-    let workflow = read_text(&repo_root().join(".github/workflows/fuzz.yml"));
+    let workflow = workflow_code("fuzz.yml");
     let limits: Vec<&str> = workflow
-        .lines()
-        .map(str::trim)
+        .iter()
+        .map(|line| line.trim())
         .filter(|line| line.starts_with("FUZZ_LIMITS:"))
         .collect();
     assert_eq!(
