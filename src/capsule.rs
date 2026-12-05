@@ -410,7 +410,8 @@ fn datagram_value_len(context_id: u64, payload_len: usize) -> u64 {
 /// left room for them.
 pub fn udp_payload_block(payload: &[u8]) -> BytesMut {
     let header = datagram_header_len(CONTEXT_ID_UDP_PAYLOAD, payload.len());
-    let mut block = BytesMut::zeroed(DATA_HEADER_ROOM + header);
+    let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + header + payload.len());
+    block.resize(DATA_HEADER_ROOM + header, 0);
     put_datagram_header(
         &mut block[DATA_HEADER_ROOM..],
         CONTEXT_ID_UDP_PAYLOAD,
