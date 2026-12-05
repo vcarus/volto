@@ -184,16 +184,50 @@ pub const SEALED_FRAMES_MAX: usize = 0x3fff - 1 - 16;
 /// and cut at [`SEALED_FRAMES_MAX`] bytes.
 #[doc(hidden)]
 pub fn sealed_initial(dcid: &[u8; 8], number: u8, frames: &[u8]) -> Vec<u8> {
+    sealed_shaped(dcid, number, SealedShape::default(), frames)
+}
+
+/// What a sealed record of a hold input may change in a packet's header
+/// besides its connection ID and number: the three things the hold's
+/// `read_alike` compares between the packets of one flight.
+#[derive(Default)]
+struct SealedShape {
+    scid: &'static [u8],
+    token: &'static [u8],
+    /// The Reserved Bits, already in place: `0x00`, `0x04`, `0x08` or `0x0c`.
+    reserved: u8,
+}
+
+impl SealedShape {
+    /// The shape one byte of a sealed record selects: bits 0 and 1 pick the
+    /// Source Connection ID from [`HOLD_INPUT_SCIDS`], bits 2 and 3 the token
+    /// from [`HOLD_INPUT_TOKENS`], and bits 4 and 5 are the two Reserved Bits.
+    /// Bits 6 and 7 are ignored.
+    fn from_byte(byte: u8) -> Self {
+        Self {
+            scid: HOLD_INPUT_SCIDS[usize::from(byte & 0x03)],
+            token: HOLD_INPUT_TOKENS[usize::from((byte >> 2) & 0x03)],
+            reserved: (byte >> 2) & SEALED_RESERVED_BITS,
+        }
+    }
+}
+
+/// [`sealed_initial`] with the Source Connection ID, the token and the
+/// Reserved Bits of `shape`.
+fn sealed_shaped(dcid: &[u8; 8], number: u8, shape: SealedShape, frames: &[u8]) -> Vec<u8> {
     let keys = crate::tls::client_initial_keys(dcid);
     let tag = keys.packet.tag_len();
     let frames = &frames[..frames.len().min(SEALED_FRAMES_MAX)];
 
-    let mut packet = vec![LONG_HEADER_FORM | 0x40 | INITIAL_PACKET_TYPE];
+    let mut packet = vec![LONG_HEADER_FORM | 0x40 | INITIAL_PACKET_TYPE | shape.reserved];
     packet.extend_from_slice(&QUIC_V1.to_be_bytes());
     packet.push(8);
     packet.extend_from_slice(dcid);
-    packet.push(0); // no Source Connection ID
-    packet.push(0); // no token
+    for field in [shape.scid, shape.token] {
+        // Both are under 64 bytes, so the Token Length varint is one byte.
+        packet.push(u8::try_from(field.len()).expect("a short field"));
+        packet.extend_from_slice(field);
+    }
     let number_offset = packet.len() + 2;
     let payload = frames
         .len()
@@ -230,6 +264,18 @@ pub fn hold_input_previous_key() -> EchKey {
 /// The Destination Connection IDs a sealed record of a hold input may be
 /// addressed to.
 const HOLD_INPUT_DCIDS: [[u8; 8]; 4] = [[0xaa; 8], [0xa1; 8], [0xa2; 8], [0xa3; 8]];
+
+/// The Reserved Bits of a long header's first byte (RFC 9000 §17.2), where a
+/// sealed record of a hold input puts the two its shape byte gives.
+const SEALED_RESERVED_BITS: u8 = 0x0c;
+
+/// The Source Connection IDs a sealed record of a hold input may carry: none,
+/// two of eight bytes, and one of the longest length QUIC version 1 allows.
+const HOLD_INPUT_SCIDS: [&[u8]; 4] = [&[], &[0x5c; 8], &[0x5d; 8], &[0x5e; 20]];
+
+/// The tokens a sealed record of a hold input may carry: none, and three
+/// others.
+const HOLD_INPUT_TOKENS: [&[u8]; 4] = [&[], &[0x7a; 1], &[0x7b; 16], &[0x7c; 63]];
 
 /// The record header bit that makes a record's body frames to seal.
 const HOLD_INPUT_SEALED: u8 = 0x04;
@@ -388,13 +434,14 @@ impl Iterator for HoldInput<'_> {
             }
             body.to_vec()
         } else {
-            let (selector, frames) = match body.split_first() {
-                Some((selector, frames)) => (*selector, frames),
-                None => (0, &[][..]),
-            };
-            sealed_initial(
+            // A selector byte, a shape byte, then the frames. A body too short
+            // for either byte reads it as 0.
+            let (selector, rest) = body.split_first().unwrap_or((&0, &[]));
+            let (shape, frames) = rest.split_first().unwrap_or((&0, &[]));
+            sealed_shaped(
                 &HOLD_INPUT_DCIDS[usize::from(selector & 0x03)],
                 selector >> 2,
+                SealedShape::from_byte(*shape),
                 frames,
             )
         };
@@ -428,5 +475,31 @@ mod tests {
         forged[last] ^= 0x01;
         assert_eq!(held_fragments(&forged), None);
         assert_eq!(held_fragments(&sealed[..1199]), None);
+    }
+
+    /// The shape byte of a sealed record puts the Source Connection ID, the
+    /// token and the Reserved Bits it selects into the packet, which still
+    /// opens under its connection ID's keys and carries its frames.
+    #[test]
+    fn a_shape_byte_selects_the_header_a_sealed_record_carries() {
+        let frames = [0x06, 0x00, 0x02, b'h', b'i'];
+        for byte in 0..=u8::MAX {
+            let shape = SealedShape::from_byte(byte);
+            let (scid, token, reserved) = (shape.scid, shape.token, shape.reserved);
+            assert_eq!(scid, HOLD_INPUT_SCIDS[usize::from(byte & 0x03)]);
+            assert_eq!(token, HOLD_INPUT_TOKENS[usize::from(byte >> 2 & 0x03)]);
+            assert_eq!(reserved, (byte >> 4 & 0x03) << 2);
+
+            let sealed = sealed_shaped(&[0x52; 8], 3, shape, &frames);
+            assert_eq!(sealed.len(), MIN_INITIAL_DATAGRAM, "shape byte {byte:#04x}");
+            let Classified::Opened { first, .. } = classify(&sealed, true) else {
+                panic!("shape byte {byte:#04x}: the packet does not open");
+            };
+            assert_eq!(&sealed[first.packet.scid], scid, "{byte:#04x}");
+            assert_eq!(&sealed[first.packet.token], token, "{byte:#04x}");
+            assert_eq!(first.packet.reserved, reserved, "{byte:#04x}");
+            assert_eq!(first.packet.number, 3, "{byte:#04x}");
+            assert_eq!(held_fragments(&sealed), Some(vec![(0, b"hi".to_vec())]));
+        }
     }
 }

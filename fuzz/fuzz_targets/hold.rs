@@ -32,9 +32,12 @@
 //! one set of keys and judged under another, a key removed and put back, and
 //! the hold emptied when the last key goes. With bit 2 set
 //! the body is frames: its first byte picks one of four Destination
-//! Connection IDs (low two bits) and the packet number (the other six), and
-//! the rest is sealed into a first Initial under the keys that connection ID
-//! derives, by [`gate::sealed_initial`]. A mutation of a raw datagram's
+//! Connection IDs (low two bits) and the packet number (the other six), its
+//! second byte picks the Source Connection ID (bits 0 and 1) and the token
+//! (bits 2 and 3) from four fixed values each and sets the two Reserved Bits
+//! (bits 4 and 5), and the rest is sealed into a first Initial under the keys
+//! that connection ID derives, as [`gate::sealed_initial`] seals one. A body
+//! too short for either byte reads it as 0. A mutation of a raw datagram's
 //! ciphertext fails the AEAD and the hold never sees it, so the sealed records
 //! are how the fuzzer chooses the frames the hold reads: overlapping and
 //! disagreeing CRYPTO frames in one packet, empty ones at any offset, frame
@@ -63,10 +66,10 @@
 //! holds a flight to, so that quinn reads each packet as the hold read it: no
 //! Reserved Bits, the Source Connection ID and the token of the flight's first
 //! packet, and a packet number quinn opens the packet under and does not
-//! discard as a duplicate. A sealed record carries no Source Connection ID, no
-//! token, zero Reserved Bits and a one-byte number, so only the numbers vary
-//! there; the seeds carry raw flights that break each rule, which the fuzzer
-//! can splice. With bit 5 set the datagrams taken at
+//! discard as a duplicate. The second byte of a sealed record is how the
+//! fuzzer varies the first three between the packets of a flight, and its
+//! first byte the number; the seeds carry flights that break each rule, sealed
+//! and raw. With bit 5 set the datagrams taken at
 //! the end belong to many flights, so the rule table oracle is not run on
 //! them; the check that each was held, from its address, still is.
 //!

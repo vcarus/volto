@@ -155,10 +155,16 @@ enum Body {
     Raw(Vec<u8>),
     /// A reload to the policy this byte selects: a raw body of one byte.
     Reload(u8),
-    /// Frames for `volto::gate::sealed_initial`, addressed to the connection
-    /// ID `selector & 3` picks (0 is [`CLIENT_CID`]) with packet number
-    /// `selector >> 2`.
-    Sealed { selector: u8, frames: Vec<u8> },
+    /// Frames to seal into a first Initial, addressed to the connection ID
+    /// `selector & 3` picks (0 is [`CLIENT_CID`]) with packet number
+    /// `selector >> 2`, and with the Source Connection ID, the token and the
+    /// Reserved Bits `shape` picks (0 is none of each, as
+    /// `volto::gate::sealed_initial` seals).
+    Sealed {
+        selector: u8,
+        shape: u8,
+        frames: Vec<u8>,
+    },
 }
 
 /// One record of a hold fuzz input: the source address index, the time that
@@ -180,8 +186,12 @@ fn hold_input(policy: u8, records: &[Record]) -> Vec<u8> {
                 (0, datagram.clone())
             }
             Body::Reload(policy) => (0, vec![*policy]),
-            Body::Sealed { selector, frames } => {
-                let mut body = vec![*selector];
+            Body::Sealed {
+                selector,
+                shape,
+                frames,
+            } => {
+                let mut body = vec![*selector, *shape];
                 body.extend_from_slice(frames);
                 (HOLD_FUZZ_SEALED, body)
             }
@@ -236,9 +246,9 @@ fn run_hold_input(
 /// current one, and the `previous-` seeds carry ECH under it, with and without
 /// that bit. The `sealed-` seeds carry the
 /// same flights as frames for the target to seal, which is how the fuzzer
-/// edits what the hold reads rather than ciphertext. The `unlike-` seeds carry
-/// flights that break one rule of the hold's `read_alike` each, which no
-/// sealed record can. The `coalesced-` seeds carry, behind a first Initial,
+/// edits what the hold reads rather than ciphertext. The `unlike-` and
+/// `sealed-unlike-` seeds carry flights that break one rule of the hold's
+/// `read_alike` each, as raw and as sealed records. The `coalesced-` seeds carry, behind a first Initial,
 /// a long header that neither the gate nor quinn reads. Every seed also runs
 /// through the target's own body, so
 /// its oracles hold for each. It runs with every `cargo test`, as the gate
@@ -293,6 +303,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
                 steps: 0,
                 body: Body::Sealed {
                     selector: u8::try_from(index << 2).expect("two packets"),
+                    shape: 0,
                     frames: crypto_frame_at(index * run, part),
                 },
             })
@@ -393,6 +404,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
                     steps: 0,
                     body: Body::Sealed {
                         selector: 0,
+                        shape: 0,
                         frames: two_frames,
                     },
                 }],
@@ -500,6 +512,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
                     steps: 0,
                     body: Body::Sealed {
                         selector: 0,
+                        shape: 0,
                         frames: vec![0x01],
                     },
                 }],
@@ -508,10 +521,8 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
         ),
     ];
     // Flights that break one rule of the hold's `read_alike` each, as raw
-    // records, under `require_ech` with the current key. A sealed record
-    // carries no Source Connection ID, no token and no Reserved Bits, so these
-    // are the only flights of a run that differ in them, and the fuzzer can
-    // splice their records into others.
+    // records, under `require_ech` with the current key, which the fuzzer can
+    // splice into others.
     let unlike = |edit: fn(&mut [Shape; 3])| {
         let mut shapes = three_shapes();
         edit(&mut shapes);
@@ -541,6 +552,45 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
         (
             "unlike-a-repeated-packet-number",
             unlike(|shapes| shapes[2].number = shapes[1].number),
+            Screened::Dropped,
+        ),
+    ]);
+    // The same rules as sealed records, under `require_ech` with the current
+    // key: `ours` in two packets whose shape bytes are `first` and `second`.
+    // The shape byte picks the Source Connection ID (bits 0 and 1), the token
+    // (bits 2 and 3) and the Reserved Bits (bits 4 and 5), as
+    // `volto::gate::HoldInput` reads it; written out here, as the record
+    // format is. A flight whose packets share a Source Connection ID and a
+    // token is released; one whose second packet changes either, or sets a
+    // Reserved Bit, is dropped.
+    let sealed_shapes = |first: u8, second: u8| {
+        let mut records = sealed_two(0, &ours);
+        for (record, shape) in records.iter_mut().zip([first, second]) {
+            if let Body::Sealed { shape: field, .. } = &mut record.body {
+                *field = shape;
+            }
+        }
+        hold_input(0x01, &records)
+    };
+    seeds.extend([
+        (
+            "sealed-ech-with-a-source-connection-id-and-a-token",
+            sealed_shapes(0x05, 0x05),
+            Screened::Released,
+        ),
+        (
+            "sealed-unlike-another-source-connection-id",
+            sealed_shapes(0x05, 0x06),
+            Screened::Dropped,
+        ),
+        (
+            "sealed-unlike-another-token",
+            sealed_shapes(0x05, 0x09),
+            Screened::Dropped,
+        ),
+        (
+            "sealed-unlike-reserved-bits",
+            sealed_shapes(0x00, 0x20),
             Screened::Dropped,
         ),
     ]);
@@ -605,8 +655,8 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     }
 
     // Released datagrams that wait (bit 5 of the policy byte) until the hold
-    // has to evict for its byte bound. A sealed PING is five bytes of input
-    // and a datagram of 1200, which is what lets an input of about 22 KB fill
+    // has to evict for its byte bound. A sealed PING is six bytes of input
+    // and a datagram of 1200, which is what lets an input of about 26 KB fill
     // 4 MiB. Each admitted flight is fifty PINGs and a whole ClientHello
     // without ECH, which the empty list of policy 0x20 admits; then flight A
     // sends two PINGs and flight B sends PINGs until one more does not fit.
@@ -615,6 +665,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
         steps: 0,
         body: Body::Sealed {
             selector: 0,
+            shape: 0,
             frames,
         },
     };
@@ -635,6 +686,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             steps: 0,
             body: Body::Sealed {
                 selector: 1 << 2,
+                shape: 0,
                 frames: crypto_frame_at(0, &named_hello("localhost")),
             },
         });
