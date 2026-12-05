@@ -562,10 +562,25 @@ fn localhost_is_asked_one_family_at_a_time() {
             assert!(address.ip().is_loopback(), "{family:?}: {addresses:?}");
             assert_eq!(address.port(), 8080, "{family:?}: {addresses:?}");
         }
-        let mut unique = addresses.clone();
-        unique.dedup();
-        assert_eq!(unique, addresses, "{family:?}");
+        assert!(each_once(&addresses), "{family:?}: {addresses:?}");
     }
+}
+
+/// Whether no address appears twice in `addresses`, wherever the two are.
+fn each_once(addresses: &[SocketAddr]) -> bool {
+    let unique: std::collections::HashSet<_> = addresses.iter().collect();
+    unique.len() == addresses.len()
+}
+
+/// The check above sees a repeat wherever it is, not only next to its first
+/// copy.
+#[test]
+fn a_repeat_anywhere_in_the_list_is_seen() {
+    let first: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+    let other: SocketAddr = "127.0.0.2:8080".parse().unwrap();
+    assert!(each_once(&[first, other]));
+    assert!(!each_once(&[first, first]));
+    assert!(!each_once(&[first, other, first]));
 }
 
 /// The budgeted lookup with the real `getaddrinfo` behind it.
@@ -769,6 +784,31 @@ async fn connected_socket_is_bound_to_the_target_family() {
         .await
         .expect("connect udp");
     assert!(socket.local_addr().expect("local addr").is_ipv4());
+}
+
+/// The target socket of either family has path MTU discovery set to "do",
+/// read back with `getsockopt` through rustix, which set it. Linux only, as
+/// the setting is, so CI runs it and the macOS host does not.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_target_socket_does_path_mtu_discovery() {
+    use rustix::net::sockopt::{Ipv4PathMtuDiscovery, Ipv6PathMtuDiscovery};
+
+    let v4 = connected_udp_socket("127.0.0.1:9".parse().unwrap())
+        .await
+        .expect("connect udp");
+    assert_eq!(
+        rustix::net::sockopt::ip_mtu_discover(&v4).expect("IP_MTU_DISCOVER"),
+        Ipv4PathMtuDiscovery::DO
+    );
+
+    let v6 = connected_udp_socket("[::1]:9".parse().unwrap())
+        .await
+        .expect("connect udp");
+    assert_eq!(
+        rustix::net::sockopt::ipv6_mtu_discover(&v6).expect("IPV6_MTU_DISCOVER"),
+        Ipv6PathMtuDiscovery::DO
+    );
 }
 
 /// A target written as an IPv4-mapped IPv6 address is an IPv4 target, as
