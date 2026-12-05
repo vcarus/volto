@@ -262,8 +262,90 @@ impl fmt::Display for Outcome<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::config::Address;
     use super::*;
-    use crate::h3api::{ConnectionError, Violation};
+    use crate::h3api::{Connection, ConnectionError, Violation};
+    use crate::quic::{Datapath, SEND_WINDOW};
+    use crate::quicapi;
+
+    /// How long any one step may take before the test fails rather than
+    /// waits.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A request whose connection received GOAWAY after the link handed it
+    /// out goes to a second connection, once, and does not fail a tunnel
+    /// whose SOCKS5 client has already been told it succeeded.
+    ///
+    /// The window `send_connect` exists for lies between `Link::connection`
+    /// and the request. The test puts the GOAWAY there: it takes the first
+    /// connection from the link, has the server half send GOAWAY, and waits
+    /// until the connection holds the identifier before the request is sent.
+    #[tokio::test]
+    async fn a_request_refused_after_goaway_goes_to_a_new_connection() {
+        let (server_config, client_config) =
+            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+            .expect("the server's endpoint");
+        let address = server.local_addr().expect("the server's address");
+        let (halves, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+        let serving = tokio::spawn(async move {
+            while let Some(incoming) = server.accept().await {
+                let quic = incoming.await.expect("the server side of the handshake");
+                let half = Connection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default())
+                    .await
+                    .expect("the server half's handshake");
+                if halves.send(half).is_err() {
+                    return;
+                }
+            }
+        });
+        let endpoint =
+            crate::quic::client_endpoint(Some(address), client_config, Datapath::Socket, None)
+                .expect("the client's endpoint");
+        let credentials = Fields::new();
+        let link = Link::new(
+            endpoint,
+            Address::Ip(address),
+            "localhost".to_owned(),
+            &credentials,
+        );
+        let mut next_half = async || {
+            tokio::time::timeout(TIMEOUT, accepted.recv())
+                .await
+                .expect("the server accepts a connection")
+                .expect("the server's accept loop runs")
+        };
+
+        let first = link.connection().await.expect("a first connection");
+        let mut first_half = next_half().await;
+        first_half.shutdown().await.expect("send GOAWAY");
+        let identifier = tokio::time::timeout(TIMEOUT, first.goaway().wait_for(Option::is_some))
+            .await
+            .expect("the GOAWAY arrives")
+            .map(|seen| *seen);
+        assert_eq!(identifier.ok(), Some(Some(0)), "no request was accepted");
+
+        let mut connection = first.clone();
+        // Held until the end, so that no drop resets the request before the
+        // server half reads it.
+        let _request =
+            match send_connect(&mut connection, &link, "example.test:443", &credentials).await {
+                Ok(request) => request,
+                Err(error) => panic!("the request must go to a second connection: {error}"),
+            };
+        assert!(
+            !Arc::ptr_eq(&connection, &first),
+            "the tunnel holds the second connection"
+        );
+        let mut second_half = next_half().await;
+        tokio::time::timeout(TIMEOUT, second_half.accept())
+            .await
+            .expect("the request reaches the second connection")
+            .expect("the second connection accepts it");
+
+        link.close();
+        serving.abort();
+    }
 
     /// The `ended` field of a `tunnel ended` line names the client, not a
     /// server, as the side that reset the stream or closed the connection.
