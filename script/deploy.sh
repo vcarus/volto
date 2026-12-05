@@ -9,10 +9,11 @@
 # acquire_lock, the ownership of /etc/volto at converge_ownership.
 #
 # A release is trusted for one reason: its SHA256SUMS carries a signature made
-# with the release key, whose public half is RELEASE_SIGNER below, or with the
-# key that is replacing it, RELEASE_SIGNER_NEXT. The checksum only ties the
-# tarball to that signed list. What the signature does and does
-# not vouch for: docs/deployment.md#the-release-signature
+# with the release key, whose public half is RELEASE_SIGNER below, or, while a
+# change of key is under way, with the key that is replacing it,
+# RELEASE_SIGNER_NEXT. The checksum only ties the tarball to that signed list.
+# What the signature does and does not vouch for:
+# docs/deployment.md#the-release-signature
 #
 # --allow-unsigned installs a release from before FIRST_SIGNED_VERSION, whose
 # SHA256SUMS.sig is absent, and needs --tag, so the timer never does it. A
@@ -72,14 +73,14 @@ ALLOW_UNSIGNED=0
 # line and the next are the only trust anchors: the installed copy of this
 # script is owned by root, and a new key reaches a host inside a release the
 # old key signed.
-RELEASE_SIGNER='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIChpIMVExa8wenp/vVCQr8t/7Vt2vt00byMqvX9Csbee'
+RELEASE_SIGNER='ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBEyetWeS5D8UZVaS1bRjdMYCmPZWljVsT1lQpJ5EOB07qgNTbR0T85mHb7rIwHZHY7hbb64SQTEwjnY2ptGUNHxfGbX1ZEhGmL3Py6Mf9gsp5d3I3/gjkpLj21VLdFAvqg=='
 # The key that is replacing RELEASE_SIGNER, or empty when no change is under
 # way. Its signature is accepted as RELEASE_SIGNER's is. A change of key takes
 # two releases. The first is signed with RELEASE_SIGNER and names the new key
 # here, so a host that installs it trusts both. The second is signed with the
 # new key and names it as RELEASE_SIGNER. A host that skips the first cannot
 # verify the second and installs the first by --tag.
-RELEASE_SIGNER_NEXT='ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBEyetWeS5D8UZVaS1bRjdMYCmPZWljVsT1lQpJ5EOB07qgNTbR0T85mHb7rIwHZHY7hbb64SQTEwjnY2ptGUNHxfGbX1ZEhGmL3Py6Mf9gsp5d3I3/gjkpLj21VLdFAvqg=='
+RELEASE_SIGNER_NEXT=''
 # The sshsig namespace, which keeps a signature made for anything else (a git
 # commit, a login) from being presented as a release signature.
 SIGN_NAMESPACE=volto-release
@@ -702,8 +703,8 @@ fi
 # The same function the install path calls, on two files somebody already has.
 # It is how the release is checked before it is published, and how a test
 # reaches the verification without root or the network. VOLTO_DEPLOY_SIGNER
-# replaces both keys here and nowhere else: the install path below reads
-# RELEASE_SIGNER and RELEASE_SIGNER_NEXT and no variable, so the environment
+# replaces RELEASE_SIGNER and RELEASE_SIGNER_NEXT here and nowhere else: the
+# install path below reads those two lines and no variable, so the environment
 # cannot change which key a host trusts.
 if [ "$VERIFY_ONLY" -eq 1 ]; then
     [ "$ARGUMENT_COUNT" -eq 3 ] ||

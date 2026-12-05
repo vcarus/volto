@@ -970,7 +970,7 @@ fn ssh_keygen(args: &[&str]) -> Output {
 }
 
 /// A fresh Ed25519 key pair in `dir`, returning the public key in the two-field
-/// form the script carries (`ssh-ed25519 AAAA…`, no comment).
+/// form the script carries (key type and base64 data, no comment).
 fn generate_key(dir: &Path, name: &str) -> String {
     let path = dir.join(name);
     let output = ssh_keygen(&[
@@ -1030,10 +1030,10 @@ fn verify_signature(root: &Path, signer: Option<&str>, sums: &Path, signature: &
 
 /// The key the script carries is the key that signs releases.
 ///
-/// The fixture is a file signed with the real release key, whose
-/// private half no test can reach. Changing `RELEASE_SIGNER` to any other key
-/// turns this red, which is the point: an edit to that line decides what every
-/// host will install.
+/// The fixture is a file signed with the real release key, the ECDSA P-384 key
+/// that has signed releases since 2.1.0, whose private half no test can reach.
+/// Changing `RELEASE_SIGNER` to any other key turns this red, which is the
+/// point: an edit to that line decides what every host will install.
 #[test]
 fn the_embedded_key_accepts_a_signature_made_with_the_release_key() {
     let fixture = repo_root().join("tests/fixtures/release-signature");
@@ -1053,43 +1053,52 @@ fn the_embedded_key_accepts_a_signature_made_with_the_release_key() {
     assert!(stdout_of(&output).contains("signature verified"));
 }
 
-/// The key the script names as the next one is the key the releases after the
-/// change will be signed with.
+/// The key that signed releases 1.4.0 to 2.0.1 is trusted no more.
 ///
-/// The fixture is the same list signed with that key, whose private half no
-/// test can reach either. When the change is complete the key moves to
-/// `RELEASE_SIGNER`, `RELEASE_SIGNER_NEXT` becomes empty, and this fixture
-/// replaces `SHA256SUMS.sig`.
+/// The fixture is the same list signed with that retired Ed25519 key. Release
+/// 2.1.0 is the second step of the change to the P-384 key, and this refusal is
+/// what that step exists for: a script that still accepted this signature would
+/// trust a key that has left use.
 #[test]
-fn the_embedded_next_key_accepts_a_signature_made_with_the_next_release_key() {
+fn the_embedded_key_refuses_a_signature_made_with_the_retired_release_key() {
     let fixture = repo_root().join("tests/fixtures/release-signature");
     let output = verify_signature(
-        &install_root("embedded-next-key"),
+        &install_root("retired-key"),
         None,
         &fixture.join("SHA256SUMS"),
-        &fixture.join("SHA256SUMS.next.sig"),
+        &fixture.join("SHA256SUMS.retired.sig"),
     );
 
     assert!(
-        output.status.success(),
-        "RELEASE_SIGNER_NEXT in script/deploy.sh no longer verifies the fixture \
-         signed by the next release key: {}",
+        !output.status.success(),
+        "script/deploy.sh still trusts the retired Ed25519 release key: {}",
+        stdout_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("is not the release key's signature"),
+        "the refusal must say what failed: {}",
         stderr_of(&output)
     );
-    assert!(stdout_of(&output).contains("signature verified"));
+}
 
-    // With the trusted key replaced, neither embedded key counts.
-    let dir = scratch_tree("deploy", "next-key-replaced", &[]);
+/// `VOLTO_DEPLOY_SIGNER` replaces the embedded keys in `--verify-signature`:
+/// with another key named there, the release key's own signature does not
+/// count.
+#[test]
+fn a_signer_named_in_the_environment_replaces_the_embedded_key() {
+    let fixture = repo_root().join("tests/fixtures/release-signature");
+    let dir = scratch_tree("deploy", "embedded-key-replaced", &[]);
     let other = generate_key(&dir, "other");
     let output = verify_signature(
         &dir,
         Some(&other),
         &fixture.join("SHA256SUMS"),
-        &fixture.join("SHA256SUMS.next.sig"),
+        &fixture.join("SHA256SUMS.sig"),
     );
     assert!(
         !output.status.success(),
-        "VOLTO_DEPLOY_SIGNER must replace both embedded keys"
+        "VOLTO_DEPLOY_SIGNER must replace the embedded keys: {}",
+        stdout_of(&output)
     );
 }
 
@@ -1482,7 +1491,8 @@ fn the_trusted_key_is_a_literal_and_only_a_signed_release_replaces_the_script() 
         "RELEASE_SIGNER is assigned once: {assignments:?}"
     );
     assert!(
-        assignments[0].starts_with("RELEASE_SIGNER='ssh-ed25519 ") && !assignments[0].contains('$'),
+        assignments[0].starts_with("RELEASE_SIGNER='ecdsa-sha2-nistp384 ")
+            && !assignments[0].contains('$'),
         "RELEASE_SIGNER is a literal key, not an expansion: {}",
         assignments[0]
     );
