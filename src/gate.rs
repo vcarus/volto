@@ -1010,7 +1010,7 @@ impl AsyncUdpSocket for Gate {
 ///
 /// Public, and hidden, for the callers outside this module: the fuzz target and
 /// the tests behind [`judgement`] have to be able to say which verdict they got.
-/// Nothing in this crate names it.
+/// Inside the crate, `judge` returns it and `screen_one` matches on it.
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
