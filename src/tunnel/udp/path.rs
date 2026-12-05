@@ -79,7 +79,7 @@ impl DatagramPath {
                 // the next packet. A packet longer than the window always
                 // comes here, and its copy is freed now.
                 packets.discard();
-                self.report_oversize(ctx, self.oversize_drops.record(), encoded_len);
+                self.report_oversize(ctx, encoded_len);
                 return false;
             }
         }
@@ -133,7 +133,7 @@ impl DatagramPath {
             // block, which only this case does to a packet that is not sent.
             Err(quicapi::SendDatagramError::TooLarge) => {
                 self.refresh_limit(ctx);
-                self.report_oversize(ctx, self.oversize_drops.record(), encoded_len);
+                self.report_oversize(ctx, encoded_len);
                 false
             }
             Err(error) => {
@@ -151,9 +151,9 @@ impl DatagramPath {
         self.limit = ctx.quic.max_datagram_size().unwrap_or(0);
     }
 
-    /// Says that a packet of `encoded_len` bytes was dropped as too large: at
-    /// `info!` with the count when the session's doubling schedule gives one
-    /// in `drops`, at `debug!` otherwise.
+    /// Counts a packet of `encoded_len` bytes dropped as too large on the
+    /// session's doubling schedule, and says so: at `info!` with the count
+    /// when the schedule gives one, at `debug!` otherwise.
     ///
     /// A drop logged only at `debug!` is invisible in production, and the
     /// condition is not hypothetical: a large EDNS0 or DNSSEC answer and any
@@ -167,9 +167,9 @@ impl DatagramPath {
     /// `max_datagram_frame_size` bound and what one packet at the current path
     /// MTU holds, and without it a low limit cannot be told from a path that
     /// shrank (D48, D81). It is read on a reported drop only, never per packet.
-    fn report_oversize(&self, ctx: &Context, drops: Option<u64>, encoded_len: usize) {
+    fn report_oversize(&self, ctx: &Context, encoded_len: usize) {
         let limit = self.limit;
-        match drops {
+        match self.oversize_drops.record() {
             Some(drops) => info!(
                 log_id = "ybux2nd9",
                 quarter_stream_id = self.quarter_stream_id,
