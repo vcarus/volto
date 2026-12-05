@@ -154,7 +154,7 @@
 //! batch is blinded, so quinn never sees it there. When the CRYPTO stream of a flight
 //! holds a whole ClientHello, the flight is judged, and either every datagram
 //! it held is released to quinn in the order they arrived, or all of them are
-//! dropped and nothing is sent. The judgement is `hold::judge_flight`, whose rule
+//! dropped and nothing is sent. The judgement is `judge::judge_flight`, whose rule
 //! table admits an ECH extension a configured key opens unless it is a replay,
 //! drops one no configured key opens whatever `[security] require_ech` says (our own
 //! rule, a deviation from RFC 9849 §7.1), and judges a ClientHello without ECH
@@ -207,36 +207,38 @@
 //! dropped until the client makes a new attempt, which carries a new `enc`.
 //! Both end in silence rather than in an error.
 
-use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
-use bytes::BytesMut;
 use tracing::debug;
 
 use crate::logfmt::escaped_bytes;
 pub use crate::names::Names;
 use crate::quicapi::udp::{RecvMeta, Transmit};
-use crate::quicapi::{AsyncUdpSocket, ConnectionId, UdpPoller};
-use crate::tls::EchKeySet;
+use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
 mod hold;
 mod initial;
+mod judge;
+mod policy;
+mod replay;
 mod seam;
 
 #[doc(hidden)]
 pub use hold::Dropped;
 use hold::{Arrival, Memory};
 pub(crate) use initial::{DCID_LENGTH_OFFSET, LONG_HEADER_FORM, QUIC_V1};
-use initial::{
-    INITIAL_PACKET_TYPE, InitialHeader, LONG_PACKET_TYPE, Refused, Stream, coalesced_frames,
-    crypto_frames, decrypt,
-};
+use initial::{INITIAL_PACKET_TYPE, LONG_PACKET_TYPE};
+use judge::{Classified, classify, flight_fragments, judge};
+#[doc(hidden)]
+pub use judge::{Refusal, Verdict};
+use policy::follow;
+pub use policy::{Expected, Policy};
 #[doc(hidden)]
 pub use seam::{
     FirstFlight, HOLD_FLIGHT_BYTES, HOLD_FLIGHTS, HOLD_HELLO_BYTES, HOLD_LIFETIME,
@@ -288,220 +290,6 @@ const MIN_CLIENT_CONNECTION_ID: usize = 8;
 /// is chosen so that the intent reads as "not a length any version could accept"
 /// rather than as an off-by-one against one version's ceiling.
 const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
-
-/// What the gate enforces: the names a ClientHello may carry, the ECH keys,
-/// and whether ECH is required.
-///
-/// Built from `[security] expected_sni`, `[security] require_ech` and the keys
-/// `server.ech_key` and `server.ech_previous_key` name, at bind and on every
-/// reload. The gate is on when the list holds a name or there is a key; with
-/// neither, every datagram passes untouched until the drain begins
-/// ([`Expected::close`]). A key turns on the hold the
-/// module documentation describes.
-#[derive(Debug)]
-pub struct Policy {
-    names: Names,
-    ech: Option<Arc<EchKeySet>>,
-    require_ech: bool,
-}
-
-impl Policy {
-    /// The policy of `names`, the ECH keys `ech` and `require_ech`.
-    ///
-    /// `require_ech` is read only where there is a key: the configuration
-    /// refuses it without one at startup, by `--check-config` and on reload,
-    /// so no running server holds that pair.
-    pub fn new(names: Names, ech: Option<Arc<EchKeySet>>, require_ech: bool) -> Self {
-        Self {
-            names,
-            ech,
-            require_ech,
-        }
-    }
-
-    /// Whether the gate judges anything at all.
-    fn is_on(&self) -> bool {
-        !self.names.is_empty() || self.ech.is_some()
-    }
-
-    /// The names a ClientHello without ECH has to carry, or an empty list for
-    /// any name.
-    #[cfg(test)]
-    pub(crate) fn names(&self) -> &Names {
-        &self.names
-    }
-}
-
-/// A policy of names alone: no ECH key, so no hold.
-impl From<Names> for Policy {
-    fn from(names: Names) -> Self {
-        Self::new(names, None, false)
-    }
-}
-
-/// Puts `new` in force, with what the change does to the hold: no key empties
-/// it. The replay record is left as it is. [`Expected::set`] says why.
-fn follow(memory: &mut Memory, new: Arc<Policy>) {
-    if new.ech.is_none() {
-        memory.hold.clear();
-    }
-    memory.policy = new;
-}
-
-/// The policy the gate is enforcing right now, and the state it keeps.
-///
-/// A `SIGHUP` replaces the policy, so the handle is shared rather than copied:
-/// the socket wrapper is built once at bind time and has to see a reload
-/// without being rebuilt, since rebuilding it would mean rebinding the port.
-///
-/// The policy sits under one lock with the hold and the replay record, which
-/// live here rather than in [`Gate`] because a reload has to reach the hold: a
-/// policy without a key clears it. A receive batch takes the lock once and
-/// reads the policy under it.
-///
-/// The flag beside it answers "is the gate on at all" without taking the lock,
-/// because a gate that is off is the shipped default. A gate that is off then
-/// costs a receive batch three atomic loads and no lock.
-#[derive(Clone)]
-pub struct Expected(Arc<Held>);
-
-/// The policy with the hold, and the flag that says whether it is on.
-struct Held {
-    /// The policy, the hold and the replay record, which only a policy with a
-    /// key uses.
-    memory: Mutex<Memory>,
-    /// Whether the policy is on. Written after it, read before it.
-    any: AtomicBool,
-    /// Whether `memory` has released datagrams waiting for the next receive
-    /// call. Written under the `memory` lock.
-    releasing: AtomicBool,
-    /// Whether the server has stopped taking new connections. Set once, by
-    /// [`Expected::close`], and never cleared.
-    closed: AtomicBool,
-}
-
-impl fmt::Debug for Expected {
-    /// Hand-written because the hold is not `Debug`: it is datagrams.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Expected").field(&self.current()).finish()
-    }
-}
-
-impl Expected {
-    /// A handle starting on `policy`, with an empty hold.
-    pub fn new(policy: impl Into<Policy>) -> Self {
-        let policy = policy.into();
-        let any = AtomicBool::new(policy.is_on());
-        Self(Arc::new(Held {
-            memory: Mutex::new(Memory::new(Arc::new(policy))),
-            any,
-            releasing: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-        }))
-    }
-
-    /// Replaces the policy, for every datagram received from now on.
-    ///
-    /// The flag is a shortcut for a gate that is off, read without the lock.
-    /// A batch that reads a stale flag either passes as if it arrived before
-    /// the reload, or takes the lock and reads the policy in force, which
-    /// `screen_holding` checks again.
-    ///
-    /// The replay record is never emptied by a reload. An entry is the `enc`
-    /// of a flight some key opened, and the copy it guards against is that
-    /// flight sent again from another address, which opens for as long as the
-    /// server accepts that key. A rotation, where the old current key becomes
-    /// the previous key, therefore has to keep every entry. A key that a
-    /// reload removes can come back in a later reload, and its recorded
-    /// flights open again then, so its entries are kept as well. While the key
-    /// is not accepted they match nothing, because a flight under it does not
-    /// open and never reaches the record. They leave as every entry does,
-    /// oldest first at the bound.
-    ///
-    /// A policy without a key empties the hold, because nothing would judge
-    /// what it holds; the clients of those flights send them again and the
-    /// gate passes them as it now does. That
-    /// happens under the lock the policy itself sits under, and a receive batch
-    /// reads the policy only under that lock. So no flight is held, judged or
-    /// recorded under a policy that is no longer in force, however a receive
-    /// call and a reload interleave (D115): a flight held just before the
-    /// reload is in the hold the reload clears, and one that arrives just
-    /// after is judged by the new policy.
-    pub fn set(&self, policy: impl Into<Policy>) {
-        let policy = Arc::new(policy.into());
-        let any = policy.is_on();
-        follow(&mut self.memory(), policy);
-        self.0.any.store(any, Ordering::Release);
-    }
-
-    /// Stops every new handshake at the socket, for the rest of the process:
-    /// from the next receive call on, [`Gate`] drops every datagram that
-    /// starts with an Initial packet, whatever the policy says and whether it
-    /// is on or off, and delivers nothing more out of the hold.
-    ///
-    /// `Server::drain` calls this just before it removes the endpoint's server
-    /// configuration. Without it the shutdown grace is the one time the
-    /// endpoint answers a stranger: quinn-proto 0.11.19
-    /// `Endpoint::handle_first_packet` answers an Initial it cannot route with
-    /// a Stateless Reset when the endpoint has no server configuration, which
-    /// is the case from the drain's first step until the process ends.
-    ///
-    /// The rule is on the packet type alone because the gate cannot know which
-    /// connections the endpoint still holds. So it also drops the later
-    /// Initial packets of a handshake that was in flight when the drain began,
-    /// and that handshake ends at the client's timeout. Nothing is lost by
-    /// that: such a connection would be born under a GOAWAY and could carry no
-    /// request. An established connection sends no Initial packet, so its
-    /// traffic is untouched.
-    ///
-    /// The order against the server configuration is what makes this exact.
-    /// quinn's endpoint driver holds the endpoint's mutex from `poll_recv`
-    /// through the handling of the batch it returned (quinn 0.11.12
-    /// `EndpointDriver::poll`), and `Endpoint::set_server_config` takes the
-    /// same mutex. A batch received before this store is therefore handled
-    /// whole while the server configuration is still present, and every batch
-    /// received after the configuration is gone was screened with the flag
-    /// set, as long as the caller stores first and removes second.
-    ///
-    /// The hold is left as it is: nothing delivers from it again, it is
-    /// bounded, and the process is ending.
-    pub fn close(&self) {
-        self.0.closed.store(true, Ordering::Release);
-    }
-
-    /// Whether [`Expected::close`] was called.
-    fn closed(&self) -> bool {
-        self.0.closed.load(Ordering::Acquire)
-    }
-
-    /// Whether the policy in force judges anything, without taking the lock.
-    fn any(&self) -> bool {
-        self.0.any.load(Ordering::Acquire)
-    }
-
-    /// The policy in force.
-    pub(crate) fn current(&self) -> Arc<Policy> {
-        Arc::clone(&self.memory().policy)
-    }
-
-    /// The policy, the hold and the replay record.
-    ///
-    /// Nothing that runs under this lock may panic on any input, because a
-    /// panic under `poll_recv` is not recovered anywhere. `poll_recv` runs
-    /// inside quinn's endpoint driver, which holds the endpoint's own mutex
-    /// across it (quinn 0.11.12 `src/endpoint.rs`, `EndpointDriver::poll`).
-    /// The panic unwinds out of that function and poisons that mutex. tokio
-    /// drops the driver while it unwinds, and quinn's `Drop for EndpointDriver`
-    /// calls `lock().unwrap()` on the poisoned mutex. A panic in a destructor
-    /// during unwinding aborts the process, so every connection ends with it.
-    /// Taking over a poisoned guard here therefore matters only for a
-    /// panic on the reload side, in [`Expected::set`], which would leave the
-    /// next datagram judged against whatever the hold then holds, and that is
-    /// bounded either way.
-    fn memory(&self) -> MutexGuard<'_, Memory> {
-        self.0.memory.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
 
 /// A UDP socket that hands quinn only the datagrams the gate admits.
 ///
@@ -720,234 +508,6 @@ fn screen_one(
     }
 }
 
-/// The CRYPTO frames the hold reads from one datagram: those of its first
-/// packet, `frames`, and those of the Initial packets of the same flight
-/// coalesced behind it, `more`, in that order.
-///
-/// `None` when a packet's frames do not parse, or carry a type no Initial
-/// packet may, which makes the whole flight one the hold drops: quinn would
-/// close the connection over it, which is a reply.
-fn flight_fragments<'a>(frames: &'a [u8], more: &'a [BytesMut]) -> Option<Vec<(u64, &'a [u8])>> {
-    let mut fragments = Vec::new();
-    for payload in std::iter::once(frames).chain(more.iter().map(|m| &m[..])) {
-        fragments.extend(crypto_frames(payload)?);
-    }
-    Some(fragments)
-}
-
-/// What [`classify`] made of a datagram.
-enum Classified {
-    /// Hand it to quinn unchanged.
-    Pass,
-    /// Make quinn's decoder throw it away.
-    Refuse(Refusal),
-    /// A first Initial that opened under the keys its own Destination
-    /// Connection ID derives: that connection ID, and the packet's frames.
-    Opened {
-        dcid: ConnectionId,
-        frames: BytesMut,
-        /// The frames of the Initial packets coalesced behind it, when
-        /// [`classify`] was asked for them, or `None` when one of those makes
-        /// the datagram one the hold drops ([`coalesced_frames`] says which).
-        more: Option<Vec<BytesMut>>,
-    },
-}
-
-/// What should happen to one datagram, as far as it can be said without
-/// reading its ClientHello: passed, refused, or opened as a first Initial.
-///
-/// A function of the datagram's bytes alone, with no socket: the [`judgement`]
-/// and [`Screening`] seams reach it without a bound port, and the receive path
-/// is the only code that knows about batches, strides and blinding.
-///
-/// `coalesced` asks for the Initial packets behind the first as well
-/// ([`coalesced_frames`]), which only the hold reads.
-fn classify(datagram: &[u8], coalesced: bool) -> Classified {
-    let Some(&first) = datagram.first() else {
-        return Classified::Pass;
-    };
-
-    // A short header names a connection by its ID, which is state this
-    // module does not have; see the module documentation. It is also, by
-    // RFC 9000 §12.2, only ever the last packet in a datagram, so a
-    // handshake can never be hiding behind one.
-    //
-    //= https://www.rfc-editor.org/rfc/rfc9000#section-12.2
-    //# A packet with a short header does not include a
-    //# length, so it can only be the last packet included in a UDP datagram.
-    if first & LONG_HEADER_FORM == 0 {
-        return Classified::Pass;
-    }
-
-    let Some(version) = datagram.get(1..5) else {
-        // Too short for quinn to read a version out of, so too short for it
-        // to answer with a Version Negotiation packet.
-        return Classified::Pass;
-    };
-    let version = u32::from_be_bytes([version[0], version[1], version[2], version[3]]);
-
-    //= https://www.rfc-editor.org/rfc/rfc9000#section-5.2.2
-    //# If a server receives a packet that indicates an unsupported version
-    //# and if the packet is large enough to initiate a new connection for
-    //# any supported version, the server SHOULD send a Version Negotiation
-    //# packet as described in Section 6.1.
-    //
-    // A deliberate departure from that SHOULD, and the reason the gate
-    // exists: a Version Negotiation packet is a reply, and a reply is what a
-    // scan is looking for. D106. The module documentation says what refusing
-    // does to the six draft versions quinn also supports.
-    if version != QUIC_V1 {
-        return Classified::Refuse(Refusal::Version(version));
-    }
-
-    // Handshake, 0-RTT and Retry packets for a connection this endpoint does
-    // not hold are dropped by quinn without a reply, and for one it does
-    // hold they belong to a handshake that already passed this gate.
-    if first & LONG_PACKET_TYPE != INITIAL_PACKET_TYPE {
-        return Classified::Pass;
-    }
-
-    if datagram.len() < MIN_INITIAL_DATAGRAM {
-        return Classified::Pass;
-    }
-
-    let Some(header) = InitialHeader::parse(datagram) else {
-        // Not a packet quinn could decode either (a header that runs off
-        // the end of the datagram, a length field that claims more than
-        // arrived), and one it drops without a reply.
-        return Classified::Pass;
-    };
-
-    // Judged ahead of the decryption, as quinn judges it:
-    // `Endpoint::early_validate_first_packet` answers a Destination
-    // Connection ID under eight bytes with a CONNECTION_CLOSE before it
-    // opens the packet, and its one exemption needs the length of this
-    // endpoint's own IDs, which is eight. Nothing legitimate is this shape:
-    // a client's first Initial has at least eight bytes (RFC 9000 §7.2,
-    // quoted at `MIN_CLIENT_CONNECTION_ID`), and every later one, a Retry's
-    // included, carries the eight this endpoint chose. After the decryption,
-    // the shape that costs no cryptography (a 1200-byte Initial with a short
-    // ID and a payload nobody sealed) would pass, because a packet that fails
-    // decryption is passed.
-    if header.dcid.len() < MIN_CLIENT_CONNECTION_ID {
-        return Classified::Refuse(Refusal::ShortConnectionId(header.dcid.len()));
-    }
-
-    let Some((keys, frames)) = decrypt(datagram, &header) else {
-        // A later Initial of a flight this gate already judged, as the
-        // module documentation says, or a forgery quinn drops without a
-        // reply. Passed rather than dropped, because the Handshake packet
-        // that carries the client's Finished is often coalesced behind it,
-        // and dropping the datagram would cost every admitted handshake a
-        // probe timeout.
-        //
-        //= https://www.rfc-editor.org/rfc/rfc9000#section-7.2
-        //# Upon first receiving an Initial or Retry packet from the server, the
-        //# client uses the Source Connection ID supplied by the server as the
-        //# Destination Connection ID for subsequent packets, including any 0-RTT
-        //# packets.
-        return Classified::Pass;
-    };
-
-    let more = if coalesced {
-        coalesced_frames(&keys, datagram, &header)
-    } else {
-        Some(Vec::new())
-    };
-    Classified::Opened {
-        dcid: ConnectionId::new(&datagram[header.dcid]),
-        frames,
-        more,
-    }
-}
-
-/// What should happen to one datagram without the hold: its ClientHello is
-/// judged by its name, from what its first packet holds.
-fn judge(datagram: &[u8], expected: &Names) -> Verdict {
-    let frames = match classify(datagram, false) {
-        Classified::Pass => return Verdict::Pass,
-        Classified::Refuse(refusal) => return Verdict::Refuse(refusal),
-        Classified::Opened { frames, .. } => frames,
-    };
-
-    // quinn closes a connection over a frame it cannot parse or one no
-    // Initial may carry, which is a reply. The hold drops the same shape.
-    let Some(fragments) = crypto_frames(&frames) else {
-        return Verdict::Refuse(Refusal::Frames);
-    };
-
-    // The reassembly the hold uses, so one packet reads the same on both
-    // paths. quinn closes a connection whose Initial CRYPTO data ends past
-    // its 16 KiB crypto buffer, which is where `Refused::TooLong` begins.
-    let mut stream = Stream::default();
-    for (offset, bytes) in fragments {
-        if let Err(refused) = stream.insert(offset, bytes) {
-            return Verdict::Refuse(match refused {
-                Refused::TooLong => Refusal::TooLong,
-                Refused::Conflict => Refusal::Conflict,
-            });
-        }
-    }
-    let crypto = stream.contiguous();
-    if crypto.is_empty() {
-        // No CRYPTO frame at offset 0: an acknowledgement, or a later
-        // fragment of a first flight whose beginning was already judged.
-        return Verdict::Pass;
-    }
-
-    let name = match first_flight(crypto) {
-        // A ClientHello that does not fit in this packet is judged by the
-        // second gate in the TLS layer instead; see the module
-        // documentation.
-        FirstFlight::Truncated => return Verdict::Pass,
-        FirstFlight::NotAClientHello => return Verdict::Refuse(Refusal::NotClientHello),
-        FirstFlight::Anonymous => None,
-        FirstFlight::Named(name) => Some(name),
-    };
-    match by_name(expected, name) {
-        Ok(()) => Verdict::Pass,
-        Err(refusal) => Verdict::Refuse(refusal.into()),
-    }
-}
-
-/// Why [`by_name`] refused a ClientHello.
-enum NameRefusal {
-    /// It carries no `server_name`.
-    Anonymous,
-    /// It names a host off the list, carried as it arrived.
-    OtherName(Vec<u8>),
-}
-
-/// The name rule both judgements apply to a whole ClientHello without ECH:
-/// `name` is its `server_name`, or `None` for none, and it has to be on
-/// `names`. The refusal copies the name, because it outlives the CRYPTO bytes
-/// the name is borrowed from.
-fn by_name(names: &Names, name: Option<&[u8]>) -> Result<(), NameRefusal> {
-    match name {
-        None => Err(NameRefusal::Anonymous),
-        Some(name) if names.accepts_bytes(name) => Ok(()),
-        Some(name) => Err(NameRefusal::OtherName(name.to_vec())),
-    }
-}
-
-impl From<NameRefusal> for Refusal {
-    fn from(refusal: NameRefusal) -> Self {
-        match refusal {
-            NameRefusal::Anonymous => Self::Anonymous,
-            NameRefusal::OtherName(name) => Self::OtherName(name),
-        }
-    }
-}
-
-impl From<NameRefusal> for Dropped {
-    fn from(refusal: NameRefusal) -> Self {
-        match refusal {
-            NameRefusal::Anonymous => Self::Anonymous,
-            NameRefusal::OtherName(name) => Self::OtherName(name),
-        }
-    }
-}
-
 impl AsyncUdpSocket for Gate {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
         self.inner.clone().create_io_poller()
@@ -1026,56 +586,6 @@ impl AsyncUdpSocket for Gate {
     }
 }
 
-/// The gate's verdict on one datagram.
-///
-/// Public, and hidden, for the callers outside this module: the fuzz target and
-/// the tests behind [`judgement`] have to be able to say which verdict they got.
-/// Inside the crate, `judge` returns it and `screen_one` matches on it.
-#[doc(hidden)]
-#[derive(Debug, PartialEq, Eq)]
-pub enum Verdict {
-    /// Hand it to quinn unchanged.
-    Pass,
-    /// Make quinn's decoder throw it away.
-    Refuse(Refusal),
-}
-
-/// Why a datagram was refused, and what the refusal was about.
-///
-/// The values are the parser's own, not the logger's: a peer-chosen name is
-/// carried raw and is bounded and escaped in [`log_refusal`], inside the
-/// `debug!` that prints it. Nothing is rendered for a build that is not logging
-/// at DEBUG, which a flood of refused handshakes is the reason to care about.
-///
-/// Hidden, and public for the same reason [`Verdict`] is.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Refusal {
-    /// A long header naming a QUIC version this server does not speak.
-    Version(u32),
-    /// An Initial whose Destination Connection ID is under
-    /// [`MIN_CLIENT_CONNECTION_ID`] bytes, carrying the length it had.
-    ShortConnectionId(usize),
-    /// A first Initial whose frames do not parse, or carry a type no Initial
-    /// packet may carry.
-    Frames,
-    /// A first Initial whose CRYPTO frames reach past the most libssl reads
-    /// at the Initial level.
-    TooLong,
-    /// A first Initial whose CRYPTO frames carry different bytes at one
-    /// offset.
-    Conflict,
-    /// A first flight that does not begin with a ClientHello.
-    NotClientHello,
-    /// A complete ClientHello with no `server_name` extension.
-    Anonymous,
-    /// A ClientHello naming somebody else, carrying the name it gave.
-    ///
-    /// Peer-chosen bytes, exactly as the extension spelled them: whatever reads
-    /// them owes them [`crate::logfmt::escaped_bytes`] before they reach a log.
-    OtherName(Vec<u8>),
-}
-
 /// Calls `screen` on each datagram of one received buffer.
 ///
 /// Exactly how quinn's own receive loop walks a GRO run: `len` bytes of buffer
@@ -1143,7 +653,7 @@ pub enum Screened {
 mod tests {
     use super::*;
     use crate::quicapi;
-    use crate::tls::EchKey;
+    use crate::tls::{EchKey, EchKeySet};
     use std::time::Duration;
 
     /// A policy with the one ECH key `key` and no names.

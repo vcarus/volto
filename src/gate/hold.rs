@@ -7,19 +7,19 @@
 //! value it has. The parent module's documentation says what the hold is for
 //! and how a held datagram reaches quinn; this module is the bookkeeping.
 
-use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
-use std::hash::BuildHasher;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::hello::{self, Ech, Message};
+use crate::hello;
 use crate::quicapi::ConnectionId;
 use crate::quicapi::udp::RecvMeta;
 
 use super::initial::{Refused, Stream};
-use super::{Policy, Screened, by_name};
+use super::judge::judge_flight;
+use super::replay::Replay;
+use super::{Policy, Screened};
 
 /// How long a first flight is held for its ClientHello to complete.
 ///
@@ -98,24 +98,6 @@ pub const HOLD_FLIGHT_BYTES: usize = 64 * 1024;
 /// 96 bytes, 384 KiB.
 pub const HOLD_TOTAL_BYTES: usize = HOLD_FLIGHTS * HOLD_FLIGHT_BYTES;
 
-/// How many admitted ECH flights the replay record remembers.
-///
-/// The record does not expire by time, because an entry that expired would let
-/// a copy of that flight, sent from another address, draw a ServerHello. It is
-/// bounded by count instead, at 2^20 entries. At the limit the oldest entry
-/// goes, so a copy of a flight older than the last 2^20 admitted ones is no
-/// longer recognised. One record serves the current and the previous key
-/// together, so this bound is the whole record's with one key or two. Our own
-/// value.
-///
-/// An entry is two 64-bit tags in the map and one in the order queue. A full
-/// record is a map of 2^21 buckets of 17 bytes (the two tags and a control
-/// byte) and a queue of 2^20 tags of 8 bytes, 42 MiB, and evicting the oldest
-/// entry for each new one keeps the map at that size. While the map grows past
-/// 917,504 entries, its old table of 2^20 buckets is held as well, 59 MiB for
-/// that moment.
-pub const REPLAY_ENTRIES: usize = 1 << 20;
-
 /// One received datagram the hold keeps, as quinn would have received it.
 pub(super) struct HeldDatagram {
     /// The receive metadata of the batch entry it came in: the source address,
@@ -186,64 +168,6 @@ impl Flight {
     /// Every byte this flight holds, as [`HOLD_FLIGHT_BYTES`] counts it.
     fn bytes(&self) -> usize {
         self.datagram_bytes + self.stream.footprint()
-    }
-}
-
-/// The record of every ECH flight a key opened: its HPKE `enc` and the
-/// address it came from, both as keyed 64-bit tags.
-///
-/// Tags rather than the values: an X25519 `enc` is 32 bytes and an address up
-/// to 28, and [`REPLAY_ENTRIES`] of them would be several times the memory.
-/// The tags are SipHash under a key drawn when the record is made, so a peer
-/// cannot aim two values at one tag. Two of this server's own flights colliding
-/// on a tag, which is what a tag costs, is a chance of about one in 2^24 over a
-/// full record, and costs that client one retry.
-pub(super) struct Replay {
-    keys: RandomState,
-    /// `enc` tag to address tag.
-    seen: HashMap<u64, u64>,
-    /// `enc` tags, oldest first, for the eviction at [`REPLAY_ENTRIES`].
-    order: VecDeque<u64>,
-}
-
-impl Replay {
-    fn new() -> Self {
-        Self {
-            keys: RandomState::new(),
-            seen: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    /// Whether a flight whose ECH opened with `enc`, from `from`, is admitted,
-    /// recording it if it is new.
-    ///
-    /// The same `enc` from the same address is admitted: that is a client
-    /// sending its first flight again, after a loss or after a Retry, which
-    /// keeps the ClientHello and so its `enc`. The same `enc` from another
-    /// address is a copy of somebody else's flight. Our own rule.
-    ///
-    /// It protects against a copy that arrives after the original, not one
-    /// that overtakes it; the gate's module documentation says so under
-    /// *Limits*.
-    fn admit(&mut self, enc: &[u8], from: SocketAddr) -> bool {
-        let tag = self.keys.hash_one(enc);
-        let place = self.keys.hash_one(from);
-        if let Some(seen) = self.seen.get(&tag) {
-            return *seen == place;
-        }
-        if self.order.len() >= REPLAY_ENTRIES
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.seen.remove(&oldest);
-        }
-        self.seen.insert(tag, place);
-        self.order.push_back(tag);
-        true
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.order.len()
     }
 }
 
@@ -603,82 +527,9 @@ impl Memory {
     }
 }
 
-/// The verdict on a flight whose CRYPTO stream starts with `contiguous`:
-/// `None` while the ClientHello is not whole, `Ok` to admit it.
-///
-/// D115's rule table, in the order a ClientHello answers it:
-///
-/// 1. An ECH extension that opens under the key its config_id names is
-///    admitted, unless the replay record holds its `enc` from another address.
-///    The outer name is not consulted: the name a client asks for is the
-///    inner one, and the TLS layer judges that one against `expected_sni`.
-/// 2. An ECH extension that names neither key's config_id, that the named key
-///    does not open, or that is not a well-formed outer one, is dropped,
-///    whether or not `require_ech` is on. Our own rule and a
-///    deviation from RFC 9849 §7.1, which has the server go on with the outer
-///    ClientHello: "Otherwise, if all candidate ECHConfig values fail to
-///    decrypt the extension, the client-facing server MUST ignore the extension
-///    and proceed with the connection using ClientHelloOuter". Going on would
-///    send this server's ECHConfigList as `retry_configs` to a peer without
-///    the key (D115).
-/// 3. No ECH extension is dropped under `require_ech`, and otherwise judged by
-///    its name by [`by_name`], the stateless gate's rule, with an empty list
-///    admitting every name.
-///
-/// A whole ClientHello whose extension block libssl would refuse to parse is
-/// dropped before any of that, because this gate cannot then say whether it
-/// carries an ECH extension, and libssl, which would read it differently or
-/// not at all, is the parser the rule protects. A ClientHello with no
-/// extension block is dropped there too: libssl reads it as one without
-/// extensions, and it cannot complete a QUIC handshake, since it carries no
-/// transport parameters. Only the block's framing is checked: a ClientHello
-/// libssl refuses for another reason (a session ID over 32 bytes, an odd
-/// cipher suite list, a duplicated extension, bytes after the message) is
-/// judged like any other, and libssl refuses it.
-fn judge_flight(
-    contiguous: &[u8],
-    policy: &Policy,
-    from: SocketAddr,
-    replay: &mut Replay,
-) -> Option<Result<(), Dropped>> {
-    let mut header = hello::Reader::new(contiguous);
-    if let (Some(hello::CLIENT_HELLO), Some(length)) = (header.u8(), header.u24())
-        && length.saturating_add(4) > HOLD_HELLO_BYTES
-    {
-        return Some(Err(Dropped::TooLong));
-    }
-    let body = match hello::client_hello(contiguous) {
-        Message::Incomplete => return None,
-        Message::NotAClientHello => return Some(Err(Dropped::NotClientHello)),
-        Message::ClientHello(body) => body,
-    };
-    let Some(ech) = hello::ech(body) else {
-        return Some(Err(Dropped::UnreadableExtensions));
-    };
-    Some(match ech {
-        Ech::Outer(outer) => match policy
-            .ech
-            .as_deref()
-            .and_then(|keys| keys.by_config_id(outer.config_id))
-        {
-            Some(key) if key.opens(body, &outer) => {
-                if replay.admit(&body[outer.enc], from) {
-                    Ok(())
-                } else {
-                    Err(Dropped::Replayed)
-                }
-            }
-            _ => Err(Dropped::EchNotOpened),
-        },
-        Ech::Malformed => Err(Dropped::EchNotOpened),
-        Ech::Absent if policy.require_ech => Err(Dropped::EchRequired),
-        Ech::Absent if policy.names.is_empty() => Ok(()),
-        Ech::Absent => by_name(&policy.names, hello::server_name(body)).map_err(Dropped::from),
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::replay::REPLAY_ENTRIES;
     use super::*;
 
     fn addr(port: u16) -> SocketAddr {

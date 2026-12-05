@@ -31,8 +31,9 @@ pub use crate::hello::{FirstFlight, first_flight};
 #[doc(hidden)]
 pub use super::hold::{
     HOLD_FLIGHT_BYTES, HOLD_FLIGHTS, HOLD_HELLO_BYTES, HOLD_LIFETIME, HOLD_TOTAL_BYTES,
-    REPLAY_ENTRIES,
 };
+#[doc(hidden)]
+pub use super::replay::REPLAY_ENTRIES;
 
 /// The gate's verdict on one datagram, for the fuzz target and the tests.
 ///
