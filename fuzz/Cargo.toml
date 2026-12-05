@@ -132,3 +132,10 @@ path = "fuzz_targets/socks5.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "obfuscation"
+path = "fuzz_targets/obfuscation.rs"
+test = false
+doc = false
+bench = false

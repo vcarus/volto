@@ -68,7 +68,7 @@ env:
   CARGO_FUZZ_VERSION: 0.13.2
   SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
   # The targets whose failing input is kept out of the log and the artifacts.
-  WITHHELD: gate hold tls
+  WITHHELD: gate hold obfuscation tls
   # libFuzzer's memory and time limits for one input, passed to every command
   # that runs a target, so an input the run admitted is judged by the same
   # limits when the corpus is minimised. Two flags, expanded unquoted.
@@ -129,6 +129,7 @@ jobs:
           - gate
           - hold
           - huffman
+          - obfuscation
           - qpack
           - request
           - socks5
@@ -147,8 +148,8 @@ jobs:
           workspaces: |
             .
             fuzz
-          # One entry for the twelve jobs, written by the job that builds both
-          # workspaces. An entry for each job would be twelve copies of the
+          # One entry for the thirteen jobs, written by the job that builds both
+          # workspaces. An entry for each job would be thirteen copies of the
           # same dependencies, and a full Actions cache evicts its oldest
           # entries, the corpus among them, without failing anything.
           shared-key: fuzz
@@ -272,7 +273,7 @@ jobs:
     env:
       # Every file in fuzz/fuzz_targets/, as the matrix of the `fuzz` job
       # lists them. `tests/it_release_assets.rs` holds the three equal.
-      TARGETS: auth authority capsule datagram frame gate hold huffman qpack request socks5 tls
+      TARGETS: auth authority capsule datagram frame gate hold huffman obfuscation qpack request socks5 tls
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
