@@ -2626,6 +2626,16 @@ fn the_unit_allows_the_address_families_name_resolution_needs() {
              allows {families:?}"
         );
     }
+    // And nothing else: each further family is one more kind of socket the
+    // sandbox lets a compromised server open.
+    let mut allowed = families.clone();
+    allowed.sort_unstable();
+    assert_eq!(
+        allowed,
+        ["AF_INET", "AF_INET6", "AF_NETLINK", "AF_UNIX"],
+        "the unit allows an address family that neither volto nor name resolution \
+         needs: {families:?}"
+    );
 }
 
 /// The directives `script/masque.service` sets, one `Key=value` per entry, from
@@ -2647,7 +2657,10 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
     let directives = unit_directives();
 
     // systemd keeps the last assignment of a single-valued key, so each of
-    // these is judged by its last line.
+    // these is judged by its last line. The table is every single-valued
+    // directive of the unit's [Service] section that limits the server or
+    // decides how it is stopped; the sandbox lines are here one by one
+    // because nothing at run time fails when one of them goes.
     for (key, expected) in [
         // Not `notify-reload`: it changes how `systemctl reload` reaches the
         // server, and the server implements none of it (D124).
@@ -2665,6 +2678,22 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         ("User", "volto"),
         ("Group", "volto"),
         ("SystemCallErrorNumber", "EPERM"),
+        ("NoNewPrivileges", "yes"),
+        ("ProtectHome", "yes"),
+        ("PrivateTmp", "yes"),
+        ("PrivateDevices", "yes"),
+        ("ProtectKernelTunables", "yes"),
+        ("ProtectKernelModules", "yes"),
+        ("ProtectKernelLogs", "yes"),
+        ("ProtectControlGroups", "yes"),
+        ("ProtectClock", "yes"),
+        ("ProtectHostname", "yes"),
+        ("RestrictNamespaces", "yes"),
+        ("RestrictRealtime", "yes"),
+        ("RestrictSUIDSGID", "yes"),
+        ("LockPersonality", "yes"),
+        ("MemoryDenyWriteExecute", "yes"),
+        ("SystemCallArchitectures", "native"),
     ] {
         let last = directives
             .iter()
