@@ -1670,7 +1670,7 @@ fn the_fuzz_smoke_job_runs_every_target() {
     );
 
     for needle in [
-        "if: github.event_name == 'pull_request' && needs.changes.outputs.targets != 'true'",
+        "if: github.event_name == 'pull_request' && (needs.changes.outputs.targets != 'true' || needs.changes.outputs.workflow == 'true')",
         "run: cargo fuzz build",
         "cargo fuzz run \"$1\" -- -runs=256 $FUZZ_LIMITS",
         "case \" $WITHHELD \" in",

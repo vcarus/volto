@@ -258,15 +258,15 @@ jobs:
     #
     # A pull request that changes `fuzz/` runs the `fuzz` job instead, which
     # runs every target for a minute, so no target runs twice. One that
-    # changes this file runs both, so a step of either job that no longer
-    # works is seen. Not a required check, for the reason at the top of this
+    # changes this file runs both, whatever else it changes, so a step of
+    # either job that no longer works is seen. Not a required check, for the reason at the top of this
     # file. No seed corpus: each target starts from an empty one, which runs
     # its fixture and its first inputs, and the tests that write the `gate`
     # and `hold` seeds run in ci.yml's `test` job on every pull request. No
     # corpus is restored or saved and no input is uploaded.
     name: fuzz smoke (every target)
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.targets != 'true'
+    if: github.event_name == 'pull_request' && (needs.changes.outputs.targets != 'true' || needs.changes.outputs.workflow == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
