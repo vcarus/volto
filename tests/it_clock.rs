@@ -81,7 +81,17 @@ const READING: (&str, &str) = (
 /// identifier (see [`names`]). `UnixTime::now(` is the call of
 /// `rustls-pki-types`, already a dependency, that reads the wall clock and
 /// returns its own type, which certificate checks take.
-const WALL_CLOCK: [&str; 13] = [
+///
+/// The rest are the forms the entries above would not match. A method called
+/// by its path, `Metadata::modified(&meta)`, has no `.` before its name.
+/// `libc` and `nix` are dependencies: `libc::time(` and `gettimeofday` read the
+/// clock, and `CLOCK_REALTIME` and its two variants are the clock id both
+/// crates spell that way, which the whole-identifier entry `Realtime` does not
+/// match. `UtcDateTime` is the `time` crate's other date type, which is in the
+/// lock file, and `jiff` is a date crate that would arrive with its own.
+/// `TimeProvider`, `DefaultTimeProvider` and its `current_time(` are how rustls
+/// reads the clock for a certificate check without naming `UnixTime`.
+const WALL_CLOCK: [&str; 26] = [
     "SystemTime",
     "UNIX_EPOCH",
     "chrono",
@@ -95,6 +105,19 @@ const WALL_CLOCK: [&str; 13] = [
     "RealtimeCoarse",
     "RealtimeAlarm",
     "UnixTime::now(",
+    "Metadata::modified(",
+    "Metadata::accessed(",
+    "Metadata::created(",
+    "libc::time(",
+    "gettimeofday",
+    "CLOCK_REALTIME",
+    "CLOCK_REALTIME_COARSE",
+    "CLOCK_REALTIME_ALARM",
+    "UtcDateTime",
+    "jiff",
+    "TimeProvider",
+    "DefaultTimeProvider",
+    "current_time(",
 ];
 
 /// Whether `code` names the [`WALL_CLOCK`] entry `entry`.
@@ -275,4 +298,27 @@ fn the_scanner_tells_code_from_the_comment_about_it() {
     // The longer `rustix` names for the same clock are entries of their own.
     assert!(banned("let id = ClockId::RealtimeCoarse;"));
     assert!(banned("let now = clock_gettime_dynamic(id)?;"));
+
+    // The forms the first entries would miss.
+    assert!(banned(
+        "let age = std::fs::Metadata::modified(&meta)?.elapsed();"
+    ));
+    assert!(banned(
+        "let now = unsafe { libc::time(std::ptr::null_mut()) };"
+    ));
+    assert!(banned(
+        "unsafe { libc::gettimeofday(&mut tv, std::ptr::null_mut()) };"
+    ));
+    assert!(banned("let id = libc::CLOCK_REALTIME;"));
+    assert!(banned(
+        "let id = nix::time::ClockId::CLOCK_REALTIME_COARSE;"
+    ));
+    assert!(banned("let now = time::UtcDateTime::now();"));
+    assert!(banned("let now = jiff::Timestamp::now();"));
+    assert!(banned("let now = DefaultTimeProvider.current_time();"));
+    assert!(banned("fn clock(p: &dyn TimeProvider) {}"));
+    assert!(
+        !banned("let id = libc::CLOCK_MONOTONIC;"),
+        "the monotonic clock is the one every deadline is built on"
+    );
 }
