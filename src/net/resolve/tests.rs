@@ -657,3 +657,51 @@ async fn a_name_too_long_for_dns_fails_to_resolve() {
     // empty success.
     assert!(!error.to_string().is_empty());
 }
+
+/// A name the resolver answers with never-allowed addresses only is refused
+/// by the destination policy, with private space open, and is not taken for
+/// a blackhole.
+///
+/// The stand-in answers multicast in both families. What is asserted are the
+/// two questions admission (`tunnel::admit::judge`) asks of the addresses a
+/// lookup returns: the policy leaves none of them to dial, and they are not
+/// the unspecified address of D49, so the request is refused with 403.
+#[tokio::test]
+async fn a_name_resolving_to_a_never_allowed_address_is_refused_by_the_policy() {
+    let stand_in: StandIn = Arc::new(|_host, family| {
+        let v4: std::net::IpAddr = "224.0.0.1".parse().unwrap();
+        let v6: std::net::IpAddr = "ff02::1".parse().unwrap();
+        let answer = match family {
+            Some(Family::Ipv4) => vec![v4],
+            Some(Family::Ipv6) => vec![v6],
+            None => vec![v4, v6],
+        };
+        Box::pin(async move { Ok(answer) })
+    });
+    let resolver =
+        ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection_with(stand_in);
+    let addresses = resolver
+        .lookup("multicast.example", 443)
+        .await
+        .expect("the stand-in answers");
+    assert_eq!(
+        addresses,
+        vec![
+            "224.0.0.1:443".parse::<SocketAddr>().unwrap(),
+            "[ff02::1]:443".parse().unwrap(),
+        ]
+    );
+
+    let security: crate::config::Security =
+        toml::from_str("allow_private_networks = true\n").expect("the security table parses");
+    let policy = crate::policy::Policy::new(&security);
+    assert_eq!(
+        policy.allowed_addresses(&addresses),
+        Vec::<SocketAddr>::new(),
+        "no setting opens a never-allowed address"
+    );
+    assert!(
+        !crate::policy::is_dns_blackhole(&addresses),
+        "a never-allowed address that is not the unspecified one is refused, not blackholed"
+    );
+}
