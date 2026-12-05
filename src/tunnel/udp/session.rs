@@ -19,7 +19,7 @@ use super::path::DatagramPath;
 use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::datagram::{self, MAX_UDP_PAYLOAD};
 use crate::h3api::{self, DatagramReceiver, Reader, Stream, Writer};
-use crate::tunnel::Context;
+use crate::tunnel::{Context, ended};
 
 /// What one UDP session carried, and the `udp session closed` line that
 /// reports it (D127).
@@ -91,13 +91,13 @@ impl Ended {
     /// The token the close line prints.
     fn token(self) -> &'static str {
         match self {
-            Self::Finished => "finished",
+            Self::Finished => ended::FINISHED,
             Self::IdleTimeout => "idle_timeout",
-            Self::ClientAbort => "client_abort",
-            Self::TargetError => "target_error",
+            Self::ClientAbort => ended::CLIENT_ABORT,
+            Self::TargetError => ended::TARGET_ERROR,
             Self::UnansweredBudget => "unanswered_budget",
             Self::Malformed => "malformed",
-            Self::Cut => "cut",
+            Self::Cut => ended::CUT,
         }
     }
 }

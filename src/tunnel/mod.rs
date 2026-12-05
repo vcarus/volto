@@ -57,6 +57,23 @@ pub(crate) use walk::{
 #[cfg(test)]
 pub(crate) use lab::poll_once;
 
+/// The `ended` tokens that the close lines of both tunnel kinds print,
+/// `tcp tunnel closed` and `udp session closed`, spelled once.
+///
+/// A UDP session has endings a TCP tunnel does not (`idle_timeout`,
+/// `unanswered_budget`, `malformed`), and those stay with it.
+pub(crate) mod ended {
+    /// A peer ended the tunnel cleanly.
+    pub(crate) const FINISHED: &str = "finished";
+    /// The target's socket failed.
+    pub(crate) const TARGET_ERROR: &str = "target_error";
+    /// The client abandoned the request stream, or the connection under it
+    /// ended.
+    pub(crate) const CLIENT_ABORT: &str = "client_abort";
+    /// Neither peer ended the tunnel: its task was ended from outside.
+    pub(crate) const CUT: &str = "cut";
+}
+
 /// Runs `work` and returns what it gave with the time it took.
 ///
 /// On tokio's clock, like every budget in this module, so a test on a paused

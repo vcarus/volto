@@ -104,7 +104,7 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use crate::h3api::{self, Reader, Stream, StreamError, Writer};
-use crate::tunnel::Context;
+use crate::tunnel::{Context, ended};
 
 /// Smallest window a read is ever offered on the target → client relay,
 /// counting the frame header room in front of it.
@@ -378,13 +378,13 @@ impl Record<'_> {
     /// nothing about either peer.
     fn ended(&self) -> &'static str {
         if !self.joined {
-            return "cut";
+            return ended::CUT;
         }
         match *self.state.borrow() {
-            State::ClientFinished | State::TargetEof => "finished",
-            State::TornDown(Teardown::TargetError) => "target_error",
-            State::TornDown(Teardown::ClientAbort) => "client_abort",
-            State::Running => "cut",
+            State::ClientFinished | State::TargetEof => ended::FINISHED,
+            State::TornDown(Teardown::TargetError) => ended::TARGET_ERROR,
+            State::TornDown(Teardown::ClientAbort) => ended::CLIENT_ABORT,
+            State::Running => ended::CUT,
         }
     }
 }
