@@ -3,6 +3,7 @@
 //! association as CONNECT-UDP requests, over one QUIC connection to a
 //! `volto` server.
 //!
+//! * `as_client`: the HTTP/3 errors as the client's log tells them.
 //! * [`config`]: the configuration file.
 //! * `socks5`: the SOCKS5 wire format.
 //! * `handshake`: one SOCKS5 connection, up to its command.
@@ -11,6 +12,7 @@
 //! * `tcp`: one tunnel.
 //! * `udp`: one UDP association.
 
+mod as_client;
 pub mod config;
 mod handshake;
 mod link;

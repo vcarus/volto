@@ -25,6 +25,7 @@ use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::time::Instant;
 use tracing::debug;
 
+use super::as_client::AsClient;
 use super::link::Link;
 use super::socks5;
 use crate::h3api::{
@@ -253,8 +254,39 @@ impl fmt::Display for Outcome<'_> {
         match self.0 {
             Ok(()) => f.write_str("closed"),
             Err(Failure::Refused(status)) => write!(f, "refused with {status}"),
-            Err(Failure::Stream(error)) => write!(f, "stream failed: {error}"),
+            Err(Failure::Stream(error)) => write!(f, "stream failed: {}", AsClient(error)),
             Err(Failure::Local(error)) => write!(f, "local socket failed: {error}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::h3api::{ConnectionError, Violation};
+
+    /// The `ended` field of a `tunnel ended` line names the client, not a
+    /// server, as the side that reset the stream or closed the connection.
+    #[test]
+    fn a_local_ending_is_told_as_this_clients() {
+        let reset = Err(Failure::Stream(StreamError::Local(Violation::stream(
+            Code::H3_FRAME_UNEXPECTED,
+            "a frame out of place",
+        ))));
+        assert_eq!(
+            Outcome(&reset).to_string(),
+            "stream failed: stream reset by this client: H3_FRAME_UNEXPECTED: a frame out of place"
+        );
+
+        let closed = Err(Failure::Stream(StreamError::Connection(
+            ConnectionError::Local(Violation::connection(
+                Code::H3_SETTINGS_ERROR,
+                "a setting sent twice",
+            )),
+        )));
+        assert_eq!(
+            Outcome(&closed).to_string(),
+            "stream failed: connection error: closed by this client: H3_SETTINGS_ERROR: a setting sent twice"
+        );
     }
 }

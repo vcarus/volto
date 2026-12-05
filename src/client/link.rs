@@ -27,6 +27,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{error, info};
 
+use super::as_client::AsClient;
 use super::config::Address;
 use super::{surge, udp};
 use crate::h3api::{self, ClientConnection, Code, Fields};
@@ -238,7 +239,8 @@ impl Link {
                 crate::quic::SEND_WINDOW,
                 Arc::default(),
             )
-            .await?;
+            .await
+            .map_err(AsClient)?;
             anyhow::Ok((connection, handshake, route, started.elapsed()))
         })
         .await

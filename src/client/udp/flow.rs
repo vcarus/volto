@@ -15,6 +15,7 @@ use tracing::debug;
 
 use super::FLOW_TIMEOUT;
 use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
+use crate::client::as_client::AsClient;
 use crate::client::link::Link;
 use crate::client::socks5::Address;
 use crate::h3api::{
@@ -190,7 +191,7 @@ pub(super) async fn run(
     } = match request {
         Ok(request) => request,
         Err(error) => {
-            debug!(%target, %error, "a CONNECT-UDP request could not be sent");
+            debug!(%target, error = %AsClient(&error), "a CONNECT-UDP request could not be sent");
             return Outcome::Failed;
         }
     };
