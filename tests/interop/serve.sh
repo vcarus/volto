@@ -155,9 +155,11 @@ wait_until_ready() {
 # suite can see the server side. The filter list lives here so that ./run-local.sh
 # and the CI job apply the same one.
 #
-# Two lines are permitted, and only two: the private-networks notice this
-# configuration asks for, and the 407 the missing-credentials test draws on
-# purpose. Anything else at WARN, and any ERROR at all, is a finding.
+# These lines are permitted, and only these: the private-networks notice this
+# configuration asks for, the 407 the missing-credentials tests draw on
+# purpose, and the lines the aioquic suite's malformed-input tests draw, each
+# listed below with the test that draws it. Anything else at WARN, and any
+# ERROR at all, is a finding.
 #
 # Two findings are not WARN lines. A task the server spawns for a connection or
 # a tunnel ends alone when it panics (`panic = "unwind"` in Cargo.toml), and
@@ -176,6 +178,13 @@ wait_until_ready() {
 # statement in src/bin/volto/main.rs, whose id f9be058r covers every
 # configuration warning there is; keying on it would suppress the rest of
 # them too.
+#
+# The aioquic suite's lines are keyed by log_id as well, each with a field
+# that holds the value its test sends, so the same statement drawn by anything
+# else is still a finding:
+# - wh1im9zt, a UDP payload over 65527 bytes aborting its session in
+#   src/tunnel/udp/session.rs, with the 65528 bytes of
+#   test_a_payload_over_65527_bytes_aborts_its_session.
 check_log() {
     local log="$1" pid="${2:-}"
     [ -s "$log" ] || {
@@ -219,7 +228,8 @@ check_log() {
     local unexpected
     unexpected="$(printf '%s\n' "$plain" | grep -E ' (WARN|ERROR) ' \
         | grep -v "allow_private_networks is on" \
-        | grep -vE 'log_id="3gmzhaq7".*reason="no credentials"' || true)"
+        | grep -vE 'log_id="3gmzhaq7".*reason="no credentials"' \
+        | grep -vE 'log_id="wh1im9zt".* length=65528( |$)' || true)"
     if [ -n "$unexpected" ]; then
         echo "unexpected WARN/ERROR in $log:" >&2
         echo "$unexpected" >&2

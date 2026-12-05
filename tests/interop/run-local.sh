@@ -37,10 +37,11 @@
 # modules), python3, openssl, and for the curl build a C compiler, make, perl,
 # cmake and git. Exits non-zero on the
 # first failing suite, and finishes by handing the server log to
-# `./serve.sh check`, which holds it to the two permitted warnings the ops
-# runbook allows (the private-networks notice from this config, and the 407 the
-# missing-credentials tests draw on purpose). That check is in the fixture
-# rather than here so the CI job runs the same one.
+# `./serve.sh check`, which holds it to the warnings that file lists as
+# permitted (the private-networks notice from this config, the 407 the
+# missing-credentials tests draw on purpose, and the lines the aioquic suite's
+# malformed-input tests draw). That check is in the fixture rather than here so
+# the CI job runs the same one.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

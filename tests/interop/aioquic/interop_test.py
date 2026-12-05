@@ -703,6 +703,30 @@ async def test_datagram_capsule_without_a_context_id_is_a_malformed_message():
         transport.close()
 
 
+async def test_a_payload_over_65527_bytes_aborts_its_session():
+    """RFC 9298 §5: "An endpoint that receives an HTTP Datagram using Context
+    ID zero whose UDP Proxying Payload field is longer than 65527 MUST abort
+    the corresponding stream." A DATAGRAM capsule with Context ID 0 and 65528
+    payload bytes resets its stream with H3_DATAGRAM_ERROR, and a new session
+    on the same connection carries datagrams."""
+    transport, host, port = await start_tagged_udp_echo(0xCD)
+    try:
+        async with proxy_connection() as client:
+            stream_id = await client.connect_udp(host, port)
+
+            # RFC 9297 §3.5: type 0x00, length, then Context ID 0 and the
+            # payload, one byte past the limit.
+            value = encode_uint_var(0) + b"\x00" * 65528
+            client.send_stream(stream_id, encode_uint_var(0) + encode_uint_var(len(value)) + value)
+            code = await client.reset_code(stream_id)
+            assert code == ErrorCode.H3_DATAGRAM_ERROR, f"reset with {code:#x}"
+
+            stream_id = await client.connect_udp(host, port)
+            await udp_round_trip(client, stream_id, 0xCD, b"after-the-abort")
+    finally:
+        transport.close()
+
+
 async def test_a_percent_sign_without_two_hex_digits_is_refused_on_its_stream():
     """RFC 3986 §2.1 writes a percent-encoded octet as "%" HEXDIG HEXDIG. A
     request whose path holds a "%" without two hex digits after it is
@@ -880,6 +904,7 @@ TESTS = [
     test_missing_credentials_are_challenged,
     test_denied_target_is_refused_with_proxy_status,
     test_datagram_capsule_without_a_context_id_is_a_malformed_message,
+    test_a_payload_over_65527_bytes_aborts_its_session,
     test_a_percent_sign_without_two_hex_digits_is_refused_on_its_stream,
     test_a_blackholed_target_is_accepted_then_closed,
     test_denied_tcp_target_is_refused_with_proxy_status,
