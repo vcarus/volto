@@ -133,9 +133,12 @@ fn wide(bytes: usize) -> u64 {
 
 /// Validates `[limits]`.
 ///
-/// Every key is a [`Bound`] except `keep_alive_interval`, which is judged
-/// against `max_idle_timeout` by [`validate_keep_alive`]. The keys are checked
-/// in the order listed, the keep-alive after the idle timeout it depends on.
+/// Every numeric key is a [`Bound`] except two. `max_connections` has no
+/// range, since `0` removes the cap and every other value is a count.
+/// `keep_alive_interval` is judged against `max_idle_timeout` by
+/// [`validate_keep_alive`]. The enum and boolean keys are not checked here,
+/// because parsing admits only their valid values. The keys are checked in the
+/// order listed, the keep-alive after the idle timeout it depends on.
 fn validate_limits(limits: &Limits) -> Result<()> {
     let timers_and_counts = [
         Bound {

@@ -326,11 +326,13 @@ const fn v6(leading: &[u16], len: u32, name: &'static str, source: &'static str)
 /// come first so that a reader meets the reason for an address before the
 /// `::/8` row that covers it as well.
 const PRIVATE_PREFIXES: &[Prefix] = &[
-    // 0.0.0.0/8, "this host on this network" (RFC 6890 Table 1, from RFC 1122).
-    // Only the all-zero address at the bottom of the block is
-    // `is_never_allowed`, and that check runs first; the rest of it is a source
-    // address a host uses before it has one, never a destination.
-    v4([0, 0, 0, 0], 8, "This host on this network", "RFC 1122"),
+    // 0.0.0.0/8, "This network" in the IANA registry (RFC 791). RFC 6890
+    // Table 1 named the block "This host on this network", the name the
+    // registry now gives 0.0.0.0/32 alone. Only the all-zero address at the
+    // bottom of the block is `is_never_allowed`, and that check runs first; the
+    // rest of it is a source address a host uses before it has one, never a
+    // destination.
+    v4([0, 0, 0, 0], 8, "This network", "RFC 791"),
     // Loopback. `::1` also lies inside the `::/96` and `::/8` rows below.
     v4([127, 0, 0, 0], 8, "Loopback", "RFC 1122"),
     v6(

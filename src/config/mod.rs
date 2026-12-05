@@ -547,7 +547,9 @@ pub struct Limits {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Security {
-    /// Allow tunnels to loopback, RFC 1918, link-local and ULA addresses.
+    /// Allow tunnels to every range of the policy's private table: loopback,
+    /// RFC 1918, link-local, ULA and the other special-purpose ranges that
+    /// `docs/configuration.md` lists as refused by default.
     ///
     /// Off by default: the proxy's own source address often carries privileges a
     /// remote client must not borrow.

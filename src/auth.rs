@@ -290,10 +290,14 @@ pub fn credential_values(fields: &Fields) -> usize {
 /// Strips the `Basic` scheme, returning the base64 token.
 ///
 /// RFC 9110 §11.1 makes the scheme name case-insensitive.
+///
+/// A value with no space in it is a scheme with no token or a token with no
+/// scheme. The field codec trims the whitespace around a value, so `Basic `
+/// arrives as `Basic` and is the first of the two.
 fn basic_token(value: &str) -> Result<&str, Denied> {
-    let (scheme, token) = value
-        .split_once(' ')
-        .ok_or(Denied::Malformed("credentials have no auth scheme"))?;
+    let (scheme, token) = value.split_once(' ').ok_or(Denied::Malformed(
+        "credentials are not an auth scheme followed by a token",
+    ))?;
 
     if !scheme.eq_ignore_ascii_case("basic") {
         return Err(Denied::Malformed("auth scheme is not Basic"));

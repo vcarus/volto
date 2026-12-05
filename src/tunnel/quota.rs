@@ -433,9 +433,9 @@ pub struct AuthFailures {
     /// A success as that user clears its counter and nothing else. Keyed by a
     /// name that compared equal to a configured one, so the key's length comes
     /// from the configuration file rather than from the peer. A user-id too
-    /// long to log is truncated by [`crate::auth::Denied::username`] and
-    /// therefore matches nothing here, so its guesses land in `unconfigured`
-    /// below.
+    /// long to log is cut by [`crate::logfmt::bounded_bytes`] where
+    /// `Authenticator::check` builds the refusal, and therefore matches nothing
+    /// here, so its guesses land in `unconfigured` below.
     configured: std::collections::HashMap<String, u32>,
     /// Failures naming a user-id nobody has.
     ///

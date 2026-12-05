@@ -244,8 +244,10 @@ fn reloadable(
     (log_filter, subscriber, buffer)
 }
 
-/// Whether this binary's INFO and WARN lines are enabled, asked at the
-/// binary's own target, the one `LogFilter::apply` writes from.
+/// Whether INFO and WARN lines are enabled at the `volto` target.
+/// `LogFilter::apply` writes from `volto::subscriber`, a module under that
+/// target, and with the bare levels these tests use the answer is the same
+/// for both.
 #[cfg(unix)]
 fn own_levels() -> (bool, bool) {
     (

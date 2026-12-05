@@ -159,9 +159,10 @@ impl Config {
 
         if self.security.allow_private_networks {
             warnings.push(
-                "security.allow_private_networks is on: clients can reach loopback, RFC 1918 and \
-                 link-local addresses through this proxy, including services that trust \
-                 127.0.0.1"
+                "security.allow_private_networks is on: clients can reach loopback, RFC 1918, \
+                 link-local, unique local and the other special-purpose ranges that are refused \
+                 by default (docs/configuration.md lists them) through this proxy, including \
+                 services that trust 127.0.0.1"
                     .to_owned(),
             );
         }

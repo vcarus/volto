@@ -565,7 +565,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
 /// kernel at bind time and reported as a startup warning if it was capped.
 /// The one range check, the 32-bit ceiling of the socket API, is tested by
 /// `every_range_accepts_its_ends_and_refuses_one_past_each` in
-/// `validate.rs`.
+/// `validate/tests.rs`.
 #[test]
 fn socket_buffer_sizes_parse_and_zero_is_accepted() {
     let cfg = parse("[limits]\nsocket_recv_buffer = 4194304\nsocket_send_buffer = 1048576");
