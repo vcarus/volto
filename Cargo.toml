@@ -335,8 +335,8 @@ rcgen = { version = "0.14", default-features = false, features = [
 # timers, and the on-wire deadlines stay pinned by the real-time integration
 # tests that already cover them (`it_hostile`, `it_handshake`, `it_tcp`).
 tokio = { version = "1.50", features = ["test-util"] }
-# `getrusage` in `tests/it_bench.rs`, the one raw libc call in the tree: rustix
-# does not wrap it.
+# `getrusage` and `getloadavg` in `tests/bench/measure.rs`, the two raw libc
+# calls in the tree: rustix wraps neither.
 libc = "0.2"
 # Property tests over the parsers that read untrusted bytes, and the stable
 # half of a two-part arrangement: `cargo fuzz` needs a nightly toolchain, and
