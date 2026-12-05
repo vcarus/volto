@@ -216,8 +216,8 @@ fn dump(request: &Request) -> String {
 /// A non-UTF-8 value cannot be split into scheme and secret, so all of it goes.
 #[test]
 fn a_non_utf8_value_is_redacted_whole() {
-    let value = FieldValue::parse(&[0x42, 0x61, 0x73, 0x69, 0x63, 0x20, 0xff, 0xfe])
-        .expect("field value");
+    let value =
+        FieldValue::parse(&[0x42, 0x61, 0x73, 0x69, 0x63, 0x20, 0xff, 0xfe]).expect("field value");
     assert_eq!(redact_credentials(&value), "<redacted 8 bytes>");
 }
 

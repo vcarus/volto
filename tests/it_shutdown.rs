@@ -709,7 +709,11 @@ async fn the_drain_lines_carry_the_remote() {
             &[" INFO ", "every tunnel finished after GOAWAY", &needle],
         )
         .await;
-    assert_eq!(common::field_text(&finished, "remote"), remote, "{finished}");
+    assert_eq!(
+        common::field_text(&finished, "remote"),
+        remote,
+        "{finished}"
+    );
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
