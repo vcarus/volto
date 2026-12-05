@@ -90,6 +90,7 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
         flows: JoinSet::new(),
         link,
         replies,
+        reply: Vec::new(),
         record: Record::default(),
     };
     association.serve(&mut local, returned).await;
@@ -129,6 +130,9 @@ struct Association {
     link: Arc<Link>,
     /// Cloned into every flow, for its replies.
     replies: mpsc::Sender<Reply>,
+    /// The datagram [`Association::give`] writes, kept so that its
+    /// allocation serves every reply.
+    reply: Vec<u8>,
     record: Record,
 }
 
@@ -299,10 +303,10 @@ impl Association {
             return;
         };
         self.table.used(&reply.target, Instant::now());
-        let mut datagram = Vec::with_capacity(32 + reply.payload.len());
-        socks5::put_udp_header(&mut datagram, &reply.target);
-        datagram.extend_from_slice(&reply.payload);
-        match self.socket.send_to(&datagram, client).await {
+        self.reply.clear();
+        socks5::put_udp_header(&mut self.reply, &reply.target);
+        self.reply.extend_from_slice(&reply.payload);
+        match self.socket.send_to(&self.reply, client).await {
             Ok(_) => self.record.received.add(&reply.payload),
             Err(_) => self.record.dropped.unsent += 1,
         }
