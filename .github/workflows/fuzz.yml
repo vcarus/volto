@@ -3,8 +3,8 @@ name: Fuzz
 # ci.yml's `fuzz` job only type-checks the targets in `fuzz/`. This workflow
 # runs them: every target each day, for ten minutes, on the corpus the earlier
 # runs left. The targets cover every parser that reads bytes a peer chose
-# (fuzz/README.md lists them), and two of them, `tls` and `hold`, cover code
-# that runs before authentication and calls into C.
+# (fuzz/README.md lists them), and three of them, `tls`, `hold` and
+# `obfuscation`, cover code that runs before authentication and calls into C.
 #
 # Not a required check and not in release.yml's gate. A finding fails the
 # scheduled run. GitHub sends the notice of a failed scheduled run to the user
