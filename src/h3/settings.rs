@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use bytes::BytesMut;
 
-use crate::varint::{peek_varint, put_varint};
+use crate::varint::{peek_two, put_varint};
 
 use super::MAX_FIELD_SECTION_SIZE;
 use super::connection::Role;
@@ -85,9 +85,7 @@ pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings,
     let mut seen = HashSet::new();
 
     while !payload.is_empty() {
-        let (identifier, used) = peek_varint(payload).ok_or_else(truncated_settings)?;
-        payload = &payload[used..];
-        let (value, used) = peek_varint(payload).ok_or_else(truncated_settings)?;
+        let (identifier, value, used) = peek_two(payload).ok_or_else(truncated_settings)?;
         payload = &payload[used..];
 
         if RESERVED_HTTP2_SETTINGS.contains(&identifier) {
@@ -283,9 +281,7 @@ mod tests {
         let mut found = std::collections::HashMap::new();
 
         while !rest.is_empty() {
-            let (identifier, used) = peek_varint(rest).expect("identifier");
-            rest = &rest[used..];
-            let (value, used) = peek_varint(rest).expect("value");
+            let (identifier, value, used) = peek_two(rest).expect("a whole pair");
             rest = &rest[used..];
             assert!(found.insert(identifier, value).is_none(), "duplicate");
         }

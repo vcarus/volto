@@ -90,7 +90,10 @@ impl TypeLength {
 }
 
 /// Two varints off the front of `bytes`, and the number of bytes they took.
-fn peek_two(bytes: &[u8]) -> Option<(u64, u64, usize)> {
+///
+/// `None` if either is incomplete. A frame header and a SETTINGS pair
+/// (`h3::settings`) are both read with it.
+pub(crate) fn peek_two(bytes: &[u8]) -> Option<(u64, u64, usize)> {
     let (first, first_len) = peek_varint(bytes)?;
     let (second, second_len) = peek_varint(&bytes[first_len..])?;
     Some((first, second, first_len + second_len))
