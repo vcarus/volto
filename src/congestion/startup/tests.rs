@@ -13,18 +13,18 @@ fn a_new_connection_uses_the_startup_gain_until_three_samples_have_not_grown_by_
     let mut t = Instant::now();
     end_acks(&mut c, t, false);
     t = interval(&mut c, t, 1_000_000, false);
-    assert_eq!(c.cap(), Some(FLOOR), "2.885 x 60 kB is below the floor");
+    assert_eq!(c.cap, Some(FLOOR), "2.885 x 60 kB is below the floor");
     for rate in [10_000_000, 20_000_000, 40_000_000] {
         t = interval(&mut c, t, rate, false);
     }
-    assert_eq!(c.cap(), Some(6_924_000), "2.885 x 40 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(6_924_000), "2.885 x 40 MB/s x 60 ms");
 
     // Two samples below 1.25 x 40 MB/s, then one exactly at it.
     t = interval(&mut c, t, 49_000_000, false);
     t = interval(&mut c, t, 49_000_000, false);
     t = interval(&mut c, t, 50_000_000, false);
     assert!(!c.startup.ended, "a rise of exactly a quarter is growth");
-    assert_eq!(c.cap(), Some(8_655_000), "2.885 x 50 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(8_655_000), "2.885 x 50 MB/s x 60 ms");
 
     t = interval(&mut c, t, 62_000_000, false);
     t = interval(&mut c, t, 62_000_000, false);
@@ -37,11 +37,11 @@ fn a_new_connection_uses_the_startup_gain_until_three_samples_have_not_grown_by_
     );
     t = interval(&mut c, t, 62_000_000, false);
     assert!(c.startup.ended, "the third sample below 62.5 MB/s");
-    assert_eq!(c.cap(), Some(4_650_000), "1.25 x 62 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(4_650_000), "1.25 x 62 MB/s x 60 ms");
 
     interval(&mut c, t, 200_000_000, false);
     assert_eq!(
-        c.cap(),
+        c.cap,
         Some(15_000_000),
         "growth does not bring the startup back"
     );
@@ -70,7 +70,7 @@ fn a_congestion_event_without_growth_ends_the_startup_even_when_app_limited() {
     c.on_congestion_event(t, t - MIN_RTT, false, 0);
     interval(&mut c, t, 20_000_000, true);
     assert!(c.startup.ended);
-    assert_eq!(c.cap(), Some(1_500_000), "1.25 x 20 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(1_500_000), "1.25 x 20 MB/s x 60 ms");
 }
 /// Runs one sample interval like [`interval`] that also loses a quarter
 /// of the bytes it acknowledges, a fifth of all its bytes.
@@ -189,14 +189,14 @@ fn the_startup_gain_returns_after_three_rises_from_below_half_the_peak() {
     t = interval(&mut c, t, 2_400_000, false);
     assert!(c.startup.ended, "two rises");
     assert_eq!(
-        c.cap(),
+        c.cap,
         Some(240_000),
         "1.25 x 2.4 MB/s x 60 ms is below the floor"
     );
 
     t = interval(&mut c, t, 4_000_000, false);
     assert!(!c.startup.ended, "the third rise");
-    assert_eq!(c.cap(), Some(692_400), "2.885 x 4 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(692_400), "2.885 x 4 MB/s x 60 ms");
 
     // It ends by the rules of the first startup: three samples in a row
     // without a rise of a quarter since the estimate last grew.
@@ -207,7 +207,7 @@ fn the_startup_gain_returns_after_three_rises_from_below_half_the_peak() {
     assert!(!c.startup.ended, "10 MB/s grew, 12 MB/s twice did not");
     t = interval(&mut c, t, 12_000_000, false);
     assert!(c.startup.ended);
-    assert_eq!(c.cap(), Some(900_000), "1.25 x 12 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(900_000), "1.25 x 12 MB/s x 60 ms");
 
     // And it can return again after the next fall.
     for _ in 0..SAMPLES {

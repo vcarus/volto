@@ -43,7 +43,7 @@ use super::{Bbr, rate};
 /// How many sample intervals after a first reading of 5 percent or more the
 /// probe that confirms it is due: the estimate's window, so that the reading
 /// acts for about as long as the estimate holds a sample. Our own value (D117).
-pub(super) const CONFIRM_INTERVALS: usize = rate::SAMPLES;
+const CONFIRM_INTERVALS: usize = rate::SAMPLES;
 
 impl Bbr {
     /// Makes the first probe due at once when this interval ended the

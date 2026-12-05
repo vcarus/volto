@@ -267,7 +267,7 @@ mod tests {
         end_acks(&mut c, t0 + SRTT, false);
 
         assert_eq!(c.rate.max(), Some(15_000_000), "1.5 MB over 100 ms");
-        assert_eq!(c.cap(), Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
+        assert_eq!(c.cap, Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
     }
     #[test]
     fn an_app_limited_round_can_raise_the_estimate_but_not_lower_it() {
@@ -353,7 +353,7 @@ mod tests {
 
         interval(&mut c, t, 10_000_000, false);
         assert_eq!(c.rate.max(), Some(10_000_000));
-        assert_eq!(c.cap(), Some(750_000), "1.25 x 10 MB/s x 60 ms");
+        assert_eq!(c.cap, Some(750_000), "1.25 x 10 MB/s x 60 ms");
     }
     #[test]
     fn a_sample_expires_ten_intervals_later_even_when_they_stored_nothing() {
@@ -395,6 +395,6 @@ mod tests {
             Some(30_000_000),
             "a zero sample ten intervals later keeps the estimate"
         );
-        assert!(c.cap().is_some(), "the cap stays while the estimate holds");
+        assert!(c.cap.is_some(), "the cap stays while the estimate holds");
     }
 }

@@ -327,31 +327,31 @@ fn the_steady_window_covers_the_base_loss_and_the_probe_and_the_startup_do_not()
     c.base.push(200_000);
     c.refresh();
     assert_eq!(
-        c.cap(),
+        c.cap,
         Some(1_476_562),
         "1.125 MB x (1 + 0.25 x 0.2) / (1 - 0.2)"
     );
     c.base.push(500_000);
     c.refresh();
-    assert_eq!(c.cap(), Some(1_476_562), "the lowest of the readings");
+    assert_eq!(c.cap, Some(1_476_562), "the lowest of the readings");
 
     let mut c = estimated(t0);
     c.base.push(400_000);
     c.refresh();
     assert_eq!(
-        c.cap(),
+        c.cap,
         Some(2_062_500),
         "1.125 MB x (1 + 0.25 x 0.4) / (1 - 0.4), the bound"
     );
 
     ack(&mut c, t0 + ms(10_001), ms(120), 0, false);
-    assert_eq!(c.cap(), Some(450_000), "the probe window is half the BDP");
+    assert_eq!(c.cap, Some(450_000), "the probe window is half the BDP");
 
     let mut c = estimated(t0);
     c.startup.ended = false;
     c.base.push(200_000);
     c.refresh();
-    assert_eq!(c.cap(), Some(2_596_500), "2.885 x 15 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(2_596_500), "2.885 x 15 MB/s x 60 ms");
 }
 #[test]
 fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
@@ -377,11 +377,11 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     c.on_congestion_event(t1 + ms(300), t1 + ms(150), false, 25_000);
     end_acks(&mut c, t1 + ms(399), false);
     assert_eq!(c.base.ppm(), 0, "the reading is still open");
-    let cap = c.cap().expect("a cap");
+    let cap = c.cap.expect("a cap");
 
     end_acks(&mut c, t1 + ms(400), false);
     assert_eq!(c.base.ppm(), 200_000, "100 kB lost of 500 kB");
-    assert_eq!(c.cap(), Some(cap * 21 / 16), "(1 + 0.25 x 0.2) / (1 - 0.2)");
+    assert_eq!(c.cap, Some(cap * 21 / 16), "(1 + 0.25 x 0.2) / (1 - 0.2)");
 }
 #[test]
 fn the_time_threshold_the_window_covers_is_quinns() {

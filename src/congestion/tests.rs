@@ -53,7 +53,7 @@ fn the_window_is_the_cap_and_the_cap_never_goes_below_the_initial_window() {
         ack(&mut c, t0 + after, MIN_RTT, bytes, false);
         end_acks(&mut c, t0 + after, false);
 
-        assert_eq!(c.cap(), cap, "{case}");
+        assert_eq!(c.cap, cap, "{case}");
         assert_eq!(c.window(), window, "{case}");
         let metrics = c.metrics();
         assert_eq!(metrics.congestion_window, window, "{case}");
@@ -76,14 +76,14 @@ fn before_the_first_sample_the_window_is_the_initial_window() {
         ack(&mut c, at, MIN_RTT, 200_000, false);
         c.on_congestion_event(at, at - MIN_RTT, false, 1200);
         c.on_end_acks(at, 500_000, false, None);
-        assert_eq!(c.cap(), None, "no interval has closed at {n}0 ms");
+        assert_eq!(c.cap, None, "no interval has closed at {n}0 ms");
         assert_eq!(c.window(), FLOOR, "at {n}0 ms");
     }
     assert_eq!(c.min_rtt.map(|(min, _)| min), Some(MIN_RTT));
 
     ack(&mut c, t0 + SRTT, MIN_RTT, 200_000, false);
     end_acks(&mut c, t0 + SRTT, false);
-    assert_eq!(c.cap(), Some(3_462_000), "2.885 x 20 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(3_462_000), "2.885 x 20 MB/s x 60 ms");
     assert_eq!(
         c.window(),
         2_240_000,
@@ -99,7 +99,7 @@ fn the_slow_start_limit_moves_with_each_batch_and_ends_with_the_first_startup() 
     c.rate.samples = [BANDWIDTH; SAMPLES];
     ack(&mut c, t0, MIN_RTT, 0, false);
     end_acks(&mut c, t0, false);
-    assert_eq!(c.cap(), Some(2_596_500), "2.885 x 15 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(2_596_500), "2.885 x 15 MB/s x 60 ms");
     assert_eq!(c.window(), FLOOR, "nothing acknowledged yet");
 
     // A batch that closes no sample interval still moves the limit.
@@ -112,12 +112,12 @@ fn the_slow_start_limit_moves_with_each_batch_and_ends_with_the_first_startup() 
         t = interval(&mut c, t, BANDWIDTH, false);
     }
     assert_eq!(c.slow_start, None);
-    assert_eq!(Some(c.window()), c.cap(), "the cap alone after the startup");
+    assert_eq!(Some(c.window()), c.cap, "the cap alone after the startup");
 
     // The startup gain comes back; the limit does not.
     c.startup = Startup::default();
     c.refresh();
-    assert_eq!(c.cap(), Some(2_596_500));
+    assert_eq!(c.cap, Some(2_596_500));
     assert_eq!(c.window(), 2_596_500);
 }
 #[test]
@@ -127,7 +127,7 @@ fn a_cap_too_large_for_u64_saturates_instead_of_wrapping() {
     c.min_rtt = Some((Duration::from_secs(1), Instant::now()));
     c.refresh();
 
-    assert_eq!(c.cap(), Some(u64::MAX));
+    assert_eq!(c.cap, Some(u64::MAX));
     assert_eq!(c.window(), u64::MAX);
 }
 // The stored cap and window are refreshed at each change of an input. Each

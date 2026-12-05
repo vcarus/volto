@@ -657,13 +657,13 @@ fn the_stored_window_follows_the_steady_gain() {
     for _ in 0..15 {
         c.on_congestion_event(t, t - MIN_RTT, false, 125_000);
         t = interval(&mut c, t, BANDWIDTH, false);
-        assert_eq!(c.cap(), Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
+        assert_eq!(c.cap, Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
     }
     c.on_congestion_event(t, t - MIN_RTT, false, 125_000);
     interval(&mut c, t, BANDWIDTH, false);
     // 125 kB lost for 1.5 MB acknowledged is 7.6923 percent.
     assert_eq!(c.gain.permille, 1153, "1250 x 0.923077");
-    assert_eq!(c.cap(), Some(1_037_700), "1.153 x 15 MB/s x 60 ms");
+    assert_eq!(c.cap, Some(1_037_700), "1.153 x 15 MB/s x 60 ms");
 }
 #[test]
 fn the_gain_starts_again_when_the_startup_gain_returns() {

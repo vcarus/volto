@@ -81,7 +81,7 @@ const MIN_RTT_CONFIRMATIONS: usize = 3;
 /// The lowest RTT samples of up to [`MIN_RTT_CONFIRMATIONS`] arrival times.
 /// One `now` counts once; the module documentation says why.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct LowSamples(pub(super) [Option<(Instant, Duration)>; MIN_RTT_CONFIRMATIONS]);
+pub(super) struct LowSamples([Option<(Instant, Duration)>; MIN_RTT_CONFIRMATIONS]);
 
 impl LowSamples {
     /// Takes a sample that arrived at `now`. Entries older than `lifetime` are
@@ -221,18 +221,18 @@ mod tests {
         let t0 = Instant::now();
         let mut c = estimated(t0);
         ack(&mut c, t0 + ms(1_000), ms(70), 0, false);
-        assert_eq!(c.cap(), Some(1_125_000), "a higher sample leaves it");
+        assert_eq!(c.cap, Some(1_125_000), "a higher sample leaves it");
         ack(&mut c, t0 + ms(4_998), ms(55), 0, false);
         ack(&mut c, t0 + ms(4_999), ms(55), 0, false);
-        assert_eq!(c.cap(), Some(1_125_000), "two lower arrivals leave it");
+        assert_eq!(c.cap, Some(1_125_000), "two lower arrivals leave it");
         ack(&mut c, t0 + ms(5_000), ms(55), 0, false);
-        assert_eq!(c.cap(), Some(1_031_250), "the third replaces it");
+        assert_eq!(c.cap, Some(1_031_250), "the third replaces it");
         ack(&mut c, t0 + ms(9_000), ms(55), 0, false);
 
         // The equal sample at 9 s renewed it, so 10 s after that it still holds.
         ack(&mut c, t0 + ms(19_000), ms(70), 0, false);
         assert!(c.probe.is_none());
-        assert_eq!(c.cap(), Some(1_031_250));
+        assert_eq!(c.cap, Some(1_031_250));
 
         ack(&mut c, t0 + ms(19_001), ms(70), 0, false);
         assert!(
@@ -277,7 +277,7 @@ mod tests {
         let mut c = estimated(t0);
         ack(&mut c, t0 + ms(11_000), ms(90), 0, true);
         assert!(c.probe.is_none());
-        assert_eq!(c.cap(), Some(1_125_000));
+        assert_eq!(c.cap, Some(1_125_000));
 
         ack(&mut c, t0 + ms(12_000), ms(90), 0, false);
         assert!(c.probe.is_some());
@@ -288,7 +288,7 @@ mod tests {
         let mut c = estimated(t0);
         ack(&mut c, t0 + ms(10_001), ms(120), 0, false);
 
-        assert_eq!(c.cap(), Some(450_000), "15 MB/s x 60 ms / 2");
+        assert_eq!(c.cap, Some(450_000), "15 MB/s x 60 ms / 2");
 
         c.rate.samples = [10_000; SAMPLES];
         c.refresh();
@@ -311,10 +311,10 @@ mod tests {
         let drained = t1 + ms(5_001);
         c.on_end_acks(drained, 450_000, false, None);
         c.on_end_acks(drained + ms(199), 0, false, None);
-        assert_eq!(c.cap(), Some(450_000), "200 ms, since SRTT is 100 ms");
+        assert_eq!(c.cap, Some(450_000), "200 ms, since SRTT is 100 ms");
         c.on_end_acks(drained + ms(200), 0, false, None);
         assert!(c.probe.is_none());
-        assert_eq!(c.cap(), Some(2_250_000), "1.25 x 15 MB/s x 120 ms");
+        assert_eq!(c.cap, Some(2_250_000), "1.25 x 15 MB/s x 120 ms");
 
         // With a smoothed RTT of 300 ms the probe lasts 300 ms.
         let mut c = estimated(t0);
@@ -337,7 +337,7 @@ mod tests {
         end_acks(&mut c, t1 + ms(20), false);
         ack(&mut c, t1 + ms(100), ms(152), 0, false);
         assert_eq!(
-            c.cap(),
+            c.cap,
             Some(450_000),
             "the probe window uses the old minimum"
         );
@@ -349,7 +349,7 @@ mod tests {
             Some((ms(155), t1 + ms(220))),
             "of 160, 150, 155 and 152"
         );
-        assert_eq!(c.cap(), Some(2_906_250), "1.25 x 15 MB/s x 155 ms");
+        assert_eq!(c.cap, Some(2_906_250), "1.25 x 15 MB/s x 155 ms");
     }
     #[test]
     fn a_probe_with_under_three_arrivals_takes_its_lowest_sample() {
@@ -374,7 +374,7 @@ mod tests {
             ack(&mut c, held, ms(rtt), 0, false);
         }
         assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
-        assert_eq!(c.cap(), Some(1_125_000));
+        assert_eq!(c.cap, Some(1_125_000));
         // A second held-up poll within the second does not confirm it either.
         ack(&mut c, held + ms(500), ms(37), 0, false);
         assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
@@ -401,7 +401,7 @@ mod tests {
             Some((ms(50), t1 + ms(9))),
             "of 38, 50 and 45, each the lowest of its arrival"
         );
-        assert_eq!(c.cap(), Some(937_500), "1.25 x 15 MB/s x 50 ms");
+        assert_eq!(c.cap, Some(937_500), "1.25 x 15 MB/s x 50 ms");
         assert_eq!(c.low, LowSamples::default(), "the next one starts again");
 
         // An arrival more than a second old no longer counts.

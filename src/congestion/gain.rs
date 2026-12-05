@@ -105,7 +105,7 @@ const WINDOW_MAX_INTERVALS: u8 = 32;
 /// How many sample intervals after a change of gain or a probe are left out of
 /// the loss windows. The packets acknowledged and lost in them were sent
 /// before it.
-pub(super) const SETTLE_INTERVALS: u8 = 2;
+const SETTLE_INTERVALS: u8 = 2;
 
 /// How many sample intervals are left out of the loss windows at the end of a
 /// startup: the interval that ends it and the seven after it. The startup ends
@@ -160,17 +160,17 @@ pub(super) struct Gain {
     pub(super) permille: u64,
     /// The lowest gain a trial may set. Raised when the guard gives up a gain,
     /// and lowered again a step at a time.
-    pub(super) floor: u64,
+    floor: u64,
     /// Bytes acknowledged in the current loss window.
     acked: u64,
     /// Bytes lost in the current loss window.
     lost: u64,
     /// Sample intervals in the current loss window.
-    pub(super) intervals: u8,
+    intervals: u8,
     /// How many of them were app-limited.
     limited: u8,
     /// Sample intervals still to leave out.
-    pub(super) settle: u8,
+    settle: u8,
     /// The trial in progress, if any.
     trial: Option<Trial>,
     /// The highest bandwidth estimate at the end of a loss window since the
@@ -190,7 +190,7 @@ pub(super) struct Gain {
     /// trial, in parts per million, newest last.
     recent: [u64; TRIAL_WINDOWS],
     /// How many of them there are.
-    pub(super) recent_len: usize,
+    recent_len: usize,
 }
 
 /// A gain on trial.
@@ -481,7 +481,7 @@ const ESTIMATE: u64 = 18_000_000;
 
 /// A gain as a connection has it once its first intervals have settled.
 #[cfg(test)]
-pub(super) fn settled() -> Gain {
+fn settled() -> Gain {
     Gain {
         settle: 0,
         ..Gain::default()
@@ -490,7 +490,7 @@ pub(super) fn settled() -> Gain {
 
 /// A settled gain that has been lowered to `permille` and kept.
 #[cfg(test)]
-pub(super) fn lowered(permille: u64) -> Gain {
+fn lowered(permille: u64) -> Gain {
     Gain {
         permille,
         reference: ESTIMATE,

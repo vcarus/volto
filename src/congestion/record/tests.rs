@@ -83,7 +83,7 @@ fn the_record_counts_the_time_the_window_held_the_sender_and_the_part_at_the_flo
         floor_counts(&c),
         (SRTT, Duration::ZERO, Duration::ZERO, 2_000_000)
     );
-    assert_eq!(c.cap(), Some(FLOOR));
+    assert_eq!(c.cap, Some(FLOOR));
 
     // At the floor, and nothing lost.
     t = interval(&mut c, t, 2_000_000, false);
@@ -115,13 +115,13 @@ fn the_interval_a_probes_entry_closes_is_counted_with_the_cap_before_the_probe()
     c.rate.samples = [5_000_000; SAMPLES];
     ack(&mut c, t0, MIN_RTT, 0, false);
     end_acks(&mut c, t0, false);
-    assert_eq!(c.cap(), Some(375_000));
+    assert_eq!(c.cap, Some(375_000));
     let before = c.record();
 
     let t1 = t0 + MIN_RTT_LIFETIME + ms(1);
     ack(&mut c, t1, ms(90), 500_000, false);
     assert!(c.probe.is_some(), "the minimum RTT expired");
-    assert_eq!(c.cap(), Some(150_000), "the probe's cap is under the floor");
+    assert_eq!(c.cap, Some(150_000), "the probe's cap is under the floor");
     end_acks(&mut c, t1, false);
 
     let after = c.record();

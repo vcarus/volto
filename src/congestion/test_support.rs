@@ -29,13 +29,6 @@ pub(super) const MIN_RTT: Duration = Duration::from_millis(60);
 pub(super) const FLOOR: u64 = 240_000;
 /// The bandwidth estimate of [`estimated`], 120 Mbit/s.
 pub(super) const BANDWIDTH: u64 = 15_000_000;
-impl Bbr {
-    /// The stored window limit; `None` before there is a delivery-rate
-    /// sample and a minimum RTT to compute it from.
-    pub(super) fn cap(&self) -> Option<u64> {
-        self.cap
-    }
-}
 /// A controller as the default factory builds it, still in its startup.
 pub(super) fn starting() -> Bbr {
     build(1200)
