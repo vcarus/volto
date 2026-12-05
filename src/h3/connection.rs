@@ -291,12 +291,9 @@ pub(crate) struct Shared {
     pub(super) answers: Answers,
     /// Why this endpoint closed the connection, if it did.
     local_error: OnceLock<Violation>,
-    /// Whether a control stream has already been accepted (RFC 9114 §6.2.1).
-    control_seen: AtomicBool,
-    /// Whether a QPACK encoder stream has already been accepted.
-    encoder_seen: AtomicBool,
-    /// Whether a QPACK decoder stream has already been accepted.
-    decoder_seen: AtomicBool,
+    /// Whether a stream of each [`OnceStream`] kind has already been accepted
+    /// (RFC 9114 §6.2.1, RFC 9204 §4.2), indexed by the kind.
+    seen: [AtomicBool; 3],
 }
 
 impl Shared {
@@ -366,25 +363,26 @@ impl Shared {
     /// One swap, so of two streams of one kind that arrive at once, exactly
     /// one is taken for the first.
     pub(super) fn opened_before(&self, kind: OnceStream) -> bool {
-        let seen = match kind {
-            OnceStream::Control => &self.control_seen,
-            OnceStream::QpackEncoder => &self.encoder_seen,
-            OnceStream::QpackDecoder => &self.decoder_seen,
-        };
-        seen.swap(true, Ordering::Relaxed)
+        // A fieldless enum's discriminant, and the three are 0, 1 and 2, so
+        // the cast is exact and the index is inside `seen`.
+        #[allow(clippy::as_conversions)]
+        let index = kind as usize;
+        self.seen[index].swap(true, Ordering::Relaxed)
     }
 }
 
 /// A kind of unidirectional stream the peer may open only once, for
 /// [`Shared::opened_before`].
+///
+/// The discriminant is the kind's index in `Shared::seen`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OnceStream {
     /// The peer's control stream.
-    Control,
+    Control = 0,
     /// The peer's QPACK encoder stream.
-    QpackEncoder,
+    QpackEncoder = 1,
     /// The peer's QPACK decoder stream.
-    QpackDecoder,
+    QpackDecoder = 2,
 }
 
 /// A cheap handle to the connection, held by every stream and task on it.
