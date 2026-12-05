@@ -293,46 +293,67 @@ async fn authenticating_raises_the_stream_allowance_to_the_configured_one() {
 /// Spelled out rather than imported, for the reason [`INITIAL_STREAMS`] is.
 const INITIAL_RECEIVE_WINDOW: u64 = 1024 * 1024;
 
-/// How long a write may go without progress before the server's credit is
-/// taken to be spent.
-const NO_PROGRESS: Duration = Duration::from_millis(250);
+/// How often [`fill_unread`] reads the client's frame counts while a write
+/// waits.
+///
+/// Only the polling interval: the fill ends on what the counts say, never on
+/// how long a write has waited.
+const BLOCKED_POLL: Duration = Duration::from_millis(10);
 
 /// Writes on `streams`, opening more of them, until the server's connection
 /// credit is spent, and returns the bytes it accepted.
 ///
-/// A fresh stream that takes nothing is the end: its own window is 2 MiB, so
-/// only the connection's can stop it.
+/// The end is the client's own DATA_BLOCKED frame. Its QUIC stack sends one
+/// when the data it has sent on all streams equals the connection limit the
+/// server granted, and once per limit value, so a rise in the count it reports
+/// means the credit is spent, and a slow server cannot be mistaken for it.
+///
+//= https://www.rfc-editor.org/rfc/rfc9000#section-19.12
+//# A sender SHOULD send a DATA_BLOCKED frame (type=0x14) when it wishes
+//# to send data but is unable to do so due to connection-level flow
+//# control; see Section 4.
+///
+/// A STREAM_DATA_BLOCKED is a stream's own window spent, and the fill moves to
+/// a fresh stream. Each stream's window is 2 MiB, so with the connection's at
+/// 1 MiB that does not happen, but it keeps the fill from reading a full
+/// stream as a full connection.
 async fn fill_unread(
     connection: &quicapi::Connection,
     streams: &mut Vec<quicapi::SendStream>,
 ) -> u64 {
     let chunk = vec![0u8; 64 * 1024];
     let mut accepted = 0;
-    let mut index = 0;
+    let credit_spent_before = connection.stats().frame_tx.data_blocked;
 
-    loop {
-        let fresh = index == streams.len();
-        if fresh {
-            let (send, _recv) = tokio::time::timeout(TIMEOUT, connection.open_bi())
-                .await
-                .expect("the stream allowance must have room for another stream")
-                .expect("open a stream");
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (send, _recv) = connection.open_bi().await.expect("open a stream");
             streams.push(send);
-        }
+            let send = streams.last_mut().expect("the stream just opened");
+            let stream_full_before = connection.stats().frame_tx.stream_data_blocked;
 
-        let mut took = 0;
-        while let Ok(written) =
-            tokio::time::timeout(NO_PROGRESS, streams[index].write(&chunk)).await
-        {
-            took += written.expect("the server must not refuse the stream") as u64;
+            loop {
+                tokio::select! {
+                    written = send.write(&chunk) => {
+                        accepted += written.expect("the server must not refuse the stream") as u64;
+                    }
+                    () = tokio::time::sleep(BLOCKED_POLL) => {
+                        let sent = connection.stats().frame_tx;
+                        if sent.data_blocked > credit_spent_before {
+                            return;
+                        }
+                        if sent.stream_data_blocked > stream_full_before {
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        accepted += took;
+    })
+    .await
+    .expect("the client must report the connection credit spent");
 
-        if fresh && took == 0 {
-            return accepted;
-        }
-        index += 1;
-    }
+    accepted
 }
 
 /// A peer that has proved nothing cannot make the server hold more than
