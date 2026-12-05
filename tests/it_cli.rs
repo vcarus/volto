@@ -706,13 +706,15 @@ fn the_support_bundle_names_the_version_and_redacts_the_password() {
 
 /// The bundle's operating system line is the three words `uname -srm` prints,
 /// read without a `uname` program: a minimal container has none on its `PATH`,
-/// and the run below has an empty one.
+/// and the run below has an empty one. The words it is compared with come from
+/// the `uname` on the test's own `PATH`, so the test needs one there.
 #[test]
 fn the_support_bundle_reads_the_kernel_without_a_uname_program() {
     let dir = config_dir("diagnostics-uname");
     let path = write_config(&dir, "127.0.0.1:4433", "");
     let output = Command::new(real_binary())
         .env_remove("JOURNAL_STREAM")
+        .env_remove("RUST_LOG")
         .env("PATH", "")
         .args(["--diagnostics", "--config", path.to_str().unwrap()])
         .output()
