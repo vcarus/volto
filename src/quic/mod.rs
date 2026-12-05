@@ -755,7 +755,7 @@ pub(crate) fn client_endpoint(
         quicapi::EndpointConfig::default,
         obfuscation::Keys::client_endpoint_config,
     );
-    let socket = sockets.wrap_std(client_socket(bound.ipv6, bound.interface)?)?;
+    let socket = sockets.open(bound)?;
     let mut endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
@@ -814,11 +814,10 @@ impl ClientSockets {
         }
     }
 
-    /// A std `socket` on the runtime, masked if the client masks.
-    fn wrap_std(
-        &self,
-        socket: std::net::UdpSocket,
-    ) -> std::io::Result<Arc<dyn quicapi::AsyncUdpSocket>> {
+    /// A new [`client_socket`] bound as `binding` says, on the runtime, masked
+    /// if the client masks.
+    fn open(&self, binding: Binding) -> Result<Arc<dyn quicapi::AsyncUdpSocket>> {
+        let socket = client_socket(binding.ipv6, binding.interface)?;
         Ok(self.wrap(self.runtime.wrap_udp_socket(socket)?))
     }
 }
@@ -937,12 +936,8 @@ fn rebind_socket(
     wanted: Binding,
 ) -> Result<()> {
     if *bound != wanted {
-        let socket = client_socket(wanted.ipv6, wanted.interface)?;
-        // `Endpoint::rebind` wraps the socket and moves the endpoint in one
-        // call, and so does this, with one context for either failure.
-        sockets
-            .wrap_std(socket)
-            .and_then(|socket| endpoint.rebind_abstract(socket))
+        endpoint
+            .rebind_abstract(sockets.open(wanted)?)
             .context("failed to move the endpoint to the new socket")?;
         *bound = wanted;
     }

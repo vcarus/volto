@@ -393,10 +393,8 @@ impl Supervisor {
     /// Moves the endpoint to a plain UDP socket bound for the target, and
     /// returns its local address.
     fn fall_back(&self) -> anyhow::Result<SocketAddr> {
-        let bound = Binding::of(self.target);
-        let socket = super::client_socket(bound.ipv6, bound.interface)?;
         self.endpoint
-            .rebind_abstract(self.sockets.wrap_std(socket)?)?;
+            .rebind_abstract(self.sockets.open(Binding::of(self.target))?)?;
         Ok(self.endpoint.local_addr()?)
     }
 }
