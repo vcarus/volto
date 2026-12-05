@@ -457,16 +457,8 @@ pub fn basic_credentials(username: &str, password: &str) -> String {
 /// See [`TestServer::start_with`] for where `extra` lands. Written unindented: a TOML table header must start its own line.
 fn config_text(cert: &Path, key: &Path, extra: &str, log_extra: &str) -> String {
     format!(
-        "[server]\n\
-         listen = \"127.0.0.1:0\"\n\
-         cert = \"{cert}\"\n\
-         key = \"{key}\"\n\
-         {extra}\n\
-         [log]\n\
-         level = \"debug\"\n\
-         {log_extra}\n",
-        cert = cert.display(),
-        key = key.display(),
+        "{}{extra}\n[log]\nlevel = \"debug\"\n{log_extra}\n",
+        server_table::server_section(cert, key, "127.0.0.1:0"),
     )
 }
 
