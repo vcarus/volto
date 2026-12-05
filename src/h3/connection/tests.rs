@@ -188,6 +188,33 @@ async fn a_quiet_close_does_not_hide_an_earlier_violation() {
     assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED, "{reported}");
 }
 
+/// A GOAWAY write that fails because a violation already closed the
+/// connection reports that violation, and not quinn's "closed".
+#[tokio::test]
+async fn a_goaway_after_a_violation_reports_the_violation() {
+    let (_client, server) = crate::quic::tests::default_loopback_pair().await;
+    let handle = Handle::for_tests(server.clone());
+    let uni = || async { server.open_uni().await.expect("open a stream") };
+    let mut connection = Connection {
+        handle,
+        control: uni().await,
+        _qpack: [uni().await, uni().await],
+        peer: tokio::spawn(async {}),
+        settings_wait_until: tokio::time::Instant::now(),
+        last_accepted: None,
+        going_away: None,
+    };
+
+    let _ = connection.handle.fail(Violation::connection(
+        Code::H3_FRAME_UNEXPECTED,
+        "a frame the peer may not send",
+    ));
+    let Err(ConnectionError::Local(reported)) = connection.shutdown().await else {
+        panic!("the GOAWAY write must fail with this endpoint's violation");
+    };
+    assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED, "{reported}");
+}
+
 /// A close for a reason of this endpoint's own is the reason reported, even
 /// when a task finds a violation afterwards.
 ///

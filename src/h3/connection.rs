@@ -525,9 +525,13 @@ impl Handle {
     /// It goes through [`Self::fail`], so the CONNECTION_CLOSE carries the code
     /// (RFC 9114 §8); a returned violation would leave the wire to the
     /// H3_NO_ERROR of `Drop`.
+    ///
+    /// The connection going away is read by [`Self::interpret`], so a write
+    /// that failed because a violation had already closed the connection
+    /// reports that violation.
     fn critical_write(&self, error: quicapi::WriteError) -> ConnectionError {
         match error {
-            quicapi::WriteError::ConnectionLost(error) => error.into(),
+            quicapi::WriteError::ConnectionLost(error) => self.interpret(error),
             other => self.fail(Violation::connection(
                 Code::H3_CLOSED_CRITICAL_STREAM,
                 other.to_string(),
@@ -535,16 +539,13 @@ impl Handle {
         }
     }
 
-    /// Opens a unidirectional stream and writes its type (RFC 9114 §6.2).
-    async fn open_typed(&self, stream_type: u64) -> Result<quicapi::SendStream, ConnectionError> {
+    /// Opens a unidirectional stream and writes `preface` on it: the stream's
+    /// type (RFC 9114 §6.2) and whatever has to follow it at once.
+    async fn open_with(&self, preface: &[u8]) -> Result<quicapi::SendStream, ConnectionError> {
         let mut send = self.quic.open_uni().await?;
-
-        let mut header = BytesMut::with_capacity(varint_len(stream_type));
-        put_varint(&mut header, stream_type);
-        send.write_all(&header)
+        send.write_all(preface)
             .await
             .map_err(|error| self.critical_write(error))?;
-
         Ok(send)
     }
 
@@ -564,14 +565,16 @@ impl Handle {
         frame::put_header(&mut preface, frame::SETTINGS, len_u64(settings.len()));
         preface.extend_from_slice(&settings);
 
-        let mut control = self.quic.open_uni().await?;
-        control
-            .write_all(&preface)
-            .await
-            .map_err(|error| self.critical_write(error))?;
+        let control = self.open_with(&preface).await?;
 
-        let encoder = self.open_typed(STREAM_QPACK_ENCODER).await?;
-        let decoder = self.open_typed(STREAM_QPACK_DECODER).await?;
+        // The QPACK streams carry their type and nothing after it.
+        let typed = |stream_type| {
+            let mut header = BytesMut::with_capacity(varint_len(stream_type));
+            put_varint(&mut header, stream_type);
+            header
+        };
+        let encoder = self.open_with(&typed(STREAM_QPACK_ENCODER)).await?;
+        let decoder = self.open_with(&typed(STREAM_QPACK_DECODER)).await?;
 
         Ok([control, encoder, decoder])
     }
