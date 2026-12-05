@@ -63,7 +63,7 @@
 // `aws-lc-sys` and carries `#[allow(unsafe_code)]`, which `tls.rs` declares on
 // that one module. That is why this is `deny` and not `forbid`: `forbid`
 // cannot be lifted for one module. Any other `allow(unsafe_code)` in `src/` is
-// a change to this paragraph, and `tests/it_release_assets.rs` holds the crate
+// a change to this paragraph, and `tests/it_release_assets/` holds the crate
 // to it. `bin/volto/main.rs` keeps `forbid`, since the binary calls the
 // library only.
 #![deny(unsafe_code)]

@@ -5,7 +5,7 @@
 //! `quicapi::...`. The integration tests name them as `volto::quicapi::...`,
 //! and only `tests/common/` names quinn itself, for quinn's rustls provider,
 //! which the test clients and the raw test servers run on. A test in
-//! `tests/it_release_assets.rs` fails on any other file that names quinn.
+//! `tests/it_release_assets/` fails on any other file that names quinn.
 //!
 //! This module re-exports quinn's own types. It does not wrap them, so their
 //! behaviour and their documentation are quinn's. What it gives is the

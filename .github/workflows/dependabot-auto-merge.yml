@@ -21,7 +21,7 @@ on:
   pull_request:
     types: [opened, reopened, synchronize]
     # The same five files as the allow list in the step below;
-    # tests/it_release_assets.rs holds the two lists equal.
+    # tests/it_release_assets/ holds the two lists equal.
     paths:
       - tests/interop/go.mod
       - tests/interop/go.sum

@@ -81,7 +81,7 @@ jobs:
       # green run here is evidence about the release build itself, not about a
       # similar one: the build, the run of the x86_64 binary and the check
       # that the binary is stripped, which a change to `Cargo.toml` can break.
-      # `tests/it_release_assets.rs` holds both jobs to it, and release.yml
+      # `tests/it_release_assets/` holds both jobs to it, and release.yml
       # and the action are in this workflow's `paths` filter, so editing
       # either runs this.
       - name: Build the release binary

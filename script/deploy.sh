@@ -28,7 +28,7 @@
 # VOLTO_DEPLOY_CANDIDATE, which names a binary to check the config against
 # instead of downloading one, that puts the convergence check, refresh_self
 # under a piped bootstrap and the config check within reach of
-# tests/it_deploy.rs, with no root, no systemd and no network.
+# tests/it_deploy/, with no root, no systemd and no network.
 
 # `-E` so the ERR trap the update block arms is inherited by functions;
 # nothing else in this script installs one.

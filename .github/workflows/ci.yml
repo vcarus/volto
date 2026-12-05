@@ -67,7 +67,7 @@ jobs:
       #
       # Every tracked script, listed by `git ls-files` so a new one is covered
       # when it arrives. The floor fails a listing that comes back short, and
-      # tests/it_release_assets.rs holds it at the number of tracked scripts.
+      # tests/it_release_assets/ holds it at the number of tracked scripts.
       - name: shellcheck
         run: |
           set -euo pipefail

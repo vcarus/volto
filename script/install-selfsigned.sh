@@ -26,7 +26,7 @@
 # --print-config and --check-config are the test seams: both stop after
 # generating the config, neither needs root, and between them they put
 # generate_config, verify_config and check_generated_config -- everything the
-# install path decides the config on -- within reach of tests/it_installer.rs.
+# install path decides the config on -- within reach of tests/it_installer/.
 # VOLTO_INSTALL_ROOT prefixes every path this script installs into, so a
 # temporary directory can stand in for /etc and /usr/local, the same way
 # VOLTO_DEPLOY_ROOT works for deploy.sh.
@@ -55,7 +55,7 @@ PRINT_CONFIG=0
 CHECK_CONFIG=0
 
 # volto's bound on a user-id (`logfmt::MAX_TOKEN`), repeated so the refusal
-# comes before anything is installed. `tests/it_installer.rs` pins the two
+# comes before anything is installed. `tests/it_installer/` pins the two
 # together.
 MAX_USERNAME_BYTES=32
 
