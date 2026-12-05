@@ -9,7 +9,7 @@ mod scripts;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use scripts::{read_text, repo_root, rust_files, source_root};
@@ -1634,11 +1634,140 @@ fn opens_a_patch_table(line: &str) -> bool {
     bare.starts_with("[patch") || bare.starts_with("patch.")
 }
 
+/// Whether a line of a cargo configuration file replaces where crates come
+/// from: a `[source]` table or dotted `source.` key (which `replace-with`
+/// belongs to), or `paths = [...]`, which overrides a dependency with a local
+/// checkout.
+fn replaces_a_source(line: &str) -> bool {
+    let bare: String = line
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+        .collect();
+    bare.starts_with("[source")
+        || bare.starts_with("source.")
+        || bare.starts_with("replace-with=")
+        || bare.starts_with("paths=")
+}
+
+/// The words of a shell or YAML code line that passes `--config` to cargo:
+/// a line that runs `cargo` (the word, or a path ending in `/cargo`) or sets
+/// an action's `args:`, and carries a word that starts with `--config`. Such a
+/// flag can carry a `patch` or a `source` table on the command line.
+fn cargo_config_flag(line: &str) -> bool {
+    let words: Vec<String> = line
+        .split_whitespace()
+        .map(|word| word.chars().filter(|c| *c != '"' && *c != '\'').collect())
+        .collect();
+    let runs_cargo = words
+        .iter()
+        .any(|word| word == "cargo" || word.ends_with("/cargo"))
+        || line.trim_start().starts_with("args:");
+    runs_cargo && words.iter().any(|word| word.starts_with("--config"))
+}
+
+#[test]
+fn the_source_and_config_readers_read_every_spelling() {
+    for line in [
+        "[source.crates-io]",
+        "[ source.vendored ]",
+        "replace-with = \"vendored\"",
+        "source.crates-io.replace-with = 'vendored'",
+        "paths = [\"../quinn\"]",
+    ] {
+        assert!(
+            replaces_a_source(line),
+            "a source replacement was missed: {line}"
+        );
+    }
+    for line in [
+        "[registry]",
+        "global-min-publish-age = \"3 days\"",
+        "sources = 1",
+    ] {
+        assert!(!replaces_a_source(line), "not a source replacement: {line}");
+    }
+
+    for line in [
+        "cargo build --config 'patch.crates-io.x.path=\"../x\"'",
+        "run: cargo test --locked --config=build.rustflags=[]",
+        "~/.cargo/bin/cargo +nightly fuzz build --config x",
+        "args: \"--locked --release --config patch.crates-io.x.git='u'\"",
+    ] {
+        assert!(cargo_config_flag(line), "a --config was missed: {line}");
+    }
+    for line in [
+        "\"$binary\" --check-config --config \"$work/config.toml\"",
+        "nohup ./target/debug/volto --config interop/config.toml",
+        "cargo build --locked --release",
+    ] {
+        assert!(!cargo_config_flag(line), "not a --config to cargo: {line}");
+    }
+}
+
+/// The code lines of every workflow, every composite action and every
+/// tracked shell script, the scripts with comment lines dropped and
+/// continuation lines folded as [`yaml_code`] does.
+fn command_lines() -> Vec<(String, String)> {
+    let root = repo_root();
+    let mut lines = Vec::new();
+    for (directory, file) in [
+        (".github/workflows", None),
+        (".github/actions", Some("action.yml")),
+    ] {
+        let mut entries: Vec<PathBuf> = fs::read_dir(root.join(directory))
+            .unwrap_or_else(|error| panic!("failed to read {directory}: {error}"))
+            .map(|entry| entry.expect("a directory entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            let path = match file {
+                Some(file) => path.join(file),
+                None => path,
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&root)
+                .expect("under the checkout")
+                .to_string_lossy()
+                .into_owned();
+            for line in yaml_code(&relative) {
+                lines.push((relative.clone(), line));
+            }
+        }
+    }
+    let output = Command::new("git")
+        .args(["ls-files", "*.sh"])
+        .current_dir(&root)
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git ls-files failed");
+    let scripts = String::from_utf8(output.stdout).expect("UTF-8 paths");
+    assert!(
+        !scripts.trim().is_empty(),
+        "git ls-files finds no shell script, so the scan reads nothing"
+    );
+    for relative in scripts.lines() {
+        for line in read_text(&root.join(relative)).replace("\\\n", " ").lines() {
+            let code = line.trim();
+            if !code.is_empty() && !code.starts_with('#') {
+                lines.push((relative.to_owned(), line.to_owned()));
+            }
+        }
+    }
+    lines
+}
+
 /// quinn-proto is an ordinary registry dependency in both workspaces.
 ///
 /// Asserted: no `patch` table, in any spelling [`opens_a_patch_table`] reads,
 /// in `Cargo.toml`, `fuzz/Cargo.toml` or a cargo configuration file either
-/// workspace reads; no lockfile entry in either workspace comes from git; and
+/// workspace reads (`config.toml` or the older `config`); no source
+/// replacement or `paths` override in such a file ([`replaces_a_source`]); no
+/// `--config` on a cargo command line in a workflow, a composite action or a
+/// tracked shell script ([`cargo_config_flag`]); no lockfile entry in either
+/// workspace comes from git; and
 /// the `quinn-proto` entry in each lockfile names the crates.io registry as its
 /// source and carries a `checksum`. D60 records why the stanza went.
 ///
@@ -1655,12 +1784,21 @@ fn quinn_proto_is_an_unpatched_registry_dependency() {
     let root = repo_root();
 
     // Cargo reads `[patch]` from a configuration file as well as from a
-    // manifest. The two manifests must exist; a configuration file is read when
-    // it is there.
-    let configs = [".cargo/config.toml", "fuzz/.cargo/config.toml"]
+    // manifest, under either of its two names. The two manifests must exist;
+    // a configuration file is read when it is there.
+    let configs: Vec<&str> = [
+        ".cargo/config.toml",
+        ".cargo/config",
+        "fuzz/.cargo/config.toml",
+        "fuzz/.cargo/config",
+    ]
+    .into_iter()
+    .filter(|config| root.join(config).is_file())
+    .collect();
+    for file in ["Cargo.toml", "fuzz/Cargo.toml"]
         .into_iter()
-        .filter(|config| root.join(config).is_file());
-    for file in ["Cargo.toml", "fuzz/Cargo.toml"].into_iter().chain(configs) {
+        .chain(configs.iter().copied())
+    {
         let path = root.join(file);
         let patches: Vec<String> = read_text(&path)
             .lines()
@@ -1676,6 +1814,36 @@ fn quinn_proto_is_an_unpatched_registry_dependency() {
             path.display()
         );
     }
+
+    // A configuration file can also swap the registry for another source, or
+    // put a local checkout in place of a dependency, and the lockfile still
+    // names crates.io.
+    for file in &configs {
+        let path = root.join(file);
+        let replacements: Vec<String> = read_text(&path)
+            .lines()
+            .filter(|line| replaces_a_source(line))
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            replacements.is_empty(),
+            "{} replaces where crates come from: {replacements:?}",
+            path.display()
+        );
+    }
+
+    // And a cargo command line can carry the same tables with `--config`.
+    let flags: Vec<String> = command_lines()
+        .into_iter()
+        .filter(|(_, line)| cargo_config_flag(line))
+        .map(|(file, line)| format!("{file}: {}", line.trim()))
+        .collect();
+    assert!(
+        flags.is_empty(),
+        "these lines pass `--config` to cargo, which can patch or replace a crate \
+         on the command line:\n{}",
+        flags.join("\n")
+    );
 
     for lockfile in ["Cargo.lock", "fuzz/Cargo.lock"] {
         let path = root.join(lockfile);
@@ -1910,22 +2078,105 @@ fn no_source_comment_cites_quinn_proto_by_line_number() {
 /// The crates whose paths only the quinn facade writes.
 const QUINN_CRATES: [&str; 3] = ["quinn", "quinn_proto", "quinn_udp"];
 
-/// Whether a line of code names one of [`QUINN_CRATES`], as the first segment
-/// of a path or after `use`.
+/// Whether a line of code names one of [`QUINN_CRATES`]: as the first segment
+/// of a path (`quinn::X`, `::quinn::X`), after `use` (`use quinn;`,
+/// `use ::quinn as q;`), after `extern crate`, or inside a `use` group
+/// (`use ::{quinn, ...}`).
 ///
-/// The needles are built from the bare crate names when the function runs.
-/// This file is in the scan too, and so it holds none of them as a literal.
+/// A name counts only as a whole identifier, so `myquinn::X` and
+/// `"volto=debug,quinn=info"` do not. The needles are built from the bare
+/// crate names when the function runs. This file is in the scan too, and so
+/// it holds none of them as a literal.
 fn names_quinn(code: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    // Whether `text` ends with the word `word`.
+    let ends_with_word = |text: &str, word: &str| {
+        text.strip_suffix(word)
+            .is_some_and(|before| !before.chars().next_back().is_some_and(ident))
+    };
     QUINN_CRATES.iter().any(|name| {
-        let path = format!("{name}::");
-        code.contains(&format!("use {name}"))
-            || code.match_indices(&path).any(|(at, _)| {
-                !code[..at]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
-            })
+        code.match_indices(name).any(|(at, _)| {
+            let before = &code[..at];
+            let after = &code[at + name.len()..];
+            if before.chars().next_back().is_some_and(ident)
+                || after.chars().next().is_some_and(ident)
+            {
+                return false;
+            }
+            let before = before.trim_end();
+            let before = before.strip_suffix("::").unwrap_or(before).trim_end();
+            after.trim_start().starts_with("::")
+                || ends_with_word(before, "use")
+                || ends_with_word(before, "crate")
+                || ((before.ends_with('{') || before.ends_with(',')) && is_use(code))
+        })
     })
+}
+
+/// Whether `code` is a `use` declaration, `pub` or not.
+fn is_use(code: &str) -> bool {
+    let code = code.trim_start();
+    let code = match code.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(')').map_or("", |(_, rest)| rest),
+        Some(rest) => rest,
+        None => code,
+    };
+    code.trim_start().starts_with("use ")
+}
+
+/// The manifests whose dependencies the code of this checkout can name.
+const MANIFESTS: [&str; 3] = ["Cargo.toml", "fuzz/Cargo.toml", "nwflow/Cargo.toml"];
+
+/// The dependency lines of `manifest` (the TOML text) that take one of
+/// [`QUINN_CRATES`] under another name, with `package = "..."`. Code then
+/// names the crate by that other name, which [`names_quinn`] cannot see.
+fn renamed_quinn(manifest: &str) -> Vec<String> {
+    manifest
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| {
+            let bare: String = line
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .collect();
+            bare.match_indices("package=").any(|(at, key)| {
+                let value = bare[at + key.len()..]
+                    .split([',', '}'])
+                    .next()
+                    .unwrap_or_default();
+                QUINN_CRATES
+                    .iter()
+                    .any(|name| value == name.replace('_', "-"))
+            })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every file named `build.rs` under `root`, outside `target/` and `.git/`.
+fn build_scripts(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()));
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.is_dir() {
+                if name != "target" && name != ".git" {
+                    pending.push(path);
+                }
+            } else if name == "build.rs" {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 #[test]
@@ -1940,11 +2191,48 @@ fn names_quinn_reads_each_spelling() {
         "fn f(_: Vec<{q}_udp::RecvMeta>) {{}}"
     )));
     assert!(names_quinn(&format!("let _ = ::{q}::default_runtime();")));
+    assert!(names_quinn(&format!("use ::{q};")));
+    assert!(names_quinn(&format!("pub use ::{q}_proto as proto;")));
+    assert!(names_quinn(&format!("extern crate {q}_udp;")));
+    assert!(names_quinn(&format!("extern crate {q} as q;")));
+    assert!(names_quinn(&format!("use ::{{{q}, std}};")));
+    assert!(names_quinn(&format!("let _ = {q} :: VarInt::MAX;")));
     assert!(!names_quinn("let _ = volto::quicapi::VarInt::from_u32(0);"));
     assert!(!names_quinn(&format!("let _ = my{q}::VarInt::MAX;")));
     assert!(!names_quinn(&format!(
         "let filter = \"volto=debug,{q}=info\";"
     )));
+    assert!(!names_quinn(&format!("let {q}_like = 1;")));
+    assert!(!names_quinn(&format!("let fields = [a, {q}];")));
+    assert!(!names_quinn(&format!("let users = [a, {q}];")));
+    assert!(!names_quinn(&format!(
+        "\"specific use a filter directive such as volto=debug,{q}=info\""
+    )));
+    assert!(names_quinn(&format!("pub(crate) use {{std, {q}}};")));
+}
+
+#[test]
+fn renamed_quinn_reads_each_spelling() {
+    let q = "quinn";
+    for line in [
+        format!("q = {{ package = \"{q}\", version = \"0.11\" }}"),
+        format!("proto = {{ version = \"0.11\", package = \"{q}-proto\" }}"),
+        format!("package='{q}-udp'"),
+    ] {
+        assert_eq!(
+            renamed_quinn(&line),
+            std::slice::from_ref(&line),
+            "missed: {line}"
+        );
+    }
+    for line in [
+        format!("{q} = \"0.11\""),
+        format!("# q = {{ package = \"{q}\" }}"),
+        "x = { package = \"volto-nwflow\" }".to_owned(),
+        format!("x = {{ package = \"{q}-like\" }}"),
+    ] {
+        assert!(renamed_quinn(&line).is_empty(), "not a rename: {line}");
+    }
 }
 
 /// Only `src/quicapi.rs` names quinn in code, and in the tests only
@@ -1952,13 +2240,20 @@ fn names_quinn_reads_each_spelling() {
 ///
 /// The facade is the inventory of what the crate takes from quinn. It is only
 /// that if nothing else names quinn, so every `.rs` file under `src/`,
-/// `tests/` and `fuzz/fuzz_targets/` is read here, its comments removed, and
-/// any remaining path into `quinn`, `quinn_proto` or `quinn_udp` fails the
-/// test with its file and line. `tests/common/` is exempt because quinn's
-/// rustls provider, which the test clients and the raw test servers run on,
-/// is a dev-dependency feature that the facade cannot re-export outside
-/// `cfg(test)`. The other test files take quinn's types from
-/// `volto::quicapi` and the rustls side from helpers in `tests/common/`.
+/// `tests/`, `fuzz/fuzz_targets/` and `nwflow/`, and every `build.rs` in the
+/// checkout, is read here, its comments removed, and any remaining name of
+/// `quinn`, `quinn_proto` or `quinn_udp` in the forms [`names_quinn`] reads
+/// fails the test with its file and line. A `use` whose path starts on the
+/// next line is read as one line with it. No manifest takes one of the crates
+/// under another name, which code would then name unseen. Not held: a path a
+/// macro builds from pieces, such as `concat_idents!` or a `macro_rules!` that
+/// pastes `$krate::`; no reader of text can see that name.
+///
+/// `tests/common/` is exempt because quinn's rustls provider, which the test
+/// clients and the raw test servers run on, is a dev-dependency feature that
+/// the facade cannot re-export outside `cfg(test)`. The other test files take
+/// quinn's types from `volto::quicapi` and the rustls side from helpers in
+/// `tests/common/`.
 #[test]
 fn only_the_facade_names_quinn() {
     const FACADE: &str = "src/quicapi.rs";
@@ -1966,27 +2261,45 @@ fn only_the_facade_names_quinn() {
     let mut offenders = Vec::new();
     let mut facade_lines = 0;
 
-    for tree in ["src", "tests", "fuzz/fuzz_targets"] {
-        for path in rust_files(&root.join(tree)) {
-            let relative = path
-                .strip_prefix(&root)
-                .expect("under the checkout")
-                .to_string_lossy()
-                .replace('\\', "/");
-            if relative.split('/').any(|part| part == "target") {
+    for manifest in MANIFESTS {
+        for line in renamed_quinn(&read_text(&root.join(manifest))) {
+            offenders.push(format!("{manifest}: {}", line.trim()));
+        }
+    }
+
+    let files: BTreeSet<PathBuf> = ["src", "tests", "fuzz/fuzz_targets", "nwflow"]
+        .into_iter()
+        .flat_map(|tree| rust_files(&root.join(tree)))
+        .chain(build_scripts(&root))
+        .collect();
+    for path in files {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under the checkout")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.split('/').any(|part| part == "target") {
+            continue;
+        }
+        let exempt = relative == FACADE || relative.starts_with("tests/common/");
+        let mut previous = String::new();
+        for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
+            let Some(line) = line.as_deref().filter(|line| !line.trim().is_empty()) else {
+                continue;
+            };
+            // A `use` spread over lines: the line that completes the name is
+            // the one reported.
+            let named = names_quinn(line)
+                || (!names_quinn(&previous) && names_quinn(&format!("{previous} {line}")));
+            previous = line.trim().to_owned();
+            if !named {
                 continue;
             }
-            let exempt = relative == FACADE || relative.starts_with("tests/common/");
-            for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
-                let Some(line) = line.as_deref().filter(|line| names_quinn(line)) else {
-                    continue;
-                };
-                if relative == FACADE {
-                    facade_lines += 1;
-                }
-                if !exempt {
-                    offenders.push(format!("{relative}:{}: {}", index + 1, line.trim()));
-                }
+            if relative == FACADE {
+                facade_lines += 1;
+            }
+            if !exempt {
+                offenders.push(format!("{relative}:{}: {}", index + 1, line.trim()));
             }
         }
     }
