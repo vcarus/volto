@@ -22,7 +22,7 @@ const USER: (&str, &str) = ("surge", "s3cret-p4ssw0rd");
 /// connection carries on.
 ///
 /// RFC 9220 §3: "If a server advertises support for Extended CONNECT but
-/// receives an Extended CONNECT request with a ':protocol' value that is
+/// receives an Extended CONNECT request with a ":protocol" value that is
 /// unknown or is not supported, the server SHOULD respond to the request with a
 /// 501 (Not Implemented) status code". This server advertises it, so the SHOULD
 /// applies to every token but `connect-udp`.
@@ -51,7 +51,7 @@ async fn an_unimplemented_connect_protocol_is_answered_501() {
 /// RFC 8441 §4: "A new pseudo-header field :protocol MAY be included on request
 /// HEADERS indicating the desired protocol to be spoken on the tunnel created by
 /// CONNECT.  The pseudo-header field is single valued and contains a value from
-/// the 'Hypertext Transfer Protocol (HTTP) Upgrade Token Registry'". RFC 9110
+/// the "Hypertext Transfer Protocol (HTTP) Upgrade Token Registry"". RFC 9110
 /// §16.7 says that registry "defines the namespace for protocol-name tokens" and
 /// §7.8 defines `protocol-name = token`, so a value that is not an RFC 9110
 /// §5.6.2 token names nothing the registry could hold. RFC 9114 §4.3:
