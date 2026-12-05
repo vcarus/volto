@@ -41,6 +41,12 @@ const RESERVED_BITS: u8 = 0x0c;
 /// The version field of QUIC version 1.
 const QUIC_V1: [u8; 4] = [0, 0, 0, 1];
 
+/// The longest connection ID QUIC version 1 allows (RFC 9000 §17.2). A long
+/// header with a longer one does not parse, for the gate (`parse_long` in
+/// `src/gate/initial.rs`) or for quinn-proto (`ConnectionId::decode_long`),
+/// and both stop reading the datagram there.
+const MAX_CONNECTION_ID: usize = 20;
+
 /// How many packet numbers below the largest one quinn-proto's duplicate
 /// window tells apart; anything lower counts as a duplicate.
 const DEDUP_WINDOW: u64 = 128;
@@ -147,7 +153,8 @@ fn varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
 
 /// The version 1 long header at the start of `packet`, or `None` where
 /// quinn-proto's decode of a datagram stops: a short header, another version,
-/// a Retry, or a header or Length that runs past the end.
+/// a Retry, a connection ID longer than [`MAX_CONNECTION_ID`], or a header or
+/// Length that runs past the end.
 fn long_packet(packet: &[u8]) -> Option<LongPacket> {
     let first = *packet.first()?;
     let kind = first & LONG_PACKET_TYPE;
@@ -155,8 +162,14 @@ fn long_packet(packet: &[u8]) -> Option<LongPacket> {
         return None;
     }
     let dcid_len = usize::from(*packet.get(5)?);
+    if dcid_len > MAX_CONNECTION_ID {
+        return None;
+    }
     let dcid = 6..6 + dcid_len;
     let scid_len = usize::from(*packet.get(dcid.end)?);
+    if scid_len > MAX_CONNECTION_ID {
+        return None;
+    }
     let scid = dcid.end + 1..dcid.end + 1 + scid_len;
     let mut at = scid.end;
     let token = if kind == INITIAL_TYPE {

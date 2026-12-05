@@ -238,7 +238,9 @@ fn run_hold_input(
 /// same flights as frames for the target to seal, which is how the fuzzer
 /// edits what the hold reads rather than ciphertext. The `unlike-` seeds carry
 /// flights that break one rule of the hold's `read_alike` each, which no
-/// sealed record can. Every seed also runs through the target's own body, so
+/// sealed record can. The `coalesced-` seeds carry, behind a first Initial,
+/// a long header that neither the gate nor quinn reads. Every seed also runs
+/// through the target's own body, so
 /// its oracles hold for each. It runs with every `cargo test`, as the gate
 /// corpus does.
 #[test]
@@ -540,6 +542,51 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             "unlike-a-repeated-packet-number",
             unlike(|shapes| shapes[2].number = shapes[1].number),
             Screened::Dropped,
+        ),
+    ]);
+    // Flights whose first datagram carries, behind its Initial, a long header
+    // with a connection ID one byte longer than the 20 QUIC version 1 allows.
+    // The gate's walk stops at that header, as quinn-proto's decode does, so
+    // the flights are released, and the oracle must read nothing behind it
+    // either. In the second, an Initial of another connection ID follows a
+    // Handshake packet with such a Source Connection ID.
+    let wide = [0xcc; MAX_CONNECTION_ID + 1];
+    let long_header = |first: u8, dcid: &[u8], scid: &[u8]| {
+        let mut packet = vec![first];
+        packet.extend_from_slice(&QUIC_V1.to_be_bytes());
+        for id in [dcid, scid] {
+            packet.push(u8::try_from(id.len()).expect("a length byte"));
+            packet.extend_from_slice(id);
+        }
+        if first == 0xc0 {
+            // An empty token.
+            packet.push(0x00);
+        }
+        // A Length of one, and that one byte.
+        packet.extend_from_slice(&[0x01, 0x00]);
+        packet
+    };
+    let behind_the_first = |trailer: Vec<u8>| {
+        let mut first = two[0].clone();
+        first.extend_from_slice(&trailer);
+        hold_input(0x01, &[record(0, 0, &first), record(0, 0, &two[1])])
+    };
+    seeds.extend([
+        (
+            "coalesced-initial-with-a-21-byte-destination-connection-id",
+            behind_the_first(long_header(0xc0, &wide, &[])),
+            Screened::Released,
+        ),
+        (
+            "coalesced-handshake-with-a-21-byte-source-connection-id",
+            behind_the_first(
+                [
+                    long_header(0xe0, &CLIENT_CID, &wide),
+                    long_header(0xc0, &[0xdd; 8], &[]),
+                ]
+                .concat(),
+            ),
+            Screened::Released,
         ),
     ]);
 
