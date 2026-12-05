@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
-    ALLOW_PRIVATE, DELIBERATE, H3Client, SharedBuffer, TestServer, connect_request, echoes,
+    ALLOW_PRIVATE, H3Client, IMPATIENT, SharedBuffer, TIMEOUT, TestServer, connect_request, echoes,
     open_tcp_tunnel, spawn_echo_target,
 };
 use tokio::io::AsyncWriteExt;
@@ -391,16 +391,18 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
 /// until it lapses, and no longer.
 ///
 /// Relays give way to an answer for as long as it is being written. The write
-/// is bounded by one idle timeout (`Stream::respond_within`), so that is also
-/// the longest a relay is held. The client here grants four bytes per stream.
-/// A 200 is a HEADERS frame of five bytes, so on a stream the client never
-/// reads the answer stays one byte short. The tunnel opened before it must
-/// carry data again once that answer has lapsed. The lower bound on the wait
-/// is what shows the answer was stuck: without it the test would pass on a
-/// 200 that fitted the window.
+/// is bounded by one idle timeout (`Stream::respond_within`), 1 s here, so
+/// that is also the longest a relay is held. The client grants four bytes per
+/// stream. A 200 is a HEADERS frame of five bytes, so on a stream the client
+/// never reads the answer stays one byte short, and the server sends
+/// STREAM_DATA_BLOCKED for it. The tunnel opened before it must carry data
+/// again once that answer has lapsed, about 1 s after the request was sent.
+/// The lower bound shows the answer was stuck: without it the test would pass
+/// on a 200 that fitted the window. The upper bound shows the relay was held
+/// for one idle timeout and not longer.
 #[tokio::test]
 async fn relays_resume_when_an_answer_nobody_takes_lapses() {
-    let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
+    let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
     let echo = spawn_echo_target().await;
 
     let mut transport = quicapi::TransportConfig::default();
@@ -411,22 +413,40 @@ async fn relays_resume_when_an_answer_nobody_takes_lapses() {
 
     let mut tunnel = open_tcp_tunnel(&mut client, &echo.to_string()).await;
     echoes(&mut tunnel, b"before").await;
+    let blocked = client.quic.stats().frame_rx.stream_data_blocked;
 
     // Held and never read, so its 200 cannot be written in full.
+    let sent = Instant::now();
     let _unread = client
         .send
         .send_request(connect_request(&echo.to_string()))
         .await
         .expect("send the CONNECT whose answer is not read");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until("the server's 200 is held by the stream window", || {
+        client.quic.stats().frame_rx.stream_data_blocked > blocked
+    })
+    .await;
 
-    let asked = Instant::now();
     echoes(&mut tunnel, b"after").await;
-    let waited = asked.elapsed();
+    let waited = sent.elapsed();
     assert!(
-        waited >= Duration::from_secs(1),
-        "the relay was not held behind the answer: the echo took {waited:?}"
+        waited >= Duration::from_millis(800),
+        "the relay was not held behind the answer: the echo came {waited:?} after the request"
     );
+    assert!(
+        waited < Duration::from_secs(2),
+        "the relay was held past one idle timeout: the echo came {waited:?} after the request"
+    );
+}
+
+/// Waits until `condition` holds, reading it every 10 ms, and fails after
+/// [`TIMEOUT`] with `what` in the message.
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !condition() {
+        assert!(Instant::now() < deadline, "{what}: not within {TIMEOUT:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of
