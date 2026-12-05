@@ -354,3 +354,6 @@ impl Decide {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
