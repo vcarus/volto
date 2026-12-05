@@ -592,13 +592,21 @@ pub fn counted_at_least(counter: &AtomicU64, n: u64) -> impl Future<Output = ()>
     }
 }
 
+/// The `Proxy-Status` of the server's answer to a request on a connection
+/// whose tunnel slots are all taken: `ProxyError::ConnectionLimitReached` in
+/// `src/tunnel/status.rs`, sent with a 503 by `take_slot` in `src/conn.rs`.
+const TUNNEL_LIMIT_REACHED: &str = "volto; error=connection_limit_reached";
+
 /// Sends a CONNECT to `authority` until one is answered with a 200, for at most
 /// `within`.
 ///
 /// For a tunnel slot the server gives back a moment after a tunnel ends: the
 /// slot returns when the server-side task does, which the client cannot see,
-/// so the request is repeated every 50 ms rather than sent once. A failure
-/// names the caller, the number of refusals and the last status.
+/// so the request is repeated every 50 ms rather than sent once. Only the
+/// answer to a full tunnel table is repeated: a 503 whose `Proxy-Status` is
+/// [`TUNNEL_LIMIT_REACHED`]. Any other answer fails at once and names its
+/// status and its `Proxy-Status`. A failure names the caller, and a wait that
+/// runs out also names the number of refusals.
 #[track_caller]
 pub fn connect_until_accepted<'a>(
     client: &'a mut H3Client,
@@ -614,12 +622,19 @@ pub fn connect_until_accepted<'a>(
             if response.status == Status::OK {
                 return;
             }
+            assert!(
+                response.status == Status::SERVICE_UNAVAILABLE
+                    && proxy_status(&response) == Some(TUNNEL_LIMIT_REACHED),
+                "at {caller}: a CONNECT to {authority} was answered {:?} with Proxy-Status \
+                 {:?}, which is not the tunnel limit's answer",
+                response.status,
+                proxy_status(&response)
+            );
             refusals += 1;
             assert!(
                 Instant::now() < deadline,
-                "at {caller}: {refusals} CONNECTs to {authority} were refused in {within:?}, \
-                 the last with {:?}",
-                response.status
+                "at {caller}: {refusals} CONNECTs to {authority} met the tunnel limit in \
+                 {within:?}"
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
