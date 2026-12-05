@@ -1908,6 +1908,14 @@ enum Candidate {
     /// binary's message, as the real rule does (`it_cli` holds the real
     /// binary to that refusal).
     RefusesASilencingRustLog,
+    /// Runs, and predates `--check-config`: its `--help` exits 0 and names no
+    /// such flag, and any other argument is a usage error.
+    PredatesTheFlag,
+    /// A file the kernel refuses to execute, as it refuses a binary of
+    /// another architecture: an ELF header and then text.
+    CannotBeExecuted,
+    /// A script whose interpreter does not exist.
+    HasNoInterpreter,
 }
 
 /// A host for a run of the real install path of `script/deploy.sh`.
@@ -2110,7 +2118,10 @@ impl Host {
         fs::create_dir_all(unpacked.join("script")).expect("the staging tree must be creatable");
 
         let verdict = match candidate {
-            Candidate::LoadsTheConfig => "echo \"$3 loads\"; exit 0".to_owned(),
+            Candidate::LoadsTheConfig
+            | Candidate::PredatesTheFlag
+            | Candidate::CannotBeExecuted
+            | Candidate::HasNoInterpreter => "echo \"$3 loads\"; exit 0".to_owned(),
             Candidate::RefusesTheConfig => {
                 "echo \"error: failed to parse config file $3: unknown field\" >&2; exit 1"
                     .to_owned()
@@ -2126,15 +2137,37 @@ impl Host {
             "printf '%s\\n' \"${{RUST_LOG-<unset>}}\" >> '{}'; {verdict}",
             self.logs.join("check-rust-log").display()
         );
-        let binary = format!(
-            "#!/bin/sh\n\
-             # the binary inside the {tag} archive\n\
-             case \"$1\" in\n\
-             \x20 --version) echo \"volto {version}\" ;;\n\
-             \x20 --help) echo '      --check-config  Load the configuration and exit' ;;\n\
-             \x20 --check-config) {verdict} ;;\n\
-             esac\n"
-        );
+        let binary = match candidate {
+            Candidate::PredatesTheFlag => format!(
+                "#!/bin/sh\n\
+                 # the binary inside the {tag} archive, from before --check-config\n\
+                 case \"$1\" in\n\
+                 \x20 --version) echo \"volto {version}\" ;;\n\
+                 \x20 --help) echo 'Usage: volto [OPTIONS]' ;;\n\
+                 \x20 *) echo \"error: unexpected argument '$1' found\" >&2; exit 2 ;;\n\
+                 esac\n"
+            ),
+            // The ELF magic, a 64-bit little-endian header and the x86_64
+            // machine, then text: the NUL on the first line makes the shell
+            // read it as a binary, and the kernel refuses the format.
+            Candidate::CannotBeExecuted => format!(
+                "\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\n\
+                 the binary inside the {tag} archive, which this host cannot execute\n"
+            ),
+            Candidate::HasNoInterpreter => format!(
+                "#!/nonexistent/volto-interpreter\n\
+                 # the binary inside the {tag} archive, for an interpreter this host lacks\n"
+            ),
+            _ => format!(
+                "#!/bin/sh\n\
+                 # the binary inside the {tag} archive\n\
+                 case \"$1\" in\n\
+                 \x20 --version) echo \"volto {version}\" ;;\n\
+                 \x20 --help) echo '      --check-config  Load the configuration and exit' ;;\n\
+                 \x20 --check-config) {verdict} ;;\n\
+                 esac\n"
+            ),
+        };
         write_executable(&unpacked.join("volto"), &binary);
         fs::set_permissions(unpacked.join("volto"), fs::Permissions::from_mode(mode))
             .expect("the binary's mode must be settable");
@@ -2717,6 +2750,101 @@ fn the_real_update_path_refuses_a_release_that_cannot_load_the_config() {
         "",
         "the running service must be left alone: {stderr}"
     );
+}
+
+/// A release whose binary runs but predates `--check-config` is installed as
+/// before, unchecked, with the note that says so.
+///
+/// Its `--help` exits 0 and names no such flag, as clap's does. Refusing it
+/// would refuse every rollback to a release older than the flag.
+#[test]
+fn a_release_that_predates_the_flag_is_installed_unchecked() {
+    let host = Host::new("predates-flag", Service::ComesUp);
+    host.plant_install();
+    let candidate = host.publish(UNSIGNED_TAG, Candidate::PredatesTheFlag);
+
+    let output = host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{stdout}{}", stderr_of(&output));
+    assert!(
+        stdout.contains("volto 1.3.7 predates --check-config"),
+        "the run must say the release could not be asked: {stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(host.bin()).ok(),
+        Some(candidate),
+        "the release must be installed: {stdout}"
+    );
+    assert!(
+        host.calls("systemctl")
+            .starts_with("daemon-reload\nrestart volto\nis-active --quiet volto\n"),
+        "the release must be restarted and pass the health check: {}",
+        host.calls("systemctl")
+    );
+}
+
+/// A release whose binary this host cannot execute is refused before anything
+/// is swapped, and the run says that it cannot be executed.
+///
+/// The shell answers such a file with 126 (the kernel refuses its format, as
+/// it does a binary of another architecture) or 127. Read as a volto that
+/// predates `--check-config`, it was installed, failed its restart and was
+/// rolled back, with the service down in between.
+#[test]
+fn a_release_this_host_cannot_execute_is_refused_before_the_swap() {
+    for (name, candidate) in [
+        ("cannot-execute-format", Candidate::CannotBeExecuted),
+        ("cannot-execute-interpreter", Candidate::HasNoInterpreter),
+    ] {
+        let host = Host::new(name, Service::ComesUp);
+        host.plant_install();
+        host.publish(UNSIGNED_TAG, candidate);
+        let previous_binary =
+            fs::read_to_string(host.bin()).expect("the planted binary must be readable");
+        let previous_unit =
+            fs::read_to_string(host.unit()).expect("the planted unit must be readable");
+
+        let output = host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG]);
+
+        let stderr = stderr_of(&output);
+        assert!(
+            !output.status.success(),
+            "{name}: a release that cannot be executed must not be installed: {}",
+            stdout_of(&output)
+        );
+        assert!(
+            stderr.contains("==> volto 1.3.7 cannot be executed on this host")
+                && stderr.contains(
+                    "refusing to install volto 1.3.7: its binary cannot be executed here"
+                ),
+            "{name}: the run must say the binary cannot be executed: {stderr}"
+        );
+        assert!(
+            !stdout_of(&output).contains("predates --check-config"),
+            "{name}: the binary must not be taken for an older volto: {}",
+            stdout_of(&output)
+        );
+        assert_eq!(
+            fs::read_to_string(host.bin()).ok(),
+            Some(previous_binary),
+            "{name}: the installed binary must be untouched: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(host.unit()).ok(),
+            Some(previous_unit),
+            "{name}: the installed unit must be untouched: {stderr}"
+        );
+        assert!(
+            !host.root.join("usr/local/bin/volto.prev").exists(),
+            "{name}: the refusal must come before the previous binary is copied aside: {stderr}"
+        );
+        assert_eq!(
+            host.calls("systemctl"),
+            "",
+            "{name}: the running service must be left alone: {stderr}"
+        );
+    }
 }
 
 /// The update check runs with the `RUST_LOG` the service unit sets, so a value

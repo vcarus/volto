@@ -400,7 +400,7 @@ volto --check-config --config /etc/volto/config.toml
 
 The check runs with the `RUST_LOG` the service unit sets, or without one when the unit sets none (see [Logs](#logs)). If the answer is no, nothing is installed, the running service is not touched, and the run fails with the candidate's own message, with file, line and column, on stderr. Asking before the swap is the only time the answer is worth having: afterwards the service is already down, and the guard below has restored the release you were trying to leave.
 
-Whether the candidate can be asked at all is decided by looking for the flag in its own `--help`, not by running it and reading how it fails, so a release from before the flag existed is never mistaken for a bad configuration. Such a release goes unchecked, so a rollback *past* the release that introduced `--check-config` has only the advice below.
+Whether the candidate can be asked at all is decided by looking for the flag in its own `--help`, not by running it and reading how it fails, so a release from before the flag existed is never mistaken for a bad configuration. Such a release goes unchecked, so a rollback *past* the release that introduced `--check-config` has only the advice below. A candidate this host cannot execute at all, such as a binary built for another architecture, has no `--help` to read and is refused before the swap.
 
 ### Rolling back
 

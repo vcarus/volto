@@ -583,14 +583,33 @@ check_config_as_the_unit() {
 # A candidate that cannot be asked leaves the run exactly as it was before any
 # of this existed: the downgrade advisory above is what the operator gets.
 #
+# A candidate the shell cannot execute at all is not one of those. The shell
+# answers it with 126 (the kernel refused the file, as it refuses a binary
+# built for another architecture, or the interpreter it names is missing) or
+# 127, and no volto exits with either on --help, which clap answers with 0.
+# Installed, it would fail its start and be rolled back with the service down
+# in between, so it is refused here, before anything is swapped.
+#
 # The check runs with the RUST_LOG the unit gives the service
 # (read_unit_rust_log), because a value the candidate refuses at startup would
 # otherwise pass here, be swapped in, fail to start and be rolled back, on
 # every timer run.
 check_config_with() {
-    local binary="$1" help output
+    local binary="$1" help output status=0
 
-    help="$("$binary" --help 2>&1)" || help=""
+    help="$("$binary" --help 2>&1)" || status=$?
+    case "$status" in
+        0) ;;
+        126 | 127)
+            {
+                echo "==> volto $VERSION cannot be executed on this host"
+                echo "$help"
+                note "nothing was installed; the $SERVICE_NAME service still runs ${INSTALLED:-what it had}"
+            } >&2
+            die "refusing to install volto $VERSION: its binary cannot be executed here"
+            ;;
+        *) help="" ;;
+    esac
     case "$help" in
         *--check-config*) ;;
         *)
