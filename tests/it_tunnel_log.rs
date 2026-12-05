@@ -397,8 +397,8 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
 /// A 200 that is not sent dials nothing, and its line carries the fields that
 /// exist before a dial and none of the dial's.
 ///
-/// The refusing address and the client's address are this test's own, so the
-/// lines found are not another test's.
+/// Every line is matched by its connection's address, which is this test's
+/// own, so the lines found are not another test's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -422,11 +422,11 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
             &[
                 " DEBUG ",
                 "failed to connect to target",
+                &format!("remote={remote} "),
                 &format!("authority=\"{refusing}\""),
             ],
         )
         .await;
-    assert_eq!(field_text(&unreachable, "remote"), remote, "{unreachable}");
     assert_eq!(
         numeric_field(&unreachable, "resolve_ms"),
         0,
@@ -471,17 +471,20 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     for absent in ["target=", "connect_ms=", "attempts="] {
         assert!(!tcp.contains(absent), "nothing was dialled: {tcp}");
     }
+    // Matched by the connection as well as by the address: the address is a
+    // port the system gave out and took back, and it can give the same port to
+    // another test of this binary, whose refused dial then names it too.
+    let dialled = buffer.lines_since(
+        mark,
+        &[
+            "failed to connect to target",
+            &format!("remote={} ", field_text(&tcp, "remote")),
+            &format!("authority=\"{unsent}\""),
+        ],
+    );
     assert!(
-        buffer
-            .lines_since(
-                mark,
-                &[
-                    "failed to connect to target",
-                    &format!("authority=\"{unsent}\"")
-                ]
-            )
-            .is_empty(),
-        "a 200 that was not sent must dial nothing"
+        dialled.is_empty(),
+        "a 200 that was not sent must dial nothing: {dialled:?}"
     );
 }
 
