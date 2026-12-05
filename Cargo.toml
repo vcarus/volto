@@ -337,7 +337,7 @@ tokio = { version = "1.50", features = ["test-util"] }
 # `getrusage` in `tests/it_bench.rs`, the one raw libc call in the tree: rustix
 # does not wrap it.
 libc = "0.2"
-# Property tests over the parsers that read untrusted bytes, and the CI-side
+# Property tests over the parsers that read untrusted bytes, and the stable
 # half of a two-part arrangement: `cargo fuzz` needs a nightly toolchain, and
 # the dev host has stable Rust only, so coverage-guided fuzzing lives in the
 # `fuzz/` crate, which fuzz.yml runs daily and the dev host in a container,

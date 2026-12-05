@@ -4,9 +4,9 @@
 # watchdog (D124).
 #
 # No cargo test can reach these. They need systemd as PID 1, the unit's sandbox
-# and root, so this runs in the `test` job of .github/workflows/ci.yml after
-# `cargo test`, on a hosted runner, where systemd is PID 1 and sudo asks for no
-# password. It cannot run on the macOS development host.
+# and root, so this runs in the `interop` job of .github/workflows/ci.yml, after
+# that job's servers have stopped, on a hosted runner, where systemd is PID 1
+# and sudo asks for no password. It cannot run on the macOS development host.
 #
 # The binary is installed by script/install-selfsigned.sh, so the tracked unit
 # reaches systemd unchanged, through the real installer. Test timings come from
