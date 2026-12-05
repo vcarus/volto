@@ -155,6 +155,48 @@ async fn open_uni_tolerant(
     Some(stream)
 }
 
+/// [`open_uni_tolerant`], with the type and `bytes` put on the wire one byte
+/// per STREAM frame.
+///
+/// Each byte is written alone, and the next only once the client's stack has
+/// sent a STREAM frame after it, so the byte left in a frame of its own rather
+/// than coalesced with the next write. The server therefore reads every frame
+/// header and payload of the script cut at every offset, which a script
+/// written whole never makes it do.
+async fn open_uni_a_byte_at_a_time(
+    connection: &quicapi::Connection,
+    stream_type: u64,
+    bytes: &[u8],
+) -> Option<quicapi::SendStream> {
+    let mut stream = connection.open_uni().await.ok()?;
+    let mut wire = BytesMut::new();
+    varint::put_varint(&mut wire, stream_type);
+    wire.extend_from_slice(bytes);
+
+    for byte in wire.iter() {
+        let frames_before = connection.stats().frame_tx.stream;
+        if stream.write_all(&[*byte]).await.is_err() {
+            break;
+        }
+        while connection.stats().frame_tx.stream == frames_before
+            && connection.close_reason().is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    }
+    Some(stream)
+}
+
+/// How [`drive_control_script_delivered`] puts the legal prefix of a script on
+/// the control stream.
+#[derive(Debug, Clone, Copy)]
+enum Delivery {
+    /// The whole prefix in one write.
+    Whole,
+    /// One byte per STREAM frame ([`open_uni_a_byte_at_a_time`]).
+    ByteAtATime,
+}
+
 // ---------------------------------------------------------------------------
 // Property 1: the control stream's frame-sequence rules
 // ---------------------------------------------------------------------------
@@ -556,6 +598,16 @@ fn the_sentinel_decides(events: &[ControlEvent], end: ControlEnd) -> bool {
 /// draws, instead of with the code of a later event. `end` applies only to a
 /// script with no offence.
 async fn drive_control_script(events: &[ControlEvent], end: ControlEnd) -> (u64, String) {
+    drive_control_script_delivered(events, end, Delivery::Whole).await
+}
+
+/// [`drive_control_script`], with the legal prefix delivered as `delivery`
+/// says. The offence and the ending are written whole either way.
+async fn drive_control_script_delivered(
+    events: &[ControlEvent],
+    end: ControlEnd,
+    delivery: Delivery,
+) -> (u64, String) {
     let (_endpoint, connection) = connect_quic(&lab().server).await;
 
     let (legal, offence) = match first_offence(events) {
@@ -566,7 +618,12 @@ async fn drive_control_script(events: &[ControlEvent], end: ControlEnd) -> (u64,
 
     // Held for the whole case: dropping a `quinn::SendStream` finishes it,
     // which is `FinishCleanly` whether the case asked for it or not.
-    let stream = open_uni_tolerant(&connection, STREAM_CONTROL, &prefix).await;
+    let stream = match delivery {
+        Delivery::Whole => open_uni_tolerant(&connection, STREAM_CONTROL, &prefix).await,
+        Delivery::ByteAtATime => {
+            open_uni_a_byte_at_a_time(&connection, STREAM_CONTROL, &prefix).await
+        }
+    };
     if let Some(mut stream) = stream {
         still_serving(&connection).await;
         match (offence, end) {
@@ -693,6 +750,38 @@ proptest! {
                     reason.contains(SENTINEL_REASON),
                     "events {events:?} ending {end:?}: the close came from an earlier frame, \
                      not the sentinel; the reason was {reason:?}"
+                );
+            }
+        });
+    }
+}
+
+proptest! {
+    // Each case writes its prefix a byte per packet, so it costs more than a
+    // case of property 1 and runs fewer times.
+    #![proptest_config(config(24))]
+
+    /// Property 1's verdict does not depend on how the bytes are cut: the same
+    /// scripts, with the legal prefix delivered one byte per STREAM frame, so
+    /// every frame header and payload reaches the server split at every
+    /// offset.
+    #[test]
+    fn the_control_stream_verdict_does_not_depend_on_how_its_bytes_are_cut(
+        (events, end) in any_control_script(),
+    ) {
+        let expected = script_verdict(&events, end);
+        run_case(async {
+            let (code, reason) =
+                drive_control_script_delivered(&events, end, Delivery::ByteAtATime).await;
+            assert_eq!(
+                code, expected,
+                "events {events:?} ending {end:?}, a byte at a time: the reason was {reason:?}"
+            );
+            if the_sentinel_decides(&events, end) {
+                assert!(
+                    reason.contains(SENTINEL_REASON),
+                    "events {events:?} ending {end:?}, a byte at a time: the close came from an \
+                     earlier frame, not the sentinel; the reason was {reason:?}"
                 );
             }
         });
