@@ -24,7 +24,7 @@ use common::{
     ALLOW_PRIVATE, GATE_LOCALHOST, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer,
     client_endpoint, echoes, field_text, finish_connect, is_version_negotiation, numeric_field,
     open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_tagged_udp_target,
-    spawn_udp_echo_target, spawn_udp_target, udp_round_trip,
+    spawn_udp_echo_target, spawn_udp_target, udp_round_trip, until,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -372,15 +372,10 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
         .expect("the client runs");
     log.wait_for_own_line(mark, forwarder.server_side, &["connection closed"])
         .await;
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while server.open_connections() != 1 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the server still holds bauta's connection: {} connections",
-            server.open_connections()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    until("the server lets go of bauta's connection", || {
+        server.open_connections() == 1
+    })
+    .await;
     assert_eq!(replay(&log, &server, flight).await, NONE);
     echoes(&mut plain_tunnel, b"plain, at the end").await;
 }

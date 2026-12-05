@@ -34,7 +34,7 @@ use bytes::{Buf, Bytes};
 use common::rawstream::H3_REQUEST_CANCELLED;
 use common::{
     ClientStream, H3Client, TIMEOUT, TestServer, echoes, open_tcp_tunnel, open_udp_session,
-    send_udp_payload, spawn_echo_target, spawn_flooding_udp_target, spawn_udp_echo_target,
+    send_udp_payload, spawn_echo_target, spawn_flooding_udp_target, spawn_udp_echo_target, until,
 };
 use volto::capsule::{self, CapsuleDecoder};
 use volto::quicapi;
@@ -59,9 +59,6 @@ const STREAM_WINDOW: u32 = 64 * 1024;
 /// pump still draining makes the tests easier to pass. What keeps that from
 /// happening is the margin.
 const PARK: Duration = Duration::from_millis(750);
-
-/// How often a wait reads the client's frame counters.
-const POLL: Duration = Duration::from_millis(10);
 
 /// Reads DATAGRAM capsules off a session's request stream until `payload`
 /// arrives.
@@ -201,19 +198,6 @@ async fn a_session_with_a_full_queue(server: &TestServer) -> (H3Client, u64, Cli
     .await;
 
     (client, qsid, stalled)
-}
-
-/// Waits until `condition` holds, reading it every [`POLL`], and fails after
-/// [`TIMEOUT`] with `what` in the message.
-async fn until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while !condition() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "{what}: not within {TIMEOUT:?}"
-        );
-        tokio::time::sleep(POLL).await;
-    }
 }
 
 /// Sends four times `INBOUND_QUEUE_DEPTH` datagrams at one session, so its queue

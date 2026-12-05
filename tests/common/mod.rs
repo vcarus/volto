@@ -31,12 +31,13 @@ mod server;
 mod server_table;
 mod targets;
 mod tls;
+mod wait;
 
 pub use h3client::{CONNECT_UDP, ClientStream, H3Client, Response};
 // Reached as `common::x`, as they were before the split. Each binary uses a
 // part of them, so a re-export some binary leaves unused is not a fault.
 #[allow(unused_imports)]
-pub use {exchange::*, log::*, probe::*, server::*, targets::*, tls::*};
+pub use {exchange::*, log::*, probe::*, server::*, targets::*, tls::*, wait::*};
 
 use std::net::SocketAddr;
 use std::panic::Location;

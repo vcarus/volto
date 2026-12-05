@@ -32,8 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::{
-    ALLOW_PRIVATE, H3Client, IMPATIENT, SharedBuffer, TIMEOUT, TestServer, connect_request, echoes,
-    numeric_field, open_tcp_tunnel, spawn_echo_target,
+    ALLOW_PRIVATE, H3Client, IMPATIENT, SharedBuffer, TestServer, connect_request, echoes,
+    numeric_field, open_tcp_tunnel, spawn_echo_target, until,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket};
@@ -444,16 +444,6 @@ async fn relays_resume_when_an_answer_nobody_takes_lapses() {
         waited < Duration::from_secs(2),
         "the relay was held past one idle timeout: the echo came {waited:?} after the request"
     );
-}
-
-/// Waits until `condition` holds, reading it every 10 ms, and fails after
-/// [`TIMEOUT`] with `what` in the message.
-async fn until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + TIMEOUT;
-    while !condition() {
-        assert!(Instant::now() < deadline, "{what}: not within {TIMEOUT:?}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 /// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of
