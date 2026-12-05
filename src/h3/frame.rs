@@ -979,29 +979,6 @@ fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Viola
             // says does "not contain content".
             DATA => Some(unexpected("a DATA frame before the final response")),
 
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
-            //# If an endpoint receives a SETTINGS frame on a
-            //# different stream, the endpoint MUST respond with a connection
-            //# error of type H3_FRAME_UNEXPECTED.
-            SETTINGS => Some(unexpected("a SETTINGS frame on a request stream")),
-
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
-            //# Receiving a
-            //# CANCEL_PUSH frame on a stream other than the control stream MUST
-            //# be treated as a connection error of type H3_FRAME_UNEXPECTED.
-            CANCEL_PUSH => Some(unexpected("a CANCEL_PUSH frame on a request stream")),
-
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
-            //# Receipt
-            //# of a MAX_PUSH_ID frame on any other stream MUST be treated as a
-            //# connection error of type H3_FRAME_UNEXPECTED.
-            MAX_PUSH_ID => Some(unexpected("a MAX_PUSH_ID frame on a request stream")),
-
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
-            //# A client MUST treat a GOAWAY frame on a stream other than
-            //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
-            GOAWAY => Some(unexpected("a GOAWAY frame on a request stream")),
-
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
             //# A client MUST treat
             //# receipt of a PUSH_PROMISE frame that contains a larger push ID than
@@ -1015,9 +992,17 @@ fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Viola
                 "a PUSH_PROMISE frame on a connection where no push was allowed",
             )),
 
-            // HEADERS is what a response is made of. An unknown type is
-            // skipped under §9.
-            _ => None,
+            // SETTINGS, CANCEL_PUSH, MAX_PUSH_ID and GOAWAY are refused as on
+            // a request stream, with the same codes and words. For GOAWAY the
+            // rule that applies here is §7.2.6's sentence for a client:
+            //
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.6
+            //# A client MUST treat a GOAWAY frame on a stream other than
+            //# the control stream as a connection error of type H3_FRAME_UNEXPECTED.
+            //
+            // HEADERS is what a response is made of, and the request arm
+            // passes it. An unknown type is skipped under §9.
+            _ => misplaced(StreamKind::Request, settings_seen, kind),
         },
     }
 }
