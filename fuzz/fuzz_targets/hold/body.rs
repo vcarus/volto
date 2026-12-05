@@ -1,8 +1,8 @@
 //! The body of the fuzz target `hold`: the run of an input's records through
 //! `volto::gate::Screening`, and the oracles. The format and the oracles are
 //! in the module documentation of `fuzz_targets/hold.rs`, which runs [`run`]
-//! under libFuzzer. `tests/it_gate_shapes.rs` runs this same file on stable,
-//! on the seeds it writes, so an oracle that is wrong for an ordinary input
+//! under libFuzzer. `tests/it_gate_shapes/seeds.rs` runs this same file on
+//! stable, on the seeds it writes, so an oracle that is wrong for an ordinary input
 //! fails there before it fails in CI.
 
 use std::collections::BTreeSet;

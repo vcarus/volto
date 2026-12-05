@@ -182,8 +182,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --test it_gate_shapes -- --exact \
-            the_fuzz_seed_corpus_is_written_with_the_verdicts_it_was_built_for \
-            the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for |
+            seeds::the_fuzz_seed_corpus_is_written_with_the_verdicts_it_was_built_for \
+            seeds::the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for |
             tee seeds.log
           grep -q '^test result: ok. 2 passed' seeds.log
           [ -n "$(ls -A "fuzz/corpus/${{ matrix.target }}")" ]

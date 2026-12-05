@@ -16,7 +16,7 @@
 //! carries a few real ones, and this mode is what actually explores the TLS
 //! parsing behind them.
 //!
-//! The seeds are written by a test in `tests/it_gate_shapes.rs`, so `cargo
+//! The seeds are written by a test in `tests/it_gate_shapes/seeds.rs`, so `cargo
 //! test` refreshes `fuzz/corpus/gate/` and the mode byte in front of each seed
 //! is kept in step with the two constants below.
 

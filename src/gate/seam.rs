@@ -21,7 +21,7 @@ use crate::tls::{EchKey, EchKeySet};
 ///
 /// Both live in [`crate::hello`], the one ClientHello parser the gate, the TLS
 /// provider and the tests share. They are re-exported here, hidden and public,
-/// for the fuzz target and `tests/it_gate_shapes.rs`, which hand CRYPTO bytes
+/// for the fuzz target and `tests/it_gate_shapes/`, which hand CRYPTO bytes
 /// to the reader directly, because the only other way to reach it is to spell
 /// a whole Initial packet that authenticates, which a fuzzer cannot do by luck.
 #[doc(hidden)]
@@ -175,7 +175,8 @@ pub const SEALED_FRAMES_MAX: usize = 0x3fff - 1 - 16;
 /// the frames and this function seals them. The keys are the client's Initial
 /// keys, from the server's own key code (`tls::client_initial_keys`). That
 /// code is checked against RFC 9001 Appendix A in both directions, and
-/// `tests/it_gate_shapes.rs` opens a packet sealed here with rustls's keys.
+/// `tests/it_gate_shapes/judgement.rs` opens a packet sealed here with
+/// rustls's keys.
 ///
 /// The header is the plainest a client sends: QUIC v1, no Source Connection
 /// ID, no token, a two-byte Length field and a one-byte packet number
@@ -210,7 +211,8 @@ pub fn sealed_initial(dcid: &[u8; 8], number: u8, frames: &[u8]) -> Vec<u8> {
 }
 
 /// The ECH key of the `hold` fuzz target, built from fixed bytes so that the
-/// seeds `tests/it_gate_shapes.rs` writes carry ECH that opens under it.
+/// seeds `tests/it_gate_shapes/seeds.rs` writes carry ECH that opens under
+/// it.
 #[doc(hidden)]
 pub fn hold_input_key() -> EchKey {
     EchKey::from_private_bytes(&[0x42; 32], "public.example", 7, 0).expect("the hold input key")

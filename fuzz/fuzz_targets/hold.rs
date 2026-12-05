@@ -72,14 +72,14 @@
 //!
 //! The ECH keys are fixed: the current one ([`gate::hold_input_key`],
 //! config_id 7) and the previous one ([`gate::hold_input_previous_key`],
-//! config_id 8). The seeds written by a test in `tests/it_gate_shapes.rs`
+//! config_id 8). The seeds written by a test in `tests/it_gate_shapes/seeds.rs`
 //! carry ECH that opens under either, in both record forms, which a fuzzer
 //! could not produce by luck. The input is read
 //! by [`gate::HoldInput`], the same reader that test runs each seed through,
 //! so the two cannot read one input differently.
 //!
-//! The body is `hold/body.rs`, which `tests/it_gate_shapes.rs` also runs, on
-//! the seeds it writes.
+//! The body is `hold/body.rs`, which `tests/it_gate_shapes/seeds.rs` also
+//! runs, on the seeds it writes.
 //!
 //! One byte of input asks for at most one sealed Initial of 1200 bytes per
 //! three bytes of record header, which is sealed once, opened by the hold, and

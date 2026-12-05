@@ -902,7 +902,7 @@ fn refused_before_anything(outcome: &Outcome, what: &str) {
     );
 }
 
-/// The client shape `it_gate_shapes::a_hello_retry_request_under_ech_completes_through_the_hold`
+/// The client shape `it_gate_shapes::wire::a_hello_retry_request_under_ech_completes_through_the_hold`
 /// uses draws a HelloRetryRequest from the production group list: it offers
 /// ML-KEM-768 alone first, which this server does not accept, and
 /// X25519MLKEM768 second, for which it sent no share.
