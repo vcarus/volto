@@ -147,8 +147,8 @@ pub enum Dropped {
     /// A packet of the flight carried frames that do not parse, or a frame no
     /// Initial packet may carry.
     Frames,
-    /// An ECH extension that names neither key's config_id, or that the key it
-    /// names does not open.
+    /// An ECH extension that names neither key's config_id, that the key it
+    /// names does not open, or that is not a well-formed outer extension.
     EchNotOpened,
     /// An ECH extension a key opened, already admitted from another address.
     Replayed,

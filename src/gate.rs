@@ -645,7 +645,8 @@ fn log_drop(remote: SocketAddr, dropped: Dropped) {
         Dropped::Conflict => "two of its packets carry different bytes at one offset",
         Dropped::Frames => "a packet of it carries frames an Initial packet may not",
         Dropped::EchNotOpened => {
-            "its ECH extension names no configured key, or does not open under the one it names"
+            "its ECH extension names no configured key, does not open under the one it names, or \
+             is not a well-formed outer extension"
         }
         Dropped::Replayed => "its ECH was already admitted from another address",
         Dropped::EchRequired => "it carries no ECH extension and security.require_ech is on",
