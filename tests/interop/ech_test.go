@@ -139,8 +139,11 @@ func TestECHWithTheServersListIsAcceptedUnderRequireECH(t *testing.T) {
 
 // With a list for another key, or with no list, the client hears nothing: its
 // handshake ends in a timeout, not in an error the server sent.
+//
+// A server that is not running also answers nothing, so after the silent cases
+// the server's own list has to complete a handshake with ECH accepted.
 func TestECHWithoutTheServersKeyGetsNoReply(t *testing.T) {
-	addr, _, other := echEnv(t)
+	addr, list, other := echEnv(t)
 	for _, tc := range []struct {
 		name string
 		list []byte
@@ -163,5 +166,16 @@ func TestECHWithoutTheServersKeyGetsNoReply(t *testing.T) {
 				t.Fatalf("with %s the handshake must time out with no answer, got: %v", tc.name, err)
 			}
 		})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	conn, err := dialECH(t, ctx, addr, list, 10*time.Second)
+	if err != nil {
+		t.Fatalf("after the silent cases the ECH server no longer answers its own list: %v", err)
+	}
+	defer conn.CloseWithError(0, "")
+	if !conn.ConnectionState().TLS.ECHAccepted {
+		t.Fatal("ECH not accepted after the silent cases")
 	}
 }
