@@ -1108,10 +1108,11 @@ async fn target_to_client(
 /// `Bytes` quinn is holding, so a `reserve` that cannot be satisfied from it
 /// allocates a whole new one. Asking only when fewer than a window remains
 /// lets consecutive reads come out of the same block. See [`RELAY_BLOCK_SIZE`]
-/// for the arithmetic, and the tests below for the two halves of it that are
-/// pinned: every read, with its header room, is offered
-/// [`RELAY_BUF_SIZE`], and a block carries at least
-/// `RELAY_BLOCK_SIZE - RELAY_BUF_SIZE` before it is replaced.
+/// for the arithmetic. `every_read_is_offered_a_full_window` and
+/// `consecutive_reads_come_out_of_one_block` in `tcp/tests.rs` pin its two
+/// halves: every read, with its header room, is offered [`RELAY_BUF_SIZE`],
+/// and a block carries at least `RELAY_BLOCK_SIZE - RELAY_BUF_SIZE` before it
+/// is replaced.
 ///
 /// Called while `buf` is empty, before the header room is written into it. A
 /// `reserve` made with bytes already in `buf` asks for more than one block:
