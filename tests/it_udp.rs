@@ -1053,6 +1053,56 @@ async fn a_payload_at_the_maximum_size_does_not_abort_the_session() {
     );
 }
 
+/// The other side of the boundary above: a payload one byte past the largest a
+/// UDP datagram can carry aborts the session, through the real server, and the
+/// connection carries on.
+///
+/// RFC 9298 §5: "An endpoint that receives an HTTP Datagram using Context ID
+/// zero whose UDP Proxying Payload field is longer than 65527 MUST abort the
+/// corresponding stream." The size is the literal 65528 rather than
+/// `datagram::MAX_UDP_PAYLOAD + 1`, so this test pins the
+/// number the server uses as well as its side of the boundary. The unit test
+/// `an_oversized_capsule_payload_aborts_the_session` checks the reset and the
+/// STOP_SENDING on a bare session; this one adds the connection surviving and a
+/// second session on it.
+#[tokio::test]
+async fn a_payload_one_past_the_maximum_aborts_the_session() {
+    use volto::capsule;
+
+    let server = TestServer::start().await;
+    let target = spawn_udp_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+
+    let (_, mut stream) = open_udp_session(&mut client, &server, target).await;
+    let stopped = stream.stopped();
+
+    let past_the_limit = vec![0x5c; 65528];
+    stream
+        .send_data(capsule::encode_datagram(
+            datagram::CONTEXT_ID_UDP_PAYLOAD,
+            &past_the_limit,
+        ))
+        .await
+        .expect("send a payload one byte past the maximum size");
+
+    ends_with_reset(&mut stream, H3_DATAGRAM_ERROR, "the oversized session").await;
+    let stopped = tokio::time::timeout(TIMEOUT, stopped)
+        .await
+        .expect("the server must stop the client's half of the aborted session")
+        .expect("a STOP_SENDING, not a stream that ended");
+    assert_eq!(
+        stopped.map(quicapi::VarInt::into_inner),
+        Some(H3_DATAGRAM_ERROR),
+        "the abort covers both directions of the request stream"
+    );
+
+    // One malformed session is a stream error, not a connection error.
+    let echo = spawn_udp_echo_target().await;
+    let (qsid, _second) = open_udp_session(&mut client, &server, echo).await;
+    let echoed = udp_round_trip(&client, qsid, b"after the abort").await;
+    assert_eq!(&echoed[..], b"after the abort");
+}
+
 /// A session accepted and closed on the spot asks the client to stop sending
 /// with H3_NO_ERROR, at once, on the CONNECT-UDP path as much as on the TCP one
 /// (`stops_with_no_error_at_once` says why both halves matter).
