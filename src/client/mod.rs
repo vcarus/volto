@@ -14,7 +14,8 @@
 pub mod config;
 mod handshake;
 mod link;
-mod socks5;
+#[doc(hidden)]
+pub mod socks5;
 mod surge;
 mod tcp;
 mod udp;

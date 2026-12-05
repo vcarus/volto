@@ -85,6 +85,7 @@ jobs:
           - huffman
           - qpack
           - request
+          - socks5
           - tls
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,8 +101,8 @@ jobs:
           workspaces: |
             .
             fuzz
-          # One entry for the eleven jobs, written by the job that builds both
-          # workspaces. An entry for each job would be eleven copies of the
+          # One entry for the twelve jobs, written by the job that builds both
+          # workspaces. An entry for each job would be twelve copies of the
           # same dependencies, and a full Actions cache evicts its oldest
           # entries, the corpus among them, without failing anything.
           shared-key: fuzz

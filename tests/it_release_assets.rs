@@ -1451,7 +1451,7 @@ fn the_fuzz_workflow_runs_every_target() {
         .collect();
 
     assert!(
-        files.len() >= 11,
+        files.len() >= 12,
         "fuzz/fuzz_targets holds {files:?}; the reader is broken, or targets were removed"
     );
     assert_eq!(

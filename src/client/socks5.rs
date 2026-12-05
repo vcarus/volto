@@ -17,6 +17,11 @@
 //! Each datagram of a UDP association starts with a header: two reserved
 //! bytes, a fragment number, and an address in the request's form. `bauta`
 //! takes only whole datagrams, whose fragment number is 0.
+//!
+//! The module is public, and hidden, for the `socks5` fuzz target and the
+//! properties in `tests/it_props.rs`, which call the parsers and encoders
+//! directly (D83). The items they name are `pub`. The rest stay inside the
+//! crate.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -43,11 +48,11 @@ const IPV6: u8 = 4;
 ///
 /// The length byte allows 255. A DNS name in text form is at most 253
 /// characters, so a longer one names no host.
-const MAX_DOMAIN: usize = 253;
+pub const MAX_DOMAIN: usize = 253;
 
 /// The most bytes a greeting and a request take together: a greeting with
 /// 255 methods, and a request with a 255-byte domain name.
-pub(crate) const MAX_HANDSHAKE: usize = (2 + 255) + (4 + 1 + 255 + 2);
+pub const MAX_HANDSHAKE: usize = (2 + 255) + (4 + 1 + 255 + 2);
 
 /// The answer to a greeting that offers "no authentication".
 pub(crate) const METHOD_ACCEPTED: [u8; 2] = [VERSION, NO_AUTHENTICATION];
@@ -70,7 +75,7 @@ pub(crate) const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::U
 
 /// Why a greeting is refused.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum GreetingRefusal {
+pub enum GreetingRefusal {
     /// The version is not 5. A client that speaks another version cannot read
     /// an answer, so none is sent.
     Version,
@@ -81,14 +86,14 @@ pub(crate) enum GreetingRefusal {
 
 /// A host and a port, as a SOCKS5 message names them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Address {
-    pub(crate) host: Host,
-    pub(crate) port: u16,
+pub struct Address {
+    pub host: Host,
+    pub port: u16,
 }
 
 /// The host of an [`Address`]: an IP address, or a name that stays a name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum Host {
+pub enum Host {
     Ip(IpAddr),
     Name(Box<str>),
 }
@@ -115,7 +120,7 @@ impl fmt::Display for Address {
 
 /// What a request asks for.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Command {
+pub enum Command {
     /// A TCP tunnel to the address.
     Connect(Address),
     /// A UDP association. The request's address is where the client expects
@@ -126,7 +131,7 @@ pub(crate) enum Command {
 
 /// Why a datagram from the SOCKS5 client is dropped.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Unusable {
+pub enum Unusable {
     /// Its fragment number is not 0.
     Fragment,
     /// Its header is cut short, or names no address `bauta` takes.
@@ -137,7 +142,7 @@ pub(crate) enum Unusable {
 ///
 /// `Ok(None)` when more bytes are needed, and `Ok(Some(length))` with the
 /// greeting's length when it is complete and offers "no authentication".
-pub(crate) fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
+pub fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
     let Some((&version, rest)) = bytes.split_first() else {
         return Ok(None);
     };
@@ -161,7 +166,7 @@ pub(crate) fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
 /// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))`
 /// for a complete request, with its length. `Err` carries the reply code to
 /// refuse the request with.
-pub(crate) fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
+pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
     let Some(&[version, command, _reserved]) = bytes.first_chunk::<3>() else {
         return Ok(None);
     };
@@ -183,7 +188,7 @@ pub(crate) fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
 
 /// Reads the header of a datagram from the SOCKS5 client, and returns the
 /// target it names and the payload behind it.
-pub(crate) fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
+pub fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
     let Some(&[_, _, fragment]) = datagram.first_chunk::<3>() else {
         return Err(Unusable::Malformed);
     };
@@ -197,13 +202,13 @@ pub(crate) fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> 
 }
 
 /// Writes the header of a datagram to the SOCKS5 client that names `address`.
-pub(crate) fn put_udp_header(out: &mut Vec<u8>, address: &Address) {
+pub fn put_udp_header(out: &mut Vec<u8>, address: &Address) {
     out.extend_from_slice(&[0, 0, 0]);
     put_address(out, address);
 }
 
 /// The reply with `code`, naming `bound` as the bound address.
-pub(crate) fn reply(code: u8, bound: SocketAddr) -> Vec<u8> {
+pub fn reply(code: u8, bound: SocketAddr) -> Vec<u8> {
     let mut reply = vec![VERSION, code, 0];
     put_address(
         &mut reply,

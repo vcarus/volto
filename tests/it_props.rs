@@ -1,18 +1,20 @@
-//! Property tests over the three hand-rolled parsers that read untrusted bytes,
-//! and over the destination policy's IPv6 forms that carry an IPv4 address.
+//! Property tests over the hand-rolled parsers that read untrusted bytes, and
+//! over the destination policy's IPv6 forms that carry an IPv4 address.
 //!
-//! `datagram`, `capsule` and `tunnel::udp::parse_target` all decode input a peer
-//! controls, and all three are small enough that the interesting failures are
-//! not "the happy path is wrong" but "some prefix, some chunking, some length
-//! nobody wrote a case for". The unit tests next to each module pin the cases a
-//! human thought of; these pin the shape of the answer for every input in a
-//! range, which is where a truncation or an off-by-one hides.
+//! `datagram`, `capsule`, `tunnel::udp::parse_target` and `client::socks5` all
+//! decode input a peer controls, and all four are small enough that the
+//! interesting failures are not "the happy path is wrong" but "some prefix,
+//! some chunking, some length nobody wrote a case for". The unit tests next to
+//! each module pin the cases a human thought of; these pin the shape of the
+//! answer for every input in a range, which is where a truncation or an
+//! off-by-one hides.
 //!
-//! The `datagram`, `capsule` and `authority` fuzz targets under `fuzz/` reach
-//! the same parsers and run once a day. This file states properties those
-//! targets do not assert, such as decoding that does not depend on chunking,
-//! runs them on stable Rust in every CI run, and shrinks a failure to a minimal
-//! case. The destination policy has no fuzz target. Run more cases with:
+//! The `datagram`, `capsule`, `authority` and `socks5` fuzz targets under
+//! `fuzz/` reach the same parsers and run once a day. This file states
+//! properties those targets do not assert, such as decoding that does not
+//! depend on chunking, runs them on stable Rust in every CI run, and shrinks a
+//! failure to a minimal case. The destination policy has no fuzz target. Run
+//! more cases with:
 //!
 //! ```sh
 //! PROPTEST_CASES=100000 cargo test --release --test it_props
@@ -39,6 +41,7 @@ use props::{config, pattern, payload, put_varint_in};
 use volto::capsule::{
     self, CAPSULE_TYPE_DATAGRAM, Capsule, CapsuleDecoder, MAX_DATAGRAM_CAPSULE_VALUE,
 };
+use volto::client::socks5::{self, Address, Command, Host, MAX_DOMAIN, MAX_HANDSHAKE};
 use volto::datagram::{
     self, CONTEXT_ID_UDP_PAYLOAD, DecodeError, MAX_QUARTER_STREAM_ID, MAX_UDP_PAYLOAD,
 };
@@ -1055,5 +1058,80 @@ proptest! {
 
         let [strict, _] = policies();
         prop_assert!(!strict.allows_address(IpAddr::V6(address)), "{}", address);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The SOCKS5 wire format of `bauta`
+// ---------------------------------------------------------------------------
+
+/// Any address a SOCKS5 message can name: an IPv4 or IPv6 address, or a name
+/// under the module's rule.
+fn socks5_address() -> impl Strategy<Value = Address> {
+    let name = prop::string::string_regex(&format!("[A-Za-z0-9._-]{{1,{MAX_DOMAIN}}}"))
+        .expect("a valid regex");
+    let host = prop_oneof![
+        any::<[u8; 4]>().prop_map(|octets| Host::Ip(Ipv4Addr::from(octets).into())),
+        any::<[u8; 16]>().prop_map(|octets| Host::Ip(Ipv6Addr::from(octets).into())),
+        name.prop_map(|name| Host::Name(name.into())),
+    ];
+    (host, any::<u16>()).prop_map(|(host, port)| Address { host, port })
+}
+
+proptest! {
+    #![proptest_config(config(256))]
+
+    /// A datagram header written for any address reads back as that address,
+    /// with the payload behind it.
+    #[test]
+    fn a_socks5_udp_header_reads_back_its_address(
+        address in socks5_address(),
+        payload in payload(64),
+    ) {
+        let mut bytes = Vec::new();
+        socks5::put_udp_header(&mut bytes, &address);
+        bytes.extend_from_slice(&payload);
+        prop_assert_eq!(socks5::udp_header(&bytes), Ok((address, &payload[..])));
+    }
+
+    /// Every strict prefix of a greeting and of a request needs more bytes, the
+    /// whole of each is read with its length whatever follows it, and the two
+    /// together fit in `MAX_HANDSHAKE` bytes.
+    #[test]
+    fn a_socks5_handshake_needs_more_until_each_message_is_whole(
+        other_methods in prop::collection::vec(1u8..=255, 0..255),
+        no_authentication_at in any::<prop::sample::Index>(),
+        address in socks5_address(),
+        connect in any::<bool>(),
+        after in payload(16),
+    ) {
+        let mut methods = other_methods;
+        methods.insert(no_authentication_at.index(methods.len() + 1), 0);
+        let mut greeting = vec![5, methods.len() as u8];
+        greeting.extend_from_slice(&methods);
+
+        // A request is the version, the command and a reserved byte, then the
+        // address as a datagram header writes it after its own three bytes.
+        let (command_byte, command) = if connect {
+            (1, Command::Connect(address.clone()))
+        } else {
+            (3, Command::UdpAssociate)
+        };
+        let mut request = Vec::new();
+        socks5::put_udp_header(&mut request, &address);
+        request[..3].copy_from_slice(&[5, command_byte, 0]);
+
+        prop_assert!(greeting.len() + request.len() <= MAX_HANDSHAKE);
+        for end in 0..greeting.len() {
+            prop_assert_eq!(socks5::greeting(&greeting[..end]), Ok(None), "{} bytes", end);
+        }
+        for end in 0..request.len() {
+            prop_assert_eq!(socks5::request(&request[..end]), Ok(None), "{} bytes", end);
+        }
+        let length = request.len();
+        request.extend_from_slice(&after);
+        prop_assert_eq!(socks5::request(&request), Ok(Some((command, length))));
+        greeting.extend_from_slice(&request);
+        prop_assert_eq!(socks5::greeting(&greeting), Ok(Some(methods.len() + 2)));
     }
 }
