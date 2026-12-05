@@ -6,8 +6,8 @@
 //! quinn-proto and [`keys`] use. libssl runs the TLS 1.3 state machine and
 //! hands over traffic secrets per encryption level through BoringSSL's QUIC
 //! method table; [`keys`] turns those into quinn's packet and header keys.
-//! This module implements quinn-proto's `crypto::ServerConfig` and
-//! `crypto::Session` over it. The client side, in [`client`], implements
+//! The [`server`] and [`session`] modules implement quinn-proto's
+//! `crypto::ServerConfig` and `crypto::Session` over it. The client side, in [`client`], implements
 //! `crypto::ClientConfig` and runs the same [`Session`] as a client, so a
 //! release build of either end compiles no rustls.
 //!

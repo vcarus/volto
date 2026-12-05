@@ -14,8 +14,9 @@
 //! PKCS#8 and an `ECHCONFIG` holding the ECHConfigList with its one ECHConfig.
 //! That is the layout rustls-pki-types reads as an "ECHConfig file"
 //! (`EchConfigListBytes::config_and_key_from_iter`), which is where the
-//! `ECHCONFIG` label comes from. This module reads the blocks itself so that a
-//! second key or a second list is refused rather than ignored.
+//! `ECHCONFIG` label comes from. The [`file`](mod@file) module reads the
+//! blocks itself so that a second key or a second list is refused rather than
+//! ignored.
 
 use std::path::Path;
 use std::sync::Arc;
