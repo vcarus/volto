@@ -9,6 +9,7 @@
 //!
 //! * [`alloc`]: the global allocator the binary installs, mimalloc on musl.
 //! * [`auth`]: HTTP Basic authentication of CONNECT requests.
+//! * `base64`: standard base64, both directions (a private module).
 //! * [`config`]: TOML configuration and its validation.
 //! * [`policy`]: the destination ACL: which targets may be reached.
 //! * [`tls`]: certificate/key loading and the server's TLS, volto's own quinn
@@ -74,6 +75,7 @@
 
 pub mod alloc;
 pub mod auth;
+mod base64;
 pub mod capsule;
 pub mod client;
 pub mod config;

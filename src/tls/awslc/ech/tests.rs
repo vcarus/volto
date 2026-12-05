@@ -13,23 +13,6 @@ fn the_key_file_text_is_written_into_a_buffer_of_its_own_size() {
     }
 }
 
-/// RFC 4648 §10: "BASE64("") = """, "BASE64("f") = "Zg=="" and the rest
-/// of that list.
-#[test]
-fn base64_matches_rfc_4648() {
-    for (input, output) in [
-        ("", ""),
-        ("f", "Zg=="),
-        ("fo", "Zm8="),
-        ("foo", "Zm9v"),
-        ("foob", "Zm9vYg=="),
-        ("fooba", "Zm9vYmE="),
-        ("foobar", "Zm9vYmFy"),
-    ] {
-        assert_eq!(base64(input.as_bytes()), output);
-    }
-}
-
 /// A generated key written out and read back is the same key: the same
 /// ECHConfigList, config_id and public name, and the same file text.
 #[test]

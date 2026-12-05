@@ -64,7 +64,6 @@ use crate::quicapi::TransportErrorCode;
 use crate::quicapi::crypto::TransportError;
 
 pub use client::{ClientSettings, client_config};
-pub(crate) use ech::base64;
 pub use ech::{EchKey, EchKeySet};
 pub(crate) use keys::ClientInitialKeys;
 use keys::Version;

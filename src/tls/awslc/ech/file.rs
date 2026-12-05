@@ -11,8 +11,9 @@ use zeroize::Zeroizing;
 use super::super::ffi;
 use super::{
     ECH_VERSION, EchKey, INFO_LABEL, KEM_X25519_HKDF_SHA256, X25519_KEY_LEN, X25519_PKCS8_PREFIX,
-    base64, hpke_key,
+    hpke_key,
 };
+use crate::base64::base64;
 use crate::hello::Reader;
 
 impl EchKey {
