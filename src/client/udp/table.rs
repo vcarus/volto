@@ -126,11 +126,7 @@ impl Table {
         now: Instant,
     ) -> u64 {
         if self.entries.len() >= MAX_ENTRIES
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(target, _)| target.clone())
+            && let Some(oldest) = self.oldest(false)
         {
             self.entries.remove(&oldest);
         }
@@ -150,16 +146,21 @@ impl Table {
     /// Ends the open flow used the longest time ago, and returns its permit
     /// for a new flow. `None` when no flow is open.
     pub(super) fn end_oldest_flow(&mut self) -> Option<OwnedSemaphorePermit> {
-        let oldest = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| matches!(entry.state, State::Open(..)))
-            .min_by_key(|(_, entry)| entry.used)
-            .map(|(target, _)| target.clone())?;
+        let oldest = self.oldest(true)?;
         match self.entries.remove(&oldest)?.state {
             State::Open(_, permit) => Some(permit),
             State::Refused(_) => None,
         }
+    }
+
+    /// The target whose entry was used the longest time ago, among the open
+    /// flows only when `open_only`.
+    fn oldest(&self, open_only: bool) -> Option<Arc<Address>> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !open_only || matches!(entry.state, State::Open(..)))
+            .min_by_key(|(_, entry)| entry.used)
+            .map(|(target, _)| target.clone())
     }
 
     /// Records that a payload from `target` crossed its flow.
