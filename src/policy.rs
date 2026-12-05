@@ -13,7 +13,7 @@
 //! # Normalization comes first
 //!
 //! `::ffff:127.0.0.1` is loopback written as IPv6, so every check starts with
-//! [`canonical`].
+//! `canonical`.
 //!
 //! # Two buckets
 //!
@@ -64,7 +64,7 @@ impl Policy {
     ///
     /// Checked before name resolution: it needs no address, and refusing early
     /// means a denied port cannot be used to make the proxy run DNS lookups.
-    pub fn allows_port(&self, port: u16) -> bool {
+    pub(crate) fn allows_port(&self, port: u16) -> bool {
         !self.denied_ports.contains(&port)
     }
 
@@ -88,7 +88,7 @@ impl Policy {
     ///
     /// A name that resolves to both a public and a private address keeps only the
     /// public ones, which is what makes DNS rebinding onto loopback pointless.
-    pub fn allowed_addresses(&self, addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    pub(crate) fn allowed_addresses(&self, addresses: &[SocketAddr]) -> Vec<SocketAddr> {
         addresses
             .iter()
             .copied()
@@ -114,7 +114,7 @@ impl Policy {
 /// `0.0.0.0` is the same blackhole: on a DNS64 network the resolver answers the
 /// A query with `0.0.0.0` and DNS64 synthesizes `64:ff9b::`. An empty list is
 /// not a blackhole.
-pub fn is_dns_blackhole(addresses: &[SocketAddr]) -> bool {
+pub(crate) fn is_dns_blackhole(addresses: &[SocketAddr]) -> bool {
     !addresses.is_empty()
         && addresses
             .iter()
@@ -134,7 +134,7 @@ pub(crate) fn routed_form(ip: IpAddr) -> IpAddr {
 /// Normalizes an address into the form the kernel will actually route.
 ///
 /// IPv4-mapped IPv6 (`::ffff:a.b.c.d`) becomes the IPv4 address it stands for.
-pub fn canonical(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonical(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_canonical(),
         v4 @ IpAddr::V4(_) => v4,

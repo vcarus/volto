@@ -67,7 +67,7 @@ pub struct Authenticator {
 /// No variant carries anything derived from the password: this type exists to be
 /// logged.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Denied {
+pub(crate) enum Denied {
     /// Neither `Proxy-Authorization` nor `Authorization` was present.
     Missing,
     /// A credentials field was present but unusable.
@@ -85,7 +85,7 @@ pub enum Denied {
 
 impl Denied {
     /// A short, credential-free description, suitable for a log field.
-    pub fn reason(&self) -> &'static str {
+    pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::Missing => "no credentials",
             Self::Malformed(reason) => reason,
@@ -94,7 +94,7 @@ impl Denied {
     }
 
     /// The user-id the client claimed, when it sent a parseable one.
-    pub fn username(&self) -> Option<&str> {
+    pub(crate) fn username(&self) -> Option<&str> {
         match self {
             Self::Rejected { username } => Some(username),
             _ => None,
@@ -106,7 +106,7 @@ impl Denied {
 ///
 /// One entry per credential field value that was tried and refused, the unit
 /// `[security] max_auth_failures` counts. A request carrying no credential value
-/// draws the single [`Denied::Missing`] entry, so there is always at least one,
+/// draws the single `Denied::Missing` entry, so there is always at least one,
 /// and never more than [`MAX_CREDENTIAL_VALUES`].
 ///
 /// Built only by [`Authenticator::authenticate`] and `From<Denied>`, which
@@ -119,7 +119,7 @@ impl Denials {
     ///
     /// The first one, which comes from the highest-priority header, so it is the
     /// one most likely to be the client's real attempt.
-    pub fn reported(&self) -> &Denied {
+    pub(crate) fn reported(&self) -> &Denied {
         &self.0[0]
     }
 
@@ -154,7 +154,7 @@ impl Authenticator {
     ///
     /// True when no users are configured, which makes this an open proxy;
     /// [`config::Config::warnings`] reports it at startup.
-    pub fn is_disabled(&self) -> bool {
+    pub(crate) fn is_disabled(&self) -> bool {
         self.users.is_empty()
     }
 
@@ -253,7 +253,7 @@ impl Authenticator {
 }
 
 /// The `Proxy-Authenticate` field a 407 response carries.
-pub fn challenge_fields() -> Fields {
+pub(crate) fn challenge_fields() -> Fields {
     let mut fields = Fields::new();
     fields.append(PROXY_AUTHENTICATE, FieldValue::from_static(CHALLENGE));
     fields
@@ -282,7 +282,7 @@ fn credentials(fields: &Fields) -> impl Iterator<Item = &FieldValue> {
 /// Counted rather than judged here, so the caller decides what to do with the
 /// number and this stays the one place that knows which fields carry
 /// credentials. Compare it against [`MAX_CREDENTIAL_VALUES`].
-pub fn credential_values(fields: &Fields) -> usize {
+pub(crate) fn credential_values(fields: &Fields) -> usize {
     credentials(fields).count()
 }
 

@@ -29,7 +29,7 @@ impl Names {
     }
 
     /// Whether the gate is off, which an empty list is.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.names.is_empty()
     }
 
@@ -39,7 +39,7 @@ impl Names {
     /// spelled absolutely, so the case is ignored and the dot is removed on
     /// each side, the held side at load. Nothing else is: no wildcards, no
     /// suffix matching. A name that is not on the list is not this server's.
-    pub fn accepts(&self, name: &str) -> bool {
+    pub(crate) fn accepts(&self, name: &str) -> bool {
         let name = root_relative(name);
         self.names
             .iter()
@@ -50,7 +50,7 @@ impl Names {
     /// that is not UTF-8 is on no list, and any other is judged by
     /// [`Names::accepts`]. The rule both of the gate's judgements apply to a
     /// `server_name`.
-    pub fn accepts_bytes(&self, name: &[u8]) -> bool {
+    pub(crate) fn accepts_bytes(&self, name: &[u8]) -> bool {
         std::str::from_utf8(name).is_ok_and(|text| self.accepts(text))
     }
 }

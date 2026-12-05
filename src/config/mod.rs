@@ -31,7 +31,7 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 
 pub(crate) use filter::level_filter;
-pub use filter::{FilterRefusal, filter_refusal, normalise_filter};
+pub(crate) use filter::{FilterRefusal, filter_refusal, normalise_filter};
 pub(crate) use parse_error::parse_error;
 pub(crate) use validate::validate_log_level;
 pub use warnings::copy_hidden_warnings;
@@ -56,7 +56,7 @@ const DEFAULT_LOG_LEVEL: &str = "info";
 /// running. Five seconds keeps that window short and still lets short
 /// exchanges complete. It is well below a service manager's own kill timeout
 /// (systemd's default `TimeoutStopSec` is 90s).
-pub const DEFAULT_SHUTDOWN_GRACE: u64 = 5;
+pub(crate) const DEFAULT_SHUTDOWN_GRACE: u64 = 5;
 
 /// Default UDP session idle timeout, in seconds.
 ///
@@ -71,7 +71,7 @@ pub const DEFAULT_UDP_SESSION_TIMEOUT: u64 = 180;
 /// which is 256 * 256 + 64 = 65600 here, against the `LimitNOFILE=131072` the
 /// shipped systemd unit sets. Raising either limit past that point means raising
 /// `LimitNOFILE` with it.
-pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
+pub(crate) const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 
 /// Default budget for reaching a target, in seconds.
 ///
@@ -90,7 +90,7 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 /// target that never answered. A shorter wait for those lets the client try
 /// again sooner. One lookup of 23,000 that succeeded took longer than five
 /// seconds. Zero removes the bound and leaves the wait to the operating system.
-pub const DEFAULT_CONNECT_TIMEOUT: u64 = 5;
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: u64 = 5;
 
 /// Default number of authentication failures tolerated on one connection.
 const DEFAULT_MAX_AUTH_FAILURES: u32 = 5;
@@ -110,7 +110,7 @@ const DEFAULT_MAX_STREAMS_BIDI: u32 = 1024;
 /// timeout the minimum of what the two endpoints advertise, and Surge advertises
 /// `max_idle_timeout` = 30,000 ms. So the production link times out at 30s
 /// however high this is set, which is still comfortably above the keep-alive.
-pub const DEFAULT_MAX_IDLE_TIMEOUT: u64 = 60;
+pub(crate) const DEFAULT_MAX_IDLE_TIMEOUT: u64 = 60;
 
 /// Default keep-alive interval, in seconds.
 ///
@@ -126,14 +126,14 @@ pub const DEFAULT_MAX_IDLE_TIMEOUT: u64 = 60;
 /// server-to-client PING, so a lost one is retransmitted by the PTO timer well
 /// inside 30s, whereas halving the interval would double the radio wakeups it
 /// costs a mobile client.
-pub const DEFAULT_KEEP_ALIVE_INTERVAL: u64 = 20;
+pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: u64 = 20;
 
 /// Default initial QUIC packet size, in bytes.
 ///
 /// 1200 is the floor QUIC guarantees (RFC 9000 §14) and the conservative choice on
 /// a tunnelled path, where anything larger risks a PMTU black hole. Path MTU
 /// discovery raises it from here unless `mtu_discovery` is off.
-pub const DEFAULT_INITIAL_MTU: u16 = 1200;
+pub(crate) const DEFAULT_INITIAL_MTU: u16 = 1200;
 
 /// The smallest `initial_mtu` QUIC permits (RFC 9000 §14).
 const MIN_INITIAL_MTU: u16 = 1200;
@@ -155,7 +155,7 @@ const MIN_INITIAL_MTU: u16 = 1200;
 /// applies the value to connections accepted from then on, which is why the
 /// mistake is rejected rather than tolerated: a `SIGHUP` with a typo here
 /// leaves a server that still answers `systemctl status` and nothing else.
-pub const MAX_INITIAL_MTU: u16 = 1452;
+pub(crate) const MAX_INITIAL_MTU: u16 = 1452;
 
 /// Default ceiling for path MTU discovery, in bytes.
 ///
@@ -169,7 +169,7 @@ pub const MAX_INITIAL_MTU: u16 = 1452;
 /// An acknowledged probe does not show that the path carries the size under
 /// load: 1436 is the largest UDP payload a measured relay path carried with DF
 /// set (D81), and it is below 1452, so it holds on either family.
-pub const DEFAULT_MTU_UPPER_BOUND: u16 = 1436;
+pub(crate) const DEFAULT_MTU_UPPER_BOUND: u16 = 1436;
 
 /// The largest `mtu_upper_bound` this server accepts, in bytes.
 ///
@@ -182,7 +182,7 @@ pub const DEFAULT_MTU_UPPER_BOUND: u16 = 1436;
 /// upper bound the path cannot carry costs failed probes or lost traffic until
 /// the detector fires (see [`DEFAULT_MTU_UPPER_BOUND`]); an `initial_mtu` the
 /// path cannot carry makes the server unreachable.
-pub const MAX_MTU_UPPER_BOUND: u16 = 1472;
+pub(crate) const MAX_MTU_UPPER_BOUND: u16 = 1472;
 
 /// Default round-trip time assumed before the first measurement, in milliseconds.
 ///
@@ -260,7 +260,7 @@ pub const DEFAULT_SOCKET_SEND_BUFFER: usize = 2 * 1024 * 1024;
 /// socket buffer keys above this instead, naming the API limit, so a typo cannot
 /// silently become a different number. `0` still leaves the socket alone.
 #[allow(clippy::as_conversions)]
-pub const MAX_SOCKET_BUFFER: usize = i32::MAX as usize;
+pub(crate) const MAX_SOCKET_BUFFER: usize = i32::MAX as usize;
 
 /// Default number of concurrent tunnels allowed on one QUIC connection.
 ///
@@ -285,7 +285,7 @@ const DEFAULT_DENIED_PORTS: &[u16] = &[25];
 /// default is deliberately generous: handshakes that legitimately need several
 /// packets before the first reply (QUIC retransmits, some game protocols) must
 /// not break.
-pub const DEFAULT_UNANSWERED_PACKET_BUDGET: u32 = 64;
+pub(crate) const DEFAULT_UNANSWERED_PACKET_BUDGET: u32 = 64;
 
 /// The password `script/config.example.toml` ships, which no running server may
 /// keep.
@@ -378,7 +378,7 @@ impl std::fmt::Debug for User {
 /// trouble with the default can switch without recompiling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum CongestionControl {
+pub(crate) enum CongestionControl {
     /// volto's own controller, with its window at most 1.25 times the measured
     /// bandwidth-delay product, plus what the path's own loss takes out of it;
     /// see [`crate::congestion`]. The default.
@@ -412,7 +412,7 @@ pub enum CongestionControl {
 /// How the preference shapes the lookups is in [`crate::net::OtherFamily`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum IpFamilyPreference {
+pub(crate) enum IpFamilyPreference {
     /// Try IPv4 addresses before IPv6 ones. The default.
     Ipv4,
     /// Try IPv6 addresses before IPv4 ones.
@@ -434,9 +434,9 @@ pub struct Limits {
     /// connection lasts (`tunnel::tcp` module docs). Both uses reach the tunnel
     /// as [`crate::tunnel::Context::stall_budget`]. A configuration key cannot
     /// be renamed without breaking every deployed file, so the name stays.
-    pub udp_session_timeout: u64,
+    pub(crate) udp_session_timeout: u64,
     /// Concurrent tunnels allowed on one QUIC connection.
-    pub max_targets_per_conn: u32,
+    pub(crate) max_targets_per_conn: u32,
     /// Simultaneously open QUIC connections. Zero means no limit.
     ///
     /// At the limit a newcomer whose address is validated evicts the oldest
@@ -447,13 +447,13 @@ pub struct Limits {
     /// Seconds allowed for reaching a target. Zero disables the budget.
     ///
     /// See [`DEFAULT_CONNECT_TIMEOUT`].
-    pub connect_timeout: u64,
+    pub(crate) connect_timeout: u64,
     /// Which address family a resolved target is tried on first.
     ///
     /// Applied once, at the single point where a name becomes a list of
     /// addresses, so both tunnel kinds see the same order; see
     /// [`IpFamilyPreference`] for why the default departs from the resolver's.
-    pub ip_family_preference: IpFamilyPreference,
+    pub(crate) ip_family_preference: IpFamilyPreference,
     /// Answer a CONNECT's 200 once its target is admitted, before the target
     /// connection is made. On by default (D135).
     ///
@@ -466,7 +466,7 @@ pub struct Limits {
     /// established, the proxy sends a HEADERS frame containing a 2xx series
     /// status code to the client". CONNECT-UDP is not affected. See
     /// `tunnel::tcp`'s `establish`.
-    pub answer_before_connect: bool,
+    pub(crate) answer_before_connect: bool,
     /// Concurrent client-initiated bidirectional streams per QUIC connection,
     /// once a request on it has passed the credentials check.
     ///
@@ -476,21 +476,21 @@ pub struct Limits {
     /// configured value.
     ///
     /// Between 1 and 65536; see `MAX_STREAMS_BIDI_CEILING`.
-    pub max_streams_bidi: u32,
+    pub(crate) max_streams_bidi: u32,
     /// Seconds a QUIC connection may go without traffic before it is closed.
     ///
     /// See [`DEFAULT_MAX_IDLE_TIMEOUT`].
-    pub max_idle_timeout: u64,
+    pub(crate) max_idle_timeout: u64,
     /// Seconds between keep-alive packets. Zero disables them.
     ///
     /// Must be below half of [`Limits::max_idle_timeout`]; see
     /// [`DEFAULT_KEEP_ALIVE_INTERVAL`] for why.
-    pub keep_alive_interval: u64,
+    pub(crate) keep_alive_interval: u64,
     /// Size of the first QUIC packets, in bytes. Between 1200 and 1452.
     ///
     /// A UDP payload size rather than an IP packet size; see
     /// [`MAX_INITIAL_MTU`] for where the upper end of that range comes from.
-    pub initial_mtu: u16,
+    pub(crate) initial_mtu: u16,
     /// Probe for a larger path MTU than `initial_mtu` (RFC 8899 DPLPMTUD).
     ///
     /// On by default. Turning it off stops the upward search: packets start at
@@ -499,7 +499,7 @@ pub struct Limits {
     /// size to the 1200-byte floor for the rest of the connection, with nothing
     /// left to probe it back up. Trades throughput for predictability on a path
     /// that black-holes large packets.
-    pub mtu_discovery: bool,
+    pub(crate) mtu_discovery: bool,
     /// Ceiling for path MTU discovery, in bytes. Between `initial_mtu` and 1472.
     ///
     /// A UDP payload size like `initial_mtu`; see [`DEFAULT_MTU_UPPER_BOUND`]
@@ -508,10 +508,10 @@ pub struct Limits {
     /// `None` when the key is absent, which is what lets an absent ceiling
     /// follow `initial_mtu` up while a written one is checked exactly. Read the
     /// ceiling in effect through [`Limits::mtu_upper_bound`].
-    pub mtu_upper_bound: Option<u16>,
+    pub(crate) mtu_upper_bound: Option<u16>,
     /// QUIC congestion controller. Defaults to `bbr`, volto's own controller;
     /// see [`CongestionControl`].
-    pub congestion_control: CongestionControl,
+    pub(crate) congestion_control: CongestionControl,
     /// Milliseconds of round-trip time assumed before the first measurement.
     ///
     /// Seeds the handshake retransmission timers; see [`DEFAULT_INITIAL_RTT_MS`]
@@ -529,13 +529,13 @@ pub struct Limits {
     /// What the kernel grants and how it is read back is in [`crate::quic`]'s
     /// socket setup; see [`DEFAULT_SOCKET_RECV_BUFFER`]. At most
     /// [`MAX_SOCKET_BUFFER`].
-    pub socket_recv_buffer: usize,
+    pub(crate) socket_recv_buffer: usize,
     /// UDP socket send buffer to request, in bytes. Zero keeps the OS default.
     ///
     /// Startup-only, read back, warned about and bounded exactly like
     /// [`Limits::socket_recv_buffer`]; the ceiling on this side is
     /// `net.core.wmem_max`. See [`DEFAULT_SOCKET_SEND_BUFFER`].
-    pub socket_send_buffer: usize,
+    pub(crate) socket_send_buffer: usize,
 }
 
 /// `[security]`: destination policy and abuse mitigations.
@@ -600,14 +600,14 @@ pub struct Server {
     pub key: PathBuf,
     /// ALPN identifiers to advertise, in preference order.
     #[serde(default = "default_alpn")]
-    pub alpn: Vec<String>,
+    pub(crate) alpn: Vec<String>,
     /// Seconds to let existing tunnels finish after SIGTERM, at most an hour.
     ///
     /// Zero closes everything at once. The wait ends early if all tunnels finish
     /// sooner, so a generous value costs nothing in the common case. It is still
     /// a bound, which is why it has a ceiling of its own.
     #[serde(default = "default_shutdown_grace")]
-    pub shutdown_grace: u64,
+    pub(crate) shutdown_grace: u64,
     /// The ECH key file, or none for plain TLS 1.3.
     ///
     /// Written by `volto ech-keygen`: the X25519 private key and the one
@@ -627,11 +627,11 @@ pub struct Server {
     /// config_id a ClientHello names is what picks the key. See
     /// [`crate::tls::EchKeySet`].
     #[serde(default)]
-    pub ech_previous_key: Option<PathBuf>,
+    pub(crate) ech_previous_key: Option<PathBuf>,
     /// The key that masks every datagram between `bauta` and this server, or
     /// none. Read at startup only; see [`ObfuscationKey`].
     #[serde(default)]
-    pub obfuscation_key: Option<ObfuscationKey>,
+    pub(crate) obfuscation_key: Option<ObfuscationKey>,
 }
 
 /// `[server] obfuscation_key`: 32 bytes, written in the file as base64, which
@@ -648,7 +648,7 @@ pub struct Server {
 pub struct ObfuscationKey(zeroize::Zeroizing<[u8; OBFUSCATION_KEY_LEN]>);
 
 /// The length of [`ObfuscationKey`] in bytes.
-pub const OBFUSCATION_KEY_LEN: usize = 32;
+pub(crate) const OBFUSCATION_KEY_LEN: usize = 32;
 
 impl ObfuscationKey {
     /// The key's bytes.
@@ -703,7 +703,7 @@ pub struct Log {
     /// "handshake fine, nothing flows" can be diagnosed at frame level. It also
     /// hands anyone who can read that file the plaintext of every session, so it
     /// is off by default and warned about when on.
-    pub keylog: bool,
+    pub(crate) keylog: bool,
 }
 
 fn default_alpn() -> Vec<String> {
@@ -752,12 +752,12 @@ impl Default for Security {
 
 impl Limits {
     /// The UDP session idle timeout as a duration.
-    pub fn udp_session_timeout(&self) -> std::time::Duration {
+    pub(crate) fn udp_session_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.udp_session_timeout)
     }
 
     /// The QUIC idle timeout as a duration.
-    pub fn max_idle_timeout(&self) -> std::time::Duration {
+    pub(crate) fn max_idle_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.max_idle_timeout)
     }
 
@@ -769,13 +769,13 @@ impl Limits {
     /// The raise lets a file set `initial_mtu` up to 1452 without a ceiling;
     /// quinn would raise a lower ceiling to the starting size anyway, and this
     /// makes the value the logs see the one in use.
-    pub fn mtu_upper_bound(&self) -> u16 {
+    pub(crate) fn mtu_upper_bound(&self) -> u16 {
         self.mtu_upper_bound
             .unwrap_or_else(|| DEFAULT_MTU_UPPER_BOUND.max(self.initial_mtu))
     }
 
     /// `initial_rtt_ms` as a [`Duration`](std::time::Duration).
-    pub fn initial_rtt(&self) -> std::time::Duration {
+    pub(crate) fn initial_rtt(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.initial_rtt_ms)
     }
 
@@ -783,7 +783,7 @@ impl Limits {
     ///
     /// Read once per request rather than baked into the transport, so it is not
     /// one of the parameters a connection is stuck with for its whole life.
-    pub fn connect_timeout(&self) -> Option<std::time::Duration> {
+    pub(crate) fn connect_timeout(&self) -> Option<std::time::Duration> {
         match self.connect_timeout {
             0 => None,
             seconds => Some(std::time::Duration::from_secs(seconds)),
@@ -791,7 +791,7 @@ impl Limits {
     }
 
     /// The keep-alive interval, or `None` when keep-alives are disabled.
-    pub fn keep_alive_interval(&self) -> Option<std::time::Duration> {
+    pub(crate) fn keep_alive_interval(&self) -> Option<std::time::Duration> {
         match self.keep_alive_interval {
             0 => None,
             seconds => Some(std::time::Duration::from_secs(seconds)),
@@ -862,12 +862,12 @@ const MAX_EXPECTED_SNI: usize = 253;
 
 impl Server {
     /// The ALPN identifiers as byte vectors, the form the TLS provider takes.
-    pub fn alpn_wire(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn alpn_wire(&self) -> Vec<Vec<u8>> {
         self.alpn.iter().map(|p| p.as_bytes().to_vec()).collect()
     }
 
     /// The shutdown grace period as a duration.
-    pub fn shutdown_grace(&self) -> std::time::Duration {
+    pub(crate) fn shutdown_grace(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.shutdown_grace)
     }
 }

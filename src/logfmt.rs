@@ -2,16 +2,16 @@
 //!
 //! Operator-facing fields print the value, never Rust's `Option` spelling: a line
 //! reads `alpn=h3`, not `alpn=Some("h3")`. When the value is absent the field
-//! still appears, carrying [`ABSENT`]. Dropping it instead would make the shape
+//! still appears, carrying `ABSENT`. Dropping it instead would make the shape
 //! of the line depend on its contents, which is exactly what a `grep` or a log
 //! shipper cannot cope with.
 //!
 //! The rule is about *audience*, not about level: `info`/`warn` lines are read by
 //! whoever is running the server, so they print values. The `debug` forensic dump
-//! in [`crate::conn`] deliberately keeps `Debug` shapes: there the Rust spelling
+//! in `crate::conn` deliberately keeps `Debug` shapes: there the Rust spelling
 //! of a header map, or of an absent `:protocol`, *is* the evidence D3 needs.
 //!
-//! The third rule is about *provenance*: [`or_dash`] prints with `Display`, which
+//! The third rule is about *provenance*: `or_dash` prints with `Display`, which
 //! escapes nothing, so it is only for values the server produced or validated
 //! itself: the ALPN it negotiated from its own list, the SNI the server's TLS
 //! accepted as a DNS name (`names::host_name`), a `SocketAddr` it resolved. Bytes the peer chose (the user-id of
@@ -35,7 +35,7 @@
 //! formats itself. [`escaped_bytes`] handles them: applied where the peer's
 //! bytes enter the value rather than where the value is logged, it applies both
 //! rules at once and returns something the rest of the program may print with
-//! `Display` from then on. [`peer_error`] applies it to the value this server
+//! `Display` from then on. `peer_error` applies it to the value this server
 //! meets such bytes in, a QUIC connection error, so that every place one of
 //! those reaches a log line applies the rule by calling the same function.
 
@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::quicapi;
 
 /// What an absent value prints as.
-pub const ABSENT: &str = "-";
+pub(crate) const ABSENT: &str = "-";
 
 /// Longest peer-chosen token echoed into a log line whole.
 ///
@@ -140,7 +140,7 @@ pub fn escaped_bytes(token: &[u8]) -> String {
 ///
 /// Every other variant is this server's own account of what went wrong (a
 /// timeout, a transport error it raised itself) and is left alone.
-pub fn peer_error(error: quicapi::ConnectionError) -> quicapi::ConnectionError {
+pub(crate) fn peer_error(error: quicapi::ConnectionError) -> quicapi::ConnectionError {
     match error {
         quicapi::ConnectionError::ConnectionClosed(close) => {
             quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose {
@@ -194,11 +194,11 @@ fn truncated(head: &str, whole: usize) -> String {
 /// allowance. Nothing here is ever reset: the schedule covers the sampler's
 /// whole life.
 #[derive(Debug, Default)]
-pub struct Sampler(AtomicU64);
+pub(crate) struct Sampler(AtomicU64);
 
 impl Sampler {
     /// A sampler that has seen nothing yet.
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self(AtomicU64::new(0))
     }
 
@@ -210,7 +210,7 @@ impl Sampler {
     /// Wrapping is unreachable (a `u64` of refusals is longer than the hardware
     /// lasts) and harmless if it happened: zero is not a power of two, so the
     /// pass is quiet rather than wrong.
-    pub fn record(&self) -> Option<u64> {
+    pub(crate) fn record(&self) -> Option<u64> {
         let total = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         total.is_power_of_two().then_some(total)
     }
@@ -221,13 +221,13 @@ impl Sampler {
     /// sampler at all, which the log lines cannot show for a schedule whose
     /// whole point is that most occurrences produce none.
     #[cfg(test)]
-    pub fn seen(&self) -> u64 {
+    pub(crate) fn seen(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
 }
 
 /// Formats an optional log field: the value itself, or [`ABSENT`].
-pub fn or_dash<T: fmt::Display>(value: Option<T>) -> impl fmt::Display {
+pub(crate) fn or_dash<T: fmt::Display>(value: Option<T>) -> impl fmt::Display {
     /// Carries the option to the point tracing actually formats the field, so
     /// nothing is allocated for a field that a filter discards.
     struct OrDash<T>(Option<T>);
@@ -271,7 +271,7 @@ const MAX_ADDRESSES: usize = 8;
 /// are `SocketAddr`s this server parsed, not bytes a peer chose, which is the
 /// third rule above. Written as a lazy adapter so a filtered-out line pays for
 /// none of it.
-pub fn addresses(list: &[std::net::SocketAddr]) -> impl fmt::Display + '_ {
+pub(crate) fn addresses(list: &[std::net::SocketAddr]) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| {
         f.write_str("[")?;
         for (index, address) in list.iter().take(MAX_ADDRESSES).enumerate() {

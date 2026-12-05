@@ -12,7 +12,7 @@ const OWN_TARGET: &str = "volto";
 
 /// Why [`filter_refusal`] refuses a log filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FilterRefusal {
+pub(crate) enum FilterRefusal {
     /// The filter turns this server's own lines off, and with them every
     /// configuration warning, the open-proxy warning among them. Refused at
     /// startup from either source, so the log cannot be switched off without
@@ -28,7 +28,7 @@ pub enum FilterRefusal {
 
 impl FilterRefusal {
     /// The refusal, naming the source, the value and the accepted values.
-    pub fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             Self::Silences(message) | Self::NotALevel(message) => message,
         }
@@ -46,7 +46,7 @@ impl FilterRefusal {
 /// server. So both callers normalise once, judge the result, and install the
 /// same result. `EnvFilter` splits on every comma and drops empty pieces as
 /// well, so rejoining the trimmed pieces with commas changes nothing else.
-pub fn normalise_filter(filter: &str) -> String {
+pub(crate) fn normalise_filter(filter: &str) -> String {
     filter
         .split(',')
         .map(str::trim)
@@ -77,7 +77,7 @@ pub(crate) fn level_filter(level: &str) -> Result<EnvFilter> {
 /// [`FilterRefusal::NotALevel`]. A directive list is refused when it turns this
 /// server's own lines off (`silences_own_lines`). The list's syntax is not
 /// judged here: both callers ask `EnvFilter` first.
-pub fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal> {
+pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal> {
     let bare = !filter.contains([',', '=', '[']);
     if bare && filter.is_empty() {
         return Some(FilterRefusal::NotALevel(format!(
