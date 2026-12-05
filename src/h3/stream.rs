@@ -488,17 +488,7 @@ impl Stream {
     /// only DATA may follow, deciding it from each frame's header rather than
     /// after its payload.
     pub fn split(self) -> (Writer, Reader) {
-        let mut frames = self.frames;
-        frames.connect_completed();
-
-        (
-            self.writer,
-            Reader {
-                handle: self.handle,
-                frames,
-                deferred: None,
-            },
-        )
+        (self.writer, Reader::for_tunnel(self.handle, self.frames))
     }
 }
 
@@ -701,10 +691,14 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// The receiving half of a client's request stream whose CONNECT has
-    /// completed: `frames` already applies RFC 9114 §4.4's rules
-    /// ([`FrameReader::connect_completed`]).
-    pub(super) fn for_tunnel(handle: Handle, frames: FrameReader) -> Self {
+    /// The receiving half of a request stream whose CONNECT has completed.
+    ///
+    /// Puts `frames` under RFC 9114 §4.4's rules first
+    /// ([`FrameReader::connect_completed`]), so every tunnel's reader applies
+    /// them whoever builds it: [`Stream::split`] on the server, and the client
+    /// half once a 2xx has answered its CONNECT.
+    pub(super) fn for_tunnel(handle: Handle, mut frames: FrameReader) -> Self {
+        frames.connect_completed();
         Self {
             handle,
             frames,
@@ -990,13 +984,8 @@ mod tests {
     /// side of `upload`.
     fn tunnel_reader(upload: &mut loopback::Upload) -> Reader {
         let handle = Handle::for_tests(upload.server.clone());
-        let mut frames = FrameReader::on_request_stream(upload.take_recv(), handle.budget());
-        frames.connect_completed();
-        Reader {
-            handle,
-            frames,
-            deferred: None,
-        }
+        let frames = FrameReader::on_request_stream(upload.take_recv(), handle.budget());
+        Reader::for_tunnel(handle, frames)
     }
 
     /// Appends one frame of `kind` carrying `payload` to `wire`.
