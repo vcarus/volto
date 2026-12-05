@@ -39,7 +39,7 @@ pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, credentials: Ar
             tcp::run(local, &target.to_string(), &early, &link, &credentials).await;
         }
         // Bytes after the request mean nothing to an association.
-        Command::UdpAssociate => udp::run(local, link, credentials).await,
+        Command::UdpAssociate => udp::run(local, link).await,
     }
 }
 

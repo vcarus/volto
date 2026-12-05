@@ -36,13 +36,13 @@ const TEMPLATE_KEEPS: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// The fields of every request an association sends: the credentials, then
-/// `capsule-protocol: ?1`. The association builds them once.
+/// The fields of every CONNECT-UDP request: the credentials, then
+/// `capsule-protocol: ?1`. The link builds them once.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9297#section-3.4
 //# When using the Capsule Protocol, HTTP endpoints SHOULD send the
 //# Capsule-Protocol header field to simplify intermediary processing.
-pub(super) fn request_fields(credentials: &Fields) -> Fields {
+pub(in crate::client) fn request_fields(credentials: &Fields) -> Fields {
     let mut fields = credentials.clone();
     fields.append("capsule-protocol", FieldValue::from_static("?1"));
     fields
@@ -153,12 +153,8 @@ fn refusal(status: &Status) -> Outcome {
 
 /// Carries the payloads `queue` gives for `target`, and sends what the
 /// server sends back to `replies`, until the flow ends.
-///
-/// `fields` are the request's fields after the pseudo-header fields, from
-/// [`request_fields`].
 pub(super) async fn run(
     link: Arc<Link>,
-    fields: Arc<Fields>,
     target: Arc<Address>,
     mut queue: mpsc::Receiver<Bytes>,
     replies: mpsc::Sender<Reply>,
@@ -184,7 +180,7 @@ pub(super) async fn run(
     //#    Template after the URI Template expansion process has been
     //#    completed.
     let request = connection
-        .extended_connect("connect-udp", link.proxy(), &path, &fields)
+        .extended_connect("connect-udp", link.proxy(), &path, link.udp_fields())
         .await;
     let ExtendedConnect {
         writer,

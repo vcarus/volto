@@ -28,8 +28,8 @@ use tokio::time::Instant;
 use tracing::{error, info};
 
 use super::config::Address;
-use super::surge;
-use crate::h3api::{self, ClientConnection, Code};
+use super::{surge, udp};
+use crate::h3api::{self, ClientConnection, Code, Fields};
 use crate::logfmt::or_dash;
 use crate::quic::{ClientEndpoint, Target};
 use crate::tls::HandshakeData;
@@ -56,6 +56,9 @@ pub(super) struct Link {
     /// The server's authority as a UDP proxy, which every CONNECT-UDP request
     /// names: the SNI and the server's port.
     proxy: String,
+    /// The fields of every CONNECT-UDP request, after the pseudo-header
+    /// fields.
+    udp_fields: Fields,
     /// Held across an attempt, so that requests arriving during it wait for
     /// its result instead of starting attempts of their own. Shared with the
     /// task [`Link::release_after_goaway`] starts.
@@ -81,11 +84,18 @@ struct State {
 }
 
 impl Link {
-    /// A link to `server` over `endpoint`, sending `sni`.
-    pub(super) fn new(endpoint: ClientEndpoint, server: Address, sni: String) -> Self {
+    /// A link to `server` over `endpoint`, sending `sni`, whose requests
+    /// carry `credentials`.
+    pub(super) fn new(
+        endpoint: ClientEndpoint,
+        server: Address,
+        sni: String,
+        credentials: &Fields,
+    ) -> Self {
         Self {
             endpoint,
             proxy: format!("{sni}:{}", server.port()),
+            udp_fields: udp::request_fields(credentials),
             server,
             sni,
             state: Arc::default(),
@@ -102,6 +112,12 @@ impl Link {
     /// The server's authority as a UDP proxy.
     pub(super) fn proxy(&self) -> &str {
         &self.proxy
+    }
+
+    /// The fields of every CONNECT-UDP request, after the pseudo-header
+    /// fields.
+    pub(super) fn udp_fields(&self) -> &Fields {
+        &self.udp_fields
     }
 
     /// A connection that takes new requests, opened now if there is none.

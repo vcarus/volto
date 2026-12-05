@@ -96,7 +96,12 @@ impl Client {
             .with_context(|| format!("failed to bind socks5.listen = {}", config.listen))?;
         let client = Self {
             listener,
-            link: Arc::new(Link::new(endpoint, config.server, config.sni)),
+            link: Arc::new(Link::new(
+                endpoint,
+                config.server,
+                config.sni,
+                &config.credentials,
+            )),
             credentials: Arc::new(config.credentials),
         };
         info!(

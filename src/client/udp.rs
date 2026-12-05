@@ -39,7 +39,7 @@ use tracing::debug;
 use super::link::Link;
 use super::socks5::{self, Address, Unusable};
 use crate::datagram::MAX_UDP_PAYLOAD;
-use crate::h3api::Fields;
+pub(super) use flow::request_fields;
 use flow::{Outcome, Reply};
 use table::{Delivery, Table};
 
@@ -58,7 +58,7 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(crate::config::DEFAULT_UDP_SE
 const QUEUE: usize = 64;
 
 /// Serves one `UDP ASSOCIATE` on `local`, whose request has been read.
-pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, credentials: Arc<Fields>) {
+pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
     let bound = async {
         let socket = UdpSocket::bind(SocketAddr::new(local.local_addr()?.ip(), 0)).await?;
         let address = socket.local_addr()?;
@@ -89,7 +89,6 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, credentials: Arc<
         table: Table::default(),
         flows: JoinSet::new(),
         link,
-        fields: Arc::new(flow::request_fields(&credentials)),
         replies,
         record: Record::default(),
     };
@@ -128,8 +127,6 @@ struct Association {
     /// The flow tasks, each giving back its target, its id and how it ended.
     flows: JoinSet<(Arc<Address>, u64, Outcome)>,
     link: Arc<Link>,
-    /// The fields of every flow's request.
-    fields: Arc<Fields>,
     /// Cloned into every flow, for its replies.
     replies: mpsc::Sender<Reply>,
     record: Record,
@@ -285,7 +282,6 @@ impl Association {
         let id = self.table.open(target.clone(), queue, permit, now);
         let flow = flow::run(
             self.link.clone(),
-            self.fields.clone(),
             target.clone(),
             taken,
             self.replies.clone(),
