@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use scripts::{
-    Scratch, loadable_config_text, path_with_stubs, plant_binary_without_the_flag,
+    Scratch, command_words, loadable_config_text, path_with_stubs, plant_binary_without_the_flag,
     plant_placeholder_certificates, real_binary, real_tool, repo_root, run_within_deadline,
     scratch_tree, stderr_of, stdout_of, write_executable,
 };
@@ -488,23 +488,6 @@ fn the_password_is_on_no_command_line_the_installer_runs() {
         log.lines().all(|line| !line.contains(SECRET)),
         "the installer handed the password to another program:\n{log}"
     );
-}
-
-/// The first word of each command in the shell line `line`: at its start,
-/// after `$(`, `(`, a backtick, `|`, `&`, `;` or `{`, and past the words that
-/// precede a command and any variable assignment.
-fn command_words(line: &str) -> Vec<&str> {
-    const KEYWORDS: [&str; 11] = [
-        "if", "then", "else", "elif", "do", "while", "until", "!", "exec", "time", "command",
-    ];
-    line.split(['(', '`', '|', '&', ';', '{'])
-        .filter_map(|segment| {
-            segment.split_whitespace().find(|word| {
-                !KEYWORDS.contains(word)
-                    && !(word.contains('=') && !word.starts_with(['-', '"', '$', '[']))
-            })
-        })
-        .collect()
 }
 
 /// The installer runs no tool by its absolute path, which a recorder on

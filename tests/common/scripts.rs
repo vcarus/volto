@@ -561,3 +561,20 @@ pub fn loadable_config_text(
 #[path = "server_table.rs"]
 mod server_table;
 pub use server_table::server_section;
+
+/// The first word of each command in the shell line `line`: at its start,
+/// after `$(`, `(`, a backtick, `|`, `&`, `;` or `{`, and past the words that
+/// precede a command and any variable assignment.
+pub fn command_words(line: &str) -> Vec<&str> {
+    const KEYWORDS: [&str; 11] = [
+        "if", "then", "else", "elif", "do", "while", "until", "!", "exec", "time", "command",
+    ];
+    line.split(['(', '`', '|', '&', ';', '{'])
+        .filter_map(|segment| {
+            segment.split_whitespace().find(|word| {
+                !KEYWORDS.contains(word)
+                    && !(word.contains('=') && !word.starts_with(['-', '"', '$', '[']))
+            })
+        })
+        .collect()
+}
