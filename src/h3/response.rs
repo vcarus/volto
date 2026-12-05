@@ -8,37 +8,9 @@
 use std::borrow::Cow;
 
 use super::error::{Code, Violation};
-use super::message::{Fields, Status};
+use super::message::{CONNECTION_SPECIFIC_FIELDS, Fields, Status};
 use super::qpack::Field;
 use super::request::{owned_field_name, owned_field_value};
-
-/// The fields RFC 9110 §7.6.1 names as connection-specific, and `connection`
-/// itself.
-///
-/// RFC 9114 §4.2 makes any of them in a message malformed:
-///
-//= https://www.rfc-editor.org/rfc/rfc9114#section-4.2
-//# An endpoint MUST NOT generate
-//# an HTTP/3 field section containing connection-specific fields; any
-//# message containing connection-specific fields MUST be treated as
-//# malformed.
-///
-/// The list after `connection` is RFC 9110 §7.6.1's: "Proxy-Connection",
-/// "Keep-Alive", "TE", "Transfer-Encoding" and "Upgrade". RFC 9114 §4.2 lets
-/// TE appear only in a request ("which MAY be present in an HTTP/3 request
-/// header"), so in a response it is refused like the others.
-///
-/// The server half refuses only `connection` at this layer and judges the
-/// rest in `crate::tunnel`, where it can answer with a status. A client has
-/// no status to send back, so the whole list is judged here.
-const CONNECTION_SPECIFIC: [&str; 6] = [
-    "connection",
-    "proxy-connection",
-    "keep-alive",
-    "te",
-    "transfer-encoding",
-    "upgrade",
-];
 
 /// Turns a decoded field section into a response status and its fields, or
 /// says why it is malformed.
@@ -156,7 +128,23 @@ fn add_field(
     let value = owned_field_value(value)
         .ok_or_else(|| malformed("a field value with a forbidden character"))?;
 
-    if CONNECTION_SPECIFIC.contains(&&*name) {
+    // Every name of [`CONNECTION_SPECIFIC_FIELDS`]. RFC 9114 §4.2 makes any
+    // of them in a message malformed:
+    //
+    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2
+    //# An endpoint MUST NOT generate
+    //# an HTTP/3 field section containing connection-specific fields; any
+    //# message containing connection-specific fields MUST be treated as
+    //# malformed.
+    //
+    // RFC 9114 §4.2 lets TE appear only in a request ("which MAY be present
+    // in an HTTP/3 request header"), so in a response it is refused like the
+    // others.
+    //
+    // The server half refuses only `connection` at this layer and judges the
+    // rest in `crate::tunnel`, where it can answer with a status. A client
+    // has no status to send back, so the whole list is judged here.
+    if CONNECTION_SPECIFIC_FIELDS.contains(&&*name) {
         return Err(malformed("a connection-specific field in a response"));
     }
 

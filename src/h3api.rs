@@ -6,7 +6,9 @@
 //! of what a proxy asks of HTTP/3, and it is short.
 //!
 //! The vocabulary of an HTTP message ([`Request`], [`Status`], [`Fields`]) is
-//! [`crate::h3::message`]'s, re-exported unwrapped. Nothing outside
+//! [`crate::h3::message`]'s, re-exported unwrapped, and so is the one list of
+//! connection-specific field names ([`CONNECTION_SPECIFIC_FIELDS`]), which
+//! the tunnels and the client half both judge by. Nothing outside
 //! [`crate::h3`] reaches into it, so this module is the whole of what the crate
 //! may assume about HTTP/3.
 //!
@@ -54,7 +56,9 @@ pub use crate::h3::client::{
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
-pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
+pub use crate::h3::message::{
+    CONNECTION_SPECIFIC_FIELDS, FieldValue, Fields, Method, Request, Status,
+};
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
 pub use crate::h3::{MAX_FIELD_SECTION_SIZE, varint};
 

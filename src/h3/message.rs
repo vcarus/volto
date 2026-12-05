@@ -405,6 +405,25 @@ pub fn field_name(bytes: &[u8]) -> Option<&str> {
     token(bytes).filter(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase()))
 }
 
+/// The fields RFC 9110 §7.6.1 names as connection-specific, and `connection`
+/// itself, as HTTP/3 spells field names.
+///
+/// The list after `connection` is RFC 9110 §7.6.1's: "Proxy-Connection",
+/// "Keep-Alive", "TE", "Transfer-Encoding" and "Upgrade". RFC 9114 §4.2 makes
+/// a message that carries any of them malformed, except TE in a request. Each
+/// user says which of them it judges: the client half all six in a response
+/// ([`super::response::build_response`]), the server's request decoder
+/// `connection` and the value of `te` ([`super::request`]), and
+/// `crate::tunnel` the other four in a request.
+pub const CONNECTION_SPECIFIC_FIELDS: [&str; 6] = [
+    "connection",
+    "proxy-connection",
+    "keep-alive",
+    "te",
+    "transfer-encoding",
+    "upgrade",
+];
+
 /// Whether `byte` is an RFC 9110 §5.6.2 `tchar`.
 ///
 /// Every VCHAR except the delimiters: DQUOTE and `(),/:;<=>?@[\]{}`.

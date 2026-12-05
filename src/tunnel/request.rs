@@ -1,6 +1,6 @@
 //! How a request is routed, and the host and port rules both routes share.
 
-use crate::h3api::{Method, Request};
+use crate::h3api::{CONNECTION_SPECIFIC_FIELDS, Method, Request};
 
 /// The `:protocol` token that asks for a UDP tunnel (RFC 9298 §3).
 const CONNECT_UDP: &str = "connect-udp";
@@ -60,23 +60,20 @@ pub fn connection_specific_field(req: &Request) -> Option<&'static str> {
     CONNECTION_SPECIFIC_FIELDS
         .iter()
         .copied()
+        .filter(|name| !JUDGED_BY_THE_DECODER.contains(name))
         .find(|name| req.fields.contains(name))
 }
 
-/// RFC 9110 §7.6.1's connection-specific fields other than `Connection`.
+/// The two names of [`CONNECTION_SPECIFIC_FIELDS`] this module does not judge.
 ///
-/// Four of the five that section lists. The fifth is `TE`, which RFC 9114 §4.2
-/// exempts when it says `trailers` and nothing else. That sentence is quoted in
-/// the HTTP/3 layer's request decoder, where the value is checked and where the
-/// answer is the reset a malformed field section gets. So `TE` is not judged
-/// here, and its absence from this list is the exemption rather than an
-/// oversight.
-const CONNECTION_SPECIFIC_FIELDS: [&str; 4] = [
-    "proxy-connection",
-    "keep-alive",
-    "transfer-encoding",
-    "upgrade",
-];
+/// `connection` is refused by the HTTP/3 layer's request decoder, as the doc
+/// of [`connection_specific_field`] says. The other is `te`, which RFC 9114
+/// §4.2 exempts when it says `trailers` and nothing else. That sentence is
+/// quoted in the same decoder, where the value is checked and where the answer
+/// is the reset a malformed field section gets. So `te` is not judged here, and
+/// its place in this list is the exemption rather than an oversight. The four
+/// names left are judged here.
+const JUDGED_BY_THE_DECODER: [&str; 2] = ["connection", "te"];
 
 /// Reads a port the way RFC 3986 §3.2.3 spells one, as the number it names.
 ///
