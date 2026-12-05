@@ -485,8 +485,9 @@ enum State {
 ///
 /// Public, though nothing outside this module constructs one at run time:
 /// [`FrameReader`] is what the server uses, and `crate::h3api` deliberately
-/// re-exports neither. `tests/it_fuzz.rs` needs it, to state the properties
-/// about chunk boundaries and about which frame type belongs on which stream
+/// re-exports neither. `tests/it_fuzz.rs` and the fuzz target
+/// `fuzz/fuzz_targets/frame.rs` need it, to state the properties about chunk
+/// boundaries and about which frame type belongs on which stream
 /// against the state machine itself: a byte at a time, at chosen split points,
 /// on a [`StreamKind`] the test picks. Over a loopback QUIC connection, quinn
 /// would choose the packetisation.
@@ -1020,6 +1021,11 @@ fn parse(stream: StreamKind, kind: BufferedKind, payload: Bytes) -> Result<Frame
     match kind {
         BufferedKind::Headers => Ok(Frame::Headers(payload)),
         BufferedKind::Settings => {
+            // The server's rules reach `StreamKind::Control` too, the
+            // permissive kind the suite's client and the fuzz target read any
+            // stream with. There they differ from the client's only in the
+            // debug line `parse_settings` writes for an
+            // ENABLE_CONNECT_PROTOCOL outside 0 and 1.
             let role = if stream == StreamKind::ClientControl {
                 Role::Client
             } else {

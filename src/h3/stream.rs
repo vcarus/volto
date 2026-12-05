@@ -493,11 +493,11 @@ impl Stream {
     ///
     /// Both tunnels call this after answering the CONNECT with a 2xx, before
     /// anything reads the stream again: CONNECT-UDP immediately, and a TCP
-    /// tunnel that answers before its target connects (D135) once the target
-    /// has answered. So this is also where "the CONNECT method has completed"
-    /// happens for the reader: from here it applies RFC 9114 §4.4's rule that
-    /// only DATA may follow, deciding it from each frame's header rather than
-    /// after its payload.
+    /// tunnel once its target has connected, whether the 2xx went out before
+    /// the connect (D135) or after it. So this is also where "the CONNECT
+    /// method has completed" happens for the reader: from here it applies
+    /// RFC 9114 §4.4's rule that only DATA may follow, deciding it from each
+    /// frame's header rather than after its payload.
     pub fn split(self) -> (Writer, Reader) {
         (self.writer, Reader::for_tunnel(self.handle, self.frames))
     }
