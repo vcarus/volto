@@ -106,6 +106,7 @@ impl DatagramPath {
                 match self.evictions.record() {
                     Some(evictions) => info!(
                         log_id = "zh8bm6bi",
+                        remote = %ctx.remote,
                         stream_id = self.stream_id,
                         quarter_stream_id = self.quarter_stream_id,
                         space,
@@ -177,6 +178,7 @@ impl DatagramPath {
         match self.oversize_drops.record() {
             Some(drops) => info!(
                 log_id = "ybux2nd9",
+                remote = %ctx.remote,
                 quarter_stream_id = self.quarter_stream_id,
                 encoded_len,
                 limit,

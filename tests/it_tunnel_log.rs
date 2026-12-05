@@ -116,6 +116,7 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
     // Comfortably above any QUIC datagram limit on a 1200-1500 byte path.
     let target = spawn_udp_target(|_| Some(vec![0x5a; 8000])).await;
     let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
     let mark = buffer.mark();
 
     let (qsid, _stream) = open_udp_session(&mut client, &server, target).await;
@@ -154,6 +155,12 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
             assert!(
                 line.contains("encoded_len=") && line.contains("limit=") && line.contains(" mtu="),
                 "the sentinel must carry the encoded length, the datagram limit and the path MTU: {line}"
+            );
+            // D127: a tunnel line carries its connection's `remote`, directly
+            // after the `log_id`.
+            assert!(
+                line.contains(&format!(" log_id=\"ybux2nd9\" remote={remote} ")),
+                "the sentinel must carry the connection's remote {remote} after its log_id: {line}"
             );
 
             // A drop between reports goes to DEBUG, so a line for one of them

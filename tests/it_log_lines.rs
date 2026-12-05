@@ -744,6 +744,7 @@ const ACCOUNTED: &[Accounted] = &[
                   session are logged at debug level until the count doubles",
         fields: &[
             "log_id",
+            "remote",
             "quarter_stream_id",
             "encoded_len",
             "limit",
@@ -777,6 +778,7 @@ const ACCOUNTED: &[Accounted] = &[
                   this session are logged at debug level until the count doubles",
         fields: &[
             "log_id",
+            "remote",
             "stream_id",
             "quarter_stream_id",
             "space",
