@@ -32,10 +32,10 @@ use std::time::Duration;
 
 use common::{
     ALLOW_PRIVATE, CLIENT_IDLE, GATE_LOCALHOST, H3Client, Leg, Offer, Relay, Relayed, SharedBuffer,
-    TestServer, bulk_alpn, client_endpoint, client_endpoint_with_transport, echoes, endpoint_from,
-    finish_connect_as, impatient_transport, is_version_negotiation, open_tcp_tunnel,
-    open_udp_session, roots_of, rustls_client, spawn_echo_target, spawn_udp_echo_target,
-    udp_answer, udp_answers, udp_answers_on, udp_relay, udp_round_trip, version_probe,
+    TestServer, bulk_alpn, client_endpoint, client_endpoint_with_transport, echoes,
+    finish_connect_as, impatient_rustls, impatient_transport, is_version_negotiation,
+    open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_udp_echo_target, udp_answer,
+    udp_answers, udp_answers_on, udp_relay, udp_round_trip, version_probe,
 };
 use rustls::pki_types::CertificateDer;
 use volto::quicapi;
@@ -78,14 +78,10 @@ fn impatient_offering(ca: &CertificateDer<'static>, alpn: &[&str]) -> quicapi::E
 /// second gate (section "The second gate" below). The server accepts no
 /// X25519 client (D137), which does not matter to a test that expects silence.
 fn impatient_in_one_packet(ca: &CertificateDer<'static>) -> quicapi::Endpoint {
-    endpoint_from(
-        rustls_client(
-            &Offer::Plain,
-            Some(&[rustls::crypto::aws_lc_rs::kx_group::X25519]),
-            roots_of(ca),
-            &["h3"],
-        ),
-        Some(impatient_transport()),
+    impatient_rustls(
+        ca,
+        &Offer::Plain,
+        &[rustls::crypto::aws_lc_rs::kx_group::X25519],
     )
 }
 

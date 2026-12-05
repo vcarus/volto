@@ -48,7 +48,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use common::{
     ALLOW_PRIVATE, CLIENT_IDLE, GATE_LOCALHOST, Leg, Offer, Relayed, SharedBuffer, TIMEOUT,
-    TempDir, TestServer, bulk_alpn, endpoint_from, impatient_transport, nameless_crypto, roots_of,
+    TempDir, TestServer, bulk_alpn, endpoint_from, impatient_rustls, nameless_crypto, roots_of,
     rustls_client, udp_answer, udp_answers, udp_relay,
 };
 use rustls::crypto::SupportedKxGroup;
@@ -2195,7 +2195,9 @@ struct Unlike {
 }
 
 /// Source Connection IDs: `process_decrypted_packet` discards an Initial
-/// whose Source Connection ID is not the first packet's.
+/// whose Source Connection ID is not the first packet's, so its CRYPTO bytes,
+/// which the hold read, never reach libssl. The changed packet opens a later
+/// datagram or is coalesced behind another packet, by layout.
 const ANOTHER_SOURCE_ID: [Unlike; 1] = [Unlike {
     what: "another Source Connection ID",
     pieces: &[1, 2],
@@ -2203,7 +2205,9 @@ const ANOTHER_SOURCE_ID: [Unlike; 1] = [Unlike {
 }];
 
 /// Tokens: `handle_packet` discards an Initial whose token is not the first
-/// packet's, in either direction.
+/// packet's, in either direction. RFC 9000 §8.1.3: "The client MUST include
+/// the token in all Initial packets it sends, unless a Retry replaces the
+/// token with a newer one."
 const ANOTHER_TOKEN: [Unlike; 2] = [
     Unlike {
         what: "a token the first packet did not carry",
@@ -2228,7 +2232,9 @@ const ANOTHER_TOKEN: [Unlike; 2] = [
 /// under the number it expands from the largest one read, so a packet sealed
 /// under the truncated number does not open for it. A repeat of the first
 /// packet's number quinn reads again, because it never records that one; the
-/// hold drops it too, by a rule of its own.
+/// hold drops it too, by a rule of its own. RFC 9000 §12.3: "A QUIC endpoint
+/// MUST NOT reuse a packet number within the same packet number space in one
+/// connection."
 const BAD_NUMBERS: [Unlike; 3] = [
     Unlike {
         what: "the number of the packet before it",
@@ -2258,6 +2264,9 @@ const BAD_NUMBERS: [Unlike; 3] = [
 
 /// Reserved Bits: quinn's endpoint drops a first datagram whose first packet
 /// has them set, and a connection closes over any later packet that has.
+/// RFC 9000 §17.2: "An endpoint MUST treat receipt of a packet that has a
+/// non-zero value for these bits after removing both packet and header
+/// protection as a connection error of type PROTOCOL_VIOLATION."
 const RESERVED_BITS: [Unlike; 1] = [Unlike {
     what: "Reserved Bits set",
     pieces: &[0, 1, 2],
@@ -2293,57 +2302,14 @@ fn unlike_flights_are_dropped(cases: &[Unlike]) {
     }
 }
 
-/// An Initial whose Source Connection ID is not that of the flight's first
-/// packet drops the flight, whether it opens a later datagram or is
-/// coalesced behind another packet.
-///
-/// quinn-proto's `Connection::process_decrypted_packet` discards such an
-/// Initial unread, so its CRYPTO bytes, which the hold read, never reach
-/// libssl.
-#[test]
-fn an_initial_with_another_source_connection_id_drops_its_flight() {
-    unlike_flights_are_dropped(&ANOTHER_SOURCE_ID);
-}
-
-/// An Initial whose token is not that of the flight's first packet drops the
-/// flight.
-///
-/// quinn-proto's `Connection::handle_packet` discards an Initial whose token
-/// is not the one the first packet carried. RFC 9000 §8.1.3: "The client MUST
-/// include the token in all Initial packets it sends, unless a Retry replaces
-/// the token with a newer one."
-#[test]
-fn an_initial_with_another_token_drops_its_flight() {
-    unlike_flights_are_dropped(&ANOTHER_TOKEN);
-}
-
-/// A packet number quinn-proto would not accept after the packets before it
-/// drops the flight: one its duplicate window has, one below that window,
-/// and one it expands to another number. A repeat of the first packet's
-/// number drops the flight as well.
-///
-/// RFC 9000 §12.3: "A QUIC endpoint MUST NOT reuse a packet number within the
-/// same packet number space in one connection."
-#[test]
-fn a_packet_number_quinn_would_not_accept_drops_its_flight() {
-    unlike_flights_are_dropped(&BAD_NUMBERS);
-}
-
-/// An Initial with its Reserved Bits set drops the flight, on the first packet
-/// of the flight and on any later one.
-///
-/// RFC 9000 §17.2: "An endpoint MUST treat receipt of a packet that has a
-/// non-zero value for these bits after removing both packet and header
-/// protection as a connection error of type PROTOCOL_VIOLATION."
-#[test]
-fn reserved_bits_drop_their_flight() {
-    unlike_flights_are_dropped(&RESERVED_BITS);
-}
-
 /// No flight is released whose ClientHello the hold assembled from a packet
 /// quinn-proto would not read as the hold reads it, whichever packet it is
 /// and however the packets are put into datagrams. The same flights with
 /// nothing changed are released, so each drop is the changed packet's doing.
+/// The changes are the four rules of `read_alike`, one list each: another
+/// Source Connection ID, another token, a packet number quinn would not
+/// accept, and Reserved Bits set. A failure names the change, the packet and
+/// the layout.
 #[test]
 fn no_flight_is_released_with_a_packet_quinn_reads_otherwise() {
     let crypto = nameless_crypto();
@@ -3676,32 +3642,44 @@ async fn a_three_datagram_first_flight_that_loses_its_third_completes_through_th
     relay.task.abort();
 }
 
-/// A quinn client on rustls with `offer`, `groups` in that order, and
-/// [`impatient_transport`], so that silence is a fast `TimedOut`.
-fn quick_client(
-    ca: &rustls::pki_types::CertificateDer<'static>,
-    offer: &Offer,
-    groups: &[&'static dyn SupportedKxGroup],
-) -> quicapi::Endpoint {
-    endpoint_from(
-        rustls_client(offer, Some(groups), roots_of(ca), &["h3"]),
-        Some(impatient_transport()),
-    )
-}
-
 /// What one quinn handshake with `offer` came to.
 async fn handshake_with(
     server: &TestServer,
     offer: &Offer,
     groups: &[&'static dyn SupportedKxGroup],
 ) -> Result<quicapi::Connection, quicapi::ConnectionError> {
-    let endpoint = quick_client(&server.ca, offer, groups);
+    let endpoint = impatient_rustls(&server.ca, offer, groups);
     let connecting = endpoint
         .connect(server.addr, "localhost")
         .expect("start connecting");
     tokio::time::timeout(CLIENT_IDLE * 3, connecting)
         .await
         .expect("a handshake ends one way or the other")
+}
+
+/// Asserts that one quinn handshake with `offer` hears nothing at all, so
+/// that its client gives up with `TimedOut`.
+///
+/// Written as a synchronous function returning a future so that
+/// `#[track_caller]` survives to the poll that panics (D66).
+#[track_caller]
+fn hears_nothing<'a>(
+    server: &'a TestServer,
+    offer: &'a Offer,
+    groups: &'a [&'static dyn SupportedKxGroup],
+    what: &'a str,
+) -> impl Future<Output = ()> + 'a {
+    let caller = std::panic::Location::caller();
+    async move {
+        let error = handshake_with(server, offer, groups)
+            .await
+            .expect_err("no handshake for a client the gate drops");
+        assert_matches!(
+            error,
+            quicapi::ConnectionError::TimedOut,
+            "{what} (at {caller}) must hear nothing: {error:?}"
+        );
+    }
 }
 
 /// With `require_ech` on, a real client holding the list connects, and one
@@ -3717,18 +3695,14 @@ async fn require_ech_admits_a_client_with_the_list_and_nothing_else() {
         .await
         .expect("a client with the list connects");
     for (what, offer) in [
-        ("no list", Offer::Plain),
-        ("another key's list", Offer::Ech(ech_key(9).config_list())),
-        ("GREASE", Offer::Grease),
+        ("a client with no list", Offer::Plain),
+        (
+            "a client with another key's list",
+            Offer::Ech(ech_key(9).config_list()),
+        ),
+        ("a client with GREASE", Offer::Grease),
     ] {
-        let error = handshake_with(&server, &offer, &groups)
-            .await
-            .expect_err("no handshake without the key");
-        assert_matches!(
-            error,
-            quicapi::ConnectionError::TimedOut,
-            "a client with {what} must hear nothing: {error:?}"
-        );
+        hears_nothing(&server, &offer, &groups, what).await;
     }
 
     let (open, _keys) = ech_server(&key, false, &["localhost"]).await;
@@ -3808,10 +3782,13 @@ async fn require_ech_is_reloadable_and_refused_without_a_key() {
         path.display()
     ));
     server.reload().expect("the reload applies");
-    let error = handshake_with(&server, &Offer::Plain, &groups)
-        .await
-        .expect_err("require_ech on: no handshake without the list");
-    assert_matches!(error, quicapi::ConnectionError::TimedOut, "{error:?}");
+    hears_nothing(
+        &server,
+        &Offer::Plain,
+        &groups,
+        "require_ech on: a client without the list",
+    )
+    .await;
     handshake_with(&server, &Offer::Ech(key.config_list()), &groups)
         .await
         .expect("a client with the list still connects");
@@ -3824,10 +3801,13 @@ async fn require_ech_is_reloadable_and_refused_without_a_key() {
         format!("{refused:#}").contains("security.require_ech"),
         "{refused:#}"
     );
-    let error = handshake_with(&server, &Offer::Plain, &groups)
-        .await
-        .expect_err("the refused reload left require_ech on");
-    assert_matches!(error, quicapi::ConnectionError::TimedOut, "{error:?}");
+    hears_nothing(
+        &server,
+        &Offer::Plain,
+        &groups,
+        "after the refused reload, which left require_ech on, a client without the list",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------

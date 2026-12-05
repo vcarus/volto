@@ -329,6 +329,20 @@ pub fn impatient_transport() -> quicapi::TransportConfig {
     transport
 }
 
+/// A quinn client on rustls trusting `ca`, with `offer`, the key exchange
+/// `groups` in that order, the `h3` ALPN and [`impatient_transport`], so that
+/// silence is a fast `TimedOut`.
+pub fn impatient_rustls(
+    ca: &CertificateDer<'static>,
+    offer: &Offer,
+    groups: &[&'static dyn SupportedKxGroup],
+) -> quicapi::Endpoint {
+    endpoint_from(
+        rustls_client(offer, Some(groups), roots_of(ca), &["h3"]),
+        Some(impatient_transport()),
+    )
+}
+
 /// A raw QUIC connection to `server` on [`windowless_transport`], for a test
 /// whose subject is a response the server cannot deliver.
 #[track_caller]
