@@ -134,7 +134,7 @@ enum Amplification {
         /// Packets this session may still send before the target answers.
         remaining: u32,
         /// Packets this session has charged to the connection's total so far.
-        /// [`crate::tunnel::quota::Unanswered::refund`] returns them when the
+        /// [`super::budget::Unanswered::refund`] returns them when the
         /// target first answers, so an answered session has cost the
         /// connection nothing.
         charged: u32,
@@ -566,7 +566,7 @@ impl<'a> Session<'a> {
             }
 
             // The connection's own total. Exhausting it ends this session
-            // rather than muting it; `quota::Unanswered::charge` says why.
+            // rather than muting it; `budget::Unanswered::charge` says why.
             if !self.ctx.unanswered.charge() {
                 match self.ctx.unanswered_closures.record() {
                     Some(closures) => warn!(

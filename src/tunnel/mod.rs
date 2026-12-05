@@ -32,8 +32,8 @@ mod walk;
 use std::time::Duration;
 
 pub(crate) use admit::{Admitted, admit_target, usable_addresses};
-pub use context::{Context, FailedSetups, Generation};
-pub use quota::{AuthFailures, CONNECTION_UNANSWERED_MULTIPLIER, Pending, Quota, Slot};
+pub use context::{AuthFailures, Context, FailedSetups, Generation};
+pub use quota::{Pending, Quota, Slot};
 pub use request::connection_specific_field;
 pub(crate) use request::{Route, parse_host, parse_port, route};
 #[cfg(test)]
@@ -44,6 +44,7 @@ pub(crate) use status::{
     ResolveFailure, Unreachable, accept_then_close, refuse, refuse_because, refuse_unreachable,
     refuse_with, respond,
 };
+pub use udp::budget::CONNECTION_UNANSWERED_MULTIPLIER;
 #[cfg(test)]
 pub(crate) use walk::first_reachable;
 pub use walk::{CONNECT_ATTEMPT_DELAY, MAX_ATTEMPTS_IN_FLIGHT, REMEMBERED_ATTEMPT_DELAY};

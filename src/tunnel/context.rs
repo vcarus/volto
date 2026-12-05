@@ -11,8 +11,9 @@ use crate::policy::Policy;
 use crate::quic::{AuthGate, MarkOutcome};
 use crate::quicapi;
 
-use super::quota::{self, AuthFailures, Quota};
+use super::quota::Quota;
 use super::slow::SlowAddresses;
+use super::udp::budget;
 
 /// Everything a request handler needs from the connection it arrived on.
 ///
@@ -167,7 +168,7 @@ pub struct Context {
     pub answer_before_connect: bool,
     /// Packets this connection's UDP sessions may send towards targets that
     /// have never answered, per session and in total (RFC 9298 §7, D84).
-    pub(crate) unanswered: quota::Unanswered,
+    pub(crate) unanswered: budget::Unanswered,
     /// How many sessions this connection has lost to the unanswered total, and
     /// when that is worth saying out loud again.
     ///
@@ -197,7 +198,7 @@ pub struct Context {
     pub limit_refusals: crate::logfmt::Sampler,
     /// A lower bound of the room left in quinn's outgoing datagram queue,
     /// shared by the connection's sessions because they share the queue.
-    pub(super) datagram_room: quota::DatagramRoom,
+    pub(super) datagram_room: budget::DatagramRoom,
 }
 
 /// One configuration generation as its connections use it: the configuration,
@@ -265,11 +266,11 @@ impl Context {
             slow_addresses,
             ip_family_preference: config.limits.ip_family_preference,
             answer_before_connect: config.limits.answer_before_connect,
-            unanswered: quota::Unanswered::new(config.security.unanswered_packet_budget),
+            unanswered: budget::Unanswered::new(config.security.unanswered_packet_budget),
             policy_refusals: crate::logfmt::Sampler::new(),
             limit_refusals: crate::logfmt::Sampler::new(),
             unanswered_closures: crate::logfmt::Sampler::new(),
-            datagram_room: quota::DatagramRoom::default(),
+            datagram_room: budget::DatagramRoom::default(),
             generation,
         }
     }
@@ -396,3 +397,123 @@ impl FailedSetups {
         )
     }
 }
+
+/// The authentication failures one connection has run up, in buckets.
+///
+/// Which bucket a failure lands in is what makes clearing them on success
+/// honest. `auth.users` is a list, so a peer can hold one valid credential and
+/// guess at another user's password with it: with one counter cleared by any
+/// success, it interleaves a good request between guesses and never reaches
+/// `max_auth_failures`. One counter *per user-id guessed at* closes that, and
+/// keeps the case the clearing exists for: one client, one credential, an app
+/// that drops the header now and then.
+///
+/// A single counter charged to the first failure that named somebody is not
+/// enough either: the peer opens each cycle with a deliberate failure as
+/// *itself*, which claims the counter, and its success as itself then clears
+/// the whole thing, guesses at everybody else included.
+///
+/// The cap is on the **total** across the buckets, not on any one of them. A
+/// per-bucket cap would hand a guesser `max_auth_failures - 1` free guesses for
+/// every configured user rather than that many for the whole connection.
+///
+/// One connection holds at most `|configured users| + 2` counters, and every key
+/// is a copy of a name from the configuration file, so a peer cannot grow this
+/// by inventing user-ids however many it invents.
+#[derive(Default)]
+pub struct AuthFailures {
+    /// One counter per configured user-id a failure has named, created when
+    /// that name is first guessed at.
+    ///
+    /// A success as that user clears its counter and nothing else. Keyed by a
+    /// name that compared equal to a configured one, so the key's length comes
+    /// from the configuration file rather than from the peer. A user-id too
+    /// long to log is cut by [`crate::logfmt::bounded_bytes`] where
+    /// `Authenticator::check` builds the refusal, and therefore matches nothing
+    /// here, so its guesses land in `unconfigured` below.
+    configured: std::collections::HashMap<String, u32>,
+    /// Failures naming a user-id nobody has.
+    ///
+    /// One bucket for all of them, and no success ever clears it: succeeding as
+    /// a user that does not exist is not a thing that can happen, so a success
+    /// says nothing about these at all. This is where a scan lands.
+    unconfigured: u32,
+    /// Failures that named nobody.
+    ///
+    /// They carried no user-id this server could read (no credentials field at
+    /// all, or one it could not parse), so they are the benign case: the app
+    /// that dropped the header, not the peer that guessed. Any success clears
+    /// this one, because any success is a client proving it is that client.
+    ///
+    /// It cannot be used to hide a guess: a guess names somebody and is
+    /// charged to that name's bucket however many credential-less requests are
+    /// sent around it.
+    anonymous: u32,
+}
+
+impl AuthFailures {
+    /// Records a failure, reporting whether the total has reached `cap`.
+    ///
+    /// `username` is the user-id the failing request claimed, or `None` when it
+    /// carried none this server could read. Which of the three kinds of bucket
+    /// it lands in is decided by asking `auth` whether that name is one the
+    /// operator configured. A `cap` of zero disables the cap.
+    pub(crate) fn record(
+        &mut self,
+        auth: &Authenticator,
+        username: Option<&str>,
+        cap: u32,
+    ) -> bool {
+        match username {
+            // A name that exists: its own bucket, which only a success as that
+            // user clears. Looked up before it is inserted, so only the first
+            // failure as a name copies it.
+            Some(username) if auth.is_configured(username) => {
+                match self.configured.get_mut(username) {
+                    Some(bucket) => *bucket = bucket.saturating_add(1),
+                    None => {
+                        self.configured.insert(username.to_owned(), 1);
+                    }
+                }
+            }
+            // A name nobody has, so nobody can ever succeed as it.
+            Some(_) => self.unconfigured = self.unconfigured.saturating_add(1),
+            // Nobody named at all: the benign case, cleared by any success.
+            None => self.anonymous = self.anonymous.saturating_add(1),
+        }
+
+        cap > 0 && self.total() >= cap
+    }
+
+    /// Clears what a success as `username` answers for: that user's own
+    /// bucket, and the failures that named nobody.
+    ///
+    /// `None` is a success on a server with no users configured, which has no
+    /// user's bucket to clear.
+    pub(crate) fn clear_for(&mut self, username: Option<&str>) {
+        // The request that forgot its header rather than the one that guessed:
+        // any success answers for those.
+        self.anonymous = 0;
+
+        if let Some(username) = username {
+            self.configured.remove(username);
+        }
+    }
+
+    /// Failures across every bucket, which is what the cap is measured against.
+    ///
+    /// Saturating rather than wrapping: `max_auth_failures = 0` disables the cap
+    /// and nothing then ever clears a bucket, so a connection left open long
+    /// enough could otherwise overflow the sum. Saturated is the correct answer:
+    /// a total that large is over any cap there could be.
+    fn total(&self) -> u32 {
+        self.configured
+            .values()
+            .copied()
+            .chain([self.unconfigured, self.anonymous])
+            .fold(0u32, u32::saturating_add)
+    }
+}
+
+#[cfg(test)]
+mod tests;

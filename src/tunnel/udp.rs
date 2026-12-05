@@ -49,6 +49,7 @@ use crate::h3api::{Request, Stream};
 use crate::tunnel::Context;
 
 mod block;
+pub(crate) mod budget;
 mod path;
 mod session;
 mod setup;

@@ -49,7 +49,7 @@ impl DatagramPath {
     /// The two readings are taken only when the cached answer does not cover
     /// the packet. A packet over the last limit read is checked against a
     /// fresh limit, and dropped if it is over that too. A packet for which
-    /// [`crate::tunnel::quota::DatagramRoom::claim`] shows no room has the room
+    /// [`super::budget::DatagramRoom::claim`] shows no room has the room
     /// read and graded. A packet under the limit with room goes straight to
     /// `send_datagram`, and a limit that has fallen since the last reading is
     /// caught there, as `TooLarge`.
@@ -199,8 +199,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::tunnel::quota::QUEUED_DATAGRAM_COST;
     use crate::tunnel::udp::block::{deliver, landed, socket_pair};
+    use crate::tunnel::udp::budget::QUEUED_DATAGRAM_COST;
 
     // -----------------------------------------------------------------------
     // The QUIC datagram path
