@@ -2760,8 +2760,13 @@ enum Masked {
         xor: u8,
         payload: usize,
     },
-    /// `count` first Initials under one first connection ID.
-    Burst { count: u16, offset: i8, nonce: u8 },
+    /// First Initials under one first connection ID, 17 for each byte of
+    /// `body`, whose tails carry that byte.
+    Burst {
+        offset: i8,
+        nonce: u8,
+        body: Vec<u8>,
+    },
     /// The datagrams of one receive call, `stride` bytes apart.
     Batch { stride: u16, buffer: Vec<u8> },
 }
@@ -2818,13 +2823,17 @@ fn obfuscation_input(clock: u8, records: &[(Clock, Masked)]) -> Vec<u8> {
                 input.extend((0..*payload).map(|index| (index % 251) as u8));
             }
             Masked::Burst {
-                count,
                 offset,
                 nonce,
+                body,
             } => {
                 input.push(moves | OBFUSCATION_BURST);
-                input.extend_from_slice(&count.to_be_bytes());
-                input.extend_from_slice(&[offset.to_be_bytes()[0], *nonce, 26]);
+                input.extend_from_slice(&[
+                    offset.to_be_bytes()[0],
+                    *nonce,
+                    u8::try_from(body.len()).unwrap(),
+                ]);
+                input.extend_from_slice(body);
             }
             Masked::Batch { stride, buffer } => {
                 input.push(moves | OBFUSCATION_BATCH);
@@ -2881,7 +2890,6 @@ fn masked(datagram: Vec<u8>) -> Vec<u8> {
 /// was built for.
 fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
     let server = Unmasking::SERVER_IDS;
-    let max = u16::try_from(Unmasking::MAX_TAILS).unwrap();
     let noise = {
         let mut noise: Vec<u8> = (0..1200).map(|index| (index % 251) as u8).collect();
         noise[..5].copy_from_slice(&[0xc3, 0xff, 0xff, 0xff, 0xff]);
@@ -3077,10 +3085,11 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
                 IN_2027,
                 &[(
                     STILL,
+                    // 241 bytes of 17 datagrams are 4097.
                     Masked::Burst {
-                        count: max + 1,
                         offset: 0,
                         nonce: 7,
+                        body: (0..=240).collect(),
                     },
                 )],
             ),
@@ -3100,24 +3109,67 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
                     (
                         STILL,
                         Masked::Burst {
-                            count: 8,
                             offset: 0,
                             nonce: 7,
+                            body: vec![1],
                         },
                     ),
                     (
                         PAST_THE_WINDOW,
                         Masked::Burst {
-                            count: 8,
                             offset: 0,
                             nonce: 7,
+                            body: vec![1],
                         },
                     ),
                 ],
             ),
             Outcomes {
-                admitted: 16,
-                evicted: 8,
+                admitted: 34,
+                evicted: 17,
+                ..none.clone()
+            },
+        ),
+        (
+            // The time of a short header's connection ID is its bytes 1 to
+            // 4, in a datagram of 9 bytes when the payload is empty.
+            "a-short-header-whose-connection-id-changed",
+            obfuscation_input(
+                IN_2027,
+                &[(
+                    STILL,
+                    Masked::Built {
+                        selector: SHORT_HEADER | RETIMED,
+                        offset: 0,
+                        nonce: 0,
+                        position: 3,
+                        xor: 1,
+                        payload: 0,
+                    },
+                )],
+            ),
+            Outcomes {
+                unidentified: 1,
+                ..none.clone()
+            },
+        ),
+        (
+            // Two equal bytes of a burst send the same datagrams twice.
+            "a-burst-that-sends-its-datagrams-twice",
+            obfuscation_input(
+                IN_2027,
+                &[(
+                    STILL,
+                    Masked::Burst {
+                        offset: 0,
+                        nonce: 7,
+                        body: vec![5, 5],
+                    },
+                )],
+            ),
+            Outcomes {
+                admitted: 17,
+                refused_replay: 17,
                 ..none.clone()
             },
         ),
@@ -3203,8 +3255,8 @@ fn the_obfuscation_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_fo
 }
 
 /// A record of an `obfuscation` input with every field drawn by `draw`, and
-/// the clock move before it. A burst is drawn short, because a random count
-/// is almost always the full four thousand datagrams.
+/// the clock move before it. A burst is drawn short, as the random bytes
+/// below draw it.
 fn drawn_record(draw: &mut impl FnMut() -> u64) -> (Clock, Masked) {
     let steps = (draw() % 32) as u8;
     let moves = if draw().is_multiple_of(4) {
@@ -3229,9 +3281,10 @@ fn drawn_record(draw: &mut impl FnMut() -> u64) -> (Clock, Masked) {
             payload: (draw() % 80) as usize,
         },
         2 => Masked::Burst {
-            count: (draw() % 24) as u16,
             offset: ((draw() % 140) as i16 - 70) as i8,
             nonce: (draw() % 4) as u8,
+            // Few values, so that a byte repeats and replays its datagrams.
+            body: (0..draw() % 4).map(|_| (draw() % 6) as u8).collect(),
         },
         _ => {
             let length = (draw() % 200) as usize;
@@ -3266,9 +3319,7 @@ fn the_obfuscation_fuzz_target_holds_on_short_and_drawn_inputs() {
         state ^= state << 17;
         state
     };
-    // A burst in random bytes reads a random count, which is the full four
-    // thousand datagrams three times in four, so these are few.
-    for _ in 0..60 {
+    for _ in 0..200 {
         let length = (draw() % 600) as usize;
         let input: Vec<u8> = (0..length).map(|_| draw() as u8).collect();
         obfuscation_target::run(&input);

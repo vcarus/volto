@@ -50,9 +50,11 @@ const FLIP_PLAIN: u8 = 3;
 const REPLAY: u8 = 4;
 const RETIME: u8 = 5;
 
-/// The most datagrams one burst record carries: enough to fill the server's
-/// set of tails and be refused past it.
-const MAX_BURST: usize = Unmasking::MAX_TAILS + 16;
+/// The datagrams a burst record sends for each byte of its body. A body of
+/// 241 distinct bytes is 4097 datagrams, one more than the server's set of
+/// tails holds, and a datagram costs about 4 microseconds in a release build,
+/// so the work of a burst grows with the bytes of input that ask for it.
+const BURST_PER_BYTE: u32 = 17;
 
 /// What became of the datagrams of one input, counted. Every datagram has
 /// exactly one outcome; `evicted` counts the tails the server let go.
@@ -121,11 +123,14 @@ pub fn run(data: &[u8]) -> Outcomes {
                 run.deliver(&buffer, stride);
             }
         }
-        assert!(
-            run.layers.tails_agree(),
-            "the server's two records of its tails differ"
-        );
     }
+    // Once per run: it reads every held tail, so after every record it
+    // would make a run of small records after a full set cost the set's size
+    // each time. The count of held tails is checked after every buffer.
+    assert!(
+        run.layers.tails_agree(),
+        "the server's two records of its tails differ"
+    );
     assert_eq!(
         run.outcomes.datagrams(),
         run.datagrams,
@@ -291,7 +296,8 @@ impl Run {
         let payload = input.bytes(usize::from(length));
 
         let id = Unmasking::SERVER_IDS[usize::from((selector >> 2) & 0x03)];
-        let mut plain = match selector & 0x03 {
+        let form = selector & 0x03;
+        let mut plain = match form {
             0 => long_header(
                 INITIAL,
                 &self
@@ -310,8 +316,9 @@ impl Run {
         }
         if damage == RETIME {
             // The first four bytes of the connection ID, which are the time
-            // in a first connection ID.
-            plain[DCID_LENGTH_OFFSET + 1 + position % 4] ^= xor;
+            // in a first connection ID. A short header's ID starts at byte 1.
+            let id_start = if form == 2 { 1 } else { DCID_LENGTH_OFFSET + 1 };
+            plain[id_start + position % 4] ^= xor;
         }
         let mut masked = self.sent(&plain);
         match damage {
@@ -326,30 +333,35 @@ impl Run {
         self.deliver(&masked, masked.len());
     }
 
-    /// A burst record: first Initials under one first connection ID, each
-    /// ending in a tail of its own, all at one clock reading.
+    /// A burst record: first Initials under one first connection ID, all at
+    /// one clock reading, [`BURST_PER_BYTE`] for each byte of the body. The
+    /// tail of each is the nonce, the body's byte and the datagram's index
+    /// within that byte's group, so two equal bytes send the same datagrams
+    /// again and distinct bytes send distinct tails.
     fn burst(&mut self, input: &mut Reader<'_>) {
-        let count = usize::from(input.u16()).min(MAX_BURST);
         let offset = input.byte();
         let nonce = input.byte();
-        let filler = usize::from(input.byte());
+        let length = input.byte();
+        let body = input.bytes(usize::from(length));
         let first = long_header(
             INITIAL,
             &self.layers.first_id(self.time(offset, 0), [nonce; 4]),
         );
-        for index in 0..count {
-            let mut plain = first.clone();
-            plain.resize(first.len() + filler + 12, nonce);
-            let index = u32::try_from(index).expect("a burst is short");
-            plain.extend_from_slice(&index.to_be_bytes());
-            let masked = if index == 0 {
-                self.sent(&plain)
-            } else {
-                let mut masked = plain;
-                self.layers.mask(&mut masked);
-                masked
-            };
-            self.deliver(&masked, masked.len());
+        for (group, &byte) in body.iter().enumerate() {
+            for index in 0..BURST_PER_BYTE {
+                let mut plain = first.clone();
+                plain.resize(first.len() + 11, nonce);
+                plain.push(byte);
+                plain.extend_from_slice(&index.to_be_bytes());
+                let masked = if group == 0 && index == 0 {
+                    self.sent(&plain)
+                } else {
+                    let mut masked = plain;
+                    self.layers.mask(&mut masked);
+                    masked
+                };
+                self.deliver(&masked, masked.len());
+            }
         }
     }
 
@@ -404,13 +416,16 @@ impl Run {
             .map(|(arrived, unmasked)| self.expect(arrived, unmasked))
             .collect();
 
-        let mut client = buffer.to_vec();
-        self.layers.client_receives(&mut client, stride);
-        assert_eq!(
-            client,
-            unmasked.concat(),
-            "bauta unmasked a datagram of a batch otherwise than alone"
-        );
+        // A buffer of one datagram was unmasked whole above already.
+        if arrived.len() > 1 {
+            let mut client = buffer.to_vec();
+            self.layers.client_receives(&mut client, stride);
+            assert_eq!(
+                client,
+                unmasked.concat(),
+                "bauta unmasked a datagram of a batch otherwise than alone"
+            );
+        }
         let mut server = buffer.to_vec();
         self.layers.server_receives(&mut server, stride, self.now);
         assert_eq!(server.len(), buffer.len(), "the server changed a length");

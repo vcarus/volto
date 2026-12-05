@@ -32,9 +32,13 @@
 //!   datagram flipped before the mask, the buffer that arrived last sent again
 //!   in its place, or a byte of the time in the connection ID flipped.
 //! * Kind 2, a burst of masked first Initials under one first connection ID
-//!   at one clock reading, each with a tail of its own: a `u16` count, at
-//!   most the set's bound plus 16, a time byte, a nonce byte and a filler
-//!   length. One record fills the set, and the next ones evict it.
+//!   at one clock reading: a time byte, a nonce byte, a length byte and that
+//!   many bytes of body. Each byte of the body sends 17 datagrams, whose tails
+//!   carry the byte and their index, so two equal bytes send the same
+//!   datagrams again and 241 distinct bytes fill the set and go one past it.
+//!   The work of a burst grows with the bytes that ask for it: a datagram costs
+//!   about 4 microseconds in a release build, and an input of 8 bytes asks for
+//!   at most 51.
 //! * Kind 3, the datagrams of one receive call `stride` bytes apart, as GRO
 //!   delivers them: a `u16` stride, a `u16` length and that many bytes.
 //!
@@ -53,8 +57,8 @@
 //! * A first datagram the server admitted is not admitted again while the
 //!   clock has not moved back and the time in it is within the window. This
 //!   is the promise the set exists for, checked without the set.
-//! * The set never holds more than its bound, holds as many tails as the
-//!   model, and its two records agree.
+//! * The set never holds more than its bound and holds as many tails as the
+//!   model, after every buffer; its two records agree, at the end of the run.
 //! * Neither the mask nor the unmask changes a length, the last 16 bytes, or
 //!   a datagram of 16 bytes or fewer, nor goes past the head of a short
 //!   header. Each undoes the other for any bytes. A sent body of 16 bytes or
