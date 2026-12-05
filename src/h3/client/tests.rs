@@ -431,18 +431,13 @@ async fn a_goaway_from_the_server_reaches_the_watcher() {
     );
 }
 
-/// A close by the client reaches the server as H3_NO_ERROR, which is a goodbye
-/// and not a violation.
+/// A client that drops its connection closes it, and the server reads that
+/// as H3_NO_ERROR, which is a goodbye and not a violation.
 #[tokio::test]
 async fn a_close_by_the_client_reaches_the_server_as_no_error() {
     let (client, mut server) = both_halves().await;
 
-    let local = client.close("done");
-    assert_matches!(
-        local,
-        ConnectionError::Local(ref violation) if violation.code() == Code::H3_NO_ERROR,
-        "got {local}"
-    );
+    drop(client);
 
     let ended = tokio::time::timeout(TIMEOUT, server.accept())
         .await

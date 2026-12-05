@@ -315,11 +315,6 @@ impl ClientConnection {
         let error = self.handle.quic.closed().await;
         self.handle.interpret(error)
     }
-
-    /// Closes the connection with H3_NO_ERROR.
-    pub fn close(&self, reason: &'static str) -> ConnectionError {
-        self.handle.close_for(Code::H3_NO_ERROR, reason)
-    }
 }
 
 impl Drop for ClientConnection {
