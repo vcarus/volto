@@ -90,6 +90,14 @@ impl ProbeSession {
         self.0.handshaking
     }
 
+    /// Whether libssl accepted ECH on this session, which it decides when it
+    /// reads a ClientHello. For the tests of the `tls` fuzz target's ECH
+    /// modes: a fixture whose ECH no longer opens would leave them fuzzing the
+    /// outer ClientHello alone, and this is what tells.
+    pub fn ech_accepted(&self) -> bool {
+        self.0.ech_accepted()
+    }
+
     /// The bytes this provider holds for the session in its own buffers: the
     /// outer ClientHello copy and the queued handshake bytes. At most
     /// [`PROBE_HELD_LIMIT`] if buffering is bounded.
