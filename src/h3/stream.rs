@@ -291,6 +291,21 @@ pub(super) fn frame_header(kind: u64, payload_len: usize) -> Bytes {
     header.freeze()
 }
 
+/// One HEADERS frame carrying the field section `lines`, QPACK-encoded, as
+/// one `Bytes`.
+///
+/// The section is encoded behind [`frame::DATA_HEADER_ROOM`] bytes of room and
+/// the frame header is written into that room ([`frame::seal`]), so the frame
+/// is one chunk for quinn. The first capacity is sized for the responses this
+/// server sends, a status and at most two short fields, so one allocation
+/// usually serves; a larger section grows the buffer as any `BytesMut` does.
+pub(super) fn headers_frame<'a>(lines: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Bytes {
+    let mut block = BytesMut::with_capacity(128);
+    block.resize(frame::DATA_HEADER_ROOM, 0);
+    qpack::encode(&mut block, lines);
+    frame::seal(frame::HEADERS, block)
+}
+
 /// One `write_chunks` call on `send`, polled only while no answer is being
 /// written on the connection (D136).
 ///
@@ -386,18 +401,14 @@ impl Stream {
     async fn respond_with(&mut self, status: Status, fields: Fields) -> Result<(), StreamError> {
         // RFC 9114 §4.3.2: `:status` is the one pseudo-header a response has,
         // and it comes before every regular field (§4.3).
-        let mut block = BytesMut::new();
-        qpack::encode(
-            &mut block,
+        let frame = headers_frame(
             std::iter::once((&b":status"[..], status.as_str().as_bytes())).chain(
                 fields
                     .iter()
                     .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
             ),
         );
-
-        let mut chunks = [frame_header(frame::HEADERS, block.len()), block.freeze()];
-        self.writer.send.write_all_chunks(&mut chunks).await?;
+        self.writer.send.write_chunk(frame).await?;
         Ok(())
     }
 

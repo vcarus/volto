@@ -1,20 +1,37 @@
-//! DATA frames sealed in place: the room a caller leaves in front of a
-//! payload, and the header written into it.
+//! Frames sealed in place: the room a caller leaves in front of a payload,
+//! and the header written into it.
 
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::{DATA, put_header};
-use crate::varint::len_u64;
+use crate::varint::{len_u64, varint_len};
 
 /// Bytes a caller leaves at the front of a buffer for [`seal_data`] to write a
 /// DATA frame header into.
 ///
 /// The type byte of DATA plus a 4-byte length varint, the longest one a
 /// payload below 2^30 bytes needs. Every buffer this server reads a tunnel's
-/// bytes into is far below that.
+/// bytes into is far below that. `seal` uses the same room for HEADERS,
+/// whose type is one byte too.
 pub const DATA_HEADER_ROOM: usize = 5;
 
-/// Turns `block` into one DATA frame without moving its payload.
+/// Turns `block` into one DATA frame without moving its payload: `seal` for
+/// DATA.
+///
+/// # Panics
+///
+/// If `block` holds no payload behind its room. A read of zero bytes is EOF,
+/// and this server never sends an empty DATA frame. Also if the payload is
+/// 2^30 bytes or more, which the room cannot describe.
+pub fn seal_data(block: BytesMut) -> Bytes {
+    assert!(
+        block.len() > DATA_HEADER_ROOM,
+        "a block to seal holds a payload: an empty DATA frame is never sent"
+    );
+    seal(DATA, block)
+}
+
+/// Turns `block` into one frame of type `kind` without moving its payload.
 ///
 /// `block` is [`DATA_HEADER_ROOM`] bytes of room followed by the payload. The
 /// header is written right-aligned in the room, in the minimal encoding
@@ -25,23 +42,23 @@ pub const DATA_HEADER_ROOM: usize = 5;
 ///
 /// # Panics
 ///
-/// If `block` holds no payload behind its room. A read of zero bytes is EOF,
-/// and this server never sends an empty DATA frame. Also if the payload is
-/// 2^30 bytes or more, which the room cannot describe.
-pub fn seal_data(mut block: BytesMut) -> Bytes {
+/// If `block` is shorter than its room, if `kind` does not fit one byte as a
+/// varint (DATA and HEADERS do), or if the payload is 2^30 bytes or more,
+/// which the room cannot describe.
+pub(in crate::h3) fn seal(kind: u64, mut block: BytesMut) -> Bytes {
+    assert_eq!(varint_len(kind), 1, "frame type {kind:#x} is not one byte");
     let payload = block
         .len()
         .checked_sub(DATA_HEADER_ROOM)
-        .filter(|&payload| payload > 0)
-        .expect("a block to seal holds a payload: an empty DATA frame is never sent");
+        .expect("a block to seal starts with its room");
     let length = len_u64(payload);
-    let header = crate::varint::varint_len(DATA) + crate::varint::varint_len(length);
+    let header = varint_len(kind) + varint_len(length);
     let start = DATA_HEADER_ROOM
         .checked_sub(header)
         .expect("a payload below 2^30 bytes, whose header fits the room");
 
     let mut room = &mut block[start..DATA_HEADER_ROOM];
-    put_header(&mut room, DATA, length);
+    put_header(&mut room, kind, length);
     debug_assert!(
         room.is_empty(),
         "the header fills the room it was sized for"
@@ -58,6 +75,7 @@ mod tests {
     // so each is in range.
     #![allow(clippy::as_conversions)]
 
+    use super::super::HEADERS;
     use super::*;
 
     /// A sealed block is one piece of the buffer it was read into, and its
@@ -101,6 +119,25 @@ mod tests {
                 ),
                 "the {length}-byte payload was moved"
             );
+        }
+    }
+
+    /// A HEADERS block seals to the bytes `put_header` and the block make
+    /// together, as a DATA block does.
+    #[test]
+    fn a_sealed_headers_block_has_the_minimal_header() {
+        for length in [2usize, 63, 64, 16384] {
+            let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + length);
+            block.resize(DATA_HEADER_ROOM, 0);
+            let payload: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+            block.extend_from_slice(&payload);
+
+            let frame = seal(HEADERS, block);
+
+            let mut expected = BytesMut::new();
+            put_header(&mut expected, HEADERS, length as u64);
+            expected.extend_from_slice(&payload);
+            assert_eq!(&frame[..], &expected[..], "a {length}-byte block");
         }
     }
 

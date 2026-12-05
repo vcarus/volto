@@ -56,6 +56,7 @@ mod seal;
 #[cfg(test)]
 pub(super) use reader::loopback;
 pub use reader::{FrameReader, READ_AHEAD_CHUNKS};
+pub(in crate::h3) use seal::seal;
 pub use seal::{DATA_HEADER_ROOM, seal_data};
 
 /// DATA (RFC 9114 §7.2.1).
