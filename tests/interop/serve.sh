@@ -188,6 +188,11 @@ wait_until_ready() {
 # - 3gmzhaq7 with reason "credentials rejected", the wrong password of
 #   test_a_wrong_password_is_challenged_under_either_header. The reason is the
 #   whole key, as for the credential-less 407 above.
+# - 9pds6tk6, the closing line of a connection in src/quic/mod.rs, with the
+#   Quarter Stream ID 2^60 that
+#   test_a_quarter_stream_id_past_2_60_closes_the_connection sends. The id
+#   covers every connection closed with an error, so the error text is in the
+#   pattern up to that number.
 check_log() {
     local log="$1" pid="${2:-}"
     [ -s "$log" ] || {
@@ -232,7 +237,8 @@ check_log() {
     unexpected="$(printf '%s\n' "$plain" | grep -E ' (WARN|ERROR) ' \
         | grep -v "allow_private_networks is on" \
         | grep -vE 'log_id="3gmzhaq7".*reason="(no credentials|credentials rejected)"' \
-        | grep -vE 'log_id="wh1im9zt".* length=65528( |$)' || true)"
+        | grep -vE 'log_id="wh1im9zt".* length=65528( |$)' \
+        | grep -vE 'log_id="9pds6tk6".* error=closed by this server: H3_DATAGRAM_ERROR: an unusable HTTP datagram: quarter stream id 1152921504606846976 exceeds ' || true)"
     if [ -n "$unexpected" ]; then
         echo "unexpected WARN/ERROR in $log:" >&2
         echo "$unexpected" >&2

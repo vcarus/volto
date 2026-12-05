@@ -41,6 +41,7 @@ from aioquic.h3.events import (
     StopReceived,
 )
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.events import ConnectionTerminated
 
 # Bound on any single exchange. Everything is loopback; this fires only when
 # something is actually broken.
@@ -138,8 +139,12 @@ class ProxyClient(QuicConnectionProtocol):
         self._events = {}  # stream_id -> asyncio.Queue of H3 events
         # Set once the server's SETTINGS have been read.
         self._settings_received = asyncio.Event()
+        # The connection's close, once it has happened.
+        self._terminated = asyncio.get_running_loop().create_future()
 
     def quic_event_received(self, event):
+        if isinstance(event, ConnectionTerminated) and not self._terminated.done():
+            self._terminated.set_result(event)
         for h3_event in self._h3.handle_event(event):
             stream_id = getattr(h3_event, "stream_id", None)
             if stream_id is not None:
@@ -164,6 +169,12 @@ class ProxyClient(QuicConnectionProtocol):
         except asyncio.TimeoutError:
             raise AssertionError("no SETTINGS from the server") from None
         return self._h3.received_settings
+
+    async def terminated(self):
+        """Waits for the connection to close; returns aioquic's event for it."""
+        return await asyncio.wait_for(
+            asyncio.shield(self._terminated), timeout=EXCHANGE_TIMEOUT
+        )
 
     def send_request(self, headers):
         """Sends request headers on the next request stream; returns its id."""
@@ -599,6 +610,31 @@ async def test_unknown_context_id_is_dropped_silently():
         transport.close()
 
 
+async def test_a_quarter_stream_id_past_2_60_closes_the_connection():
+    """RFC 9297 §2.1: "The largest legal QUIC stream ID value is 2^62-1, so
+    the largest legal value of the Quarter Stream ID field is 2^60-1. Receipt
+    of an HTTP/3 Datagram that includes a larger value MUST be treated as an
+    HTTP/3 connection error of type H3_DATAGRAM_ERROR (0x33)." With a session
+    open, a QUIC DATAGRAM frame whose Quarter Stream ID is 2^60 closes the
+    connection with that code."""
+    transport, host, port = await start_tagged_udp_echo(0xD3)
+    try:
+        async with proxy_connection() as client:
+            stream_id = await client.connect_udp(host, port)
+            await udp_round_trip(client, stream_id, 0xD3, b"before-the-close")
+
+            # 2^60 as an eight-byte varint (RFC 9000 §16), then Context ID 0.
+            quarter_stream_id = bytes.fromhex("d000000000000000")
+            client._quic.send_datagram_frame(quarter_stream_id + encode_uint_var(0) + b"out of range")
+            client.transmit()
+            event = await client.terminated()
+            assert event.error_code == ErrorCode.H3_DATAGRAM_ERROR, (
+                f"closed with {event.error_code:#x}: {event}"
+            )
+    finally:
+        transport.close()
+
+
 async def test_datagram_before_its_request_is_delivered():
     """RFC 9297 §2.1 lets the receiver hold a datagram whose request stream
     does not exist yet, and volto does: a datagram sent before the request's
@@ -957,6 +993,7 @@ TESTS = [
     test_udp_sessions_do_not_cross_talk,
     test_udp_sessions_past_quarter_stream_id_64_do_not_cross_talk,
     test_unknown_context_id_is_dropped_silently,
+    test_a_quarter_stream_id_past_2_60_closes_the_connection,
     test_datagram_before_its_request_is_delivered,
     test_missing_credentials_are_challenged,
     test_denied_target_is_refused_with_proxy_status,
