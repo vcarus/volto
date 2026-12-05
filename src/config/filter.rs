@@ -1,5 +1,8 @@
 //! The rule a tracing filter is held to, from `log.level` or `RUST_LOG`.
 
+use anyhow::{Context, Result};
+use tracing_subscriber::EnvFilter;
+
 /// Levels accepted as a bare `log.level` or `RUST_LOG`.
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
@@ -50,6 +53,17 @@ pub fn normalise_filter(filter: &str) -> String {
         .filter(|directive| !directive.is_empty())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The filter `log.level` gives: its text as [`normalise_filter`] returns it,
+/// which is the text [`filter_refusal`] judges.
+///
+/// Validation, startup and a reload build it here, so the filter installed is
+/// the one whose syntax was judged, and a refusal reads the same from each.
+pub(crate) fn level_filter(level: &str) -> Result<EnvFilter> {
+    let level = normalise_filter(level);
+    EnvFilter::try_new(&level)
+        .with_context(|| format!("log.level = {level:?} is not a valid filter"))
 }
 
 /// The rule `log.level` and `RUST_LOG` share, or `None` for a filter it

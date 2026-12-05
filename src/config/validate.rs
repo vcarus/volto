@@ -1,8 +1,8 @@
 use std::ops::RangeInclusive;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
-use super::filter::{filter_refusal, normalise_filter};
+use super::filter::{filter_refusal, level_filter, normalise_filter};
 use super::{
     Auth, Config, INITIAL_RTT_RANGE_MS, Limits, MAX_EXPECTED_SNI, MAX_IDLE_TIMEOUT_CEILING,
     MAX_INITIAL_MTU, MAX_MTU_UPPER_BOUND, MAX_SHUTDOWN_GRACE, MAX_SOCKET_BUFFER,
@@ -361,14 +361,14 @@ fn validate_certificate_paths(server: &Server) -> Result<()> {
 /// Validates `log.level`.
 ///
 /// The value is normalised by [`normalise_filter`], which is also what the
-/// server installs. Filter syntax is handed to `EnvFilter` first, then the
-/// normalised value is held to [`filter_refusal`], the rule `RUST_LOG` is held
-/// to as well.
+/// server installs. A directive list's syntax is judged first, by building
+/// the filter the server would install ([`level_filter`]); a bare word needs
+/// no build, since [`filter_refusal`] judges it whole. Then the normalised
+/// value is held to [`filter_refusal`], the rule `RUST_LOG` is held to as well.
 pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     let level = normalise_filter(level);
     if level.contains([',', '=', '[']) {
-        tracing_subscriber::EnvFilter::try_new(&level)
-            .with_context(|| format!("log.level = {level:?} is not a valid filter"))?;
+        level_filter(&level)?;
     }
     match filter_refusal("log.level", &level) {
         Some(refusal) => bail!("{}", refusal.message()),

@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+pub(crate) use filter::level_filter;
 pub use filter::{FilterRefusal, filter_refusal, normalise_filter};
 pub(crate) use parse_error::parse_error;
 pub(crate) use validate::validate_log_level;

@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::io::IsTerminal as _;
 
-use crate::config::FilterRefusal;
+use crate::config::{FilterRefusal, level_filter};
 use crate::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 use anyhow::{Context, Result, bail};
 use tracing::{Event, Subscriber, warn};
@@ -212,14 +212,6 @@ pub struct ChosenFilter {
     /// The reason to report when a set `RUST_LOG` was ignored for
     /// `log.level`.
     pub ignored: Option<String>,
-}
-
-/// The filter `log.level` gives: its text as
-/// [`crate::config::normalise_filter`] returns it, which is the text the shared
-/// rule judged. Startup and a reload build it here, so the two cannot differ.
-fn level_filter(level: &str) -> Result<EnvFilter> {
-    EnvFilter::try_new(crate::config::normalise_filter(level))
-        .with_context(|| format!("log.level = {level:?} is not a valid filter"))
 }
 
 /// The filter [`init_tracing`] installs, from `RUST_LOG`'s value and
