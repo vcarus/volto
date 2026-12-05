@@ -117,17 +117,13 @@ jobs:
       # x86_64 target on the runner with musl-gcc, where no musl C++ compiler
       # exists and bindgen finds no C headers for a musl target.
       # `Cross.toml` names each target's image by tag and digest.
-      # `strip: true` is the action's own input and it is a no-op for a target
-      # this action cross-builds. What strips is `strip = true` in
-      # `[profile.release]`; this input is kept as a second layer for the
-      # targets where it does something, and it guarantees nothing on its own.
-      # The step after this one is what proves either of them ran.
+      # What strips the binary is `strip = true` in `[profile.release]` of
+      # Cargo.toml, and a readelf check after the build proves that it ran.
       - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
         with:
           command: build
           target: ${{ matrix.target }}
           args: "--locked --release"
-          strip: true
           force-use-cross: true
           # The `cross` program itself. Without this the action installs
           # whatever release is the latest on the day of the build, so the
