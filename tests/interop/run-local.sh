@@ -62,6 +62,9 @@ export VOLTO_SNI="localhost"
 export VOLTO_USER="interop"
 export VOLTO_PASSWORD="interop-password-not-a-secret"
 export VOLTO_CERT="$WORK/cert.pem"
+# The first server's log, which the Go suites read for facts a client cannot
+# see.
+export VOLTO_LOG="$WORK/server.log"
 # The second server, which holds an ECH key and requires ECH (serve.sh prepare-ech).
 export VOLTO_ECH_ADDR="127.0.0.1:$ECH_PORT"
 

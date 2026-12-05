@@ -385,6 +385,9 @@ jobs:
         working-directory: tests/interop
         env:
           VOLTO_CERT: ${{ github.workspace }}/interop/cert.pem
+          # The server's log, where a test reads the Quarter Stream ID the
+          # server gave a session.
+          VOLTO_LOG: ${{ github.workspace }}/interop/server.log
         # `-count=1` defeats Go's test result cache, which keys on the binary and
         # the environment and knows nothing about the server on the other end:
         # a restored cache entry would let this job pass without a single packet
@@ -441,6 +444,9 @@ jobs:
         working-directory: tests/interop/singbox
         env:
           VOLTO_CERT: ${{ github.workspace }}/interop/cert.pem
+          # The server's log, where the cross-talk test checks that sing-box
+          # put its sessions on one connection.
+          VOLTO_LOG: ${{ github.workspace }}/interop/server.log
         # The list is named from the workspace root: this step runs one
         # directory deeper than the masque-go step, so that step's relative
         # path does not reach it from here.

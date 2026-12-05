@@ -828,8 +828,14 @@ func TestSingleSessionRoundTrips(t *testing.T) {
 // not lost but delivered to the wrong session, which the per-target tag shows.
 // Every association is written to before any is read, so the packets are in
 // flight together.
+//
+// That sing-box keeps one QUIC connection and sends datagrams on it is how the
+// pinned release behaves, not a rule, so the server's log is read for it: one
+// session line per target, all from one client address, with eight Quarter
+// Stream IDs and datagrams on.
 func TestConcurrentSessionsDoNotCrossTalk(t *testing.T) {
 	const count = 8
+	offset := logOffset(t)
 	sessions := make([]*association, count)
 	targets := make([]*net.UDPAddr, count)
 	for i := range count {
@@ -850,6 +856,31 @@ func TestConcurrentSessionsDoNotCrossTalk(t *testing.T) {
 					i, round, reply, want)
 			}
 		}
+	}
+
+	ports := make([]int, count)
+	for i, target := range targets {
+		ports[i] = target.Port
+	}
+	lines := sessionLines(t, offset, ports)
+	remotes := map[string]bool{}
+	quarters := map[uint64]bool{}
+	for i, target := range targets {
+		got := lines[target.Port]
+		if len(got) != 1 {
+			t.Fatalf("session %d: the server log has %d session lines for port %d, want one", i, len(got), target.Port)
+		}
+		if !got[0].datagrams {
+			t.Fatalf("session %d: the server set it up without datagrams", i)
+		}
+		remotes[got[0].remote] = true
+		quarters[got[0].quarterStreamID] = true
+	}
+	if len(remotes) != 1 {
+		t.Fatalf("the %d sessions came from %d client addresses, want one QUIC connection: %v", count, len(remotes), remotes)
+	}
+	if len(quarters) != count {
+		t.Fatalf("the %d sessions have %d Quarter Stream IDs, want %d: %v", count, len(quarters), count, quarters)
 	}
 }
 

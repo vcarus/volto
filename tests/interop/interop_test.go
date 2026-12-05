@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -442,8 +443,11 @@ func TestSessionsPastQuarterStreamID64DoNotCrossTalk(t *testing.T) {
 
 	tags := []byte{0xF1, 0xF2, 0xF3}
 	sessions := make([]*masque.Conn, len(tags))
+	ports := make([]int, len(tags))
+	offset := logOffset(t)
 	for i, tag := range tags {
 		target := startEchoTarget(t, tag)
+		ports[i] = portOf(t, target)
 		session, rsp, err := client.Dial(newRequest(t, ctx, tmpl, target))
 		if err != nil {
 			t.Fatalf("session %d: CONNECT-UDP to %s: %v", i, target, err)
@@ -480,6 +484,30 @@ func TestSessionsPastQuarterStreamID64DoNotCrossTalk(t *testing.T) {
 			}
 		}
 	}
+
+	// masque-go keeps a session's stream to itself, so the server's log is
+	// where the two-byte Quarter Stream IDs are seen.
+	for port, lines := range sessionLines(t, offset, ports) {
+		for _, line := range lines {
+			if line.quarterStreamID < 64 {
+				t.Fatalf("the session to port %d has Quarter Stream ID %d, want 64 or more", port, line.quarterStreamID)
+			}
+		}
+	}
+}
+
+// portOf returns the port of addr, a host:port string.
+func portOf(t *testing.T, addr string) int {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("%q is not host:port: %v", addr, err)
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatalf("%q: %v", addr, err)
+	}
+	return number
 }
 
 // An IPv6 target goes through the template as masque-go's URI template library
