@@ -111,6 +111,28 @@ fn assert_silent<'a>(server: &'a TestServer, name: &'a str) -> impl Future<Outpu
     }
 }
 
+/// Asserts that asking for `name` in a one-packet ClientHello draws a reply:
+/// the twin of [`assert_silent`], with the same client.
+///
+/// The server accepts no X25519 client (D137), so the handshake does not
+/// complete; what the twin asserts is that the stateless gate read the name
+/// and passed the flight, so that the server answered at all.
+#[track_caller]
+fn assert_replied<'a>(server: &'a TestServer, name: &'a str) -> impl Future<Output = ()> + 'a {
+    let caller = Location::caller();
+    async move {
+        let endpoint = impatient_in_one_packet(&server.ca);
+        let error = finish_connect_as(&endpoint, server.addr, name)
+            .await
+            .expect_err("the server accepts no X25519 client (D137)");
+
+        assert!(
+            !matches!(error, quicapi::ConnectionError::TimedOut),
+            "asking for {name:?} at {caller} in one packet must draw a reply: {error:?}"
+        );
+    }
+}
+
 /// Asserts that asking for `name` completes a handshake.
 #[track_caller]
 fn assert_answered<'a>(
@@ -496,11 +518,17 @@ async fn a_client_hello_too_large_for_one_packet_still_reaches_the_server() {
 ///
 /// This is the one hole the gate has and it is deliberate: refusing a first
 /// flight before its extensions arrive would make a large ClientHello
-/// unreachable, so such a handshake reaches rustls and is turned away by the
-/// certificate resolver. What the test pins is that it *is* turned away — and
+/// unreachable, so such a handshake reaches libssl, and the second gate, its
+/// ClientHello callback, refuses the name with an `unrecognized_name` alert
+/// (D115). QUIC carries a TLS alert as CRYPTO_ERROR, 0x100 plus the alert
+/// (RFC 9001 §4.8), so the client sees a CONNECTION_CLOSE with 0x170. What the
+/// test pins is that it *is* turned away, by that gate and for its name, and
 /// that the refusal is an answer, which is what D106 records as the cost.
 #[tokio::test]
-async fn a_large_client_hello_naming_another_host_is_refused_by_the_certificate_resolver() {
+async fn a_large_client_hello_naming_another_host_is_refused_by_the_second_gate() {
+    /// The TLS `unrecognized_name` alert (RFC 6066 §3).
+    const UNRECOGNIZED_NAME: u8 = 112;
+
     let server = TestServer::start_with_certificate_names(GATE_LOCALHOST, &[OTHER]).await;
     let alpn = bulk_alpn();
     let alpn: Vec<&str> = alpn.iter().map(String::as_str).collect();
@@ -508,11 +536,14 @@ async fn a_large_client_hello_naming_another_host_is_refused_by_the_certificate_
 
     let error = finish_connect_as(&endpoint, server.addr, OTHER)
         .await
-        .expect_err("no certificate is resolved for a name that is not on the list");
+        .expect_err("the second gate refuses a name that is not on the list");
 
-    assert!(
-        !matches!(error, quicapi::ConnectionError::TimedOut),
-        "a ClientHello the socket gate could not finish reading must reach TLS: {error:?}"
+    assert_matches!(
+        error,
+        quicapi::ConnectionError::ConnectionClosed(quicapi::ConnectionClose { error_code, .. })
+            if error_code == quicapi::TransportErrorCode::crypto(UNRECOGNIZED_NAME),
+        "a ClientHello the socket gate could not finish reading must be refused by the \
+         second gate with unrecognized_name: {error:?}"
     );
 }
 
@@ -524,9 +555,12 @@ async fn a_large_client_hello_naming_another_host_is_refused_by_the_certificate_
 async fn a_reload_replaces_the_names_the_gate_admits() {
     let server = TestServer::start_with_certificate_names(GATE_LOCALHOST, &[OTHER]).await;
 
-    // Before: localhost is answered, other.example is not.
+    // Before: localhost is answered, other.example is not. The one-packet
+    // ClientHello is the one the stateless gate judges by its name; the
+    // common client's spans two packets and reaches the second gate.
     let opened = assert_answered(&server, "localhost").await;
     drop(opened);
+    assert_replied(&server, "localhost").await;
     assert_silent(&server, OTHER).await;
 
     server.rewrite_config(GATE_OTHER);
@@ -537,6 +571,7 @@ async fn a_reload_replaces_the_names_the_gate_admits() {
     // moving rather than a new server.
     let opened = assert_answered(&server, OTHER).await;
     drop(opened);
+    assert_replied(&server, OTHER).await;
     assert_silent(&server, "localhost").await;
 }
 

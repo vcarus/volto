@@ -467,8 +467,8 @@ async fn a_batch_of_stalled_requests_is_reset_stream_by_stream() {
 /// the oldest connection that has never authenticated, and a connection still in
 /// its handshake is one of those
 /// (`a_connection_still_handshaking_hears_about_its_eviction`). So the second
-/// client connects through a relay that counts Retries, once the deadline has
-/// passed, and must draw none. The server sends a Retry only when it is full, so
+/// client connects through a relay that counts Retries, once the server's
+/// endpoint has forgotten the stalled connection, and must draw none. The server sends a Retry only when it is full, so
 /// zero Retries means the slot was already free when the newcomer arrived.
 #[tokio::test]
 async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
@@ -486,13 +486,37 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
     // Started and deliberately not awaited: this handshake cannot complete.
     // Dropping the `Connecting` would close it, which is exactly what must not
     // happen while the server is being watched.
+    let begun = tokio::time::Instant::now();
     let mut stalled = endpoint
         .connect(relay, "localhost")
         .expect("start a handshake that cannot finish");
 
-    // Comfortably past the server's 1s deadline, and comfortably short of the
-    // idle timeout the retransmissions above keep pushing out.
-    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    // The server's endpoint holds the connection, and then forgets it. The
+    // deadline drops the half-built connection at 1 s, which frees the slot
+    // and closes the connection, and quinn forgets a closed connection three
+    // probe timeouts later; with no RTT sample a probe timeout is about 1 s
+    // (`initial_rtt_ms = 333`), so the count reads zero at about 4 s. Without
+    // the deadline the next thing to end the connection is its idle timeout,
+    // which the client's retransmissions push out to about 13 s. The bound
+    // tells the two apart, and it ends before the client's retransmission at
+    // about 7.6 s, which would open a new connection under the same
+    // connection ID once the first is forgotten.
+    let forgotten_by = begun + Duration::from_secs(7);
+    while server.open_connections() == 0 {
+        assert!(
+            tokio::time::Instant::now() < forgotten_by,
+            "the server never held the stalled connection"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    while server.open_connections() != 0 {
+        assert!(
+            tokio::time::Instant::now() < forgotten_by,
+            "the server still holds the stalled connection after {:?}",
+            begun.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // The relay is one way, or the handshake completes and the slot is freed
     // by the idle timeout instead: the server answered the client's Initial,

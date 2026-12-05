@@ -2375,7 +2375,10 @@ fn no_flight_is_released_with_a_packet_quinn_reads_otherwise() {
 /// A datagram of a held flight that arrives again, byte for byte, as a
 /// network may duplicate it, is read again with the same result: it is held
 /// beside the first copy and released with the flight, and the flight is not
-/// dropped for the packet numbers the copy repeats.
+/// dropped for the packet numbers the copy repeats. That holds for a copy
+/// right behind the first and for one that arrives after a later datagram of
+/// the flight, since the hold compares an arrival with every datagram it
+/// holds.
 ///
 /// quinn-proto discards the copy's packets as duplicates, or reads one of
 /// them again, the first packet's, whose number it does not record; either
@@ -2405,6 +2408,20 @@ fn a_datagram_that_arrives_twice_is_read_with_the_same_result() {
             &format!("every datagram but the last twice, datagrams {layout:?}"),
         );
     }
+
+    let flight = three_piece_flight(&*crypto, &hello, &three_shapes(), LAYOUTS[0]);
+    let mut screening = Screening::new(hold_policy(&key, &["localhost"], true));
+    released_whole(
+        &mut screening,
+        from(1),
+        &[
+            flight[0].clone(),
+            flight[1].clone(),
+            flight[0].clone(),
+            flight[2].clone(),
+        ],
+        "the first datagram again after the second",
+    );
 }
 
 /// The flight after a Retry: the same ClientHello, so the same `enc`, from
