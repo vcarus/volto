@@ -146,9 +146,10 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
 /// Not affected by `allow_private_networks`: these are not unicast destinations,
 /// and a proxy that forwards to them is an amplifier (RFC 9298 §7).
 ///
-/// An IPv4-translated address is judged here by the IPv4 address it names as
-/// well, so the switch cannot open one that names a multicast, broadcast or
-/// unspecified address; [`translated_ipv4`] says why it is not unwrapped.
+/// An IPv4-translated or IPv4-compatible address is judged here by the IPv4
+/// address it carries as well, so the switch cannot open one that carries a
+/// multicast, broadcast or unspecified address; [`translated_ipv4`] and
+/// [`compatible_ipv4`] say why neither is unwrapped.
 fn is_never_allowed(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_never_allowed_v4(v4),
@@ -156,6 +157,7 @@ fn is_never_allowed(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || translated_ipv4(v6).is_some_and(is_never_allowed_v4)
+                || compatible_ipv4(v6).is_some_and(is_never_allowed_v4)
         }
     }
 }
@@ -180,6 +182,24 @@ fn translated_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
         [0, 0, 0, 0, 0xffff, 0, hi, lo] => {
             Some(Ipv4Addr::from_bits((u32::from(hi) << 16) | u32::from(lo)))
         }
+        _ => None,
+    }
+}
+
+/// The IPv4 address an IPv4-compatible address (RFC 4291 §2.5.5.1) carries, if
+/// `v6` is one: the last 32 bits when the first 96 are zero.
+///
+/// The form is deprecated, and a stack that still honours it reaches the IPv4
+/// address. It is not unwrapped in [`routed_form`], because `::1` would then be
+/// judged as `0.0.0.1` and lose its loopback meaning (D14), so `::/96` stays
+/// whole in [`PRIVATE_PREFIXES`]. [`is_never_allowed`] reads it, because the
+/// IPv4 addresses that bucket refuses do not include `0.0.0.1`, so `::1` keeps
+/// its verdict there. `::` and
+/// `::1` are returned as `0.0.0.0` and `0.0.0.1`, so a caller that must keep
+/// them as IPv6 tells them apart itself.
+pub(crate) fn compatible_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    match v6.octets() {
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d] => Some(Ipv4Addr::new(a, b, c, d)),
         _ => None,
     }
 }

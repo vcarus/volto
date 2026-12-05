@@ -1024,22 +1024,28 @@ proptest! {
         }
     }
 
-    /// The IPv4-translated form of RFC 2765, `::ffff:0:a.b.c.d`, is refused by
-    /// default whatever it carries, and with private space open it is refused
-    /// exactly when what it carries is never a destination.
+    /// The IPv4-translated form of RFC 2765, `::ffff:0:a.b.c.d`, and the
+    /// IPv4-compatible form of RFC 4291, `::a.b.c.d`, are refused by default
+    /// whatever they carry, and with private space open each is refused exactly
+    /// when what it carries is never a destination.
     #[test]
-    fn the_translated_form_is_private_and_keeps_the_never_bucket(octets in any::<[u8; 4]>()) {
+    fn the_translated_and_compatible_forms_are_private_and_keep_the_never_bucket(
+        octets in any::<[u8; 4]>()
+    ) {
         let v4 = Ipv4Addr::from(octets);
         let [a, b, c, d] = octets.map(u16::from);
         let translated = Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, (a << 8) | b, (c << 8) | d);
+        let compatible = Ipv6Addr::new(0, 0, 0, 0, 0, 0, (a << 8) | b, (c << 8) | d);
         let [strict, permissive] = policies();
 
-        prop_assert!(!strict.allows_address(IpAddr::V6(translated)), "{}", translated);
-        prop_assert_eq!(
-            permissive.allows_address(IpAddr::V6(translated)),
-            !never_a_destination(v4),
-            "{} carries {}", translated, v4
-        );
+        for address in [translated, compatible] {
+            prop_assert!(!strict.allows_address(IpAddr::V6(address)), "{}", address);
+            prop_assert_eq!(
+                permissive.allows_address(IpAddr::V6(address)),
+                !never_a_destination(v4),
+                "{} carries {}", address, v4
+            );
+        }
     }
 
     /// Every other address in `::/8` is refused by default: the first octet is

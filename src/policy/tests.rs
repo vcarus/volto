@@ -654,6 +654,41 @@ fn the_translated_form_and_the_rest_of_the_reserved_block_are_private() {
     }
 }
 
+/// An IPv4-compatible address (`::a.b.c.d`) is judged by the IPv4 address it
+/// carries for the never-allowed bucket, as the translated form is, and the
+/// rest of `::/96` keeps following the switch. `::1` stays loopback and is not
+/// read as `0.0.0.1` (D14), and `::` stays unspecified.
+#[test]
+fn the_compatible_form_carrying_a_never_allowed_address_is_refused() {
+    let strict = policy(false, &[]);
+    let permissive = policy(true, &[]);
+
+    for address in [
+        "::224.0.0.1",
+        "::239.255.255.250",
+        "::255.255.255.255",
+        "::",
+    ] {
+        for policy in [&strict, &permissive] {
+            assert!(
+                !policy.allows_address(ip(address)),
+                "{address} carries an address that is never a destination"
+            );
+        }
+    }
+
+    for address in ["::8.8.8.8", "::10.0.0.1", "::1"] {
+        assert!(
+            !strict.allows_address(ip(address)),
+            "{address} is inside ::/96 and must be refused by default"
+        );
+        assert!(
+            permissive.allows_address(ip(address)),
+            "{address} must follow allow_private_networks"
+        );
+    }
+}
+
 /// Every block the IANA IPv6 address space registry lists as "Reserved by
 /// IETF" is private, and global unicast `2000::/3` outside the special
 /// rows is not.
