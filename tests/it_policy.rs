@@ -879,6 +879,53 @@ async fn a_request_for_no_tunnel_is_answered_501_at_the_tunnel_limit() {
     }
 }
 
+/// The same answer while the connection's one tunnel is ending: the request
+/// is sent at the moment the client finishes the tunnel, so the slot may be
+/// held, being given back, or free when it arrives, and the answer is 501 in
+/// every round, never 503. The two requests take turns over twenty rounds.
+#[tokio::test]
+async fn a_request_for_no_tunnel_is_answered_501_while_the_last_tunnel_ends() {
+    let server = TestServer::start_with(&format!(
+        "[limits]\nmax_targets_per_conn = 1\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+
+    for round in 0..20 {
+        // The slot of the last round's tunnel comes back when the server has
+        // ended it, so the tunnel is asked for until it is granted.
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        let mut held = loop {
+            let (response, stream) =
+                send_and_respond(&mut client, connect_request(&target.to_string())).await;
+            if response.status == Status::OK {
+                break stream;
+            }
+            assert_refused(
+                &response,
+                Status::SERVICE_UNAVAILABLE,
+                "connection_limit_reached",
+            );
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "round {round}: the tunnel slot did not come back"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let [get, connect_ip] = requests_for_no_tunnel(&server);
+        let request = if round % 2 == 0 { get } else { connect_ip };
+        held.finish().expect("finish the held tunnel");
+        let response = respond_to(&mut client, request).await;
+        assert_eq!(
+            response.status,
+            Status::NOT_IMPLEMENTED,
+            "round {round}: a request for no tunnel is answered 501 while a tunnel ends"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Amplification mitigation
 // ---------------------------------------------------------------------------
