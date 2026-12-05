@@ -136,12 +136,16 @@ class ProxyClient(QuicConnectionProtocol):
         # extension has been negotiated."
         self._h3 = H3Connection(self._quic, enable_datagrams=True)
         self._events = {}  # stream_id -> asyncio.Queue of H3 events
+        # Set once the server's SETTINGS have been read.
+        self._settings_received = asyncio.Event()
 
     def quic_event_received(self, event):
         for h3_event in self._h3.handle_event(event):
             stream_id = getattr(h3_event, "stream_id", None)
             if stream_id is not None:
                 self._queue(stream_id).put_nowait(h3_event)
+        if self._h3.received_settings is not None:
+            self._settings_received.set()
 
     def _queue(self, stream_id):
         return self._events.setdefault(stream_id, asyncio.Queue())
@@ -153,11 +157,13 @@ class ProxyClient(QuicConnectionProtocol):
 
     async def settings(self):
         """Waits for the server's SETTINGS; returns them as a dict."""
-        for _ in range(int(EXCHANGE_TIMEOUT / 0.01)):
-            if self._h3.received_settings is not None:
-                return self._h3.received_settings
-            await asyncio.sleep(0.01)
-        raise AssertionError("no SETTINGS from the server")
+        try:
+            await asyncio.wait_for(
+                self._settings_received.wait(), timeout=EXCHANGE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            raise AssertionError("no SETTINGS from the server") from None
+        return self._h3.received_settings
 
     def send_request(self, headers):
         """Sends request headers on the next request stream; returns its id."""
