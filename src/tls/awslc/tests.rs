@@ -1524,22 +1524,15 @@ fn client_hello() -> Vec<u8> {
 #[test]
 fn the_server_flight_is_handed_over_without_a_copy() {
     let id = identity();
-    let mut session =
-        Session::new(server(&id, None, &[]), Version::V1, &PARAMS).expect("a session");
-    session
-        .read_handshake(&client_hello())
-        .expect("the server reads the ClientHello");
-    let mut taken = 0;
-    loop {
-        let mut buf = Vec::new();
-        let keys = session.write_handshake(&mut buf);
-        taken += buf.len();
-        if keys.is_none() && buf.is_empty() {
-            break;
-        }
-    }
-    assert!(taken > 0, "the server wrote its flight");
-    let capacities: Vec<usize> = session.lock().out.iter().map(Vec::capacity).collect();
+    let mut probe = ProbeSession(
+        Session::new(server(&id, None, &[]), Version::V1, &PARAMS).expect("a session"),
+    );
+    assert!(
+        probe.read(&client_hello()),
+        "the server reads the ClientHello"
+    );
+    assert!(!probe.write().is_empty(), "the server wrote its flight");
+    let capacities: Vec<usize> = probe.0.lock().out.iter().map(Vec::capacity).collect();
     assert_eq!(capacities, [0; 4]);
 }
 
