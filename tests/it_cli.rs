@@ -30,6 +30,7 @@ mod scripts;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use scripts::{
@@ -935,6 +936,20 @@ fn keygen(out: &Path) -> Output {
     ])
 }
 
+/// The text of a key file `ech-keygen` wrote, generated once per run for the
+/// tests that need a good key and no particular one. Each writes it into a
+/// directory of its own.
+fn ech_key_text() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let dir = scratch_tree("cli", "ech-key", &[]);
+        let key = dir.join("ech.pem");
+        let written = keygen(&key);
+        assert_eq!(written.status.code(), Some(0), "{}", stderr_of(&written));
+        fs::read_to_string(&key).expect("the key ech-keygen wrote")
+    })
+}
+
 /// Adds `server.ech_key = key` to the configuration file at `config`, which
 /// [`write_config`] wrote.
 fn add_ech_key(config: &Path, key: &Path) {
@@ -1293,8 +1308,7 @@ fn the_check_holds_the_previous_ech_key_to_the_rules_of_startup() {
 fn the_check_refuses_a_bad_ech_key_file_by_the_name_of_its_key() {
     let dir = config_dir("ech-check");
     let key = dir.join("ech.pem");
-    let written = keygen(&key);
-    assert_eq!(written.status.code(), Some(0), "{}", stderr_of(&written));
+    write_private(&key, ech_key_text());
 
     let path = write_config(&dir, "127.0.0.1:4433", "");
     add_ech_key(&path, &key);
@@ -1385,8 +1399,7 @@ fn the_check_refuses_require_ech_without_an_ech_key() {
     );
 
     let key = dir.join("ech.pem");
-    let written = keygen(&key);
-    assert_eq!(written.status.code(), Some(0), "{}", stderr_of(&written));
+    write_private(&key, ech_key_text());
     add_ech_key(&path, &key);
     let checked = run(&["--check-config", "--config", path.to_str().unwrap()]);
     assert_eq!(checked.status.code(), Some(0), "{}", stderr_of(&checked));
@@ -1560,7 +1573,8 @@ impl Drop for Reaped {
 /// panics when stderr cannot be written. The server turns that report off
 /// (`log_internal_errors(false)`), so a broken pipe costs the line and nothing
 /// else. `READY=1` on a notification socket is how the test knows the server is
-/// up without reading its output.
+/// up without reading its output, and the second keep-alive after it is how
+/// the test knows the startup line has been written.
 #[test]
 fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
     use std::os::unix::net::UnixDatagram;
@@ -1573,8 +1587,14 @@ fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
     receiver
         .set_read_timeout(Some(Duration::from_secs(20)))
         .expect("a read timeout");
-    let (mut child, _addr, _ca) =
-        Serving::spawn(&dir, "", &[("NOTIFY_SOCKET", socket.as_os_str())]);
+    let (mut child, _addr, _ca) = Serving::spawn(
+        &dir,
+        "",
+        &[
+            ("NOTIFY_SOCKET", socket.as_os_str()),
+            ("WATCHDOG_USEC", std::ffi::OsStr::new("200000")),
+        ],
+    );
     drop(child.0.stdout.take());
     drop(child.0.stderr.take());
 
@@ -1583,9 +1603,17 @@ fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
         .recv(&mut buf)
         .expect("READY=1 must arrive within 20 s from a server that cannot write its log");
     assert_eq!(&buf[..len], b"READY=1");
-    // Long enough for the accept loop to have written its startup line, which
-    // is the first write after `READY=1` that has to fail without a panic.
-    std::thread::sleep(Duration::from_millis(300));
+    // The accept loop writes its startup line, the first write after
+    // `READY=1` that has to fail without a panic, before it awaits anything.
+    // `with_keep_alive` polls it and the keep-alive in one future, and the
+    // keep-alive sends its first `WATCHDOG=1` on its first poll, so a second
+    // one is sent only after the accept loop has been polled.
+    for keep_alive in 1..=2 {
+        let len = receiver
+            .recv(&mut buf)
+            .unwrap_or_else(|error| panic!("keep-alive {keep_alive} must arrive: {error}"));
+        assert_eq!(&buf[..len], b"WATCHDOG=1", "keep-alive {keep_alive}");
+    }
 
     kill_process(Pid::from_child(&child.0), Signal::TERM).expect("SIGTERM must be deliverable");
     let deadline = Instant::now() + Duration::from_secs(20);
