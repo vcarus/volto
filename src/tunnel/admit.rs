@@ -652,4 +652,90 @@ mod tests {
             }
         }
     }
+
+    /// [`judge`] with the real destination policy refuses a never-allowed
+    /// address in every form a target can carry it, with private space open
+    /// and closed: a name that resolves only to multicast addresses, and the
+    /// multicast and broadcast addresses as literals, written plain and in the
+    /// IPv4-mapped, IPv4-compatible and IPv4-translated forms. Each is
+    /// [`Judged::Prohibited`] with the one address it named: refused with the
+    /// 403, never dialled, and not the blackhole of D49.
+    ///
+    /// The `usable` judgement is [`usable_addresses`] without the context it
+    /// logs with: [`crate::policy::Policy::allowed_addresses`] built from the
+    /// `[security]` table, then [`is_the_proxys_own`].
+    #[tokio::test(start_paused = true)]
+    async fn never_allowed_addresses_are_prohibited_in_every_carried_form() {
+        let literals = [
+            "224.0.0.1",
+            "::ffff:224.0.0.1",
+            "::224.0.0.1",
+            "::ffff:0:224.0.0.1",
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+            "::255.255.255.255",
+            "::ffff:0:255.255.255.255",
+        ];
+        for allow_private_networks in [true, false] {
+            let policy = crate::policy::Policy::new(&crate::config::Security {
+                allow_private_networks,
+                ..crate::config::Security::default()
+            });
+            let usable = |addresses: &[SocketAddr]| {
+                let mut allowed = policy.allowed_addresses(addresses);
+                allowed.retain(|address| !is_the_proxys_own(*address));
+                allowed
+            };
+
+            // A name answered with multicast addresses alone, in each family.
+            let lab = Lab::new(
+                Answer::Addresses(ms(10), vec!["224.0.0.1"]),
+                Answer::Addresses(ms(20), vec!["ff02::1"]),
+                Answer::Never,
+            );
+            let judged = judge(
+                "example.test",
+                443,
+                &lab.resolver,
+                Some(ms(5_000)),
+                IpFamilyPreference::Ipv4,
+                usable,
+            )
+            .await;
+            match judged {
+                Judged::Prohibited(seen) => assert_eq!(
+                    seen,
+                    vec![at("224.0.0.1"), at("ff02::1")],
+                    "allow_private_networks = {allow_private_networks}"
+                ),
+                other => panic!(
+                    "a name of multicast addresses alone, allow_private_networks = \
+                     {allow_private_networks}: {other:?}"
+                ),
+            }
+
+            for literal in literals {
+                let lab = Lab::new(Answer::Never, Answer::Never, Answer::Never);
+                let judged = judge(
+                    literal,
+                    443,
+                    &lab.resolver,
+                    Some(ms(5_000)),
+                    IpFamilyPreference::Ipv4,
+                    usable,
+                )
+                .await;
+                match judged {
+                    Judged::Prohibited(seen) => assert_eq!(
+                        seen,
+                        vec![at(literal)],
+                        "{literal}, allow_private_networks = {allow_private_networks}"
+                    ),
+                    other => panic!(
+                        "{literal}, allow_private_networks = {allow_private_networks}: {other:?}"
+                    ),
+                }
+            }
+        }
+    }
 }
