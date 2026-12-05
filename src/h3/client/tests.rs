@@ -1088,13 +1088,26 @@ async fn first_request_bytes(
     (wire, send, recv)
 }
 
+/// The first capacity `headers_frame` reserves for a HEADERS frame: the
+/// `BytesMut::with_capacity(256)` in `src/h3/stream/writer.rs`. When that
+/// value changes, change this one with it, and lengthen the credential of
+/// [`a_requests_headers_frame_is_its_frame_header_and_its_qpack_block`] if its
+/// frame no longer passes it.
+const HEADERS_FIRST_CAPACITY: usize = 256;
+
 /// A request's HEADERS frame on the wire is its frame header and then the
 /// QPACK block of its lines in order, for a classic CONNECT and for an
-/// extended one. The credential is long enough that the extended request's
-/// section passes the first capacity `headers_frame` reserves.
+/// extended one.
+///
+/// The credential is long enough that the extended request's frame passes
+/// [`HEADERS_FIRST_CAPACITY`] by about 80 bytes, so `qpack::encode` grows the
+/// buffer that already holds the frame header's room. The buffer holds that
+/// room and the block, and the room is at least as long as the header the
+/// frame carries, so a frame longer than the capacity means a buffer that
+/// grew.
 #[tokio::test]
 async fn a_requests_headers_frame_is_its_frame_header_and_its_qpack_block() {
-    const CREDENTIAL: &str = "Basic dXNlcjE6YS1wYXNzd29yZC1vZi10aGlydHktdHdvLWJ5dGVz";
+    const CREDENTIAL: &str = "Basic dXNlcjE6YS1wYXNzd29yZC10aGF0LWlzLWxvbmctZW5vdWdoLXRvLXBhc3MtdGhlLWZpcnN0LWNhcGFjaXR5LWEtcGFzc3dvcmQtdGhhdC1pcy1sb25nLWVub3VnaC10by1wYXNzLXRoZS1maXJzdC1jYXBhY2l0eS1hLXBhc3N3b3JkLXRoYXQtaXMtbG9uZy1lbm91Z2gtdG8tcGFzcy10aGUtZmlyc3QtY2FwYWNpdHkt";
     let raw = Raw::start().await;
     let _control = raw.control(&server_settings()).await;
     let mut fields = Fields::new();
@@ -1127,7 +1140,11 @@ async fn a_requests_headers_frame_is_its_frame_header_and_its_qpack_block() {
         (b":authority", AUTHORITY.as_bytes()),
         credential,
     ]);
-    assert!(want.len() > 128, "{} bytes", want.len());
+    assert!(
+        want.len() > HEADERS_FIRST_CAPACITY,
+        "the frame must pass the first capacity: {} bytes",
+        want.len()
+    );
     let (wire, _send, _recv) = first_request_bytes(&raw.server, want.len()).await;
     assert_eq!(wire, want, "the extended CONNECT's HEADERS frame");
 }
