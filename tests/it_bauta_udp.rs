@@ -326,8 +326,9 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> 
 /// replay is sent twice: while `bauta`'s connection is open, and once the
 /// connection has ended and its drain is over, when quinn has forgotten its
 /// connection IDs and would answer an admitted replay as a new handshake. The
-/// drain lasts three probe timeouts, under 100 ms on loopback, and the test
-/// waits a second after the closing line.
+/// drain lasts three probe timeouts after the closing line, and the test waits
+/// until the server's endpoint holds only the plain client's connection, which
+/// is when quinn has removed `bauta`'s connection IDs.
 ///
 /// The server answers a first flight it admits on loopback within
 /// milliseconds (the unit test `a_good_first_flight_is_answered_at_once`
@@ -369,7 +370,15 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     let remote = format!("remote={}", forwarder.server_side);
     log.wait_for_line(mark, &["connection closed", &remote])
         .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while server.open_connections() != 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the server still holds bauta's connection: {} connections",
+            server.open_connections()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(replay(&log, &server, flight).await, NONE);
     echoes(&mut plain_tunnel, b"plain, at the end").await;
 }
