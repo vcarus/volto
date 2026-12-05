@@ -730,7 +730,7 @@ const ACCOUNTED: &[Accounted] = &[
         file: "tunnel/udp/session.rs",
         level: Level::Warn,
         message: "client sent an oversized UDP payload, aborting the session",
-        fields: &["log_id", "quarter_stream_id", "length"],
+        fields: &["log_id", "remote", "quarter_stream_id", "length"],
         bound: Bound::UnsampledOnPurpose,
         reason: "D97's exemption: a payload over `MAX_UDP_PAYLOAD` costs the peer \
                  at least 64 KiB to send and the session ends on the spot, so there \
@@ -763,7 +763,13 @@ const ACCOUNTED: &[Accounted] = &[
         message: "the connection's unanswered packet budget is spent, closing this session; \
                   further closures on this connection are logged at debug level until the count \
                   doubles",
-        fields: &["log_id", "stream_id", "quarter_stream_id", "closures"],
+        fields: &[
+            "log_id",
+            "remote",
+            "stream_id",
+            "quarter_stream_id",
+            "closures",
+        ],
         bound: Bound::Sampled,
         reason: "One per session a peer opens once the connection's total is \
                  spent, and opening a session costs a stream and a HEADERS frame \

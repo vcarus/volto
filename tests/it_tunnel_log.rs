@@ -175,6 +175,20 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
         }
     }
 
+    // The drops between reports, the 3rd, 5th, 6th and 7th, are the DEBUG
+    // lines, and each names the connection as the INFO line does.
+    let quiet = buffer.lines_since(
+        mark,
+        &[" DEBUG ", "target packet too large for a QUIC datagram"],
+    );
+    assert_eq!(quiet.len(), 4, "{}", quiet.join("\n"));
+    for line in quiet {
+        assert!(
+            line.contains(&format!(" remote={remote} ")),
+            "a drop between reports must carry the connection's remote {remote}: {line}"
+        );
+    }
+
     // A dropped packet is not a fault: the session survived it, and nothing here
     // is an operator's problem. Read from the tunnel's own target: the buffer
     // holds every test's lines, and a server that another test starts inside
@@ -798,4 +812,38 @@ async fn the_tunnel_limit_warning_carries_the_remote() {
             &[" WARN ", "connection is at its tunnel limit"],
         )
         .await;
+}
+
+/// D127: the warning that a client sent a UDP payload too large for a UDP
+/// datagram carries the `remote` of its connection, directly after its
+/// `log_id`. The Quarter Stream ID on the line is per connection, so without
+/// `remote` the line cannot be joined to the connection it was on.
+///
+/// The payload is 65528 bytes in one context-0 capsule, one past what RFC 9298
+/// §5 lets a session carry, which aborts the session.
+#[tokio::test]
+async fn the_oversized_payload_warning_carries_the_remote() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+    let mark = buffer.mark();
+
+    let (_, mut stream) = open_udp_session(&mut client, &server, target).await;
+    stream
+        .send_data(volto::capsule::encode_datagram(
+            volto::datagram::CONTEXT_ID_UDP_PAYLOAD,
+            &vec![0x5c; 65528],
+        ))
+        .await
+        .expect("send a payload one byte past the maximum size");
+
+    let line = buffer
+        .wait_for_line(mark, &[" WARN ", "log_id=\"wh1im9zt\"", " length=65528"])
+        .await;
+    assert!(
+        line.contains(&format!(" log_id=\"wh1im9zt\" remote={remote} ")),
+        "the warning must carry the connection's remote {remote} after its log_id: {line}"
+    );
 }

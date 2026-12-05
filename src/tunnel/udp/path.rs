@@ -117,6 +117,7 @@ impl DatagramPath {
                          count doubles"
                     ),
                     None => debug!(
+                        remote = %ctx.remote,
                         stream_id = self.stream_id,
                         quarter_stream_id = self.quarter_stream_id,
                         space,
@@ -189,8 +190,11 @@ impl DatagramPath {
                  doubles"
             ),
             None => debug!(
+                remote = %ctx.remote,
                 quarter_stream_id = self.quarter_stream_id,
-                encoded_len, limit, "target packet too large for a QUIC datagram, dropping"
+                encoded_len,
+                limit,
+                "target packet too large for a QUIC datagram, dropping"
             ),
         }
     }

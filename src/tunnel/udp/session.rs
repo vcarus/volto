@@ -520,6 +520,7 @@ impl<'a> Session<'a> {
     fn oversized(&mut self, length: usize) -> Step {
         warn!(
             log_id = "wh1im9zt",
+            remote = %self.ctx.remote,
             quarter_stream_id = self.quarter_stream_id,
             length,
             "client sent an oversized UDP payload, aborting the session"
@@ -554,6 +555,7 @@ impl<'a> Session<'a> {
                 match self.ctx.unanswered_closures.record() {
                     Some(closures) => warn!(
                         log_id = "xc3zqhh7",
+                        remote = %self.ctx.remote,
                         stream_id = self.stream_id,
                         quarter_stream_id = self.quarter_stream_id,
                         closures,
@@ -562,6 +564,7 @@ impl<'a> Session<'a> {
                          level until the count doubles"
                     ),
                     None => debug!(
+                        remote = %self.ctx.remote,
                         stream_id = self.stream_id,
                         quarter_stream_id = self.quarter_stream_id,
                         "the connection's unanswered packet budget is spent, closing this session"
