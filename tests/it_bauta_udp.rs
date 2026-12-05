@@ -879,12 +879,14 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
 }
 
 /// A DATAGRAM capsule with Context ID 0 whose payload is longer than 65527
-/// bytes aborts the stream with H3_DATAGRAM_ERROR (RFC 9298 §5).
+/// bytes aborts the stream with H3_DATAGRAM_ERROR (RFC 9298 §5), in both
+/// directions: the client resets its sending half and stops the server's.
 ///
 /// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in
 /// the test above, because volto never sends such a capsule. It answers the
 /// one request 200 and writes one capsule of 65528 bytes of payload on the
-/// request stream, then reads the stream until the client ends it.
+/// request stream, then reads the stream until the client ends it, and waits
+/// for the client's STOP_SENDING on its own half.
 #[tokio::test]
 async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
     let (endpoint, ca) = common::h3_server_endpoint();
@@ -933,8 +935,11 @@ async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
                 Err(error) => break error,
             }
         };
+        let stopped = tokio::time::timeout(TIMEOUT, writer.stopped())
+            .await
+            .expect("the client must stop the stream");
         drop((writer, connection, quic, endpoint));
-        peer_reset_code(&ended)
+        (peer_reset_code(&ended), peer_reset_code(&stopped))
     });
 
     let bauta = start_bauta_at(addr, &ca, "unused").await;
@@ -944,8 +949,15 @@ async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
     let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53));
     send(&socket, relay, target, b"open").await;
 
+    let (reset, stopped) = server.await.expect("the server task");
     assert_eq!(
-        server.await.expect("the server task"),
-        Some(Code::H3_DATAGRAM_ERROR.value())
+        reset,
+        Some(Code::H3_DATAGRAM_ERROR.value()),
+        "the client's reset"
+    );
+    assert_eq!(
+        stopped,
+        Some(Code::H3_DATAGRAM_ERROR.value()),
+        "the client's STOP_SENDING"
     );
 }
