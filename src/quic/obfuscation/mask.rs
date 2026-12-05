@@ -1,3 +1,6 @@
+//! The mask itself: which bytes of a datagram it covers, and the keystream
+//! it XORs them with.
+
 use aws_lc_rs::cipher::EncryptionContext;
 
 use super::Keys;

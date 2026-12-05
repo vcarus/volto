@@ -1,3 +1,6 @@
+//! The connection ID of `bauta`'s first Initial, and the set of tails by
+//! which the server refuses a first datagram it admitted before.
+
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
