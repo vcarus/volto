@@ -238,6 +238,9 @@ func TestWrongPasswordResetsTheSocket(t *testing.T) {
 
 	conn := open(t, proxy, listen(t, echo))
 	assertReset(t, conn)
+	if n := j.proxyAuth.Load(); n < 1 {
+		t.Fatalf("the judge answered %d 407s, want the reset to follow one", n)
+	}
 }
 
 // A target that refuses gets a 502 from the judge. The SOCKS5 answer is
@@ -248,6 +251,9 @@ func TestRefusingTargetResetsTheSocket(t *testing.T) {
 
 	conn := open(t, proxy, refusing(t))
 	assertReset(t, conn)
+	if n := j.badGateway.Load(); n < 1 {
+		t.Fatalf("the judge answered %d 502s, want the reset to follow one", n)
+	}
 }
 
 // A fingerprint that is not the judge's certificate's fails the handshake,
@@ -260,6 +266,17 @@ func TestWrongFingerprintIsASOCKS5Failure(t *testing.T) {
 
 	if _, reply := socks5(t, proxy, listen(t, echo)); reply == succeeded {
 		t.Fatal("SOCKS5 reply = success, want a failure")
+	}
+	assertFailedInTheHandshake(t, j)
+}
+
+// assertFailedInTheHandshake checks that `bauta` reached the judge and sent
+// no request: the judge read a ClientHello and served nothing.
+func assertFailedInTheHandshake(t *testing.T, j *judge) {
+	t.Helper()
+
+	if hellos, requests := j.clientHellos.Load(), j.requests.Load(); hellos < 1 || requests != 0 {
+		t.Fatalf("the judge read %d ClientHellos and served %d requests, want at least one and none", hellos, requests)
 	}
 }
 
@@ -345,6 +362,7 @@ func TestECHWithAnotherKeyIsASOCKS5Failure(t *testing.T) {
 	if _, reply := socks5(t, proxy, listen(t, echo)); reply == succeeded {
 		t.Fatal("SOCKS5 reply = success, want a failure")
 	}
+	assertFailedInTheHandshake(t, j)
 }
 
 // The key exchange group the judge saw is a post-quantum hybrid.

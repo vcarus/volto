@@ -66,6 +66,14 @@ type judge struct {
 	proxy    masque.Proxy
 	// udpRequests counts the CONNECT-UDP requests served.
 	udpRequests atomic.Int64
+	// clientHellos counts the ClientHellos the judge has read, requests the
+	// requests that reached ServeHTTP, proxyAuth the 407s it answered, and
+	// badGateway the 502s. A failure test reads them to see that `bauta`
+	// failed at the step the test is named for.
+	clientHellos atomic.Int64
+	requests     atomic.Int64
+	proxyAuth    atomic.Int64
+	badGateway   atomic.Int64
 	// udpOpen counts the CONNECT-UDP requests that have not ended.
 	udpOpen sync.WaitGroup
 
@@ -110,6 +118,12 @@ func startJudge(t *testing.T) *judge {
 			EncryptedClientHelloKeys: []tls.EncryptedClientHelloKey{echKey},
 		},
 	}
+	// quic-go keeps a GetConfigForClient of the caller's, and a nil
+	// configuration from it leaves the judge's own in use.
+	j.tls.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		j.clientHellos.Add(1)
+		return nil, nil
+	}
 	j.start(t)
 	t.Cleanup(j.stop)
 	return j
@@ -150,6 +164,7 @@ func (j *judge) lastTLS() tls.ConnectionState {
 }
 
 func (j *judge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	j.requests.Add(1)
 	j.mu.Lock()
 	j.seen = *r.TLS
 	j.mu.Unlock()
@@ -160,6 +175,7 @@ func (j *judge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Header.Get("Proxy-Authorization") != "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+password)) {
+		j.proxyAuth.Add(1)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="judge"`)
 		w.WriteHeader(http.StatusProxyAuthRequired)
 		return
@@ -178,6 +194,7 @@ func (j *judge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := net.DialTimeout("tcp", r.Host, timeout)
 	if err != nil {
+		j.badGateway.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
