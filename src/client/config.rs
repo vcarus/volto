@@ -10,7 +10,7 @@
 //! sni = "proxy.example.com"
 //! certificate_sha256 = "AB:CD:..."
 //! ech_config = "AEX+DQBB..."   # optional
-//! datapath = "socket"          # optional; "network-framework" on macOS
+//! datapath = "socket"          # optional; default "network-framework" on macOS
 //! obfuscation_key = "AAEC..."  # optional; the server's key
 //!
 //! [auth]

@@ -47,7 +47,9 @@ pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, credentials: Ar
 ///
 /// Returns the command and the bytes that came after the request, or `None`
 /// for a client that was refused and answered. At most
-/// [`socks5::MAX_HANDSHAKE`] bytes are read.
+/// [`socks5::MAX_HANDSHAKE`] bytes are held at once. The greeting's bytes are
+/// let go once it is answered, so the greeting and the request together may
+/// take more.
 async fn read_request(local: &mut TcpStream) -> io::Result<Option<(Command, BytesMut)>> {
     let mut bytes = BytesMut::with_capacity(socks5::MAX_HANDSHAKE);
     let greeting = loop {

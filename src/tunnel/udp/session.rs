@@ -414,7 +414,11 @@ impl<'a> Session<'a> {
                 Step::Stop => break,
                 // Stop the receiving half with the code the sending half was
                 // reset with. Dropping the `Reader` would send code 0, which
-                // RFC 9114 §8.1 makes H3_NO_ERROR.
+                // is no HTTP/3 error code, and RFC 9114 §8 says: "Because new
+                // error codes can be defined without negotiation (see Section
+                // 9), use of an error code in an unexpected context or receipt
+                // of an unknown error code MUST be treated as equivalent to
+                // H3_NO_ERROR."
                 Step::Aborted(code) => {
                     self.reader.stop_receiving(code);
                     return;
