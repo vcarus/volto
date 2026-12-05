@@ -812,7 +812,7 @@ async fn the_control_stream_does_not_share_the_request_buffering_budget() {
     // nothing about whose budget it came out of.
     let mut control = harmless_settings();
     control.extend_from_slice(&varint_frame(FRAME_MAX_PUSH_ID, 8));
-    let _control = open_uni_stream(&connection, STREAM_CONTROL, &control).await;
+    let mut control = open_uni_stream(&connection, STREAM_CONTROL, &control).await;
 
     stays_open(
         &connection,
@@ -820,6 +820,26 @@ async fn the_control_stream_does_not_share_the_request_buffering_budget() {
         "well-formed control frames must not be refused while the request budget is full",
     )
     .await;
+
+    // The window alone does not prove the frames were read: a control task
+    // scheduled late would pass it. A CANCEL_PUSH behind them is H3_ID_ERROR
+    // (RFC 9114 §7.2.3), and its reason names it, so the close it draws can
+    // come only from a reader that took the SETTINGS and the MAX_PUSH_ID first.
+    control
+        .write_all(&varint_frame(FRAME_CANCEL_PUSH, 7))
+        .await
+        .expect("send a CANCEL_PUSH behind the accepted frames");
+    let (closed_with, reason) = application_close(&connection, TIMEOUT).await;
+    assert_eq!(
+        closed_with, H3_ID_ERROR,
+        "the CANCEL_PUSH behind the control frames must be what closes the connection; the \
+         reason was {reason:?}"
+    );
+    assert!(
+        reason.contains("CANCEL_PUSH for push ID 7"),
+        "the close must come from the CANCEL_PUSH, not from an earlier control frame; the \
+         reason was {reason:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
