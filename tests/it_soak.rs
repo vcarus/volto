@@ -90,7 +90,7 @@ use common::{
     open_udp_session, proxy_status, read_to_end, recv_datagram, send_udp_payload,
     spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
-use fds::settled_fds;
+use fds::{settled_fds, settled_fds_after};
 use volto::datagram;
 use volto::h3api::Status;
 use volto::quicapi;
@@ -219,6 +219,16 @@ const FD_SLACK: usize = 12;
 /// socket the server closes after the client has seen the FIN, rather than a
 /// refusal that owned nothing.
 const FD_SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The sample from which a descriptor count after a closed connection may stop
+/// early ([`fds::settled_fds_after`]).
+///
+/// A closed connection's descriptors go once its draining period ends, and in
+/// steps: sampled every [`FD_SAMPLE_INTERVAL`] on the dev host, the count fell
+/// at the first two samples and was steady from the third, about 100 ms after
+/// the close, in every run. Two equal readings during that fall would stop the
+/// count above the steady state. Four samples is twice the fall.
+const CONNECTION_DRAIN_SAMPLES: usize = 4;
 
 /// Sends the three drop-worthy datagram shapes at `live`'s session.
 ///
@@ -575,12 +585,12 @@ async fn connections_release_everything_they_held() {
         drop(client);
 
         if cycle == CONNECTION_CYCLES / 3 {
-            baseline_fds = settled_fds(FD_SAMPLE_INTERVAL).await;
+            baseline_fds = settled_fds_after(FD_SAMPLE_INTERVAL, CONNECTION_DRAIN_SAMPLES).await;
         }
     }
 
     let baseline_fds = baseline_fds.expect("Linux and macOS both list this process's descriptors");
-    let final_fds = settled_fds(FD_SAMPLE_INTERVAL)
+    let final_fds = settled_fds_after(FD_SAMPLE_INTERVAL, CONNECTION_DRAIN_SAMPLES)
         .await
         .expect("descriptor listing");
     assert!(

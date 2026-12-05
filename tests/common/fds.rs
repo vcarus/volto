@@ -43,18 +43,44 @@ fn open_fds() -> Option<usize> {
 /// server's answer; the server task that owned anything is finished a scheduling
 /// turn or two later. Sampling the moment the client is done would therefore
 /// count descriptors that are on their way out, and would count a different
-/// number of them each run. The lowest of eight samples is the steady state;
+/// number of them each run. The lowest of the samples is the steady state;
 /// anything above it is that tail.
+///
+/// A reading is taken at once and then one per `interval`, up to
+/// [`MOST_SAMPLES`] of them. It stops early at the first sample that reads the
+/// same as the one before it: what drains in a scheduling turn or two has
+/// drained by then. A caller whose descriptors take longer than one interval
+/// to go uses [`settled_fds_after`] instead.
 ///
 /// `interval` is how long to leave between samples, and is the caller's because
 /// what has to drain differs: a refused request's descriptors are gone almost at
 /// once, while a tunnel's target socket takes the longer of the two.
 pub async fn settled_fds(interval: Duration) -> Option<usize> {
-    let mut lowest = open_fds()?;
+    settled_fds_after(interval, 1).await
+}
 
-    for _ in 0..8 {
+/// The most samples [`settled_fds`] takes after its first reading.
+pub const MOST_SAMPLES: usize = 8;
+
+/// [`settled_fds`], which may stop early only from the sample numbered
+/// `floor` on.
+///
+/// For descriptors that go in steps over more than one interval, such as a
+/// closed QUIC connection's, which goes once its draining period ends: two
+/// equal readings taken during the drain would otherwise end the count above
+/// the steady state. The floor is capped at [`MOST_SAMPLES`].
+pub async fn settled_fds_after(interval: Duration, floor: usize) -> Option<usize> {
+    let mut previous = open_fds()?;
+    let mut lowest = previous;
+
+    for sample in 1..=MOST_SAMPLES {
         tokio::time::sleep(interval).await;
-        lowest = lowest.min(open_fds()?);
+        let reading = open_fds()?;
+        lowest = lowest.min(reading);
+        if sample >= floor && reading == previous {
+            break;
+        }
+        previous = reading;
     }
 
     Some(lowest)
