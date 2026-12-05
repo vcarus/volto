@@ -153,6 +153,16 @@ const ALERT_UNRECOGNIZED_NAME: c_int = sys::SSL_AD_UNRECOGNIZED_NAME;
 /// says nothing about which parameter it was.
 const ALERT_HANDSHAKE_FAILURE: c_int = sys::SSL_AD_HANDSHAKE_FAILURE;
 
+/// The QUIC error that carries the TLS alert `alert`, with `reason` as its
+/// text.
+fn tls_error(alert: u8, reason: impl Into<String>) -> TransportError {
+    TransportError {
+        code: TransportErrorCode::crypto(alert),
+        frame: None,
+        reason: reason.into(),
+    }
+}
+
 /// What the configuration-level callbacks read.
 struct CtxData {
     /// ALPN identifiers, in server preference order.
@@ -1072,11 +1082,7 @@ impl Session {
         let failure = failure.or_else(|| self.ech_rejection(alert));
         let alert = alert.unwrap_or(ALERT_INTERNAL_ERROR);
         let detail = failure.unwrap_or(errors);
-        TransportError {
-            code: TransportErrorCode::crypto(alert),
-            frame: None,
-            reason: format!("TLS ({what}): {detail}"),
-        }
+        tls_error(alert, format!("TLS ({what}): {detail}"))
     }
 
     /// The failure text for a client whose ECH the server did not accept, or
@@ -1268,13 +1274,11 @@ impl crypto::Session for Session {
                 // `client::ClientConfig::new` already refuses. This guard
                 // holds the rule even if that check is wrong.
                 if self.requires_ech() && !self.ech_accepted() {
-                    return Err(TransportError {
-                        code: TransportErrorCode::crypto(ALERT_INTERNAL_ERROR),
-                        frame: None,
-                        reason: "TLS: the handshake completed without ECH, and this client \
-                                 does not continue without it"
-                            .into(),
-                    });
+                    return Err(tls_error(
+                        ALERT_INTERNAL_ERROR,
+                        "TLS: the handshake completed without ECH, and this client does not \
+                         continue without it",
+                    ));
                 }
                 self.handshaking = false;
                 self.log_handshake();
@@ -1297,11 +1301,7 @@ impl crypto::Session for Session {
         // alerts, so any alert ends the connection.
         let alert = self.lock().alert;
         if let Some(alert) = alert {
-            return Err(TransportError {
-                code: TransportErrorCode::crypto(alert),
-                frame: None,
-                reason: "TLS alert".into(),
-            });
+            return Err(tls_error(alert, "TLS alert"));
         }
 
         if !self.got_handshake_data {
@@ -1496,11 +1496,7 @@ impl crypto::Session for FailedSession {
         true
     }
     fn read_handshake(&mut self, _buf: &[u8]) -> Result<bool, TransportError> {
-        Err(TransportError {
-            code: TransportErrorCode::crypto(ALERT_INTERNAL_ERROR),
-            frame: None,
-            reason: self.reason.clone(),
-        })
+        Err(tls_error(ALERT_INTERNAL_ERROR, self.reason.clone()))
     }
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
         Ok(None)
