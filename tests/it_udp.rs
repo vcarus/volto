@@ -9,8 +9,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use common::h3client::{ends_cleanly, ends_with_reset, stops_with_no_error_at_once};
 use common::rawstream::{
-    H3_DATAGRAM_ERROR, H3_MESSAGE_ERROR, H3_REQUEST_CANCELLED, connect_udp_headers_frame,
-    withheld_200_is_reset,
+    FRAME_DATA, FRAME_HEADERS, H3_DATAGRAM_ERROR, H3_MESSAGE_ERROR, H3_REQUEST_CANCELLED,
+    connect_udp_headers_frame, frame, read_frame, status_of, withheld_200_is_reset,
 };
 use common::{
     ALLOW_PRIVATE, DELIBERATE, H3Client, TIMEOUT, TestServer, closed_udp_address,
@@ -1409,6 +1409,12 @@ async fn packets_from_the_target_postpone_the_session_timeout() {
 /// cancel the write and FIN a truncated capsule (RFC 9297 §3.3). A stream error
 /// must not take the connection with it, which is why a second session is
 /// opened at the end.
+///
+/// The session is driven raw on the client's connection, because the test
+/// must not read: a read would grant credit and let the parked write finish.
+/// `received_reset` observes the reset without reading, as in
+/// `rawstream::withheld_200_is_reset`, so the test waits for the reset itself
+/// rather than sleeping past the bound.
 #[tokio::test]
 async fn a_client_that_stops_reading_capsules_gets_the_stream_reset() {
     use volto::capsule;
@@ -1422,25 +1428,33 @@ async fn a_client_that_stops_reading_capsules_gets_the_stream_reset() {
     let mut client =
         H3Client::connect_without_datagrams_with_stream_window(&server, STREAM_WINDOW).await;
 
-    let (_, mut stream) = open_udp_session(&mut client, &server, target).await;
+    let (mut send, mut recv) = client.quic.open_bi().await.expect("open a request stream");
+    send.write_all(&connect_udp_headers_frame(
+        &server.addr.to_string(),
+        "127.0.0.1",
+        target.port(),
+    ))
+    .await
+    .expect("send the connect-udp request");
+    let (kind, payload) = read_frame(&mut recv).await;
+    assert_eq!(kind, FRAME_HEADERS, "the session must open with a response");
+    assert_eq!(status_of(&payload), "200", "the session must be accepted");
 
     // One capsule to wake the target, and then nothing: the replies come back as
     // capsules, fill the window, and stay there.
-    stream
-        .send_data(capsule::encode_datagram(0, b"go"))
+    send.write_all(&frame(FRAME_DATA, &capsule::encode_datagram(0, b"go")))
         .await
         .expect("send the trigger capsule");
 
-    // Deliberately not reading yet — reading would let the blocked write make
-    // progress. Long enough for the one-second idle timeout to have fired.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    ends_with_reset(
-        &mut stream,
-        H3_REQUEST_CANCELLED,
-        "the stalled capsule stream",
-    )
-    .await;
+    let reset = tokio::time::timeout(TIMEOUT, recv.received_reset())
+        .await
+        .expect("the stalled capsule stream must not be held open")
+        .expect("the connection must outlive the stalled capsule stream");
+    assert_eq!(
+        reset.map(quicapi::VarInt::into_inner),
+        Some(H3_REQUEST_CANCELLED),
+        "the stalled capsule stream must end in a reset, a cancelled request, not a FIN"
+    );
 
     // The connection itself must be untouched: one stalled response is a stream
     // error, never a connection error.
