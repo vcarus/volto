@@ -174,7 +174,7 @@ fn readiness_reaches_an_abstract_socket() {
 
 /// A path where nothing listens turns notifications off rather than
 /// failing; the WARN line it writes is asserted on the real binary in
-/// `tests/it_cli.rs`.
+/// `tests/it_cli/`.
 #[test]
 fn a_socket_nobody_listens_on_turns_notifications_off() {
     let dir = SocketDir::new("absent");

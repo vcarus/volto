@@ -375,7 +375,7 @@ const PAUSE_AFTER_THE_WARNINGS: &str = "VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS";
 /// on stdin (or its end) after the startup warnings and before
 /// `Server::bind`.
 ///
-/// For `tests/it_cli.rs`, which sends `SIGHUP` inside that wait to show that
+/// For `tests/it_cli/`, which sends `SIGHUP` inside that wait to show that
 /// the signal streams exist by the time the warnings are written. Without the
 /// wait that window lasts microseconds, and a signal sent when the test reads
 /// the warning line arrives after it. A release build compiles neither the
@@ -395,7 +395,7 @@ mod tests {
     ///
     /// The error is what takes the process to a non-zero exit: `start` returns
     /// it, and `main` maps every error `start` returns to
-    /// `ExitCode::FAILURE`, the path `tests/it_cli.rs` already holds to exit
+    /// `ExitCode::FAILURE`, the path `tests/it_cli/` already holds to exit
     /// status 1 for a failed start.
     #[test]
     fn a_lost_endpoint_is_an_error_and_a_shutdown_is_not() {
