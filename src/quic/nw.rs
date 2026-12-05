@@ -17,6 +17,14 @@
 //! under the endpoint at once in the same way. It need not be ready, because
 //! a socket holds datagrams until its flow's first ready state.
 //!
+//! A retarget to another server address ends what a connection still open to
+//! the old address can send. quinn moves every connection to the new flow,
+//! including one that received GOAWAY and still carries tunnels, and
+//! `State::queue` drops every transmit whose destination is not the flow's
+//! target, so that connection's tunnels stall until its idle timeout ends it.
+//! On the plain datapath the socket is not connected, and such a connection
+//! keeps sending to the old address.
+//!
 //! Each socket reports its flow's events to a supervisor task, which makes
 //! every decision about flows ([`decide`]) and acts through the endpoint. A new
 //! flow takes over by `rebind_abstract`, so quinn moves to an unused
