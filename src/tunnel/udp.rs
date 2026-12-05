@@ -656,9 +656,10 @@ impl<'a> Session<'a> {
     async fn handle(&mut self, event: Event, packets: &mut PacketBlock) -> Step {
         match event {
             Event::Inbound(Some(payload)) => self.forward_to_target(payload).await,
-            // Only reachable if the routing table lost this session's
-            // entry, which nothing but dropping `inbound` can do. Neither
-            // peer did that, so the record calls it a cut.
+            // Unreachable: `DatagramReceiver::recv` does not return `None`
+            // while the receiver exists, and the session owns `inbound`.
+            // Handled rather than asserted, as an ending neither peer chose,
+            // so the record calls it a cut.
             Event::Inbound(None) => {
                 self.record.ended = Some(Ended::Cut);
                 Step::Stop

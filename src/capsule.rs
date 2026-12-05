@@ -40,9 +40,9 @@ pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 /// Proxying Payload field is longer than 65527 MUST abort the corresponding
 /// stream." That MUST is about Context ID zero, and the Context ID is the first
 /// varint *inside* the value, so it is not known yet: this bound is read off
-/// the declared capsule length, before any of the value. The payload check at
-/// `tunnel::udp::forward_to_target` is where §5's own rule is applied, on a
-/// payload whose Context ID has been read. Aborting here anyway is the memory
+/// the declared capsule length, before any of the value. The payload check in
+/// `Session::forward_to_target`, in `tunnel::udp`, is where §5's own rule is
+/// applied, on a payload whose Context ID has been read. Aborting here anyway is the memory
 /// bound below: learning the Context ID would mean buffering the whole value
 /// first, and a non-zero one names an extension this server has not negotiated.
 ///
