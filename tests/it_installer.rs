@@ -2058,28 +2058,16 @@ fn a_first_install_with_the_ech_option_sets_up_ech_in_one_run() {
 /// only when no `python3` is on `PATH`.
 #[test]
 fn on_a_terminal_the_policy_line_carries_the_ech_config_list() {
-    match Command::new("python3").arg("--version").output() {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("skipped: no python3 on PATH to give the installer a terminal");
-            return;
-        }
-        Err(error) => panic!("python3 must be runnable: {error}"),
+    if !python3_on_path("on_a_terminal_the_policy_line_carries_the_ech_config_list") {
+        return;
     }
     let root = host_root("ech-terminal");
     let stubs = plant_root_stubs(&root, 0, "active");
-    let mut command = Command::new("python3");
-    command
-        .args([
-            "-c",
-            "import os, pty, sys\n\
-             sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))",
-        ])
-        .arg(real_tool("bash"))
-        .arg(installer_script())
-        .args([
-            "--binary",
-            real_binary().to_str().expect("a UTF-8 path to the binary"),
+
+    let output = run_install_on_a_terminal(
+        &root,
+        &stubs,
+        &[
             "-u",
             "alice",
             "-w",
@@ -2088,13 +2076,8 @@ fn on_a_terminal_the_policy_line_carries_the_ech_config_list() {
             "volto.test",
             "--ech-public-name",
             ECH_PUBLIC_NAME,
-        ]);
-    in_the_checkout_without_installer_variables(&mut command);
-    command
-        .env("VOLTO_INSTALL_ROOT", &*root)
-        .env("PATH", path_with_stubs(&stubs));
-
-    let output = run_within_deadline(&mut command);
+        ],
+    );
 
     let stdout = stdout_of(&output);
     assert!(output.status.success(), "{stdout}\n{}", stderr_of(&output));
@@ -2647,7 +2630,7 @@ fn a_rollback_on_a_host_with_a_key_and_no_certificate_puts_the_old_key_back() {
 }
 
 /// Whether a `python3` is on `PATH`. The tests that need one say so and are
-/// skipped without it, as the terminal test above is.
+/// skipped without it.
 fn python3_on_path(test: &str) -> bool {
     match Command::new("python3").arg("--version").output() {
         Ok(_) => true,
