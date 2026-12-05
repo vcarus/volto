@@ -32,8 +32,8 @@ use zeroize::Zeroizing;
 use super::ech::pem_block;
 use super::ffi::{self, OpensslBytes};
 use super::{
-    Builder, EchKey, EchKeySet, GROUPS, HandshakeData, Names, OP_NO_TICKET, ProbeSession,
-    ServerConfig, Session, Version, keys,
+    Builder, EchKey, EchKeySet, HandshakeData, Names, OP_NO_TICKET, ProbeSession, ServerConfig,
+    Session, Version, keys,
 };
 use crate::hello::{self, EXT_ECH};
 use crate::quicapi;
@@ -89,18 +89,13 @@ fn rotating(current: &Arc<EchKey>, previous: &Arc<EchKey>) -> Arc<EchKeySet> {
 
 /// A server on `id`, with ECH under `ech` and the second gate's list `names`,
 /// built as `server_config` builds one: with a key, the second ECH line on.
-fn server(
-    id: &Identity,
-    ech: Option<&Arc<EchKey>>,
-    groups: &[u16],
-    names: &[&str],
-) -> Arc<ServerConfig> {
-    built(id, ech.map(alone), groups, names, ech.is_some(), false)
+fn server(id: &Identity, ech: Option<&Arc<EchKey>>, names: &[&str]) -> Arc<ServerConfig> {
+    built(id, ech.map(alone), names, ech.is_some(), false)
 }
 
 /// The same server with `require_ech` on.
 fn requiring(id: &Identity, ech: &Arc<EchKey>) -> Arc<ServerConfig> {
-    built(id, Some(alone(ech)), &GROUPS, &[], true, true)
+    built(id, Some(alone(ech)), &[], true, true)
 }
 
 /// A server whose second ECH line is off, which is libssl's own ECH behaviour
@@ -109,19 +104,13 @@ fn requiring(id: &Identity, ech: &Arc<EchKey>) -> Arc<ServerConfig> {
 /// What AWS-LC does with an ECH extension it cannot use: it never refuses, and
 /// answers on the outer ClientHello with `retry_configs`, which the socket
 /// gate and the second line exist to keep from anybody without the key.
-fn libssl_alone(
-    id: &Identity,
-    ech: &Arc<EchKey>,
-    groups: &[u16],
-    names: &[&str],
-) -> Arc<ServerConfig> {
-    built(id, Some(alone(ech)), groups, names, false, false)
+fn libssl_alone(id: &Identity, ech: &Arc<EchKey>, names: &[&str]) -> Arc<ServerConfig> {
+    built(id, Some(alone(ech)), names, false, false)
 }
 
 fn built(
     id: &Identity,
     ech: Option<Arc<EchKeySet>>,
-    groups: &[u16],
     names: &[&str],
     refuse_unaccepted_ech: bool,
     require_ech: bool,
@@ -131,7 +120,6 @@ fn built(
             names: Names::new(&names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()),
             refuse_unaccepted_ech,
             require_ech,
-            groups,
             ..Builder::new(vec![id.cert.clone()], Zeroizing::new(id.key.clone()), ech)
         }
         .build()
@@ -535,7 +523,7 @@ fn untouched(_: &mut [u8]) {}
 fn plain(client: rustls::ClientConfig, recorder: &Recorder) -> Outcome {
     let id = identity();
     handshake(
-        server(&id, None, &GROUPS, &[]),
+        server(&id, None, &[]),
         Arc::new(client),
         recorder,
         &untouched,
@@ -550,7 +538,7 @@ fn ech_with_the_right_config_is_accepted() {
     let id = identity();
     let key = ech_key(1);
     let outcome = run(
-        server(&id, Some(&key), &GROUPS, &[]),
+        server(&id, Some(&key), &[]),
         Some(enable(&key.config_list())),
         pq_first(),
     );
@@ -575,7 +563,7 @@ fn ech_with_the_right_config_is_accepted() {
 fn a_client_without_ech_gets_an_ordinary_handshake() {
     let id = identity();
     let key = ech_key(1);
-    let outcome = run(server(&id, Some(&key), &GROUPS, &[]), None, pq_first());
+    let outcome = run(server(&id, Some(&key), &[]), None, pq_first());
     assert!(
         !outcome.ech_accepted && outcome.server_done && outcome.client_done,
         "{outcome:?}"
@@ -591,11 +579,7 @@ fn a_client_without_ech_gets_an_ordinary_handshake() {
 fn grease_ech_is_answered_on_the_outer_hello_with_retry_configs() {
     let id = identity();
     let key = ech_key(1);
-    let outcome = run(
-        libssl_alone(&id, &key, &GROUPS, &[]),
-        Some(grease()),
-        pq_first(),
-    );
+    let outcome = run(libssl_alone(&id, &key, &[]), Some(grease()), pq_first());
     assert!(
         !outcome.ech_accepted && outcome.server_done && outcome.client_done,
         "{outcome:?}"
@@ -612,7 +596,7 @@ fn ech_under_another_key_is_answered_on_the_outer_hello() {
     let key = ech_key(1);
     let other = ech_key(2);
     let outcome = run(
-        libssl_alone(&id, &key, &GROUPS, &[]),
+        libssl_alone(&id, &key, &[]),
         Some(enable(&other.config_list())),
         pq_first(),
     );
@@ -648,7 +632,7 @@ fn a_damaged_ech_payload_is_answered_on_the_outer_hello() {
     let id = identity();
     let key = ech_key(1);
     let outcome = run_tampered(
-        libssl_alone(&id, &key, &GROUPS, &[]),
+        libssl_alone(&id, &key, &[]),
         Some(enable(&key.config_list())),
         pq_first(),
         &corrupt_ech_payload,
@@ -684,7 +668,7 @@ fn ech_opens_exactly_when_libssl_accepts_it() {
     let key = ech_key(1);
     let other = ech_key(2);
     let outcome = run(
-        server(&id, Some(&key), &GROUPS, &[]),
+        server(&id, Some(&key), &[]),
         Some(enable(&key.config_list())),
         pq_first(),
     );
@@ -713,18 +697,14 @@ fn ech_opens_exactly_when_libssl_accepts_it() {
     }
 
     // GREASE: an extension under a key nobody holds.
-    let outcome = run(
-        server(&id, Some(&key), &GROUPS, &[]),
-        Some(grease()),
-        pq_first(),
-    );
+    let outcome = run(server(&id, Some(&key), &[]), Some(grease()), pq_first());
     assert!(!outcome.ech_accepted, "{outcome:?}");
     let (body, ech) = outer_hello(&outcome);
     assert!(!key.opens(&body, &ech), "GREASE does not open");
 
     // A list for another key, which libssl does not accept either.
     let outcome = run(
-        server(&id, Some(&key), &GROUPS, &[]),
+        server(&id, Some(&key), &[]),
         Some(enable(&other.config_list())),
         pq_first(),
     );
@@ -752,7 +732,7 @@ fn a_hello_retry_request_keeps_ech() {
     let id = identity();
     let key = ech_key(1);
     let outcome = run(
-        server(&id, Some(&key), &GROUPS, &[]),
+        server(&id, Some(&key), &[]),
         Some(enable(&key.config_list())),
         x25519_first(),
     );
@@ -763,15 +743,6 @@ fn a_hello_retry_request_keeps_ech() {
         "{outcome:?}"
     );
 }
-
-/// One client of the test below: what it is, its ECH mode, its groups, and
-/// the groups the server offers.
-type Case = (
-    &'static str,
-    Option<EchMode>,
-    Vec<&'static dyn SupportedKxGroup>,
-    &'static [u16],
-);
 
 /// The second ECH line: with a key configured, a ClientHello whose ECH
 /// extension libssl did not accept is refused with `handshake_failure(40)`
@@ -786,35 +757,31 @@ type Case = (
 fn the_second_ech_line_refuses_ech_it_did_not_accept_before_anything_is_sent() {
     let id = identity();
     let key = ech_key(1);
-    let cases: Vec<Case> = vec![
-        ("GREASE", Some(grease()), pq_first(), &GROUPS),
+    for (what, ech, groups) in [
+        ("GREASE", Some(grease()), pq_first()),
         (
             "another key",
             Some(enable(&ech_key(2).config_list())),
             pq_first(),
-            &GROUPS,
         ),
         (
             "another key under our config_id",
             Some(enable(&ech_key(1).config_list())),
             pq_first(),
-            &GROUPS,
         ),
         (
             "another key across a HelloRetryRequest",
             Some(enable(&ech_key(2).config_list())),
             x25519_first(),
-            &GROUPS,
         ),
-    ];
-    for (what, ech, groups, server_groups) in cases {
-        let outcome = run(server(&id, Some(&key), server_groups, &[]), ech, groups);
+    ] {
+        let outcome = run(server(&id, Some(&key), &[]), ech, groups);
         refused_before_anything(&outcome, what);
     }
 
     // A damaged payload under the right key.
     let outcome = run_tampered(
-        server(&id, Some(&key), &GROUPS, &[]),
+        server(&id, Some(&key), &[]),
         Some(enable(&key.config_list())),
         pq_first(),
         &corrupt_ech_payload,
@@ -826,7 +793,7 @@ fn the_second_ech_line_refuses_ech_it_did_not_accept_before_anything_is_sent() {
         ("the right list", Some(enable(&key.config_list()))),
         ("no ECH", None),
     ] {
-        let outcome = run(server(&id, Some(&key), &GROUPS, &[]), ech, pq_first());
+        let outcome = run(server(&id, Some(&key), &[]), ech, pq_first());
         assert!(
             outcome.server_done && outcome.client_done,
             "{what}: {outcome:?}"
@@ -854,7 +821,7 @@ fn a_previous_key_is_accepted_and_is_never_sent_as_a_retry_config() {
         ("the previous key", &previous),
     ] {
         let outcome = run(
-            built(&id, Some(keys.clone()), &GROUPS, &[], true, false),
+            built(&id, Some(keys.clone()), &[], true, false),
             Some(enable(&key.config_list())),
             pq_first(),
         );
@@ -866,7 +833,7 @@ fn a_previous_key_is_accepted_and_is_never_sent_as_a_retry_config() {
     }
 
     let outcome = run(
-        built(&id, Some(keys), &GROUPS, &[], false, false),
+        built(&id, Some(keys), &[], false, false),
         Some(enable(&ech_key(3).config_list())),
         pq_first(),
     );
@@ -932,7 +899,7 @@ fn a_client_offering_mlkem768_first_draws_a_hello_retry_request() {
     let id = identity();
     let key = ech_key(1);
     let outcome = run(
-        server(&id, Some(&key), &GROUPS, &[]),
+        server(&id, Some(&key), &[]),
         Some(enable(&key.config_list())),
         vec![kx_group::MLKEM768, kx_group::X25519MLKEM768],
     );
@@ -951,7 +918,7 @@ fn a_hello_retry_request_keeps_a_rejection() {
     let key = ech_key(1);
     let other = ech_key(2);
     let outcome = run(
-        libssl_alone(&id, &key, &GROUPS, &[]),
+        libssl_alone(&id, &key, &[]),
         Some(enable(&other.config_list())),
         x25519_first(),
     );
@@ -966,7 +933,7 @@ fn the_second_gate_judges_the_inner_name_when_ech_is_accepted() {
     let id = identity();
     let key = ech_key(1);
     let other = ech_key(2);
-    let gated = libssl_alone(&id, &key, &GROUPS, &["localhost"]);
+    let gated = libssl_alone(&id, &key, &["localhost"]);
 
     // Accepted: inner `localhost` is judged, although the outer name is the
     // public name, which is not on the list.
@@ -996,11 +963,7 @@ fn the_second_gate_judges_the_inner_name_when_ech_is_accepted() {
 #[test]
 fn the_second_gate_refuses_a_name_off_the_list_without_a_certificate() {
     let id = identity();
-    let outcome = run(
-        server(&id, None, &GROUPS, &["other.example"]),
-        None,
-        pq_first(),
-    );
+    let outcome = run(server(&id, None, &["other.example"]), None, pq_first());
     assert!(!outcome.certificate_sent);
     assert!(
         outcome.server_messages.is_empty(),
@@ -1040,23 +1003,13 @@ fn sni_byte(to: u8) -> impl Fn(&mut [u8]) {
 fn a_server_name_that_is_not_a_dns_name_counts_as_none() {
     let id = identity();
 
-    let outcome = run_tampered(
-        server(&id, None, &GROUPS, &[]),
-        None,
-        pq_first(),
-        &sni_byte(b'\n'),
-    );
+    let outcome = run_tampered(server(&id, None, &[]), None, pq_first(), &sni_byte(b'\n'));
     let (alpn, name) = outcome.handshake_data.expect("the ClientHello was read");
     assert_eq!(alpn.as_deref(), Some(&b"h3"[..]));
     assert_eq!(name, None, "a newline must never reach the log line");
 
     // `lxcalhost` is a DNS name, so the same rewrite with a letter is read.
-    let outcome = run_tampered(
-        server(&id, None, &GROUPS, &[]),
-        None,
-        pq_first(),
-        &sni_byte(b'x'),
-    );
+    let outcome = run_tampered(server(&id, None, &[]), None, pq_first(), &sni_byte(b'x'));
     assert_eq!(
         outcome.handshake_data.and_then(|(_, name)| name).as_deref(),
         Some("lxcalhost")
@@ -1064,7 +1017,7 @@ fn a_server_name_that_is_not_a_dns_name_counts_as_none() {
 
     // With the gate on, no name is not a name on the list.
     let outcome = run_tampered(
-        server(&id, None, &GROUPS, &["localhost", "l\ncalhost"]),
+        server(&id, None, &["localhost", "l\ncalhost"]),
         None,
         pq_first(),
         &sni_byte(b'\n'),
@@ -1215,7 +1168,7 @@ fn no_session_ticket_is_issued() {
 #[test]
 fn a_ticket_would_not_offer_early_data_either() {
     let id = identity();
-    let server = server(&id, None, &GROUPS, &[]);
+    let server = server(&id, None, &[]);
     // SAFETY: the context has not been shared and no SSL has been made from
     // it; these two calls undo the two ticket settings `Builder::build` made.
     unsafe {
@@ -1266,7 +1219,7 @@ fn a_ticket_would_not_offer_early_data_either() {
 #[test]
 fn next_1rtt_keys_follow_quic_ku() {
     let id = identity();
-    let config = server(&id, None, &GROUPS, &[]);
+    let config = server(&id, None, &[]);
     let recorder = Arc::new(Recorder::default());
     let client = Arc::new(client_config(None, pq_first(), recorder.clone()));
     let Ran {
@@ -1413,7 +1366,7 @@ fn every_promised_key_type_and_format_signs_a_handshake() {
             cert: identity_for(key),
             key: through_load_key(label, &der).to_vec(),
         };
-        let outcome = run(server(&id, None, &GROUPS, &[]), None, pq_first());
+        let outcome = run(server(&id, None, &[]), None, pq_first());
         assert!(
             outcome.server_done && outcome.client_done,
             "{what}: {outcome:?}"
@@ -1572,7 +1525,7 @@ fn client_hello() -> Vec<u8> {
 fn the_server_flight_is_handed_over_without_a_copy() {
     let id = identity();
     let mut session =
-        Session::new(server(&id, None, &GROUPS, &[]), Version::V1, &PARAMS).expect("a session");
+        Session::new(server(&id, None, &[]), Version::V1, &PARAMS).expect("a session");
     session
         .read_handshake(&client_hello())
         .expect("the server reads the ClientHello");
@@ -1596,7 +1549,7 @@ fn the_server_flight_is_handed_over_without_a_copy() {
 fn the_handshake_data_is_ready_after_the_first_client_hello() {
     let id = identity();
     let mut session =
-        Session::new(server(&id, None, &GROUPS, &[]), Version::V1, &PARAMS).expect("a session");
+        Session::new(server(&id, None, &[]), Version::V1, &PARAMS).expect("a session");
     let hello = client_hello();
     let (head, tail) = hello.split_at(hello.len() / 2);
     assert_eq!(session.read_handshake(head).ok(), Some(false));
@@ -1610,7 +1563,7 @@ fn the_handshake_data_is_ready_after_the_first_client_hello() {
 #[test]
 fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
     let id = identity();
-    let config = server(&id, None, &GROUPS, &[]);
+    let config = server(&id, None, &[]);
     let hello = client_hello();
     let half = &hello[..hello.len() / 2];
     let held = || {
@@ -1642,7 +1595,7 @@ thread_local! {
 #[test]
 fn a_failed_ex_data_index_is_an_error_and_not_an_abort() {
     let id = identity();
-    let config = server(&id, None, &GROUPS, &[]);
+    let config = server(&id, None, &[]);
     EX_INDEX_FAILS.set(true);
     let session = Session::new(config.clone(), Version::V1, &PARAMS).err();
     let build = Builder::new(vec![id.cert.clone()], Zeroizing::new(id.key.clone()), None)

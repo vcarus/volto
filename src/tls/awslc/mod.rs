@@ -227,7 +227,7 @@ pub fn server_config(config: &config::Config) -> Result<ServerConfig> {
 }
 
 /// Everything [`ServerConfig`] is built from, already decoded.
-struct Builder<'a> {
+struct Builder {
     certs: Vec<Vec<u8>>,
     key: Zeroizing<Vec<u8>>,
     alpn: Vec<Vec<u8>>,
@@ -235,14 +235,13 @@ struct Builder<'a> {
     ech: Option<Arc<EchKeySet>>,
     refuse_unaccepted_ech: bool,
     require_ech: bool,
-    groups: &'a [u16],
     keylog: Option<Arc<KeyLog>>,
 }
 
-impl<'a> Builder<'a> {
+impl Builder {
     /// A builder for `certs`, `key` and `ech` with everything else at its
     /// default: ALPN `h3`, no gate list, the second ECH line on whenever there
-    /// is an ECH key, no `require_ech`, [`GROUPS`] and no keylog.
+    /// is an ECH key, no `require_ech` and no keylog.
     fn new(certs: Vec<Vec<u8>>, key: Zeroizing<Vec<u8>>, ech: Option<Arc<EchKeySet>>) -> Self {
         Self {
             certs,
@@ -252,7 +251,6 @@ impl<'a> Builder<'a> {
             refuse_unaccepted_ech: ech.is_some(),
             ech,
             require_ech: false,
-            groups: &GROUPS,
             keylog: None,
         }
     }
@@ -298,7 +296,7 @@ impl<'a> Builder<'a> {
                 "SSL_CTX_set_max_proto_version",
             )?;
             ffi::check(
-                sys::SSL_CTX_set1_group_ids(ctx.as_ptr(), self.groups.as_ptr(), self.groups.len()),
+                sys::SSL_CTX_set1_group_ids(ctx.as_ptr(), GROUPS.as_ptr(), GROUPS.len()),
                 "SSL_CTX_set1_group_ids",
             )?;
 
