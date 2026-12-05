@@ -1194,6 +1194,78 @@ fn the_interop_log_check_fails_when_the_server_is_gone() {
     assert!(stderr.contains("no longer running"), "{stderr}");
 }
 
+/// The interop suites a list of code lines runs, in order: each `go test` as
+/// `go test <dir> <flags and package>`, and each Python suite as `python
+/// <script>`, both with paths from the repository root.
+///
+/// `dir_of` gives the directory a line runs in. The words of a `go test` end
+/// at the end of its command (`)`, `&&` or `;`).
+fn interop_suite_runs(lines: &[String], dir_of: impl Fn(usize) -> String) -> Vec<String> {
+    let mut runs = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((_, rest)) = line.split_once("go test ") {
+            let words: Vec<&str> = rest
+                .split_whitespace()
+                .take_while(|word| !matches!(*word, ")" | "&&" | ";"))
+                .map(|word| word.trim_end_matches(')'))
+                .collect();
+            runs.push(format!("go test {} {}", dir_of(index), words.join(" ")));
+        }
+        for word in line.split_whitespace() {
+            let word = word.trim_matches('"').trim_start_matches("$ROOT/");
+            if word.starts_with("tests/interop/") && word.ends_with("/interop_test.py") {
+                runs.push(format!("python {word}"));
+            }
+        }
+    }
+    runs
+}
+
+/// `run-local.sh` runs the same suites as the `interop` job of ci.yml, in the
+/// same order, with the same `go test` flags, timeouts and packages.
+///
+/// Its header says a local pass predicts a CI pass. The certificate, the
+/// configuration and the log check are shared through `serve.sh`; this test
+/// holds the suite invocations, which each file writes for itself.
+#[test]
+fn run_local_runs_the_suites_of_the_interop_job() {
+    let ci = job_code("ci.yml", "interop");
+    let ci_runs = interop_suite_runs(&ci, |at| {
+        // The `working-directory` of the step the line is in, or the root.
+        ci[..at]
+            .iter()
+            .rev()
+            .take_while(|line| !line.starts_with("- "))
+            .find_map(|line| line.strip_prefix("working-directory: "))
+            .map_or_else(|| ".".to_owned(), str::to_owned)
+    });
+
+    let script = read_text(&repo_root().join("tests/interop/run-local.sh")).replace("\\\n", " ");
+    let local: Vec<String> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    let local_runs = interop_suite_runs(&local, |at| {
+        local[at]
+            .split_once("cd \"$ROOT/")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map_or_else(|| ".".to_owned(), |(dir, _)| dir.to_owned())
+    });
+
+    for kind in ["go test ", "python "] {
+        assert!(
+            ci_runs.iter().any(|run| run.starts_with(kind)),
+            "no `{kind}` run found in the interop job: {ci_runs:#?}"
+        );
+    }
+    assert_eq!(
+        local_runs, ci_runs,
+        "run-local.sh and the interop job of ci.yml run different suites"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // quinn-proto comes from the registry
 // ---------------------------------------------------------------------------
