@@ -190,11 +190,12 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
     }
 
     // A dropped packet is not a fault: the session survived it, and nothing here
-    // is an operator's problem. Read from the tunnel's own target: the buffer
-    // holds every test's lines, and a server that another test starts inside
-    // this window writes its startup warnings into it on a host whose limits
-    // draw them.
-    let warnings = buffer.lines_since(mark, &[" WARN ", "volto::tunnel"]);
+    // is an operator's problem. Read from the tunnel's own target and for this
+    // connection alone: the buffer holds every test's lines. A server that
+    // another test starts inside this window writes its startup warnings into
+    // it on a host whose limits draw them, and another test's tunnel warns for
+    // its own reasons, as the oversized payload test's does.
+    let warnings = buffer.own_lines_since(mark, &remote, &[" WARN ", "volto::tunnel"]);
     assert!(
         warnings.is_empty(),
         "dropping an oversized target packet must not warn, got:\n{}",
