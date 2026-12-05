@@ -520,15 +520,28 @@ fn the_installer_calls_no_tool_by_its_path() {
             heredoc = Some(tag.trim().trim_matches('\'').to_owned());
         }
         for word in command_words(line) {
-            let unquoted = word.trim_matches('"');
+            let unquoted = word.trim_matches(['"', '\'']);
             let variable = unquoted.strip_prefix('$').is_some_and(|name| {
                 !name.is_empty()
                     && name
                         .chars()
                         .all(|ch| ch.is_ascii_alphanumeric() || "_{}".contains(ch))
             });
-            if word.starts_with('/') || word.starts_with("./") || variable {
+            // A path written out, quoted or not, or built from a variable
+            // (`"$DIR/tool"`).
+            let path = unquoted.starts_with('/')
+                || unquoted.starts_with("./")
+                || unquoted.starts_with("../")
+                || (unquoted.starts_with('$') && unquoted.contains('/'));
+            if path || variable {
                 by_path.insert(word.to_owned());
+            }
+        }
+        // `command -p` looks the tool up in a default PATH of its own.
+        let words: Vec<&str> = line.split_whitespace().collect();
+        for pair in words.windows(2) {
+            if pair[0].ends_with("command") && pair[1].starts_with('-') && pair[1].contains('p') {
+                by_path.insert(format!("{} {}", pair[0], pair[1]));
             }
         }
     }

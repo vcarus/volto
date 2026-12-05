@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use scripts::{
-    Scratch, loadable_config_text, path_with_stubs, plant_binary_without_the_flag,
+    Scratch, command_words, loadable_config_text, path_with_stubs, plant_binary_without_the_flag,
     plant_placeholder_certificates, real_binary, real_tool, repo_root, run_within_deadline,
     scratch_tree, shell_function_body, stderr_of, stdout_of, write_executable,
 };
@@ -773,6 +773,178 @@ fn runs_curl_finds_curl_in_every_command_position() {
         "libcurl --version",
     ] {
         assert!(!runs_curl(line), "this line runs no curl: {line}");
+    }
+}
+
+/// Every fetch of the script is a `curl` called by name, so
+/// [`every_network_call_and_the_timer_service_are_bounded`] reads its bounds.
+///
+/// That test reads the lines [`runs_curl`] finds. A fetch through a variable
+/// (`"$CURL"`), an array (`"${fetch[@]}"`) or `wget` carries no bound it can
+/// see. So no code line of the script names `wget`, and no command word is an
+/// expansion other than the volto binaries the script runs by their path. The
+/// end-to-end runs hold the bound on every call they make as well: the
+/// stand-in `curl` of [`Host`] refuses a call without `--connect-timeout` and
+/// `--max-time`.
+#[test]
+fn every_fetch_runs_curl_by_name() {
+    let text = fs::read_to_string(deploy_script()).expect("the deploy script must be readable");
+    let joined = text.replace("\\\n", " ");
+    let mut wget = Vec::new();
+    let mut expansions = std::collections::BTreeSet::new();
+    for line in joined.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        if line
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|word| word == "wget")
+        {
+            wget.push(line);
+        }
+        let masked = mask_quoted_text(line);
+        for word in command_words(&masked) {
+            // A parameter expansion as the command word: `$NAME`, `${...}`,
+            // `"$DIR/tool"`. Not `a=($1)`, an array assignment, or `$((`,
+            // arithmetic, which [`command_words`] also cuts at the `(`.
+            let unquoted = word.trim_matches(['"', '\'']);
+            let expansion = unquoted.strip_prefix('$').is_some_and(|rest| {
+                rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '{')
+                    && !rest.ends_with(')')
+            });
+            if expansion {
+                expansions.insert(word.to_owned());
+            }
+        }
+    }
+    assert!(
+        wget.is_empty(),
+        "script/deploy.sh names wget, whose calls the bound check does not read: {wget:?}"
+    );
+    assert_eq!(
+        expansions,
+        ["\"$1\"", "\"$BIN\"", "\"$binary\""]
+            .map(str::to_owned)
+            .into(),
+        "script/deploy.sh runs a command through an expansion, which the bound check \
+         cannot read; a fetch must be a `curl` called by name"
+    );
+}
+
+/// `line` with the text of its quoted strings made inert, so that a `;` or a
+/// `(` inside a message does not start a command for [`command_words`].
+///
+/// Inside single quotes every character becomes `_`. Inside double quotes a
+/// space or a character that separates commands becomes `_`, and the rest is
+/// kept, so a quoted command word such as `"$BIN"` stays as written. A `$(`
+/// inside double quotes opens code again up to its `)`, where the same rules
+/// apply from the start. The inside of an arithmetic `$((...))` is not code
+/// either, and becomes `_` first.
+fn mask_quoted_text(line: &str) -> String {
+    #[derive(PartialEq)]
+    enum Context {
+        Code,
+        Double,
+    }
+    let mut line = line.to_owned();
+    while let Some(start) = line.find("$((") {
+        let inner = start + "$((".len();
+        let mut open = 2_usize;
+        let mut end = line.len();
+        for (at, c) in line[inner..].char_indices() {
+            match c {
+                '(' => open += 1,
+                ')' => open -= 1,
+                _ => {}
+            }
+            if open == 0 {
+                end = inner + at + 1;
+                break;
+            }
+        }
+        let masked = "_".repeat(line[start..end].chars().count());
+        line.replace_range(start..end, &masked);
+    }
+    let mut stack = vec![Context::Code];
+    let mut depth = vec![0_usize];
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        let inside = stack.last().expect("the code context is never popped");
+        match (inside, c) {
+            (Context::Code, '\'') => {
+                out.push(c);
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        out.push(c);
+                        break;
+                    }
+                    out.push('_');
+                }
+            }
+            (Context::Code, '"') => {
+                out.push(c);
+                stack.push(Context::Double);
+            }
+            (Context::Code, '(') => {
+                out.push(c);
+                *depth.last_mut().expect("one depth per context") += 1;
+            }
+            (Context::Code, ')') => {
+                out.push(c);
+                let open = depth.last_mut().expect("one depth per context");
+                if *open > 0 {
+                    *open -= 1;
+                } else if stack.len() > 1 {
+                    // The `)` that closes a `$(` opened inside double quotes.
+                    stack.pop();
+                    depth.pop();
+                }
+            }
+            (Context::Double, '"') => {
+                out.push(c);
+                stack.pop();
+            }
+            (Context::Double, '$') if chars.peek() == Some(&'(') => {
+                out.push(c);
+                out.push(chars.next().expect("peeked"));
+                stack.push(Context::Code);
+                depth.push(0);
+            }
+            (Context::Double, c)
+                if c.is_whitespace() || ("(`|&;{".contains(c) && !out.ends_with('$')) =>
+            {
+                out.push('_')
+            }
+            (_, c) => out.push(c),
+        }
+    }
+    out
+}
+
+#[test]
+fn mask_quoted_text_keeps_code_and_quoted_command_words() {
+    for (line, kept) in [
+        (
+            "die \"applies before $V; $TAG must carry (one)\"",
+            vec!["die"],
+        ),
+        (
+            "INSTALLED=\"$(\"$BIN\" --version 2>/dev/null | awk '{print $2}')\" || INSTALLED=\"\"",
+            vec!["\"$BIN\"", "awk"],
+        ),
+        ("\"$CURL\" -fsSL \"$URL\"", vec!["\"$CURL\""]),
+        ("\"${fetch[@]}\" -o out", vec!["\"${fetch[@]}\""]),
+        ("x=\"$(f \"a (b)\")\"; $CMD", vec!["f", "$CMD"]),
+        ("[ $((${#q} % 2)) -eq 0 ] || n=$((1 - n))", vec!["["]),
+    ] {
+        let masked = mask_quoted_text(line);
+        let words: Vec<String> = command_words(&masked)
+            .into_iter()
+            .filter(|word| !word.is_empty() && !word.starts_with('_'))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(words, kept, "{line} masked as {masked}");
     }
 }
 
@@ -1868,16 +2040,23 @@ impl Host {
             &host.stubs.join("curl"),
             &format!(
                 "#!/bin/sh\n\
-                 out= write= url=\n\
+                 out= write= url= connect= max=\n\
                  while [ $# -gt 0 ]; do\n\
                  \x20 case \"$1\" in\n\
                  \x20   -o) out=\"$2\"; shift 2 ;;\n\
                  \x20   -w) write=\"$2\"; shift 2 ;;\n\
-                 \x20   --connect-timeout|--max-time|--retry|--retry-max-time) shift 2 ;;\n\
+                 \x20   --connect-timeout) connect=\"$2\"; shift 2 ;;\n\
+                 \x20   --max-time) max=\"$2\"; shift 2 ;;\n\
+                 \x20   --retry|--retry-max-time) shift 2 ;;\n\
                  \x20   -*) shift ;;\n\
                  \x20   *) url=\"$1\"; shift ;;\n\
                  \x20 esac\n\
                  done\n\
+                 if [ -z \"$connect\" ] || [ -z \"$max\" ]; then\n\
+                 \x20 printf '%s\\n' \"$url\" >> '{unbounded}'\n\
+                 \x20 echo \"curl stand-in: $url is fetched without --connect-timeout and --max-time\" >&2\n\
+                 \x20 exit 2\n\
+                 fi\n\
                  printf '%s\\n' \"$url\" >> '{log}'\n\
                  if [ -n \"$write\" ]; then\n\
                  \x20 [ -f '{latest}' ] || exit 22\n\
@@ -1889,6 +2068,7 @@ impl Host {
                  [ -f \"$file\" ] || exit 22\n\
                  cp \"$file\" \"$out\"\n",
                 log = host.logs.join("curl").display(),
+                unbounded = host.logs.join("curl-unbounded").display(),
                 latest = host.logs.join("latest").display(),
                 release = host.release.display(),
             ),
@@ -2046,9 +2226,23 @@ impl Host {
         command
     }
 
-    /// Runs `script/deploy.sh` on this host with `args`.
+    /// Runs `script/deploy.sh` on this host with `args`. Every fetch of the
+    /// run carried `--connect-timeout` and `--max-time`: the stand-in `curl`
+    /// refuses and records one that did not.
     fn run(&self, args: &[&str]) -> Output {
-        run_within_deadline(self.command().args(args))
+        self.run_command(self.command().args(args))
+    }
+
+    /// Runs `command`, one [`Host::command`] with more set, as [`Host::run`]
+    /// does.
+    fn run_command(&self, command: &mut Command) -> Output {
+        let output = run_within_deadline(command);
+        let unbounded = self.calls("curl-unbounded");
+        assert!(
+            unbounded.is_empty(),
+            "script/deploy.sh fetched without --connect-timeout and --max-time:\n{unbounded}"
+        );
+        output
     }
 
     /// Makes `systemctl show -p Environment --value volto` answer `words`.
@@ -2264,7 +2458,7 @@ fn the_install_path_trusts_only_its_own_key_and_verifies_before_it_unpacks() {
     let signer = host.sign_release("v1.4.0");
     host.record_tar();
 
-    let output = run_within_deadline(
+    let output = host.run_command(
         host.command()
             .args(["--tag", "v1.4.0"])
             .env("VOLTO_DEPLOY_SIGNER", &signer),
@@ -2634,7 +2828,7 @@ fn a_unit_rust_log_the_release_accepts_or_none_lets_the_update_proceed() {
 
         // The script's own environment sets the value the release refuses, as
         // an operator's shell may.
-        let output = run_within_deadline(
+        let output = host.run_command(
             host.command()
                 .args(["--allow-unsigned", "--tag", UNSIGNED_TAG])
                 .env("RUST_LOG", "quinn=debug"),

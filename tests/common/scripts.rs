@@ -563,13 +563,29 @@ mod server_table;
 pub use server_table::server_section;
 
 /// The first word of each command in the shell line `line`: at its start,
-/// after `$(`, `(`, a backtick, `|`, `&`, `;` or `{`, and past the words that
-/// precede a command and any variable assignment.
+/// after `$(`, `(`, a backtick, `|`, `&`, `;` or a `{` that does not open a
+/// `${...}` expansion, and past the words that precede a command and any
+/// variable assignment.
 pub fn command_words(line: &str) -> Vec<&str> {
     const KEYWORDS: [&str; 11] = [
         "if", "then", "else", "elif", "do", "while", "until", "!", "exec", "time", "command",
     ];
-    line.split(['(', '`', '|', '&', ';', '{'])
+    let mut segments = Vec::new();
+    let mut start = 0;
+    for (at, c) in line.char_indices() {
+        let separates = match c {
+            '(' | '`' | '|' | '&' | ';' => true,
+            '{' => !line[..at].ends_with('$'),
+            _ => false,
+        };
+        if separates {
+            segments.push(&line[start..at]);
+            start = at + c.len_utf8();
+        }
+    }
+    segments.push(&line[start..]);
+    segments
+        .into_iter()
         .filter_map(|segment| {
             segment.split_whitespace().find(|word| {
                 !KEYWORDS.contains(word)
