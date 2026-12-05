@@ -1,4 +1,11 @@
 //! TCP CONNECT tunnels (RFC 9114 §4.4).
+//!
+//! This file sets a tunnel up: it parses and admits the target, walks the
+//! target's addresses, writes the 200 before or after the connect
+//! (`establish` says when), and writes the established line or the line of
+//! a setup that failed. The `relay` module carries the bytes once the tunnel
+//! is set up, and its doc holds the close semantics of both directions and
+//! what bounds their waits.
 
 use std::io;
 

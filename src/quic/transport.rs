@@ -431,7 +431,7 @@ const QUINN_DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 1_250_000;
 /// data in flight. What it counts is bytes accepted from the buffers this process
 /// hands over, so a slice of a larger allocation can retain more than the limit
 /// accounts for. That is the amplification the 64 KiB relay block in
-/// `tunnel/tcp.rs` is shaped to hold at 1.33x for reads of 16 KiB or more, and
+/// `tunnel/tcp/relay.rs` is shaped to hold at 1.33x for reads of 16 KiB or more, and
 /// within the bounds by read size listed on `RELAY_BLOCK_SIZE` below that; see
 /// D47.
 ///

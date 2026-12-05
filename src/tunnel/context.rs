@@ -124,7 +124,7 @@ pub struct Context {
     /// CONNECT-UDP session that goes this long without a packet in either
     /// direction is reclaimed, and once one direction of a TCP tunnel has ended
     /// cleanly, each write in the surviving direction has this long to complete
-    /// (`tcp` module docs). Both come from `[limits] udp_session_timeout`,
+    /// (`tcp::relay` module docs). Both come from `[limits] udp_session_timeout`,
     /// whose name covers only the CONNECT-UDP half for compatibility. This
     /// field documents the other half.
     pub stall_budget: Duration,

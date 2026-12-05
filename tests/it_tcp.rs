@@ -1187,7 +1187,7 @@ async fn a_half_closed_tunnel_survives_a_download_taken_in_sips() {
     const TOTAL: usize = 4 * 1024 * 1024;
     /// How much is taken before each pause. Comfortably over one relay chunk,
     /// so the write the pause interrupted always completes when reading
-    /// resumes -- the floor `src/tunnel/tcp.rs`'s module doc describes.
+    /// resumes -- the floor `src/tunnel/tcp/relay.rs`'s module doc describes.
     const SIP: usize = 256 * 1024;
     /// The pause between sips: under the budget, and sixteen of them are over
     /// five of it.
