@@ -104,8 +104,12 @@ pub struct Context {
     /// Counted once per request that gets past [`Quota::acquire`], TCP and
     /// CONNECT-UDP alike, so this is slots taken rather than requests made: a
     /// request refused before the slot (407, a malformed message, the tunnel
-    /// limit itself) never reaches it. It is *not* tunnels that carried
-    /// anything, though: the slot is taken before the target is judged, so a
+    /// limit itself) never reaches it. The slot is taken before the request is
+    /// routed, so a request that never becomes a tunnel is counted too: one
+    /// answered 501 for a method other than CONNECT or a `:protocol` this
+    /// server does not serve, and one answered 400 for a malformed authority
+    /// or a malformed CONNECT-UDP request. It is *not* tunnels that carried
+    /// anything either: the slot is taken before the target is judged, so a
     /// destination the policy rejects and a target that cannot be reached are
     /// both counted here. Owned by [`crate::quic`], which reads it once when
     /// the connection ends to report it on the closing line (D72); nothing here
@@ -347,8 +351,9 @@ impl Context {
 
 /// The tunnel setups of one connection that failed because the name did not
 /// resolve or the target could not be reached: those answered with a 502, a
-/// 503 or a 504, and the TCP connects that failed after an early 200 and ended
-/// in a reset of the stream (D135).
+/// 503 or a 504, those answered with a 500 because this host had no socket
+/// left to dial with (`status::is_local_exhaustion`), and the TCP connects that
+/// failed after an early 200 and ended in a reset of the stream (D135).
 ///
 /// Such a setup prints at debug only, as every refusal does, because a peer
 /// can provoke as many as it likes (D97). These counts are what the production

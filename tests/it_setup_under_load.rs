@@ -387,8 +387,6 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
     );
 }
 
-/// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of
-/// bulk counts, on a 4 MB/s path with 60 ms each way.
 /// An answer the client does not take holds the relays of its own connection
 /// until it lapses, and no longer.
 ///
@@ -431,6 +429,8 @@ async fn relays_resume_when_an_answer_nobody_takes_lapses() {
     );
 }
 
+/// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of
+/// bulk counts, on a 4 MB/s path with 60 ms each way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a matrix that takes minutes"]
 async fn time_to_the_200_beside_bulk_downloads() {

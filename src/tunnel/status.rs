@@ -326,10 +326,10 @@ fn sf_string(value: &str) -> String {
 /// `gave_up`. Both are the caller's own wording, kept a literal at the call
 /// site so what this server can say still reads out of `src/`. `false` says to
 /// stop; what a write that did not land leaves behind stays with the caller.
-/// So `tcp::run`, when it answers after the target has connected, aborts the
-/// target connection RFC 9114 §4.4 asks it to, for a lapse and for an outright
-/// failure alike, and when it answers before the connect (D135) it dials
-/// nothing.
+/// So `tcp::establish`, when it answers after the target has connected,
+/// resets the target connection as RFC 9114 §4.4 asks, for a lapse and for an
+/// outright failure alike, and when it answers before the connect (D135) it
+/// dials nothing.
 pub(crate) async fn respond(
     stream: &mut Stream,
     status: Status,
