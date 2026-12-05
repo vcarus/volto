@@ -3,11 +3,13 @@
 //! # How a leaked slot is detected on the wire
 //!
 //! A leaked tunnel slot is normally invisible until the process runs out of file
-//! descriptors hours later. The churn tests make it visible immediately by
-//! running with a deliberately small `max_targets_per_conn`: if a finished
-//! tunnel does not return its slot, the run fails at iteration `limit + 1` with
-//! a 503 instead of degrading silently. That keeps the assertion on the wire
-//! rather than reaching into the server's counters.
+//! descriptors hours later. The churn tests make it visible on the wire by
+//! running with a deliberately small `max_targets_per_conn`. If every finished
+//! tunnel keeps its slot, the run fails at iteration `limit + 1` with a 503. A
+//! rarer leak, one cycle in a few hundred, leaves the churn running with fewer
+//! slots, so after it the run opens every slot at once ([`every_slot_comes_back`])
+//! and one slot that never came back fails it. That keeps the assertion on the
+//! wire rather than reaching into the server's counters.
 //!
 //! The churn tests run the spec's §8.3 figures and are `#[ignore]`d with the
 //! other heavy scenarios, so `cargo test` stays quick. At the default suite's
@@ -17,11 +19,15 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 use common::{
-    ALLOW_PRIVATE, H3Client, TestServer, close_and_drain, echoes, open_tcp_tunnel,
-    open_udp_session, read_at_least, spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
+    ALLOW_PRIVATE, H3Client, TIMEOUT, TestServer, close_and_drain, connect_request,
+    connect_udp_request, echoes, open_tcp_tunnel, open_udp_session, proxy_status, read_at_least,
+    spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
+use volto::h3api::{Request, Status};
 
 /// Slots to run the churn tests with.
 ///
@@ -70,6 +76,48 @@ async fn concurrent_tunnels(count: usize) {
     }
 }
 
+/// Opens every one of the connection's [`CHURN_SLOTS`] tunnel slots at once
+/// with `request`, then closes them all.
+///
+/// An open refused with a 503 is the server still releasing a tunnel the
+/// client has already seen end, so it is tried again until [`TIMEOUT`]; a
+/// leaked slot never comes back, so the run fails on one.
+async fn every_slot_comes_back(client: &mut H3Client, request: impl Fn() -> Request, after: &str) {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut held = Vec::with_capacity(CHURN_SLOTS as usize);
+    while held.len() < CHURN_SLOTS as usize {
+        let what = format!("slot {} of {CHURN_SLOTS} after {after}", held.len() + 1);
+        let mut stream = tokio::time::timeout(TIMEOUT, client.send.send_request(request()))
+            .await
+            .unwrap_or_else(|_| panic!("{what}: not sent within {TIMEOUT:?}"))
+            .unwrap_or_else(|error| panic!("{what}: the request failed: {error:?}"));
+        let response = tokio::time::timeout(TIMEOUT, stream.recv_response())
+            .await
+            .unwrap_or_else(|_| panic!("{what}: no response within {TIMEOUT:?}"))
+            .unwrap_or_else(|error| panic!("{what}: the response failed: {error:?}"));
+        if response.status == Status::OK {
+            held.push(stream);
+            continue;
+        }
+        assert_eq!(
+            response.status,
+            Status::SERVICE_UNAVAILABLE,
+            "{what} was refused with proxy-status {:?}",
+            proxy_status(&response)
+        );
+        assert!(
+            Instant::now() < deadline,
+            "only {} of the connection's {CHURN_SLOTS} tunnel slots came back within \
+             {TIMEOUT:?} of the end of {after}: a slot outlived its tunnel",
+            held.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for stream in &mut held {
+        close_and_drain(stream).await;
+    }
+}
+
 /// Opens and closes `cycles` tunnels one after another on a single connection.
 async fn tcp_churn(cycles: usize) {
     let server = TestServer::start_with(&format!(
@@ -89,6 +137,14 @@ async fn tcp_churn(cycles: usize) {
         // over, and its slot must come back.
         close_and_drain(&mut stream).await;
     }
+
+    let authority = target.to_string();
+    every_slot_comes_back(
+        &mut client,
+        || connect_request(&authority),
+        &format!("{cycles} tunnel cycles"),
+    )
+    .await;
 }
 
 /// Opens and closes `cycles` UDP sessions one after another on a single
@@ -115,6 +171,14 @@ async fn udp_churn(cycles: usize) {
         // Closing the stream ends the session, deregisters it, and frees its slot.
         close_and_drain(&mut stream).await;
     }
+
+    let proxy = server.addr;
+    every_slot_comes_back(
+        &mut client,
+        || connect_udp_request(proxy, &target.ip().to_string(), target.port()),
+        &format!("{cycles} session cycles"),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

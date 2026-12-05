@@ -86,6 +86,13 @@ const TRICKLE_BYTES: usize = 100;
 /// How many answers the target sends, one per go-ahead.
 const TRICKLES: usize = 2000;
 
+/// The most allocations of at least [`RELAY_BUF_SIZE`] the trickle may take.
+///
+/// Three times the largest count of ten runs on the dev host (5 in eight, 6 in
+/// two). The counted allocations are the relay's blocks and quinn's own large
+/// ones, which do not follow timing the way a rate does.
+const MAX_BLOCKS: u64 = 18;
+
 /// A TCP target that answers each go-ahead byte with one small write.
 ///
 /// Lock-step rather than free-running: a write that is only made once the
@@ -129,9 +136,10 @@ async fn spawn_lockstep_target() -> SocketAddr {
 /// A 64 KiB block is abandoned once fewer than 16 KiB of it remain, so it carries
 /// at least 48 KiB, and 2000 reads of 100 bytes, each behind 5 bytes of frame
 /// header room, use 210000 bytes and so need 5 of them (`210000 / 49152` is
-/// 4.3) -- while a reserve per read is a block per read. The bound below is 200 to
-/// leave room for a noisier host on both sides: forty times the working shape,
-/// a tenth of the broken one.
+/// 4.3) -- while a reserve per read is a block per read. Ten runs on the dev host
+/// counted 5 in eight and 6 in two, and the bound, [`MAX_BLOCKS`], is three
+/// times the largest: a relay that pins a block once in about 110 reads or more
+/// often fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trickle_of_small_reads_does_not_pin_a_block_each() {
     let server = TestServer::start().await;
@@ -170,7 +178,7 @@ async fn a_trickle_of_small_reads_does_not_pin_a_block_each() {
     );
 
     assert!(
-        allocations < 200,
+        allocations <= MAX_BLOCKS,
         "{allocations} allocations of >= {RELAY_BUF_SIZE} bytes for {TRICKLES} reads of \
          {TRICKLE_BYTES} bytes: the relay is pinning a block per read again"
     );
