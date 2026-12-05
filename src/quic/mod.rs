@@ -40,48 +40,6 @@ use reload::{ConfigSwap, Live, LiveSlot, server_config};
 use roster::Roster;
 use socket::{RequestedBuffers, SocketBuffers, warn_if_fd_budget_is_tight};
 
-/// What the handshake revealed about a peer, for logging.
-#[derive(Debug, Clone)]
-struct PeerInfo {
-    /// The peer's address. Behind a UDP relay this is the relay's address.
-    remote: SocketAddr,
-    /// The negotiated ALPN identifier, lossily decoded for display.
-    alpn: Option<String>,
-    /// The SNI the client sent. The inner name when ECH was accepted.
-    server_name: Option<String>,
-    /// Whether the handshake ran on an accepted ECH extension.
-    ech: bool,
-    /// The key exchange group the handshake used.
-    group: Option<&'static str>,
-}
-
-/// Extracts loggable handshake metadata from an established connection.
-fn peer_info(conn: &quicapi::Connection) -> PeerInfo {
-    let handshake = conn
-        .handshake_data()
-        .and_then(|data| data.downcast::<HandshakeData>().ok());
-
-    let (alpn, server_name, ech, group) = match handshake {
-        Some(data) => (
-            data.protocol
-                .as_deref()
-                .map(|p| String::from_utf8_lossy(p).into_owned()),
-            data.server_name,
-            data.ech_accepted,
-            data.group,
-        ),
-        None => (None, None, false, None),
-    };
-
-    PeerInfo {
-        remote: conn.remote_address(),
-        alpn,
-        server_name,
-        ech,
-        group,
-    }
-}
-
 /// How [`Server::run`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use = "an endpoint that stopped on its own is a failure the caller has to report"]
@@ -1086,24 +1044,30 @@ async fn establish(
         }
     };
 
-    let peer = peer_info(&quic);
+    // Behind a UDP relay this is the relay's address.
+    let peer = quic.remote_address();
+    let handshake = quic
+        .handshake_data()
+        .and_then(|data| data.downcast::<HandshakeData>().ok());
+    let handshake = handshake.as_deref();
     info!(
         log_id = "7l4svyo3",
-        remote = %peer.remote,
-        alpn = %crate::logfmt::or_dash(peer.alpn.as_deref()),
-        server_name = %crate::logfmt::or_dash(peer.server_name.as_deref()),
+        remote = %peer,
+        alpn = %crate::logfmt::or_dash(handshake.and_then(|data| data.protocol.as_deref()).map(String::from_utf8_lossy)),
+        // The inner name when ECH was accepted.
+        server_name = %crate::logfmt::or_dash(handshake.and_then(|data| data.server_name.as_deref())),
         // Whether this handshake used ECH. The startup line's `ech=` says
         // whether a key is loaded.
-        ech = peer.ech,
+        ech = handshake.is_some_and(|data| data.ech_accepted),
         // Every group the server accepts is post-quantum (D137), so this
         // says which one a client chose.
-        group = %crate::logfmt::or_dash(peer.group),
+        group = %crate::logfmt::or_dash(handshake.and_then(|data| data.group)),
         // At this point the estimate comes from the handshake samples alone;
         // the close logs carry the lifetime smoothed value.
         rtt_ms = quic.rtt().as_millis(),
         "connection established"
     );
-    Some((peer.remote, quic))
+    Some((peer, quic))
 }
 
 /// Answers an unvalidated arrival at a full server: a Retry, or a refusal

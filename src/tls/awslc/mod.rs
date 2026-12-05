@@ -80,7 +80,7 @@ use ffi::{Ssl, SslCtx};
 pub(crate) use keys::ClientInitialKeys;
 use keys::{Secret, Suite, Version};
 
-/// What a finished handshake reports to `quic::peer_info`, which downcasts
+/// What a finished handshake reports to `quic::establish`, which downcasts
 /// `Session::handshake_data` to this type. A client session reports the same
 /// type.
 #[derive(Debug)]
