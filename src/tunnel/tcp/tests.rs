@@ -1,6 +1,6 @@
 use super::{
     CONNECT_FAILED, RELAY_BLOCK_SIZE, RELAY_BUF_SIZE, State, Teardown, WRITE_BATCH_PIECES,
-    ensure_window, split_authority, stalled, write_batch,
+    ready_for_read, split_authority, stalled, write_batch,
 };
 use crate::h3api::DATA_HEADER_ROOM;
 use crate::quicapi;
@@ -963,8 +963,7 @@ fn every_read_is_offered_a_full_window() {
         .cycle()
         .take(100)
     {
-        ensure_window(&mut buf);
-        buf.resize(DATA_HEADER_ROOM, 0);
+        ready_for_read(&mut buf);
         let offered = buf.capacity() - buf.len();
         assert!(
             offered >= RELAY_BUF_SIZE - DATA_HEADER_ROOM,
@@ -1005,7 +1004,7 @@ fn consecutive_reads_come_out_of_one_block() {
     let mut relayed = 0usize;
 
     while relayed < RELAYED {
-        ensure_window(&mut buf);
+        ready_for_read(&mut buf);
         if !std::ptr::eq(buf.as_ptr(), base) {
             blocks += 1;
         }
@@ -1013,7 +1012,7 @@ fn consecutive_reads_come_out_of_one_block() {
         buf.resize(DATA_HEADER_ROOM + READ, 0);
         held.push(buf.split().freeze());
         // Where the next read will land: still inside this block until
-        // `ensure_window` has to go and find another one.
+        // `ready_for_read` has to go and find another one.
         base = buf.as_ptr();
         relayed += READ;
     }

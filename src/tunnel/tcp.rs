@@ -980,10 +980,7 @@ async fn target_to_client(
     // that arrive on the response direction (`stopped` and a failed send),
     // which return without closing it, because the client has ended it.
     let reason = loop {
-        ensure_window(&mut buf);
-        // Room for the DATA frame header, so that the read lands behind it and
-        // the frame can be sent as one piece of this block.
-        buf.resize(h3api::DATA_HEADER_ROOM, 0);
+        ready_for_read(&mut buf);
 
         let read = tokio::select! {
             biased;
@@ -1098,10 +1095,13 @@ async fn target_to_client(
     writer.reset(reason.code());
 }
 
-/// Offers `buf` a full-sized window to read into, allocating a block at a time.
+/// Readies the empty `buf` for one read: offers it a full-sized window,
+/// allocating a block at a time, and writes the DATA frame header room at its
+/// start, so that the read lands behind the room and the frame can be sent as
+/// one piece of the block.
 ///
-/// Without this, `read_buf` reserves only 64 bytes at a time once the initial
-/// capacity is used up.
+/// Without the window, `read_buf` reserves only 64 bytes at a time once the
+/// initial capacity is used up.
 ///
 /// Reserved a block at a time rather than a window at a time: after the `split`
 /// that hands filled bytes on, what is left of the block is shared with the
@@ -1114,15 +1114,15 @@ async fn target_to_client(
 /// and a block carries at least `RELAY_BLOCK_SIZE - RELAY_BUF_SIZE` before it
 /// is replaced.
 ///
-/// Called while `buf` is empty, before the header room is written into it. A
-/// `reserve` made with bytes already in `buf` asks for more than one block:
-/// a block quinn has released would then be doubled rather than reused, and a
-/// fresh one would be allocated a few bytes over 64 KiB.
-pub(crate) fn ensure_window(buf: &mut BytesMut) {
+/// The window is reserved before the room is written, because a `reserve` made
+/// with bytes already in `buf` would double a block quinn has released rather
+/// than reuse it.
+pub(crate) fn ready_for_read(buf: &mut BytesMut) {
     debug_assert!(buf.is_empty(), "the window is reserved before the room");
     if buf.capacity() < RELAY_BUF_SIZE {
         buf.reserve(RELAY_BLOCK_SIZE);
     }
+    buf.resize(h3api::DATA_HEADER_ROOM, 0);
 }
 
 /// Arms an abortive close on the target connection (RFC 9114 §4.4).

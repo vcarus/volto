@@ -30,7 +30,7 @@ use super::socks5;
 use crate::h3api::{
     ClientConnection, Code, DATA_HEADER_ROOM, Fields, PendingResponse, Status, StreamError, Writer,
 };
-use crate::tunnel::tcp::ensure_window;
+use crate::tunnel::tcp::ready_for_read;
 
 /// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read,
 /// with `early`, the bytes that came after the request.
@@ -210,8 +210,7 @@ async fn upload(
         *sent += early.len();
     }
     loop {
-        ensure_window(&mut block);
-        block.resize(DATA_HEADER_ROOM, 0);
+        ready_for_read(&mut block);
         let read = local.read_buf(&mut block).await.map_err(Failure::Local)?;
         if read == 0 {
             return writer.finish().map_err(Failure::Stream);
