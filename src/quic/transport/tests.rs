@@ -168,46 +168,61 @@ fn quinn_has_not_moved_the_defaults_we_quote() {
     );
 }
 
-/// How long a write may go without progress before the peer's credit is
-/// taken to be spent.
-const NO_PROGRESS: std::time::Duration = std::time::Duration::from_millis(250);
+/// How long one fill may take in all.
+const FILL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often a fill reads the client's frame counters while a write waits.
+const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Writes on `streams`, opening more of them, until the peer's connection
 /// credit is spent, and returns the bytes the peer accepted.
 ///
 /// The receiving side reads nothing, so every byte counted here is held
 /// unread by its quinn, which is what a connection receive window bounds.
-/// A fresh stream that takes nothing is the end: its own window is the
-/// 2 MiB [`STREAM_RECEIVE_WINDOW`], so only the connection's can stop it.
+///
+/// The client's own frame counters say when to stop, so a slow machine makes
+/// the fill slower and does not end it early. quinn queues DATA_BLOCKED when a
+/// write finds the data sent equal to the peer's MAX_DATA, once per limit
+/// value, and never for its own send window; one more of them than at the
+/// start means the connection credit is spent. One more STREAM_DATA_BLOCKED
+/// than when a stream began means that stream's own window is spent, and the
+/// fill moves to the next stream. A write that does not resolve wrote nothing,
+/// so the poll that interrupts it loses no byte.
 async fn fill_unread(client: &quicapi::Connection, streams: &mut Vec<quicapi::SendStream>) -> u64 {
     let chunk = vec![0u8; 64 * 1024];
-    let mut accepted = 0;
-    let mut index = 0;
-
-    loop {
-        let fresh = index == streams.len();
-        if fresh {
-            let (send, _recv) = tokio::time::timeout(NO_PROGRESS * 4, client.open_bi())
-                .await
-                .expect("the stream allowance must have room for another stream")
-                .expect("open a stream");
-            streams.push(send);
+    let spent = client.stats().frame_tx.data_blocked;
+    let fill = async {
+        let mut accepted = 0;
+        let mut index = 0;
+        loop {
+            if index == streams.len() {
+                let (send, _recv) = client.open_bi().await.expect("open a stream");
+                streams.push(send);
+            }
+            let stream_spent = client.stats().frame_tx.stream_data_blocked;
+            loop {
+                tokio::select! {
+                    written = streams[index].write(&chunk) => {
+                        let written = written.expect("the peer must not refuse the stream");
+                        accepted += u64::try_from(written).expect("a write length fits in u64");
+                    }
+                    () = tokio::time::sleep(POLL) => {
+                        let frames = client.stats().frame_tx;
+                        if frames.data_blocked > spent {
+                            return accepted;
+                        }
+                        if frames.stream_data_blocked > stream_spent {
+                            break;
+                        }
+                    }
+                }
+            }
+            index += 1;
         }
-
-        let mut took = 0;
-        while let Ok(written) =
-            tokio::time::timeout(NO_PROGRESS, streams[index].write(&chunk)).await
-        {
-            let written = written.expect("the peer must not refuse the stream");
-            took += u64::try_from(written).expect("a write length fits in u64");
-        }
-        accepted += took;
-
-        if fresh && took == 0 {
-            return accepted;
-        }
-        index += 1;
-    }
+    };
+    tokio::time::timeout(FILL_TIMEOUT, fill)
+        .await
+        .expect("the connection credit must be spent within the fill's time")
 }
 
 /// An unauthenticated connection is held to 1 MiB of unread stream data,
