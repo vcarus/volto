@@ -153,12 +153,6 @@ impl From<Denied> for Denials {
     }
 }
 
-impl std::fmt::Display for Denied {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.reason())
-    }
-}
-
 impl Authenticator {
     /// Builds an authenticator from the `[auth]` section.
     pub fn new(auth: &config::Auth) -> Self {
