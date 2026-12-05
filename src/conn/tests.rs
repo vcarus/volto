@@ -255,12 +255,8 @@ async fn connected() -> (Client, h3api::Connection, Context) {
         h3: client.expect("the client handshake"),
     };
     let connection = connection.expect("the server handshake");
-    let config: crate::config::Config = toml::from_str(
-        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n",
-    )
-    .expect("the test configuration must parse");
     let context = Context::new(
-        Arc::new(tunnel::Generation::new(Arc::new(config))),
+        generation(),
         server,
         connection.peer_settings(),
         crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
@@ -270,6 +266,15 @@ async fn connected() -> (Client, h3api::Connection, Context) {
         AuthGate::closed(),
     );
     (client, connection, context)
+}
+
+/// The configuration a test connection is accepted under.
+fn generation() -> Arc<tunnel::Generation> {
+    let config: crate::config::Config = toml::from_str(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n",
+    )
+    .expect("the test configuration must parse");
+    Arc::new(tunnel::Generation::new(Arc::new(config)))
 }
 
 /// Waits until the server's side of `context` has seen its connection end.
@@ -330,5 +335,75 @@ async fn a_goaway_on_a_connection_closed_for_a_recorded_reason_returns_it() {
                 if violation.code() == h3api::AUTH_FAILURE_LIMIT_CODE
         ),
         "the GOAWAY write must return the recorded close: {announced:?}"
+    );
+}
+
+/// When the shutdown finds a connection the peer has already closed, the
+/// accept loop returns the peer's close, so the closing line grades it as the
+/// close and not as a drain.
+///
+/// The accept loop's shutdown arm is polled first, so the order is fixed by
+/// when the loop is polled. The loop is polled until the server's three
+/// unidirectional streams have reached the client, which is the last thing
+/// its HTTP/3 handshake writes, and then left parked while the client closes
+/// the connection with code 42. The shutdown fires once the server has seen
+/// the close, and the next poll takes the shutdown arm, whose GOAWAY write
+/// meets the close.
+#[tokio::test]
+async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let (trigger, shutdown) = crate::shutdown::channel();
+    let handled = handle(
+        server.clone(),
+        generation(),
+        shutdown,
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        Arc::default(),
+        Counts::default(),
+        AuthGate::closed(),
+    );
+    let mut handled = std::pin::pin!(handled);
+
+    // The client's control stream and an empty SETTINGS frame, so the server
+    // reads an ordinary peer.
+    let mut control = client
+        .open_uni()
+        .await
+        .expect("open the client's control stream");
+    control
+        .write_all(&[0x00, 0x04, 0x00])
+        .await
+        .expect("write the client's control preface");
+    let streams = async {
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(client.accept_uni().await.expect("a server stream"));
+        }
+        held
+    };
+    let _server_streams = tokio::time::timeout(PROMPTLY, async {
+        tokio::select! {
+            ended = &mut handled => panic!("the accept loop ended before the close: {ended:?}"),
+            held = streams => held,
+        }
+    })
+    .await
+    .expect("the server's handshake reaches the client");
+
+    client.close(quicapi::VarInt::from_u32(42), b"a problem of the peer's");
+    tokio::time::timeout(PROMPTLY, server.closed())
+        .await
+        .expect("the server sees the close");
+    trigger.fire();
+
+    let handled = tokio::time::timeout(PROMPTLY, handled)
+        .await
+        .expect("the accept loop ends");
+    assert!(
+        matches!(
+            handled,
+            Err(h3api::ConnectionError::ApplicationClose { code }) if code.value() == 42
+        ),
+        "the accept loop must return the peer's close: {handled:?}"
     );
 }
