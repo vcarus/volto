@@ -474,7 +474,16 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     for absent in ["target=", "connect_ms=", "attempts="] {
         assert!(!tcp.contains(absent), "nothing was dialled: {tcp}");
     }
-    let needles = failed_connect_needles(field_text(&tcp, "remote"), unsent);
+    // The connection's closing line is written once its client has gone, after
+    // the reset and the wait for the connection that follows it. A dial the
+    // request had made would have failed by then, on a loopback port nothing
+    // listens on, and would be counted on that line as well as logged.
+    let remote = field_text(&tcp, "remote");
+    let closed = buffer
+        .wait_for_line(mark, &["connection closed", &format!("remote={remote} ")])
+        .await;
+    assert_eq!(numeric_field(&closed, "failed_connects"), 0, "{closed}");
+    let needles = failed_connect_needles(remote, unsent);
     let dialled = buffer.lines_since(mark, &needles.each_ref().map(String::as_str));
     assert!(
         dialled.is_empty(),
