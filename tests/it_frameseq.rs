@@ -186,8 +186,9 @@ enum ControlEvent {
     /// §7.2.4.1 reserves, by index into [`RESERVED_HTTP2_SETTINGS`].
     SettingsReservedId(usize),
     /// A SETTINGS payload using identifier 0x00, which RFC 9114 §11.2.2 lists
-    /// as Reserved but HTTP/2 never defined. Refusing it is this server's own
-    /// rule, not the RFC's.
+    /// as Reserved but HTTP/2 never defined, so §7.2.4.1's MUST does not reach
+    /// it and §7.2.4's rule for an identifier not understood ignores it; legal
+    /// in the same way as [`ControlEvent::SettingsUnknownId`].
     SettingsZeroId,
     /// SETTINGS_H3_DATAGRAM with a value that is neither 0 nor 1
     /// (RFC 9297 §2.1.1).
@@ -302,9 +303,8 @@ fn control_verdict(events: &[ControlEvent]) -> Option<u64> {
 /// The index of the first offence in `events` and the close code it draws, or
 /// `None` if every event is legal.
 ///
-/// Written against the RFC rather than against the server's tables, except the
-/// arm for setting identifier 0x00, which says why. Where two MUST-close rules
-/// apply to one frame, the model follows the layering the server evaluates them
+/// Written against the RFC rather than against the server's tables. Where two
+/// MUST-close rules apply to one frame, the model follows the layering the server evaluates them
 /// in, because the RFC ranks neither and the code on the
 /// wire is deterministic: reserved HTTP/2 types first; then §6.2.1's first-frame
 /// rule, which the frame header decides at every length for every buffered type
@@ -364,20 +364,17 @@ fn first_offence(events: &[ControlEvent]) -> Option<(usize, u64)> {
             // be sent, and their receipt MUST be treated as a connection error
             // of type H3_SETTINGS_ERROR."
             ControlEvent::SettingsReservedId(_) => return Some((index, H3_SETTINGS_ERROR)),
-            // Not the RFC's rule: HTTP/2 never defined 0x00, so §7.2.4.1's MUST
-            // does not reach it, and §7.2.4 says "An implementation MUST ignore
-            // any parameter with an identifier it does not understand." This
-            // server refuses 0x00 with H3_SETTINGS_ERROR by its own rule
-            // (`volto::h3::settings`), and this one arm follows the server.
-            ControlEvent::SettingsZeroId => return Some((index, H3_SETTINGS_ERROR)),
 
-            // The two odd-but-legal payloads are SETTINGS frames like any
-            // other: RFC 9114 §7.2.4 ignores an unknown identifier and
-            // RFC 8441 §3 gives ENABLE_CONNECT_PROTOCOL no effect at a server,
-            // so all three patterns differ only in what a *wrong* server would
-            // do.
+            // The three odd-but-legal payloads are SETTINGS frames like any
+            // other: RFC 9114 §7.2.4 says "An implementation MUST ignore any
+            // parameter with an identifier it does not understand", which
+            // covers an unknown identifier and 0x00 (HTTP/2 never defined it,
+            // so §7.2.4.1's MUST does not reach it), and RFC 8441 §3 gives
+            // ENABLE_CONNECT_PROTOCOL no effect at a server. So all four
+            // patterns differ only in what a *wrong* server would do.
             ControlEvent::Settings
             | ControlEvent::SettingsUnknownId
+            | ControlEvent::SettingsZeroId
             | ControlEvent::SettingsConnectProtocolOutOfRange => {
                 settings_seen = true;
             }
@@ -723,10 +720,11 @@ fn every_control_offence_draws_its_modelled_code() {
 
     // The odd-but-legal SETTINGS spellings in their legal role: as the first
     // frame, satisfying §6.2.1, proven by the sentinel's H3_ID_ERROR -- a
-    // server that wrongly refused either would close with its own code
+    // server that wrongly refused any of them would close with its own code
     // instead.
     for first in [
         ControlEvent::SettingsUnknownId,
+        ControlEvent::SettingsZeroId,
         ControlEvent::SettingsConnectProtocolOutOfRange,
     ] {
         let events = vec![first.clone(), ControlEvent::Goaway(4)];
@@ -751,7 +749,6 @@ fn every_control_offence_draws_its_modelled_code() {
         (ControlEvent::SettingsReservedId(1), H3_SETTINGS_ERROR),
         (ControlEvent::SettingsReservedId(2), H3_SETTINGS_ERROR),
         (ControlEvent::SettingsReservedId(3), H3_SETTINGS_ERROR),
-        (ControlEvent::SettingsZeroId, H3_SETTINGS_ERROR),
         (ControlEvent::SettingsBadDatagramValue, H3_SETTINGS_ERROR),
     ] {
         let events = vec![first.clone()];

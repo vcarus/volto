@@ -23,13 +23,14 @@ pub const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 /// `SETTINGS_H3_DATAGRAM` (RFC 9297 §2.1.1).
 pub const SETTING_H3_DATAGRAM: u64 = 0x33;
 
-/// Setting identifiers refused as reserved, all listed as Reserved in RFC 9114
-/// §11.2.2.
+/// Setting identifiers refused as reserved: 0x02 to 0x05, the identifiers
+/// HTTP/2 defined that have no HTTP/3 counterpart, which the MUST quoted where
+/// they are refused covers.
 ///
-/// The MUST quoted where they are refused covers 0x02 to 0x05, the identifiers
-/// HTTP/2 defined that have no HTTP/3 counterpart. HTTP/2 never defined 0x00,
-/// so refusing it is our own rule.
-const RESERVED_HTTP2_SETTINGS: [u64; 5] = [0x00, 0x02, 0x03, 0x04, 0x05];
+/// RFC 9114 §11.2.2 also lists 0x00 as Reserved, but HTTP/2 never defined it,
+/// so that MUST does not reach it. It is left to §7.2.4's rule for an
+/// identifier this endpoint does not understand, and ignored.
+const RESERVED_HTTP2_SETTINGS: [u64; 4] = [0x02, 0x03, 0x04, 0x05];
 
 /// The peer's SETTINGS, reduced to what this server acts on.
 ///
@@ -141,8 +142,12 @@ pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings,
                 settings.connect_protocol = value;
             }
 
-            // Everything else is ignored: RFC 9114 §7.2.4 for an identifier
-            // this endpoint does not understand, §7.2.4.1 for a reserved one.
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4
+            //# An implementation MUST ignore any parameter with an identifier it
+            //# does not understand.
+            //
+            // Everything else is ignored: an unknown identifier, a reserved
+            // one of the form 0x1f * N + 0x21 (§7.2.4.1), and 0x00.
             _ => {}
         }
     }
@@ -327,6 +332,19 @@ mod tests {
         )
         .expect("parses");
         assert!(parsed.datagrams);
+    }
+
+    /// RFC 9114 §11.2.2 lists 0x00 as Reserved, but HTTP/2 never defined it,
+    /// so §7.2.4.1's MUST does not reach it and §7.2.4's MUST to ignore an
+    /// identifier not understood does. The client half reads a server's
+    /// SETTINGS with the same parser and ignores it too.
+    #[test]
+    fn setting_identifier_zero_is_ignored() {
+        for role in [Role::Server, Role::Client] {
+            let parsed = parse_settings(role, &settings(&[(0x00, 7), (SETTING_H3_DATAGRAM, 1)]))
+                .unwrap_or_else(|error| panic!("{role:?}: {error}"));
+            assert!(parsed.datagrams, "{role:?}");
+        }
     }
 
     #[test]
