@@ -106,6 +106,10 @@ def udp_request(host, port, credential_header=b"proxy-authorization"):
     return headers
 
 
+class Skipped(Exception):
+    """A test that cannot run against the server under test; carries why."""
+
+
 class Refused(Exception):
     """A request drew a non-200 response; carries the response fields."""
 
@@ -629,8 +633,7 @@ async def test_datagram_before_its_request_is_delivered():
 async def test_missing_credentials_are_challenged():
     """Credentials are checked before routing; omitting them draws a 407."""
     if not os.environ.get("VOLTO_USER"):
-        print("  skipped: VOLTO_USER is not set, authentication is disabled")
-        return
+        raise Skipped("VOLTO_USER is not set, authentication is disabled")
     transport, host, port = await start_tagged_udp_echo(0xC0)
     try:
         async with proxy_connection() as client:
@@ -755,8 +758,7 @@ async def test_credentials_in_authorization_pass_after_a_challenge():
     Proxy-Authorization, and a 407 costs only its own request: the next one
     on the same connection, with credentials, opens a session."""
     if not os.environ.get("VOLTO_USER"):
-        print("  skipped: VOLTO_USER is not set, authentication is disabled")
-        return
+        raise Skipped("VOLTO_USER is not set, authentication is disabled")
     transport, host, port = await start_tagged_udp_echo(0xC9)
     try:
         async with proxy_connection() as client:
@@ -930,10 +932,14 @@ async def main():
         sys.exit("run this suite without -O: its checks are assert statements")
     check_tests_are_accounted_for()
     failures = 0
+    skipped = 0
     for test in TESTS:
         print(f"=== {test.__name__}")
         try:
             await asyncio.wait_for(test(), timeout=60)
+        except Skipped as skip:
+            skipped += 1
+            print(f"--- SKIP {test.__name__}: {skip}")
         except Exception:  # noqa: BLE001 - a test failure, whatever its type
             import traceback
 
@@ -942,6 +948,8 @@ async def main():
             print(f"--- FAIL {test.__name__}")
         else:
             print(f"--- PASS {test.__name__}")
+    if skipped:
+        print(f"{skipped} of {len(TESTS)} tests skipped")
     if failures:
         sys.exit(f"{failures} of {len(TESTS)} tests failed")
 
