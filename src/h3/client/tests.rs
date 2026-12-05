@@ -424,11 +424,39 @@ async fn a_goaway_from_the_server_reaches_the_watcher() {
         .expect("an identifier");
     assert_eq!(identifier, 4, "the first request the server will not serve");
 
-    let refused = client.connect(AUTHORITY, &Fields::new()).await;
-    assert!(
-        refused.is_err(),
-        "no request may be sent after the server's GOAWAY"
-    );
+    let refused = client
+        .connect(AUTHORITY, &Fields::new())
+        .await
+        .err()
+        .expect("no request may be sent after the server's GOAWAY");
+    assert!(refused_after_goaway(&refused), "{refused}");
+}
+
+/// Only the refusal after GOAWAY satisfies [`refused_after_goaway`]: not a
+/// reset by the server with the same code, not a local error with the same
+/// code and another text, and no other failure.
+#[test]
+fn only_the_refusal_after_goaway_is_taken_for_it() {
+    for other in [
+        StreamError::RemoteTerminate {
+            code: Code::H3_REQUEST_REJECTED,
+        },
+        StreamError::Local(Violation::stream(
+            Code::H3_REQUEST_REJECTED,
+            "the server has sent GOAWAY",
+        )),
+        StreamError::Local(Violation::stream(
+            Code::H3_REQUEST_CANCELLED,
+            "no request stream could be opened within one idle timeout",
+        )),
+        StreamError::Local(Violation::stream(
+            Code::H3_MESSAGE_ERROR,
+            "an :authority that is not an authority",
+        )),
+        StreamError::Connection(ConnectionError::Timeout),
+    ] {
+        assert!(!refused_after_goaway(&other), "{other}");
+    }
 }
 
 /// A client that drops its connection closes it, and the server reads that
@@ -1128,8 +1156,9 @@ async fn an_extended_connect_is_refused_without_the_settings_that_allow_it() {
         .await
         .expect("the wait for SETTINGS is bounded");
         match refused {
-            Err(StreamError::Local(violation)) => {
-                assert!(violation.to_string().contains("SETTINGS"), "{violation}");
+            Err(error @ StreamError::Local(_)) => {
+                assert!(error.to_string().contains("SETTINGS"), "{error}");
+                assert!(!refused_after_goaway(&error), "{error}");
             }
             Err(other) => panic!("expected a local refusal, got {other}"),
             Ok(_) => panic!("the request was sent"),

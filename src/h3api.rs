@@ -52,6 +52,7 @@
 pub use crate::h3::answers::ANSWER_ROOM;
 pub use crate::h3::client::{
     ClientConnection, ConnectResponse, DatagramSender, ExtendedConnect, PendingResponse,
+    refused_after_goaway,
 };
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};

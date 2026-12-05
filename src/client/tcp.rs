@@ -29,6 +29,7 @@ use super::link::Link;
 use super::socks5;
 use crate::h3api::{
     ClientConnection, Code, DATA_HEADER_ROOM, Fields, PendingResponse, Status, StreamError, Writer,
+    refused_after_goaway,
 };
 use crate::tunnel::tcp::ready_for_read;
 
@@ -177,7 +178,7 @@ async fn send_connect(
     credentials: &Fields,
 ) -> Result<(Writer, PendingResponse), StreamError> {
     match connection.connect(authority, credentials).await {
-        Err(error) if refused_by_goaway(&error) => {
+        Err(error) if refused_after_goaway(&error) => {
             let Some(next) = link.connection().await else {
                 return Err(error);
             };
@@ -254,50 +255,6 @@ impl fmt::Display for Outcome<'_> {
             Err(Failure::Refused(status)) => write!(f, "refused with {status}"),
             Err(Failure::Stream(error)) => write!(f, "stream failed: {error}"),
             Err(Failure::Local(error)) => write!(f, "local socket failed: {error}"),
-        }
-    }
-}
-
-/// Whether `error` is the refusal [`ClientConnection::connect`] gives, with
-/// nothing sent, on a connection that has received GOAWAY.
-///
-/// `connect` reports that refusal as a local error with H3_REQUEST_REJECTED,
-/// and no other local error of `connect` has that code. A reset by the server
-/// is a `RemoteTerminate`, whatever its code, so it is never taken for this.
-fn refused_by_goaway(error: &StreamError) -> bool {
-    matches!(error, StreamError::Local(violation) if violation.code() == Code::H3_REQUEST_REJECTED)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::h3api::{ConnectionError, Violation};
-
-    /// Only the local refusal after GOAWAY is retried. A reset by the server
-    /// is not, whatever its code, and nor is any other failure.
-    #[test]
-    fn only_the_local_refusal_after_goaway_is_retried() {
-        let goaway = StreamError::Local(Violation::stream(
-            Code::H3_REQUEST_REJECTED,
-            "the server has sent GOAWAY",
-        ));
-        assert!(refused_by_goaway(&goaway));
-
-        for other in [
-            StreamError::RemoteTerminate {
-                code: Code::H3_REQUEST_REJECTED,
-            },
-            StreamError::Local(Violation::stream(
-                Code::H3_REQUEST_CANCELLED,
-                "no request stream could be opened within one idle timeout",
-            )),
-            StreamError::Local(Violation::stream(
-                Code::H3_MESSAGE_ERROR,
-                "an :authority that is not an authority",
-            )),
-            StreamError::Connection(ConnectionError::Timeout),
-        ] {
-            assert!(!refused_by_goaway(&other), "{other}");
         }
     }
 }

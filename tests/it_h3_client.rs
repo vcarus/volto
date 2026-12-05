@@ -17,7 +17,7 @@ use common::{
 };
 use volto::h3api::{
     ClientConnection, Code, ConnectResponse, DATA_HEADER_ROOM, Fields, PendingResponse, Reader,
-    Status, StreamError, Writer,
+    Status, StreamError, Writer, refused_after_goaway,
 };
 use volto::quicapi;
 
@@ -249,13 +249,12 @@ async fn the_servers_shutdown_reaches_the_client_as_goaway() {
         "the first request the server will not serve, after the tunnel on stream 0"
     );
 
-    assert!(
-        client
-            .connect(&target.to_string(), &Fields::new())
-            .await
-            .is_err(),
-        "no request may be sent after the server's GOAWAY"
-    );
+    let refused = client
+        .connect(&target.to_string(), &Fields::new())
+        .await
+        .err()
+        .expect("no request may be sent after the server's GOAWAY");
+    assert!(refused_after_goaway(&refused), "{refused}");
 
     writer
         .send_data_in_place(block(b"after"))

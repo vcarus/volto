@@ -229,10 +229,7 @@ impl ClientConnection {
         //# Endpoints MUST NOT initiate new requests or promise new pushes on the
         //# connection after receipt of a GOAWAY frame from the peer.
         if self.core.handle.shared.goaway_received().is_some() {
-            return Err(StreamError::Local(Violation::stream(
-                Code::H3_REQUEST_REJECTED,
-                "the server has sent GOAWAY, so no new request is sent on this connection",
-            )));
+            return Err(StreamError::Local(goaway_refusal()));
         }
 
         match tokio::time::timeout(self.core.handle.idle, self.core.handle.quic.open_bi()).await {
@@ -297,6 +294,28 @@ impl ClientConnection {
         let error = self.core.handle.quic.closed().await;
         self.core.handle.interpret(error)
     }
+}
+
+/// The refusal a request gets, with nothing sent, on a connection that has
+/// received GOAWAY.
+fn goaway_refusal() -> Violation {
+    Violation::stream(
+        Code::H3_REQUEST_REJECTED,
+        "the server has sent GOAWAY, so no new request is sent on this connection",
+    )
+}
+
+/// Whether `error` is the refusal [`ClientConnection::connect`] and
+/// [`ClientConnection::extended_connect`] give, with nothing sent, on a
+/// connection that has received GOAWAY. Such a request may be sent on another
+/// connection.
+///
+/// The error is compared with that refusal whole, code and text. The refusal
+/// of `extended_connect` over the server's SETTINGS has the same code and is
+/// not this one, and a reset by the server is a `RemoteTerminate`, whatever
+/// its code.
+pub fn refused_after_goaway(error: &StreamError) -> bool {
+    matches!(error, StreamError::Local(violation) if *violation == goaway_refusal())
 }
 
 /// A CONNECT request whose response has not been read yet.
