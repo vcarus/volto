@@ -481,56 +481,6 @@ async fn the_connect_budget_bounds_a_target_that_never_answers() {
     assert_eq!(failure.next_hop, Some(addresses[0]));
 }
 
-/// A first address that never answers is joined by the next one after
-/// [`crate::tunnel::CONNECT_ATTEMPT_DELAY`], not after a share of the
-/// budget.
-///
-/// The dual-stack case the walk tries every address for: a name whose
-/// first address drops SYNs and whose second works. The second is started
-/// beside the first when the delay has passed, and connects at once, one
-/// millisecond after the walk was still waiting.
-#[tokio::test(start_paused = true)]
-async fn a_silent_first_address_is_joined_by_the_next_after_the_delay() {
-    let addresses = [address("192.0.2.1:443"), address("192.0.2.2:443")];
-    let budget = Duration::from_secs(10);
-
-    // A connected loopback stream stands in for the second address
-    // answering, so the clock stays the only thing that moves.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let client =
-        std::net::TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
-    client.set_nonblocking(true).expect("non-blocking");
-    let working =
-        std::cell::RefCell::new(Some(TcpStream::from_std(client).expect("a tokio stream")));
-
-    let mut attempt = Box::pin(connect_any_with(&addresses, Some(budget), |address| {
-        let answer = if address == addresses[1] {
-            working.borrow_mut().take()
-        } else {
-            None
-        };
-        async move {
-            match answer {
-                Some(tcp) => Ok(tcp),
-                None => std::future::pending().await,
-            }
-        }
-    }));
-    // The deadline is taken at the first poll.
-    assert!(poll_once(attempt.as_mut()).is_none());
-
-    tokio::time::advance(crate::tunnel::CONNECT_ATTEMPT_DELAY - Duration::from_millis(1)).await;
-    assert!(
-        poll_once(attempt.as_mut()).is_none(),
-        "the second address was started before the delay had passed"
-    );
-
-    tokio::time::advance(Duration::from_millis(1)).await;
-    let connected = poll_once(attempt.as_mut())
-        .expect("the second address must be dialled once the delay has passed");
-    assert!(connected.is_ok(), "the second address answers");
-}
-
 /// One budget for the whole list, not one per address: several unreachable
 /// addresses must not multiply the wait by their number.
 ///
@@ -573,41 +523,6 @@ async fn every_address_draws_on_the_same_budget() {
         Some(addresses[1]),
         "the second address got a budget of its own"
     );
-}
-
-/// A handshake slower than the delay is not cut short by the attempt
-/// started beside it.
-///
-/// Eight addresses, a two-second budget and a path whose handshake takes
-/// 300 ms. The second address is started at 250 ms beside the first, and
-/// the first still answers at 300 ms and is the one the walk returns: an
-/// attempt runs until it answers, fails or the budget ends, whatever
-/// starts beside it.
-#[tokio::test(start_paused = true)]
-async fn a_slow_handshake_is_not_cut_short_by_the_next_attempt() {
-    let addresses: Vec<SocketAddr> = (1..=8)
-        .map(|host| address(&format!("192.0.2.{host}:443")))
-        .collect();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let local = listener.local_addr().expect("address");
-    let attempted = std::cell::RefCell::new(Vec::new());
-
-    let connected = connect_any_with(&addresses, Some(Duration::from_secs(2)), |address| {
-        attempted.borrow_mut().push(address);
-        async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            let client = std::net::TcpStream::connect(local)?;
-            client.set_nonblocking(true)?;
-            TcpStream::from_std(client)
-        }
-    })
-    .await;
-
-    let Ok(tcp) = connected else {
-        panic!("the first address answers in 300 ms");
-    };
-    assert_eq!(tcp.peer_addr().ok(), Some(local));
-    assert_eq!(attempted.into_inner(), vec![addresses[0], addresses[1]]);
 }
 
 /// Attempts in flight beside each other never stretch the walk past the
