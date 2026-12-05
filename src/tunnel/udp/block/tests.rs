@@ -247,6 +247,37 @@ async fn a_capsule_from_a_block_without_room_is_copied() {
     );
 }
 
+/// A packet dropped without being sent leaves no packet in hand: the copy of
+/// one longer than the window is freed, and its length goes with it, so the
+/// length is within the window whenever no copy is held.
+#[tokio::test]
+async fn a_discarded_packet_leaves_nothing_in_hand() {
+    let (ours, target) = socket_pair().await;
+    let mut packets = PacketBlock::new(0x40);
+    let prefix_len = datagram::udp_payload_prefix_len(0x40);
+
+    deliver(&mut packets, &ours, &target, &payload(6, 8000)).await;
+    assert!(packets.holds_copy(), "a packet past the window is copied");
+    assert_eq!(packets.encoded_len(), prefix_len + 8000);
+
+    packets.discard();
+    assert!(
+        !packets.holds_copy(),
+        "the long packet's copy is still held"
+    );
+    assert_eq!(
+        packets.encoded_len(),
+        prefix_len,
+        "the dropped packet's length is still in hand"
+    );
+    assert!(packets.payload().is_empty());
+
+    // The next packet lands as if the long one had never come.
+    let next = payload(7, 100);
+    deliver(&mut packets, &ours, &target, &next).await;
+    assert_eq!(packets.payload(), &next[..]);
+}
+
 /// The window and the overflow together hold the largest UDP payload, and
 /// the window holds every packet the datagram path can carry.
 #[test]

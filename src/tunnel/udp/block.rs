@@ -245,9 +245,11 @@ impl PacketBlock {
     /// A packet in the block stays where it is, and the next receive lands
     /// over it. The copy of a packet longer than the window is freed here, so
     /// that the session does not hold up to 64 KiB more than its block across
-    /// the waits until its target next sends.
+    /// the waits until its target next sends. The length goes with it, so the
+    /// length is within the window whenever no copy is held.
     pub(super) fn discard(&mut self) {
         self.spilled = None;
+        self.len = 0;
     }
 
     /// The packet in hand as an HTTP Datagram, cut off the block.
