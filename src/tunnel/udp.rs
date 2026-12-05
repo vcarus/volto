@@ -224,13 +224,12 @@ async fn establish(
     // Every refusal is answered inside (see `tunnel::admit_target`); RFC 9298
     // §3.1 puts resolution before the 2xx. `capsule_fields` is for the 200 that
     // closes a DNS-blackholed target at once (D49).
-    let admitted = tunnel::admit_target(&host, port, ctx, stream, capsule_fields).await?;
     let tunnel::Admitted {
         addresses: first,
         mut later,
         deadline,
         resolve,
-    } = admitted;
+    } = tunnel::admit_target(&host, port, ctx, stream, capsule_fields).await?;
     // The other family is read only once every address of the first one has
     // failed to connect, and inside what is left of the resolution budget.
     let later = later.as_mut().map(|other| {
