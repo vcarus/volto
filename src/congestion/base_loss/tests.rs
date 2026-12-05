@@ -1,5 +1,7 @@
 use super::*;
-use crate::congestion::test_support::{SRTT, ms};
+use crate::congestion::LOSS_DELAY_EXTRA_PERMILLE;
+use crate::congestion::test_support::{MIN_RTT, SRTT, ack, end_acks, estimated, ms};
+use crate::quicapi::congestion::Controller;
 
 #[test]
 fn the_base_loss_is_the_lowest_of_the_last_four_readings() {
@@ -315,5 +317,76 @@ fn four_probes_in_a_row_without_a_kept_reading_clear_the_base_loss_and_the_carry
         188_679,
         "the kept reading took the 60 kB carried before it, 200 kB lost of 1.06 MB, \
              and three short probes since then clear nothing"
+    );
+}
+
+#[test]
+fn the_steady_window_covers_the_base_loss_and_the_probe_and_the_startup_do_not() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    c.base.push(200_000);
+    c.refresh();
+    assert_eq!(
+        c.cap(),
+        Some(1_476_562),
+        "1.125 MB x (1 + 0.25 x 0.2) / (1 - 0.2)"
+    );
+    c.base.push(500_000);
+    c.refresh();
+    assert_eq!(c.cap(), Some(1_476_562), "the lowest of the readings");
+
+    let mut c = estimated(t0);
+    c.base.push(400_000);
+    c.refresh();
+    assert_eq!(
+        c.cap(),
+        Some(2_062_500),
+        "1.125 MB x (1 + 0.25 x 0.4) / (1 - 0.4), the bound"
+    );
+
+    ack(&mut c, t0 + ms(10_001), ms(120), 0, false);
+    assert_eq!(c.cap(), Some(450_000), "the probe window is half the BDP");
+
+    let mut c = estimated(t0);
+    c.startup.ended = false;
+    c.base.push(200_000);
+    c.refresh();
+    assert_eq!(c.cap(), Some(2_596_500), "2.885 x 15 MB/s x 60 ms");
+}
+#[test]
+fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    let t1 = t0 + ms(10_001);
+    ack(&mut c, t1, ms(120), 0, false);
+    c.on_end_acks(t1, 0, false, None);
+    assert!(
+        c.probe.as_ref().is_some_and(|p| p.ends.is_some()),
+        "drained"
+    );
+
+    // A packet sent before the probe held its window does not count.
+    ack(&mut c, t1 + ms(50), MIN_RTT, 1_000_000, false);
+    c.on_congestion_event(t1 + ms(50), t1 - ms(10), false, 1_000_000);
+    ack(&mut c, t1 + ms(100), MIN_RTT, 400_000, false);
+    c.on_congestion_event(t1 + ms(100), t1 + ms(10), false, 75_000);
+    end_acks(&mut c, t1 + ms(100), false);
+    end_acks(&mut c, t1 + ms(200), false);
+    assert!(c.probe.is_none());
+    // A packet sent before the probe ended, declared lost after it.
+    c.on_congestion_event(t1 + ms(300), t1 + ms(150), false, 25_000);
+    end_acks(&mut c, t1 + ms(399), false);
+    assert_eq!(c.base.ppm(), 0, "the reading is still open");
+    let cap = c.cap().expect("a cap");
+
+    end_acks(&mut c, t1 + ms(400), false);
+    assert_eq!(c.base.ppm(), 200_000, "100 kB lost of 500 kB");
+    assert_eq!(c.cap(), Some(cap * 21 / 16), "(1 + 0.25 x 0.2) / (1 - 0.2)");
+}
+#[test]
+fn the_time_threshold_the_window_covers_is_quinns() {
+    assert_eq!(
+        LOSS_DELAY_EXTRA_PERMILLE, 250,
+        "LOSS_TIME_THRESHOLD is 1.25"
     );
 }

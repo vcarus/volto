@@ -122,3 +122,163 @@ impl Bbr {
         closed != Closed::No
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::congestion::test_support::{
+        BANDWIDTH, MIN_RTT, SRTT, ack, end_acks, estimated, interval, ms, share_interval, starting,
+    };
+    use crate::quicapi::congestion::Controller;
+
+    #[test]
+    fn a_startup_that_lost_five_percent_starts_the_first_probe_at_the_next_ack() {
+        // A startup that loses `ppm` of its bytes and ends at its first
+        // interval without growth, with `reading` kept or not.
+        let ended = |ppm: u64, reading: bool| {
+            let mut c = starting();
+            if reading {
+                c.base.push(0);
+            }
+            let mut t = Instant::now();
+            end_acks(&mut c, t, false);
+            for rate in [10_000_000, 20_000_000, 40_000_000, 40_000_000] {
+                t = share_interval(&mut c, t, rate, ppm);
+            }
+            assert!(c.startup.ended);
+            (c, t)
+        };
+
+        let (mut c, t) = ended(51_000, false);
+        assert!(c.probe_due);
+        ack(&mut c, t + ms(1), ms(70), 0, true);
+        assert!(c.probe.is_none(), "an app-limited ACK does not start it");
+        ack(&mut c, t + ms(2), ms(70), 0, false);
+        assert!(c.probe.is_some(), "the next ACK does, 10 s early");
+        assert!(!c.probe_due);
+
+        let (c, _) = ended(49_000, false);
+        assert!(
+            !c.probe_due,
+            "4.9 percent waits for the minimum RTT to expire"
+        );
+        let (c, _) = ended(51_000, true);
+        assert!(!c.probe_due, "a reading is kept");
+    }
+    /// Closes one reading on `c`: a probe entered at `t` after a round trip
+    /// of 100 ms in which 150 kB arrived, holding its window for 200 ms from
+    /// 10 ms after it, with `acked` bytes arriving and `lost` lost, a ratio
+    /// under 0.75. Returns when it closed.
+    fn reading(c: &mut Bbr, t: Instant, acked: u64, lost: u64) -> Instant {
+        c.base.enter(t, ms(100));
+        c.base.on_ack(t - ms(50), 150_000);
+        c.base.begin(t + ms(10));
+        c.base.on_ack(t + ms(10), acked);
+        c.base.on_loss(t + ms(10), lost);
+        c.base.end(t + ms(210));
+        let closed = t + ms(210) + SRTT * 2;
+        end_acks(c, closed, false);
+        closed
+    }
+    #[test]
+    fn a_first_reading_is_confirmed_by_a_probe_ten_intervals_later() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        c.startup.ended = true;
+        let mut t = reading(&mut c, t0, 150_000, 30_000);
+        assert_eq!(c.base.ppm(), 166_666);
+        assert_eq!(
+            c.confirm,
+            Some(CONFIRM_INTERVALS),
+            "from zero to 16.7 percent"
+        );
+        for _ in 0..CONFIRM_INTERVALS - 1 {
+            t = interval(&mut c, t, BANDWIDTH, false);
+            assert!(!c.probe_due);
+        }
+        // The next ACK would start the probe, so the interval is closed by
+        // hand.
+        let end = t + SRTT;
+        c.record_ack(end, end - MIN_RTT, BANDWIDTH / 10, false, SRTT);
+        end_acks(&mut c, end, false);
+        assert!(c.probe_due, "the tenth interval");
+        assert_eq!(c.confirm, None, "once");
+
+        // A further reading while the base loss is in force is not confirmed.
+        let mut c = estimated(t0);
+        c.startup.ended = true;
+        c.base.push(200_000);
+        reading(&mut c, t0, 150_000, 30_000);
+        assert_eq!(c.confirm, None, "not from zero");
+        // Nor is a first reading under 5 percent.
+        let mut c = estimated(t0);
+        c.startup.ended = true;
+        reading(&mut c, t0, 150_000, 6_000);
+        assert_eq!(c.base.ppm(), 38_461);
+        assert_eq!(c.confirm, None, "3.8 percent");
+    }
+    #[test]
+    fn a_short_early_probe_makes_the_next_one_due_when_it_counted_a_quarter_reading_and_lost_five_percent()
+     {
+        // A startup that lost 5.1 percent, then its early probe, in which the
+        // packets sent while it held its window had `acked` bytes acknowledged
+        // and `lost` bytes lost, and those sent in the 60 ms before it was
+        // entered had `before` bytes acknowledged.
+        let early = |before: u64, acked: u64, lost: u64| {
+            let mut c = starting();
+            let mut t = Instant::now();
+            end_acks(&mut c, t, false);
+            for rate in [10_000_000, 20_000_000, 40_000_000, 40_000_000] {
+                t = share_interval(&mut c, t, rate, 51_000);
+            }
+            assert!(c.repeat && c.probe_due);
+            let t1 = t + ms(2);
+            ack(&mut c, t1, ms(70), 0, false);
+            c.on_end_acks(t1, 0, false, None);
+            assert!(
+                c.probe.as_ref().is_some_and(|p| p.ends.is_some()),
+                "drained"
+            );
+            assert!(!c.probe_due);
+            ack(&mut c, t1 + ms(50), ms(100), before, false);
+            ack(&mut c, t1 + ms(100), MIN_RTT, acked, false);
+            c.on_congestion_event(t1 + ms(100), t1 + ms(50), false, lost);
+            end_acks(&mut c, t1 + ms(200), false);
+            assert!(c.probe.is_none());
+            end_acks(&mut c, t1 + ms(400), false);
+            c
+        };
+
+        // As much arriving before as in the probe: a ratio of 0.3.
+        let c = early(28_500, 28_500, 1_500);
+        assert!(
+            c.probe_due && c.repeat,
+            "25 packets of 1200 bytes with 5 percent lost: the next is due"
+        );
+        let c = early(29_000, 29_000, 1_000);
+        assert!(
+            !c.probe_due && !c.repeat,
+            "under 5 percent lost: the repeat ends"
+        );
+        let c = early(28_000, 28_000, 1_999);
+        assert!(
+            !c.probe_due && !c.repeat,
+            "under 25 packets: one early probe"
+        );
+        let c = early(150_000, 150_000, 0);
+        assert!(c.base.has_reading());
+        assert!(!c.probe_due && !c.repeat, "a kept reading stops the repeat");
+        // A third as much arriving before: a ratio of 0.9.
+        let c = early(9_500, 28_500, 1_500);
+        assert!(matches!(
+            c.last_closed,
+            Some((_, Closed::Unverified { .. }))
+        ));
+        assert!(
+            !c.probe_due && !c.repeat,
+            "arrivals that did not fall end the repeat"
+        );
+    }
+}

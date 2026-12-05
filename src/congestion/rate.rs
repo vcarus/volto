@@ -218,7 +218,7 @@ pub(super) struct Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::congestion::test_support::{SRTT, ms};
+    use crate::congestion::test_support::{MIN_RTT, SRTT, ack, capped, end_acks, interval, ms};
 
     #[test]
     fn a_round_that_acknowledges_older_packets_is_measured_over_their_send_span() {
@@ -251,5 +251,150 @@ mod tests {
             second.rate, 13_333_333,
             "2 MB over the 150 ms send span, not the 100 ms ACK interval"
         );
+    }
+
+    #[test]
+    fn a_sample_is_the_bytes_acked_over_one_round_trip_and_sets_the_cap() {
+        let mut c = capped();
+        let t0 = Instant::now();
+        // Bytes acknowledged by the batch that opens the interval were delivered
+        // before it, so they are not part of the sample.
+        ack(&mut c, t0, MIN_RTT, 999_999, false);
+        end_acks(&mut c, t0, false);
+        ack(&mut c, t0 + ms(40), MIN_RTT, 1_000_000, false);
+        end_acks(&mut c, t0 + ms(40), false);
+        ack(&mut c, t0 + SRTT, MIN_RTT, 500_000, false);
+        end_acks(&mut c, t0 + SRTT, false);
+
+        assert_eq!(c.rate.max(), Some(15_000_000), "1.5 MB over 100 ms");
+        assert_eq!(c.cap(), Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
+    }
+    #[test]
+    fn an_app_limited_round_can_raise_the_estimate_but_not_lower_it() {
+        let mut c = capped();
+        let mut t = Instant::now();
+        end_acks(&mut c, t, false);
+        t = interval(&mut c, t, 10_000_000, true);
+        assert_eq!(
+            c.rate.max(),
+            Some(10_000_000),
+            "the first sample raises it from none"
+        );
+        // Fill the other nine slots, so that one more sample would push the
+        // 10 MB/s one out.
+        for _ in 1..SAMPLES {
+            t = interval(&mut c, t, 5_000_000, false);
+        }
+
+        // Either flag marks the round: one app-limited ACK, or the batch end.
+        t += SRTT;
+        ack(&mut c, t, MIN_RTT, 100_000, true);
+        end_acks(&mut c, t, false);
+        t += SRTT;
+        ack(&mut c, t, MIN_RTT, 100_000, false);
+        end_acks(&mut c, t, true);
+        for _ in 0..SAMPLES {
+            t = interval(&mut c, t, 1_000_000, true);
+        }
+        assert_eq!(
+            c.rate.max(),
+            Some(10_000_000),
+            "lower app-limited samples are skipped, so they push nothing out"
+        );
+
+        interval(&mut c, t, 19_000_000, true);
+        assert_eq!(c.rate.max(), Some(19_000_000), "a higher one counts");
+    }
+    #[test]
+    fn an_ack_compressed_round_is_measured_over_the_time_its_packets_were_sent() {
+        let mut c = capped();
+        let t0 = Instant::now();
+        // The path RTT has just fallen from 140 to 60 ms, so the ACKs for 1.8 MB
+        // sent over 180 ms, from t0 - 140 ms to t0 + 40 ms, arrive within one
+        // 100 ms round. Each packet's send time is its ACK time minus its RTT.
+        ack(&mut c, t0, ms(140), 1_000_000, false);
+        end_acks(&mut c, t0, false);
+        ack(&mut c, t0 + ms(10), ms(110), 1_000_000, false);
+        ack(&mut c, t0 + SRTT, ms(60), 700_000, false);
+        // Acknowledged out of order: sent at t0 - 120 ms, before the latest
+        // packet.
+        ack(&mut c, t0 + SRTT, ms(220), 100_000, false);
+        end_acks(&mut c, t0 + SRTT, false);
+        assert_eq!(
+            c.rate.max(),
+            Some(10_000_000),
+            "1.8 MB over the 180 ms they were sent in, not the 100 ms of ACKs"
+        );
+
+        // The next round's send time starts at the latest packet of this one,
+        // t0 + 40 ms, and ends at t0 + 140 ms.
+        ack(&mut c, t0 + ms(200), ms(60), 1_200_000, false);
+        end_acks(&mut c, t0 + ms(200), false);
+        assert_eq!(c.rate.max(), Some(12_000_000), "1.2 MB over 100 ms");
+
+        // Sent in 100 ms, up to t0 + 240 ms, and acknowledged over 150 ms: the
+        // ACK interval counts.
+        ack(&mut c, t0 + ms(350), ms(110), 2_250_000, false);
+        end_acks(&mut c, t0 + ms(350), false);
+        assert_eq!(c.rate.max(), Some(15_000_000), "2.25 MB over 150 ms");
+    }
+    #[test]
+    fn the_estimate_forgets_a_sample_after_ten_newer_ones() {
+        let mut c = capped();
+        let mut t = Instant::now();
+        end_acks(&mut c, t, false);
+        t = interval(&mut c, t, 30_000_000, false);
+        // The count is written out and not taken from `SAMPLES`, so that this
+        // test fails when the filter's length changes.
+        for _ in 1..10 {
+            t = interval(&mut c, t, 10_000_000, false);
+        }
+        assert_eq!(c.rate.max(), Some(30_000_000), "still within the last ten");
+
+        interval(&mut c, t, 10_000_000, false);
+        assert_eq!(c.rate.max(), Some(10_000_000));
+        assert_eq!(c.cap(), Some(750_000), "1.25 x 10 MB/s x 60 ms");
+    }
+    #[test]
+    fn a_sample_expires_ten_intervals_later_even_when_they_stored_nothing() {
+        let mut c = capped();
+        let mut t = Instant::now();
+        end_acks(&mut c, t, false);
+        t = interval(&mut c, t, 30_000_000, false);
+        t = interval(&mut c, t, 12_000_000, false);
+        for _ in 2..SAMPLES {
+            t = interval(&mut c, t, 1_000_000, true);
+        }
+        assert_eq!(
+            c.rate.max(),
+            Some(30_000_000),
+            "nothing was stored, so the estimate holds"
+        );
+
+        t = interval(&mut c, t, 10_000_000, false);
+        assert_eq!(
+            c.rate.max(),
+            Some(12_000_000),
+            "the next stored sample expires the one ten intervals old"
+        );
+        interval(&mut c, t, 10_000_000, false);
+        assert_eq!(c.rate.max(), Some(10_000_000));
+    }
+    #[test]
+    fn a_zero_sample_expires_nothing() {
+        let mut c = capped();
+        let mut t = Instant::now();
+        end_acks(&mut c, t, false);
+        t = interval(&mut c, t, 30_000_000, false);
+        for _ in 1..SAMPLES {
+            t = interval(&mut c, t, 1_000_000, true);
+        }
+        interval(&mut c, t, 0, false);
+        assert_eq!(
+            c.rate.max(),
+            Some(30_000_000),
+            "a zero sample ten intervals later keeps the estimate"
+        );
+        assert!(c.cap().is_some(), "the cap stays while the estimate holds");
     }
 }

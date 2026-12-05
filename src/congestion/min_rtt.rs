@@ -203,3 +203,246 @@ impl Bbr {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::congestion::rate::SAMPLES;
+
+    use crate::congestion::test_support::{
+        BANDWIDTH, MIN_RTT, SRTT, ack, end_acks, estimated, interval, ms,
+    };
+    use crate::quicapi::congestion::Controller;
+
+    #[test]
+    fn the_minimum_rtt_is_renewed_by_a_sample_at_or_below_it_and_expires_after_10_s() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        ack(&mut c, t0 + ms(1_000), ms(70), 0, false);
+        assert_eq!(c.cap(), Some(1_125_000), "a higher sample leaves it");
+        ack(&mut c, t0 + ms(4_998), ms(55), 0, false);
+        ack(&mut c, t0 + ms(4_999), ms(55), 0, false);
+        assert_eq!(c.cap(), Some(1_125_000), "two lower arrivals leave it");
+        ack(&mut c, t0 + ms(5_000), ms(55), 0, false);
+        assert_eq!(c.cap(), Some(1_031_250), "the third replaces it");
+        ack(&mut c, t0 + ms(9_000), ms(55), 0, false);
+
+        // The equal sample at 9 s renewed it, so 10 s after that it still holds.
+        ack(&mut c, t0 + ms(19_000), ms(70), 0, false);
+        assert!(c.probe.is_none());
+        assert_eq!(c.cap(), Some(1_031_250));
+
+        ack(&mut c, t0 + ms(19_001), ms(70), 0, false);
+        assert!(
+            c.probe.is_some(),
+            "expired, so a higher sample starts a probe"
+        );
+        assert_eq!(
+            c.min_rtt.map(|(min, _)| min),
+            Some(ms(55)),
+            "and is not taken"
+        );
+    }
+    /// A probe that is due while the previous probe's reading is still open
+    /// waits for it to close, so that the open reading is compared with its
+    /// own round trip before the probe and is not dropped.
+    #[test]
+    fn a_probe_waits_for_the_previous_reading_to_close() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        let t1 = t0 + ms(10_001);
+        ack(&mut c, t1, ms(120), 0, false);
+        c.on_end_acks(t1, 0, false, None);
+        let ended = t1 + ms(200);
+        c.on_end_acks(ended, 0, false, None);
+        assert!(c.probe.is_none(), "the probe ended");
+
+        c.probe_due = true;
+        ack(&mut c, ended + ms(10), ms(130), 0, false);
+        assert!(
+            c.probe.is_none(),
+            "the reading closes two smoothed RTTs after the probe"
+        );
+        let closes = ended + 2 * SRTT;
+        c.on_end_acks(closes, 0, false, None);
+        assert_eq!(c.last_closed.map(|(at, _)| at), Some(closes));
+        ack(&mut c, closes + ms(1), ms(130), 0, false);
+        assert!(c.probe.is_some(), "the probe starts once it has closed");
+    }
+    #[test]
+    fn an_app_limited_ack_does_not_start_a_probe() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        ack(&mut c, t0 + ms(11_000), ms(90), 0, true);
+        assert!(c.probe.is_none());
+        assert_eq!(c.cap(), Some(1_125_000));
+
+        ack(&mut c, t0 + ms(12_000), ms(90), 0, false);
+        assert!(c.probe.is_some());
+    }
+    #[test]
+    fn a_probe_holds_the_window_at_half_the_bdp_and_at_least_four_packets() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        ack(&mut c, t0 + ms(10_001), ms(120), 0, false);
+
+        assert_eq!(c.cap(), Some(450_000), "15 MB/s x 60 ms / 2");
+
+        c.rate.samples = [10_000; SAMPLES];
+        c.refresh();
+        assert_eq!(c.window(), 4 * 1200, "half of 600 bytes is less");
+        c.on_mtu_update(1452);
+        assert_eq!(c.window(), 4 * 1452);
+    }
+    #[test]
+    fn a_probe_ends_200_ms_or_one_srtt_after_in_flight_falls_to_its_window() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        let t1 = t0 + ms(10_001);
+        ack(&mut c, t1, ms(120), 0, false);
+
+        c.on_end_acks(t1 + ms(5_000), 450_001, false, None);
+        assert!(
+            c.probe.as_ref().is_some_and(|p| p.ends.is_none()),
+            "not drained yet"
+        );
+        let drained = t1 + ms(5_001);
+        c.on_end_acks(drained, 450_000, false, None);
+        c.on_end_acks(drained + ms(199), 0, false, None);
+        assert_eq!(c.cap(), Some(450_000), "200 ms, since SRTT is 100 ms");
+        c.on_end_acks(drained + ms(200), 0, false, None);
+        assert!(c.probe.is_none());
+        assert_eq!(c.cap(), Some(2_250_000), "1.25 x 15 MB/s x 120 ms");
+
+        // With a smoothed RTT of 300 ms the probe lasts 300 ms.
+        let mut c = estimated(t0);
+        c.record_ack(t1, t1 - ms(120), 0, false, ms(300));
+        c.on_end_acks(drained, 0, false, None);
+        c.on_end_acks(drained + ms(299), 0, false, None);
+        assert!(c.probe.is_some());
+        c.on_end_acks(drained + ms(300), 0, false, None);
+        assert!(c.probe.is_none());
+    }
+    #[test]
+    fn the_new_minimum_is_the_third_lowest_arrival_of_the_probe_even_above_the_old_one() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        // The path RTT has risen from 60 to 150 ms.
+        let t1 = t0 + ms(10_001);
+        ack(&mut c, t1, ms(160), 0, false);
+        ack(&mut c, t1 + ms(10), ms(150), 0, false);
+        ack(&mut c, t1 + ms(20), ms(155), 0, false);
+        end_acks(&mut c, t1 + ms(20), false);
+        ack(&mut c, t1 + ms(100), ms(152), 0, false);
+        assert_eq!(
+            c.cap(),
+            Some(450_000),
+            "the probe window uses the old minimum"
+        );
+        end_acks(&mut c, t1 + ms(220), false);
+
+        assert!(c.probe.is_none());
+        assert_eq!(
+            c.min_rtt,
+            Some((ms(155), t1 + ms(220))),
+            "of 160, 150, 155 and 152"
+        );
+        assert_eq!(c.cap(), Some(2_906_250), "1.25 x 15 MB/s x 155 ms");
+    }
+    #[test]
+    fn a_probe_with_under_three_arrivals_takes_its_lowest_sample() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        let t1 = t0 + ms(10_001);
+        ack(&mut c, t1, ms(160), 0, false);
+        ack(&mut c, t1 + ms(10), ms(150), 0, false);
+        end_acks(&mut c, t1 + ms(10), false);
+        end_acks(&mut c, t1 + ms(210), false);
+        assert!(c.probe.is_none());
+        assert_eq!(c.min_rtt, Some((ms(150), t1 + ms(210))));
+    }
+    /// quinn hands every ACK of one endpoint poll the same `now`. A poll that
+    /// was held up gives samples that are too short, all under that `now`.
+    #[test]
+    fn the_samples_of_one_arrival_time_do_not_lower_the_minimum() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        let held = t0 + ms(1_000);
+        for rtt in [37, 38, 37, 39] {
+            ack(&mut c, held, ms(rtt), 0, false);
+        }
+        assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
+        assert_eq!(c.cap(), Some(1_125_000));
+        // A second held-up poll within the second does not confirm it either.
+        ack(&mut c, held + ms(500), ms(37), 0, false);
+        assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
+        // A sample at the minimum renews it and leaves the two waiting.
+        ack(&mut c, held + ms(600), MIN_RTT, 0, false);
+        assert_eq!(c.min_rtt, Some((MIN_RTT, held + ms(600))));
+        assert_eq!(c.low.0.iter().flatten().count(), 2);
+        // A third arrival exactly a second after the first confirms them.
+        ack(&mut c, held + ms(1_000), ms(39), 0, false);
+        assert_eq!(c.min_rtt, Some((ms(39), held + ms(1_000))));
+    }
+    #[test]
+    fn a_lower_minimum_is_the_highest_of_three_arrivals_within_a_second() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        let t1 = t0 + ms(1_000);
+        ack(&mut c, t1, ms(40), 0, false);
+        ack(&mut c, t1, ms(38), 0, false);
+        ack(&mut c, t1 + ms(5), ms(50), 0, false);
+        assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
+        ack(&mut c, t1 + ms(9), ms(45), 0, false);
+        assert_eq!(
+            c.min_rtt,
+            Some((ms(50), t1 + ms(9))),
+            "of 38, 50 and 45, each the lowest of its arrival"
+        );
+        assert_eq!(c.cap(), Some(937_500), "1.25 x 15 MB/s x 50 ms");
+        assert_eq!(c.low, LowSamples::default(), "the next one starts again");
+
+        // An arrival more than a second old no longer counts.
+        let mut c = estimated(t0);
+        ack(&mut c, t1, ms(40), 0, false);
+        ack(&mut c, t1 + ms(500), ms(40), 0, false);
+        ack(&mut c, t1 + ms(1_001), ms(40), 0, false);
+        assert_eq!(c.min_rtt, Some((MIN_RTT, t0)));
+        ack(&mut c, t1 + ms(1_400), ms(40), 0, false);
+        assert_eq!(c.min_rtt, Some((ms(40), t1 + ms(1_400))));
+    }
+    #[test]
+    fn samples_taken_during_a_probe_do_not_lower_the_estimate() {
+        let t0 = Instant::now();
+        let mut c = estimated(t0);
+        let mut t = t0 + ms(10_001);
+        ack(&mut c, t, ms(120), 0, false);
+        assert!(c.probe.is_some());
+
+        // In-flight data stays above the probe window, so the probe goes on,
+        // and every interval delivers a tenth of the estimated rate without
+        // finding the sender app-limited.
+        for _ in 0..2 * SAMPLES {
+            t += SRTT;
+            ack(&mut c, t, MIN_RTT, 150_000, false);
+            c.on_end_acks(t, 10_000_000, false, None);
+        }
+        assert!(
+            c.probe.as_ref().is_some_and(|p| p.ends.is_none()),
+            "still probing"
+        );
+        assert_eq!(c.rate.max(), Some(BANDWIDTH));
+
+        // After the probe the same samples count.
+        c.on_end_acks(t, 0, false, None);
+        t += ms(200);
+        c.on_end_acks(t, 0, false, None);
+        assert!(c.probe.is_none());
+        for _ in 0..SAMPLES {
+            t = interval(&mut c, t, 1_500_000, false);
+        }
+        assert_eq!(c.rate.max(), Some(1_500_000));
+    }
+}

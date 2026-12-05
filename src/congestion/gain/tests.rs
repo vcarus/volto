@@ -1,4 +1,9 @@
+use std::time::Instant;
+
 use super::*;
+use crate::congestion::min_rtt::Probe;
+use crate::congestion::test_support::{BANDWIDTH, MIN_RTT, end_acks, estimated, interval};
+use crate::quicapi::congestion::Controller;
 
 /// [`WINDOW_PACKETS`] at an MTU of 1200, in bytes.
 const PACKETS: u64 = 2_400_000;
@@ -596,4 +601,96 @@ fn a_probe_does_not_shorten_the_intervals_left_out_after_a_startup() {
     let mut g = settled();
     g.on_interval((0, 0), true, false, ESTIMATE, PACKETS, 0);
     assert_eq!(g.settle, SETTLE_INTERVALS);
+}
+
+/// The loss window's 2000 packets are packets of the current MTU.
+#[test]
+fn the_loss_window_counts_packets_of_the_current_mtu() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    c.mtu = 1400;
+    c.gain = settled();
+    end_acks(&mut c, t0, false);
+    let mut t = t0;
+    // 2000 packets of 1400 bytes are 2.8 MB. Each interval acknowledges
+    // 0.65 MB and loses 0.05 MB, so the window closes with the fourth.
+    for _ in 0..3 {
+        c.on_congestion_event(t, t - MIN_RTT, false, 50_000);
+        t = interval(&mut c, t, 6_500_000, false);
+    }
+    assert_eq!((c.gain.permille, c.gain.intervals), (1250, 3));
+    c.on_congestion_event(t, t - MIN_RTT, false, 50_000);
+    t = interval(&mut c, t, 6_500_000, false);
+    assert_eq!(c.gain.recent_len, 1, "a window");
+    for _ in 0..12 {
+        c.on_congestion_event(t, t - MIN_RTT, false, 50_000);
+        t = interval(&mut c, t, 6_500_000, false);
+    }
+    assert_eq!(c.gain.permille, 1160, "1250 x (1 - 0.2 / 2.8)");
+
+    let mut c = estimated(t0);
+    c.mtu = 1500;
+    c.gain = settled();
+    end_acks(&mut c, t, false);
+    for _ in 0..4 {
+        c.on_congestion_event(t, t - MIN_RTT, false, 50_000);
+        t = interval(&mut c, t, 6_500_000, false);
+    }
+    assert_eq!(
+        (c.gain.recent_len, c.gain.intervals),
+        (0, 4),
+        "2.8 MB is under 2000 packets of 1500"
+    );
+}
+/// The controller feeds the loss windows from its ACKs and losses, and its
+/// cap follows the gain.
+#[test]
+fn the_stored_window_follows_the_steady_gain() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    c.mtu = 1200;
+    c.gain = settled();
+    end_acks(&mut c, t0, false);
+    let mut t = t0;
+    // Three loss windows of four intervals and three intervals of the
+    // fourth.
+    for _ in 0..15 {
+        c.on_congestion_event(t, t - MIN_RTT, false, 125_000);
+        t = interval(&mut c, t, BANDWIDTH, false);
+        assert_eq!(c.cap(), Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
+    }
+    c.on_congestion_event(t, t - MIN_RTT, false, 125_000);
+    interval(&mut c, t, BANDWIDTH, false);
+    // 125 kB lost for 1.5 MB acknowledged is 7.6923 percent.
+    assert_eq!(c.gain.permille, 1153, "1250 x 0.923077");
+    assert_eq!(c.cap(), Some(1_037_700), "1.153 x 15 MB/s x 60 ms");
+}
+#[test]
+fn the_gain_starts_again_when_the_startup_gain_returns() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    end_acks(&mut c, t0, false);
+    c.gain = lowered(1100);
+    c.gain.floor = 1150;
+    let t = interval(&mut c, t0, BANDWIDTH, false);
+    assert_eq!(c.gain.permille, 1100, "kept while the startup has ended");
+    c.startup.ended = false;
+    interval(&mut c, t, BANDWIDTH, false);
+    assert_eq!(c.gain, Gain::default());
+}
+/// A probe's intervals count as probing for the gain as well.
+#[test]
+fn a_probe_restarts_the_controllers_loss_window() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    end_acks(&mut c, t0, false);
+    c.gain.settle = 0;
+    let t = interval(&mut c, t0, BANDWIDTH, false);
+    assert_eq!(c.gain.intervals, 1);
+    c.probe = Some(Probe {
+        min: MIN_RTT,
+        ends: None,
+    });
+    interval(&mut c, t, BANDWIDTH, false);
+    assert_eq!((c.gain.intervals, c.gain.settle), (0, SETTLE_INTERVALS));
 }

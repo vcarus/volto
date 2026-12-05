@@ -193,3 +193,6 @@ impl Record {
         u64::try_from(self.gain.checked_div(self.window_limited.as_micros())?).ok()
     }
 }
+
+#[cfg(test)]
+mod tests;
