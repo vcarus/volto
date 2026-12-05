@@ -1154,7 +1154,27 @@ pub async fn open_tcp_tunnel_at(
         "the tunnel to {authority} opened at {caller} was refused: proxy-status={:?}",
         proxy_status(&response)
     );
+    assert_tunnel_frames_no_content(&response, caller);
     stream
+}
+
+/// Asserts that a 2xx opening a TCP tunnel carries neither `Content-Length`
+/// nor `Transfer-Encoding`.
+///
+/// RFC 9110 §8.6: "A server MUST NOT send a Content-Length header field in any
+/// 2xx (Successful) response to a CONNECT request". RFC 9114 §4.1: "the
+/// Transfer-Encoding header field MUST NOT be used". Protocol requirements
+/// rather than scaffolding, so every tunnel the suite opens is held to them,
+/// as [`udp_session`] holds every session.
+fn assert_tunnel_frames_no_content(response: &Response, caller: &'static Location<'static>) {
+    assert!(
+        !response.fields.contains("content-length"),
+        "a 2xx to a CONNECT carries no Content-Length; tunnel opened at {caller}"
+    );
+    assert!(
+        !response.fields.contains("transfer-encoding"),
+        "an HTTP/3 response carries no Transfer-Encoding; tunnel opened at {caller}"
+    );
 }
 
 /// [`open_tcp_tunnel`] against a server that requires credentials.
@@ -1189,6 +1209,7 @@ pub async fn open_tcp_tunnel_as_at(
          proxy-status={:?}",
         proxy_status(&response)
     );
+    assert_tunnel_frames_no_content(&response, caller);
     stream
 }
 
