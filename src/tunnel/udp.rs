@@ -815,7 +815,12 @@ impl<'a> Session<'a> {
             }
             Err(error) => {
                 // The target is unreachable (ICMP) or the socket is broken.
-                debug!(%error, "failed to send to the target");
+                debug!(
+                    stream_id = self.stream_id,
+                    quarter_stream_id = self.quarter_stream_id,
+                    %error,
+                    "failed to send to the target"
+                );
                 self.record.ended = Some(Ended::TargetError);
                 Step::Stop
             }
@@ -870,7 +875,12 @@ impl<'a> Session<'a> {
                 Step::Continue
             }
             Ok(Err(error)) => {
-                debug!(%error, "failed to send a DATAGRAM capsule");
+                debug!(
+                    stream_id = self.stream_id,
+                    quarter_stream_id = self.quarter_stream_id,
+                    %error,
+                    "failed to send a DATAGRAM capsule"
+                );
                 self.record.ended = Some(Ended::ClientAbort);
                 Step::Stop
             }

@@ -137,7 +137,12 @@ impl DatagramPath {
                 false
             }
             Err(error) => {
-                debug!(%error, "failed to send a QUIC datagram");
+                debug!(
+                    stream_id = self.stream_id,
+                    quarter_stream_id = self.quarter_stream_id,
+                    %error,
+                    "failed to send a QUIC datagram"
+                );
                 false
             }
         }
