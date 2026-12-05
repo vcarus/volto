@@ -143,7 +143,13 @@
 //! under its own connection ID's keys pass. An Initial that does open is the
 //! first flight of a new handshake, and it is *held*: copied out of the
 //! batch, under the key of its Destination Connection ID and source address,
-//! together with the CRYPTO bytes its frames carry. The datagram in the batch
+//! together with the CRYPTO bytes its frames carry. Those are the bytes of the
+//! first packet and of every Initial packet coalesced behind it that quinn
+//! reads too, because quinn hands libssl the CRYPTO bytes of every Initial in
+//! the datagram (`initial::coalesced_frames` says how far it reads). An Initial
+//! behind the first with another Destination Connection ID, which quinn would
+//! read under the first packet's keys and no sender may build, drops the
+//! datagram and its flight. The datagram in the batch
 //! is blinded, so quinn never sees it there. When the CRYPTO stream of a flight
 //! holds a whole ClientHello, the flight is judged, and either every datagram
 //! it held is released to quinn in the order they arrived, or all of them are
@@ -644,6 +650,9 @@ fn log_drop(remote: SocketAddr, dropped: Dropped) {
         Dropped::TooLong => "its ClientHello is longer than libssl reads",
         Dropped::Conflict => "two of its packets carry different bytes at one offset",
         Dropped::Frames => "a packet of it carries frames an Initial packet may not",
+        Dropped::Coalesced => {
+            "one of its datagrams carries an Initial packet with another destination connection ID"
+        }
         Dropped::EchNotOpened => {
             "its ECH extension names no configured key, does not open under the one it names, or \
              is not a well-formed outer extension"
@@ -696,8 +705,15 @@ fn screen_one(
                 datagram,
                 dcid,
             };
-            let fragments = flight_fragments(&frames, &more);
-            memory.take(&arrival, fragments.as_deref(), report)
+            let fragments = match &more {
+                Some(more) => flight_fragments(&frames, more).ok_or(Dropped::Frames),
+                None => Err(Dropped::Coalesced),
+            };
+            memory.take(
+                &arrival,
+                fragments.as_deref().map_err(Dropped::clone),
+                report,
+            )
         }
     }
 }
@@ -728,9 +744,10 @@ enum Classified {
     Opened {
         dcid: ConnectionId,
         frames: BytesMut,
-        /// The frames of the Initial packets of the same flight coalesced
-        /// behind it, when [`classify`] was asked for them.
-        more: Vec<BytesMut>,
+        /// The frames of the Initial packets coalesced behind it, when
+        /// [`classify`] was asked for them, or `None` when one of those makes
+        /// the datagram one the hold drops ([`coalesced_frames`] says which).
+        more: Option<Vec<BytesMut>>,
     },
 }
 
@@ -741,8 +758,8 @@ enum Classified {
 /// and [`Screening`] seams reach it without a bound port, and the receive path
 /// is the only code that knows about batches, strides and blinding.
 ///
-/// `coalesced` asks for the Initial packets of the same flight behind the
-/// first as well ([`coalesced_frames`]), which only the hold reads.
+/// `coalesced` asks for the Initial packets behind the first as well
+/// ([`coalesced_frames`]), which only the hold reads.
 fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     let Some(&first) = datagram.first() else {
         return Classified::Pass;
@@ -833,7 +850,7 @@ fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     let more = if coalesced {
         coalesced_frames(&keys, datagram, &header)
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
     Classified::Opened {
         dcid: ConnectionId::new(&datagram[header.dcid]),

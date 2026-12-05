@@ -24,6 +24,9 @@ pub(super) const LONG_PACKET_TYPE: u8 = 0x30;
 /// The Long Packet Type of an Initial packet in QUIC v1 (RFC 9000 §17.2.2).
 pub(super) const INITIAL_PACKET_TYPE: u8 = 0x00;
 
+/// The Long Packet Type of a Retry packet in QUIC v1 (RFC 9000 §17.2.5).
+const RETRY_PACKET_TYPE: u8 = 0x30;
+
 /// Offset of the Destination Connection ID Length field in a long header.
 ///
 /// One byte of flags plus four of version (RFC 9000 §17.2).
@@ -75,48 +78,96 @@ pub(super) fn decrypt(
 }
 
 /// The frames of every Initial packet coalesced behind the first one of
-/// `datagram`, whose header is `first` and which opened under `keys`, that
-/// belongs to the same flight.
+/// `datagram`, whose header is `first` and which opened under `keys`, or
+/// `None` when the datagram carries an Initial the hold must not let through
+/// unread.
 ///
 /// Only the hold asks for these, because only the hold reads a flight rather
 /// than a packet: a client may put two Initial packets of one first flight
 /// into one datagram, and the ClientHello is then not whole without the
-/// second. A packet behind the first belongs to the flight when it is a
-/// version 1 Initial with the same Destination Connection ID, and then it
-/// opens under the same keys, which RFC 9001 §5.2 derives from that connection
-/// ID, so the keys the first packet opened under are used again rather than
-/// derived a second time. One that does not open is skipped, as quinn skips
-/// it. The walk stops at the first packet that is anything else, because RFC
-/// 9000 §12.2 lets a receiver route on the first packet alone and a short
-/// header can only be last. A datagram with nothing behind its first packet,
-/// which is every first flight quinn and Surge send, costs nothing here.
+/// second. The walk reads what quinn-proto 0.11.19 reads behind the first
+/// packet, because the bytes quinn reads are the bytes libssl parses.
+/// `Connection::handle_coalesced` decodes every packet left in the datagram
+/// with `PartialDecode::new` and hands each one to `handle_decode`, with no
+/// connection ID check, and it opens every Initial among them under the
+/// connection's Initial keys, which RFC 9001 §5.2 derives from the first
+/// packet's Destination Connection ID. So the keys the first packet opened
+/// under are the ones used here, and no second derivation is needed.
+///
+/// Packet by packet:
+///
+/// * A version 1 Initial with the first packet's Destination Connection ID
+///   is opened, and its frames are kept. One that does not open is skipped:
+///   quinn fails to authenticate it and goes on with the next packet.
+/// * A version 1 Initial with another Destination Connection ID makes the
+///   whole datagram one to drop (`None`). quinn would open it under the first
+///   packet's keys and read its CRYPTO frames like any other, so a
+///   ClientHello in it would reach libssl, and nothing legitimate is lost,
+///   because no sender may build this datagram. RFC 9000 §12.2: "Senders MUST
+///   NOT coalesce QUIC packets with different connection IDs into a single
+///   UDP datagram."
+/// * A version 1 Handshake or 0-RTT packet is skipped by its Length field.
+///   quinn decodes it and drops it, because while a first flight is arriving
+///   it either has no keys for it or the packet does not open under them: a
+///   client cannot seal a Handshake packet before it has the server's key
+///   share, and this server issues no tickets, so there are no 0-RTT keys.
+///   Then quinn goes on with the next packet.
+///
+/// The walk stops where quinn's decode stops, at:
+///
+/// * a short header, which `PartialDecode::new` reads as running to the end
+///   of the datagram, because it has no Length field;
+/// * a Retry, which has no Length field either and runs to the end in the
+///   same way;
+/// * a long header of a version other than 1: `handle_coalesced` passes
+///   `PartialDecode::new` the connection's version alone, so another version
+///   is a decode error, on which it stops reading the datagram, and version
+///   0, a Version Negotiation packet, has no Length field and runs to the end;
+/// * a header that does not parse, a Length field that runs past the end of
+///   the datagram included: `PartialDecode::new` returns an error for both
+///   ("packet too short to contain payload length" for the second), and
+///   `handle_coalesced` stops there without reading that packet.
+///
+/// RFC 9000 §12.2 on the packets that end a datagram: "Retry packets (Section
+/// 17.2.5), Version Negotiation packets (Section 17.2.1), and packets with a
+/// short header (Section 17.3) do not contain a Length field and so cannot be
+/// followed by other packets in the same UDP datagram." Trailing zero bytes
+/// read as a short header, so they end the walk too, as they end quinn's.
+///
+/// A datagram with nothing behind its first packet, which is every first
+/// flight quinn and Surge send, costs nothing here.
 pub(super) fn coalesced_frames(
     keys: &ClientInitialKeys,
     datagram: &[u8],
     first: &InitialHeader,
-) -> Vec<BytesMut> {
+) -> Option<Vec<BytesMut>> {
     let mut frames = Vec::new();
     let dcid = &datagram[first.dcid.clone()];
     let mut at = first.packet_end;
     while let Some(packet @ [byte, ..]) = datagram.get(at..) {
+        let kind = byte & LONG_PACKET_TYPE;
         if byte & LONG_HEADER_FORM == 0
-            || byte & LONG_PACKET_TYPE != INITIAL_PACKET_TYPE
             || packet.get(1..5) != Some(&QUIC_V1.to_be_bytes()[..])
+            || kind == RETRY_PACKET_TYPE
         {
             break;
         }
-        let Some(header) = InitialHeader::parse(packet) else {
+        let initial = kind == INITIAL_PACKET_TYPE;
+        let Some(header) = InitialHeader::parse_long(packet, initial) else {
             break;
         };
-        if packet.get(header.dcid.clone()) != Some(dcid) {
-            break;
+        if initial {
+            if packet[header.dcid.clone()] != *dcid {
+                return None;
+            }
+            if let Some(opened) = open_with(keys, packet, &header) {
+                frames.push(opened);
+            }
         }
-        if let Some(opened) = open_with(keys, packet, &header) {
-            frames.push(opened);
-        }
+        // `packet_end` is past the header, so the walk always advances.
         at += header.packet_end;
     }
-    frames
+    Some(frames)
 }
 
 /// Removes header protection and packet protection from the Initial packet at
@@ -194,6 +245,13 @@ impl InitialHeader {
     /// Every field is bounds-checked against the datagram rather than trusted,
     /// because all of it is attacker-chosen and none of it is authenticated yet.
     pub(super) fn parse(datagram: &[u8]) -> Option<Self> {
+        Self::parse_long(datagram, true)
+    }
+
+    /// Reads the long header at the start of `datagram`, with a Token Length
+    /// and Token after the connection IDs when `token` is set, which an
+    /// Initial has and a Handshake or 0-RTT packet does not (RFC 9000 §17.2).
+    fn parse_long(datagram: &[u8], token: bool) -> Option<Self> {
         let mut at = DCID_LENGTH_OFFSET;
 
         let dcid_length = usize::from(*datagram.get(at)?);
@@ -216,11 +274,13 @@ impl InitialHeader {
         }
 
         // The Token Length and Length fields are QUIC varints (RFC 9000 §16).
-        let (token_length, read) = peek_varint(datagram.get(at..)?)?;
-        at = at.checked_add(read)?;
-        at = at.checked_add(usize::try_from(token_length).ok()?)?;
-        if at > datagram.len() {
-            return None;
+        if token {
+            let (token_length, read) = peek_varint(datagram.get(at..)?)?;
+            at = at.checked_add(read)?;
+            at = at.checked_add(usize::try_from(token_length).ok()?)?;
+            if at > datagram.len() {
+                return None;
+            }
         }
 
         let (length, read) = peek_varint(datagram.get(at..)?)?;

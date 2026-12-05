@@ -147,6 +147,9 @@ pub enum Dropped {
     /// A packet of the flight carried frames that do not parse, or a frame no
     /// Initial packet may carry.
     Frames,
+    /// A datagram of the flight carried, behind its first packet, an Initial
+    /// packet with another Destination Connection ID.
+    Coalesced,
     /// An ECH extension that names neither key's config_id, that the key it
     /// names does not open, or that is not a well-formed outer extension.
     EchNotOpened,
@@ -492,14 +495,16 @@ impl Memory {
     /// Holds one opened first Initial and, if it completes its flight, judges
     /// the flight under [`Memory::policy`].
     ///
-    /// `fragments` are the CRYPTO frames of every Initial packet of the flight
-    /// in the datagram, the first one and those coalesced behind it, or `None`
+    /// `fragments` are the CRYPTO frames of every Initial packet the hold
+    /// reads in the datagram, the first one and those coalesced behind it, or
+    /// the reason to drop the datagram without reading them: [`Dropped::Frames`]
     /// when the frames of one of them do not parse or include a type no
-    /// Initial packet may carry. Every flight dropped on the way, this one or
-    /// another, is reported once through `report`.
+    /// Initial packet may carry, [`Dropped::Coalesced`] for an Initial of
+    /// another connection ID behind the first. Every flight dropped on the
+    /// way, this one or another, is reported once through `report`.
     ///
     /// The phases run in this order: expiry; the checks that need only the
-    /// datagram and the flight it joins (frames that do not parse, CRYPTO
+    /// datagram and the flight it joins (`fragments` refused, CRYPTO
     /// bytes past [`HOLD_HELLO_BYTES`], a flight past [`HOLD_FLIGHT_BYTES`]);
     /// a new flight, and room in the hold, both of which may evict the oldest
     /// flights; the write; the judgement. So a datagram dropped by one of
@@ -507,15 +512,16 @@ impl Memory {
     pub(super) fn take(
         &mut self,
         arrival: &Arrival<'_>,
-        fragments: Option<&[(u64, &[u8])]>,
+        fragments: Result<&[(u64, &[u8])], Dropped>,
         report: &mut dyn FnMut(SocketAddr, Dropped),
     ) -> Screened {
         let from = arrival.meta.addr;
         self.hold.expire(arrival.now, report);
         let found = self.hold.find(&arrival.dcid, from);
 
-        let Some(fragments) = fragments else {
-            return self.drop_found(found, from, Dropped::Frames, report);
+        let fragments = match fragments {
+            Ok(fragments) => fragments,
+            Err(why) => return self.drop_found(found, from, why, report),
         };
         let Some(end) = crypto_end(fragments) else {
             return self.drop_found(found, from, Dropped::TooLong, report);
@@ -713,7 +719,7 @@ mod tests {
         from: SocketAddr,
         dcid: u8,
         datagram: &[u8],
-        fragments: Option<&[(u64, &[u8])]>,
+        fragments: Result<&[(u64, &[u8])], Dropped>,
     ) -> (bool, Vec<(SocketAddr, Dropped)>) {
         let mut drops = Vec::new();
         let arrival = Arrival {
@@ -746,7 +752,7 @@ mod tests {
         let start: &[(u64, &[u8])] = &[(0, &[1, 0, 0, 10])];
         for index in 0..HOLD_FLIGHTS {
             let port = u16::try_from(index).expect("small");
-            let (kept, drops) = take_one(&mut memory, addr(port), 1, &datagram, Some(start));
+            let (kept, drops) = take_one(&mut memory, addr(port), 1, &datagram, Ok(start));
             assert!(kept && drops.is_empty(), "flight {index} is held");
         }
         assert_eq!(memory.hold.flights(), HOLD_FLIGHTS);
@@ -754,17 +760,28 @@ mod tests {
         let past: &[(u64, &[u8])] = &[(u64::try_from(HOLD_HELLO_BYTES).expect("small"), b"x")];
         let large = vec![0u8; HOLD_FLIGHT_BYTES + 1];
         for (what, datagram, fragments, why) in [
-            ("frames that do not parse", &datagram, None, Dropped::Frames),
+            (
+                "frames that do not parse",
+                &datagram,
+                Err(Dropped::Frames),
+                Dropped::Frames,
+            ),
+            (
+                "an Initial of another connection ID",
+                &datagram,
+                Err(Dropped::Coalesced),
+                Dropped::Coalesced,
+            ),
             (
                 "CRYPTO past the limit",
                 &datagram,
-                Some(past),
+                Ok(past),
                 Dropped::TooLong,
             ),
             (
                 "a datagram past the flight bound",
                 &large,
-                Some(start),
+                Ok(start),
                 Dropped::TooBig,
             ),
         ] {

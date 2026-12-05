@@ -134,14 +134,20 @@ impl Screening {
 
 /// The CRYPTO frames the hold reads from `datagram`, as offsets and owned
 /// bytes, or `None` when the gate would not hand it to the hold as an opened
-/// first Initial whose frames all parse.
+/// first Initial whose frames all parse, or the hold drops it for an Initial
+/// coalesced behind its first packet.
 ///
 /// For the `hold` fuzz target: it reads a released flight's ClientHello again
 /// from these, with a reassembly and a rule check of its own, to say whether
 /// the hold should have admitted it.
 #[doc(hidden)]
 pub fn held_fragments(datagram: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
-    let Classified::Opened { frames, more, .. } = classify(datagram, true) else {
+    let Classified::Opened {
+        frames,
+        more: Some(more),
+        ..
+    } = classify(datagram, true)
+    else {
         return None;
     };
     let fragments = flight_fragments(&frames, &more)?;

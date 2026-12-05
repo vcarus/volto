@@ -56,8 +56,8 @@ use rustls::crypto::aws_lc_rs::kx_group;
 use volto::gate::{
     Dropped, FirstFlight, HOLD_FLIGHT_BYTES, HOLD_FLIGHTS, HOLD_HELLO_BYTES, HOLD_LIFETIME,
     HOLD_TOTAL_BYTES, HoldInput, HoldStep, Names, Policy, REPLAY_ENTRIES, Refusal, Screened,
-    Screening, Verdict, first_flight, hold_input_key, hold_input_previous_key, judgement,
-    sealed_initial,
+    Screening, Verdict, first_flight, held_fragments, hold_input_key, hold_input_previous_key,
+    judgement, sealed_initial,
 };
 use volto::quicapi::{self, ConnectionId};
 use volto::tls::{EchKey, EchKeySet};
@@ -1866,6 +1866,205 @@ fn an_ech_flight_is_held_until_its_client_hello_is_whole_and_released_in_order()
         released_whole(&mut screening, from(1), datagrams, what);
         assert_eq!(screening.replay_entries(), 1, "{what}: its enc is recorded");
     }
+}
+
+// What the hold reads behind a datagram's first packet is what quinn-proto
+// 0.11.19 reads there. `Connection::handle_coalesced` decodes every packet
+// left in the datagram, with no connection ID check, and opens every Initial
+// among them under the connection's Initial keys; a packet it cannot open is
+// skipped and the next one read. Its CRYPTO bytes reach libssl like the first
+// packet's. So a ClientHello in such a packet that the hold did not read is
+// one libssl parses without the gate having judged it (D115 item 4).
+
+/// A first Initial of PING and PADDING, `length` bytes long, addressed to and
+/// keyed by [`CLIENT_CID`]: the packet a datagram opens with when it hides
+/// its ClientHello behind it.
+fn ping_initial(crypto: &dyn quicapi::crypto::ServerConfig, length: usize) -> Vec<u8> {
+    let shape = Shape {
+        packet_length: length,
+        ..Shape::default()
+    };
+    shaped_initial(crypto, &shape, &[0x01])
+}
+
+/// A version 1 long-header packet whose first byte is `first`, addressed to
+/// [`CLIENT_CID`] from the default Source Connection ID, with a Length field
+/// that covers `length` bytes of a payload nobody sealed. For a Handshake or
+/// a 0-RTT packet, which carry no token.
+fn unkeyed_long_packet(first: u8, length: usize) -> Vec<u8> {
+    let shape = Shape::default();
+    let mut packet = vec![first];
+    packet.extend_from_slice(&QUIC_V1.to_be_bytes());
+    packet.push(u8::try_from(shape.dcid.len()).expect("a legal connection id"));
+    packet.extend_from_slice(&shape.dcid);
+    packet.push(u8::try_from(shape.scid.len()).expect("a legal connection id"));
+    packet.extend_from_slice(&shape.scid);
+    packet.extend_from_slice(&varint(length));
+    packet.resize(packet.len() + length, 0x5a);
+    packet
+}
+
+/// An ECH first flight for [`CLIENT_CID`] that opens under `key`, in two
+/// datagrams numbered from 2, so that it follows a datagram whose packets
+/// were numbered 0 and 1 the way a client numbers its packets.
+fn ech_flight_after(crypto: &dyn quicapi::crypto::ServerConfig, key: &EchKey) -> Vec<Vec<u8>> {
+    let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
+    let run = hello.len().div_ceil(2);
+    hello
+        .chunks(run)
+        .enumerate()
+        .map(|(index, part)| {
+            let shape = Shape {
+                number: 2 + u8::try_from(index).expect("two"),
+                ..Shape::default()
+            };
+            shaped_initial(crypto, &shape, &crypto_frame_at(index * run, part))
+        })
+        .collect()
+}
+
+/// Feeds `datagrams` from one address under `require_ech` and returns what
+/// became of each, every drop, and what was released.
+fn screened_with_require_ech(
+    key: &Arc<EchKey>,
+    datagrams: &[Vec<u8>],
+) -> (Vec<Screened>, Vec<(SocketAddr, Dropped)>, Vec<Vec<u8>>) {
+    let mut screening = Screening::new(hold_policy(key, &["localhost"], true));
+    let (screened, drops) = feed(&mut screening, Duration::ZERO, from(1), datagrams);
+    let released = screening
+        .released()
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .collect();
+    (screened, drops, released)
+}
+
+/// An Initial coalesced behind a first flight's first packet with another
+/// Destination Connection ID, but sealed under the first packet's keys, drops
+/// its datagram and the flight that datagram began.
+///
+/// quinn-proto reads that packet under the connection's keys, so its
+/// ClientHello, which carries no ECH, would be the first one libssl parses,
+/// and the ECH flight that completes the hold later would only be released
+/// with it. RFC 9000 §12.2: "Senders MUST NOT coalesce QUIC packets with
+/// different connection IDs into a single UDP datagram." So no client sends
+/// this datagram, and dropping it costs nothing.
+#[test]
+fn an_initial_of_another_connection_id_coalesced_into_a_first_flight_drops_it() {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hidden = rustls_hello(&Offer::Plain, &small_groups(), UNLISTED);
+    let other = Shape {
+        dcid: vec![0x5d; 8],
+        keyed_by: Some(CLIENT_CID.to_vec()),
+        number: 1,
+        packet_length: 1000,
+        ..Shape::default()
+    };
+    let first = [
+        ping_initial(&*crypto, 300),
+        shaped_initial(&*crypto, &other, &crypto_frame_at(0, &hidden)),
+    ]
+    .concat();
+    let mut datagrams = vec![first.clone()];
+    datagrams.extend(ech_flight_after(&*crypto, &key));
+
+    let (screened, drops, released) = screened_with_require_ech(&key, &datagrams);
+    assert!(
+        !released.contains(&first),
+        "the datagram with a ClientHello the hold did not read is released to quinn"
+    );
+    assert_eq!(screened[0], Screened::Dropped, "{screened:?}");
+    assert_eq!(drops, vec![(from(1), Dropped::Coalesced)]);
+    assert_eq!(
+        released,
+        datagrams[1..],
+        "the ECH flight is released on its own"
+    );
+    assert_eq!(held_fragments(&first), None);
+}
+
+/// An Initial coalesced behind a Handshake or a 0-RTT packet, which itself is
+/// behind the first packet, is read by the hold.
+///
+/// quinn-proto skips a Handshake or 0-RTT packet it has no keys for by its
+/// Length field and reads the Initial after it, so the ClientHello there,
+/// which carries no ECH, is what the flight is judged by: under `require_ech`
+/// the datagram is dropped at once, and the ECH flight that would have
+/// completed the hold is released on its own.
+#[test]
+fn an_initial_coalesced_behind_a_handshake_or_0rtt_packet_is_read() {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hidden = rustls_hello(&Offer::Plain, &small_groups(), UNLISTED);
+    let behind = Shape {
+        number: 1,
+        packet_length: 800,
+        ..Shape::default()
+    };
+    for (what, kind) in [("a Handshake packet", 0xe0), ("a 0-RTT packet", 0xd0)] {
+        let first = [
+            ping_initial(&*crypto, 300),
+            unkeyed_long_packet(kind, 100),
+            shaped_initial(&*crypto, &behind, &crypto_frame_at(0, &hidden)),
+        ]
+        .concat();
+        let mut datagrams = vec![first.clone()];
+        datagrams.extend(ech_flight_after(&*crypto, &key));
+
+        let (screened, drops, released) = screened_with_require_ech(&key, &datagrams);
+        assert!(
+            !released.contains(&first),
+            "{what}: the datagram with a ClientHello the hold did not read is released to quinn"
+        );
+        assert_eq!(
+            held_fragments(&first),
+            Some(vec![(0, hidden.clone())]),
+            "{what}: the hold reads the Initial behind it"
+        );
+        assert_eq!(screened[0], Screened::Dropped, "{what}: {screened:?}");
+        assert_eq!(drops, vec![(from(1), Dropped::EchRequired)], "{what}");
+        assert_eq!(released, datagrams[1..], "{what}");
+    }
+}
+
+/// The hold stops reading a datagram where quinn-proto stops decoding it, so
+/// an Initial behind any of these is not read by either: a short header, a
+/// Retry and a Version Negotiation packet have no Length field and run to the
+/// end of the datagram, a long header of another version is a decode error,
+/// and so is an Initial whose Length runs past the datagram.
+#[test]
+fn the_hold_stops_reading_a_datagram_where_quinn_stops() {
+    let crypto = nameless_crypto();
+    let hidden = rustls_hello(&Offer::Plain, &small_groups(), UNLISTED);
+    let behind = Shape {
+        number: 1,
+        packet_length: 800,
+        ..Shape::default()
+    };
+    let initial_behind = shaped_initial(&*crypto, &behind, &crypto_frame_at(0, &hidden));
+    let mut version_2 = unkeyed_long_packet(0xe0, 100);
+    version_2[1..5].copy_from_slice(&2u32.to_be_bytes());
+    let mut version_negotiation = unkeyed_long_packet(0xc0, 100);
+    version_negotiation[1..5].copy_from_slice(&0u32.to_be_bytes());
+    let stops: [(&str, Vec<u8>); 4] = [
+        ("a short header", vec![0x40; 100]),
+        ("a Retry", unkeyed_long_packet(0xf0, 100)),
+        ("a long header of version 2", version_2),
+        ("a Version Negotiation packet", version_negotiation),
+    ];
+    for (what, stop) in stops {
+        let datagram = [ping_initial(&*crypto, 300), stop, initial_behind.clone()].concat();
+        assert_eq!(held_fragments(&datagram), Some(Vec::new()), "{what}");
+    }
+
+    let cut = initial_behind.len() - 1;
+    let datagram = [ping_initial(&*crypto, 402), initial_behind[..cut].to_vec()].concat();
+    assert_eq!(
+        held_fragments(&datagram),
+        Some(Vec::new()),
+        "an Initial whose Length runs past the datagram"
+    );
 }
 
 /// The flight after a Retry: the same ClientHello, so the same `enc`, from
