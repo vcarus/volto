@@ -393,14 +393,11 @@ async fn a_datagram_sent_before_its_request_reaches_the_target() {
         b"early",
         "the datagram sent before the request must reach the target"
     );
-    let remote = format!("remote={} ", client.local_addr());
     let held = log
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
-            &[
-                "delivering datagrams that arrived before their session",
-                &remote,
-            ],
+            client.local_addr(),
+            &["delivering datagrams that arrived before their session"],
         )
         .await;
     assert!(

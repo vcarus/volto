@@ -74,13 +74,10 @@ async fn blackhole_is_information(buffer: &SharedBuffer) {
     // `tunnel_lines_carry_the_remote_of_their_connection` writes the same line
     // into the same buffer, for a port of its own, while this test runs.
     let line = buffer
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
-            &[
-                " INFO ",
-                "every address of the target is a DNS blackhole",
-                &format!("remote={} ", client.local_addr()),
-            ],
+            client.local_addr(),
+            &[" INFO ", "every address of the target is a DNS blackhole"],
         )
         .await;
     assert_eq!(
@@ -213,10 +210,7 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
     let remote = client.local_addr().to_string();
 
     let established = buffer
-        .wait_for_line(
-            mark,
-            &["connection established", &format!("remote={remote} ")],
-        )
+        .wait_for_own_line(mark, &remote, &["connection established"])
         .await;
     assert_eq!(field_text(&established, "remote"), remote);
 
@@ -295,12 +289,12 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
     let response = respond_to(&mut client, connect_request(&tcp_target.to_string())).await;
     assert_eq!(response.status, Status::FORBIDDEN);
     let prohibited = buffer
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
+            &remote,
             &[
                 " INFO ",
                 "every address of the target is prohibited by policy",
-                &format!("remote={remote} "),
             ],
         )
         .await;
@@ -450,10 +444,7 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
 
     client.quic.close(quicapi::VarInt::from_u32(0), b"");
     let closed = buffer
-        .wait_for_line(
-            mark,
-            &[" INFO ", "connection closed", &format!("remote={remote} ")],
-        )
+        .wait_for_own_line(mark, &remote, &[" INFO ", "connection closed"])
         .await;
     assert_eq!(numeric_field(&closed, "failed_connects"), 1, "{closed}");
     assert_eq!(numeric_field(&closed, "failed_resolves"), 0, "{closed}");
@@ -487,27 +478,28 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     // listens on, and would be counted on that line as well as logged.
     let remote = field_text(&tcp, "remote");
     let closed = buffer
-        .wait_for_line(mark, &["connection closed", &format!("remote={remote} ")])
+        .wait_for_own_line(mark, remote, &["connection closed"])
         .await;
     assert_eq!(numeric_field(&closed, "failed_connects"), 0, "{closed}");
-    let needles = failed_connect_needles(remote, unsent);
-    let dialled = buffer.lines_since(mark, &needles.each_ref().map(String::as_str));
+    let needles = failed_connect_needles(unsent);
+    let dialled = buffer.own_lines_since(mark, remote, &needles.each_ref().map(String::as_str));
     assert!(
         dialled.is_empty(),
         "a 200 that was not sent must dial nothing: {dialled:?}"
     );
 }
 
-/// What finds the `failed to connect to target` line of a dial to `authority`
-/// from the connection whose client is at `remote`, at any level.
+/// What finds the `failed to connect to target` line of a dial to `authority`,
+/// at any level.
 ///
-/// Matched by the connection as well as by the address: the address is a port
-/// the system gave out and took back, and it can give the same port to another
-/// test of this binary, whose refused dial then names it too.
-fn failed_connect_needles(remote: &str, authority: SocketAddr) -> [String; 3] {
+/// Matched by the connection as well, with
+/// [`SharedBuffer::wait_for_own_line`] or [`SharedBuffer::own_lines_since`]:
+/// the address is a port the system gave out and took back, and it can give
+/// the same port to another test of this binary, whose refused dial then
+/// names it too.
+fn failed_connect_needles(authority: SocketAddr) -> [String; 2] {
     [
         "failed to connect to target".to_owned(),
-        format!("remote={remote} "),
         format!("authority=\"{authority}\""),
     ]
 }
@@ -520,9 +512,9 @@ async fn failed_connect(
     remote: &str,
     authority: SocketAddr,
 ) -> String {
-    let [message, remote, authority] = failed_connect_needles(remote, authority);
+    let [message, authority] = failed_connect_needles(authority);
     buffer
-        .wait_for_line(mark, &[" DEBUG ", &message, &remote, &authority])
+        .wait_for_own_line(mark, remote, &[" DEBUG ", &message, &authority])
         .await
 }
 
@@ -544,13 +536,10 @@ async fn tcp_closed(buffer: &SharedBuffer, mark: usize, target: SocketAddr) -> S
 /// connection, logged after `mark`.
 async fn udp_closed(buffer: &SharedBuffer, mark: usize, client: &H3Client) -> String {
     buffer
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
-            &[
-                " DEBUG ",
-                "udp session closed",
-                &format!("remote={} ", client.local_addr()),
-            ],
+            client.local_addr(),
+            &[" DEBUG ", "udp session closed"],
         )
         .await
 }
@@ -779,10 +768,7 @@ async fn a_request_for_no_tunnel_is_not_counted_on_the_closing_line() {
 
     client.quic.close(quicapi::VarInt::from_u32(0), b"");
     let closed = buffer
-        .wait_for_line(
-            mark,
-            &[" INFO ", "connection closed", &format!("remote={remote} ")],
-        )
+        .wait_for_own_line(mark, &remote, &[" INFO ", "connection closed"])
         .await;
     assert_eq!(numeric_field(&closed, "tunnels"), 0, "{closed}");
 }
@@ -806,13 +792,10 @@ async fn the_tunnel_limit_warning_carries_the_remote() {
     assert_eq!(refused.status, Status::SERVICE_UNAVAILABLE);
 
     buffer
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
-            &[
-                " WARN ",
-                "connection is at its tunnel limit",
-                &format!("remote={remote} "),
-            ],
+            &remote,
+            &[" WARN ", "connection is at its tunnel limit"],
         )
         .await;
 }

@@ -285,13 +285,10 @@ async fn a_peer_close_reason_never_reaches_the_journal(buffer: &SharedBuffer) {
     // ends with the server closing its connection with an error, and that
     // connection writes the same line, possibly after this scenario's mark.
     let line = buffer
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
-            &[
-                " WARN ",
-                "connection closed with error",
-                &format!("remote={} ", client.local_addr()),
-            ],
+            client.local_addr(),
+            &[" WARN ", "connection closed with error"],
         )
         .await;
     assert!(

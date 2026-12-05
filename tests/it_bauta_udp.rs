@@ -305,8 +305,11 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> 
             answers.push(buf[..length].to_vec());
         }
     }
-    let remote = format!("remote={}", prober.local_addr().expect("an address"));
-    let refused = log.lines_since(mark, &["refusing a masked first Initial", &remote]);
+    let refused = log.own_lines_since(
+        mark,
+        prober.local_addr().expect("an address"),
+        &["refusing a masked first Initial"],
+    );
     assert_eq!(refused.len(), flight.len(), "{refused:?}");
     assert!(
         refused
@@ -367,8 +370,7 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
         .expect("not stopped yet")
         .send(())
         .expect("the client runs");
-    let remote = format!("remote={}", forwarder.server_side);
-    log.wait_for_line(mark, &["connection closed", &remote])
+    log.wait_for_own_line(mark, forwarder.server_side, &["connection closed"])
         .await;
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     while server.open_connections() != 1 {
@@ -436,8 +438,11 @@ async fn a_handshake_completes_when_a_first_datagram_is_lost() {
         let bauta = masked_bauta_via(&server, &forwarder).await;
         let mut tunnel = tcp_connect(&bauta, target).await;
         echo_through(&mut tunnel, b"after a loss").await;
-        let remote = format!("remote={}", forwarder.server_side);
-        let refused = log.lines_since(mark, &["refusing a masked first Initial", &remote]);
+        let refused = log.own_lines_since(
+            mark,
+            forwarder.server_side,
+            &["refusing a masked first Initial"],
+        );
         assert!(refused.is_empty(), "{loss:?}: {refused:?}");
     }
 }
@@ -487,10 +492,13 @@ async fn a_full_server_asks_a_plain_newcomer_for_a_retry_and_not_a_masked_bauta(
     let bauta = masked_bauta_via(&server, &masked).await;
     let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
     echo_through(&mut tunnel, b"in the plain newcomer's slot").await;
-    let remote = format!("remote={}", masked.server_side);
-    let asked = log.lines_since(mark, &["asking an unvalidated address", &remote]);
+    let asked = log.own_lines_since(mark, masked.server_side, &["asking an unvalidated address"]);
     assert!(asked.is_empty(), "{asked:?}");
-    let evicted = log.lines_since(mark, &["evicting the oldest connection", &remote]);
+    let evicted = log.own_lines_since(
+        mark,
+        masked.server_side,
+        &["evicting the oldest connection"],
+    );
     assert_eq!(evicted.len(), 1, "{evicted:?}");
     let (_, answer) = masked
         .recorded()
@@ -748,11 +756,11 @@ async fn the_association_ends_with_its_tcp_connection() {
 
     drop(control);
     for (remote, stream_id) in sessions {
-        log.wait_for_line(
+        log.wait_for_own_line(
             mark,
+            &remote,
             &[
                 "udp session closed",
-                &format!("remote={remote} "),
                 &format!(" stream_id={stream_id} "),
                 "ended=finished",
             ],
