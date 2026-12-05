@@ -94,15 +94,15 @@ impl Writer {
     /// buffer the payload was read into: no second `Bytes`, no scratch block
     /// for the header, and no copy.
     ///
-    /// Not cancel-safe, unlike [`Reader::recv_data`](super::Reader::recv_data). A peer that grants no
-    /// flow-control credit can block this indefinitely, so both tunnels abandon
-    /// it on a timeout in the states where nothing else ends the wait. A caller
-    /// that does may not finish the stream afterwards. quinn may take a prefix
-    /// of the frame and wait on the rest, so an abandoned call can leave a
-    /// truncated DATA frame, and RFC 9114 §7.1 says what that costs: "When a
-    /// stream terminates cleanly, if the last frame on the stream was
-    /// truncated, this MUST be treated as a connection error of type
-    /// H3_FRAME_ERROR. Streams that terminate abruptly may be reset at any
+    /// Not cancel-safe, unlike [`Reader::recv_data`](super::Reader::recv_data).
+    /// A peer that grants no flow-control credit can block this indefinitely,
+    /// so both tunnels abandon it on a timeout in the states where nothing else
+    /// ends the wait. A caller that does may not finish the stream afterwards.
+    /// quinn may take a prefix of the frame and wait on the rest, so an
+    /// abandoned call can leave a truncated DATA frame, and RFC 9114 §7.1 says
+    /// what that costs: "When a stream terminates cleanly, if the last frame on
+    /// the stream was truncated, this MUST be treated as a connection error of
+    /// type H3_FRAME_ERROR. Streams that terminate abruptly may be reset at any
     /// point in a frame." So a reset behind an abandoned send is what makes the
     /// truncation legal, and a FIN in its place is the connection error that
     /// sentence names.
@@ -155,7 +155,8 @@ impl Writer {
 
     /// Ends the sending side cleanly (a QUIC stream FIN), without awaiting.
     ///
-    /// Synchronous for the reason [`Stream::finish`](super::Stream::finish) gives.
+    /// Synchronous for the reason [`Stream::finish`](super::Stream::finish)
+    /// gives.
     pub fn finish(&mut self) -> Result<(), StreamError> {
         self.send.finish()?;
         Ok(())
@@ -164,13 +165,14 @@ impl Writer {
     /// Resolves when the peer stops this stream, or the connection under it
     /// ends.
     ///
-    /// The counterpart of [`Reader::reset_by_peer`](super::Reader::reset_by_peer) on the sending half.
-    /// [`Self::send_data_in_place`] already reports a `STOP_SENDING` as the error a
-    /// write fails with, but only to a caller that is writing. A CONNECT tunnel
-    /// spends much of its life not writing: with the client's half of the
-    /// tunnel finished and a target that has yet to send anything, the pump
-    /// waits in a read of the *target*, and nothing there watches the request
-    /// stream. Such a read can select on this.
+    /// The counterpart of
+    /// [`Reader::reset_by_peer`](super::Reader::reset_by_peer) on the sending
+    /// half. [`Self::send_data_in_place`] already reports a `STOP_SENDING` as
+    /// the error a write fails with, but only to a caller that is writing. A
+    /// CONNECT tunnel spends much of its life not writing: with the client's
+    /// half of the tunnel finished and a target that has yet to send anything,
+    /// the pump waits in a read of the *target*, and nothing there watches the
+    /// request stream. Such a read can select on this.
     ///
     /// # Why this one may be held across writes
     ///
@@ -182,13 +184,14 @@ impl Writer {
     /// is kept registers once and is a bare `Notified` poll afterwards.
     ///
     /// This is safe where `quinn::RecvStream::received_reset` is not (see
-    /// [`Reader::reset_by_peer`](super::Reader::reset_by_peer)): quinn keeps a `Notify` per stream rather
-    /// than a single-slot waker, and removes it only when the peer stops the
-    /// stream, a finished stream's data is all acknowledged, or the connection
-    /// ends. So a stream this endpoint resets keeps its entry, a map slot and
-    /// an `Arc<Notify>`, until the connection closes, and the map grows by one
-    /// for each such stream; that is quinn's bookkeeping and cannot be avoided
-    /// without giving up the `STOP_SENDING` watch.
+    /// [`Reader::reset_by_peer`](super::Reader::reset_by_peer)): quinn keeps a
+    /// `Notify` per stream rather than a single-slot waker, and removes it only
+    /// when the peer stops the stream, a finished stream's data is all
+    /// acknowledged, or the connection ends. So a stream this endpoint resets
+    /// keeps its entry, a map slot and an `Arc<Notify>`, until the connection
+    /// closes, and the map grows by one for each such stream; that is quinn's
+    /// bookkeeping and cannot be avoided without giving up the `STOP_SENDING`
+    /// watch.
     ///
     /// Cancel-safe, so a `select!` may poll it and set it aside repeatedly.
     ///

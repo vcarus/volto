@@ -27,8 +27,8 @@ impl Reader {
     ///
     /// Puts `frames` under RFC 9114 §4.4's rules first
     /// ([`FrameReader::connect_completed`]), so every tunnel's reader applies
-    /// them whoever builds it: [`Stream::split`](super::Stream::split) on the server, and the client
-    /// half once a 2xx has answered its CONNECT.
+    /// them whoever builds it: [`Stream::split`](super::Stream::split) on the
+    /// server, and the client half once a 2xx has answered its CONNECT.
     pub(in crate::h3) fn for_tunnel(handle: Handle, mut frames: FrameReader) -> Self {
         frames.connect_completed();
         Self {
