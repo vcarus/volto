@@ -720,10 +720,14 @@ async fn the_drain_lines_carry_the_remote() {
 /// A connection still open when the grace period ends is closed by the
 /// server, and its closing line says so: one line, at INFO, with a reason of
 /// its own rather than an error or a drain.
+///
+/// The grace is 2 s, which no other test in this binary uses. The line that
+/// says the grace expired names no server, and the log buffer is shared by
+/// every test here, so `grace_secs=2` is what makes that line this server's.
 #[tokio::test]
 async fn a_connection_cut_when_the_grace_ends_is_logged_once_as_cut() {
     let buffer = common::SharedBuffer::shared(FILTER);
-    let mut server = TestServer::start_with(&format!("shutdown_grace = 1\n{ALLOW_PRIVATE}")).await;
+    let mut server = TestServer::start_with(&format!("shutdown_grace = 2\n{ALLOW_PRIVATE}")).await;
     let target = spawn_echo_target().await;
     let mut client = H3Client::connect(&server).await;
     let remote = client.local_addr().to_string();
@@ -747,10 +751,16 @@ async fn a_connection_cut_when_the_grace_ends_is_logged_once_as_cut() {
     );
     let logged = buffer.since(mark);
     let expired = logged
-        .find("grace period expired")
-        .unwrap_or_else(|| panic!("the grace must have expired; log was:\n{logged}"));
+        .lines()
+        .position(|each| {
+            each.contains("grace period expired") && common::field_text(each, "grace_secs") == "2"
+        })
+        .unwrap_or_else(|| panic!("this server's grace must have expired; log was:\n{logged}"));
     assert!(
-        logged.find(line.as_str()).is_some_and(|at| expired < at),
+        logged
+            .lines()
+            .position(|each| each == line)
+            .is_some_and(|at| expired < at),
         "the cut follows the end of the grace; log was:\n{logged}"
     );
 }
