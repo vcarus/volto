@@ -101,9 +101,22 @@ pub fn build_response(section: Vec<Field>) -> Result<(Status, Fields), Violation
     //# response is malformed (see Section 4.1.2).
     let status = status.ok_or_else(|| malformed("a response without :status"))?;
 
-    // Three digits with a non-zero first one, which is what `Status::parse`
-    // accepts. Any other value is one of §4.1.2's "invalid values for
-    // pseudo-header fields".
+    // Three digits with a non-zero first one, 100 to 999, which is what
+    // `Status::parse` accepts. Any other value is one of §4.1.2's "invalid
+    // values for pseudo-header fields". 600 to 999 are accepted although
+    // RFC 9110 §15 calls them invalid, because the same section says how a
+    // client reads them:
+    //
+    //= https://www.rfc-editor.org/rfc/rfc9110#section-15
+    //# Values outside the range 100..599 are invalid.  Implementations often
+    //# use three-digit integer values outside of that range (i.e., 600..999)
+    //# for internal communication of non-HTTP status (e.g., library errors).
+    //# A client that receives a response with an invalid status code SHOULD
+    //# process the response as if it had a 5xx (Server Error) status code.
+    //
+    // The client half does that. Such a status is not 1xx, so it is a final
+    // response, and it is not 2xx, so it opens no tunnel and the request
+    // ends, as it does after a 5xx.
     let status = Status::parse(&status).ok_or_else(|| malformed("an invalid :status"))?;
 
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.5

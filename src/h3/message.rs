@@ -55,8 +55,11 @@ impl Status {
 
     /// Reads a `:status` value.
     ///
-    /// `None` for anything that is not three digits with a non-zero first one,
-    /// which is the shape of every code RFC 9110 §15 defines.
+    /// `None` for anything that is not three digits with a non-zero first one.
+    /// So it takes 100 to 999. RFC 9110 §15 calls a value outside 100 to 599
+    /// invalid, and this still takes 600 to 999: that section asks a client to
+    /// treat such a response as a 5xx, which needs the status to be read.
+    /// [`super::response::build_response`] quotes the sentence.
     ///
     /// A server reads no responses, so this exists for the client half
     /// ([`super::response`]) and the suite's client. A status is a status at

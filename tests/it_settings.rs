@@ -278,10 +278,9 @@ fn parse_settings(payload: &[u8]) -> HashMap<u64, u64> {
 /// A CONNECT-UDP session opened before the peer's SETTINGS were processed must
 /// still move onto QUIC datagrams once they arrive.
 ///
-/// The regression is the one `volto::h3::connection`'s module documentation
-/// describes: a datagram flag each session sampled rather than shared, which
-/// left a session opened before the peer's SETTINGS on the capsule fallback for
-/// the life of the connection.
+/// The regression this guards against is a datagram flag each session
+/// sampled rather than shared, which left a session opened before the peer's
+/// SETTINGS on the capsule fallback for the life of the connection.
 ///
 /// The shared test client cannot produce that ordering: it sends SETTINGS as
 /// part of connection setup, before any request can be made. So the client here

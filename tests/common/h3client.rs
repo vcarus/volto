@@ -838,10 +838,9 @@ impl ClientStream {
 
     /// Abruptly resets the sending side with an error code.
     ///
-    /// The receiving side is left alone, which is what
-    /// `h3::client::RequestStream::stop_stream` did: dropping the stream is
-    /// what sends `STOP_SENDING`, and the tests that reset a tunnel drop it
-    /// immediately afterwards.
+    /// The receiving side is left alone: dropping the stream is what sends
+    /// `STOP_SENDING`, and the tests that reset a tunnel drop it immediately
+    /// afterwards.
     pub fn stop_stream(&mut self, code: Code) {
         // Fails only if the stream is already finished or reset, which needs no
         // reporting: either way nothing more will be sent on it.

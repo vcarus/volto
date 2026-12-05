@@ -58,9 +58,12 @@ pub(super) struct Router {
     ///
     /// RFC 9298 §5 and RFC 9297 §2.1 ask for silent drops, so this counter is
     /// the only trace they leave in production. It is read once, by the
-    /// closing line in [`crate::quic`], which is written after this struct is
-    /// gone. So the `Arc` is passed in by [`Connection::handshake`]'s caller,
-    /// as that line's `tunnels` counter is.
+    /// closing line in [`crate::quic`], which is written right after the
+    /// `Connection` is dropped. This struct may still be alive then: a
+    /// [`DatagramReceiver`] holds it, and a request task that was aborted may
+    /// not have dropped its receiver yet. So the `Arc` is passed in by
+    /// [`Connection::handshake`]'s caller, as that line's `tunnels` counter
+    /// is, and the line reads the count without this struct.
     ///
     /// [`Connection::handshake`]: super::connection::Connection::handshake
     dropped_datagrams: Arc<AtomicU64>,
