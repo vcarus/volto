@@ -267,6 +267,63 @@ fn a_configuration_file_readable_by_others_is_warned_about() {
     }
 }
 
+/// The warning about a file every local user can read names the secrets the
+/// file holds, and a file that holds none draws no such warning.
+#[cfg(unix)]
+#[test]
+fn the_readable_file_warning_names_the_secrets_the_file_holds() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // The base64 of 32 zero bytes, a well-formed `obfuscation_key`.
+    let key_line = format!("obfuscation_key = \"{}=\"\n", "A".repeat(43));
+    let users = "[auth]\nusers = [{ username = \"u\", password = \"a long secret\" }]\n";
+    let Minted { dir, cert, key } = &minted_certificate(&["proxy.example"]);
+    for (name, server_extra, auth, secrets) in [
+        (
+            "users",
+            "",
+            users,
+            Some("the [auth] passwords in clear text"),
+        ),
+        (
+            "both",
+            key_line.as_str(),
+            users,
+            Some("the [auth] passwords and server.obfuscation_key in clear text"),
+        ),
+        (
+            "key",
+            key_line.as_str(),
+            "",
+            Some("it holds server.obfuscation_key in clear text"),
+        ),
+        ("neither", "", "", None),
+    ] {
+        let path = dir.join(format!("config-{name}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten = \"127.0.0.1:4433\"\ncert = {:?}\nkey = {:?}\n{server_extra}{auth}",
+                cert.display().to_string(),
+                key.display().to_string(),
+            ),
+        )
+        .expect("write the configuration");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("set the mode");
+
+        let warnings = Config::load(&path).expect("the file loads").warnings();
+        let about_mode: Vec<_> = warnings.iter().filter(|w| w.contains("chmod")).collect();
+        match secrets {
+            Some(secrets) => {
+                assert_eq!(about_mode.len(), 1, "{name}: {warnings:?}");
+                assert!(about_mode[0].contains(secrets), "{name}: {}", about_mode[0]);
+            }
+            None => assert!(about_mode.is_empty(), "{name}: {warnings:?}"),
+        }
+    }
+}
+
 /// The gate's one failure mode is silence, so the misconfiguration that
 /// causes it -- a name the certificate cannot vouch for -- is the one
 /// warning that has to be there.

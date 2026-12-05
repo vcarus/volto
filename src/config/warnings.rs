@@ -79,12 +79,23 @@ impl Config {
             ));
         }
 
-        // The file holds every password in clear text. Group-readable (0640) is
-        // the installed state, where the service reads it through its group; a
-        // file readable by others is usually a copy made under a permissive
-        // umask. `file_mode` is set by `load`, on Unix only.
+        // The file holds every password and the obfuscation key in clear text.
+        // Group-readable (0640) is the installed state, where the service reads
+        // it through its group; a file readable by others is usually a copy made
+        // under a permissive umask. A file with neither secret draws no warning.
+        // `file_mode` is set by `load`, on Unix only.
+        let secrets = match (
+            !self.auth.users.is_empty(),
+            self.server.obfuscation_key.is_some(),
+        ) {
+            (true, false) => Some("the [auth] passwords"),
+            (true, true) => Some("the [auth] passwords and server.obfuscation_key"),
+            (false, true) => Some("server.obfuscation_key"),
+            (false, false) => None,
+        };
         if let Some((path, mode)) = &self.file_mode
-            && let Some(warning) = readable_by_others(path, *mode, "the [auth] passwords")
+            && let Some(secrets) = secrets
+            && let Some(warning) = readable_by_others(path, *mode, secrets)
         {
             warnings.push(warning);
         }
