@@ -20,7 +20,7 @@ use volto::quic::{Server, Stopped};
 use volto::subscriber::{chosen_filter, init_tracing};
 use volto::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
 
-use crate::diagnostics::{report_config_check, report_diagnostics};
+use crate::diagnostics::{report_config_check, report_diagnostics, to_stderr, to_stdout};
 use crate::signals::watch_for_signals;
 #[cfg(unix)]
 use crate::signals::{Signals, watch_for_reload};
@@ -127,7 +127,12 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let journal = logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref());
-            eprint!("{}", failure_report(&error, journal));
+            // Not `eprint!`, which panics when stderr cannot be written and
+            // would turn this exit status into 101.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                failure_report(&error, journal).as_bytes(),
+            );
             ExitCode::FAILURE
         }
     }
@@ -250,15 +255,18 @@ fn run_command(command: &Command) -> Result<()> {
                 .unwrap_or(0);
             let key = volto::tls::EchKey::generate(public_name, config_id, max_name_length)?;
             volto::tls::write_new_key_file(out, &key)?;
-            eprintln!(
-                "wrote {}: config_id {config_id}, public name {public_name}",
-                out.display()
-            );
-            println!("{}", key.config_list_base64());
+            to_stderr(|err| {
+                writeln!(
+                    err,
+                    "wrote {}: config_id {config_id}, public name {public_name}",
+                    out.display()
+                )
+            });
+            to_stdout(|stdout| writeln!(stdout, "{}", key.config_list_base64()));
         }
         Command::EchConfig { file } => {
             let key = volto::tls::EchKey::load(file)?;
-            println!("{}", key.config_list_base64());
+            to_stdout(|stdout| writeln!(stdout, "{}", key.config_list_base64()));
         }
     }
     Ok(())

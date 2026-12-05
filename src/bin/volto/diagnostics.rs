@@ -1,9 +1,27 @@
 //! What `--check-config` and `--diagnostics` print, before any runtime or
 //! subscriber exists.
 
+use std::io::{self, Write};
 use std::path::Path;
 
 use volto::config::Config;
+
+/// Runs `write` on a locked stdout and drops the error it returns.
+///
+/// A report's reader can go before the report is written, as
+/// `volto --diagnostics | head -n 3` does. A Rust binary ignores `SIGPIPE`, so
+/// the next write fails with a broken pipe, and `println!` panics on that:
+/// status 101 and a panic message where the command promises its own status.
+/// Here the first failed write ends the report, and the command keeps the
+/// status it has without the output, since nobody reads the rest.
+pub(super) fn to_stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
+    let _ = write(&mut io::stdout().lock());
+}
+
+/// [`to_stdout`] for stderr, which can be closed the same way.
+pub(super) fn to_stderr(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
+    let _ = write(&mut io::stderr().lock());
+}
 
 /// Says that the file loaded, and repeats what starting on it would warn about.
 ///
@@ -33,18 +51,27 @@ use volto::config::Config;
 /// configuration that fails to start, so making them fatal here would refuse to
 /// deploy a host that runs perfectly well.
 pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored: Option<&str>) {
-    for warning in config.warnings() {
-        eprintln!("warning: {warning}");
-    }
-    if let Some(reason) = rust_log_ignored {
-        eprintln!("warning: RUST_LOG would be ignored at startup and log.level used: {reason}");
-    }
+    to_stderr(|err| {
+        for warning in config.warnings() {
+            writeln!(err, "warning: {warning}")?;
+        }
+        if let Some(reason) = rust_log_ignored {
+            writeln!(
+                err,
+                "warning: RUST_LOG would be ignored at startup and log.level used: {reason}"
+            )?;
+        }
+        Ok(())
+    });
 
-    println!(
-        "{}: loads and validates on volto {}",
-        path.display(),
-        env!("CARGO_PKG_VERSION")
-    );
+    to_stdout(|out| {
+        writeln!(
+            out,
+            "{}: loads and validates on volto {}",
+            path.display(),
+            env!("CARGO_PKG_VERSION")
+        )
+    });
 }
 
 /// Prints the support bundle `--diagnostics` promises.
@@ -65,51 +92,57 @@ pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored
 /// Passwords are redacted because `Config` is printed through its `Debug`, and
 /// `impl Debug for config::User` renders the password as `<redacted>`.
 pub(super) fn report_diagnostics(path: &Path, config: &Config) {
-    println!("volto {} diagnostics", env!("CARGO_PKG_VERSION"));
-    println!();
-    println!("[configuration]");
-    println!("path = {}", path.display());
-    println!();
-    println!("[server]\n{:#?}", config.server);
-    println!();
-    println!("[auth]\n{:#?}", config.auth);
-    println!();
+    to_stdout(|out| write_diagnostics(out, path, config));
+}
+
+/// The text of [`report_diagnostics`], ended by the first failed write.
+fn write_diagnostics(out: &mut dyn Write, path: &Path, config: &Config) -> io::Result<()> {
+    writeln!(out, "volto {} diagnostics", env!("CARGO_PKG_VERSION"))?;
+    writeln!(out)?;
+    writeln!(out, "[configuration]")?;
+    writeln!(out, "path = {}", path.display())?;
+    writeln!(out)?;
+    writeln!(out, "[server]\n{:#?}", config.server)?;
+    writeln!(out)?;
+    writeln!(out, "[auth]\n{:#?}", config.auth)?;
+    writeln!(out)?;
     // After serde's defaults, so these are the values the server would run on
     // and not the subset the file happens to name.
-    println!("[limits]\n{:#?}", config.limits);
-    println!();
-    println!("[security]\n{:#?}", config.security);
-    println!();
-    println!("[log]\n{:#?}", config.log);
-    println!();
+    writeln!(out, "[limits]\n{:#?}", config.limits)?;
+    writeln!(out)?;
+    writeln!(out, "[security]\n{:#?}", config.security)?;
+    writeln!(out)?;
+    writeln!(out, "[log]\n{:#?}", config.log)?;
+    writeln!(out)?;
 
-    println!("[warnings]");
+    writeln!(out, "[warnings]")?;
     let warnings = config.warnings();
     if warnings.is_empty() {
-        println!("none");
+        writeln!(out, "none")?;
     }
     for warning in &warnings {
-        println!("{warning}");
+        writeln!(out, "{warning}")?;
     }
-    println!();
+    writeln!(out)?;
 
-    println!("[file descriptors]");
+    writeln!(out, "[file descriptors]")?;
     let (soft, hard) = volto::net::fd_limits();
-    println!("RLIMIT_NOFILE soft = {}", or_unlimited(soft));
-    println!("RLIMIT_NOFILE hard = {}", or_unlimited(hard));
-    println!(
+    writeln!(out, "RLIMIT_NOFILE soft = {}", or_unlimited(soft))?;
+    writeln!(out, "RLIMIT_NOFILE hard = {}", or_unlimited(hard))?;
+    writeln!(
+        out,
         "these two are this process's own limits, not the service's \
          (the service's are in /proc/<MainPID>/limits)"
-    );
-    print_service_fd_limits();
-    println!();
+    )?;
+    write_service_fd_limits(out)?;
+    writeln!(out)?;
 
-    println!("[udp socket buffers]");
-    print_udp_buffer_sysctls();
-    println!();
+    writeln!(out, "[udp socket buffers]")?;
+    write_udp_buffer_sysctls(out)?;
+    writeln!(out)?;
 
-    println!("[operating system]");
-    println!("{}", uname());
+    writeln!(out, "[operating system]")?;
+    writeln!(out, "{}", uname())
 }
 
 /// A `getrlimit` value, where absent means `RLIM_INFINITY`.
@@ -125,20 +158,24 @@ fn or_unlimited(limit: Option<u64>) -> String {
 /// `kern.ipc.maxsockbuf` and the two are not comparable enough to print side by
 /// side.
 #[cfg(target_os = "linux")]
-fn print_udp_buffer_sysctls() {
+fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
     for key in ["rmem_default", "rmem_max", "wmem_default", "wmem_max"] {
         let path = format!("/proc/sys/net/core/{key}");
         match std::fs::read_to_string(&path) {
-            Ok(value) => println!("net.core.{key} = {}", value.trim()),
-            Err(error) => println!("net.core.{key} = unreadable ({error})"),
+            Ok(value) => writeln!(out, "net.core.{key} = {}", value.trim())?,
+            Err(error) => writeln!(out, "net.core.{key} = unreadable ({error})")?,
         }
     }
+    Ok(())
 }
 
 /// The same section where `/proc/sys/net/core` does not exist.
 #[cfg(not(target_os = "linux"))]
-fn print_udp_buffer_sysctls() {
-    println!("not available on this platform (net.core.* is Linux only)");
+fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "not available on this platform (net.core.* is Linux only)"
+    )
 }
 
 /// The descriptor limits of the running volto service, if one is running.
@@ -156,14 +193,16 @@ fn print_udp_buffer_sysctls() {
 /// pid.
 ///
 /// Nothing here can fail the run: every read that fails is reported as a line
-/// of its own.
+/// of its own. The error returned is a failed write to `out`.
 #[cfg(target_os = "linux")]
-fn print_service_fd_limits() {
+fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
     let entries = match std::fs::read_dir("/proc") {
         Ok(entries) => entries,
         Err(error) => {
-            println!("the service's limits could not be looked up (/proc: {error})");
-            return;
+            return writeln!(
+                out,
+                "the service's limits could not be looked up (/proc: {error})"
+            );
         }
     };
 
@@ -202,8 +241,7 @@ fn print_service_fd_limits() {
     pids.sort_unstable();
 
     if pids.is_empty() {
-        println!("no running volto process was found under /proc");
-        return;
+        return writeln!(out, "no running volto process was found under /proc");
     }
 
     for pid in pids {
@@ -211,26 +249,35 @@ fn print_service_fd_limits() {
         match std::fs::read_to_string(&path) {
             Ok(limits) => match volto::net::max_open_files(&limits) {
                 Some((soft, hard)) => {
-                    println!(
+                    writeln!(
+                        out,
                         "service pid {pid} Max open files soft = {}",
                         or_unlimited(soft)
-                    );
-                    println!(
+                    )?;
+                    writeln!(
+                        out,
                         "service pid {pid} Max open files hard = {}",
                         or_unlimited(hard)
-                    );
+                    )?;
                 }
-                None => println!("service pid {pid} has no readable Max open files row in {path}"),
+                None => writeln!(
+                    out,
+                    "service pid {pid} has no readable Max open files row in {path}"
+                )?,
             },
-            Err(error) => println!("service pid {pid} limits unreadable ({path}: {error})"),
+            Err(error) => writeln!(out, "service pid {pid} limits unreadable ({path}: {error})")?,
         }
     }
+    Ok(())
 }
 
 /// The same lines where there is no `/proc` to walk.
 #[cfg(not(target_os = "linux"))]
-fn print_service_fd_limits() {
-    println!("the service's own limits are not available on this platform (/proc is Linux only)");
+fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "the service's own limits are not available on this platform (/proc is Linux only)"
+    )
 }
 
 /// The kernel's name, release and machine, the three words `uname -srm`

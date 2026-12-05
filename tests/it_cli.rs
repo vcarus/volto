@@ -760,6 +760,134 @@ fn the_support_bundle_reads_the_kernel_without_a_uname_program() {
     assert_eq!(line, String::from_utf8_lossy(&uname.stdout).trim());
 }
 
+/// A support bundle whose reader stops after the first line, as
+/// `volto --diagnostics | head -n 1` does, ends without a panic.
+///
+/// Whether the bundle is still being written when the reader goes depends on
+/// timing, so this case can pass on a binary that panics. The test after it
+/// closes the pipe before the first write, which does not depend on timing.
+#[test]
+fn a_bundle_whose_reader_stops_early_ends_without_a_panic() {
+    use std::io::{BufRead as _, BufReader};
+
+    let dir = config_dir("diagnostics-head");
+    let path = write_config(&dir, "127.0.0.1:4433", "");
+    let mut child = Command::new(real_binary())
+        .env_remove("JOURNAL_STREAM")
+        .env_remove("RUST_LOG")
+        .args(["--diagnostics", "--config", path.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the volto binary must be runnable");
+    let mut first = String::new();
+    BufReader::new(child.stdout.take().expect("stdout is piped"))
+        .read_line(&mut first)
+        .expect("the first line must be readable");
+    assert!(first.contains("diagnostics"), "{first:?}");
+
+    let output = child
+        .wait_with_output()
+        .expect("the child must be waitable");
+    assert_ne!(output.status.code(), Some(101), "{}", stderr_of(&output));
+    assert!(
+        !stderr_of(&output).contains("panicked"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+/// Runs the binary with one of its output streams a pipe whose reading end is
+/// already closed, so every write to it fails with a broken pipe, and the
+/// other stream captured.
+fn run_with_a_closed(stream: &str, args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut command = Command::new(real_binary());
+    command
+        .env_remove("JOURNAL_STREAM")
+        .env_remove("RUST_LOG")
+        .args(args);
+    match stream {
+        "stdout" => command.stdout(writer).stderr(Stdio::piped()),
+        "stderr" => command.stdout(Stdio::piped()).stderr(writer),
+        _ => unreachable!("{stream}"),
+    };
+    command
+        .spawn()
+        .expect("the volto binary must be runnable")
+        .wait_with_output()
+        .expect("the child must be waitable")
+}
+
+/// A reporting command whose reader has gone stops with its normal status and
+/// without a panic, and a failed start exits 1 whatever stderr is.
+///
+/// `println!` and `eprint!` panic when the write fails, and a Rust binary
+/// ignores `SIGPIPE`, so a closed pipe is a failed write and not a signal.
+#[test]
+fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
+    let dir = config_dir("reader-gone");
+    let path = write_config(&dir, "127.0.0.1:4433", "");
+    let path = path.to_str().unwrap();
+    let key = dir.join("ech.pem");
+    assert!(keygen(&key).status.success());
+    let fresh = dir.join("ech-fresh.pem");
+
+    for args in [
+        &["--diagnostics", "--config", path][..],
+        &["--check-config", "--config", path],
+        &["ech-config", key.to_str().unwrap()],
+        &[
+            "ech-keygen",
+            "--public-name",
+            "public.example",
+            "--out",
+            fresh.to_str().unwrap(),
+        ],
+    ] {
+        let output = run_with_a_closed("stdout", args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+        assert!(
+            !stderr_of(&output).contains("panicked"),
+            "{args:?}: {}",
+            stderr_of(&output)
+        );
+    }
+
+    // The check writes its warnings to stderr, and `ech-keygen` the file it
+    // wrote. Neither is the command's answer, so neither changes the status.
+    let warned_dir = config_dir("reader-gone-warned");
+    let warned = write_config(
+        &warned_dir,
+        "127.0.0.1:4433",
+        "[security]\nallow_private_networks = true\n",
+    );
+    let other = dir.join("ech-other.pem");
+    for args in [
+        &["--check-config", "--config", warned.to_str().unwrap()][..],
+        &[
+            "ech-keygen",
+            "--public-name",
+            "public.example",
+            "--out",
+            other.to_str().unwrap(),
+        ],
+    ] {
+        let output = run_with_a_closed("stderr", args);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+    }
+
+    let missing = dir.join("nowhere.toml");
+    let output = run_with_a_closed("stderr", &["--config", missing.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
 /// The two flags answer different questions, so a command line naming both is
 /// refused rather than resolved by a precedence nobody would remember.
 #[test]
