@@ -453,6 +453,15 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
     });
 }
 
+/// Live bytes a capsule decoder alone may hold after a chunk that ends inside a
+/// maximal DATAGRAM capsule.
+///
+/// One and a half times the value. With no stream under it and no reads in
+/// flight there is nothing to cost but the value buffer, which is allocated
+/// once at the declared length, so the four of [`HELD_PER_SESSION_CEILING`]
+/// would pass a decoder that held two capsules' worth.
+const HELD_BY_DECODER_CEILING: i64 = MAX_CAPSULE_VALUE as i64 * 3 / 2;
+
 /// Bytes in the one stream chunk the next test feeds the decoder: about the
 /// 2 MiB stream receive window, which is as large as one chunk from quinn can be
 /// once it has merged a run of small stream frames into one buffer.
@@ -511,9 +520,9 @@ fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
          collected, so this measures nothing"
     );
     assert!(
-        held < HELD_PER_SESSION_CEILING,
+        held < HELD_BY_DECODER_CEILING,
         "the decoder holds {held} bytes after a {LARGE_CHUNK}-byte chunk, past the \
-         {HELD_PER_SESSION_CEILING} that one maximal capsule can account for"
+         {HELD_BY_DECODER_CEILING} that one maximal capsule can account for"
     );
 
     drop(decoder);
