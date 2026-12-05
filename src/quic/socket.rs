@@ -460,8 +460,8 @@ mod tests {
         let socket = SockRef::from(&socket);
 
         for which in [SocketBuffer::Recv, SocketBuffer::Send] {
-            let granted =
-                request_socket_buffer(&socket, which, MODEST, Asker::Server).expect("the kernel reports the size");
+            let granted = request_socket_buffer(&socket, which, MODEST, Asker::Server)
+                .expect("the kernel reports the size");
             assert!(
                 !socket_buffer_was_capped(MODEST, granted),
                 "{which:?}: 128 KiB is below every stock ceiling, but the kernel \
@@ -486,8 +486,8 @@ mod tests {
         let socket = SockRef::from(&socket);
 
         for which in [SocketBuffer::Recv, SocketBuffer::Send] {
-            let granted =
-                request_socket_buffer(&socket, which, ABSURD, Asker::Server).expect("the kernel reports the size");
+            let granted = request_socket_buffer(&socket, which, ABSURD, Asker::Server)
+                .expect("the kernel reports the size");
             assert!(
                 socket_buffer_was_capped(ABSURD, granted),
                 "{which:?}: 1 GiB cannot have been granted, but the kernel reported \
@@ -542,7 +542,10 @@ mod tests {
     #[test]
     fn a_client_shortfall_names_the_ceiling_and_no_server_key() {
         for (which, logged) in shortfall_lines(Asker::Client) {
-            assert!(logged.contains(which.ceiling_sysctl()), "{which:?}: {logged}");
+            assert!(
+                logged.contains(which.ceiling_sysctl()),
+                "{which:?}: {logged}"
+            );
             assert!(!logged.contains("limits."), "{which:?}: {logged}");
             assert!(!logged.contains("WARN"), "{which:?}: {logged}");
         }
