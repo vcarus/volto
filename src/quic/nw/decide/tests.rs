@@ -14,10 +14,6 @@ fn ready_on(interface: &str, local: &str) -> Report {
     Report::Event(Event::Ready(path(interface, local)))
 }
 
-// ---------------------------------------------------------------------------
-// The supervisor's decisions
-// ---------------------------------------------------------------------------
-
 /// A decision state whose first flow is ready on `en0`, and the clock.
 fn working() -> (Decide, Instant) {
     let now = Instant::now();

@@ -43,10 +43,6 @@ fn counter() -> (Arc<Counter>, Waker) {
     (counter, waker)
 }
 
-// ---------------------------------------------------------------------------
-// The socket's state
-// ---------------------------------------------------------------------------
-
 /// A socket state whose flow is ready.
 fn ready() -> State {
     let mut state = State::new();

@@ -1,3 +1,7 @@
+//! The QUIC socket over one Network.framework flow ([`NwSocket`]): its send
+//! queue and receive ring, and the flow's state as its callbacks report it.
+//! It reports to the supervisor in `nw.rs`, which decides what to do.
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{self, IoSliceMut};

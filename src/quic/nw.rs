@@ -39,6 +39,9 @@
 //! next retarget opens it, to the same target too. The link retargets before
 //! every connection attempt, so a server given as an address gets that retry
 //! as well.
+//!
+//! * [`socket`]: the socket over one flow.
+//! * [`decide`]: the supervisor's decisions.
 
 mod decide;
 mod socket;
