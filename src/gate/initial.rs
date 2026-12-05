@@ -238,23 +238,14 @@ impl InitialHeader {
     }
 }
 
-/// The CRYPTO frames of an Initial packet's payload, in the order they came.
-pub(super) struct Frames<'a> {
-    /// Each frame's offset and data.
-    pub(super) fragments: Vec<(u64, &'a [u8])>,
-    /// Whether the walk reached the end of the payload, rather than stopping
-    /// at a frame type RFC 9000 §17.2.2 does not allow in an Initial packet.
-    pub(super) whole: bool,
-}
-
-/// Walks an Initial packet's frames and collects its CRYPTO frames.
+/// Walks an Initial packet's frames and returns its CRYPTO frames, each as its
+/// offset and data, in the order they came.
 ///
-/// `None` is a frame whose fields do not fit the payload. Frames are walked
-/// rather than searched for, because a frame's length is implied by its type
-/// and skipping one wrongly would find CRYPTO data that is not there. Only the
-/// frame types RFC 9000 §17.2.2 allows in an Initial packet are understood;
-/// anything else ends the walk with whatever was found so far, and says so.
-pub(super) fn crypto_frames(payload: &[u8]) -> Option<Frames<'_>> {
+/// `None` is a frame whose fields do not fit the payload, or a frame type RFC
+/// 9000 §17.2.2 does not allow in an Initial packet. Frames are walked rather
+/// than searched for, because a frame's length is implied by its type and
+/// skipping one wrongly would find CRYPTO data that is not there.
+pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut fragments: Vec<(u64, &[u8])> = Vec::new();
     let mut at = 0usize;
 
@@ -299,19 +290,11 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Frames<'_>> {
             }
             // Not a frame type an Initial packet may carry. Stop reading rather
             // than guess: what follows is not frames as we understand them.
-            _ => {
-                return Some(Frames {
-                    fragments,
-                    whole: false,
-                });
-            }
+            _ => return None,
         }
     }
 
-    Some(Frames {
-        fragments,
-        whole: true,
-    })
+    Some(fragments)
 }
 
 /// A CRYPTO stream reassembled from offset 0, up to [`MAX_INITIAL_FLIGHT`]:
@@ -421,9 +404,7 @@ mod tests {
 
     /// The CRYPTO frames of `payload` as the walk finds them.
     fn fragments(payload: &[u8]) -> Vec<(u64, &[u8])> {
-        let walk = crypto_frames(payload).expect("the frames parse");
-        assert!(walk.whole, "every frame is one an Initial may carry");
-        walk.fragments
+        crypto_frames(payload).expect("the frames parse, and an Initial may carry each")
     }
 
     #[test]

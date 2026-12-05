@@ -711,11 +711,7 @@ fn screen_one(
 fn flight_fragments<'a>(frames: &'a [u8], more: &'a [BytesMut]) -> Option<Vec<(u64, &'a [u8])>> {
     let mut fragments = Vec::new();
     for payload in std::iter::once(frames).chain(more.iter().map(|m| &m[..])) {
-        let walk = crypto_frames(payload)?;
-        if !walk.whole {
-            return None;
-        }
-        fragments.extend(walk.fragments);
+        fragments.extend(crypto_frames(payload)?);
     }
     Some(fragments)
 }
@@ -856,7 +852,7 @@ fn judge(datagram: &[u8], expected: &Names) -> Verdict {
 
     // quinn closes a connection over a frame it cannot parse or one no
     // Initial may carry, which is a reply. The hold drops the same shape.
-    let Some(walk) = crypto_frames(&frames).filter(|walk| walk.whole) else {
+    let Some(fragments) = crypto_frames(&frames) else {
         return Verdict::Refuse(Refusal::Frames);
     };
 
@@ -864,7 +860,7 @@ fn judge(datagram: &[u8], expected: &Names) -> Verdict {
     // paths. quinn closes a connection whose Initial CRYPTO data ends past
     // its 16 KiB crypto buffer, which is where `Refused::TooLong` begins.
     let mut stream = Stream::default();
-    for (offset, bytes) in walk.fragments {
+    for (offset, bytes) in fragments {
         if let Err(refused) = stream.insert(offset, bytes) {
             return Verdict::Refuse(match refused {
                 Refused::TooLong => Refusal::TooLong,
