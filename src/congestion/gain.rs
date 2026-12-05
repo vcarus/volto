@@ -287,16 +287,6 @@ impl Gain {
         1_000_000u64.saturating_sub(carried / to.max(1))
     }
 
-    /// Counts acknowledged bytes in the current loss window.
-    pub(super) fn on_ack(&mut self, bytes: u64) {
-        self.acked = self.acked.saturating_add(bytes);
-    }
-
-    /// Counts the bytes of a congestion event in the current loss window.
-    pub(super) fn on_loss(&mut self, bytes: u64) {
-        self.lost = self.lost.saturating_add(bytes);
-    }
-
     fn restart(&mut self) {
         self.acked = 0;
         self.lost = 0;
@@ -305,19 +295,24 @@ impl Gain {
     }
 
     /// Counts the sample interval that has just closed, and judges the loss
-    /// window when the interval completes one. `probing` is whether a probe is
-    /// in progress, `app_limited` whether the interval was app-limited,
-    /// `estimate` is the bandwidth estimate, `packets` is [`WINDOW_PACKETS`]
-    /// in bytes, and `base_ppm` is the path's base loss in parts per million.
-    /// The window is judged by its loss above the base loss.
+    /// window when the interval completes one. `bytes` are the bytes
+    /// acknowledged and the bytes lost in the interval, `probing` is whether a
+    /// probe is in progress, `app_limited` whether the interval was
+    /// app-limited, `estimate` is the bandwidth estimate, `packets` is
+    /// [`WINDOW_PACKETS`] in bytes, and `base_ppm` is the path's base loss in
+    /// parts per million. The window is judged by its loss above the base
+    /// loss.
     pub(super) fn on_interval(
         &mut self,
+        bytes: (u64, u64),
         probing: bool,
         app_limited: bool,
         estimate: u64,
         packets: u64,
         base_ppm: u64,
     ) {
+        self.acked = self.acked.saturating_add(bytes.0);
+        self.lost = self.lost.saturating_add(bytes.1);
         if probing {
             self.settle = self.settle.max(SETTLE_INTERVALS);
             self.restart();

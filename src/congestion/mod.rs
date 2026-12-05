@@ -192,7 +192,7 @@ impl ControllerFactory for BbrConfig {
             window: INITIAL_WINDOW,
             before_probe: None,
             record: Record::default(),
-            flight: (0, 0),
+            flight: 0,
             unsent: None,
         })
     }
@@ -268,9 +268,9 @@ pub struct Bbr {
     before_probe: Option<(Option<u64>, u64)>,
     /// What the connection's record line reports at its end; see [`Record`].
     record: Record,
-    /// The bytes acknowledged since the last sample interval closed, and the
-    /// sum of their times in flight in byte-microseconds, for `record`.
-    flight: (u64, u128),
+    /// The sum of the times in flight of the bytes acknowledged since the
+    /// last sample interval closed, in byte-microseconds, for `record`.
+    flight: u128,
     /// In-flight data as the controller can count it since the last send: what
     /// the last ACK batch left in flight, less the bytes declared lost since.
     /// `None` once a packet has been sent after that batch. At zero, the next
@@ -298,13 +298,10 @@ impl Bbr {
     ) {
         self.srtt = srtt;
         let rtt = now.saturating_duration_since(sent);
-        self.flight.0 = self.flight.0.saturating_add(bytes);
-        self.flight.1 = self
+        self.flight = self
             .flight
-            .1
             .saturating_add(u128::from(bytes) * rtt.as_micros());
         self.acked = self.acked.saturating_add(bytes);
-        self.gain.on_ack(bytes);
         self.startup.on_ack(bytes);
         self.base.on_ack(sent, bytes);
         if let Some(limit) = &mut self.slow_start {
@@ -436,42 +433,44 @@ impl Bbr {
         );
     }
 
-    /// What a closed sample interval moves, in this order: the record's
-    /// counts, the startup, the early probe after it, the steady gain and the
-    /// countdown to the probe that confirms a first reading. The caller
-    /// refreshes the window.
+    /// What a closed sample interval moves, in this order: the startup,
+    /// which hands over the interval's acknowledged and lost bytes, the
+    /// record's counts, the early probe after the startup, the steady gain
+    /// and the countdown to the probe that confirms a first reading. The
+    /// caller refreshes the window.
     fn on_interval(&mut self, sample: &Sample) {
         let was_ended = self.startup.ended;
-        // The record's counts, read before this interval moves the
-        // startup, the estimate and the cap, and before the startup takes
-        // the interval's lost bytes. A probe's ACKs count as app-limited,
-        // so an interval with a probe in it is left out with the others.
-        // The one exception is the interval the ACK entering a probe closes:
-        // it is counted, and the entry has already set the probe's cap, so
-        // the cap and the window are the ones kept from before the entry.
         let flight = std::mem::take(&mut self.flight);
         let (cap, window) = self.before_probe.take().unwrap_or((self.cap, self.window));
-        if was_ended && !sample.app_limited {
-            self.record.count(Counted {
-                length: sample.ack_elapsed,
-                rate: sample.rate,
-                at_floor: cap.is_some_and(|cap| cap <= INITIAL_WINDOW),
-                lossless: self.startup.lossless(),
-                window,
-                flight,
-                min_rtt: self.min_rtt.map_or(Duration::ZERO, |(min, _)| min),
-                base_loss_ppm: self.base.ppm(),
-                gain_permille: self.gain.permille,
-            });
-        }
         // 1.5 times the base loss: any lost byte while it is zero.
         let exit_above = self.base.ppm() * 3 / 2;
-        self.startup.on_interval(
+        let (acked, lost) = self.startup.on_interval(
             self.rate.max().unwrap_or(0),
             sample.app_limited,
             exit_above,
             self.exit_packets() * self.mtu,
         );
+        // The record's counts, with the cap, the window, the minimum RTT, the
+        // base loss and the steady gain that held through the interval. The
+        // startup moves none of them; the steady gain moves below, and the
+        // caller refreshes the cap. A probe's ACKs count as app-limited, so
+        // an interval with a probe in it is left out with the others. The
+        // one exception is the interval the ACK entering a probe closes: it
+        // is counted, and the entry has already set the probe's cap, so the
+        // cap and the window are the ones kept from before the entry.
+        if was_ended && !sample.app_limited {
+            self.record.count(Counted {
+                length: sample.ack_elapsed,
+                rate: sample.rate,
+                at_floor: cap.is_some_and(|cap| cap <= INITIAL_WINDOW),
+                lossless: lost == 0,
+                window,
+                flight: (acked, flight),
+                min_rtt: self.min_rtt.map_or(Duration::ZERO, |(min, _)| min),
+                base_loss_ppm: self.base.ppm(),
+                gain_permille: self.gain.permille,
+            });
+        }
         if self.startup.ended
             && !was_ended
             && !self.base.has_reading()
@@ -486,6 +485,7 @@ impl Bbr {
             let packets = WINDOW_PACKETS * self.mtu;
             let probing = self.probe.is_some();
             self.gain.on_interval(
+                (acked, lost),
                 probing,
                 sample.app_limited,
                 estimate,
@@ -648,7 +648,6 @@ impl Controller for Bbr {
         self.startup.on_loss(lost_bytes);
         self.base.on_loss(sent, lost_bytes);
         self.lost = self.lost.saturating_add(lost_bytes);
-        self.gain.on_loss(lost_bytes);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {

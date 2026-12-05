@@ -5,9 +5,7 @@ const PACKETS: u64 = 2_400_000;
 
 /// One sample interval that acknowledged and lost these bytes.
 fn gain_interval(g: &mut Gain, acked: u64, lost: u64) {
-    g.acked += acked;
-    g.lost += lost;
-    g.on_interval(false, false, ESTIMATE, PACKETS, 0);
+    g.on_interval((acked, lost), false, false, ESTIMATE, PACKETS, 0);
 }
 
 #[test]
@@ -26,9 +24,14 @@ fn windows(g: &mut Gain, n: usize, loss_ppm: u64) {
 /// lost 600 kB, a fifth of the bytes, with the base loss at `base_ppm`.
 fn lossy_windows(g: &mut Gain, base_ppm: u64) {
     for _ in 0..16 {
-        g.acked += 2_400_000;
-        g.lost += 600_000;
-        g.on_interval(false, false, ESTIMATE, PACKETS, base_ppm);
+        g.on_interval(
+            (2_400_000, 600_000),
+            false,
+            false,
+            ESTIMATE,
+            PACKETS,
+            base_ppm,
+        );
     }
 }
 
@@ -421,9 +424,7 @@ fn a_probe_leaves_its_intervals_and_the_two_after_it_out_of_the_loss_window() {
     for _ in 0..3 {
         gain_interval(&mut g, 600_000, 200_000);
     }
-    g.acked += 600_000;
-    g.lost += 200_000;
-    g.on_interval(true, false, ESTIMATE, PACKETS, 0);
+    g.on_interval((600_000, 200_000), true, false, ESTIMATE, PACKETS, 0);
     assert_eq!((g.permille, g.intervals, g.acked, g.lost), (1250, 0, 0, 0));
     assert_eq!(g.settle, SETTLE_INTERVALS);
     for _ in 0..5 {
@@ -566,8 +567,7 @@ fn a_loss_window_is_mostly_app_limited_when_over_half_of_its_intervals_are() {
         let mut g = lowered(1100);
         g.up_wait = 1;
         for i in 0..4 {
-            g.acked += 600_000;
-            g.on_interval(false, i < limited, ESTIMATE, PACKETS, 0);
+            g.on_interval((600_000, 0), false, i < limited, ESTIMATE, PACKETS, 0);
         }
         g.permille
     };
@@ -579,8 +579,7 @@ fn a_loss_window_is_mostly_app_limited_when_over_half_of_its_intervals_are() {
         let mut g = lowered(1100);
         g.up_wait = 1;
         for i in 0..8 {
-            g.acked += 300_000;
-            g.on_interval(false, i < limited, ESTIMATE, PACKETS, 0);
+            g.on_interval((300_000, 0), false, i < limited, ESTIMATE, PACKETS, 0);
         }
         g.permille
     };
@@ -592,9 +591,9 @@ fn a_loss_window_is_mostly_app_limited_when_over_half_of_its_intervals_are() {
 fn a_probe_does_not_shorten_the_intervals_left_out_after_a_startup() {
     let mut g = Gain::default();
     gain_interval(&mut g, 0, 0);
-    g.on_interval(true, false, ESTIMATE, PACKETS, 0);
+    g.on_interval((0, 0), true, false, ESTIMATE, PACKETS, 0);
     assert_eq!(g.settle, 7);
     let mut g = settled();
-    g.on_interval(true, false, ESTIMATE, PACKETS, 0);
+    g.on_interval((0, 0), true, false, ESTIMATE, PACKETS, 0);
     assert_eq!(g.settle, SETTLE_INTERVALS);
 }

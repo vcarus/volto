@@ -129,24 +129,19 @@ impl Startup {
         self.lost = self.lost.saturating_add(bytes);
     }
 
-    /// Whether the current sample interval has lost no bytes so far. An ECN
-    /// mark loses none.
-    pub(super) fn lossless(&self) -> bool {
-        self.lost == 0
-    }
-
     /// Applies the test to the sample interval that has just closed, with the
     /// estimate after it. A congestion event in an interval without growth
     /// ends the startup when the interval lost more than `exit_above_ppm` of
     /// its bytes, or when it was an ECN mark, provided the startup has counted
     /// `least` bytes, acknowledged and lost, this interval's included.
+    /// Returns the bytes acknowledged and the bytes lost in the interval.
     pub(super) fn on_interval(
         &mut self,
         estimate: u64,
         app_limited: bool,
         exit_above_ppm: u64,
         least: u64,
-    ) {
+    ) -> (u64, u64) {
         let congested = std::mem::take(&mut self.congested);
         let marked = std::mem::take(&mut self.marked);
         let acked = std::mem::take(&mut self.acked);
@@ -164,13 +159,13 @@ impl Startup {
             if !app_limited {
                 self.count_rise(estimate);
             }
-            return;
+            return (acked, lost);
         }
         if !app_limited {
             self.last = estimate;
         }
         if app_limited && !congested {
-            return;
+            return (acked, lost);
         }
         if u128::from(estimate) * 100 >= u128::from(self.grown_to) * GROWTH_PERCENT {
             self.grown_to = estimate;
@@ -189,6 +184,7 @@ impl Startup {
             self.flat += 1;
             self.ended = self.flat >= SAMPLES_WITHOUT_GROWTH;
         }
+        (acked, lost)
     }
 
     /// The share of its bytes the startup has lost so far, in parts per
