@@ -15,7 +15,7 @@ use super::reload::{ConfigSwap, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{RequestedBuffers, SocketBuffers, warn_if_fd_budget_is_tight};
 use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation};
-use crate::config::Config;
+use crate::config::{Config, Limits};
 use crate::gate::{Expected, Gate};
 use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
@@ -543,7 +543,7 @@ impl Server {
         let resolver = self.resolver.per_connection();
         let slow_addresses = self.slow_addresses.clone();
 
-        let handshake_deadline = generation.config.limits.max_idle_timeout();
+        let handshake_deadline = handshake_deadline(&generation.config.limits);
 
         // Entered here rather than inside the future: the accept loop decides
         // on the roster's length, and a slot that only appeared when the task
@@ -707,6 +707,13 @@ impl Server {
         })
         .await;
     }
+}
+
+/// The time a peer that has not authenticated has to finish its QUIC and TLS
+/// handshake once it holds a `max_connections` slot: one idle timeout of
+/// `limits`. [`Server::serve`] says why.
+fn handshake_deadline(limits: &Limits) -> Duration {
+    limits.max_idle_timeout()
 }
 
 /// Completes one connection's QUIC handshake within `deadline`, and says so

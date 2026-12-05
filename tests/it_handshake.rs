@@ -497,10 +497,16 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
     // probe timeouts later; with no RTT sample a probe timeout is about 1 s
     // (`initial_rtt_ms = 333`), so the count reads zero at about 4 s. Without
     // the deadline the next thing to end the connection is its idle timeout,
-    // which the client's retransmissions push out to about 13 s. The bound
-    // tells the two apart, and it ends before the client's retransmission at
-    // about 7.6 s, which would open a new connection under the same
-    // connection ID once the first is forgotten.
+    // which the client's retransmissions push out to about 13 s.
+    //
+    // So the 7 s bound tells that a handshake deadline exists, that it frees
+    // the slot, and that it is under about 4 s; it does not tell a 1 s
+    // deadline from a 2 s or 3 s one. The deadline's value, one configured
+    // idle timeout, is held by the unit test
+    // `the_handshake_deadline_is_the_configured_idle_timeout` in
+    // `src/quic/server/tests.rs`. The bound also ends before the client's
+    // retransmission at about 7.6 s, which would open a new connection under
+    // the same connection ID once the first is forgotten.
     let forgotten_by = begun + Duration::from_secs(7);
     while server.open_connections() == 0 {
         assert!(

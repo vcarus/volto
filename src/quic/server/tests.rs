@@ -108,6 +108,28 @@ async fn a_bound_server_removes_its_files_when_dropped() {
     );
 }
 
+/// A peer that has not authenticated has one configured idle timeout to
+/// finish its handshake, for any value the file sets.
+///
+/// `a_quic_handshake_that_never_completes_gives_its_slot_back` in
+/// `tests/it_handshake.rs` shows from outside that a deadline exists and
+/// frees the slot, but its bound passes a deadline of up to about 4 s. The
+/// value is held here, where no clock is involved.
+#[test]
+fn the_handshake_deadline_is_the_configured_idle_timeout() {
+    for seconds in [1, 13] {
+        let limits = Limits {
+            max_idle_timeout: seconds,
+            ..Limits::default()
+        };
+        assert_eq!(
+            handshake_deadline(&limits),
+            Duration::from_secs(seconds),
+            "max_idle_timeout = {seconds}"
+        );
+    }
+}
+
 /// Starts a reload on its own thread, and answers when it has begun.
 fn reload_on_another_thread(
     handle: ReloadHandle,
