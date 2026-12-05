@@ -150,11 +150,19 @@
 //! behind the first with another Destination Connection ID, which quinn would
 //! read under the first packet's keys and no sender may build, drops the
 //! datagram and its flight, and so does one that does not open, which quinn
-//! may open under a packet number it expands differently. The datagram in the
-//! batch is blinded, so quinn never sees it there. When the CRYPTO stream of a
-//! flight holds a whole ClientHello, the flight is judged, and either every
-//! datagram it held is released to quinn in the order they arrived, or all of
-//! them are dropped and nothing is sent. The judgement is
+//! may open under a packet number it expands differently. Every Initial the
+//! hold reads, the first packet of a datagram included, is also held to what
+//! quinn checks before it reads a packet into the connection: the Source
+//! Connection ID and the token of the flight's first packet, Reserved Bits
+//! clear, and a packet number quinn accepts after the ones before it
+//! (`hold::read_alike` says where quinn checks each). A packet that fails one
+//! of these drops the flight, because quinn would skip it or close the
+//! connection over it, and the ClientHello the hold judged would not be the
+//! one libssl is handed. The datagram in the batch is blinded, so quinn never
+//! sees it there. When the CRYPTO stream of a flight holds a whole
+//! ClientHello, the flight is judged, and either every datagram it held is
+//! released to quinn in the order they arrived, or all of them are dropped
+//! and nothing is sent. The judgement is
 //! `judge::judge_flight`, whose rule table admits an ECH extension a configured
 //! key opens unless it is a replay, drops one no configured key opens whatever
 //! `[security] require_ech` says (our own rule, a deviation from RFC 9849
@@ -193,7 +201,7 @@
 //! grow it. No reload empties it, whatever it does to the keys
 //! ([`Expected::set`] says why). It is not kept across a restart.
 //!
-//! **Limits.** Two are known and not handled. First, the replay record admits
+//! **Limits.** Three are known and not handled. First, the replay record admits
 //! whichever copy of a flight completes first. A copy that reaches the server
 //! from another address before the client's own last packet is admitted, and
 //! the client's flight is then dropped as the replay. The two cannot be told
@@ -205,7 +213,15 @@
 //! it again from the new port. A port change between an admitted flight and
 //! its retransmission makes the retransmission look like a replay, and it is
 //! dropped until the client makes a new attempt, which carries a new `enc`.
-//! Both end in silence rather than in an error.
+//! These two end in silence rather than in an error. Third, the hold forgets a
+//! flight when it releases it, so a later flight to the same connection ID
+//! from the same address is judged on its own, and quinn, which keeps the
+//! CRYPTO bytes it read first and takes only the offsets it lacks, can hand
+//! libssl a ClientHello made of the start of one judged flight and the end of
+//! the other. It is left because the mixture takes two fresh ClientHellos
+//! whose ECH opens under one connection ID, the outer ClientHello it makes is
+//! neither of them, so its ECH does not open and the handshake is refused, and
+//! the TLS layer's ClientHello callback judges it a second time.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -485,15 +501,20 @@ fn screen_one(
     match classify(datagram, true) {
         Classified::Pass => Screened::Passed,
         Classified::Refuse(refusal) => Screened::Refused(refusal),
-        Classified::Opened { dcid, frames, more } => {
+        Classified::Opened { dcid, first, more } => {
+            let packets: Vec<_> = std::iter::once(&first)
+                .chain(more.iter().flatten())
+                .map(|opened| opened.packet.clone())
+                .collect();
             let arrival = Arrival {
                 now: *now.get_or_insert_with(Instant::now),
                 meta: *meta,
                 datagram,
                 dcid,
+                packets: &packets,
             };
             let fragments = match &more {
-                Some(more) => flight_fragments(&frames, more).ok_or(Dropped::Frames),
+                Some(more) => flight_fragments(&first.frames, more).ok_or(Dropped::Frames),
                 None => Err(Dropped::Unmatched),
             };
             memory.take(

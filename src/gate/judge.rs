@@ -5,12 +5,10 @@
 
 use std::net::SocketAddr;
 
-use bytes::BytesMut;
-
 use super::hold::{Dropped, HOLD_HELLO_BYTES};
 use super::initial::{
-    INITIAL_PACKET_TYPE, InitialHeader, LONG_HEADER_FORM, LONG_PACKET_TYPE, QUIC_V1, Refused,
-    Stream, coalesced_frames, crypto_frames, decrypt,
+    INITIAL_PACKET_TYPE, InitialHeader, LONG_HEADER_FORM, LONG_PACKET_TYPE, Opened, QUIC_V1,
+    Refused, Stream, coalesced_frames, crypto_frames, decrypt,
 };
 use super::replay::Replay;
 use super::{
@@ -28,10 +26,10 @@ use crate::quicapi::ConnectionId;
 /// close the connection over it, which is a reply.
 pub(super) fn flight_fragments<'a>(
     frames: &'a [u8],
-    more: &'a [BytesMut],
+    more: &'a [Opened],
 ) -> Option<Vec<(u64, &'a [u8])>> {
     let mut fragments = Vec::new();
-    for payload in std::iter::once(frames).chain(more.iter().map(|m| &m[..])) {
+    for payload in std::iter::once(frames).chain(more.iter().map(|m| &m.frames[..])) {
         fragments.extend(crypto_frames(payload)?);
     }
     Some(fragments)
@@ -44,14 +42,14 @@ pub(super) enum Classified {
     /// Make quinn's decoder throw it away.
     Refuse(Refusal),
     /// A first Initial that opened under the keys its own Destination
-    /// Connection ID derives: that connection ID, and the packet's frames.
+    /// Connection ID derives: that connection ID, and the packet opened.
     Opened {
         dcid: ConnectionId,
-        frames: BytesMut,
-        /// The frames of the Initial packets coalesced behind it, when
-        /// [`classify`] was asked for them, or `None` when one of those makes
-        /// the datagram one the hold drops ([`coalesced_frames`] says which).
-        more: Option<Vec<BytesMut>>,
+        first: Opened,
+        /// The Initial packets coalesced behind it, opened, when [`classify`]
+        /// was asked for them, or `None` when one of those makes the datagram
+        /// one the hold drops ([`coalesced_frames`] says which).
+        more: Option<Vec<Opened>>,
     },
 }
 
@@ -136,7 +134,7 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
         return Classified::Refuse(Refusal::ShortConnectionId(header.dcid.len()));
     }
 
-    let Some((keys, frames)) = decrypt(datagram, &header) else {
+    let Some((keys, first)) = decrypt(datagram, &header) else {
         // A later Initial of a flight this gate already judged, as the
         // module documentation says, or a forgery quinn drops without a
         // reply. Passed rather than dropped, because the Handshake packet
@@ -159,7 +157,7 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     };
     Classified::Opened {
         dcid: ConnectionId::new(&datagram[header.dcid]),
-        frames,
+        first,
         more,
     }
 }
@@ -170,7 +168,7 @@ pub(super) fn judge(datagram: &[u8], expected: &Names) -> Verdict {
     let frames = match classify(datagram, false) {
         Classified::Pass => return Verdict::Pass,
         Classified::Refuse(refusal) => return Verdict::Refuse(refusal),
-        Classified::Opened { frames, .. } => frames,
+        Classified::Opened { first, .. } => first.frames,
     };
 
     // quinn closes a connection over a frame it cannot parse or one no

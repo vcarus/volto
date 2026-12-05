@@ -203,6 +203,7 @@ fn named_hello(host: &str) -> Vec<u8> {
 }
 
 /// The parts of an Initial header a legitimate client chooses for itself.
+#[derive(Clone)]
 struct Shape {
     /// The Destination Connection ID.
     dcid: Vec<u8>,
@@ -229,6 +230,9 @@ struct Shape {
     /// `number`: one a receiver can only reach by expanding `number` from the
     /// numbers of the packets before it.
     sealed_as: Option<u64>,
+    /// The two Reserved Bits of the first byte (`0x0c`), which a sender sets
+    /// to 0 (RFC 9000 §17.2) and header protection hides.
+    reserved: u8,
 }
 
 impl Default for Shape {
@@ -242,6 +246,7 @@ impl Default for Shape {
             packet_length: MIN_INITIAL_DATAGRAM,
             number: 0,
             sealed_as: None,
+            reserved: 0,
         }
     }
 }
@@ -262,8 +267,10 @@ fn shaped_initial(
         "a packet number is one to four bytes"
     );
 
-    let mut packet =
-        vec![0xc0 | u8::try_from(shape.number_length - 1).expect("two bits of length")];
+    let mut packet = vec![
+        0xc0 | (shape.reserved & 0x0c)
+            | u8::try_from(shape.number_length - 1).expect("two bits of length"),
+    ];
     packet.extend_from_slice(&QUIC_V1.to_be_bytes());
     packet.push(u8::try_from(shape.dcid.len()).expect("a legal connection id"));
     packet.extend_from_slice(&shape.dcid);
@@ -2117,6 +2124,289 @@ fn the_hold_stops_reading_a_datagram_where_quinn_stops() {
     );
 }
 
+// The other half of the comparison: every Initial packet the hold reads in a
+// held flight is one quinn-proto 0.11.19 reads into the same connection. Where
+// quinn would skip a packet the hold read, or close the connection over it,
+// the hold drops the flight. Otherwise the ClientHello the hold judged is not
+// the one libssl is handed: quinn's CRYPTO stream would have a gap where that
+// packet's bytes were, and the next packet to fill it would be one nobody
+// judged.
+
+/// A first flight's ClientHello in three pieces, one packet each, numbered 0,
+/// 1 and 2, before an [`Unlike`] changes one of them.
+fn three_shapes() -> [Shape; 3] {
+    [0, 1, 2].map(|number| Shape {
+        number,
+        ..Shape::default()
+    })
+}
+
+/// The ways the three pieces may be put into datagrams: each alone, the first
+/// two together, the last two together, and all three in one.
+const LAYOUTS: [&[&[usize]]; 4] = [
+    &[&[0], &[1], &[2]],
+    &[&[0, 1], &[2]],
+    &[&[0], &[1, 2]],
+    &[&[0, 1, 2]],
+];
+
+/// The datagrams of a first flight carrying `hello` as three consecutive runs,
+/// one to a packet of `shapes`, grouped into datagrams as `layout` says. A
+/// datagram of one packet is padded to 1200 bytes, and a datagram of several
+/// is at least 1200 bytes in all.
+fn three_piece_flight(
+    crypto: &dyn quicapi::crypto::ServerConfig,
+    hello: &[u8],
+    shapes: &[Shape; 3],
+    layout: &[&[usize]],
+) -> Vec<Vec<u8>> {
+    let run = hello.len().div_ceil(3);
+    let parts: Vec<&[u8]> = hello.chunks(run).collect();
+    assert_eq!(parts.len(), 3, "three pieces");
+    layout
+        .iter()
+        .map(|group| {
+            group
+                .iter()
+                .map(|&piece| {
+                    let shape = Shape {
+                        packet_length: (parts[piece].len() + 100)
+                            .max(MIN_INITIAL_DATAGRAM.div_ceil(group.len())),
+                        ..shapes[piece].clone()
+                    };
+                    shaped_initial(crypto, &shape, &crypto_frame_at(piece * run, parts[piece]))
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        })
+        .collect()
+}
+
+/// One way to make a packet of a three-piece flight one that quinn-proto
+/// does not read as the hold reads it.
+#[derive(Clone, Copy)]
+struct Unlike {
+    what: &'static str,
+    /// The pieces it applies to.
+    pieces: &'static [usize],
+    /// Changes the shapes so that the packet of the piece given is the one
+    /// quinn reads otherwise.
+    edit: fn(&mut [Shape; 3], usize),
+}
+
+/// Source Connection IDs: `process_decrypted_packet` discards an Initial
+/// whose Source Connection ID is not the first packet's.
+const ANOTHER_SOURCE_ID: [Unlike; 1] = [Unlike {
+    what: "another Source Connection ID",
+    pieces: &[1, 2],
+    edit: |shapes, piece| shapes[piece].scid = vec![0xdd; 8],
+}];
+
+/// Tokens: `handle_packet` discards an Initial whose token is not the first
+/// packet's, in either direction.
+const ANOTHER_TOKEN: [Unlike; 2] = [
+    Unlike {
+        what: "a token the first packet did not carry",
+        pieces: &[1, 2],
+        edit: |shapes, piece| shapes[piece].token = b"another token".to_vec(),
+    },
+    Unlike {
+        what: "no token where the first packet carried one",
+        pieces: &[1, 2],
+        edit: |shapes, piece| {
+            for (index, shape) in shapes.iter_mut().enumerate() {
+                if index != piece {
+                    shape.token = b"a token".to_vec();
+                }
+            }
+        },
+    },
+];
+
+/// Packet numbers. quinn discards a number its duplicate window has recorded
+/// and one more than 128 below the largest it recorded, and opens a packet
+/// under the number it expands from the largest one read, so a packet sealed
+/// under the truncated number does not open for it. A repeat of the first
+/// packet's number quinn reads again, because it never records that one; the
+/// hold drops it too, by a rule of its own.
+const BAD_NUMBERS: [Unlike; 3] = [
+    Unlike {
+        what: "the number of the packet before it",
+        pieces: &[1, 2],
+        edit: |shapes, piece| shapes[piece].number = shapes[piece - 1].number,
+    },
+    Unlike {
+        what: "a number more than 128 below one quinn recorded",
+        pieces: &[2],
+        edit: |shapes, piece| {
+            for shape in shapes.iter_mut() {
+                shape.number_length = 2;
+            }
+            shapes[piece - 1].number = 200;
+            shapes[piece].number = 5;
+        },
+    },
+    Unlike {
+        what: "a one-byte number quinn expands to another",
+        pieces: &[1, 2],
+        edit: |shapes, piece| {
+            shapes[piece - 1].number = 200;
+            shapes[piece].number = 5;
+        },
+    },
+];
+
+/// Reserved Bits: quinn's endpoint drops a first datagram whose first packet
+/// has them set, and a connection closes over any later packet that has.
+const RESERVED_BITS: [Unlike; 1] = [Unlike {
+    what: "Reserved Bits set",
+    pieces: &[0, 1, 2],
+    edit: |shapes, piece| shapes[piece].reserved = 0x08,
+}];
+
+/// Asserts that, in every layout, an ECH flight with one packet changed by
+/// each of `cases` is dropped for `Dropped::Unmatched` and releases nothing.
+#[track_caller]
+fn unlike_flights_are_dropped(cases: &[Unlike]) {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
+    for layout in LAYOUTS {
+        for case in cases {
+            for &piece in case.pieces {
+                let mut shapes = three_shapes();
+                (case.edit)(&mut shapes, piece);
+                let flight = three_piece_flight(&*crypto, &hello, &shapes, layout);
+                let what = format!("{} on packet {piece}, datagrams {layout:?}", case.what);
+                let (screened, drops, released) = screened_with_require_ech(&key, &flight);
+                assert!(
+                    released.is_empty(),
+                    "{what}: released although quinn does not read that packet as the hold does"
+                );
+                assert_eq!(
+                    drops,
+                    vec![(from(1), Dropped::Unmatched)],
+                    "{what}: {screened:?}"
+                );
+            }
+        }
+    }
+}
+
+/// An Initial whose Source Connection ID is not that of the flight's first
+/// packet drops the flight, whether it opens a later datagram or is
+/// coalesced behind another packet.
+///
+/// quinn-proto's `Connection::process_decrypted_packet` discards such an
+/// Initial unread, so its CRYPTO bytes, which the hold read, never reach
+/// libssl.
+#[test]
+fn an_initial_with_another_source_connection_id_drops_its_flight() {
+    unlike_flights_are_dropped(&ANOTHER_SOURCE_ID);
+}
+
+/// An Initial whose token is not that of the flight's first packet drops the
+/// flight.
+///
+/// quinn-proto's `Connection::handle_packet` discards an Initial whose token
+/// is not the one the first packet carried. RFC 9000 §8.1.3: "The client MUST
+/// include the token in all Initial packets it sends, unless a Retry replaces
+/// the token with a newer one."
+#[test]
+fn an_initial_with_another_token_drops_its_flight() {
+    unlike_flights_are_dropped(&ANOTHER_TOKEN);
+}
+
+/// A packet number quinn-proto would not accept after the packets before it
+/// drops the flight: one its duplicate window has, one below that window,
+/// and one it expands to another number. A repeat of the first packet's
+/// number drops the flight as well.
+///
+/// RFC 9000 §12.3: "A QUIC endpoint MUST NOT reuse a packet number within the
+/// same packet number space in one connection."
+#[test]
+fn a_packet_number_quinn_would_not_accept_drops_its_flight() {
+    unlike_flights_are_dropped(&BAD_NUMBERS);
+}
+
+/// An Initial with its Reserved Bits set drops the flight, on the first packet
+/// of the flight and on any later one.
+///
+/// RFC 9000 §17.2: "An endpoint MUST treat receipt of a packet that has a
+/// non-zero value for these bits after removing both packet and header
+/// protection as a connection error of type PROTOCOL_VIOLATION."
+#[test]
+fn reserved_bits_drop_their_flight() {
+    unlike_flights_are_dropped(&RESERVED_BITS);
+}
+
+/// No flight is released whose ClientHello the hold assembled from a packet
+/// quinn-proto would not read as the hold reads it, whichever packet it is
+/// and however the packets are put into datagrams. The same flights with
+/// nothing changed are released, so each drop is the changed packet's doing.
+#[test]
+fn no_flight_is_released_with_a_packet_quinn_reads_otherwise() {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
+    for layout in LAYOUTS {
+        let flight = three_piece_flight(&*crypto, &hello, &three_shapes(), layout);
+        let mut screening = Screening::new(hold_policy(&key, &["localhost"], true));
+        released_whole(
+            &mut screening,
+            from(1),
+            &flight,
+            &format!("nothing changed, datagrams {layout:?}"),
+        );
+    }
+    let every: Vec<Unlike> = [
+        &ANOTHER_SOURCE_ID[..],
+        &ANOTHER_TOKEN,
+        &BAD_NUMBERS,
+        &RESERVED_BITS,
+    ]
+    .into_iter()
+    .flatten()
+    .copied()
+    .collect();
+    unlike_flights_are_dropped(&every);
+}
+
+/// A datagram of a held flight that arrives again, byte for byte, as a
+/// network may duplicate it, is read again with the same result: it is held
+/// beside the first copy and released with the flight, and the flight is not
+/// dropped for the packet numbers the copy repeats.
+///
+/// quinn-proto discards the copy's packets as duplicates, or reads one of
+/// them again, the first packet's, whose number it does not record; either
+/// way the bytes it reads are those it read from the first copy.
+#[test]
+fn a_datagram_that_arrives_twice_is_read_with_the_same_result() {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
+    for layout in LAYOUTS {
+        let flight = three_piece_flight(&*crypto, &hello, &three_shapes(), layout);
+        let (last, earlier) = flight.split_last().expect("a datagram");
+        if earlier.is_empty() {
+            continue;
+        }
+        let mut doubled: Vec<Vec<u8>> = Vec::new();
+        for datagram in earlier {
+            doubled.push(datagram.clone());
+            doubled.push(datagram.clone());
+        }
+        doubled.push(last.clone());
+        let mut screening = Screening::new(hold_policy(&key, &["localhost"], true));
+        released_whole(
+            &mut screening,
+            from(1),
+            &doubled,
+            &format!("every datagram but the last twice, datagrams {layout:?}"),
+        );
+    }
+}
+
 /// The flight after a Retry: the same ClientHello, so the same `enc`, from
 /// the same address, but addressed to the connection ID the Retry chose,
 /// carrying its token, and keyed by that connection ID (RFC 9001 §5.2), so
@@ -2480,7 +2770,12 @@ fn fragments_that_disagree_drop_the_flight() {
     let flight = hold_flight(&*crypto, &CLIENT_CID, &[], &hello, 2);
     let mut changed = hello.clone();
     changed[10] ^= 0x01;
-    let liar = initial(&*crypto, &CLIENT_CID, &crypto_frame_at(0, &changed[..64]));
+    // Numbered 1, after the flight's packet 0, so that only its bytes differ.
+    let liar_shape = Shape {
+        number: 1,
+        ..Shape::default()
+    };
+    let liar = shaped_initial(&*crypto, &liar_shape, &crypto_frame_at(0, &changed[..64]));
 
     let mut screening = Screening::new(hold_policy(&key, &[], false));
     feed(&mut screening, Duration::ZERO, from(1), &flight[..1]);
@@ -3913,9 +4208,20 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let room = HOLD_TOTAL_BYTES - flights * per_flight;
     let b_fits = room / MIN_INITIAL_DATAGRAM - 2;
     let mut records = Vec::new();
+    // The fifty PINGs are one datagram, packet 0, sent fifty times, which the
+    // hold reads again each time with the same result. The ClientHello is
+    // packet 1: under packet 0, with other bytes, it would be a packet quinn
+    // discards as a duplicate.
     for _ in 0..flights {
         records.extend((0..50).map(|_| ping(0)));
-        records.push(sealed(0, crypto_frame_at(0, &named_hello("localhost"))));
+        records.push(Record {
+            source: 0,
+            steps: 0,
+            body: Body::Sealed {
+                selector: 1 << 2,
+                frames: crypto_frame_at(0, &named_hello("localhost")),
+            },
+        });
     }
     records.extend([ping(1), ping(1)]);
     records.extend((0..=b_fits).map(|_| ping(2)));

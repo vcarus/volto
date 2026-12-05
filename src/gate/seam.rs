@@ -144,14 +144,14 @@ impl Screening {
 #[doc(hidden)]
 pub fn held_fragments(datagram: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     let Classified::Opened {
-        frames,
+        first,
         more: Some(more),
         ..
     } = classify(datagram, true)
     else {
         return None;
     };
-    let fragments = flight_fragments(&frames, &more)?;
+    let fragments = flight_fragments(&first.frames, &more)?;
     Some(
         fragments
             .into_iter()

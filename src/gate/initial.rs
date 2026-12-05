@@ -5,6 +5,8 @@
 //! walk of the frames that finds the CRYPTO data. Every byte read here comes
 //! from a peer that has not authenticated.
 
+use std::ops::Range;
+
 use bytes::BytesMut;
 
 use super::MAX_CONNECTION_ID;
@@ -26,6 +28,10 @@ pub(super) const INITIAL_PACKET_TYPE: u8 = 0x00;
 
 /// The Long Packet Type of a Retry packet in QUIC v1 (RFC 9000 §17.2.5).
 const RETRY_PACKET_TYPE: u8 = 0x30;
+
+/// The Reserved Bits of a long header's first byte, which header protection
+/// hides (RFC 9000 §17.2).
+const LONG_RESERVED_BITS: u8 = 0x0c;
 
 /// Offset of the Destination Connection ID Length field in a long header.
 ///
@@ -50,7 +56,7 @@ const FRAME_CONNECTION_CLOSE: u64 = 0x1c;
 pub(super) fn decrypt(
     datagram: &[u8],
     header: &InitialHeader,
-) -> Option<(ClientInitialKeys, BytesMut)> {
+) -> Option<(ClientInitialKeys, Opened)> {
     // The header key (`tls::awslc::keys`) reads its sample from four bytes
     // past the start of the packet number and indexes the buffer it is given
     // without a check, so a packet too short for that would panic rather
@@ -73,14 +79,13 @@ pub(super) fn decrypt(
     //# first Initial packet.
     // The server's own key code, the one its handshakes run (D115).
     let keys = crate::tls::client_initial_keys(&datagram[header.dcid.clone()]);
-    let frames = open_with(&keys, datagram, header)?;
-    Some((keys, frames))
+    let opened = open_with(&keys, datagram, header)?;
+    Some((keys, opened))
 }
 
-/// The frames of every Initial packet coalesced behind the first one of
-/// `datagram`, whose header is `first` and which opened under `keys`, or
-/// `None` when the datagram carries an Initial the hold must not let through
-/// unread.
+/// Every Initial packet coalesced behind the first one of `datagram`, whose
+/// header is `first` and which opened under `keys`, opened, or `None` when
+/// the datagram carries an Initial the hold must not let through unread.
 ///
 /// Only the hold asks for these, because only the hold reads a flight rather
 /// than a packet: a client may put two Initial packets of one first flight
@@ -148,8 +153,8 @@ pub(super) fn coalesced_frames(
     keys: &ClientInitialKeys,
     datagram: &[u8],
     first: &InitialHeader,
-) -> Option<Vec<BytesMut>> {
-    let mut frames = Vec::new();
+) -> Option<Vec<Opened>> {
+    let mut opened = Vec::new();
     let dcid = &datagram[first.dcid.clone()];
     let mut at = first.packet_end;
     while let Some(packet @ [byte, ..]) = datagram.get(at..) {
@@ -168,12 +173,14 @@ pub(super) fn coalesced_frames(
             if packet[header.dcid.clone()] != *dcid {
                 return None;
             }
-            frames.push(open_with(keys, packet, &header)?);
+            let mut follower = open_with(keys, packet, &header)?;
+            follower.packet.shift(at);
+            opened.push(follower);
         }
         // `packet_end` is past the header, so the walk always advances.
         at += header.packet_end;
     }
-    Some(frames)
+    Some(opened)
 }
 
 /// Removes header protection and packet protection from the Initial packet at
@@ -181,11 +188,7 @@ pub(super) fn coalesced_frames(
 ///
 /// `None` for a packet too short for the keys to be applied or one that does
 /// not authenticate; [`decrypt`] says what each means.
-fn open_with(
-    keys: &ClientInitialKeys,
-    datagram: &[u8],
-    header: &InitialHeader,
-) -> Option<BytesMut> {
+fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) -> Option<Opened> {
     let number_end_limit = header.packet_number_offset.checked_add(4)?;
 
     // The other half, which the cipher's sample size decides.
@@ -232,13 +235,62 @@ fn open_with(
     keys.packet
         .decrypt(number, &head[..number_end], &mut frames)
         .ok()?;
-    Some(frames)
+    Some(Opened {
+        frames,
+        packet: Packet {
+            number,
+            number_length,
+            reserved: head[0] & LONG_RESERVED_BITS,
+            scid: header.scid.clone(),
+            token: header.token.clone(),
+        },
+    })
+}
+
+/// One Initial packet the gate opened: its frames, and what the hold
+/// compares between the packets of a flight.
+pub(super) struct Opened {
+    pub(super) frames: BytesMut,
+    pub(super) packet: Packet,
+}
+
+/// What quinn-proto checks of an Initial packet before it reads the packet's
+/// frames into a connection, as the hold compares it between the packets of
+/// one flight (`hold::read_alike`).
+#[derive(Debug, Clone)]
+pub(super) struct Packet {
+    /// The Packet Number field once header protection is removed, which the
+    /// gate opened the packet under as the whole number.
+    pub(super) number: u64,
+    /// How many bytes the Packet Number field takes, one to four.
+    pub(super) number_length: usize,
+    /// The Reserved Bits once header protection is removed.
+    pub(super) reserved: u8,
+    /// The Source Connection ID, as a range into the datagram.
+    pub(super) scid: Range<usize>,
+    /// The Token field, as a range into the datagram.
+    pub(super) token: Range<usize>,
+}
+
+impl Packet {
+    /// Moves the ranges of a packet read from `datagram[at..]` to the same
+    /// bytes counted from the start of `datagram`. They cannot overflow: both
+    /// lie inside the datagram.
+    fn shift(&mut self, at: usize) {
+        self.scid = self.scid.start + at..self.scid.end + at;
+        self.token = self.token.start + at..self.token.end + at;
+    }
 }
 
 /// Where the interesting parts of a long header are.
 pub(super) struct InitialHeader {
     /// The Destination Connection ID, as a range into the datagram.
-    pub(super) dcid: std::ops::Range<usize>,
+    pub(super) dcid: Range<usize>,
+    /// The Source Connection ID, as a range into the datagram.
+    scid: Range<usize>,
+    /// The Token field, as a range into the datagram: empty in a packet type
+    /// without one.
+    token: Range<usize>,
     /// Where the Packet Number field starts.
     packet_number_offset: usize,
     /// One past the last byte of this packet, which may be followed by more.
@@ -274,19 +326,18 @@ impl InitialHeader {
         if scid_length > MAX_CONNECTION_ID {
             return None;
         }
-        at = at.checked_add(scid_length)?;
-        if at > datagram.len() {
-            return None;
-        }
+        let scid = at..at.checked_add(scid_length)?;
+        datagram.get(scid.clone())?;
+        at = scid.end;
 
         // The Token Length and Length fields are QUIC varints (RFC 9000 §16).
+        let mut token_field = at..at;
         if token {
             let (token_length, read) = peek_varint(datagram.get(at..)?)?;
             at = at.checked_add(read)?;
-            at = at.checked_add(usize::try_from(token_length).ok()?)?;
-            if at > datagram.len() {
-                return None;
-            }
+            token_field = at..at.checked_add(usize::try_from(token_length).ok()?)?;
+            datagram.get(token_field.clone())?;
+            at = token_field.end;
         }
 
         let (length, read) = peek_varint(datagram.get(at..)?)?;
@@ -298,6 +349,8 @@ impl InitialHeader {
 
         Some(Self {
             dcid,
+            scid,
+            token: token_field,
             packet_number_offset,
             packet_end,
         })
