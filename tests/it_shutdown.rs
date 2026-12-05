@@ -511,8 +511,12 @@ async fn a_server_with_no_connections_stops() {
 /// peer that is under no obligation to read anything. Every other write in this
 /// server that depends on the peer taking it is bounded by one idle timeout
 /// (`h3api::Stream::respond_within`); this one is too.
+///
+/// The connection's closing line grades the ending as a drain: the GOAWAY was
+/// given up on, and the connection had nothing left to serve.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
+    let buffer = common::SharedBuffer::shared(FILTER);
     let mut server = TestServer::start_with(&format!(
         "shutdown_grace = 300\n[limits]\nmax_idle_timeout = 1\nkeep_alive_interval = 0\n\
          {ALLOW_PRIVATE}"
@@ -555,6 +559,8 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
         .expect("the server opens its control stream")
         .expect("accept the server's control stream");
 
+    let remote = endpoint.local_addr().expect("the client's address");
+    let mark = buffer.mark();
     let started = std::time::Instant::now();
     server.shutdown();
     server.wait_until_stopped(STOP_TIMEOUT).await;
@@ -566,6 +572,14 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
         elapsed < Duration::from_secs(5),
         "a GOAWAY the peer will not take is bounded by one idle timeout; \
          stopping took {elapsed:?}"
+    );
+
+    let line = buffer
+        .wait_for_line(mark, &["connection closed", &format!("remote={remote} ")])
+        .await;
+    assert!(
+        line.contains(" INFO ") && line.contains("reason=\"drained\""),
+        "a GOAWAY given up on is graded as a drain; line was:\n{line}"
     );
 }
 
