@@ -292,8 +292,9 @@ struct Scenario {
     /// of `BaseLoss` at zero, so the base loss is always zero, no early probe,
     /// and the startup's one-interval exit from its first packet.
     before: bool,
-    /// Sets `BaseLoss::bound` when `before` is not set. Without it the
-    /// environment variable `LINE_SIM_BOUND_PPM` can set it.
+    /// Sets `BaseLoss::bound` when `before` is not set. Only the two
+    /// scenarios that read `LINE_SIM_BOUND_PPM` set it, so an exported
+    /// variable does not change what an asserted scenario tests.
     bound_ppm: Option<u64>,
     /// Ends the run once the window reaches this many bytes.
     stop_window: Option<u64>,
@@ -754,12 +755,8 @@ impl Sim {
         let mut c = build(sc.packet);
         if sc.before {
             c.before_base_loss();
-        } else {
-            let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
-            c.base.bound = sc
-                .bound_ppm
-                .or_else(|| env("LINE_SIM_BOUND_PPM"))
-                .unwrap_or(c.base.bound);
+        } else if let Some(bound) = sc.bound_ppm {
+            c.base.bound = bound;
         }
         let rtt = Rtt {
             latest: sc.rtt,
@@ -1551,6 +1548,14 @@ fn series() -> bool {
     std::env::var_os("LINE_SIM_SERIES").is_some()
 }
 
+/// [`Scenario::bound_ppm`] from `LINE_SIM_BOUND_PPM`, for the scenarios that
+/// take it from the environment.
+fn bound_from_env() -> Option<u64> {
+    std::env::var("LINE_SIM_BOUND_PPM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+}
+
 const SEEDS: [u64; 3] = [1, 2, 3];
 
 /// The connection window Surge advertises, 16 MiB. A run without a rate
@@ -2049,8 +2054,9 @@ fn a_held_sender_loses_what_the_recorded_sequence_drops() {
 /// per delivered one. Each runs from three starting points behind a policer
 /// of each rate in `LINE_SIM_TRACE_MBPS` (megabits per second, separated by
 /// commas) with 1 MB, at `LINE_SIM_TRACE_RTT_MS`. With `LINE_SIM_TRACE_STRETCH`
-/// each recorded packet's fate is met by that many packets in a row. Prints
-/// only.
+/// each recorded packet's fate is met by that many packets in a row, and with
+/// `LINE_SIM_BOUND_PPM` the base loss is bounded at that many parts per
+/// million. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn recorded_loss_sequences() {
@@ -2102,6 +2108,7 @@ fn recorded_loss_sequences() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(1);
+                sc.bound_ppm = bound_from_env();
                 let name = format!("T {label} {mbps:.0} start{third}");
                 let (before, after) = both(&name, sc, series());
                 let own: Vec<String> = after
@@ -2357,7 +2364,8 @@ fn a_run_depends_only_on_its_scenario() {
 /// `LINE_SIM_TRACE_MS` (none), `LINE_SIM_JITTER_US` (100), `LINE_SIM_EPISODES`
 /// (the episodes of V4, or `quiet_ms,lossy_ms,share`), `LINE_SIM_OUTAGE_AT_MS`,
 /// `LINE_SIM_OUTAGE_LEN_MS` (150) and `LINE_SIM_OUTAGE_IN_PROBE`,
-/// `LINE_SIM_SEED` (1) and `LINE_SIM_QUINN_RULE` for quinn's default loss rule.
+/// `LINE_SIM_SEED` (1), `LINE_SIM_QUINN_RULE` for quinn's default loss rule,
+/// and `LINE_SIM_BOUND_PPM` (the bound of the base loss; 400000).
 /// Runs the controller before the base loss and as it is. Prints only.
 #[test]
 #[ignore = "a scenario for exploring"]
@@ -2381,6 +2389,7 @@ fn a_scenario_from_the_environment() {
     if queue > 0.0 {
         sc = sc.queue(queue, env("LINE_SIM_QUEUE_BYTES", 50e3));
     }
+    sc.bound_ppm = bound_from_env();
     sc.seconds = env("LINE_SIM_SECONDS", 60);
     sc.warmup = env("LINE_SIM_WARMUP", 10);
     let stop: u64 = env("LINE_SIM_STOP_BYTES", 0);
