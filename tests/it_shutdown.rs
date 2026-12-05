@@ -483,7 +483,7 @@ async fn an_idle_server_stops_promptly() {
     server.shutdown();
     // Far below the 300s grace period, which would otherwise be an upper bound
     // on how long an idle process takes to stop.
-    server.wait_until_stopped(Duration::from_secs(15)).await;
+    server.wait_until_stopped(PROMPT_STOP).await;
 }
 
 /// Shutdown before anything ever connects has to work too — the case a failed
@@ -492,7 +492,7 @@ async fn an_idle_server_stops_promptly() {
 async fn a_server_with_no_connections_stops() {
     let mut server = TestServer::start_with("shutdown_grace = 300\n").await;
     server.shutdown();
-    server.wait_until_stopped(Duration::from_secs(15)).await;
+    server.wait_until_stopped(PROMPT_STOP).await;
 }
 
 /// A peer that will not take the GOAWAY must not cost the whole grace period.
