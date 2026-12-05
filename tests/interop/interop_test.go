@@ -52,6 +52,10 @@ const (
 // fires when something is actually broken.
 const exchangeTimeout = 10 * time.Second
 
+// How long a session is read after its last expected reply, to show that
+// nothing more arrives. Loopback delivers in well under a millisecond.
+const surplusWait = 300 * time.Millisecond
+
 // A port volto's default policy refuses (SMTP), used to drive a refusal.
 const deniedPort = 25
 
@@ -419,6 +423,23 @@ func assertSessionsDoNotCrossTalk(t *testing.T, sessions []*masque.Conn, tags []
 				t.Fatalf("session %d round %d: reply = %q, want %q (a reply tagged for another session means datagrams are misrouted)",
 					i, round, buf[:n], want)
 			}
+		}
+	}
+
+	// The replies above must be the only ones. A reply delivered twice, or to
+	// every session, in the last round has no later round to show it, so
+	// each session is read once more, and the read has to run out of time.
+	// masque-go returns os.ErrDeadlineExceeded when it does. Each read gets a
+	// deadline of its own: once a deadline has passed, masque-go can report
+	// it even with a datagram waiting.
+	for i, session := range sessions {
+		if err := session.SetReadDeadline(time.Now().Add(surplusWait)); err != nil {
+			t.Fatalf("session %d: setting a read deadline: %v", i, err)
+		}
+		buf := make([]byte, 65535)
+		n, _, err := session.ReadFrom(buf)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("session %d: a datagram beyond its own replies arrived: %q (%v)", i, buf[:n], err)
 		}
 	}
 }
