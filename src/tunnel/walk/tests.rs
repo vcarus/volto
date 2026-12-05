@@ -24,6 +24,14 @@ fn v6() -> Option<Family> {
     Some(Family::Ipv6)
 }
 
+// -----------------------------------------------------------------------
+// The stagger and the budget
+// -----------------------------------------------------------------------
+//
+// When each address of one list starts, which attempt wins, how many are
+// in flight, the spare slots they hold, and the one budget the whole walk
+// draws on.
+
 /// An address that has not answered after [`CONNECT_ATTEMPT_DELAY`]
 /// is joined by the next one, not given up on. The next one answers
 /// and wins, and the silent one is dropped at that moment.
@@ -698,6 +706,15 @@ async fn the_attempt_that_did_not_win_is_closed() {
     assert_eq!(read, 0, "something was written on the attempt that lost");
 }
 
+// -----------------------------------------------------------------------
+// The other family
+// -----------------------------------------------------------------------
+//
+// The other family's lookup behind the first addresses, through
+// `Lab::tcp`, which runs the tunnels' own resolution before the walk: when
+// it is waited for, when its addresses join the list, and what a lookup
+// that gives nothing leaves.
+
 /// Row 1: a name with both families whose preferred address connects
 /// waits for the preferred answer and not for the other one.
 #[tokio::test(start_paused = true)]
@@ -1018,6 +1035,14 @@ async fn a_second_lookup_that_gives_nothing_leaves_the_last_connect_failure() {
         assert_eq!(lab.dialled(), vec![(at("192.0.2.1"), ms(0))]);
     }
 }
+
+// -----------------------------------------------------------------------
+// The addresses that did not answer (D134)
+// -----------------------------------------------------------------------
+//
+// Which attempts the walk reports as silent, how the addresses the table
+// remembers are ordered and how long the next address waits behind one.
+// The table's own rules are tested in `slow.rs`.
 
 /// An address that was overtaken after [`CONNECT_ATTEMPT_DELAY`] is
 /// remembered, and the next walk over the same target tries it after

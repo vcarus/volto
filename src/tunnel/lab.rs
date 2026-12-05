@@ -1,5 +1,6 @@
 //! The stand-in resolver and dialler that the tests of name resolution, the
-//! walk, the judgement of a target and CONNECT-UDP share.
+//! walk, the table of addresses that did not answer, the judgement of a target
+//! and CONNECT-UDP share.
 //!
 //! A stand-in takes the place of `getaddrinfo` behind the real lookup budget,
 //! and answers each family after a delay on tokio's paused clock, so a test
