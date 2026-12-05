@@ -26,15 +26,15 @@ use std::time::Duration;
 /// it had more to send, and how fast it had been at its best, which is what a
 /// reader needs to find the connections worth a closer look.
 ///
-/// Four more readings come from the same intervals, each a mean over them.
-/// The window's turnover is the quantity the fault above turns on: how many
-/// minimum RTTs the window took to deliver its own size. The steady gain
-/// allows 1.25 of them on a path without loss, and a window that takes more
-/// delivers less than the estimate it was sized from. The time in flight of
-/// the acknowledged bytes, also in minimum RTTs, is the part of the turnover
-/// that is delay; the rest is a window that was not full. The base loss in
-/// force and the steady gain say how much of the time the controller's two
-/// adjustments of the window were at work.
+/// Five more readings come from the same intervals: four means over them, and
+/// the highest base loss in force. The window's turnover is the quantity the
+/// fault above turns on: how many minimum RTTs the window took to deliver its
+/// own size. The steady gain allows 1.25 of them on a path without loss, and a
+/// window that takes more delivers less than the estimate it was sized from.
+/// The time in flight of the acknowledged bytes, also in minimum RTTs, is the
+/// part of the turnover that is delay; the rest is a window that was not full.
+/// The base loss in force and the steady gain say how much of the time the
+/// controller's two adjustments of the window were at work.
 ///
 /// Counted per sample interval, by its ACK interval. An interval counts when
 /// no startup was in progress before it and no ACK in it found the sender

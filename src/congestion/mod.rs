@@ -232,11 +232,12 @@ pub struct Bbr {
     /// The path's base loss and the reading in progress.
     base: BaseLoss,
     /// Whether the minimum RTT's lifetime is treated as over, so that a probe
-    /// starts at the next ACK that does not find the sender app-limited: set
-    /// when a startup that lost [`base_loss::EARLY_PROBE_PPM`] of its bytes
-    /// or more ends with no reading kept, again for `repeat`, and when
-    /// `confirm` runs out. The rules of these three fields are in the
-    /// [`base_loss`] documentation (D117).
+    /// starts at the next ACK whose sample is above the minimum RTT, that
+    /// does not find the sender app-limited and that comes while no reading
+    /// is open: set when a startup that lost [`base_loss::EARLY_PROBE_PPM`]
+    /// of its bytes or more ends with no reading kept, again for `repeat`,
+    /// and when `confirm` runs out. The rules of these three fields are in
+    /// the [`base_loss`] documentation (D117).
     probe_due: bool,
     /// Whether the early probe repeats: set with `probe_due` at the end of a
     /// startup. Cleared once a reading is kept, when a probe closes short

@@ -94,11 +94,13 @@
 //! regular probe would come when the minimum RTT expires, 10 s after it was
 //! last taken. So when a startup ends having lost [`EARLY_PROBE_PPM`] or more
 //! of its bytes, and no reading is kept, the minimum RTT's lifetime is treated
-//! as over, and the probe starts at the next ACK that does not find the sender
-//! app-limited. Nothing else about the probe changes. After a startup that
-//! lost that much, the path either drops a share of everything or the startup
-//! overshot a limit, and only a reading below the path's rate tells the two
-//! apart. Under that share the factor is under 1.07, and waiting costs little.
+//! as over, and the probe starts at the next ACK whose sample is above the
+//! minimum RTT, that does not find the sender app-limited and that comes while
+//! no reading is open. Nothing else about the probe changes. After a startup
+//! that lost that much, the path either drops a share of everything or the
+//! startup overshot a limit, and only a reading below the path's rate tells the
+//! two apart. Under that share the factor is under 1.07, and waiting costs
+//! little.
 //!
 //! While no reading is kept after such a startup, a probe whose reading closes
 //! short makes the next one due at once, provided it counted at least a
