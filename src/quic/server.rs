@@ -604,6 +604,13 @@ impl Server {
                     };
                     // Read once the connection has ended, so a connection
                     // that ended after the drain closed it is graded as cut.
+                    // An ending read after the flag counts as cut, whenever it
+                    // happened: a connection whose last tunnel ended by itself
+                    // a moment before the grace ran out, and whose task reads
+                    // the flag after `drain` set it, is logged `grace_expired`
+                    // too. Its completed drain cannot be told from the one the
+                    // endpoint's close causes without more state, because both
+                    // reach this task as the same `Ok(())`.
                     Some(if grace_expired.load(Ordering::Acquire) {
                         cut_by_the_grace(closed)
                     } else {
