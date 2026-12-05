@@ -527,10 +527,14 @@ func portOf(t *testing.T, addr string) int {
 // An IPv6 target goes through the template as masque-go's URI template library
 // expands it, percent-encoding each colon of the address (RFC 9298 §3), and
 // the server has to decode it back to ::1. The test skips where the host has no
-// IPv6 loopback.
+// IPv6 loopback, except under CI=true: the GitHub runner has one, and a skip
+// there would leave the case untested without a failure.
 func TestIPv6TargetIsDecodedFromTheTemplate(t *testing.T) {
 	socket, err := net.ListenPacket("udp", "[::1]:0")
 	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("no IPv6 loopback on the runner: %v", err)
+		}
 		t.Skipf("no IPv6 loopback on this host: %v", err)
 	}
 	target := serveEcho(t, socket, 0xA6)
