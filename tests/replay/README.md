@@ -117,13 +117,19 @@ ten thousand tunnels inside a one-second window. The table is a contingency over
 the three, so a planner draws all three from one row.
 
 **`tunnels/fanout` and `tunnels/spacing_within_connection`** are measured over
-*solo epochs* only — the stretches when exactly one connection is open on a
-process, so a tunnel line with no connection identifier on it can still be
-attributed to one. A fifth to a third of all tunnels fall in such a stretch in
-the captures this was built against. The alternative, following stream ids,
-was tried and does not work: ids from every open connection interleave and
-advance past requests that never reach INFO level, and it got the tunnel count
-right for 18% of connections against the closing line's own 100%.
+the tunnel lines joined to the connection that opened them. Since v1.8.9 (D127)
+a tunnel line carries `remote=` directly after `log_id`, the address the
+connection's own lines print, and such a line is joined to the connection open
+under that address. A line from an older release names no connection, and is
+joined only in a *solo epoch*: a stretch when exactly one connection is open on
+the process. Solo epochs are a host's quiet stretches and carried a fifth to a
+third of all tunnels in the captures first built from old lines, so a capture of
+old lines measures these two figures over the connections that ran alone.
+`spacing_within_connection` reports how many lines each method joined
+(`by_remote`, `by_solo_epoch`) and how many it could not. Following stream ids
+instead was tried and does not work: ids from every open connection interleave
+and advance past requests that never reach INFO level, and it got the tunnel
+count right for 18% of connections against the closing line's own 100%.
 
 **Sampled lines.** A policy refusal, an oversize drop and a send-buffer
 eviction are written at INFO only when the count on their connection or session

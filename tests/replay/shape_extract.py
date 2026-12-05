@@ -477,10 +477,10 @@ class Connection:
         "mtu",
         "mtu_black_holes",
         "migrated",
-        "solo_targets",
-        "solo_tunnels",
-        "solo_gaps_us",
-        "last_solo_us",
+        "attributed_targets",
+        "attributed_tunnels",
+        "attributed_gaps_us",
+        "last_attributed_us",
     )
 
     def __init__(self, peer: str, version: str, opened_us: int, rtt_ms: int | None) -> None:
@@ -500,37 +500,40 @@ class Connection:
         self.mtu: int | None = None
         self.mtu_black_holes: int | None = None
         self.migrated = False
-        # Filled only while this connection is the sole open one on its process;
-        # see `SOLO ATTRIBUTION` below.
-        self.solo_targets: list[str] = []
-        self.solo_tunnels = 0
-        self.solo_gaps_us: list[int] = []
-        self.last_solo_us: int | None = None
+        # The tunnel lines joined to this connection; see `ATTRIBUTION` below.
+        self.attributed_targets: list[str] = []
+        self.attributed_tunnels = 0
+        self.attributed_gaps_us: list[int] = []
+        self.last_attributed_us: int | None = None
 
 
-# SOLO ATTRIBUTION
-# ----------------
-# A tunnel line carries a stream id but not the connection it belongs to, and a
-# stream id is only unique within a connection. On a host serving several
-# connections at once there is therefore no way to say which connection opened
-# a given tunnel -- stream ids from every open connection interleave, and they
-# advance past requests that never reached INFO level, so following the
-# sequence does not identify one either (measured: 18% of connections got their
-# tunnel count right that way, against 100% from the closing line's own
-# `tunnels=`).
-#
-# What *is* unambiguous is a tunnel that arrives while exactly one connection is
-# open on that process. Those stretches are called solo epochs here, and they
-# carry a fifth to a third of all tunnels in the captures this was built
-# against, which is enough to measure two things nothing else gives:
+# ATTRIBUTION
+# -----------
+# Two things the replayer needs appear on no closing line, and are measured by
+# joining tunnel lines to the connection that opened them:
 #
 #   * how a connection's tunnels are spaced in time, and
-#   * how many *distinct* targets a connection has touched after n tunnels,
+#   * how many *distinct* targets a connection has touched after n tunnels.
 #
-# both of which the replayer needs and neither of which appears on the closing
-# line. Everything else per connection -- lifetime, tunnel count, bytes,
-# packets, loss, dropped datagrams -- is read off the closing line, exactly,
-# for every connection.
+# Since v1.8.9 (D127) the TCP, UDP and blackhole lines carry `remote=` directly
+# after `log_id`, and the policy refusal line does too in later releases. That
+# is the address the connection's own `connection established` line prints, so
+# such a line is joined to the connection open on its process under that
+# address, whatever else is open beside it.
+#
+# A line from an older release carries a stream id but not its connection, and
+# a stream id is only unique within one; ids from every open connection
+# interleave and advance past requests that never reached INFO level, so
+# following them does not identify a connection either (measured: 18% of
+# connections got their tunnel count right that way). Such a line is joined
+# only when exactly one connection is open on its process, a stretch called a
+# solo epoch here. Solo epochs are a host's quiet stretches, a fifth to a third
+# of all tunnels in the captures this was first built against, so a capture of
+# old lines measures the two figures over the connections that ran alone.
+#
+# The profile reports how many lines each method joined. Everything else per
+# connection -- lifetime, tunnel count, bytes, packets, loss, dropped datagrams
+# -- is read off the closing line, exactly, for every connection.
 
 
 def reconstruct(events: list[tuple]) -> dict:
@@ -553,6 +556,9 @@ def reconstruct(events: list[tuple]) -> dict:
     # only identity a connection has in the log, and it is reused across
     # processes, so the pid has to be part of the key.
     live: dict[tuple[int, str], Connection] = {}
+    # Tunnel lines by how they were joined to a connection (`ATTRIBUTION`).
+    by_remote = 0
+    by_solo_epoch = 0
     unattributed = 0
 
     # Which release each process is running, so a capture spanning several of
@@ -654,16 +660,26 @@ def reconstruct(events: list[tuple]) -> dict:
         }
         tunnels.append(record)
 
-        open_here = [key for key in live if key[0] == pid]
-        if len(open_here) == 1:
-            connection = live[open_here[0]]
-            connection.solo_tunnels += 1
-            connection.solo_targets.append(record["target"])
-            if connection.last_solo_us is not None:
-                connection.solo_gaps_us.append(stamp - connection.last_solo_us)
-            connection.last_solo_us = stamp
+        if "remote" in fields:
+            # A line that names its connection is joined to it or to nothing:
+            # a connection whose `established` line fell outside the capture is
+            # not open here, and the line is not someone else's.
+            connection = live.get((pid, fields["remote"]))
+            if connection is not None:
+                by_remote += 1
         else:
+            open_here = [key for key in live if key[0] == pid]
+            connection = live[open_here[0]] if len(open_here) == 1 else None
+            if connection is not None:
+                by_solo_epoch += 1
+        if connection is None:
             unattributed += 1
+            continue
+        connection.attributed_tunnels += 1
+        connection.attributed_targets.append(record["target"])
+        if connection.last_attributed_us is not None:
+            connection.attributed_gaps_us.append(stamp - connection.last_attributed_us)
+        connection.last_attributed_us = stamp
 
     return {
         "connections": connections,
@@ -677,6 +693,8 @@ def reconstruct(events: list[tuple]) -> dict:
         "versions": versions,
         "distinct_targets": len(targets),
         "distinct_peers": len(peers),
+        "tunnels_by_remote": by_remote,
+        "tunnels_by_solo_epoch": by_solo_epoch,
         "tunnels_unattributed": unattributed,
     }
 
@@ -747,8 +765,9 @@ def summarize(values: list[int | float], unit: str) -> dict:
 def rarefaction(connections: list[Connection]) -> dict:
     """How many distinct targets a connection has seen after n tunnels.
 
-    Measured over solo epochs only, and reported as the mean over every
-    connection whose solo-attributed sequence reached n, together with how many
+    Measured over the tunnel lines joined to their connection (`ATTRIBUTION`),
+    and reported as the mean over every connection whose joined sequence
+    reached n, together with how many
     connections that was. A replayer reads it as a probability that the next
     tunnel goes somewhere new: `p_new(n) = distinct(n + 1) - distinct(n)`.
 
@@ -759,7 +778,9 @@ def rarefaction(connections: list[Connection]) -> dict:
 
     steps = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597]
     sequences = [
-        connection.solo_targets for connection in connections if connection.solo_targets
+        connection.attributed_targets
+        for connection in connections
+        if connection.attributed_targets
     ]
 
     curve = []
@@ -773,7 +794,8 @@ def rarefaction(connections: list[Connection]) -> dict:
     return {
         "note": (
             "distinct targets after n tunnels on one connection, measured over "
-            "solo epochs; entries are [n, mean distinct, connections sampled]"
+            "the tunnel lines joined to their connection; entries are [n, mean "
+            "distinct, connections sampled]"
         ),
         "curve": curve,
     }
@@ -983,8 +1005,8 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
         live += delta
         concurrency.append(live)
 
-    solo_gaps = [gap // 1000 for c in connections for gap in c.solo_gaps_us]
-    solo_tunnels = sum(c.solo_tunnels for c in connections)
+    attributed_gaps = [gap // 1000 for c in connections for gap in c.attributed_gaps_us]
+    attributed = world["tunnels_by_remote"] + world["tunnels_by_solo_epoch"]
 
     bytes_per_tunnel = [
         (c.tx_bytes + c.rx_bytes) // c.tunnels
@@ -1109,12 +1131,22 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
             "transport_bytes_per_tunnel": summarize(bytes_per_tunnel, "bytes"),
             "spacing_within_connection": {
                 "note": (
-                    "gaps between consecutive tunnels on one connection, "
-                    "measured over solo epochs only"
+                    "gaps between consecutive tunnels on one connection, measured "
+                    "over the tunnel lines joined to their connection: by the "
+                    "line's remote= where it has one, by a solo epoch (one "
+                    "connection open on the process) where it has not. Counts "
+                    "and shares are of lines"
                 ),
-                "attributed": solo_tunnels,
-                "attributed_share": round(solo_tunnels / len(tunnels), 4),
-                "gap": summarize(solo_gaps, "ms"),
+                "attributed": attributed,
+                "attributed_share": round(attributed / len(tunnels), 4),
+                "by_remote": world["tunnels_by_remote"],
+                "by_remote_share": round(world["tunnels_by_remote"] / len(tunnels), 4),
+                "by_solo_epoch": world["tunnels_by_solo_epoch"],
+                "by_solo_epoch_share": round(
+                    world["tunnels_by_solo_epoch"] / len(tunnels), 4
+                ),
+                "unattributed": world["tunnels_unattributed"],
+                "gap": summarize(attributed_gaps, "ms"),
             },
             "fanout": rarefaction(connections),
             "popularity": popularity(tunnels),

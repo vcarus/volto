@@ -75,8 +75,30 @@ SAMPLED = """\
 2026-12-05T11:00:11.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.30:40000 remote_now=192.0.2.30:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=5 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 """
 
+# Two connections open at once, each with two tunnels. Every tunnel line names
+# its connection's `remote`, as the server's have since D127.
+OVERLAPPING = """\
+2026-12-05T12:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.40:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T12:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.41:51001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T12:00:02.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.40:40000 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
+2026-12-05T12:00:03.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.41:51001 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
+2026-12-05T12:00:05.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.40:40000 stream_id=4 authority="mail.example:443" target=198.51.100.9:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
+2026-12-05T12:00:06.000000Z  INFO volto::tunnel::admit: every address of the target is a DNS blackhole log_id="t9hu0cd2" remote=192.0.2.41:51001 stream_id=4 host="ads.example" port=443 addresses=[0.0.0.0:443]
+2026-12-05T12:00:07.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.40:40000 remote_now=192.0.2.40:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=2 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T12:00:08.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.41:51001 remote_now=192.0.2.41:51001 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=2 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+"""
+
 # Every fixture above, for the check against the source.
-FIXTURES = [FIXTURE, GRACE_CUT, SAMPLED]
+FIXTURES = [FIXTURE, GRACE_CUT, SAMPLED, OVERLAPPING]
+
+# A tunnel line as releases before v1.8.9 wrote it, with no `remote`, on the
+# only connection open. Not in `FIXTURES`: the statement in src/ has moved on.
+BEFORE_REMOTE = """\
+2026-11-20T10:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.50:40000 alpn=h3 server_name=proxy.example ech=true rtt_ms=80
+2026-11-20T10:00:01.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 setup_ms=16
+2026-11-20T10:00:03.000000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" stream_id=4 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 setup_ms=16
+2026-11-20T10:00:04.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.50:40000 remote_now=192.0.2.50:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=2 dropped_datagrams=0
+"""
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -272,6 +294,31 @@ class CurrentLogShape(unittest.TestCase):
         self.assertEqual(profile["datagrams"]["oversize_drops_logged"], 3)
         self.assertEqual(profile["datagrams"]["send_buffer_evictions"], 2)
         self.assertEqual(profile["datagrams"]["send_buffer_evictions_logged"], 2)
+
+    def test_a_tunnel_line_with_remote_joins_its_own_connection(self):
+        world = reconstructed(OVERLAPPING)
+        first, second = world["connections"]
+        self.assertEqual((first.attributed_tunnels, second.attributed_tunnels), (2, 2))
+        self.assertEqual(first.attributed_gaps_us, [3_000_000])
+        self.assertEqual(second.attributed_gaps_us, [3_000_000])
+        self.assertEqual(len(set(first.attributed_targets)), 2)
+        self.assertEqual(
+            (world["tunnels_by_remote"], world["tunnels_by_solo_epoch"]), (4, 0)
+        )
+        self.assertEqual(world["tunnels_unattributed"], 0)
+        spacing = shape_extract.build_profile("fixture", world, {}, [])["tunnels"][
+            "spacing_within_connection"
+        ]
+        self.assertEqual((spacing["by_remote"], spacing["by_remote_share"]), (4, 1.0))
+
+    def test_a_tunnel_line_without_remote_is_joined_in_a_solo_epoch(self):
+        world = reconstructed(BEFORE_REMOTE)
+        (connection,) = world["connections"]
+        self.assertEqual(connection.attributed_tunnels, 2)
+        self.assertEqual(connection.attributed_gaps_us, [2_000_000])
+        self.assertEqual(
+            (world["tunnels_by_remote"], world["tunnels_by_solo_epoch"]), (0, 2)
+        )
 
     def test_the_grace_cut_has_one_name_in_every_release(self):
         outcomes = [c.outcome for c in reconstructed(GRACE_CUT)["connections"]]
