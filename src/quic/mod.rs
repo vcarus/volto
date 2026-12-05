@@ -563,7 +563,8 @@ impl Server {
         //
         // Called here, before the task exists, and lock-free apart from the
         // slot's read lock: `Incoming::accept_with` answers the client's Initial
-        // before it returns, which `# The handshake deadline` above depends on.
+        // before it returns, which the handshake deadline in this function's
+        // doc depends on.
         let live = self.live();
         let generation = live.generation.clone();
         let accepted = incoming.accept_with(live.quic.clone());
@@ -948,10 +949,7 @@ fn rebind_socket(
 /// With `interface`, the socket sends and receives through that interface
 /// alone (`IP_BOUND_IF` or `IPV6_BOUND_IF` on macOS), whatever the routing
 /// table says. An IPv6 socket takes IPv6 only.
-pub(crate) fn client_socket(
-    ipv6: bool,
-    interface: Option<NonZeroU32>,
-) -> Result<std::net::UdpSocket> {
+fn client_socket(ipv6: bool, interface: Option<NonZeroU32>) -> Result<std::net::UdpSocket> {
     use socket2::{Domain, Socket, Type};
 
     let (domain, wildcard) = if ipv6 {
@@ -1043,12 +1041,16 @@ async fn establish(
         .handshake_data()
         .and_then(|data| data.downcast::<HandshakeData>().ok());
     let handshake = handshake.as_deref();
+    let alpn = handshake
+        .and_then(|data| data.protocol.as_deref())
+        .map(String::from_utf8_lossy);
+    // The inner name when ECH was accepted.
+    let server_name = handshake.and_then(|data| data.server_name.as_deref());
     info!(
         log_id = "7l4svyo3",
         remote = %peer,
-        alpn = %crate::logfmt::or_dash(handshake.and_then(|data| data.protocol.as_deref()).map(String::from_utf8_lossy)),
-        // The inner name when ECH was accepted.
-        server_name = %crate::logfmt::or_dash(handshake.and_then(|data| data.server_name.as_deref())),
+        alpn = %crate::logfmt::or_dash(alpn),
+        server_name = %crate::logfmt::or_dash(server_name),
         // Whether this handshake used ECH. The startup line's `ech=` says
         // whether a key is loaded.
         ech = handshake.is_some_and(|data| data.ech_accepted),
