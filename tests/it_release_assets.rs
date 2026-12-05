@@ -449,6 +449,32 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
             path.display()
         );
 
+        // The calling step is its name, the call and the target, and nothing
+        // else: an `if:` would skip the build, and `continue-on-error` would
+        // let the job go on past a failed strip check or smoke run.
+        let steps = job_steps(name, "build");
+        let calling = steps
+            .iter()
+            .find(|step| step.iter().any(|line| line.ends_with(RELEASE_BUILD_USES)))
+            .expect("the call was found above");
+        assert_eq!(
+            calling[1..],
+            [
+                RELEASE_BUILD_USES.to_owned(),
+                "with:".to_owned(),
+                "target: ${{ matrix.target }}".to_owned()
+            ],
+            "the step of {} that calls the release build carries more than its \
+             call: {calling:#?}",
+            path.display()
+        );
+        assert!(
+            calling[0].starts_with("- name: "),
+            "the step of {} that calls the release build must open with its name: \
+             {calling:#?}",
+            path.display()
+        );
+
         assert!(
             !workflow_code(name)
                 .iter()
@@ -486,6 +512,41 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
     );
 }
 
+/// No failure in the release build, or in the two workflows that call it, is
+/// let through.
+///
+/// `continue-on-error: true` on a step lets the job go on past that step's
+/// failure, and on a job lets the jobs that need it run as if it had passed.
+/// Anywhere in [`RELEASE_BUILD`] it turns the strip check or the smoke run into
+/// a log line, and in release.yml it lets a red gate or a failed build reach
+/// the draft.
+#[test]
+fn no_failure_in_the_release_build_is_let_through() {
+    for relative in [
+        ".github/actions/release-build/action.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/cross.yml",
+    ] {
+        let found: Vec<String> = yaml_code(relative)
+            .into_iter()
+            .filter(|line| line.trim().starts_with("continue-on-error"))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "{relative} lets a failure through: {found:?}"
+        );
+    }
+}
+
+/// The lines of the `run: |` block of `step`, in order.
+fn run_block(step: &[String]) -> &[String] {
+    let at = step
+        .iter()
+        .position(|line| line == "run: |")
+        .unwrap_or_else(|| panic!("the step has no `run: |` block: {step:#?}"));
+    &step[at + 1..]
+}
+
 /// A green cross build is not evidence that the released binary runs.
 ///
 /// [`RELEASE_BUILD`] runs the built binary, after the build, with `--version`
@@ -521,6 +582,8 @@ fn the_released_binary_is_executed_before_publishing() {
         "target: ${{ inputs.target }}",
         "args: \"--locked --release\"",
         "force-use-cross: true",
+        // The `cross` program that drives the pinned image, by version.
+        "cross-version: v0.2.5",
     ] {
         assert!(
             steps[build].iter().any(|line| line == needle),
@@ -536,18 +599,42 @@ fn the_released_binary_is_executed_before_publishing() {
         build < smoke,
         "the {RELEASE_BUILD} action runs the binary before it builds it"
     );
-    let text = steps[smoke].join("\n");
+    let step = &steps[smoke];
+    let text = step.join("\n");
     for needle in [
-        "--version",
-        "--check-config",
         "if: inputs.target == 'x86_64-unknown-linux-musl'",
+        "shell: bash",
     ] {
         assert!(
-            text.contains(needle),
-            "the smoke step of the {RELEASE_BUILD} action no longer contains \
-             {needle:?}:\n{text}"
+            step.iter().any(|line| line == needle),
+            "the smoke step of the {RELEASE_BUILD} action no longer carries \
+             `{needle}`:\n{text}"
         );
     }
+    // The two runs are whole lines of the block, under `set -euo pipefail`,
+    // and nothing in the step lets a failure of either through.
+    let run = run_block(step);
+    assert_eq!(
+        run.first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the smoke step of the {RELEASE_BUILD} action must stop on the first \
+         failure:\n{text}"
+    );
+    for needle in [
+        "binary=\"target/${{ inputs.target }}/release/volto\"",
+        "\"$binary\" --version",
+        "\"$binary\" --check-config --config \"$work/config.toml\"",
+    ] {
+        assert!(
+            run.iter().any(|line| line == needle),
+            "the smoke step of the {RELEASE_BUILD} action no longer runs \
+             `{needle}`:\n{text}"
+        );
+    }
+    assert!(
+        !run.iter().any(|line| line.contains("||")),
+        "the smoke step of the {RELEASE_BUILD} action lets a failure through:\n{text}"
+    );
 }
 
 /// The release build proves the binary is stripped, for every target.
@@ -597,6 +684,68 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
             step.join("\n")
         );
     }
+
+    // What makes each check fail the step: bash, `set -euo pipefail` first,
+    // and after each `||` an error that ends in `exit 1`.
+    assert!(
+        step.iter().any(|line| line == "shell: bash"),
+        "the strip check of the {RELEASE_BUILD} action no longer runs in bash:\n{}",
+        step.join("\n")
+    );
+    let run = run_block(step);
+    assert_eq!(
+        run.first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the strip check of the {RELEASE_BUILD} action must stop on the first \
+         failure:\n{}",
+        step.join("\n")
+    );
+    let decisions: Vec<usize> = run
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with(" ||") && !line.starts_with("command -v"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        decisions.len(),
+        2,
+        "the strip check of the {RELEASE_BUILD} action decides twice, the floor and \
+         the symbols:\n{}",
+        step.join("\n")
+    );
+    for at in decisions {
+        let failure = run.get(at + 1).map_or("", String::as_str);
+        assert!(
+            failure.starts_with("{ echo \"::error::") && failure.ends_with("; exit 1; }"),
+            "the strip check of the {RELEASE_BUILD} action no longer fails after \
+             `{}`: {failure:?}",
+            run[at]
+        );
+    }
+
+    // Nothing passes cargo another strip setting than Cargo.toml's: not the
+    // environment of the action or of a workflow that calls it, and not cross,
+    // which hands the build only the variables Cross.toml passes through.
+    for relative in [
+        ".github/actions/release-build/action.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/cross.yml",
+    ] {
+        assert!(
+            !yaml_code(relative)
+                .iter()
+                .any(|line| line.contains("CARGO_PROFILE_")),
+            "{relative} sets a cargo profile variable, which can override `strip = true`"
+        );
+    }
+    assert!(
+        !read_text(&repo_root().join("Cross.toml"))
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("CARGO_PROFILE_")),
+        "Cross.toml passes a cargo profile variable into the build, which can \
+         override `strip = true`"
+    );
 
     for name in ["release.yml", "cross.yml"] {
         let path = repo_root().join(".github/workflows").join(name);
@@ -656,6 +805,52 @@ fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
             .iter()
             .any(|line| line.starts_with("- ")),
         "a step now follows the one that creates the release; check that it cannot publish"
+    );
+
+    // That step is the only thing in the file that writes a release, and the
+    // only `draft:` line is its `draft: true`.
+    for writer in ["gh release", "gh api", "--draft=false", "softprops/"] {
+        let found: Vec<&&str> = code.iter().filter(|line| line.contains(writer)).collect();
+        let allowed = usize::from(writer == "softprops/");
+        assert_eq!(
+            found.len(),
+            allowed,
+            "release.yml can write a release outside the step that leaves a draft: \
+             {found:?}"
+        );
+    }
+    let drafts: Vec<&&str> = code
+        .iter()
+        .filter(|line| line.starts_with("draft:"))
+        .collect();
+    assert_eq!(
+        drafts,
+        [&"draft: true"],
+        "release.yml sets `draft:` other than once to true"
+    );
+
+    // The attestation runs on every release, before the release is created.
+    let steps = job_steps("release.yml", "release");
+    let attest = steps
+        .iter()
+        .position(|step| {
+            step_uses(step).is_some_and(|uses| uses.starts_with("actions/attest-build-provenance@"))
+        })
+        .expect("the `release` job attests the tarballs");
+    let create = steps
+        .iter()
+        .position(|step| {
+            step_uses(step).is_some_and(|uses| uses.starts_with("softprops/action-gh-release@"))
+        })
+        .expect("the `release` job creates the release");
+    assert!(
+        attest < create,
+        "the `release` job creates the release before it attests the tarballs"
+    );
+    assert!(
+        !steps[attest].iter().any(|line| line.starts_with("if:")),
+        "the attestation step runs under a condition: {:#?}",
+        steps[attest]
     );
 }
 
@@ -755,6 +950,111 @@ fn the_release_gate_counts_only_a_push_run_on_main() {
             "the release gate counts a run as green without `{condition}`: {green}"
         );
     }
+
+    // The count decides: no green run fails the job.
+    assert_eq!(
+        code.iter()
+            .skip_while(|line| *line != "run: |")
+            .nth(1)
+            .map(String::as_str),
+        Some("set -euo pipefail"),
+        "the release gate must stop on the first failure: {code:#?}"
+    );
+    let decision = code
+        .iter()
+        .position(|line| line == "if [ \"$green\" -eq 0 ]; then")
+        .unwrap_or_else(|| panic!("the release gate no longer fails on no green run: {code:#?}"));
+    assert!(
+        code[decision + 1..]
+            .iter()
+            .take(2)
+            .any(|line| line == "exit 1"),
+        "the release gate finds no green run and does not exit 1: {code:#?}"
+    );
+
+    // And the jobs after it wait for it: `build` needs the gate and `release`
+    // needs `build`, and neither runs under a condition of its own, which
+    // `if: always()` would turn into a run past a failed gate.
+    for (job, needs) in [("build", "needs: ci-passed"), ("release", "needs: build")] {
+        let lines = job_lines("release.yml", job);
+        let keys: Vec<&str> = lines
+            .iter()
+            .filter(|line| indentation(line) == 4)
+            .map(|line| line.trim())
+            .collect();
+        assert!(
+            keys.contains(&needs),
+            "the `{job}` job of release.yml no longer carries `{needs}`: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|key| key.starts_with("if:")),
+            "the `{job}` job of release.yml runs under a condition: {keys:?}"
+        );
+    }
+}
+
+/// The Package step packages the binary the release build checked, under the
+/// crate's own version.
+///
+/// deploy.sh decides "already deployed" by comparing `volto --version` with
+/// the release tag, so a tag that is not the crate's version makes every
+/// timered host reinstall every day; the step refuses one. The binary it
+/// copies is the one [`RELEASE_BUILD`] left for the matrix target, and the
+/// tarball is the directory it filled.
+#[test]
+fn the_package_step_packages_the_checked_binary_under_the_crates_version() {
+    let steps = job_steps("release.yml", "build");
+    let step = steps
+        .iter()
+        .find(|step| step[0] == "- name: Package")
+        .expect("the `build` job of release.yml has a `Package` step");
+    let text = step.join("\n");
+    assert!(
+        !step.iter().any(|line| line.starts_with("if:")),
+        "the Package step runs under a condition:\n{text}"
+    );
+    let run = run_block(step);
+    assert_eq!(
+        run.first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the Package step must stop on the first failure:\n{text}"
+    );
+    for (check, failure) in [
+        (
+            "grep -q \"^version = \\\"${version}\\\"\\$\" Cargo.toml ||",
+            "{ echo \"tag ${GITHUB_REF_NAME} does not match the version in Cargo.toml\" >&2; exit 1; }",
+        ),
+        (
+            "grep -qE \"^version=${version}([[:space:]]|\\$)\" docs/deployment.md ||",
+            "{ echo \"docs/deployment.md's tarball example does not name ${version}\" >&2; exit 1; }",
+        ),
+    ] {
+        let at = run
+            .iter()
+            .position(|line| line == check)
+            .unwrap_or_else(|| panic!("the Package step no longer runs `{check}`:\n{text}"));
+        assert_eq!(
+            run.get(at + 1).map(String::as_str),
+            Some(failure),
+            "the Package step no longer fails after `{check}`:\n{text}"
+        );
+    }
+    for needle in [
+        "version=\"${GITHUB_REF_NAME#v}\"",
+        "name=\"volto-${version}-${{ matrix.target }}\"",
+        "cp \"target/${{ matrix.target }}/release/volto\" \"dist/${name}/\"",
+        "tar -C dist -czf \"${name}.tar.gz\" \"${name}\"",
+    ] {
+        assert!(
+            run.iter().any(|line| line == needle),
+            "the Package step no longer runs `{needle}`:\n{text}"
+        );
+    }
+    assert_eq!(
+        run.iter().filter(|line| line.contains("||")).count(),
+        2,
+        "the Package step lets a failure through:\n{text}"
+    );
 }
 
 /// The cached packages are saved straight after apt wrote them.
@@ -1897,18 +2197,72 @@ fn the_fuzz_smoke_job_runs_every_target() {
 #[test]
 fn the_fuzz_filter_withholds_the_failing_input_in_every_form() {
     let root = repo_root();
-    let workflow = workflow_code("fuzz.yml");
-    assert!(
-        workflow
-            .iter()
-            .any(|line| line.contains("run 2>&1 | awk -f fuzz/withhold-input.awk ;;")),
-        "fuzz.yml pipes the withheld targets through the filter this test runs"
+
+    // The targets that cover code run before authentication, as
+    // fuzz/README.md names them, are all withheld, and every withheld name is
+    // a target.
+    let withheld: Vec<String> = workflow_code("fuzz.yml")
+        .iter()
+        .filter_map(|line| line.trim().strip_prefix("WITHHELD: "))
+        .flat_map(|names| names.split_whitespace().map(str::to_owned))
+        .collect();
+    let targets = fuzz_target_files();
+    for name in ["gate", "hold", "obfuscation", "tls"] {
+        assert!(
+            withheld.iter().any(|withheld| withheld == name),
+            "fuzz.yml's `WITHHELD` does not name `{name}`, which covers code run \
+             before authentication: {withheld:?}"
+        );
+    }
+    for name in &withheld {
+        assert!(
+            targets.contains(name),
+            "fuzz.yml withholds `{name}`, which is not a target: {targets:?}"
+        );
+    }
+
+    // In the Fuzz step of the `fuzz` job, a withheld target's run goes through
+    // the filter, with a trace to keep, and under `pipefail`, so the run's own
+    // status decides the step.
+    let steps = job_steps("fuzz.yml", "fuzz");
+    let step = steps
+        .iter()
+        .find(|step| step[0] == "- name: Fuzz")
+        .expect("the `fuzz` job of fuzz.yml has a `Fuzz` step");
+    let run = run_block(step);
+    let text = step.join("\n");
+    assert_eq!(
+        run.first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the Fuzz step must keep the run's own exit status:\n{text}"
     );
-    assert!(
-        workflow
+    let mut from = 0;
+    for line in [
+        "export RUST_BACKTRACE=1",
+        "case \" $WITHHELD \" in",
+        "*\" ${{ matrix.target }} \"*)",
+        "run 2>&1 | awk -f fuzz/withhold-input.awk ;;",
+        "*) run ;;",
+        "esac",
+    ] {
+        let at = run[from..]
             .iter()
-            .any(|line| line.contains("export RUST_BACKTRACE=1")),
-        "the trace is all the filter keeps of a panic, so the run asks for one"
+            .position(|code| code == line)
+            .unwrap_or_else(|| {
+                panic!("the Fuzz step of fuzz.yml no longer runs `{line}` in its place:\n{text}")
+            });
+        from += at + 1;
+    }
+
+    // And a withheld target's failing input is not uploaded.
+    let upload = steps
+        .iter()
+        .find(|step| step[0] == "- name: Upload the failing input")
+        .expect("the `fuzz` job of fuzz.yml has an upload step");
+    assert!(
+        upload.iter().any(|line| line
+            == "if: failure() && !contains(format(' {0} ', env.WITHHELD), format(' {0} ', matrix.target))"),
+        "the upload step of fuzz.yml no longer skips a withheld target: {upload:#?}"
     );
 
     // Every line that carries input holds one of these.
@@ -2301,6 +2655,8 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         ("TimeoutStartSec", "15"),
         ("WatchdogSec", "60"),
         ("Restart", "on-failure"),
+        // The signal the server drains on.
+        ("KillSignal", "SIGTERM"),
         ("UMask", "0077"),
         ("ProcSubset", "pid"),
         ("RemoveIPC", "yes"),
