@@ -356,13 +356,12 @@ where
     // every refusal already answered by the time this returns; see
     // [`tunnel::admit_target`]. An accepted TCP tunnel carries no response
     // fields of its own, so the 200-then-close path is handed an empty list.
-    let admitted = tunnel::admit_target(&host, port, ctx, stream, Fields::new).await?;
     let tunnel::Admitted {
         addresses: first,
         mut later,
         resolve,
         ..
-    } = admitted;
+    } = tunnel::admit_target(&host, port, ctx, stream, Fields::new).await?;
     let later = later.as_mut().map(|other| {
         tunnel::later_addresses(other, &ctx.resolver, |addresses| {
             tunnel::usable_addresses(ctx, stream_id, &host, port, addresses)
