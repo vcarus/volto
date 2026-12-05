@@ -313,7 +313,7 @@ impl Policy {
     }
 
     /// Whether the gate judges anything at all.
-    pub fn is_on(&self) -> bool {
+    fn is_on(&self) -> bool {
         !self.names.is_empty() || self.ech.is_some()
     }
 
