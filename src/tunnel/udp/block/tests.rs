@@ -1,39 +1,12 @@
-use tokio::io::Interest;
-
 use super::*;
 
 // -----------------------------------------------------------------------
 // The receive block
 // -----------------------------------------------------------------------
 //
-// A pair of connected loopback sockets stands in for a session's target
-// socket and the target. The socket is driven the way the session drives
-// it, through `async_io` with the interest `UdpSocket::recv` uses.
-
-/// A target socket and the socket of the target it is connected to.
-async fn socket_pair() -> (UdpSocket, UdpSocket) {
-    let ours = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-    ours.connect(target.local_addr().expect("address"))
-        .await
-        .expect("connect");
-    target
-        .connect(ours.local_addr().expect("address"))
-        .await
-        .expect("connect");
-    (ours, target)
-}
-
-/// Sends `payload` from the target and receives it into `packets`.
-async fn deliver(packets: &mut PacketBlock, ours: &UdpSocket, target: &UdpSocket, payload: &[u8]) {
-    target.send(payload).await.expect("send");
-    let len = ours
-        .async_io(Interest::READABLE | Interest::ERROR, || packets.recv(ours))
-        .await
-        .expect("receive");
-    assert_eq!(len, payload.len(), "the packet arrived whole");
-    assert_eq!(packets.payload(), payload);
-}
+// A pair of connected loopback sockets (`socket_pair`) stands in for a
+// session's target socket and the target. The socket is driven the way the
+// session drives it (`deliver`).
 
 /// Payload bytes that differ from packet to packet and within one.
 /// `landed` puts the payload where a receive would, behind the room, on
@@ -257,6 +230,20 @@ async fn a_capsule_from_a_block_without_room_is_copied() {
     assert!(
         std::ptr::eq(packets.payload().as_ptr(), at),
         "the packet after the copied one landed somewhere other than where it was"
+    );
+
+    // A packet longer than the window is copied into the frame too, and
+    // its first copy is let go.
+    let long = payload(5, 8000);
+    deliver(&mut packets, &ours, &target, &long).await;
+    let frame = packets.take_capsule();
+    assert_eq!(
+        &frame[h3api::DATA_HEADER_ROOM..],
+        &capsule::encode_datagram(datagram::CONTEXT_ID_UDP_PAYLOAD, &long)[..]
+    );
+    assert!(
+        !packets.holds_copy(),
+        "the long packet's copy is still held"
     );
 }
 

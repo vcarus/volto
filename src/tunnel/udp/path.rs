@@ -76,7 +76,9 @@ impl DatagramPath {
             self.refresh_limit(ctx);
             if encoded_len > self.limit {
                 // Dropped before it is cut off the block, so its bytes go to
-                // the next packet.
+                // the next packet. A packet longer than the window always
+                // comes here, and its copy is freed now.
+                packets.discard();
                 self.report_oversize(ctx, self.oversize_drops.record(), encoded_len);
                 return false;
             }
@@ -193,7 +195,7 @@ mod tests {
 
     use super::*;
     use crate::tunnel::quota::QUEUED_DATAGRAM_COST;
-    use crate::tunnel::udp::block::landed;
+    use crate::tunnel::udp::block::{deliver, landed, socket_pair};
 
     // -----------------------------------------------------------------------
     // The QUIC datagram path
@@ -285,6 +287,44 @@ mod tests {
         assert_eq!(path.oversize_drops.seen(), 0, "a packet that fits is sent");
         assert_eq!(path.limit, limit);
         assert!(!packets.prepared(), "the packet was cut off the block");
+    }
+
+    /// A packet longer than the window, which the datagram path always drops,
+    /// lets go of its copy at the drop, so the session goes back to its wait
+    /// holding its block and nothing else.
+    ///
+    /// 8000 bytes stays under the 9216-byte datagram limit macOS applies by
+    /// default, so the test runs on both hosts.
+    #[tokio::test]
+    async fn a_dropped_long_packet_releases_its_copy() {
+        let (ctx, _peer) = datagram_context().await;
+        let limit = ctx
+            .quic
+            .max_datagram_size()
+            .expect("the peer accepts datagrams");
+        let mut path = DatagramPath::new(4, 1, limit);
+        let mut packets = PacketBlock::new(1);
+        let (ours, target) = socket_pair().await;
+
+        deliver(&mut packets, &ours, &target, &[6; 8000]).await;
+        assert!(
+            packets.holds_copy(),
+            "a packet longer than the window is copied out of the overflow"
+        );
+
+        assert!(
+            !path.send(&ctx, &mut packets),
+            "a packet over the limit is dropped"
+        );
+        assert_eq!(path.oversize_drops.seen(), 1);
+        assert!(
+            !packets.holds_copy(),
+            "the dropped packet's copy is still held"
+        );
+        assert!(
+            packets.prepared(),
+            "the block keeps its prefix for the next receive"
+        );
     }
 
     /// Evictions are graded exactly as a reading before every send grades

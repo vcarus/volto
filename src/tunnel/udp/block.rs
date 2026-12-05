@@ -57,7 +57,10 @@ pub const RECV_WINDOW: usize = 2 * 1024;
 ///
 /// Nothing until the target first sends: the block is allocated by the first
 /// receive, which runs only once the socket is readable. From then on a
-/// session holds one block across every wait, 16 KiB. The overflow buffer is
+/// session holds one block across every wait, 16 KiB. A packet longer than
+/// the window is copied out of the overflow buffer, and the copy is let go
+/// before the next wait: it is cut off for the capsule path, and dropped
+/// with the packet on the datagram path. The overflow buffer is
 /// one per runtime thread rather than one per session, 63479 bytes, and is
 /// allocated by the first receive of any length on that thread, because every
 /// receive offers it.
@@ -237,6 +240,16 @@ impl PacketBlock {
         self.block.split_to(self.room + self.len)
     }
 
+    /// Drops the packet in hand without sending it.
+    ///
+    /// A packet in the block stays where it is, and the next receive lands
+    /// over it. The copy of a packet longer than the window is freed here, so
+    /// that the session does not hold up to 64 KiB more than its block across
+    /// the waits until its target next sends.
+    pub(super) fn discard(&mut self) {
+        self.spilled = None;
+    }
+
     /// The packet in hand as an HTTP Datagram, cut off the block.
     ///
     /// Byte for byte what [`datagram::encode_udp_payload`] makes of
@@ -261,7 +274,10 @@ impl PacketBlock {
         let front = h3api::DATA_HEADER_ROOM + header;
 
         let Some(skip) = self.room.checked_sub(front) else {
-            return capsule::udp_payload_block(self.payload());
+            let frame = capsule::udp_payload_block(self.payload());
+            // The frame is a copy, so the copy of a long packet is not needed.
+            self.spilled = None;
+            return frame;
         };
 
         let room = self.room;
@@ -281,6 +297,12 @@ impl PacketBlock {
     pub(super) fn prepared(&self) -> bool {
         self.prepared
     }
+
+    /// Whether a copy of a packet longer than the window is held.
+    #[cfg(test)]
+    pub(super) fn holds_copy(&self) -> bool {
+        self.spilled.is_some()
+    }
 }
 
 /// Puts `payload` in `packets` as a receive would, without a socket.
@@ -293,6 +315,42 @@ pub(super) fn landed(packets: &mut PacketBlock, payload: &[u8]) {
     packets.block[room..room + payload.len()].copy_from_slice(payload);
     packets.len = payload.len();
     packets.spilled = None;
+}
+
+/// A target socket and the socket of the target it is connected to.
+#[cfg(test)]
+pub(super) async fn socket_pair() -> (UdpSocket, UdpSocket) {
+    let ours = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+    ours.connect(target.local_addr().expect("address"))
+        .await
+        .expect("connect");
+    target
+        .connect(ours.local_addr().expect("address"))
+        .await
+        .expect("connect");
+    (ours, target)
+}
+
+/// Sends `payload` from the target and receives it into `packets`, through
+/// `async_io` with the interest `UdpSocket::recv` uses, as the session does.
+#[cfg(test)]
+pub(super) async fn deliver(
+    packets: &mut PacketBlock,
+    ours: &UdpSocket,
+    target: &UdpSocket,
+    payload: &[u8],
+) {
+    target.send(payload).await.expect("send");
+    let len = ours
+        .async_io(
+            tokio::io::Interest::READABLE | tokio::io::Interest::ERROR,
+            || packets.recv(ours),
+        )
+        .await
+        .expect("receive");
+    assert_eq!(len, payload.len(), "the packet arrived whole");
+    assert_eq!(packets.payload(), payload);
 }
 
 #[cfg(test)]
