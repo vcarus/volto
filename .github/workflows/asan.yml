@@ -70,6 +70,13 @@ jobs:
       # the host and are not what is being tested. CFLAGS and CXXFLAGS are read
       # by aws-lc-sys's cmake build, so libcrypto and libssl are instrumented
       # too and an overrun inside C is reported, not only one in Rust.
+      #
+      # `--lib tls::` is a name filter, and a filter that matches no test runs
+      # none and exits 0. So its output is kept and the run must report one
+      # passing test or more; `pipefail` keeps cargo's exit status through the
+      # `tee`. cargo refuses a `--test` target that does not exist, so the
+      # second command needs no such check. `it_client_tls` is bauta's TLS
+      # client on the same provider against the real server.
       - name: Provider unit tests and handshake tests under AddressSanitizer
         env:
           RUSTFLAGS: -Zsanitizer=address
@@ -78,6 +85,8 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1
         run: |
           set -euo pipefail
-          cargo test --locked --target x86_64-unknown-linux-gnu --lib tls::
+          cargo test --locked --target x86_64-unknown-linux-gnu --lib tls:: | tee asan-lib.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' asan-lib.log
           cargo test --locked --target x86_64-unknown-linux-gnu \
-            --test it_handshake --test it_tls --test it_sni_gate --test it_reload
+            --test it_handshake --test it_tls --test it_sni_gate --test it_reload \
+            --test it_client_tls

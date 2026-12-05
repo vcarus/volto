@@ -1575,6 +1575,64 @@ Reproduce with:
     );
 }
 
+/// The ASan job fails when its library filter runs no test.
+///
+/// `--lib tls::` is a name filter, and a filter that matches no test runs none
+/// and exits 0, so a rename of the `tls` module or of its test module would
+/// leave the job green with nothing run under the sanitizer. The job keeps the
+/// filtered run's output and requires a passing count of one or more, the guard
+/// fuzz.yml's seed step puts on its own filter. `pipefail` keeps cargo's exit
+/// status through the `tee`. The `--test` half needs no guard, because cargo
+/// refuses a test target that does not exist; it is held here so that no
+/// target leaves the list unseen.
+#[test]
+fn the_asan_job_fails_when_its_library_filter_runs_no_test() {
+    let code = job_code("asan.yml", "asan");
+    assert!(
+        code.iter().any(|line| line == "set -euo pipefail"),
+        "the asan job's run step no longer sets `pipefail`, so the `tee` hides \
+         cargo's exit status"
+    );
+
+    let filtered = code
+        .iter()
+        .position(|line| line.contains("--lib tls::"))
+        .expect("the asan job no longer runs the library tests under `--lib tls::`");
+    assert!(
+        code[filtered].ends_with("| tee asan-lib.log"),
+        "the filtered library run of the asan job does not keep its output for \
+         the count check: {}",
+        code[filtered]
+    );
+    assert_eq!(
+        code.get(filtered + 1).map(String::as_str),
+        Some("grep -Eq '^test result: ok\\. [1-9][0-9]* passed' asan-lib.log"),
+        "the line after the filtered library run of the asan job is not the \
+         check that it ran at least one test"
+    );
+
+    let targets = code
+        .iter()
+        .find(|line| line.contains("--test "))
+        .expect("the asan job no longer runs integration tests");
+    for target in [
+        "it_handshake",
+        "it_tls",
+        "it_sni_gate",
+        "it_reload",
+        "it_client_tls",
+    ] {
+        assert!(
+            targets
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair == ["--test", target]),
+            "the asan job no longer runs `--test {target}`: {targets}"
+        );
+    }
+}
+
 /// Both workflows that need nightly name the same dated one.
 #[test]
 fn the_nightly_workflows_name_the_same_toolchain() {
