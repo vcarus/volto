@@ -422,6 +422,11 @@ fn hold_back<R>(
     R: Fn(std::net::SocketAddr) -> Option<Duration>,
 {
     let ago: Vec<Option<Duration>> = tail.iter().map(|address| remembered(*address)).collect();
+    // Nothing remembered, the common case and every CONNECT-UDP walk: nothing
+    // moves, so the list is not rebuilt.
+    if ago.iter().all(Option::is_none) {
+        return;
+    }
     // A remembered address moves only if an address that is not remembered
     // follows it, so the last such address bounds what moves.
     let Some(last_other) = ago.iter().rposition(Option::is_none) else {
