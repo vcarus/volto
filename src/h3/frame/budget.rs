@@ -12,8 +12,8 @@ use crate::varint::len_u64;
 // D77's boundary, written as arithmetic rather than only as prose: the
 // connection budget is a whole number of largest-allowed buffered frames, and
 // at least sixteen of them, so sixteen concurrent full-size field sections fill
-// it and the seventeenth is refused. The count is against this constant, the
-// encoded-octet cap the budget is measured in, and deliberately not against
+// it and the seventeenth is refused. The count is against `MAX_BUFFERED_FRAME`,
+// the encoded-octet cap the budget is measured in, and deliberately not against
 // `quic::INITIAL_BIDI_STREAMS`, which is also sixteen by coincidence and which
 // D98 says must not be tied to it.
 const _: () = assert!(
@@ -132,14 +132,14 @@ impl BufferBudget {
 /// One frame's share of a connection's [`BufferBudget`], given back when it is
 /// dropped (D77).
 ///
-/// It lives in [`State::Buffering`](super::State::Buffering) beside the payload it pays for, so the
-/// share ends when that state does: the frame completes, or the decoder is
-/// dropped with it half-received. A stream can end at any point, mostly by
-/// the peer's choice (a RESET_STREAM, a `STOP_SENDING` answered, the request
-/// deadline of D76, the connection going away), and none of those reaches the
-/// decoding loop. A share not returned on one of them would leak the
-/// connection's allowance until a peer is refused a request it was entitled
-/// to.
+/// It lives in [`State::Buffering`](super::State::Buffering) beside the
+/// payload it pays for, so the share ends when that state does: the frame
+/// completes, or the decoder is dropped with it half-received. A stream can
+/// end at any point, mostly by the peer's choice (a RESET_STREAM, a
+/// `STOP_SENDING` answered, the request deadline of D76, the connection going
+/// away), and none of those reaches the decoding loop. A share not returned on
+/// one of them would leak the connection's allowance until a peer is refused a
+/// request it was entitled to.
 #[derive(Debug)]
 pub(super) struct Charge {
     budget: Arc<BufferBudget>,

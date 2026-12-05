@@ -17,9 +17,9 @@ pub(super) const RESERVED_HTTP2_TYPES: [u64; 4] = [0x02, 0x06, 0x08, 0x09];
 /// arrives on it.
 ///
 /// Two places refuse that frame: [`misplaced`] here, which is the judgement a
-/// request stream's reader acts on, and the arm in `crate::h3::stream` that repeats
-/// the verdict for a decoder already in tunnel mode. Both name the same rule,
-/// so both name it with the same words.
+/// request stream's reader acts on, and the arm in `crate::h3::stream` that
+/// repeats the verdict for a decoder already in tunnel mode. Both name the
+/// same rule, so both name it with the same words.
 pub(in crate::h3) const NON_DATA_FRAME_ON_A_TUNNEL: &str =
     "a frame other than DATA once the CONNECT method had completed";
 
@@ -28,8 +28,8 @@ pub(in crate::h3) const NON_DATA_FRAME_ON_A_TUNNEL: &str =
 /// RFC 9114 states most of its frame rules as "on any other stream" or "once
 /// the CONNECT method has completed", so the same frame type is ordinary on one
 /// stream and a connection error on the next. This is what a decoder knows about
-/// which stream it is serving, and the module-private `misplaced` is the whole
-/// of the rule.
+/// which stream it is serving, and `misplaced` in this module is the whole of
+/// the rule.
 ///
 /// Public for the reason [`FrameDecoder`](super::FrameDecoder) is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
