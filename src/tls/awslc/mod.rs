@@ -476,7 +476,7 @@ impl Level {
     }
 }
 
-/// What the QUIC method callbacks write and the session reads.
+/// The per-connection state that the libssl callbacks and the session share.
 #[derive(Default)]
 struct Shared {
     /// Secrets libssl installed and the session has not handed to quinn yet.
@@ -621,8 +621,9 @@ unsafe extern "C" fn on_handshake_data(
         return 0;
     };
     // SAFETY: AWS-LC passes `len` readable bytes at `data` for the callback's
-    // duration; they are copied into the level's queue. The queue is bounded
-    // by what this server writes, which is its own handshake flight.
+    // duration; they are copied into the level's queue. The queue holds this
+    // endpoint's own handshake flight, which is bounded by what this side
+    // writes.
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
     lock(shared).out[level.index()].extend_from_slice(bytes);
     1
