@@ -914,7 +914,7 @@ impl crypto::ServerConfig for ServerConfig {
 /// runs as. The session holds it so that the SSL_CTX and the callback data its
 /// SSL uses live at least as long as the SSL.
 enum Origin {
-    Server(#[expect(dead_code, reason = "held for its lifetime, never read")] Arc<ServerConfig>),
+    Server(Arc<ServerConfig>),
     Client(Arc<client::ClientConfig>),
 }
 
@@ -960,17 +960,16 @@ struct OuterHello {
     ech: Option<hello::EchOuter>,
 }
 
-/// A new SSL on `ctx` for `side`, with the QUIC method table, the transport
-/// parameters `encoded`, and `shared` in its ex_data slot.
-fn start(
-    ctx: &SslCtx,
-    side: Side,
-    shared: Shared,
-    version: Version,
-    encoded: &[u8],
-) -> Result<(Ssl, Arc<Mutex<Shared>>)> {
+/// A new session on the context of `origin`, on the side `origin` names, with
+/// the QUIC method table, the transport parameters `encoded`, and `shared` in
+/// its SSL's ex_data slot.
+fn start(origin: Origin, shared: Shared, version: Version, encoded: &[u8]) -> Result<Session> {
     ffi::clear_errors();
     let index = session_index()?;
+    let (ctx, side) = match &origin {
+        Origin::Server(config) => (&config.ctx, Side::Server),
+        Origin::Client(config) => (&config.ctx, Side::Client),
+    };
     // SAFETY: `ctx` is a configured SSL_CTX; SSL_new takes its own reference
     // to it and returns a new SSL or null.
     let ssl = Ssl::from_ptr(unsafe { sys::SSL_new(ctx.as_ptr()) }, "SSL_new")?;
@@ -978,8 +977,8 @@ fn start(
     // SAFETY: `ssl` is fresh and owned here. The QUIC method table is a
     // static; AWS-LC copies the transport parameters. `index` is not negative
     // (`session_index`), so `SSL_set_ex_data` does not abort. The ex_data
-    // value is the address of the `Shared` allocation, which the caller's
-    // `Session` keeps alive until after the SSL is freed (field order of
+    // value is the address of the `Shared` allocation, which the `Session`
+    // returned below keeps alive until after the SSL is freed (field order of
     // `Session`).
     unsafe {
         match side {
@@ -1019,7 +1018,19 @@ fn start(
             "SSL_set_ex_data",
         )?;
     }
-    Ok((ssl, shared))
+    Ok(Session {
+        ssl,
+        shared,
+        origin,
+        version,
+        level: Level::Initial,
+        next: None,
+        handshaking: true,
+        got_handshake_data: false,
+        debug_line: side == Side::Server && tracing::enabled!(tracing::Level::DEBUG),
+        initial: Vec::new(),
+        outer: None,
+    })
 }
 
 impl Session {
@@ -1030,20 +1041,7 @@ impl Session {
             keylog: config.keylog.clone(),
             ..Shared::default()
         };
-        let (ssl, shared) = start(&config.ctx, Side::Server, shared, version, encoded)?;
-        Ok(Self {
-            ssl,
-            shared,
-            origin: Origin::Server(config),
-            version,
-            level: Level::Initial,
-            next: None,
-            handshaking: true,
-            got_handshake_data: false,
-            debug_line: tracing::enabled!(tracing::Level::DEBUG),
-            initial: Vec::new(),
-            outer: None,
-        })
+        start(Origin::Server(config), shared, version, encoded)
     }
 
     /// The side this session runs as.

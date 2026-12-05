@@ -27,7 +27,7 @@ use super::{
     GROUPS, Level, OP_NO_TICKET, Origin, Session, Shared, TLS13, lock, session_index, shared, start,
 };
 use crate::hello;
-use crate::quicapi::crypto::{self, Side, TransportParameters};
+use crate::quicapi::crypto::{self, TransportParameters};
 use crate::quicapi::{self, ConnectError};
 
 /// The alert a certificate that is not the pinned one is refused with. RFC
@@ -76,7 +76,7 @@ pub fn client_config(settings: ClientSettings) -> Result<quicapi::ClientConfig> 
 
 /// The client side of the provider: one `SSL_CTX`, shared by every session.
 pub(super) struct ClientConfig {
-    ctx: SslCtx,
+    pub(super) ctx: SslCtx,
     fingerprint: [u8; FINGERPRINT_LEN],
     ech_config_list: Option<Vec<u8>>,
 }
@@ -231,52 +231,40 @@ impl Session {
             pinned: Some(config.fingerprint),
             ..Shared::default()
         };
-        let (ssl, shared) = start(&config.ctx, Side::Client, shared, version, encoded)?;
-        // SAFETY: `ssl` is fresh, owned here, and set up as a client. Every
-        // pointer passed is valid for the duration of its call, and AWS-LC
-        // copies the name, the ALPN list and the ECHConfigList.
+        let session = start(Origin::Client(config.clone()), shared, version, encoded)?;
+        let ssl = session.ssl.as_ptr();
+        // SAFETY: `ssl` is fresh, owned by `session`, and set up as a client.
+        // Every pointer passed is valid for the duration of its call, and
+        // AWS-LC copies the name, the ALPN list and the ECHConfigList.
         unsafe {
             if let Some(name) = server_name {
                 ffi::check(
-                    sys::SSL_set_tlsext_host_name(ssl.as_ptr(), name.as_ptr()),
+                    sys::SSL_set_tlsext_host_name(ssl, name.as_ptr()),
                     "SSL_set_tlsext_host_name",
                 )?;
             }
             // `ssl.h`: this one "returns zero on success and one on failure".
-            if sys::SSL_set_alpn_protos(ssl.as_ptr(), ALPN.as_ptr(), ALPN.len()) != 0 {
+            if sys::SSL_set_alpn_protos(ssl, ALPN.as_ptr(), ALPN.len()) != 0 {
                 bail!("SSL_set_alpn_protos failed: {}", ffi::error_stack());
             }
             // Off by default; set here so that the rule does not rest on a
             // default.
-            sys::SSL_set_enable_ech_grease(ssl.as_ptr(), 0);
+            sys::SSL_set_enable_ech_grease(ssl, 0);
             if let Some(list) = &config.ech_config_list {
                 ffi::check(
-                    sys::SSL_set1_ech_config_list(ssl.as_ptr(), list.as_ptr(), list.len()),
+                    sys::SSL_set1_ech_config_list(ssl, list.as_ptr(), list.len()),
                     "SSL_set1_ech_config_list",
                 )?;
             }
         }
-        let session = Self {
-            ssl,
-            shared,
-            origin: Origin::Client(config),
-            version,
-            level: Level::Initial,
-            next: None,
-            handshaking: true,
-            got_handshake_data: false,
-            debug_line: false,
-            initial: Vec::new(),
-            outer: None,
-        };
-        // SAFETY: `session.ssl` is valid and used by this thread alone. The
-        // QUIC method callbacks run inside the call and lock `shared`, which
-        // is not held here. The first call writes the ClientHello and returns
-        // to wait for the server.
-        let rc = unsafe { sys::SSL_do_handshake(session.ssl.as_ptr()) };
+        // SAFETY: `ssl` is valid and used by this thread alone. The QUIC
+        // method callbacks run inside the call and lock `shared`, which is not
+        // held here. The first call writes the ClientHello and returns to wait
+        // for the server.
+        let rc = unsafe { sys::SSL_do_handshake(ssl) };
         if rc != 1 {
             // SAFETY: as above; SSL_get_error reads the SSL's last result.
-            let error = unsafe { sys::SSL_get_error(session.ssl.as_ptr(), rc) };
+            let error = unsafe { sys::SSL_get_error(ssl, rc) };
             if error != sys::SSL_ERROR_WANT_READ {
                 bail!("SSL_do_handshake failed: {}", ffi::error_stack());
             }
