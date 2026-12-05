@@ -118,7 +118,13 @@ class ProxyClient(QuicConnectionProtocol):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._h3 = H3Connection(self._quic, enable_webtransport=True)
+        # HTTP/3 datagrams (RFC 9297) and nothing more. WebTransport would also
+        # advertise an extension this client does not use, and would accept a
+        # bidirectional stream the server opens. RFC 9114 §6.1: "Clients MUST
+        # treat receipt of a server-initiated bidirectional stream as a
+        # connection error of type H3_STREAM_CREATION_ERROR unless such an
+        # extension has been negotiated."
+        self._h3 = H3Connection(self._quic, enable_datagrams=True)
         self._events = {}  # stream_id -> asyncio.Queue of H3 events
 
     def quic_event_received(self, event):
