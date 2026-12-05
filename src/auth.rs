@@ -109,13 +109,11 @@ impl Denied {
 /// `[security] max_auth_failures` counts. A request carrying no credential value
 /// draws the single [`Denied::Missing`] entry, so there is always at least one,
 /// and never more than [`MAX_CREDENTIAL_VALUES`].
+///
+/// Built only by [`Authenticator::authenticate`] and `From<Denied>`, which
+/// never make it empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Denials {
-    /// The refusal the log line names.
-    reported: Denied,
-    /// The refusals the values after it drew, in the order they were tried.
-    others: Vec<Denied>,
-}
+pub struct Denials(Vec<Denied>);
 
 impl Denials {
     /// The refusal that is reported.
@@ -123,33 +121,25 @@ impl Denials {
     /// The first one, which comes from the highest-priority header, so it is the
     /// one most likely to be the client's real attempt.
     pub fn reported(&self) -> &Denied {
-        &self.reported
+        &self.0[0]
     }
 
     /// The user-id each refused value claimed, in the order they were tried.
     ///
     /// One item per failure to charge, which is what [`Self::charged`] counts.
     pub fn claims(&self) -> impl Iterator<Item = Option<&str>> {
-        std::iter::once(self.reported.username()).chain(self.others.iter().map(Denied::username))
+        self.0.iter().map(Denied::username)
     }
 
     /// How many authentication failures this request is charged.
     pub fn charged(&self) -> usize {
-        1 + self.others.len()
-    }
-
-    /// Records a refusal after the first.
-    fn push(&mut self, denied: Denied) {
-        self.others.push(denied);
+        self.0.len()
     }
 }
 
 impl From<Denied> for Denials {
     fn from(denied: Denied) -> Self {
-        Self {
-            reported: denied,
-            others: Vec::new(),
-        }
+        Self(vec![denied])
     }
 }
 
@@ -202,19 +192,19 @@ impl Authenticator {
             return Ok(None);
         }
 
-        let mut denials: Option<Denials> = None;
+        let mut denials = Vec::new();
 
         for value in credentials(fields) {
             match self.check(value) {
                 Ok(username) => return Ok(Some(username)),
-                Err(reason) => match &mut denials {
-                    Some(denials) => denials.push(reason),
-                    empty => *empty = Some(reason.into()),
-                },
+                Err(reason) => denials.push(reason),
             }
         }
 
-        Err(denials.unwrap_or_else(|| Denied::Missing.into()))
+        if denials.is_empty() {
+            return Err(Denied::Missing.into());
+        }
+        Err(Denials(denials))
     }
 
     /// Validates one credentials field value.
