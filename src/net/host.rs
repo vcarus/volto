@@ -1,3 +1,6 @@
+//! What is asked of this host: whether it holds an address, its descriptor
+//! limits, and a connected UDP socket that does path MTU discovery.
+
 use std::io;
 use std::net::SocketAddr;
 

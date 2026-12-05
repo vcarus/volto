@@ -1,3 +1,6 @@
+//! Name resolution: one lookup of one family or of both, and the D90 budget
+//! of lookup slots every lookup takes.
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
