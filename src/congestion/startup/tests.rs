@@ -46,6 +46,7 @@ fn a_new_connection_uses_the_startup_gain_until_three_samples_have_not_grown_by_
         "growth does not bring the startup back"
     );
 }
+
 #[test]
 fn a_congestion_event_without_growth_ends_the_startup_even_when_app_limited() {
     let mut c = starting();
@@ -72,11 +73,13 @@ fn a_congestion_event_without_growth_ends_the_startup_even_when_app_limited() {
     assert!(c.startup.ended);
     assert_eq!(c.cap, Some(1_500_000), "1.25 x 20 MB/s x 60 ms");
 }
+
 /// Runs one sample interval like [`interval`] that also loses a quarter
 /// of the bytes it acknowledges, a fifth of all its bytes.
 fn lossy_interval(c: &mut Bbr, start: Instant, rate: u64) -> Instant {
     share_interval(c, start, rate, 200_000)
 }
+
 #[test]
 fn a_first_startup_ends_as_it_did_before_the_base_loss() {
     for before in [false, true] {
@@ -98,6 +101,7 @@ fn a_first_startup_ends_as_it_did_before_the_base_loss() {
         );
     }
 }
+
 #[test]
 fn with_a_base_loss_the_startup_ends_above_one_and_a_half_times_it() {
     let mut c = starting();
@@ -112,6 +116,7 @@ fn with_a_base_loss_the_startup_ends_above_one_and_a_half_times_it() {
     share_interval(&mut c, t, 40_000_000, 310_000);
     assert!(c.startup.ended, "31 percent is");
 }
+
 /// A startup whose first interval acknowledges `first` bytes and grows
 /// the estimate from nothing, and whose second acknowledges `second`
 /// bytes, does not grow it by a quarter, and has a congestion event that
@@ -131,6 +136,7 @@ fn two_intervals(first: u64, second: u64, lost: u64, app_limited: bool) -> Bbr {
     interval(&mut c, t, second * 10, app_limited);
     c
 }
+
 #[test]
 fn a_loss_ends_the_startup_only_once_it_has_counted_100_packets() {
     // 100 packets of 1200 bytes are 120 kB.
@@ -139,6 +145,7 @@ fn a_loss_ends_the_startup_only_once_it_has_counted_100_packets() {
     let c = two_intervals(50_000, 50_000, 20_000, false);
     assert!(c.startup.ended, "120 kB counted, 100 packets");
 }
+
 #[test]
 fn an_ecn_mark_ends_the_startup_only_once_it_has_counted_100_packets() {
     let c = two_intervals(59_400, 59_400, 0, false);
@@ -150,6 +157,7 @@ fn an_ecn_mark_ends_the_startup_only_once_it_has_counted_100_packets() {
     let c = two_intervals(2_400, 2_400, 0, true);
     assert!(!c.startup.ended, "a marked handshake");
 }
+
 #[test]
 fn three_intervals_without_growth_end_a_startup_under_100_packets() {
     let mut c = starting();
@@ -163,6 +171,7 @@ fn three_intervals_without_growth_end_a_startup_under_100_packets() {
     interval(&mut c, t, 10_000, false);
     assert!(c.startup.ended, "three samples without growth, on 4 kB");
 }
+
 /// A controller whose startup ended at 15 MB/s by three samples without
 /// growth, and whose estimate has since fallen to `rate` through ten
 /// intervals at that rate. Returns it and when its last interval ended.
@@ -180,6 +189,7 @@ fn fallen_to(rate: u64) -> (Bbr, Instant) {
     assert_eq!(c.rate.max(), Some(rate));
     (c, t)
 }
+
 #[test]
 fn the_startup_gain_returns_after_three_rises_from_below_half_the_peak() {
     let (mut c, mut t) = fallen_to(2_000_000);
@@ -218,6 +228,7 @@ fn the_startup_gain_returns_after_three_rises_from_below_half_the_peak() {
     }
     assert!(!c.startup.ended, "15 MB/s is still the peak");
 }
+
 #[test]
 fn the_startup_gain_does_not_return_without_a_fall_below_half_or_three_rises_in_a_row() {
     // From 8 MB/s, above half of the 15 MB/s peak, three rises.
@@ -254,6 +265,7 @@ fn the_startup_gain_does_not_return_without_a_fall_below_half_or_three_rises_in_
     }
     assert!(c.startup.ended);
 }
+
 #[test]
 fn a_returned_startup_keeps_the_peak_and_the_last_estimate() {
     // The peak stays at 15 MB/s: after the returned startup has ended at
@@ -287,6 +299,7 @@ fn a_returned_startup_keeps_the_peak_and_the_last_estimate() {
     }
     assert!(c.startup.ended, "two rises, not three");
 }
+
 #[test]
 fn a_congestion_event_without_growth_ends_a_returned_startup() {
     let (mut c, mut t) = fallen_to(2_000_000);

@@ -167,6 +167,7 @@ mod tests {
         let (c, _) = ended(51_000, true);
         assert!(!c.probe_due, "a reading is kept");
     }
+
     /// Closes one reading on `c`: a probe entered at `t` after a round trip
     /// of 100 ms in which 150 kB arrived, holding its window for 200 ms from
     /// 10 ms after it, with `acked` bytes arriving and `lost` lost, a ratio
@@ -182,6 +183,7 @@ mod tests {
         end_acks(c, closed, false);
         closed
     }
+
     #[test]
     fn a_first_reading_is_confirmed_by_a_probe_ten_intervals_later() {
         let t0 = Instant::now();
@@ -219,6 +221,7 @@ mod tests {
         assert_eq!(c.base.ppm(), 38_461);
         assert_eq!(c.confirm, None, "3.8 percent");
     }
+
     #[test]
     fn a_short_early_probe_makes_the_next_one_due_when_it_counted_a_quarter_reading_and_lost_five_percent()
      {

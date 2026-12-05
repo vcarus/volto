@@ -245,6 +245,7 @@ mod tests {
             "and is not taken"
         );
     }
+
     /// A probe that is due while the previous probe's reading is still open
     /// waits for it to close, so that the open reading is compared with its
     /// own round trip before the probe and is not dropped.
@@ -271,6 +272,7 @@ mod tests {
         ack(&mut c, closes + ms(1), ms(130), 0, false);
         assert!(c.probe.is_some(), "the probe starts once it has closed");
     }
+
     #[test]
     fn an_app_limited_ack_does_not_start_a_probe() {
         let t0 = Instant::now();
@@ -282,6 +284,7 @@ mod tests {
         ack(&mut c, t0 + ms(12_000), ms(90), 0, false);
         assert!(c.probe.is_some());
     }
+
     #[test]
     fn a_probe_holds_the_window_at_half_the_bdp_and_at_least_four_packets() {
         let t0 = Instant::now();
@@ -296,6 +299,7 @@ mod tests {
         c.on_mtu_update(1452);
         assert_eq!(c.window(), 4 * 1452);
     }
+
     #[test]
     fn a_probe_ends_200_ms_or_one_srtt_after_in_flight_falls_to_its_window() {
         let t0 = Instant::now();
@@ -325,6 +329,7 @@ mod tests {
         c.on_end_acks(drained + ms(300), 0, false, None);
         assert!(c.probe.is_none());
     }
+
     #[test]
     fn the_new_minimum_is_the_third_lowest_arrival_of_the_probe_even_above_the_old_one() {
         let t0 = Instant::now();
@@ -351,6 +356,7 @@ mod tests {
         );
         assert_eq!(c.cap, Some(2_906_250), "1.25 x 15 MB/s x 155 ms");
     }
+
     #[test]
     fn a_probe_with_under_three_arrivals_takes_its_lowest_sample() {
         let t0 = Instant::now();
@@ -363,6 +369,7 @@ mod tests {
         assert!(c.probe.is_none());
         assert_eq!(c.min_rtt, Some((ms(150), t1 + ms(210))));
     }
+
     /// quinn hands every ACK of one endpoint poll the same `now`. A poll that
     /// was held up gives samples that are too short, all under that `now`.
     #[test]
@@ -386,6 +393,7 @@ mod tests {
         ack(&mut c, held + ms(1_000), ms(39), 0, false);
         assert_eq!(c.min_rtt, Some((ms(39), held + ms(1_000))));
     }
+
     #[test]
     fn a_lower_minimum_is_the_highest_of_three_arrivals_within_a_second() {
         let t0 = Instant::now();
@@ -413,6 +421,7 @@ mod tests {
         ack(&mut c, t1 + ms(1_400), ms(40), 0, false);
         assert_eq!(c.min_rtt, Some((ms(40), t1 + ms(1_400))));
     }
+
     #[test]
     fn samples_taken_during_a_probe_do_not_lower_the_estimate() {
         let t0 = Instant::now();

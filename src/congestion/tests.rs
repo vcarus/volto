@@ -18,6 +18,7 @@ fn the_factory_starts_a_connection_in_its_startup_at_quinns_mtu() {
     assert!(c.min_rtt.is_none() && c.probe.is_none() && c.rate.max().is_none());
     assert!(c.recovery.is_none());
 }
+
 /// The window is the cap, and outside a probe the cap is
 /// `max(gain x bandwidth-delay product, initial window)`.
 #[test]
@@ -63,6 +64,7 @@ fn the_window_is_the_cap_and_the_cap_never_goes_below_the_initial_window() {
         );
     }
 }
+
 /// Before the first sample there is no cap, and the window is the initial
 /// window however many bytes are acknowledged: it does not grow by them,
 /// and a loss during the startup does not lower it.
@@ -90,6 +92,7 @@ fn before_the_first_sample_the_window_is_the_initial_window() {
         "the slow-start limit: 240 kB plus the 2 MB acknowledged"
     );
 }
+
 /// During the first startup the window follows the bytes acknowledged
 /// batch by batch, and the limit ends with that startup for good.
 #[test]
@@ -120,6 +123,7 @@ fn the_slow_start_limit_moves_with_each_batch_and_ends_with_the_first_startup() 
     assert_eq!(c.cap, Some(2_596_500));
     assert_eq!(c.window(), 2_596_500);
 }
+
 #[test]
 fn a_cap_too_large_for_u64_saturates_instead_of_wrapping() {
     let mut c = capped();
@@ -130,6 +134,7 @@ fn a_cap_too_large_for_u64_saturates_instead_of_wrapping() {
     assert_eq!(c.cap, Some(u64::MAX));
     assert_eq!(c.window(), u64::MAX);
 }
+
 // The stored cap and window are refreshed at each change of an input. Each
 // test below changes one input and reads the stored window at once.
 #[test]
@@ -142,6 +147,7 @@ fn the_stored_window_follows_each_new_estimate() {
     interval(&mut c, t, 20_000_000, false);
     assert_eq!(c.window(), 1_500_000, "1.25 x 20 MB/s x 60 ms");
 }
+
 #[test]
 fn the_stored_window_follows_the_end_of_the_startup() {
     let mut c = starting();
@@ -159,6 +165,7 @@ fn the_stored_window_follows_the_end_of_the_startup() {
         "the same estimate at 1.25: 1.25 x 15 MB/s x 60 ms"
     );
 }
+
 #[test]
 fn the_stored_window_follows_a_lower_minimum_rtt() {
     let t0 = Instant::now();
@@ -169,6 +176,7 @@ fn the_stored_window_follows_a_lower_minimum_rtt() {
     }
     assert_eq!(c.window(), 562_500, "1.25 x 15 MB/s x 30 ms");
 }
+
 #[test]
 fn the_stored_window_follows_the_start_and_the_end_of_a_probe() {
     let t0 = Instant::now();
@@ -187,6 +195,7 @@ fn the_stored_window_follows_the_start_and_the_end_of_a_probe() {
         "the probe ends: 1.25 x 15 MB/s x 120 ms"
     );
 }
+
 /// A kept reading raises the window at the batch that closes it, with no
 /// sample interval, probe or recovery changing in that batch.
 #[test]
@@ -215,6 +224,7 @@ fn the_stored_window_follows_a_reading_that_closes() {
     c.refresh();
     assert_eq!(stored, (c.cap, c.window));
 }
+
 #[test]
 fn the_stored_window_follows_the_mtu() {
     let t0 = Instant::now();
@@ -225,6 +235,7 @@ fn the_stored_window_follows_the_mtu() {
     c.on_mtu_update(1452);
     assert_eq!(c.window(), 4 * 1452);
 }
+
 /// What a [`Shadowed`] controller saw on a real connection.
 #[derive(Debug, Default)]
 struct Shadow {
@@ -235,6 +246,7 @@ struct Shadow {
     min_rtt: Option<Duration>,
     estimate: Option<u64>,
 }
+
 /// A [`Bbr`] that quinn drives, which is the one way to call
 /// [`Controller::on_ack`] with a real [`RttEstimator`], checked after every
 /// callback.
@@ -243,6 +255,7 @@ struct Shadowed {
     capped: Bbr,
     shadow: Arc<Mutex<Shadow>>,
 }
+
 impl Shadowed {
     fn compare(&self, after: &str, srtt: Option<Duration>) {
         let mut shadow = self.shadow.lock().expect("the shadow lock");
@@ -271,6 +284,7 @@ impl Shadowed {
         shadow.estimate = self.capped.rate.max();
     }
 }
+
 impl Controller for Shadowed {
     fn on_ack(
         &mut self,
@@ -330,6 +344,7 @@ impl Controller for Shadowed {
         self
     }
 }
+
 #[derive(Debug)]
 struct ShadowedConfig(Arc<Mutex<Shadow>>);
 impl ControllerFactory for ShadowedConfig {
@@ -340,6 +355,7 @@ impl ControllerFactory for ShadowedConfig {
         })
     }
 }
+
 /// `on_ack` hands `record_ack` quinn's smoothed RTT, and the stored cap and
 /// window match a fresh computation after every callback: the server sends
 /// 8 MB over a real connection.

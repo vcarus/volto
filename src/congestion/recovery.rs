@@ -133,6 +133,7 @@ mod tests {
         assert!(c.recovery.is_none(), "a packet sent after the last loss");
         assert_eq!(c.window(), 1_125_000, "back at the cap");
     }
+
     #[test]
     fn a_recovery_never_holds_the_window_below_four_packets() {
         let t0 = Instant::now();
@@ -141,6 +142,7 @@ mod tests {
         c.on_end_acks(t0 + ms(5), 0, false, None);
         assert_eq!(c.window(), 4 * 1200);
     }
+
     #[test]
     fn an_ecn_mark_starts_no_recovery() {
         let t0 = Instant::now();
@@ -150,6 +152,7 @@ mod tests {
         assert!(c.recovery.is_none());
         assert_eq!(c.window(), 1_125_000);
     }
+
     /// A recovery that begins during the startup does not lower the window
     /// until the startup has ended, and then it does at once.
     #[test]

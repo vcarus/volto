@@ -269,6 +269,7 @@ mod tests {
         assert_eq!(c.rate.max(), Some(15_000_000), "1.5 MB over 100 ms");
         assert_eq!(c.cap, Some(1_125_000), "1.25 x 15 MB/s x 60 ms");
     }
+
     #[test]
     fn an_app_limited_round_can_raise_the_estimate_but_not_lower_it() {
         let mut c = capped();
@@ -305,6 +306,7 @@ mod tests {
         interval(&mut c, t, 19_000_000, true);
         assert_eq!(c.rate.max(), Some(19_000_000), "a higher one counts");
     }
+
     #[test]
     fn an_ack_compressed_round_is_measured_over_the_time_its_packets_were_sent() {
         let mut c = capped();
@@ -338,6 +340,7 @@ mod tests {
         end_acks(&mut c, t0 + ms(350), false);
         assert_eq!(c.rate.max(), Some(15_000_000), "2.25 MB over 150 ms");
     }
+
     #[test]
     fn the_estimate_forgets_a_sample_after_ten_newer_ones() {
         let mut c = capped();
@@ -355,6 +358,7 @@ mod tests {
         assert_eq!(c.rate.max(), Some(10_000_000));
         assert_eq!(c.cap, Some(750_000), "1.25 x 10 MB/s x 60 ms");
     }
+
     #[test]
     fn a_sample_expires_ten_intervals_later_even_when_they_stored_nothing() {
         let mut c = capped();
@@ -380,6 +384,7 @@ mod tests {
         interval(&mut c, t, 10_000_000, false);
         assert_eq!(c.rate.max(), Some(10_000_000));
     }
+
     #[test]
     fn a_zero_sample_expires_nothing() {
         let mut c = capped();

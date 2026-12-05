@@ -14,6 +14,7 @@ fn floor_counts(c: &Bbr) -> (Duration, Duration, Duration, u64) {
     let r = c.record();
     (r.window_limited, r.floor, r.floor_lossless, r.peak)
 }
+
 /// The record line has a target of its own, so a filter that turns it on
 /// leaves the line per delivery-rate sample off: `volto::congestion=debug`
 /// would write one of those per sample on a production host.
@@ -68,6 +69,7 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
 
     assert!(run("info").is_empty(), "both are debug lines");
 }
+
 /// What the record line reports of the controller. 2 MB/s at 60 ms is a
 /// bandwidth-delay product of 120 kB, so the cap is at its floor; 10 MB/s
 /// gives 750 kB.
@@ -102,6 +104,7 @@ fn the_record_counts_the_time_the_window_held_the_sender_and_the_part_at_the_flo
     interval(&mut c, t, 10_000_000, false);
     assert_eq!(floor_counts(&c), (5 * SRTT, 3 * SRTT, 2 * SRTT, 10_000_000));
 }
+
 /// The interval that the ACK entering a probe closes is counted with the
 /// cap and the window in force before the entry. 5 MB/s at 60 ms is a
 /// bandwidth-delay product of 300 kB: the steady cap is 375 kB, above the
@@ -138,6 +141,7 @@ fn the_interval_a_probes_entry_closes_is_counted_with_the_cap_before_the_probe()
         "and its turnover is that of the steady window"
     );
 }
+
 /// A connection idle for 30 s and then held by its window again counts the
 /// interval from its first send after the gap, not the gap, whether its
 /// last ACK batch emptied the flight or the loss declared after it did.
@@ -177,6 +181,7 @@ fn an_idle_gap_is_not_counted_as_time_the_window_held_the_sender() {
         );
     }
 }
+
 /// quinn calls `on_sent` for a datagram that carries only ACK frames too.
 /// Such a packet is not in flight and is never acknowledged, so an ACK-only
 /// send in the gap does not start the interval: it starts at the send of
@@ -224,6 +229,7 @@ fn an_ack_only_send_in_an_idle_gap_does_not_start_the_interval() {
         );
     }
 }
+
 /// The means of [`Record`], over the same intervals.
 #[test]
 fn the_record_reads_the_time_in_flight_the_base_loss_and_the_gain_as_means() {
@@ -301,6 +307,7 @@ fn the_record_reads_the_time_in_flight_the_base_loss_and_the_gain_as_means() {
         "800 kB, 300 of them for two minimum RTTs"
     );
 }
+
 #[test]
 fn the_record_leaves_out_a_startup_and_a_probe() {
     // A startup: its window is not the steady one.

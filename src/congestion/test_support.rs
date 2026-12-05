@@ -33,6 +33,7 @@ pub(super) const BANDWIDTH: u64 = 15_000_000;
 pub(super) fn starting() -> Bbr {
     build(1200)
 }
+
 /// [`starting`] with the startup ended, so that the cap is 1.25 times the
 /// bandwidth-delay product.
 pub(super) fn capped() -> Bbr {
@@ -41,6 +42,7 @@ pub(super) fn capped() -> Bbr {
     c.slow_start = None;
     c
 }
+
 /// A controller whose bandwidth estimate is [`BANDWIDTH`] in every slot, so
 /// that the empty samples a test's batch ends add do not lower it, and
 /// whose minimum RTT is [`MIN_RTT`], taken at `t0`. Its cap is 1.125 MB.
@@ -50,13 +52,16 @@ pub(super) fn estimated(t0: Instant) -> Bbr {
     ack(&mut c, t0, MIN_RTT, 0, false);
     c
 }
+
 /// An ACK at `at` of `bytes` sent `rtt` before it.
 pub(super) fn ack(c: &mut Bbr, at: Instant, rtt: Duration, bytes: u64, app_limited: bool) {
     c.record_ack(at, at - rtt, bytes, app_limited, SRTT);
 }
+
 pub(super) fn end_acks(c: &mut Bbr, at: Instant, app_limited: bool) {
     c.on_end_acks(at, 0, app_limited, None);
 }
+
 /// Runs one sample interval of `SRTT`, starting where the previous one
 /// ended, whose sample is `rate` bytes per second, and returns when it
 /// ended. `SRTT` is a tenth of a second, so the interval acknowledges a
@@ -67,6 +72,7 @@ pub(super) fn interval(c: &mut Bbr, start: Instant, rate: u64, app_limited: bool
     end_acks(c, end, app_limited);
     end
 }
+
 /// Runs one sample interval like [`interval`] that loses `ppm` of all its
 /// bytes.
 pub(super) fn share_interval(c: &mut Bbr, start: Instant, rate: u64, ppm: u64) -> Instant {

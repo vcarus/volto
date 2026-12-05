@@ -353,6 +353,7 @@ fn the_steady_window_covers_the_base_loss_and_the_probe_and_the_startup_do_not()
     c.refresh();
     assert_eq!(c.cap, Some(2_596_500), "2.885 x 15 MB/s x 60 ms");
 }
+
 #[test]
 fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     let t0 = Instant::now();
@@ -383,6 +384,7 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     assert_eq!(c.base.ppm(), 200_000, "100 kB lost of 500 kB");
     assert_eq!(c.cap, Some(cap * 21 / 16), "(1 + 0.25 x 0.2) / (1 - 0.2)");
 }
+
 #[test]
 fn the_time_threshold_the_window_covers_is_quinns() {
     assert_eq!(

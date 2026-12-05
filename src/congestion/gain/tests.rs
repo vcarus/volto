@@ -642,6 +642,7 @@ fn the_loss_window_counts_packets_of_the_current_mtu() {
         "2.8 MB is under 2000 packets of 1500"
     );
 }
+
 /// The controller feeds the loss windows from its ACKs and losses, and its
 /// cap follows the gain.
 #[test]
@@ -665,6 +666,7 @@ fn the_stored_window_follows_the_steady_gain() {
     assert_eq!(c.gain.permille, 1153, "1250 x 0.923077");
     assert_eq!(c.cap, Some(1_037_700), "1.153 x 15 MB/s x 60 ms");
 }
+
 #[test]
 fn the_gain_starts_again_when_the_startup_gain_returns() {
     let t0 = Instant::now();
@@ -678,6 +680,7 @@ fn the_gain_starts_again_when_the_startup_gain_returns() {
     interval(&mut c, t, BANDWIDTH, false);
     assert_eq!(c.gain, Gain::default());
 }
+
 /// A probe's intervals count as probing for the gain as well.
 #[test]
 fn a_probe_restarts_the_controllers_loss_window() {
