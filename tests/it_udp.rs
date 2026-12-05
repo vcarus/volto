@@ -248,6 +248,64 @@ async fn sessions_requested_together_do_not_cross_talk() {
     no_cross_talk_in_rounds(&client.quic, &tagged).await;
 }
 
+/// [`concurrent_sessions_do_not_cross_talk`] on Quarter Stream IDs either side
+/// of 64, where the variable-length integer that carries one grows from one
+/// byte to two (RFC 9000 §16).
+///
+/// The baseline's sessions sit on IDs 0 to 19 and never leave the one-byte
+/// form. Here refused requests use up stream IDs first, each answered 400 at
+/// once as in `refuses_an_invalid_port_in_the_template`, so the twenty sessions
+/// sit on IDs 54 to 73: ten that take one byte and ten that take two. The
+/// interop baseline `TestSessionsPastQuarterStreamID64DoNotCrossTalk` reaches
+/// two-byte IDs the same way, with all of its sessions past the boundary.
+#[tokio::test]
+async fn sessions_either_side_of_a_two_byte_quarter_stream_id_do_not_cross_talk() {
+    /// The smallest Quarter Stream ID that takes two bytes on the wire.
+    const TWO_BYTES: u64 = 64;
+    /// Requests refused first, so the sessions start ten IDs below the
+    /// boundary.
+    const REFUSED: u64 = TWO_BYTES - 10;
+    const SESSIONS: u8 = 20;
+
+    let server = TestServer::start().await;
+    let mut client = H3Client::connect(&server).await;
+
+    for _ in 0..REFUSED {
+        let response = respond_to(
+            &mut client,
+            connect_udp_request(server.addr, "127.0.0.1", 0),
+        )
+        .await;
+        assert_eq!(response.status, Status::BAD_REQUEST);
+    }
+
+    let mut sessions = Vec::new();
+    for tag in 1..=SESSIONS {
+        let target = spawn_tagged_udp_target(tag).await;
+        let (qsid, stream) = open_udp_session(&mut client, &server, target).await;
+        sessions.push((tag, qsid, stream));
+    }
+
+    // Client request streams are numbered in order from 0, so the IDs follow
+    // the refusals without a gap.
+    let ids: Vec<u64> = sessions.iter().map(|(_, qsid, _)| *qsid).collect();
+    let expected: Vec<u64> = (REFUSED..REFUSED + u64::from(SESSIONS)).collect();
+    assert_eq!(
+        ids, expected,
+        "the sessions must sit on the IDs after the refused requests"
+    );
+    assert!(
+        ids.iter().any(|id| *id < TWO_BYTES) && ids.iter().any(|id| *id >= TWO_BYTES),
+        "the sessions must straddle the two-byte boundary: {ids:?}"
+    );
+
+    let tagged: Vec<(u8, u64)> = sessions
+        .iter()
+        .map(|(tag, qsid, _)| (*tag, *qsid))
+        .collect();
+    no_cross_talk_in_rounds(&client.quic, &tagged).await;
+}
+
 /// A session must survive a datagram carrying an unknown context id.
 ///
 /// RFC 9298 §5 says the receiver "SHALL either drop that datagram silently or
