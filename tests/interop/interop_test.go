@@ -98,6 +98,24 @@ func dialQUIC(t *testing.T, ctx context.Context, curves []tls.CurveID) (*quic.Co
 		t.Fatalf("%s is not set: this suite tests a server started by CI, it does not start one", envAddr)
 	}
 
+	return quic.DialAddr(ctx, addr, &tls.Config{
+		RootCAs:          trustedRoots(t),
+		ServerName:       sni(),
+		NextProtos:       []string{http3.NextProtoH3},
+		CurvePreferences: curves,
+	}, &quic.Config{
+		EnableDatagrams: true,
+		// Large enough that a tunnelled QUIC handshake would still fit; also
+		// what masque-go's own Transport defaults to.
+		InitialPacketSize: 1350,
+	})
+}
+
+// trustedRoots is a pool holding the server's self-signed certificate, read
+// from the file VOLTO_CERT names.
+func trustedRoots(t *testing.T) *x509.CertPool {
+	t.Helper()
+
 	certPath := os.Getenv(envCert)
 	if certPath == "" {
 		t.Fatalf("%s is not set: the server certificate has to be trusted explicitly", envCert)
@@ -110,18 +128,7 @@ func dialQUIC(t *testing.T, ctx context.Context, curves []tls.CurveID) (*quic.Co
 	if !roots.AppendCertsFromPEM(pem) {
 		t.Fatalf("%s = %q contains no certificate", envCert, certPath)
 	}
-
-	return quic.DialAddr(ctx, addr, &tls.Config{
-		RootCAs:          roots,
-		ServerName:       sni(),
-		NextProtos:       []string{http3.NextProtoH3},
-		CurvePreferences: curves,
-	}, &quic.Config{
-		EnableDatagrams: true,
-		// Large enough that a tunnelled QUIC handshake would still fit; also
-		// what masque-go's own Transport defaults to.
-		InitialPacketSize: 1350,
-	})
+	return roots
 }
 
 // sni is the name to validate the server certificate against.

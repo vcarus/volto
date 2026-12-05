@@ -17,7 +17,6 @@ package interop
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"net/http"
@@ -67,28 +66,13 @@ func echEnv(t *testing.T) (string, []byte, []byte) {
 	return addr, decode(envECHConfig), decode(envECHOtherConfig)
 }
 
-// echRoots trusts the server's self-signed certificate, as dialProxy does.
-func echRoots(t *testing.T) *x509.CertPool {
-	t.Helper()
-
-	pem, err := os.ReadFile(os.Getenv(envCert))
-	if err != nil {
-		t.Fatalf("reading %s: %v", envCert, err)
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pem) {
-		t.Fatalf("%s contains no certificate", envCert)
-	}
-	return roots
-}
-
 // dialECH opens a QUIC connection to addr offering ECH under list, or no ECH
 // when list is nil, giving up after idle without an answer.
 func dialECH(t *testing.T, ctx context.Context, addr string, list []byte, idle time.Duration) (*quic.Conn, error) {
 	t.Helper()
 
 	return quic.DialAddr(ctx, addr, &tls.Config{
-		RootCAs:                        echRoots(t),
+		RootCAs:                        trustedRoots(t),
 		ServerName:                     sni(),
 		NextProtos:                     []string{http3.NextProtoH3},
 		MinVersion:                     tls.VersionTLS13,
