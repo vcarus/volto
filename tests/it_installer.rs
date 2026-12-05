@@ -1675,6 +1675,223 @@ fn a_replaced_binary_that_fails_to_restart_is_rolled_back() {
     );
 }
 
+/// A replaced binary that comes up and then is not active at the health check
+/// is rolled back, as a failed restart is: the previous binary and unit go
+/// back and the service is restarted on them.
+///
+/// The health check is the `is-active` after the installer's wait. Two
+/// services reach it: one that was active, is restarted and then dies, and
+/// one that was not active, so the installer takes its `start` arm, and that
+/// never comes up.
+#[test]
+fn a_replaced_binary_that_is_down_at_the_health_check_is_rolled_back() {
+    for (name, service, calls) in [
+        (
+            "replace-dies-after-restart",
+            Service {
+                after_start: Some("failed"),
+                ..Service::steady("active")
+            },
+            "daemon-reload\nenable volto\nis-active --quiet volto\nrestart volto\n\
+             is-active --quiet volto\ndaemon-reload\nrestart volto\n",
+        ),
+        (
+            "replace-never-starts",
+            Service::steady("inactive"),
+            "daemon-reload\nenable volto\nis-active --quiet volto\nstart volto\n\
+             is-active --quiet volto\ndaemon-reload\nrestart volto\n",
+        ),
+    ] {
+        let root = configured_root(name, "");
+        let stubs = plant_root_stubs(&root, 0, "active");
+        plant_systemctl(&stubs, service);
+
+        let output = run_full_install_with_stubs(&root, &stubs, &["--replace-binary"]);
+
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{name}: {}", stdout_of(&output));
+        assert!(
+            stderr.contains(
+                "replacing the binary and unit failed; restored the previous binary and unit"
+            ),
+            "{name}: the run must say what it restored: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("usr/local/bin/volto"))
+                .ok()
+                .as_deref(),
+            Some(OLD_BINARY),
+            "{name}: the previous binary must be back: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/systemd/system/volto.service"))
+                .ok()
+                .as_deref(),
+            Some(OLD_UNIT),
+            "{name}: the previous unit must be back: {stderr}"
+        );
+        assert_eq!(
+            systemctl_calls(&stubs),
+            calls,
+            "{name}: the health check must fail and the rollback restart the service: {stderr}"
+        );
+    }
+}
+
+/// A configured name that is a hard link, or not a regular file, is refused
+/// before the installer changes its owner or mode.
+///
+/// `chown` and `chmod` act on the inode, so on a name with a second link they
+/// would change a file elsewhere on the host as well. Here the key is a second
+/// name of a file outside the config directory, or a directory. The run must
+/// stop with the refusal, before any `chown` names the key, and leave the other
+/// file as it was.
+#[test]
+fn a_key_that_is_a_hard_link_or_not_a_file_is_refused() {
+    for (name, refusal) in [
+        (
+            "key-hard-link",
+            "has more than one hard link; refusing to use it",
+        ),
+        ("key-directory", "is not a regular file; refusing to use it"),
+    ] {
+        let root = configured_root(name, "");
+        let stubs = plant_root_stubs(&root, 0, "active");
+        let key = root.join("etc/volto/key.pem");
+        let outside = root.join("outside-key");
+        fs::remove_file(&key).expect("the planted key must be removable");
+        if name == "key-hard-link" {
+            fs::write(&outside, "a file of root's\n").expect("the outside file must be writable");
+            fs::set_permissions(&outside, fs::Permissions::from_mode(0o600))
+                .expect("the outside file's mode must be settable");
+            fs::hard_link(&outside, &key).expect("the hard link must be creatable");
+        } else {
+            fs::create_dir(&key).expect("the directory must be creatable");
+        }
+
+        let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{name}: {}", stdout_of(&output));
+        assert!(
+            stderr.contains(&format!("{} {refusal}", key.display())),
+            "{name}: the run must refuse the key by name: {stderr}"
+        );
+        let chowns = fs::read_to_string(stubs.join("chown.log")).unwrap_or_default();
+        assert!(
+            !chowns.contains(&key.display().to_string()),
+            "{name}: the key must not be chowned: {chowns}"
+        );
+        if name == "key-hard-link" {
+            assert_eq!(
+                fs::read_to_string(&outside).ok().as_deref(),
+                Some("a file of root's\n"),
+                "{name}: the other name's file must be unchanged"
+            );
+            assert_eq!(
+                fs::metadata(&outside)
+                    .expect("the outside file must be there")
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600,
+                "{name}: the other name's mode must be unchanged"
+            );
+        }
+        assert_eq!(
+            systemctl_calls(&stubs),
+            "",
+            "{name}: nothing may reach the service: {stderr}"
+        );
+    }
+}
+
+/// The certificate swap refuses to overwrite a backup a previous run left
+/// under the name this run would use.
+///
+/// Both backups take one timestamp, to the second, so two runs in one second
+/// would name the same pair. The stand-in `date` answers a fixed time, and a
+/// backup of the certificate or of the key is planted under it first.
+#[test]
+fn a_backup_name_that_is_taken_is_refused() {
+    const STAMP: &str = "20260102030405";
+    for file in ["cert.pem", "key.pem"] {
+        let root = configured_root(&format!("backup-taken-{file}"), "");
+        let stubs = plant_root_stubs(&root, 0, "active");
+        write_executable(
+            &stubs.join("date"),
+            &format!(
+                "#!/bin/sh\n\
+                 [ \"$*\" = +%Y%m%d%H%M%S ] && {{ echo {STAMP}; exit 0; }}\n\
+                 exec '{}' \"$@\"\n",
+                real_tool("date").display()
+            ),
+        );
+        let dir = root.join("etc/volto");
+        let taken = dir.join(format!("{file}.{STAMP}.bak"));
+        fs::write(&taken, "a backup from an earlier run\n").expect("the backup must be writable");
+        let cert = fs::read(dir.join("cert.pem")).expect("the planted certificate");
+        let key = fs::read(dir.join("key.pem")).expect("the planted key");
+
+        let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{file}: {}", stdout_of(&output));
+        assert!(
+            stderr.contains(&format!(
+                "{} already exists; refusing to overwrite it",
+                taken.display()
+            )),
+            "{file}: the run must refuse the taken name: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(&taken).ok().as_deref(),
+            Some("a backup from an earlier run\n"),
+            "{file}: the earlier backup must be unchanged"
+        );
+        assert_eq!(
+            fs::read(dir.join("cert.pem")).ok(),
+            Some(cert),
+            "{file}: the certificate must be unchanged"
+        );
+        assert_eq!(
+            fs::read(dir.join("key.pem")).ok(),
+            Some(key),
+            "{file}: the key must be unchanged"
+        );
+    }
+}
+
+/// A new certificate on a configured host whose service is not running is not
+/// reloaded: there is nothing to reload, and `systemctl reload` would fail the
+/// run before the report. The run asks once and fails at the end on the
+/// service's status, after the report.
+#[test]
+fn a_new_certificate_reloads_only_a_running_service() {
+    let root = configured_root("rerun-force-inactive", "");
+    let stubs = plant_root_stubs(&root, 0, "inactive");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+
+    let stdout = stdout_of(&output);
+    assert!(!output.status.success(), "{stdout}");
+    assert_eq!(
+        systemctl_calls(&stubs),
+        "is-active --quiet volto\nis-active volto\n",
+        "an inactive service must not be reloaded: {stdout}"
+    );
+    assert!(!stdout.contains("reloaded volto"), "{stdout}");
+    assert!(
+        stdout.contains("server-cert-fingerprint-sha256="),
+        "the report must print the new fingerprint: {stdout}"
+    );
+    assert!(
+        stderr_of(&output).contains("volto is inactive after the install"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
 /// The unit is written beside its target and renamed over it, on a first
 /// install, on `--replace-binary` and on its rollback.
 ///
