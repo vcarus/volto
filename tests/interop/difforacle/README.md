@@ -41,7 +41,11 @@ uses an existing binary. `--dump FILE` writes every divergence as
 `kind<TAB>why<TAB>input hex<TAB>volto verdict<TAB>ls-qpack verdict`, which is
 what to hand to a classifier when a run turns up something new.
 
-Exit status is 0 when nothing diverged and 1 otherwise.
+Exit status is 0 when nothing diverged and no side accepted a strictness
+input, and 1 otherwise. The five known causes below diverge in every run of a
+useful size, and ls-qpack accepts the strictness inputs of the MUSTs it does
+not enforce, so a run exits 1 whether or not it found anything new. The status
+cannot tell a new divergence from the known ones; the summary can.
 
 ## Seeds
 
@@ -49,8 +53,10 @@ Every input is derived from `--seed` through one `random.Random`, so a run is
 reproducible from its seed and count alone, and both are printed in the summary.
 Quote them in any report of a finding. Seeds 1, 2 and 3 at `--count 20000` were
 the campaign that produced `tests/it_diff_oracle.rs`; they agree on the same
-five divergence signatures and find no sixth, which is the bar a new seed is
-expected to clear.
+five causes of divergence and find no sixth, which is the bar a new seed is
+expected to clear. The summary groups divergences by input kind as well as by
+direction and error, so one cause can be printed under more than one kind, and
+the number of signatures it prints can be larger than five.
 
 The corpus is not committed. It is a function of the seed, and an input worth
 keeping becomes a Rust regression instead.
@@ -91,7 +97,7 @@ all 256 Huffman symbols one at a time, where both sides must accept and agree.
 
 ## What it found
 
-Five divergence signatures, stable across seeds, none of them a fault in volto.
+Five causes of divergence, stable across seeds, none of them a fault in volto.
 All five are pinned in `tests/it_diff_oracle.rs` with the bytes that produced
 them and the RFC sentence that settles them, so they hold on every `cargo test`
 without Python:

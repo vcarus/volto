@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Runs the four cross-implementation interop suites (masque-go, then
-# aioquic, then sing-box, then curl) against a locally built volto, mirroring the
-# `interop` job in .github/workflows/ci.yml step for step so a local pass
-# predicts a CI pass.
+# aioquic, then sing-box, then curl) against a locally built volto, with the
+# commands and the environment of the `interop` job in
+# .github/workflows/ci.yml, so a local pass predicts a CI pass of the suites.
+# It differs from the job in two ways: the job ends with a check of the unit
+# under systemd, which the dev host cannot run, and the job runs the later
+# suites after one has failed, where this script stops at the first failure.
 # After masque-go it runs a fifth suite (bauta/), which turns the roles
 # around: it drives the locally built bauta, this crate's client, against a
 # server of quic-go and Go's crypto/tls that the suite starts itself.

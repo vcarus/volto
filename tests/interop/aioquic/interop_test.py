@@ -16,8 +16,10 @@ for CONNECT-UDP, but it leaves three holes this suite covers:
 aioquic shares no code, no QUIC stack and no reading of the RFCs with either
 volto or quic-go, so agreement here is a third independent vote.
 
-Like the Go suite, this one is driven by the `interop` job of ci.yml: a real
-volto process is started by CI and its address, SNI, certificate and
+Like the Go suite, this one is driven by the `interop` job of ci.yml, and
+also by the `installed` job of cross.yml against the release binary that
+`script/install-selfsigned.sh` installed under systemd. In both a real volto
+process is started outside this suite, and its address, SNI, certificate and
 credentials arrive in the environment. Nothing here starts a server.
 """
 
