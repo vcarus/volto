@@ -246,12 +246,16 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
 
     let response = respond_to(&mut client, connect_request(&refusing.to_string())).await;
     assert_eq!(response.status, Status::BAD_GATEWAY);
+    // Matched by the connection as well as by the address: the address is a
+    // port the system gave out and took back, and it can give the same port to
+    // another test of this binary, whose refused dial then names it too.
     let unreachable = buffer
         .wait_for_line(
             mark,
             &[
                 " DEBUG ",
                 "failed to connect to target",
+                &format!("remote={remote} "),
                 &format!("authority=\"{refusing}\""),
             ],
         )
@@ -328,12 +332,16 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
     let mut client = H3Client::connect(&server).await;
     let response = respond_to(&mut client, connect_request(&refusing.to_string())).await;
     assert_eq!(response.status, Status::BAD_GATEWAY);
+    // Matched by the connection as well as by the address: the address is a
+    // port the system gave out and took back, and it can give the same port to
+    // another test of this binary, whose refused dial then names it too.
     let unreachable = buffer
         .wait_for_line(
             mark,
             &[
                 " DEBUG ",
                 "failed to connect to target",
+                &format!("remote={} ", client.local_addr()),
                 &format!("authority=\"{refusing}\""),
             ],
         )
