@@ -105,6 +105,7 @@
 
 mod first;
 mod mask;
+mod seam;
 
 use std::fmt;
 use std::io::{self, IoSliceMut};
@@ -127,6 +128,8 @@ use crate::quicapi::{
 };
 use first::{FIRST_ID_LEN, Refused, Tails, WINDOW, ahead, log_refused};
 use mask::{HEAD_LEN, Header, IV_LEN, header, is_long, past_head, split};
+#[doc(hidden)]
+pub use seam::Unmasking;
 
 /// The HKDF label of the mask's AES-256 key.
 const MASK_LABEL: &[u8] = b"volto obfuscation mask";
@@ -160,9 +163,15 @@ pub(crate) struct Keys {
 impl Keys {
     /// The keys derived from `key` by HKDF-SHA256, one per label.
     pub(crate) fn new(key: &ObfuscationKey) -> Self {
+        Self::derive(key.bytes())
+    }
+
+    /// The keys derived from the bytes of a configured key, as [`Keys::new`]
+    /// derives them.
+    fn derive(key: &[u8; OBFUSCATION_KEY_LEN]) -> Self {
         // No salt: the configured key is uniformly random already, so the
         // extraction has nothing to even out.
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(key.bytes());
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(key);
         let mut mask = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
         expand(&prk, MASK_LABEL, &mut *mask);
         let mut clients = Zeroizing::new([0; 8]);

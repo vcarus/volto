@@ -15,6 +15,8 @@ mod socket;
 mod transport;
 
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
+#[doc(hidden)]
+pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;
