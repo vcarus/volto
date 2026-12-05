@@ -1,0 +1,303 @@
+//! The key file's format: reading and writing its two PEM blocks, and the
+//! checks that the ECHConfig it holds is one this server made.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use aws_lc_sys as sys;
+use rustls_pki_types::pem::{PemObject, SectionKind};
+use zeroize::Zeroizing;
+
+use super::super::ffi;
+use super::{
+    ECH_VERSION, EchKey, INFO_LABEL, KEM_X25519_HKDF_SHA256, X25519_KEY_LEN, X25519_PKCS8_PREFIX,
+    base64, hpke_key,
+};
+use crate::hello::Reader;
+
+impl EchKey {
+    /// Reads and checks a key file.
+    ///
+    /// Errors name the file, prefixed `server.ech_key = <path>`, because that is
+    /// where an operator has to look.
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::load_as("server.ech_key", path)
+    }
+
+    /// [`EchKey::load`], with errors prefixed by `setting`: the configuration
+    /// key or the command-line flag that names the file.
+    pub fn load_as(setting: &str, path: &Path) -> Result<Self> {
+        let what = || format!("{setting} = {}", path.display());
+        let text = Zeroizing::new(
+            std::fs::read(path).with_context(|| format!("failed to read {}", what()))?,
+        );
+        Self::from_pem(&text).with_context(what)
+    }
+
+    /// Parses the two PEM blocks and checks that they belong together.
+    ///
+    /// Every decoded block is cleared on drop, on the refusal paths too. The
+    /// PEM parser's own base64 buffer, which held each block as text, is
+    /// dropped uncleared by rustls-pki-types and cannot be reached from here.
+    pub fn from_pem(pem: &[u8]) -> Result<Self> {
+        ffi::clear_errors();
+        let mut key_der: Option<Zeroizing<Vec<u8>>> = None;
+        let mut list: Option<Vec<u8>> = None;
+        for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
+            let (kind, der) = item.context("not a well-formed PEM file")?;
+            // Cleared on every path, the refusals below included: a block of
+            // any kind may hold a private key.
+            let der = Zeroizing::new(der);
+            match kind {
+                SectionKind::PrivateKey => {
+                    ensure!(
+                        key_der.is_none(),
+                        "it holds more than one PRIVATE KEY block"
+                    );
+                    key_der = Some(der);
+                }
+                SectionKind::EchConfigList => {
+                    ensure!(list.is_none(), "it holds more than one ECHCONFIG block");
+                    list = Some(der.to_vec());
+                }
+                other => bail!(
+                    "it holds a {other:?} block, and an ECH key file holds only a PRIVATE KEY and an ECHCONFIG"
+                ),
+            }
+        }
+        let key_der = key_der.context("it holds no PRIVATE KEY block")?;
+        let list = list.context("it holds no ECHCONFIG block")?;
+
+        let config = single_config(&list)?;
+        let fields = ConfigFields::parse(config)?;
+        check_public_name(&fields.public_name)?;
+
+        let private = x25519_from_pkcs8(&key_der)?;
+        let hpke = hpke_key(&private)?;
+
+        let key = Self {
+            hpke,
+            private,
+            info: [INFO_LABEL.as_slice(), config].concat(),
+            config_id: fields.config_id,
+            public_name: fields.public_name,
+            max_name_length: fields.max_name_length,
+            suites: fields.suites,
+        };
+        // AWS-LC's own check of the pair: the version, the KEM, every HPKE
+        // suite, every extension, and that the ECHConfig's public key is the
+        // public half of the private key (`ECHServerConfig::Init`). Run here so
+        // that `--check-config` and a reload refuse what startup would refuse.
+        key.keys()
+            .context("the PRIVATE KEY and the ECHCONFIG do not form a usable ECH key")?;
+        Ok(key)
+    }
+
+    /// The key file's text: the private key and the ECHConfigList.
+    pub fn to_pem(&self) -> Zeroizing<String> {
+        let mut der = Zeroizing::new(Vec::with_capacity(
+            X25519_PKCS8_PREFIX.len() + X25519_KEY_LEN,
+        ));
+        der.extend_from_slice(&X25519_PKCS8_PREFIX);
+        der.extend_from_slice(&self.private[..]);
+        let list = self.config_list();
+        // Sized for both blocks before the first byte is written, so the
+        // string is never moved to a larger buffer, which would leave a copy of
+        // the private key's base64 behind in freed memory.
+        let mut out = Zeroizing::new(String::with_capacity(
+            pem_block_len("PRIVATE KEY", der.len()) + pem_block_len("ECHCONFIG", list.len()),
+        ));
+        pem_block(&mut out, "PRIVATE KEY", &der);
+        pem_block(&mut out, "ECHCONFIG", &list);
+        out
+    }
+}
+
+/// The raw private key of a PKCS#8 X25519 key.
+pub(super) fn x25519_from_pkcs8(der: &[u8]) -> Result<Zeroizing<[u8; X25519_KEY_LEN]>> {
+    let pkey =
+        ffi::private_key_from_der(der).context("the PRIVATE KEY block is not a PKCS#8 key")?;
+    // SAFETY: `pkey` is a parsed key owned here; EVP_PKEY_id only reads it.
+    let id = unsafe { sys::EVP_PKEY_id(pkey.as_ptr()) };
+    ensure!(
+        id == sys::EVP_PKEY_X25519,
+        "the PRIVATE KEY block is not an X25519 key, which is the only ECH key AWS-LC serves"
+    );
+    let mut private = Zeroizing::new([0u8; X25519_KEY_LEN]);
+    let mut len = X25519_KEY_LEN;
+    // SAFETY: `pkey` is an X25519 key; `private` is writable for `len` bytes,
+    // which is passed in and receives the length written.
+    let rc =
+        unsafe { sys::EVP_PKEY_get_raw_private_key(pkey.as_ptr(), private.as_mut_ptr(), &mut len) };
+    ffi::check(rc, "EVP_PKEY_get_raw_private_key")?;
+    ensure!(len == X25519_KEY_LEN, "an X25519 key of {len} bytes");
+    Ok(private)
+}
+
+/// The one ECHConfig inside an ECHConfigList.
+pub(super) fn single_config(list: &[u8]) -> Result<&[u8]> {
+    let (len, rest) = list
+        .split_first_chunk::<2>()
+        .context("the ECHCONFIG block is too short to be an ECHConfigList")?;
+    ensure!(
+        usize::from(u16::from_be_bytes(*len)) == rest.len(),
+        "the ECHCONFIG block's length field does not match its contents"
+    );
+    let (header, _) = rest
+        .split_first_chunk::<4>()
+        .context("the ECHConfigList holds no ECHConfig")?;
+    let config_len = 4 + usize::from(u16::from_be_bytes([header[2], header[3]]));
+    ensure!(
+        config_len <= rest.len(),
+        "the ECHConfig is longer than the ECHConfigList that holds it"
+    );
+    ensure!(
+        config_len == rest.len(),
+        "the ECHConfigList holds more than one ECHConfig, and this server serves one"
+    );
+    Ok(rest)
+}
+
+/// The fields of one ECHConfig this server reports.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ConfigFields {
+    config_id: u8,
+    public_name: String,
+    max_name_length: u8,
+    /// `HpkeSymmetricCipherSuite cipher_suites<4..2^16-4>`, as (KDF, AEAD).
+    pub(super) suites: Vec<(u16, u16)>,
+}
+
+impl ConfigFields {
+    /// Reads the ECHConfig of RFC 9849 §4 for the fields this server reports,
+    /// and refuses with a reason a version or a KEM it does not serve and
+    /// bytes after the contents or after the extensions. AWS-LC checks the
+    /// rest when the key is added (`EchKey::keys`).
+    pub(super) fn parse(config: &[u8]) -> Result<Self> {
+        let mut r = Reader::new(config);
+        let version = r.u16().context(ENDS_EARLY)?;
+        ensure!(
+            version == ECH_VERSION,
+            "the ECHConfig has version {version:#06x}, and this server reads {ECH_VERSION:#06x}"
+        );
+        let contents = r.vec16().context(ENDS_EARLY)?;
+        ensure!(r.is_empty(), "bytes follow the ECHConfig");
+        let mut r = Reader::new(contents);
+        let config_id = r.u8().context(ENDS_EARLY)?;
+        let kem = r.u16().context(ENDS_EARLY)?;
+        ensure!(
+            kem == KEM_X25519_HKDF_SHA256,
+            "the ECHConfig names KEM {kem:#06x}, and this server serves only {KEM_X25519_HKDF_SHA256:#06x}"
+        );
+        r.vec16().context(ENDS_EARLY)?; // public_key
+        let mut list = Reader::new(r.vec16().context(ENDS_EARLY)?);
+        let mut suites = Vec::new();
+        while !list.is_empty() {
+            let kdf = list.u16().context(ENDS_EARLY)?;
+            let aead = list.u16().context(ENDS_EARLY)?;
+            suites.push((kdf, aead));
+        }
+        let max_name_length = r.u8().context(ENDS_EARLY)?;
+        let name = r.vec8().context(ENDS_EARLY)?;
+        r.vec16().context(ENDS_EARLY)?; // extensions
+        ensure!(r.is_empty(), "bytes follow the ECHConfig's extensions");
+        let public_name =
+            String::from_utf8(name.to_vec()).context("the ECHConfig's public name is not text")?;
+        Ok(Self {
+            config_id,
+            public_name,
+            max_name_length,
+            suites,
+        })
+    }
+}
+
+/// What a read off the end of an ECHConfig is reported as.
+const ENDS_EARLY: &str = "the ECHConfig ends early";
+
+/// Refuses a public name a client would ignore the ECHConfig for.
+///
+/// RFC 9849 §4 has `opaque public_name<1..255>`, and §6.1.7: "Clients SHOULD
+/// ignore any ECHConfig structure with a public_name that is not a valid host
+/// name in preferred name syntax (see Section 2 of \[DNS-TERMS\]). That is, to be
+/// valid, the public_name needs to be a dot-separated sequence of LDH labels,
+/// as defined in Section 2.3.1 of \[RFC5890\], where: * the sequence does not
+/// begin or end with an ASCII dot, and * all labels are at most 63 octets.
+/// Clients additionally SHOULD ignore the structure if the final LDH label
+/// either consists of all ASCII digits (i.e., '0' through '9') or is "0x" or
+/// "0X" followed by some, possibly empty, sequence of ASCII hexadecimal digits
+/// (i.e., '0' through '9', 'a' through 'f', and 'A' through 'F')."
+///
+/// An LDH label is ASCII letters, digits and the hyphen, with no hyphen first or
+/// last. AWS-LC's `ssl_is_valid_ech_public_name` applies the same rules, and
+/// `SSL_marshal_ech_config` refuses a name that fails them; this check comes
+/// first so that the error says which rule.
+pub(super) fn check_public_name(name: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "the ECH public name is empty");
+    ensure!(
+        name.len() <= 255,
+        "the ECH public name is {} bytes, and an ECHConfig holds at most 255",
+        name.len()
+    );
+    ensure!(
+        !name.starts_with('.') && !name.ends_with('.'),
+        "the ECH public name {name:?} begins or ends with a dot"
+    );
+    let mut last = "";
+    for label in name.split('.') {
+        ensure!(
+            !label.is_empty(),
+            "the ECH public name {name:?} has an empty label"
+        );
+        ensure!(
+            label.len() <= 63,
+            "the ECH public name {name:?} has a label longer than 63 bytes"
+        );
+        ensure!(
+            label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "the ECH public name {name:?} has a character outside ASCII letters, digits and '-'"
+        );
+        ensure!(
+            !label.starts_with('-') && !label.ends_with('-'),
+            "the ECH public name {name:?} has a label that begins or ends with '-'"
+        );
+        last = label;
+    }
+    let all_digits = last.bytes().all(|b| b.is_ascii_digit());
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_hexdigit()));
+    ensure!(
+        !all_digits && !hex,
+        "the ECH public name {name:?} ends in a numeric label, which a client reads as an IPv4 address"
+    );
+    Ok(())
+}
+
+/// How many bytes [`pem_block`] writes for `der_len` bytes under `label`: the
+/// two boundary lines, and the base64 text in lines of 64 characters, each
+/// with its newline.
+fn pem_block_len(label: &str, der_len: usize) -> usize {
+    let text = der_len.div_ceil(3) * 4;
+    let boundaries = "-----BEGIN -----\n".len() + "-----END -----\n".len() + 2 * label.len();
+    boundaries + text + text.div_ceil(64)
+}
+
+/// Appends one PEM block, 64 base64 characters to a line.
+pub(in super::super) fn pem_block(out: &mut String, label: &str, der: &[u8]) {
+    let text = Zeroizing::new(base64(der));
+    out.push_str("-----BEGIN ");
+    out.push_str(label);
+    out.push_str("-----\n");
+    for line in text.as_bytes().chunks(64) {
+        // base64 output is ASCII, so every chunk is valid UTF-8.
+        out.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        out.push('\n');
+    }
+    out.push_str("-----END ");
+    out.push_str(label);
+    out.push_str("-----\n");
+}

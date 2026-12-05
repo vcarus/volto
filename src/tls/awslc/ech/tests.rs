@@ -1,3 +1,4 @@
+use super::file::{single_config, x25519_from_pkcs8};
 use super::*;
 
 /// The key file's text is written into a string sized for it before the
