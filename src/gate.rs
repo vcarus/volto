@@ -439,10 +439,7 @@ fn log_drop(remote: SocketAddr, dropped: Dropped) {
         Dropped::TooLong => "its ClientHello is longer than libssl reads",
         Dropped::Conflict => "two of its packets carry different bytes at one offset",
         Dropped::Frames => "a packet of it carries frames an Initial packet may not",
-        Dropped::Coalesced => {
-            "one of its datagrams carries, behind its first packet, an Initial packet with \
-             another destination connection ID or one that does not open"
-        }
+        Dropped::Unmatched => "one of its packets is one quinn would not read as the gate reads it",
         Dropped::EchNotOpened => {
             "its ECH extension names no configured key, does not open under the one it names, or \
              is not a well-formed outer extension"
@@ -497,7 +494,7 @@ fn screen_one(
             };
             let fragments = match &more {
                 Some(more) => flight_fragments(&frames, more).ok_or(Dropped::Frames),
-                None => Err(Dropped::Coalesced),
+                None => Err(Dropped::Unmatched),
             };
             memory.take(
                 &arrival,

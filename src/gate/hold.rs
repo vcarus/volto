@@ -130,10 +130,11 @@ pub enum Dropped {
     /// A packet of the flight carried frames that do not parse, or a frame no
     /// Initial packet may carry.
     Frames,
-    /// A datagram of the flight carried, behind its first packet, an Initial
-    /// packet with another Destination Connection ID, or one with the same
-    /// connection ID that does not open.
-    Coalesced,
+    /// A packet of the flight that quinn would not read as the hold reads it:
+    /// behind a datagram's first packet, an Initial with another Destination
+    /// Connection ID, which quinn reads under the flight's keys, or one with
+    /// the same connection ID that does not open here, which quinn may open.
+    Unmatched,
     /// An ECH extension that names neither key's config_id, that the key it
     /// names does not open, or that is not a well-formed outer extension.
     EchNotOpened,
@@ -425,9 +426,10 @@ impl Memory {
     /// reads in the datagram, the first one and those coalesced behind it, or
     /// the reason to drop the datagram without reading them: [`Dropped::Frames`]
     /// when the frames of one of them do not parse or include a type no
-    /// Initial packet may carry, [`Dropped::Coalesced`] for an Initial behind
-    /// the first that names another connection ID or does not open. Every flight dropped on the
-    /// way, this one or another, is reported once through `report`.
+    /// Initial packet may carry, [`Dropped::Unmatched`] for an Initial behind
+    /// the first that names another connection ID or does not open. Every
+    /// flight dropped on the way, this one or another, is reported once
+    /// through `report`.
     ///
     /// The phases run in this order: expiry; the checks that need only the
     /// datagram and the flight it joins (`fragments` refused, CRYPTO
@@ -593,8 +595,8 @@ mod tests {
             (
                 "an Initial of another connection ID",
                 &datagram,
-                Err(Dropped::Coalesced),
-                Dropped::Coalesced,
+                Err(Dropped::Unmatched),
+                Dropped::Unmatched,
             ),
             (
                 "CRYPTO past the limit",

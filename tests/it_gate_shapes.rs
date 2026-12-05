@@ -1980,7 +1980,7 @@ fn an_initial_of_another_connection_id_coalesced_into_a_first_flight_drops_it() 
         "the datagram with a ClientHello the hold did not read is released to quinn"
     );
     assert_eq!(screened[0], Screened::Dropped, "{screened:?}");
-    assert_eq!(drops, vec![(from(1), Dropped::Coalesced)]);
+    assert_eq!(drops, vec![(from(1), Dropped::Unmatched)]);
     assert_eq!(
         released,
         datagrams[1..],
@@ -2074,7 +2074,7 @@ fn a_coalesced_initial_sealed_under_an_expanded_packet_number_drops_it() {
         "the datagram with a ClientHello the hold did not read is released to quinn"
     );
     assert_eq!(screened[0], Screened::Dropped, "{screened:?}");
-    assert_eq!(drops, vec![(from(1), Dropped::Coalesced)]);
+    assert_eq!(drops, vec![(from(1), Dropped::Unmatched)]);
     assert_eq!(held_fragments(&first), None);
 }
 
