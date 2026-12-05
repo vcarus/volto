@@ -311,15 +311,17 @@ async fn special_purpose_addresses_are_reachable_when_private_space_is_allowed()
     }
 }
 
-/// Addresses no setting opens: multicast, the limited broadcast, and each of
-/// them carried in the IPv4-mapped, IPv4-compatible and IPv4-translated forms.
-const NEVER_ALLOWED: [&str; 8] = [
+/// Addresses no setting opens: an IPv4 and an IPv6 multicast address, the
+/// limited broadcast, and each of the two IPv4 ones carried in the
+/// IPv4-mapped, IPv4-compatible and IPv4-translated forms.
+const NEVER_ALLOWED: [&str; 9] = [
     "224.0.0.1",
     "255.255.255.255",
     "ff02::1",
     "::ffff:224.0.0.1",
     "::224.0.0.1",
     "::ffff:0:224.0.0.1",
+    "::ffff:255.255.255.255",
     "::255.255.255.255",
     "::ffff:0:255.255.255.255",
 ];
