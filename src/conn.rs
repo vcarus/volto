@@ -90,9 +90,10 @@ pub struct Counts {
 ///
 /// Nothing needs a request task to outlive this function. Every return drops
 /// the HTTP/3 connection, which closes the QUIC connection. The drain returns
-/// `Ok` only once no request is pending, or once the GOAWAY write has failed on
-/// a connection that is gone. A lookup already on the blocking pool is not
-/// cut short by the abort: its slot travels with the thread (D90).
+/// `Ok` only once no request is pending. A GOAWAY write that fails because the
+/// connection is gone returns the error that ended it. A lookup already on the
+/// blocking pool is not cut short by the abort: its slot travels with the
+/// thread (D90).
 ///
 /// # The unauthenticated bound
 ///
@@ -197,20 +198,11 @@ pub async fn handle(
             () = shutdown.fired(), if !going_away => {
                 going_away = true;
 
-                if let Drain::Finished = announce_goaway(
-                    &mut connection,
-                    &context,
-                    goaway_within,
-                ).await {
-                    break Ok(());
+                match announce_goaway(&mut connection, &context, goaway_within).await {
+                    Ok(Drain::Pending) => {}
+                    Ok(Drain::Finished) => break Ok(()),
+                    Err(error) => break Err(error),
                 }
-            }
-
-            // Only meaningful after GOAWAY: before it, an idle connection is
-            // simply idle, not finished.
-            () = context.quota.wait_until_idle(), if going_away => {
-                info!(log_id = "2l3q6ors", "every tunnel finished after GOAWAY");
-                break Ok(());
             }
 
             accepted = next_request(&mut connection, &context, deadline) => match accepted {
@@ -244,6 +236,15 @@ pub async fn handle(
                 }
             },
 
+            // Only meaningful after GOAWAY: before it, an idle connection is
+            // simply idle, not finished. After the accept arm: a close that
+            // ends the last tunnel makes both ready in one pass, and then the
+            // close is what ended the connection, not the drain.
+            () = context.quota.wait_until_idle(), if going_away => {
+                info!(log_id = "2l3q6ors", "every tunnel finished after GOAWAY");
+                break Ok(());
+            }
+
             // Cancel-safe, so losing this race costs nothing; the reaping at
             // the top of the loop is what keeps the set trimmed while requests
             // keep arriving.
@@ -275,6 +276,7 @@ pub async fn handle(
 pub(crate) const SILENCE_FACTOR: u32 = 2;
 
 /// Whether a connection still has work to do once its GOAWAY is out.
+#[derive(Debug)]
 enum Drain {
     /// Requests are still in flight; keep serving them.
     Pending,
@@ -283,7 +285,7 @@ enum Drain {
 }
 
 /// Tells the peer this connection is going away, and reports whether anything
-/// is left to drain.
+/// is left to drain, or, when the write fails, what ended the connection.
 ///
 /// The GOAWAY write is bounded like every other write that depends on the peer
 /// taking it ([`h3api::Stream::respond_within`]). The control stream applies
@@ -296,14 +298,16 @@ async fn announce_goaway(
     connection: &mut h3api::Connection,
     context: &Context,
     within: Duration,
-) -> Drain {
+) -> Result<Drain, h3api::ConnectionError> {
     let sent = match tokio::time::timeout(within, connection.shutdown()).await {
         Ok(Ok(())) => true,
+        // The connection is gone, and the error is what ended it: a violation
+        // recorded before the write, the peer's close, or the idle timeout.
+        // Returned rather than read as a finished drain, so the closing line
+        // grades that ending.
         Ok(Err(error)) => {
-            // The connection is unusable, so there is nothing left to drain
-            // politely.
             debug!(%error, "failed to send GOAWAY");
-            return Drain::Finished;
+            return Err(error);
         }
         // Not a `Finished`: the GOAWAY is a courtesy, and this connection's
         // tunnels are somebody's live traffic. Giving up on the frame and
@@ -333,9 +337,9 @@ async fn announce_goaway(
     // still arriving holds no tunnel slot yet, and it is below the identifier
     // this GOAWAY just published. See [`crate::tunnel::Quota::is_busy`].
     if context.quota.is_busy() {
-        Drain::Pending
+        Ok(Drain::Pending)
     } else {
-        Drain::Finished
+        Ok(Drain::Finished)
     }
 }
 

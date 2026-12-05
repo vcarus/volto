@@ -638,3 +638,46 @@ fn a_parked_name_lookup_does_not_hold_the_exit_past_the_bound() {
          a bound of {bound:?}"
     );
 }
+
+/// The filter of the tests here that read the server's lines: the shipped one.
+const FILTER: &str = "volto=info";
+
+/// A violation that ends a draining connection, and with it the connection's
+/// last tunnel, is reported as the violation it is and not as a drain.
+///
+/// The close wakes two arms of the connection's accept loop at once: the
+/// accept, which returns the violation, and the wait for the last tunnel,
+/// which the close ends. Whichever the loop takes decides the closing line.
+/// Several connections are driven, because the two wake-ups race.
+#[tokio::test]
+async fn a_violation_during_the_drain_is_not_reported_as_a_drain() {
+    let buffer = common::SharedBuffer::shared(FILTER);
+    for _ in 0..5 {
+        let mut server =
+            TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
+        let target = spawn_echo_target().await;
+        let mut client = H3Client::connect(&server).await;
+        let remote = client.local_addr().to_string();
+        let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+        echoes(&mut stream, b"before").await;
+
+        let mark = buffer.mark();
+        server.shutdown();
+        client.await_goaway().await;
+
+        // Only a server may open a push stream (RFC 9114 §6.2.2), so the
+        // stream type is the whole offence.
+        let _push =
+            common::rawstream::open_uni_stream(&client.quic, common::rawstream::STREAM_PUSH, &[])
+                .await;
+
+        let line = buffer
+            .wait_for_line(mark, &["connection closed", &format!("remote={remote} ")])
+            .await;
+        assert!(
+            line.contains(" WARN ") && line.contains("H3_STREAM_CREATION_ERROR"),
+            "the violation must be the connection's ending; line was:\n{line}"
+        );
+        server.wait_until_stopped(PROMPT_STOP).await;
+    }
+}

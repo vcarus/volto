@@ -220,3 +220,115 @@ fn a_non_utf8_value_is_redacted_whole() {
         .expect("field value");
     assert_eq!(redact_credentials(&value), "<redacted 8 bytes>");
 }
+
+/// How long any one step of the connection tests below may take.
+const PROMPTLY: Duration = Duration::from_secs(10);
+
+/// The client's half of a test connection: its QUIC connection, and the
+/// HTTP/3 client on it.
+struct Client {
+    quic: quicapi::Connection,
+    h3: h3api::ClientConnection,
+}
+
+/// Both HTTP/3 halves over one loopback connection, and the context the
+/// server's accept loop would build for its half.
+async fn connected() -> (Client, h3api::Connection, Context) {
+    let (quic, server) = crate::quic::tests::default_loopback_pair().await;
+    let idle = Duration::from_secs(3);
+    let (client, connection) = tokio::join!(
+        h3api::ClientConnection::handshake(
+            quic.clone(),
+            idle,
+            crate::quic::SEND_WINDOW,
+            Arc::default()
+        ),
+        h3api::Connection::handshake(
+            server.clone(),
+            idle,
+            crate::quic::SEND_WINDOW,
+            Arc::default()
+        ),
+    );
+    let client = Client {
+        quic,
+        h3: client.expect("the client handshake"),
+    };
+    let connection = connection.expect("the server handshake");
+    let config: crate::config::Config = toml::from_str(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n",
+    )
+    .expect("the test configuration must parse");
+    let context = Context::new(
+        Arc::new(tunnel::Generation::new(Arc::new(config))),
+        server,
+        connection.peer_settings(),
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        Arc::default(),
+        Arc::default(),
+        Arc::default(),
+        AuthGate::closed(),
+    );
+    (client, connection, context)
+}
+
+/// Waits until the server's side of `context` has seen its connection end.
+async fn until_closed(context: &Context) {
+    tokio::time::timeout(PROMPTLY, context.quic.closed())
+        .await
+        .expect("the connection closes");
+}
+
+/// A GOAWAY written on a connection the peer has already closed returns the
+/// peer's close, so the closing line grades what really ended it rather than
+/// reporting a drain.
+#[tokio::test]
+async fn a_goaway_on_a_connection_the_peer_closed_returns_the_close() {
+    let (client, mut connection, context) = connected().await;
+    client
+        .quic
+        .close(quicapi::VarInt::from_u32(42), b"a problem of the peer's");
+    until_closed(&context).await;
+
+    let announced = announce_goaway(&mut connection, &context, PROMPTLY).await;
+    assert!(
+        matches!(
+            announced,
+            Err(h3api::ConnectionError::ApplicationClose { code }) if code.value() == 42
+        ),
+        "the GOAWAY write must return the peer's close: {announced:?}"
+    );
+}
+
+/// A GOAWAY written on a connection this server closed for a recorded
+/// reason returns that reason: here the close for too many authentication
+/// failures, which a request task makes while the accept loop is elsewhere.
+#[tokio::test]
+async fn a_goaway_on_a_connection_closed_for_a_recorded_reason_returns_it() {
+    let (client, mut connection, context) = connected().await;
+    let _request = client
+        .h3
+        .connect("example.test:443", &h3api::Fields::new())
+        .await
+        .expect("send a request");
+    let resolver = tokio::time::timeout(PROMPTLY, connection.accept())
+        .await
+        .expect("the request arrives")
+        .expect("a request stream");
+    let (_req, stream) = resolver.resolve().await.expect("the request resolves");
+    stream.close_connection(
+        h3api::AUTH_FAILURE_LIMIT_CODE,
+        "too many authentication failures",
+    );
+    until_closed(&context).await;
+
+    let announced = announce_goaway(&mut connection, &context, PROMPTLY).await;
+    assert!(
+        matches!(
+            &announced,
+            Err(h3api::ConnectionError::Local(violation))
+                if violation.code() == h3api::AUTH_FAILURE_LIMIT_CODE
+        ),
+        "the GOAWAY write must return the recorded close: {announced:?}"
+    );
+}
