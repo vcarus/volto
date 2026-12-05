@@ -89,12 +89,13 @@ pub(super) type LiveSlot = Arc<RwLock<Arc<Live>>>;
 /// to accepting handshakes [`Server::drain`] has just refused, and quinn's
 /// unaccepted `Incoming` queue would grow for the whole grace period. D22 states
 /// that this must not happen. `reload` holds the guard across the latch read and
-/// its writes, `drain` across its own `set_server_config(None)`. An accept does
-/// not take it: the [`Live`] it reads is one value.
+/// its writes, `drain` across its own `expected.close()` and
+/// `set_server_config(None)`. An accept does not take it: the [`Live`] it reads
+/// is one value.
 ///
 /// A `std::sync::Mutex<()>` because there is nothing to protect but the order.
 /// It is never held across an await, since `reload` is synchronous throughout
-/// and `drain` holds it for one `set_server_config` call. The slow half of a
+/// and `drain` holds it for those two calls. The slow half of a
 /// reload, parsing the file and the certificate, happens before it is taken.
 #[derive(Clone)]
 pub(super) struct ConfigSwap(Arc<Mutex<()>>);
@@ -139,11 +140,11 @@ pub struct ReloadHandle {
     /// The server's own, so a reload and the drain cannot interleave their
     /// writes; see [`ConfigSwap`].
     pub(super) swap: ConfigSwap,
-    /// The `[server] listen` the endpoint was bound with, for one of the three
+    /// The `[server] listen` the endpoint was bound with, for one of the four
     /// keys a reload has to say it is ignoring.
     pub(super) listen: SocketAddr,
-    /// The other two, which are startup-only for the same reason; see
-    /// [`RequestedBuffers`].
+    /// Two more, the socket buffer sizes, which are startup-only for the same
+    /// reason; see [`RequestedBuffers`].
     pub(super) requested_buffers: RequestedBuffers,
     /// The `[server] obfuscation_key` the socket was built with, which a
     /// reload cannot change either.

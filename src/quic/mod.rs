@@ -1,4 +1,6 @@
-//! The QUIC endpoint: transport parameters, the accept loop and peer metadata.
+//! The QUIC endpoints: the server's, with its accept loop and the closing line
+//! of each connection, and the client's, with what carries its datagrams. The
+//! transport parameters of both are in `transport`.
 
 mod cid;
 #[cfg(target_os = "macos")]
@@ -898,7 +900,10 @@ impl ClientEndpoint {
     ///
     /// A plain socket is replaced when `target` has another family or
     /// interface, and a Network.framework flow when it has another address or
-    /// interface; quinn moves the open connections to the replacement.
+    /// interface; quinn moves the open connections to the replacement. A new
+    /// flow drops every transmit not addressed to its own target, so after a
+    /// retarget to another server address a connection still open to the old
+    /// one carries nothing more on the Network.framework datapath.
     pub(crate) async fn retarget(&self, target: Target) -> Result<()> {
         match &self.carrier {
             Carrier::Socket(bound) => {
