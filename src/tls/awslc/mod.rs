@@ -1146,24 +1146,22 @@ impl Session {
         if !self.debug_line {
             return;
         }
+        let ech_accepted = self.ech_accepted();
+        let inner = if ech_accepted { self.sni() } else { None };
         // SAFETY: `self.ssl` is valid; the getters only read the completed
-        // handshake's results, and the strings they return are static (group
-        // and cipher names) or copied at once (`server_name`).
-        let (ech_accepted, inner, group, cipher) = unsafe {
-            let ssl = self.ssl.as_ptr();
-            let accepted = sys::SSL_ech_accepted(ssl) == 1;
-            let name = server_name(ssl);
-            let group = static_str(sys::SSL_get_group_name(sys::SSL_get_group_id(ssl)));
-            let cipher = static_str(sys::SSL_CIPHER_get_name(sys::SSL_get_current_cipher(ssl)));
-            (accepted, name, group, cipher)
+        // handshake's results, and the cipher name is a static string.
+        let cipher = unsafe {
+            static_str(sys::SSL_CIPHER_get_name(sys::SSL_get_current_cipher(
+                self.ssl.as_ptr(),
+            )))
         };
         let outer = self.outer.as_ref();
         debug!(
             ech_accepted,
-            inner_sni = %crate::logfmt::or_dash(if ech_accepted { inner.as_deref() } else { None }),
+            inner_sni = %crate::logfmt::or_dash(inner.as_deref()),
             outer_sni = %crate::logfmt::or_dash(outer.and_then(|o| o.server_name.as_deref())),
             ech_config_id = %crate::logfmt::or_dash(outer.and_then(|o| o.ech.as_ref()).map(|e| e.config_id)),
-            group = %crate::logfmt::or_dash(group),
+            group = %crate::logfmt::or_dash(self.group()),
             cipher = %crate::logfmt::or_dash(cipher),
             "TLS handshake complete"
         );
@@ -1173,6 +1171,42 @@ impl Session {
     fn ech_accepted(&self) -> bool {
         // SAFETY: `self.ssl` is valid; the getter only reads.
         unsafe { sys::SSL_ech_accepted(self.ssl.as_ptr()) == 1 }
+    }
+
+    /// The server name of this handshake, if it is a DNS name (see
+    /// [`server_name`]).
+    fn sni(&self) -> Option<String> {
+        // SAFETY: `self.ssl` is valid.
+        unsafe { server_name(self.ssl.as_ptr()) }
+    }
+
+    /// The name of the key exchange group the handshake used, as libssl
+    /// spells it.
+    fn group(&self) -> Option<&'static str> {
+        // SAFETY: `self.ssl` is valid; the getters only read, and the group
+        // name is a static string.
+        unsafe {
+            static_str(sys::SSL_get_group_name(sys::SSL_get_group_id(
+                self.ssl.as_ptr(),
+            )))
+        }
+    }
+
+    /// The negotiated ALPN identifier, or `None` while there is none.
+    fn alpn(&self) -> Option<&[u8]> {
+        let mut protocol = std::ptr::null();
+        let mut len = 0u32;
+        // SAFETY: `self.ssl` is valid. AWS-LC writes a pointer into a buffer
+        // the SSL owns (or null) and its length; nothing changes that buffer
+        // while this borrow of `self` lasts.
+        unsafe {
+            sys::SSL_get0_alpn_selected(self.ssl.as_ptr(), &mut protocol, &mut len);
+            let len = usize::try_from(len).ok()?;
+            if protocol.is_null() || len == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(protocol, len))
+        }
     }
 }
 
@@ -1199,32 +1233,11 @@ impl crypto::Session for Session {
         if !self.got_handshake_data {
             return None;
         }
-        let mut protocol = std::ptr::null();
-        let mut len = 0u32;
-        // SAFETY: `self.ssl` is valid; AWS-LC writes a pointer into its own
-        // buffer (or null) and a length, and the bytes are copied at once.
-        // The group name is a static string, like the ones `log_handshake` reads.
-        let (protocol, server_name, ech_accepted, group) = unsafe {
-            let ssl = self.ssl.as_ptr();
-            sys::SSL_get0_alpn_selected(ssl, &mut protocol, &mut len);
-            let protocol = match usize::try_from(len) {
-                Ok(len) if !protocol.is_null() && len > 0 => {
-                    Some(std::slice::from_raw_parts(protocol, len).to_vec())
-                }
-                _ => None,
-            };
-            (
-                protocol,
-                server_name(ssl),
-                sys::SSL_ech_accepted(ssl) == 1,
-                static_str(sys::SSL_get_group_name(sys::SSL_get_group_id(ssl))),
-            )
-        };
         Some(Box::new(HandshakeData {
-            protocol,
-            server_name,
-            ech_accepted,
-            group,
+            protocol: self.alpn().map(<[u8]>::to_vec),
+            server_name: self.sni(),
+            ech_accepted: self.ech_accepted(),
+            group: self.group(),
         }))
     }
 
@@ -1314,11 +1327,7 @@ impl crypto::Session for Session {
             // libssl has read the server's EncryptedExtensions, and a server
             // that selected none fails above (`ext_alpn_parse_serverhello`
             // requires ALPN under QUIC).
-            let mut protocol = std::ptr::null();
-            let mut len = 0u32;
-            // SAFETY: as in `handshake_data`; only the length is read.
-            unsafe { sys::SSL_get0_alpn_selected(self.ssl.as_ptr(), &mut protocol, &mut len) };
-            if len > 0 || !self.handshaking {
+            if self.alpn().is_some() || !self.handshaking {
                 self.got_handshake_data = true;
                 return Ok(true);
             }
