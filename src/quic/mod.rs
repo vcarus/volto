@@ -12,10 +12,8 @@ mod transport;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -81,56 +79,6 @@ fn peer_info(conn: &quicapi::Connection) -> PeerInfo {
         server_name,
         ech,
         group,
-    }
-}
-
-/// Starting one arriving connection's handshake on a stated configuration.
-///
-/// One method, so that [`Server::accept_on_one_generation`] can be exercised with
-/// no peer on the other end. What the regression test has to observe is the
-/// server configuration argument, and `IntoFuture::into_future` takes none.
-trait AcceptWith {
-    /// The handshake, once started.
-    type Accepted;
-
-    /// Answers the peer's Initial and starts the handshake on `server_config`.
-    fn accept_with(self, server_config: Arc<quicapi::ServerConfig>) -> Self::Accepted;
-}
-
-impl AcceptWith for quicapi::Incoming {
-    type Accepted = Handshake;
-
-    fn accept_with(self, server_config: Arc<quicapi::ServerConfig>) -> Handshake {
-        // quinn's own inherent method of the same name, which a path call
-        // reaches ahead of this trait's.
-        Handshake(quicapi::Incoming::accept_with(self, server_config))
-    }
-}
-
-/// A handshake `quinn::Incoming::accept_with` has started, awaited like a
-/// `Connecting`.
-///
-/// quinn's `IncomingFuture` is exactly this and cannot be built from outside:
-/// its field is private and `IntoFuture for Incoming`, which takes no server
-/// configuration, is the only way to reach it. The `Result` is resolved before the
-/// future exists, and that is what keeps the accept eager: by the time anything
-/// polls this, quinn has answered the client's Initial and the TLS server flight
-/// is on its way. [`Server::serve`] depends on that and says so.
-struct Handshake(Result<quicapi::Connecting, quicapi::ConnectionError>);
-
-impl std::future::Future for Handshake {
-    type Output = Result<quicapi::Connection, quicapi::ConnectionError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<Self::Output> {
-        match &mut self.0 {
-            // `Connecting` is `Unpin`, which is how quinn polls it inside
-            // `IncomingFuture` as well.
-            Ok(connecting) => Pin::new(connecting).poll(cx),
-            // Cloned rather than taken, so that a second poll answers the same
-            // error instead of panicking. Nothing here polls twice; this is the
-            // shape quinn's own adapter has.
-            Err(error) => Poll::Ready(Err(error.clone())),
-        }
     }
 }
 
@@ -596,33 +544,6 @@ impl Server {
             .is_some_and(|keys| keys.is_first_id(&incoming.orig_dst_cid()))
     }
 
-    /// The generation one new connection runs on, and the handshake that runs
-    /// it, from one read of [`Live`], so the pair cannot straddle a `SIGHUP`
-    /// (D22).
-    ///
-    /// The quinn half is handed to `Incoming::accept_with` rather than left to
-    /// quinn, because quinn would otherwise use the copy quinn-proto 0.11.x
-    /// took from the endpoint when this connection's first Initial arrived,
-    /// which a `SIGHUP` in between makes a generation old: `Incoming::accept()`
-    /// passes no configuration, and `proto::Endpoint::accept` then falls back
-    /// to `incoming_buffer.server_config` (`src/endpoint.rs`,
-    /// `Endpoint::accept`, `server_config.unwrap_or_else(..)`).
-    ///
-    /// Synchronous and lock-free apart from the slot's read lock:
-    /// `Incoming::accept_with` answers the client's Initial before it returns,
-    /// which [`Self::serve`] depends on. Generic over [`AcceptWith`] so a test
-    /// can read back what the accept was handed with no peer on the other end.
-    fn accept_on_one_generation<I: AcceptWith>(
-        &self,
-        incoming: I,
-    ) -> (Arc<tunnel::Generation>, I::Accepted) {
-        let live = self.live();
-        (
-            live.generation.clone(),
-            incoming.accept_with(live.quic.clone()),
-        )
-    }
-
     /// Runs one accepted connection to completion.
     ///
     /// Split out of the accept loop so it can be a `'static` future for the
@@ -646,8 +567,8 @@ impl Server {
     /// allowed to say nothing at all is not going to finish it. Dropping the
     /// future ends the connection and frees the slot with it.
     ///
-    /// The drop is not a refusal: by then quinn has answered the Initial
-    /// ([`Self::accept_on_one_generation`]), so dropping the `Connecting` sends
+    /// The drop is not a refusal: by then quinn has answered the Initial (the
+    /// accept below is eager), so dropping the `Connecting` sends
     /// CONNECTION_CLOSE with APPLICATION_ERROR and an empty reason (RFC 9000
     /// §10.2.3), not CONNECTION_REFUSED.
     ///
@@ -668,7 +589,23 @@ impl Server {
         // connections get, while a connection already running keeps the
         // credentials and policy it started with for its whole life. Anything else
         // would mean a tunnel's rules changing under it mid-transfer.
-        let (generation, accepted) = self.accept_on_one_generation(incoming);
+        //
+        // The generation and the handshake's configuration come from one read
+        // of `Live`, so the pair cannot straddle a `SIGHUP` (D22). The quinn
+        // half is handed to `Incoming::accept_with` rather than left to quinn,
+        // because quinn would otherwise use the copy quinn-proto 0.11.x took
+        // from the endpoint when this connection's first Initial arrived, which
+        // a `SIGHUP` in between makes a generation old: `Incoming::accept()`
+        // passes no configuration, and `proto::Endpoint::accept` then falls back
+        // to `incoming_buffer.server_config` (`src/endpoint.rs`,
+        // `Endpoint::accept`, `server_config.unwrap_or_else(..)`).
+        //
+        // Called here, before the task exists, and lock-free apart from the
+        // slot's read lock: `Incoming::accept_with` answers the client's Initial
+        // before it returns, which `# The handshake deadline` above depends on.
+        let live = self.live();
+        let generation = live.generation.clone();
+        let accepted = incoming.accept_with(live.quic.clone());
 
         let shutdown = self.shutdown.clone();
         let resolver = self.resolver.per_connection();
@@ -1117,11 +1054,11 @@ pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
 /// that failed or lapsed, which is logged here. [`Server::serve`] says why the
 /// deadline is one idle timeout.
 async fn establish(
-    accepted: Handshake,
+    accepted: Result<quicapi::Connecting, quicapi::ConnectionError>,
     deadline: Duration,
     remote: SocketAddr,
 ) -> Option<(SocketAddr, quicapi::Connection)> {
-    let quic = match tokio::time::timeout(deadline, accepted).await {
+    let quic = match tokio::time::timeout(deadline, async { accepted?.await }).await {
         Ok(Ok(quic)) => quic,
         Ok(Err(error)) => {
             // A failed handshake is routine on a public port: scanners,

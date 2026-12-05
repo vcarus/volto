@@ -27,14 +27,14 @@ use super::transport::transport_config;
 /// be hard to find, since everything would work until the connection went idle
 /// behind a relay. It is also what makes every value below reloadable: a
 /// `SIGHUP` rebuilds this, writes it into the [`Live`] generation
-/// [`Server::accept_on_one_generation`] reads and hands a copy to
+/// [`Server::serve`] reads and hands a copy to
 /// `Endpoint::set_server_config`, so the new numbers apply to every connection
 /// this process accepts from then on.
 ///
 /// The endpoint's copy governs the pending path: quinn-proto reads it as a
 /// connection's first Initial arrives, for the Initial keys, token validation
 /// and the Retry seal. The handshake runs on the generation's copy instead; see
-/// [`Server::accept_on_one_generation`].
+/// [`Server::serve`].
 ///
 /// Connections already open keep the transport parameters they negotiated at
 /// handshake time. QUIC has no way to renegotiate them mid-connection, so this
@@ -71,7 +71,7 @@ pub(super) struct Live {
     /// endpoint's own copy rather than read back out of it, because quinn
     /// exposes no getter and because the endpoint's copy may be a generation
     /// old by the time a connection is accepted
-    /// ([`Server::accept_on_one_generation`] says why).
+    /// ([`Server::serve`] says why).
     pub(super) quic: Arc<quicapi::ServerConfig>,
 }
 

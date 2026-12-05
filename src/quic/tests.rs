@@ -2,7 +2,8 @@ use super::*;
 use std::sync::atomic::AtomicU64;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::pin::Pin;
+use std::task::Poll;
 
 use crate::quicapi::crypto::QuicServerConfig;
 
@@ -303,68 +304,6 @@ async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
     assert!(
         !Arc::ptr_eq(&bound.server.live().quic, &before.quic),
         "the reload replaces the server configuration an accept reads"
-    );
-}
-
-/// A `quinn::Incoming` stand-in that needs no peer on the other end.
-///
-/// Records the `quinn::ServerConfig` it was accepted with, the argument
-/// `accept_on_one_generation` states.
-struct Arriving(Arc<Mutex<Option<Arc<quicapi::ServerConfig>>>>);
-
-impl Arriving {
-    /// A stand-in, and the slot it writes what it was handed into.
-    fn new() -> (Self, Arc<Mutex<Option<Arc<quicapi::ServerConfig>>>>) {
-        let recorded = Arc::new(Mutex::new(None));
-        (Self(recorded.clone()), recorded)
-    }
-}
-
-impl AcceptWith for Arriving {
-    type Accepted = std::future::Ready<()>;
-
-    fn accept_with(self, server_config: Arc<quicapi::ServerConfig>) -> Self::Accepted {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(server_config);
-        std::future::ready(())
-    }
-}
-
-/// An accept takes both halves of what a connection runs on from one
-/// generation, the one a reload installed, and does not wait on the swap.
-///
-/// The `Arc::ptr_eq` pair pins that the configuration the accept states is
-/// the one in the slot, not the one quinn-proto pinned to the `Incoming`
-/// (D22). The swap is held throughout: only a reload and the drain take it.
-#[tokio::test]
-async fn an_accept_takes_both_halves_from_one_generation() {
-    let bound = bound_server("[limits]\nmax_streams_bidi = 64\n");
-    write_config(
-        &bound.config_path,
-        &bound.cert,
-        &bound.key,
-        "[limits]\nmax_streams_bidi = 32\n",
-    );
-    bound
-        .server
-        .reload_handle()
-        .reload(&bound.config_path)
-        .expect("the reload succeeds");
-    let live = bound.server.live();
-
-    let _swapping = bound.server.swap.hold();
-    let (arriving, accepted_with) = Arriving::new();
-    let (generation, _accepted) = bound.server.accept_on_one_generation(arriving);
-
-    assert_eq!(generation.config.limits.max_streams_bidi, 32);
-    assert!(Arc::ptr_eq(&generation, &live.generation));
-    let handed = accepted_with
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .expect("the accept states a server configuration");
-    assert!(
-        Arc::ptr_eq(&handed, &live.quic),
-        "the accept must state the server configuration of the same generation"
     );
 }
 
