@@ -1,3 +1,13 @@
+//! A running CONNECT-UDP session: the packet loop between the client and the
+//! target socket, its idle deadline, the RFC 9298 §7 amplification limit, and
+//! the close line it writes when it ends.
+//!
+//! [`Session::new`] takes what [`super::setup::establish`] hands over: the
+//! request stream after its 200, the connected target socket and the stream's
+//! claim on its datagrams. Target packets are received into a [`PacketBlock`]
+//! and go to the client through [`DatagramPath`], or as DATAGRAM capsules on
+//! the request stream.
+
 use bytes::Bytes;
 use rustix::io::Errno;
 use tokio::io::Interest;
@@ -17,7 +27,8 @@ use crate::tunnel::Context;
 /// The line is written when this is dropped, with the session, not after
 /// [`Session::run`] returns. `crate::conn` aborts a connection's request tasks
 /// when the connection ends, and the end of the shutdown grace drops them. A
-/// session that is still open then never reaches the statement after `run`.
+/// session that is still open then never reaches the statement after `run`
+/// in [`super::run`].
 /// Those are the long sessions, which the record is mainly for.
 pub(super) struct Record {
     /// The connection's peer address, as `connection established` prints it.
@@ -123,8 +134,9 @@ enum Amplification {
         /// Packets this session may still send before the target answers.
         remaining: u32,
         /// Packets this session has charged to the connection's total so far.
-        /// [`crate::tunnel::quota::Unanswered::refund`] returns them when the target first
-        /// answers, so an answered session has cost the connection nothing.
+        /// [`crate::tunnel::quota::Unanswered::refund`] returns them when the
+        /// target first answers, so an answered session has cost the
+        /// connection nothing.
         charged: u32,
     },
 }

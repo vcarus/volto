@@ -122,7 +122,7 @@ The last row cancels both directions because RFC 9114 §4.4 asks for it: "If the
 
 ### UDP tunnels
 
-`tunnel/udp.rs` parses the RFC 9298 well-known path template. Surge has no URI template parameter, so it uses the default template the RFC defines for exactly that case:
+`tunnel/udp/setup.rs` parses the RFC 9298 well-known path template. Surge has no URI template parameter, so it uses the default template the RFC defines for exactly that case:
 
 ```
 https://$PROXY_HOST:$PROXY_PORT/.well-known/masque/udp/{target_host}/{target_port}/

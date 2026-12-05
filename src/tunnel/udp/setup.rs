@@ -1,3 +1,13 @@
+//! The setup of a CONNECT-UDP session: from the request to a connected target
+//! socket and a 200, or to a refusal.
+//!
+//! [`establish`] checks the message ([`validate`]) and the URI template
+//! ([`parse_target`]), claims the stream's datagrams, admits the target, opens
+//! a socket on the first address with a route and answers the 200. It hands
+//! the socket and the claim to [`super::session::Session`]. What the setup
+//! held, the host, the address lists and the other family's lookup, is
+//! dropped before the session starts.
+
 use percent_encoding::percent_decode_str;
 use tokio::net::UdpSocket;
 use tracing::{debug, info};

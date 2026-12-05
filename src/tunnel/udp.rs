@@ -32,6 +32,18 @@
 //!   not the work.
 //! * Closing the socket also closes the request stream, and vice versa
 //!   (RFC 9298 §3.1). A half-open UDP session has no meaning.
+//!
+//! # Where the code is
+//!
+//! [`run`] is the two steps in order, and the files under `udp/` hold them:
+//!
+//! * `setup.rs`: the request's checks, the URI template, the target's
+//!   admission and address walk, and the 200. It ends in a connected socket
+//!   and the stream's claim on its datagrams, or in a refusal.
+//! * `session.rs`: the running session, from those two to its close line: the
+//!   packet loop, the idle deadline and the RFC 9298 §7 amplification limit.
+//! * `block.rs` and `path.rs`: the block each target packet is received into,
+//!   and the QUIC datagram path that sends it.
 
 use crate::h3api::{Request, Stream};
 use crate::tunnel::Context;
