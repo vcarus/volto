@@ -946,10 +946,7 @@ impl AsyncUdpSocket for Gate {
         // A closed gate admits no Initial and delivers nothing from the hold;
         // `Expected::close` says why.
         if self.expected.closed() {
-            let count = match self.inner.poll_recv(cx, bufs, metas) {
-                Poll::Ready(Ok(count)) => count,
-                other => return other,
-            };
+            let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
             for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
                 each_datagram(meta, buf, |datagram| {
                     if starts_with_an_initial(datagram) {
@@ -974,10 +971,7 @@ impl AsyncUdpSocket for Gate {
             }
         }
 
-        let count = match self.inner.poll_recv(cx, bufs, metas) {
-            Poll::Ready(Ok(count)) => count,
-            other => return other,
-        };
+        let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
 
         // A gate that is off takes no lock.
         if !self.expected.any() {

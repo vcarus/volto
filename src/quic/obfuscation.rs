@@ -826,10 +826,7 @@ impl AsyncUdpSocket for Obfuscated {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let count = match self.inner.poll_recv(cx, bufs, metas) {
-            Poll::Ready(Ok(count)) => count,
-            other => return other,
-        };
+        let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
         let mut now = None;
         for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
             self.layer.receive(meta, buf, &mut now);
