@@ -61,6 +61,7 @@ key = "/etc/volto/privkey.pem"
 # as before on the same port. Read at startup only: a reload that finds it
 # changed keeps the old one and says a restart is needed. Not set by default.
 # Make one with: openssl rand -base64 32
+# Give each server a key of its own.
 # The value below is a placeholder, which the server refuses.
 #obfuscation_key = "replace-me-with-the-output-of-openssl-rand"
 
