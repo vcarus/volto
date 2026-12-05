@@ -130,8 +130,12 @@ fn run_expecting_exit_in(args: &[&str], env: &[(&str, &str)], limit: Duration) -
 /// so this string is a contract between the two files: rename the flag and the
 /// deploy script silently falls back to the advisory it had before, on every
 /// host, without a test failing anywhere else.
+///
+/// The same `--help` is written for an operator: a doc comment's later
+/// paragraphs are part of the long help clap prints, so none of them may be
+/// about clap.
 #[test]
-fn the_help_advertises_the_flag_the_deploy_script_probes_for() {
+fn the_help_advertises_the_probed_flag_and_says_nothing_about_how_it_is_built() {
     let output = run(&["--help"]);
 
     assert!(output.status.success(), "{}", stderr_of(&output));
@@ -140,16 +144,6 @@ fn the_help_advertises_the_flag_the_deploy_script_probes_for() {
         usage.contains("--check-config"),
         "deploy.sh detects the flag by name in --help: {usage}"
     );
-}
-
-/// `--help` is written for an operator: a doc comment's later paragraphs are
-/// part of the long help clap prints, so none of them may be about clap.
-#[test]
-fn the_help_says_nothing_about_how_it_is_built() {
-    let output = run(&["--help"]);
-
-    assert!(output.status.success(), "{}", stderr_of(&output));
-    let usage = stdout_of(&output);
     for word in ["clap", "conflicts_with"] {
         assert!(!usage.contains(word), "--help names {word}: {usage}");
     }
