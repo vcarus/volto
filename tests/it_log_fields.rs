@@ -224,6 +224,10 @@ async fn operator_facing_fields_print_values_not_options() {
     );
 
     // The point of the whole exercise: no `Option` reaches an operator's eyes.
+    // Read again here, so the lines written since the first read, the
+    // closing line of the `cubic` server's connection among them, are in what
+    // is checked.
+    let logged = buffer.contents();
     assert!(
         !logged.contains("Some("),
         "no operator-facing field may print Rust's Option spelling; log was:\n{logged}"
