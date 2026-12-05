@@ -135,7 +135,7 @@ VOLTO_CURL="$WORK/curl/bin/curl" python3 "$ROOT/tests/interop/curl/interop_test.
 
 # The ops runbook's final step, automated, from the fixture the CI job calls
 # too.
-"$ROOT/tests/interop/serve.sh" check "$WORK/server.log"
-"$ROOT/tests/interop/serve.sh" check "$WORK/server-ech.log"
+"$ROOT/tests/interop/serve.sh" check "$WORK/server.log" "$SERVER_PID"
+"$ROOT/tests/interop/serve.sh" check "$WORK/server-ech.log" "$ECH_PID"
 
 echo "interop: all five suites green"

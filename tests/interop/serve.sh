@@ -20,7 +20,7 @@
 #   serve.sh prepare     <workdir>          # cert.pem, key.pem, config.toml
 #   serve.sh prepare-ech <workdir> <volto>  # ech.pem, ech.list, ech-other.list, config-ech.toml
 #   serve.sh wait        <logfile> <pid>    # block until the server is accepting
-#   serve.sh check       <logfile>          # judge the log the run left behind
+#   serve.sh check       <logfile> [pid]    # judge the log the run left behind
 #
 # `prepare` leaves the certificate at <workdir>/cert.pem, the key beside it,
 # and the configuration at <workdir>/config.toml. `prepare-ech` runs after it:
@@ -159,6 +159,13 @@ wait_until_ready() {
 # configuration asks for, and the 407 the missing-credentials test draws on
 # purpose. Anything else at WARN, and any ERROR at all, is a finding.
 #
+# Two findings are not WARN lines. A task the server spawns for a connection or
+# a tunnel ends alone when it panics (`panic = "unwind"` in Cargo.toml), and
+# Rust's default panic hook writes `thread '...' panicked at <file>:<line>:<col>:`
+# to stderr, which has no level token: the check fails on that text. A server
+# that is gone when the check runs is the other one, so given the server's pid
+# the check fails when no process has it.
+#
 # The authentication filter is keyed by log_id, which D100 makes the stable
 # half of a line. 3gmzhaq7 is the "authentication failed"
 # statement in src/conn.rs.
@@ -170,7 +177,7 @@ wait_until_ready() {
 # configuration warning there is; keying on it would suppress the rest of
 # them too.
 check_log() {
-    local log="$1"
+    local log="$1" pid="${2:-}"
     [ -s "$log" ] || {
         echo "the server log at $log is missing or empty" >&2
         return 1
@@ -199,6 +206,15 @@ check_log() {
         echo "this check cannot read the log, so it cannot judge it" >&2
         return 1
     }
+
+    if grep -n 'panicked at' <<< "$plain" >&2; then
+        echo "a task panicked in $log" >&2
+        return 1
+    fi
+    if [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; then
+        echo "the server that wrote $log is no longer running" >&2
+        return 1
+    fi
 
     local unexpected
     unexpected="$(printf '%s\n' "$plain" | grep -E ' (WARN|ERROR) ' \
@@ -229,10 +245,10 @@ case "${1:-}" in
             "${3:?usage: serve.sh wait <logfile> <pid>}"
         ;;
     check)
-        check_log "${2:?usage: serve.sh check <logfile>}"
+        check_log "${2:?usage: serve.sh check <logfile> [pid]}" "${3:-}"
         ;;
     *)
-        echo "usage: serve.sh {prepare <workdir>|prepare-ech <workdir> <volto>|wait <logfile> <pid>|check <logfile>}" >&2
+        echo "usage: serve.sh {prepare <workdir>|prepare-ech <workdir> <volto>|wait <logfile> <pid>|check <logfile> [pid]}" >&2
         exit 2
         ;;
 esac

@@ -1114,6 +1114,87 @@ fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
 }
 
 // ---------------------------------------------------------------------------
+// The interop fixture's log check
+// ---------------------------------------------------------------------------
+
+/// The line the interop configuration always draws, which `serve.sh check`
+/// requires before it judges anything else.
+const INTEROP_FLOOR_LINE: &str = "2026-12-05T00:00:00.000000Z  WARN volto: \
+     security.allow_private_networks is on: clients can reach loopback log_id=\"f9be058r\"";
+
+/// Runs `bash tests/interop/serve.sh check` on a log holding `lines`, with
+/// `pid` as the second argument when it is given.
+fn interop_log_check(name: &str, lines: &[&str], pid: Option<u32>) -> std::process::Output {
+    let dir = scripts::scratch_tree("interop-check", name, &[]);
+    let log = dir.join("server.log");
+    fs::write(&log, lines.join("\n") + "\n").expect("the log must be writable");
+    let mut command = Command::new("bash");
+    command
+        .arg(repo_root().join("tests/interop/serve.sh"))
+        .arg("check")
+        .arg(&log)
+        .stdin(Stdio::null());
+    if let Some(pid) = pid {
+        command.arg(pid.to_string());
+    }
+    scripts::run_within_deadline(&mut command)
+}
+
+/// `serve.sh check` fails on a log in which a task panicked.
+///
+/// A panic in a task the server spawns ends that task and not the process,
+/// and Rust's default hook writes it to stderr with no level token, so the
+/// WARN and ERROR filter alone does not select it. The clean log beside it
+/// shows the failure comes from the panic line and not from the floor.
+#[test]
+fn the_interop_log_check_fails_on_a_panic() {
+    let clean = interop_log_check("clean", &[INTEROP_FLOOR_LINE], None);
+    assert!(
+        clean.status.success(),
+        "a log with the floor line alone must pass: {}",
+        scripts::stderr_of(&clean)
+    );
+
+    let panicked = interop_log_check(
+        "panicked",
+        &[
+            INTEROP_FLOOR_LINE,
+            "thread 'tokio-runtime-worker' panicked at src/x.rs:1:1:",
+        ],
+        None,
+    );
+    let stderr = scripts::stderr_of(&panicked);
+    assert!(
+        !panicked.status.success(),
+        "a log with a panic line must fail the check: {stderr}"
+    );
+    assert!(stderr.contains("panicked"), "{stderr}");
+}
+
+/// `serve.sh check` with a pid fails when no process has that pid, and passes
+/// when one does.
+#[test]
+fn the_interop_log_check_fails_when_the_server_is_gone() {
+    let alive = interop_log_check("alive", &[INTEROP_FLOOR_LINE], Some(std::process::id()));
+    assert!(
+        alive.status.success(),
+        "the check must pass while the process runs: {}",
+        scripts::stderr_of(&alive)
+    );
+
+    let mut exited = Command::new("true").spawn().expect("`true` must run");
+    let pid = exited.id();
+    exited.wait().expect("`true` must exit");
+    let gone = interop_log_check("gone", &[INTEROP_FLOOR_LINE], Some(pid));
+    let stderr = scripts::stderr_of(&gone);
+    assert!(
+        !gone.status.success(),
+        "the check must fail once the server has exited: {stderr}"
+    );
+    assert!(stderr.contains("no longer running"), "{stderr}");
+}
+
+// ---------------------------------------------------------------------------
 // quinn-proto comes from the registry
 // ---------------------------------------------------------------------------
 

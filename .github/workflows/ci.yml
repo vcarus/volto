@@ -479,12 +479,13 @@ jobs:
       # The server log must be clean as well: a regression every client
       # tolerates can still log an error. The filter is shared with
       # ./run-local.sh through serve.sh. Before the teardown, so a failure here
-      # still gets the log printed.
+      # still gets the log printed. The pid makes a server that is no longer
+      # running fail the check.
       - name: The server log is clean
         if: ${{ !cancelled() && steps.server.outcome == 'success' }}
         run: |
-          tests/interop/serve.sh check interop/server.log
-          tests/interop/serve.sh check interop/server-ech.log
+          tests/interop/serve.sh check interop/server.log "$(cat interop/server.pid)"
+          tests/interop/serve.sh check interop/server-ech.log "$(cat interop/server-ech.pid)"
 
       # Runs even when an earlier step failed, including before the server was
       # started, so neither file is assumed to exist. The log is the half of a
