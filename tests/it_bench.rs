@@ -59,6 +59,23 @@
 //! * Loopback has no loss, no reordering and a sub-millisecond RTT, so the
 //!   congestion controller and the loss recovery timers barely participate.
 //!
+//! # Telling a disturbed run
+//!
+//! The benchmarks run one at a time whatever `--test-threads` says: each holds
+//! [`SERIAL`] for its whole length, because the allocation counters, the
+//! process CPU and the proxy runtime are shared by the whole process. Other
+//! work on the host is not excluded, so every run prints what shows it:
+//!
+//! * `invol` on each repetition's line: the involuntary context switches in the
+//!   window, `ru_nivcsw` from the same `getrusage` call as the CPU time. It
+//!   rises when other work takes the CPU from this process.
+//! * `% of wall` on each repetition's line: CPU over wall time. A loopback run
+//!   is CPU-bound, so a share that drops between runs was waiting for a CPU.
+//! * `load average` at the start and the end of each benchmark, from
+//!   `getloadavg`.
+//! * `spread` on the median line: (maximum - minimum) / median of the rate
+//!   across the repetitions, with a warning line above [`SPREAD_WARNING`].
+//!
 //! # Knobs
 //!
 //! All optional, all read from the environment:
@@ -74,9 +91,9 @@
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 
-// An argued exception to the package's `unsafe_code = "deny"`: `getrusage` is
-// raw libc FFI because rustix wraps no equivalent, and it only fills a struct
-// the two call sites read once.
+// An argued exception to the package's `unsafe_code = "deny"`: `getrusage` and
+// `getloadavg` are raw libc FFI because rustix wraps no equivalent, and each
+// only fills memory its one call site reads once.
 #![allow(unsafe_code)]
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its
 // allow: every `as f64` here renders a number this file counted itself.
@@ -90,7 +107,7 @@ mod alloc;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
@@ -144,24 +161,42 @@ static GLOBAL: alloc::PassThrough<Counting, volto::alloc::Global> =
 // Measurement
 // ---------------------------------------------------------------------------
 
-/// Process CPU time, user + system, from `getrusage(RUSAGE_SELF)`.
-///
-/// The whole process: the client, the proxy and the targets together. The
-/// proxy's own share comes from [`proxy_threads`].
-fn cpu_time() -> Duration {
+/// `getrusage(RUSAGE_SELF)`: the whole process, every thread.
+fn rusage() -> libc::rusage {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: `getrusage` fills the `rusage` it is handed; the pointer is valid
     // and correctly aligned, and the value is only read after a success return.
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
     assert_eq!(rc, 0, "getrusage failed");
     // SAFETY: `getrusage` returned 0, so the struct is initialised.
-    let usage = unsafe { usage.assume_init() };
+    unsafe { usage.assume_init() }
+}
 
+/// Process CPU time, user + system, from `usage`.
+///
+/// The whole process: the client, the proxy and the targets together. The
+/// proxy's own share comes from [`proxy_threads`].
+fn cpu_time(usage: &libc::rusage) -> Duration {
     fn to_duration(tv: libc::timeval) -> Duration {
         Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32).saturating_mul(1_000))
     }
 
     to_duration(usage.ru_utime) + to_duration(usage.ru_stime)
+}
+
+/// The process's involuntary context switches so far, from `usage`.
+fn involuntary_switches(usage: &libc::rusage) -> u64 {
+    usage.ru_nivcsw.max(0) as u64
+}
+
+/// The 1, 5 and 15 minute load averages, from `getloadavg`.
+fn load_average() -> [f64; 3] {
+    let mut load = [0.0f64; 3];
+    // SAFETY: `getloadavg` writes at most the number of samples it is asked
+    // for into the buffer it is handed, here all three of a three-element array.
+    let filled = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+    assert_eq!(filled, 3, "getloadavg failed");
+    load
 }
 
 /// Peak resident set size in bytes.
@@ -170,14 +205,7 @@ fn cpu_time() -> Duration {
 /// mark rather than a current reading — a difference between two samples is
 /// "how much further the peak moved", never a decrease.
 fn max_rss_bytes() -> u64 {
-    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
-    // SAFETY: as in `cpu_time`.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
-    assert_eq!(rc, 0, "getrusage failed");
-    // SAFETY: as in `cpu_time`.
-    let usage = unsafe { usage.assume_init() };
-
-    let raw = usage.ru_maxrss.max(0) as u64;
+    let raw = rusage().ru_maxrss.max(0) as u64;
     if cfg!(target_os = "macos") {
         raw
     } else {
@@ -258,6 +286,12 @@ fn proxy_threads() -> Option<HashMap<u32, u64>> {
 }
 
 /// No per-thread reading outside Linux, so the proxy-only fields print `n/a`.
+///
+/// macOS has one: `proc_pidinfo` with `PROC_PIDLISTTHREADS` lists the thread
+/// handles, and with `PROC_PIDTHREADINFO` gives each thread's
+/// `pth_user_time`, `pth_system_time` and `pth_name`. The `libc` crate in the
+/// lock file (0.2.191) declares `proc_pidinfo`, `PROC_PIDTHREADINFO` and
+/// `proc_threadinfo`, but not `PROC_PIDLISTTHREADS`.
 #[cfg(not(target_os = "linux"))]
 fn proxy_threads() -> Option<HashMap<u32, u64>> {
     None
@@ -284,10 +318,12 @@ fn proxy_cpu_since(open: Option<&HashMap<u32, u64>>) -> Option<Duration> {
     Some(Duration::from_nanos(nanos))
 }
 
-/// An open measurement window: wall clock, CPU time and allocations.
+/// An open measurement window: wall clock, CPU time, involuntary context
+/// switches and allocations.
 struct Window {
     wall: Instant,
     cpu: Duration,
+    involuntary: u64,
     rss: u64,
     proxy: Option<HashMap<u32, u64>>,
 }
@@ -302,9 +338,12 @@ impl Window {
         let proxy = proxy_threads();
         ALLOC_COUNT.store(0, Ordering::Relaxed);
         ALLOC_BYTES.store(0, Ordering::Relaxed);
+        let wall = Instant::now();
+        let usage = rusage();
         Self {
-            wall: Instant::now(),
-            cpu: cpu_time(),
+            wall,
+            cpu: cpu_time(&usage),
+            involuntary: involuntary_switches(&usage),
             rss: max_rss_bytes(),
             proxy,
         }
@@ -319,11 +358,13 @@ impl Window {
     /// Used where the last useful event and the moment the test notices it are
     /// not the same thing — a drain loop polling for the final packets, say.
     fn close_at(self, end: Instant) -> Totals {
+        let usage = rusage();
         // Field initialisers run in the order written, so the proxy threads
         // are read after everything else.
         Totals {
             wall: end.saturating_duration_since(self.wall),
-            cpu: cpu_time().saturating_sub(self.cpu),
+            cpu: cpu_time(&usage).saturating_sub(self.cpu),
+            involuntary: involuntary_switches(&usage).saturating_sub(self.involuntary),
             allocs: ALLOC_COUNT.load(Ordering::Relaxed),
             alloc_bytes: ALLOC_BYTES.load(Ordering::Relaxed),
             rss_delta: max_rss_bytes().saturating_sub(self.rss),
@@ -336,6 +377,8 @@ impl Window {
 struct Totals {
     wall: Duration,
     cpu: Duration,
+    /// Involuntary context switches of the whole process in the window.
+    involuntary: u64,
     allocs: u64,
     alloc_bytes: u64,
     rss_delta: u64,
@@ -349,6 +392,7 @@ struct Rep {
     wall_s: f64,
     cpu_s: f64,
     proxy_cpu_s: Option<f64>,
+    involuntary: f64,
     allocs: f64,
     alloc_bytes: f64,
     rss_delta: f64,
@@ -367,6 +411,7 @@ impl Rep {
             wall_s: totals.wall.as_secs_f64(),
             cpu_s: totals.cpu.as_secs_f64(),
             proxy_cpu_s: totals.proxy_cpu.map(|cpu| cpu.as_secs_f64()),
+            involuntary: totals.involuntary as f64,
             allocs: totals.allocs as f64,
             alloc_bytes: totals.alloc_bytes as f64,
             rss_delta: totals.rss_delta as f64,
@@ -400,14 +445,66 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
-/// Prints one line per repetition and one for the median of each metric.
+/// The spread of the rate across the repetitions above which a run is
+/// reported as disturbed: 10%.
+///
+/// Allocation counts per unit move by a few percent between undisturbed runs,
+/// with batching, and a rate on an idle host by less than this. A host busy
+/// with other work moves the rate by 20 to 35 percent.
+const SPREAD_WARNING: f64 = 0.10;
+
+/// Prints one line per repetition, one for the median of each metric, and a
+/// warning when the rate's spread across the repetitions is above
+/// [`SPREAD_WARNING`].
 fn report(name: &str, kind: Kind, reps: &[Rep]) {
     for (i, rep) in reps.iter().enumerate() {
         println!("bench {name} rep{}: {}", i + 1, line(kind, rep));
     }
     if reps.len() > 1 {
-        println!("bench {name} median: {}", medians(kind, reps));
+        let (min, max, spread) = rate_spread(kind, reps);
+        println!(
+            "bench {name} median: {}, rate min {}, max {}, spread {:.1}%",
+            medians(kind, reps),
+            rate_text(kind, min),
+            rate_text(kind, max),
+            100.0 * spread,
+        );
+        if spread > SPREAD_WARNING {
+            println!(
+                "bench {name} warning: the rate's spread across the repetitions is {:.1}%, \
+                 above {:.0}%: the run was disturbed, so its rates and CPU figures do not \
+                 compare with another run's",
+                100.0 * spread,
+                100.0 * SPREAD_WARNING,
+            );
+        }
     }
+}
+
+/// One repetition's rate in the unit `kind` reports: MB/s, pkt/s or cycles/s.
+fn rate(kind: Kind, rep: &Rep) -> f64 {
+    match kind {
+        Kind::Bytes => rep.units / 1e6 / rep.wall_s,
+        Kind::Packets | Kind::Cycles => rep.units / rep.wall_s,
+    }
+}
+
+/// A rate rendered with its unit.
+fn rate_text(kind: Kind, rate: f64) -> String {
+    match kind {
+        Kind::Bytes => format!("{rate:.1} MB/s"),
+        Kind::Packets => format!("{rate:.0} pkt/s"),
+        Kind::Cycles => format!("{rate:.0} cycles/s"),
+    }
+}
+
+/// The minimum and maximum rate across `reps`, and (maximum - minimum) over
+/// the median.
+fn rate_spread(kind: Kind, reps: &[Rep]) -> (f64, f64, f64) {
+    let rates: Vec<f64> = reps.iter().map(|rep| rate(kind, rep)).collect();
+    let min = rates.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = rates.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    (min, max, (max - min) / median(rates))
 }
 
 /// A CPU time in seconds as the per-unit figure `kind` reports: seconds per GB,
@@ -482,32 +579,40 @@ fn line(kind: Kind, rep: &Rep) -> String {
             rep.alloc_bytes / 1024.0 / (rep.units / (1024.0 * 1024.0)),
         ),
         Kind::Packets => format!(
-            "{:.0} pkt in {:.3} s -> {:.0} pkt/s, {:.1} MB/s payload, cpu {:.3} s, \
-             {:.2} cpu-us/pkt, {:.2} allocs/pkt, {:.0} alloc-B/pkt, loss {:.2}%",
+            "{:.0} pkt in {:.3} s -> {:.0} pkt/s, {:.1} MB/s payload, cpu {:.3} s \
+             ({:.1}% of wall), {:.2} cpu-us/pkt, {:.2} allocs/pkt, {:.0} alloc-B/pkt, \
+             loss {:.2}%",
             rep.units,
             rep.wall_s,
             rep.units / rep.wall_s,
             rep.payload_bytes / 1e6 / rep.wall_s,
             rep.cpu_s,
+            100.0 * rep.cpu_s / rep.wall_s,
             rep.cpu_s * 1e6 / rep.units,
             rep.allocs / rep.units,
             rep.alloc_bytes / rep.units,
             100.0 * (rep.sent - rep.delivered) / rep.sent.max(1.0),
         ),
         Kind::Cycles => format!(
-            "{:.0} cycles in {:.3} s -> {:.0} cycles/s, cpu {:.3} s, {:.0} cpu-us/cycle, \
-             {:.0} allocs/cycle, {:.1} alloc-KiB/cycle, peak rss +{:.1} MiB",
+            "{:.0} cycles in {:.3} s -> {:.0} cycles/s, cpu {:.3} s ({:.1}% of wall), \
+             {:.0} cpu-us/cycle, {:.0} allocs/cycle, {:.1} alloc-KiB/cycle, \
+             peak rss +{:.1} MiB",
             rep.units,
             rep.wall_s,
             rep.units / rep.wall_s,
             rep.cpu_s,
+            100.0 * rep.cpu_s / rep.wall_s,
             rep.cpu_s * 1e6 / rep.units,
             rep.allocs / rep.units,
             rep.alloc_bytes / 1024.0 / rep.units,
             rep.rss_delta / (1024.0 * 1024.0),
         ),
     };
-    whole + &proxy_fields(kind, rep)
+    format!(
+        "{whole}, invol {:.0}{}",
+        rep.involuntary,
+        proxy_fields(kind, rep)
+    )
 }
 
 /// The median of each metric taken independently.
@@ -541,7 +646,12 @@ fn medians(kind: Kind, reps: &[Rep]) -> String {
             pick(|r| r.allocs / r.units),
         ),
     };
-    whole + &proxy_medians(kind, reps)
+    format!(
+        "{whole}, {:.1}% of wall, invol {:.0}{}",
+        pick(|r| 100.0 * r.cpu_s / r.wall_s),
+        pick(|r| r.involuntary),
+        proxy_medians(kind, reps)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -583,6 +693,53 @@ fn seconds() -> Option<Duration> {
     match env_u64("VOLTO_BENCH_SECONDS", 0) {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
+    }
+}
+
+/// Held by each benchmark for its whole length, so two never run at once.
+///
+/// The allocation counters, the process CPU and the proxy runtime belong to
+/// the whole process, and [`Window::open`] zeroes the counters, so a second
+/// benchmark running beside the first would reset its counts and add its own
+/// CPU to them. libtest runs tests on parallel threads unless told
+/// `--test-threads=1`.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// One benchmark under way: holds [`SERIAL`], and prints the load average at
+/// its start and at its end when it is dropped.
+///
+/// The guard is held across `.await`s. `#[tokio::test]` blocks the test's own
+/// thread on the body, so the guard stays on the thread that took it, and each
+/// benchmark takes it once. A benchmark that panicked leaves the mutex
+/// poisoned, and the next one takes it anyway: the panic is reported on its
+/// own, and the data the mutex guards is `()`.
+struct Bench {
+    name: &'static str,
+    load: [f64; 3],
+    _serial: MutexGuard<'static, ()>,
+}
+
+/// Starts the benchmark `name`: waits for any other to finish, prints the
+/// header once per process, and reads the load average.
+fn begin(name: &'static str) -> Bench {
+    let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    header();
+    Bench {
+        name,
+        load: load_average(),
+        _serial: serial,
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let [a, b, c] = self.load;
+        let [x, y, z] = load_average();
+        println!(
+            "bench header {}: load average (1, 5, 15 min) {a:.2} {b:.2} {c:.2} at the start, \
+             {x:.2} {y:.2} {z:.2} at the end",
+            self.name
+        );
     }
 }
 
@@ -1111,7 +1268,7 @@ async fn concurrent_tunnels(count: usize) -> (Rep, Rep) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_tcp_download() {
-    header();
+    let _bench = begin("tcp_download");
     let total = megabytes();
     // Warm-up: the first run pays for lazily initialised crypto, thread spawns
     // and a cold allocator, none of which the steady state pays again.
@@ -1127,7 +1284,7 @@ async fn bench_tcp_download() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_tcp_upload() {
-    header();
+    let _bench = begin("tcp_upload");
     let total = megabytes();
     tcp_upload(total / 8).await;
 
@@ -1172,7 +1329,7 @@ async fn udp_direction<F, Fut>(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_udp_large_datagrams() {
-    header();
+    let _bench = begin("udp_large_datagrams");
     let count = packets();
     let budget = seconds();
 
@@ -1190,7 +1347,7 @@ async fn bench_udp_large_datagrams() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_udp_small_datagrams() {
-    header();
+    let _bench = begin("udp_small_datagrams");
     let count = packets();
     let budget = seconds();
 
@@ -1201,7 +1358,7 @@ async fn bench_udp_small_datagrams() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_tunnel_churn() {
-    header();
+    let _bench = begin("tunnel_churn");
     let count = cycles();
 
     tcp_churn(count / 8).await;
@@ -1229,9 +1386,14 @@ async fn bench_tunnel_churn() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_concurrent_tunnels() {
-    header();
+    let _bench = begin("concurrent_tunnels");
     let at_once = concurrent();
+    // Before the warm-up, so the peak below counts everything this benchmark
+    // added.
     let baseline = max_rss_bytes();
+    // Warm-up, as the other benchmarks have: the first repetition would
+    // otherwise pay the cold costs.
+    concurrent_tunnels((at_once / 8).max(1)).await;
 
     let mut opens = Vec::new();
     let mut closes = Vec::new();
@@ -1323,6 +1485,8 @@ fn bench_gate_cost_per_first_flight() {
     use rustls::crypto::aws_lc_rs::kx_group;
     use volto::gate::{Names, Policy, Screened, Screening};
     use volto::tls::{EchKey, EchKeySet, ProbeSession, probe_server_config};
+
+    let _bench = begin("gate_flight");
 
     let flights = env_u64("VOLTO_BENCH_FLIGHTS", 20_000);
     let handshakes = env_u64("VOLTO_BENCH_HANDSHAKES", 2_000);
