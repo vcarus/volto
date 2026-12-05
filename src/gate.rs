@@ -149,8 +149,9 @@
 //! the datagram (`initial::coalesced_frames` says how far it reads). An Initial
 //! behind the first with another Destination Connection ID, which quinn would
 //! read under the first packet's keys and no sender may build, drops the
-//! datagram and its flight. The datagram in the batch
-//! is blinded, so quinn never sees it there. When the CRYPTO stream of a flight
+//! datagram and its flight, and so does one that does not open, which quinn
+//! may open under a packet number it expands differently. The datagram in the
+//! batch is blinded, so quinn never sees it there. When the CRYPTO stream of a flight
 //! holds a whole ClientHello, the flight is judged, and either every datagram
 //! it held is released to quinn in the order they arrived, or all of them are
 //! dropped and nothing is sent. The judgement is `hold::judge`, whose rule
@@ -651,7 +652,8 @@ fn log_drop(remote: SocketAddr, dropped: Dropped) {
         Dropped::Conflict => "two of its packets carry different bytes at one offset",
         Dropped::Frames => "a packet of it carries frames an Initial packet may not",
         Dropped::Coalesced => {
-            "one of its datagrams carries an Initial packet with another destination connection ID"
+            "one of its datagrams carries, behind its first packet, an Initial packet with \
+             another destination connection ID or one that does not open"
         }
         Dropped::EchNotOpened => {
             "its ECH extension names no configured key, does not open under the one it names, or \

@@ -97,8 +97,16 @@ pub(super) fn decrypt(
 /// Packet by packet:
 ///
 /// * A version 1 Initial with the first packet's Destination Connection ID
-///   is opened, and its frames are kept. One that does not open is skipped:
-///   quinn fails to authenticate it and goes on with the next packet.
+///   is opened, and its frames are kept. One that does not open makes the
+///   whole datagram one to drop (`None`). quinn skips a packet it cannot
+///   authenticate, but it may authenticate one this walk cannot: it opens a
+///   packet behind the first under the number it expands from the largest
+///   number it has received (`decrypt_packet_body`, `expand(rx_packet + 1)`),
+///   while [`open_with`] takes the truncated number as the whole one. A
+///   packet sealed under such an expanded number opens for quinn and not
+///   here. No client's packet is dropped by this: the packets of its flight
+///   are sealed under the keys of the one connection ID and carry every bit
+///   of their numbers, so each one opens here.
 /// * A version 1 Initial with another Destination Connection ID makes the
 ///   whole datagram one to drop (`None`). quinn would open it under the first
 ///   packet's keys and read its CRYPTO frames like any other, so a
@@ -160,9 +168,7 @@ pub(super) fn coalesced_frames(
             if packet[header.dcid.clone()] != *dcid {
                 return None;
             }
-            if let Some(opened) = open_with(keys, packet, &header) {
-                frames.push(opened);
-            }
+            frames.push(open_with(keys, packet, &header)?);
         }
         // `packet_end` is past the header, so the walk always advances.
         at += header.packet_end;

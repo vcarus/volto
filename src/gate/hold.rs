@@ -148,7 +148,8 @@ pub enum Dropped {
     /// Initial packet may carry.
     Frames,
     /// A datagram of the flight carried, behind its first packet, an Initial
-    /// packet with another Destination Connection ID.
+    /// packet with another Destination Connection ID, or one with the same
+    /// connection ID that does not open.
     Coalesced,
     /// An ECH extension that names neither key's config_id, that the key it
     /// names does not open, or that is not a well-formed outer extension.
@@ -499,8 +500,8 @@ impl Memory {
     /// reads in the datagram, the first one and those coalesced behind it, or
     /// the reason to drop the datagram without reading them: [`Dropped::Frames`]
     /// when the frames of one of them do not parse or include a type no
-    /// Initial packet may carry, [`Dropped::Coalesced`] for an Initial of
-    /// another connection ID behind the first. Every flight dropped on the
+    /// Initial packet may carry, [`Dropped::Coalesced`] for an Initial behind
+    /// the first that names another connection ID or does not open. Every flight dropped on the
     /// way, this one or another, is reported once through `report`.
     ///
     /// The phases run in this order: expiry; the checks that need only the

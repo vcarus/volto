@@ -225,6 +225,10 @@ struct Shape {
     packet_length: usize,
     /// The packet number, below 256 so that it fits the last byte of the field.
     number: u8,
+    /// The packet number the payload is sealed under, when it is not
+    /// `number`: one a receiver can only reach by expanding `number` from the
+    /// numbers of the packets before it.
+    sealed_as: Option<u64>,
 }
 
 impl Default for Shape {
@@ -237,6 +241,7 @@ impl Default for Shape {
             number_length: 1,
             packet_length: MIN_INITIAL_DATAGRAM,
             number: 0,
+            sealed_as: None,
         }
     }
 }
@@ -285,7 +290,7 @@ fn shaped_initial(
     packet.resize(shape.packet_length, 0); // room for the tag
 
     keys.packet.remote.encrypt(
-        u64::from(shape.number),
+        shape.sealed_as.unwrap_or(u64::from(shape.number)),
         &mut packet,
         number_offset + shape.number_length,
     );
@@ -2026,6 +2031,51 @@ fn an_initial_coalesced_behind_a_handshake_or_0rtt_packet_is_read() {
         assert_eq!(drops, vec![(from(1), Dropped::EchRequired)], "{what}");
         assert_eq!(released, datagrams[1..], "{what}");
     }
+}
+
+/// An Initial behind the first packet, with the first packet's connection ID,
+/// that does not open under the number its Packet Number field holds but
+/// does open under the number quinn-proto expands that field to, drops its
+/// datagram and the flight that datagram began.
+///
+/// The gate takes the truncated packet number as the whole one. quinn-proto
+/// expands a later packet's number from the largest it has received
+/// (`decrypt_packet_body`, `expand(rx_packet + 1)`), so after a first packet
+/// numbered 200 a one-byte field of 10 is packet 266, which is the number
+/// this packet is sealed under. quinn opens it and reads its ClientHello,
+/// which carries no ECH.
+#[test]
+fn a_coalesced_initial_sealed_under_an_expanded_packet_number_drops_it() {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hidden = rustls_hello(&Offer::Plain, &small_groups(), UNLISTED);
+    let head = Shape {
+        number: 200,
+        packet_length: 300,
+        ..Shape::default()
+    };
+    let expanded = Shape {
+        number: 10,
+        sealed_as: Some(266),
+        packet_length: 1000,
+        ..Shape::default()
+    };
+    let first = [
+        shaped_initial(&*crypto, &head, &[0x01]),
+        shaped_initial(&*crypto, &expanded, &crypto_frame_at(0, &hidden)),
+    ]
+    .concat();
+    let mut datagrams = vec![first.clone()];
+    datagrams.extend(ech_flight_after(&*crypto, &key));
+
+    let (screened, drops, released) = screened_with_require_ech(&key, &datagrams);
+    assert!(
+        !released.contains(&first),
+        "the datagram with a ClientHello the hold did not read is released to quinn"
+    );
+    assert_eq!(screened[0], Screened::Dropped, "{screened:?}");
+    assert_eq!(drops, vec![(from(1), Dropped::Coalesced)]);
+    assert_eq!(held_fragments(&first), None);
 }
 
 /// The hold stops reading a datagram where quinn-proto stops decoding it, so
