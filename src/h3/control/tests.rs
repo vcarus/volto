@@ -1,3 +1,7 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use bytes::Bytes;
 
 use super::*;
@@ -501,5 +505,99 @@ async fn one_poll_of_a_qpack_stream_stops_at_the_budget() {
     assert!(
         polls < 1000,
         "the loop must make progress on every poll and reach the end"
+    );
+}
+
+/// The peer writes the reason phrase of its CONNECTION_CLOSE, and the line
+/// that reports the end of the datagram loop prints the error. A newline in
+/// the phrase must not start a second line in the log.
+#[test]
+fn a_peer_close_reason_cannot_split_the_datagram_line() {
+    let reason = Bytes::from_static(b"goodbye\nWARN forged line");
+    let logged = crate::logfmt::captured("debug", || {
+        datagrams_stopped(quicapi::application_closed(0x100, reason.clone()));
+        datagrams_stopped(quicapi::transport_closed(
+            quicapi::TransportErrorCode::NO_ERROR,
+            reason,
+        ));
+    });
+    assert_eq!(
+        logged.lines().count(),
+        2,
+        "one line per call, whatever the peer wrote: {logged:?}"
+    );
+    assert!(
+        logged
+            .lines()
+            .all(|line| line.contains("stopped reading QUIC datagrams")),
+        "{logged:?}"
+    );
+}
+
+/// One poll of [`serve_peer`] routes at most one cooperative budget of
+/// datagrams, however many the peer has queued, and then returns `Pending`.
+///
+/// A task that the loop wakes waits in the worker's LIFO slot, which no
+/// other worker takes from, until the loop returns `Pending`. So without
+/// this bound a peer that keeps datagrams queued keeps that task from
+/// running.
+#[tokio::test]
+async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
+    // tokio 1.54's `Budget::initial()`: what a task may consume per poll.
+    const TOKIO_BUDGET: u64 = 128;
+    // Several budgets' worth, and far under the 1.25 MB quinn's default
+    // `datagram_receive_buffer_size` holds: 512 datagrams of 3 bytes.
+    const SENT: u64 = 4 * TOKIO_BUDGET;
+
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+
+    // Quarter Stream ID 0, Context ID 1, one byte of payload. The router
+    // drops an unknown Context ID and counts it, so the count of drops is
+    // the count of datagrams routed.
+    for _ in 0..SENT {
+        client
+            .send_datagram(Bytes::from_static(&[0x00, 0x01, 0xff]))
+            .expect("queue a datagram");
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while server.stats().frame_rx.datagram < SENT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every datagram must reach the server");
+
+    let routed = Arc::new(AtomicU64::new(0));
+    let handle = Handle::for_tests_counting(server.clone(), routed.clone());
+
+    // Inside a task of its own, so the poll runs with a whole budget, as
+    // the spawned `serve_peer` does.
+    let (first, after_first, second, after_second) = tokio::spawn(async move {
+        let mut peer = std::pin::pin!(serve_peer(handle, std::future::pending()));
+
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(peer.as_mut().poll(cx))).await;
+        let after_first = routed.load(Ordering::Relaxed);
+        // A new poll of this task starts with a new budget.
+        tokio::task::yield_now().await;
+        let second =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(peer.as_mut().poll(cx))).await;
+        let after_second = routed.load(Ordering::Relaxed);
+        (first, after_first, second, after_second)
+    })
+    .await
+    .expect("the polling task");
+
+    assert!(first.is_pending() && second.is_pending());
+    assert!(
+        after_first > 0,
+        "the first poll must route something, or the bound proves nothing"
+    );
+    assert!(
+        after_first <= TOKIO_BUDGET,
+        "one poll routed {after_first} of {SENT} queued datagrams"
+    );
+    assert!(
+        after_second > after_first && after_second - after_first <= TOKIO_BUDGET,
+        "the second poll must route more, within one budget: {after_first} then {after_second}"
     );
 }

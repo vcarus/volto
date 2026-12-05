@@ -1,31 +1,8 @@
 use super::*;
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 
-/// The peer writes the reason phrase of its CONNECTION_CLOSE, and the line
-/// that reports the end of the datagram loop prints the error. A newline in
-/// the phrase must not start a second line in the log.
-#[test]
-fn a_peer_close_reason_cannot_split_the_datagram_line() {
-    let reason = Bytes::from_static(b"goodbye\nWARN forged line");
-    let logged = crate::logfmt::captured("debug", || {
-        datagrams_stopped(quicapi::application_closed(0x100, reason.clone()));
-        datagrams_stopped(quicapi::transport_closed(
-            quicapi::TransportErrorCode::NO_ERROR,
-            reason,
-        ));
-    });
-    assert_eq!(
-        logged.lines().count(),
-        2,
-        "one line per call, whatever the peer wrote: {logged:?}"
-    );
-    assert!(
-        logged
-            .lines()
-            .all(|line| line.contains("stopped reading QUIC datagrams")),
-        "{logged:?}"
-    );
-}
+use crate::h3::error::Violation;
+use crate::h3::handle::Shared;
 
 /// The stream ids of client-initiated bidirectional streams are multiples
 /// of four, so "the next one" is four past the last (RFC 9000 §2.1).
@@ -57,24 +34,6 @@ fn the_goaway_identifier_stays_inside_a_varint() {
     }
 
     assert_eq!(next_request_id(Some(max - REQUEST_STREAM_STEP)), max);
-}
-
-/// Two tasks can reach a violation at the same moment; only one of them
-/// wins, and the winner has to be the one the close and the report agree
-/// on.
-#[test]
-fn only_the_first_violation_is_kept_and_it_is_the_one_reported() {
-    let shared = Shared::default();
-
-    let first = Violation::connection(Code::H3_FRAME_UNEXPECTED, "the first one");
-    let second = Violation::connection(Code::H3_ID_ERROR, "the second one");
-
-    assert_eq!(shared.record(first.clone()), first);
-    // The second caller is told what will actually be on the wire, not what
-    // it asked for.
-    let reported = shared.record(second);
-    assert_eq!(reported, first);
-    assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED);
 }
 
 /// The usual case, and the one that must cost nothing: the frame was read
@@ -213,119 +172,4 @@ async fn a_goaway_after_a_violation_reports_the_violation() {
         panic!("the GOAWAY write must fail with this endpoint's violation");
     };
     assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED, "{reported}");
-}
-
-/// A close for a reason of this endpoint's own is the reason reported, even
-/// when a task finds a violation afterwards.
-///
-/// After a local close quinn still hands out stream data it had buffered,
-/// so a request stream can find a connection-level violation in it and
-/// call [`Handle::fail`]. The connection's error, which the closing log
-/// line prints, must still name the close that went out.
-#[tokio::test]
-async fn a_close_for_a_reason_of_our_own_is_not_renamed_by_a_later_violation() {
-    let (client, server) = crate::quic::tests::default_loopback_pair().await;
-    let handle = Handle::for_tests(server);
-
-    let _ = handle.close_for(
-        Code::H3_REQUEST_REJECTED,
-        "too many authentication failures",
-    );
-    let _ = handle.fail(Violation::connection(
-        Code::H3_FRAME_UNEXPECTED,
-        "a frame found later in buffered data",
-    ));
-
-    let ConnectionError::Local(reported) =
-        handle.interpret(quicapi::ConnectionError::LocallyClosed)
-    else {
-        panic!("the connection was closed by this endpoint");
-    };
-    assert_eq!(reported.code(), Code::H3_REQUEST_REJECTED, "{reported}");
-
-    // The wire carries the code and the reason phrase as they were given.
-    let closed = tokio::time::timeout(Duration::from_secs(5), client.closed())
-        .await
-        .expect("the client must see the close");
-    let quicapi::ConnectionError::ApplicationClosed(close) = closed else {
-        panic!("expected an application close, got {closed}");
-    };
-    assert_eq!(close.error_code.into_inner(), 0x10b);
-    assert_eq!(&close.reason[..], b"too many authentication failures");
-}
-
-/// One poll of [`serve_peer`] routes at most one cooperative budget of
-/// datagrams, however many the peer has queued, and then returns `Pending`.
-///
-/// A task that the loop wakes waits in the worker's LIFO slot, which no
-/// other worker takes from, until the loop returns `Pending`. So without
-/// this bound a peer that keeps datagrams queued keeps that task from
-/// running.
-#[tokio::test]
-async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
-    // tokio 1.54's `Budget::initial()`: what a task may consume per poll.
-    const TOKIO_BUDGET: u64 = 128;
-    // Several budgets' worth, and far under the 1.25 MB quinn's default
-    // `datagram_receive_buffer_size` holds: 512 datagrams of 3 bytes.
-    const SENT: u64 = 4 * TOKIO_BUDGET;
-
-    let (client, server) = crate::quic::tests::default_loopback_pair().await;
-
-    // Quarter Stream ID 0, Context ID 1, one byte of payload. The router
-    // drops an unknown Context ID and counts it, so the count of drops is
-    // the count of datagrams routed.
-    for _ in 0..SENT {
-        client
-            .send_datagram(Bytes::from_static(&[0x00, 0x01, 0xff]))
-            .expect("queue a datagram");
-    }
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while server.stats().frame_rx.datagram < SENT {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("every datagram must reach the server");
-
-    let routed = Arc::new(AtomicU64::new(0));
-    let handle = Handle {
-        quic: server.clone(),
-        idle: Duration::from_secs(5),
-        send_window: 10_000_000,
-        shared: Arc::new(Shared {
-            router: Arc::new(Router::new(routed.clone())),
-            ..Shared::default()
-        }),
-    };
-
-    // Inside a task of its own, so the poll runs with a whole budget, as
-    // the spawned `serve_peer` does.
-    let (first, after_first, second, after_second) = tokio::spawn(async move {
-        let mut peer = std::pin::pin!(serve_peer(handle, std::future::pending()));
-
-        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(peer.as_mut().poll(cx))).await;
-        let after_first = routed.load(Ordering::Relaxed);
-        // A new poll of this task starts with a new budget.
-        tokio::task::yield_now().await;
-        let second =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(peer.as_mut().poll(cx))).await;
-        let after_second = routed.load(Ordering::Relaxed);
-        (first, after_first, second, after_second)
-    })
-    .await
-    .expect("the polling task");
-
-    assert!(first.is_pending() && second.is_pending());
-    assert!(
-        after_first > 0,
-        "the first poll must route something, or the bound proves nothing"
-    );
-    assert!(
-        after_first <= TOKIO_BUDGET,
-        "one poll routed {after_first} of {SENT} queued datagrams"
-    );
-    assert!(
-        after_second > after_first && after_second - after_first <= TOKIO_BUDGET,
-        "the second poll must route more, within one budget: {after_first} then {after_second}"
-    );
 }

@@ -4,17 +4,19 @@
 
 use std::borrow::Cow;
 
+use tokio::task::JoinSet;
 use tracing::debug;
 
 use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, peek_varint, varint_len_of_first};
 
-use super::connection::{
+use super::error::{Code, StreamError, Violation};
+use super::frame::{self, BufferBudget, Frame, FrameReader, Item};
+use super::handle::{
     Handle, OnceStream, Role, STREAM_CONTROL, STREAM_PUSH, STREAM_QPACK_DECODER,
     STREAM_QPACK_ENCODER, Shared,
 };
-use super::error::{Code, StreamError, Violation};
-use super::frame::{self, BufferBudget, Frame, FrameReader, Item};
+use super::router::route_datagram;
 use super::varint;
 
 /// Dispatches one unidirectional stream by its type (RFC 9114 §6.2).
@@ -192,11 +194,10 @@ async fn serve_control(handle: &Handle, recv: quicapi::RecvStream) {
 /// close with a protocol error would log that race as a fault.
 ///
 /// The same verdict, and the same exemption, apply to a STOP_SENDING on one
-/// of this endpoint's critical streams, which `serve_peer` in
-/// `connection.rs` passes here. quinn sends STOP_SENDING for a receive stream
-/// that is dropped unread while the connection is open, so a peer stack that
-/// drops its readers as it closes can send it in the packet that carries its
-/// CONNECTION_CLOSE.
+/// of this endpoint's critical streams, which [`serve_peer`] passes here.
+/// quinn sends STOP_SENDING for a receive stream that is dropped unread while
+/// the connection is open, so a peer stack that drops its readers as it closes
+/// can send it in the packet that carries its CONNECTION_CLOSE.
 pub(super) fn critical_stream_closed(
     detail: impl Into<Cow<'static, str>>,
     close_reason: Option<&quicapi::ConnectionError>,
@@ -663,6 +664,150 @@ fn missing_settings() -> Violation {
         Code::H3_MISSING_SETTINGS,
         "the control stream did not begin with SETTINGS",
     )
+}
+
+/// Serves what the peer sends outside its request streams, for the life of the
+/// connection: its unidirectional streams and its HTTP Datagrams.
+///
+/// One task for both, because both are the connection's rather than any
+/// stream's, and both end when it does. Neither read loses anything when its
+/// branch loses the race: [`quinn::Connection::accept_uni`] leaves an
+/// unaccepted stream queued and [`quinn::Connection::read_datagram`] an
+/// undelivered datagram. Handling is short: a unidirectional stream gets a task
+/// of its own, and a datagram is a map lookup and a `try_send` that never
+/// blocks.
+///
+/// What is guaranteed about the order of work. `select!` picks a ready branch
+/// at random, so a flood of datagrams delays a unidirectional stream by a few
+/// datagrams at most, and not by the whole flood. Each datagram read is charged
+/// to tokio's cooperative budget, so one poll of this task routes at most one
+/// budget of datagrams (128 in tokio 1.54) and then returns `Pending`. The
+/// worker then moves the session task this woke out of its LIFO slot to its run
+/// queue, where any idle worker can take it. What is not guaranteed is
+/// how fast this task gets through a flood: it is rescheduled like any other
+/// task, and datagrams the transport cannot hold meanwhile are dropped by
+/// quinn. The accept branch is not charged. The peer can have at most
+/// `max_concurrent_uni_streams` unidirectional streams open, and gets more
+/// credit only when the tasks this branch spawned have finished with theirs.
+///
+/// `stopped` is [`stop_requested`] over this endpoint's three critical streams.
+/// A STOP_SENDING found once the connection is already closing is not a
+/// violation, for the reason `critical_stream_closed` gives.
+pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
+    let mut streams = JoinSet::new();
+    let mut stopped = std::pin::pin!(stopped);
+    // One accept, kept across the passes that the other two branches win,
+    // and replaced only once it has completed. A pending accept holds no
+    // stream: quinn takes a stream from its queue and returns it in the same
+    // poll, so the one this future is waiting for stays queued until then.
+    let mut accept = std::pin::pin!(handle.quic.accept_uni());
+
+    loop {
+        tokio::select! {
+            detail = &mut stopped => {
+                let closed = critical_stream_closed(detail, handle.quic.close_reason().as_ref());
+                if let Some(violation) = closed {
+                    handle.fail(violation);
+                }
+                return;
+            }
+
+            accepted = &mut accept => {
+                let Ok(recv) = accepted else {
+                    // The connection is gone; so is anything that could arrive
+                    // on it.
+                    return;
+                };
+                accept.set(handle.quic.accept_uni());
+
+                // Reap the handlers that have finished, so a peer opening
+                // streams in a loop cannot make this set grow without bound.
+                while streams.try_join_next().is_some() {}
+
+                streams.spawn(serve_stream(handle.clone(), recv));
+            }
+
+            // `cooperative` charges tokio's budget for each datagram read, as a
+            // tokio socket read would be charged. quinn's read is not a tokio
+            // resource and charges nothing. Without the charge, this loop runs
+            // without returning `Pending` for as long as datagrams are queued.
+            // The session task that `route_datagram` wakes is put in this
+            // worker's LIFO slot, and no other worker takes a task from that
+            // slot, so the session would not run until this loop stopped.
+            // With the charge, `select!` returns `Pending` once the budget is
+            // spent, the session can run, and the runtime polls this task
+            // again later.
+            received = tokio::task::coop::cooperative(handle.quic.read_datagram()) => {
+                let datagram = match received {
+                    Ok(datagram) => datagram,
+                    // The connection is gone; so is every session on it.
+                    Err(error) => {
+                        datagrams_stopped(error);
+                        return;
+                    }
+                };
+
+                if let Err(violation) = route_datagram(&handle.shared.router, datagram) {
+                    handle.fail(violation);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Completes when the peer sends STOP_SENDING on one of this endpoint's three
+/// critical streams, with the text of the violation.
+///
+/// A write would find the STOP_SENDING too ([`Handle::critical_write`]), but
+/// the control stream is written once more at most, for GOAWAY, and the two
+/// QPACK streams never are. So the three are watched for the life of the
+/// connection.
+///
+//= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
+//# The sender MUST NOT close the control stream, and the receiver
+//# MUST NOT request that the sender close the control stream.  If either
+//# control stream is closed at any point, this MUST be treated as a
+//# connection error of type H3_CLOSED_CRITICAL_STREAM.
+//
+//= https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+//# The sender MUST NOT close either of these streams, and the receiver
+//# MUST NOT request that the sender close either of these streams.
+//# Closure of either unidirectional stream type MUST be treated as a
+//# connection error of type H3_CLOSED_CRITICAL_STREAM.
+///
+/// Each argument is the stream's `quinn::SendStream::stopped`. One that ends
+/// without a STOP_SENDING never completes this: an error is the connection
+/// ending, and `Ok(None)` needs a finish, which this endpoint never sends on
+/// these streams.
+pub(super) async fn stop_requested<F>(control: F, encoder: F, decoder: F) -> String
+where
+    F: Future<Output = Result<Option<quicapi::VarInt>, quicapi::StoppedError>>,
+{
+    let watch = |name: &'static str, stopped: F| async move {
+        match stopped.await {
+            Ok(Some(code)) => format!("the peer stopped this endpoint's {name} stream ({code})"),
+            Ok(None) | Err(_) => std::future::pending().await,
+        }
+    };
+
+    tokio::select! {
+        detail = watch("control", control) => detail,
+        detail = watch("QPACK encoder", encoder) => detail,
+        detail = watch("QPACK decoder", decoder) => detail,
+    }
+}
+
+/// Logs why [`serve_peer`] stopped reading datagrams.
+///
+/// The error can carry the reason phrase of the peer's CONNECTION_CLOSE, so it
+/// goes through [`crate::logfmt::peer_error`] like every other connection
+/// error a peer may have written.
+fn datagrams_stopped(error: quicapi::ConnectionError) {
+    debug!(
+        error = %crate::logfmt::peer_error(error),
+        "stopped reading QUIC datagrams"
+    );
 }
 
 #[cfg(test)]

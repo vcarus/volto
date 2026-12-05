@@ -7,7 +7,7 @@
 //!
 //! What is shared, and which test covers it:
 //!
-//! * the per-connection datagram router (`h3::connection::serve_peer`), the one
+//! * the per-connection datagram router (`h3::control::serve_peer`), the one
 //!   task that decodes and routes inbound HTTP Datagrams for every CONNECT-UDP
 //!   session on the connection (D79) --
 //!   [`a_session_that_never_drains_its_queue_does_not_stall_the_router`];

@@ -68,6 +68,7 @@ pub mod connection;
 mod control;
 pub mod error;
 pub mod frame;
+mod handle;
 pub mod huffman;
 pub mod message;
 pub mod qpack;

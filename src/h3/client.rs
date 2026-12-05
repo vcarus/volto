@@ -12,13 +12,15 @@ use tokio::task::JoinHandle;
 
 use crate::{datagram, quicapi};
 
-use super::connection::{DatagramReceiver, Handle, PeerSettings, Role, serve_peer, stop_requested};
+use super::control::{serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
+use super::handle::{Handle, PeerSettings, Role};
 use super::message::{Fields, Status};
 use super::qpack;
 use super::request::uri_authority;
 use super::response::build_response;
+use super::router::DatagramReceiver;
 use super::stream::{Reader, Writer, frame_header};
 use super::{MAX_FIELD_SECTION_SIZE, varint};
 

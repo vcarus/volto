@@ -191,7 +191,7 @@ async fn datagrams_for_unknown_sessions_are_dropped() {
 
 /// The log the test below reads: the debug line a claim writes when it takes
 /// held datagrams, through [`common::SharedBuffer::shared`].
-const HELD_LOG_FILTER: &str = "volto::h3::connection=debug";
+const HELD_LOG_FILTER: &str = "volto::h3::handle=debug";
 
 /// A datagram that reaches the server before the request stream it names is
 /// held and delivered once the session claims it (D114).
