@@ -1,7 +1,7 @@
 //! Request routing, the per-connection context, and the tunnel implementations.
 //!
 //! Each concern of this module's own is a file, and its items are re-exported
-//! from here so that `tunnel::admit_target` and `tunnel::Quota` stay the paths
+//! from here so that `tunnel::admit_target` and `tunnel::Context` stay the paths
 //! the rest of the crate uses:
 //!
 //! * `request`: how a request is routed, and the host and port rules of both routes.

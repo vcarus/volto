@@ -162,8 +162,7 @@ pub fn held_fragments(datagram: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
 
 /// The most frame bytes [`sealed_initial`] carries: what a two-byte Length
 /// field leaves after the one-byte packet number and the AEAD tag.
-#[doc(hidden)]
-pub const SEALED_FRAMES_MAX: usize = 0x3fff - 1 - 16;
+const SEALED_FRAMES_MAX: usize = 0x3fff - 1 - 16;
 
 /// A first Initial carrying `frames`, sealed under the keys its own
 /// Destination Connection ID `dcid` derives, for the fuzz target `hold` and
