@@ -213,3 +213,32 @@ pub async fn start_bauta_with(dir: TempDir, text: &str) -> Bauta {
         _dir: dir,
     }
 }
+
+/// A child process that is killed and reaped when dropped, so a test that
+/// fails while it runs leaves no process behind.
+pub struct KillOnDrop(pub std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The exit status of `child` once it has exited, or `None` if it is still
+/// running after `within`.
+pub fn exit_within(
+    child: &mut std::process::Child,
+    within: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().expect("read bauta's state") {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

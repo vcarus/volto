@@ -625,6 +625,7 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::process::Stdio;
 
+    use common::bauta::{KillOnDrop, exit_within};
     use rustix::process::{Pid, Signal, kill_process};
 
     let dir = TempDir::new("bauta-lines");
@@ -685,35 +686,6 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
         "bauta stopped",
     ] {
         assert!(log.contains(line), "{line:?} is missing:\n{log}");
-    }
-}
-
-/// A child process that is killed and reaped when dropped, so a test that
-/// fails while it runs leaves no process behind.
-struct KillOnDrop(std::process::Child);
-
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// The exit status of `child` once it has exited, or `None` if it is still
-/// running after `within`.
-fn exit_within(
-    child: &mut std::process::Child,
-    within: std::time::Duration,
-) -> Option<std::process::ExitStatus> {
-    let deadline = std::time::Instant::now() + within;
-    loop {
-        if let Some(status) = child.try_wait().expect("read bauta's state") {
-            return Some(status);
-        }
-        if std::time::Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
