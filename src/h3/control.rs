@@ -1,6 +1,12 @@
-//! The peer's unidirectional streams (RFC 9114 §6.2): dispatching each by its
-//! type, the control stream's frame rules, and the checks on the two QPACK
-//! streams (RFC 9204 §4.2).
+//! What the peer sends outside its request streams: its unidirectional streams
+//! (RFC 9114 §6.2) and its HTTP Datagrams.
+//!
+//! [`serve_peer`] is the task both halves run for the life of the connection.
+//! It hands each unidirectional stream to [`serve_stream`], which dispatches it
+//! by its type, applies the control stream's frame rules and checks the two
+//! QPACK streams (RFC 9204 §4.2). It routes each datagram through
+//! `super::router`, and it watches this endpoint's three critical streams for
+//! a STOP_SENDING ([`stop_requested`]).
 
 use std::borrow::Cow;
 

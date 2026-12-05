@@ -1,8 +1,10 @@
 //! One server-side HTTP/3 connection: SETTINGS, the control stream, GOAWAY.
 //!
-//! The state and the tasks below are shared with the client half
-//! ([`super::client`]). The few places where a rule depends on which end this
-//! is read `Role` from the connection's shared state.
+//! The connection's state, the handshake and the handle every stream holds are
+//! shared with the client half ([`super::client`]) and live in `super::handle`.
+//! The task that serves the peer's unidirectional streams and datagrams is
+//! shared too, and lives in `super::control`. The few places where a rule
+//! depends on which end this is read `Role` from the connection's shared state.
 //!
 //! # Shape
 //!

@@ -5,8 +5,8 @@
 //! Datagram to the request stream it names. The client half ([`client`])
 //! performs the handshake as a client, sends classic and extended CONNECT
 //! requests, reads their responses, and moves the tunnel's bytes and HTTP
-//! Datagrams. Both halves share the connection's state and tasks
-//! ([`connection`]), and each applies the rules of its own role. There is no
+//! Datagrams. Both halves share the connection's state and tasks (`handle`
+//! and `control`), and each applies the rules of its own role. There is no
 //! server push, no WebTransport, and no QPACK dynamic table. Each of them is
 //! either unreachable for a CONNECT proxy or refused as a protocol violation,
 //! so leaving them out costs no conformance. The reasons for an in-tree layer
@@ -24,10 +24,14 @@
 //!   peer's (RFC 9114 §7.2.4).
 //! * [`message`]: what a request and a response are made of: a status, a
 //!   method, field lines.
-//! * [`connection`]: the connection: the handshake, GOAWAY, and the task that
-//!   serves what the peer sends outside its request streams.
-//! * `control`: the peer's unidirectional streams: the control stream's rules
-//!   and the QPACK stream checks.
+//! * `handle`: what both halves share: the connection's state, the handle
+//!   every stream and task holds, the view of the peer's SETTINGS, and the
+//!   handshake.
+//! * [`connection`]: the server half: its handshake, accepting request
+//!   streams, and GOAWAY.
+//! * `control`: the task that serves what the peer sends outside its request
+//!   streams: its unidirectional streams, with the control stream's rules and
+//!   the QPACK stream checks, and its HTTP Datagrams.
 //! * `router`: inbound HTTP Datagram routing (RFC 9297), and the hold for
 //!   datagrams that arrive before their session.
 //! * [`request`]: a decoded field section checked and turned into a request.
