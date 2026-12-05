@@ -28,7 +28,9 @@
 //!    have to be the same one.
 //! 5. **A default written twice is written once.** The `# Default: X` line the
 //!    example writes above each optional key and the Default column of the
-//!    page's reference table are the same value.
+//!    page's reference table are the same value, and so are that line and the
+//!    value the key is set to under it, except for a key the example sets away
+//!    from its default on purpose, named with its reason.
 //!
 //! The set those five read is itself accounted for. Every `*.md` under `docs/`
 //! is either in `DOC_PAGES` or exempt by name in `EXEMPT`, so a page added
@@ -1394,11 +1396,7 @@ fn documented_defaults() -> BTreeMap<(String, String), Option<String>> {
 /// With this edge the column is the example's promise, which is the crate's
 /// value.
 ///
-/// What it does not reach: the `# Default:` comment text is compared against the
-/// page and not against the value beside it, which is the one thing
-/// `src/config/mod.rs` holds. The two keys the example deliberately sets away from
-/// their defaults (`initial_mtu`, `initial_rtt_ms`) are why that comparison
-/// cannot be made unconditionally.
+/// The comment against the value on the line under it is the next test's.
 #[test]
 fn every_default_the_example_promises_is_the_default_the_page_prints() {
     let promised = example_defaults();
@@ -1458,6 +1456,58 @@ fn every_default_the_example_promises_is_the_default_the_page_prints() {
             "docs/configuration.md prints a default for [{table}].{key}, and \
              script/config.example.toml has no `# Default:` line above it, so \
              nothing holds the two together"
+        );
+    }
+}
+
+/// The keys the example sets away from the default its `# Default:` line
+/// states, each on purpose.
+///
+/// `initial_mtu`: the program default is 1200, and the example ships 1242,
+/// which keeps the handshake inside a 1270-byte IPv4 packet; the comment above
+/// the key says both.
+const SET_AWAY_FROM_THE_DEFAULT: [(&str, &str); 1] = [("limits", "initial_mtu")];
+
+/// The `# Default:` line above each key states the value the line under it
+/// assigns, live or commented, except for the keys in
+/// [`SET_AWAY_FROM_THE_DEFAULT`].
+///
+/// With gate 5 above, which holds the comment to the page, and
+/// `src/config/tests.rs`, which holds the assigned value to the compiled
+/// default, the comment, the value and the page are one value. The rule for
+/// agreeing is gate 5's: the whole comment is the value, or the value followed
+/// by a comma and a sentence about it.
+#[test]
+fn every_default_the_example_promises_is_the_value_it_assigns() {
+    let promised = example_defaults();
+    let assigned = example_keys();
+    assert!(
+        promised.len() >= DEFAULT_FLOOR,
+        "only {} `# Default:` lines were read out of script/config.example.toml; \
+         the reader is broken, not the file",
+        promised.len()
+    );
+
+    for ((table, key), stated) in &promised {
+        let value = assigned
+            .get(&(table.clone(), key.clone()))
+            .unwrap_or_else(|| panic!("[{table}].{key} has a `# Default:` line and no value"));
+        let agrees = stated == value || stated.starts_with(&format!("{value},"));
+        if SET_AWAY_FROM_THE_DEFAULT.contains(&(table.as_str(), key.as_str())) {
+            assert!(
+                !agrees,
+                "[{table}].{key} now assigns its default {value}, so it no longer \
+                 belongs in `SET_AWAY_FROM_THE_DEFAULT`"
+            );
+            continue;
+        }
+        assert!(
+            agrees,
+            "script/config.example.toml says [{table}].{key} defaults to {stated:?} \
+             and assigns {value:?} on the line under it. A commented key is the \
+             default an operator reads off the file, so the two must be the same \
+             value; a key set away from its default on purpose goes in \
+             `SET_AWAY_FROM_THE_DEFAULT` with the reason"
         );
     }
 }
