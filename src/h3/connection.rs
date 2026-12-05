@@ -906,6 +906,11 @@ fn next_request_id(last_accepted: Option<u64>) -> u64 {
 pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
     let mut streams = JoinSet::new();
     let mut stopped = std::pin::pin!(stopped);
+    // One accept, kept across the passes that the other two branches win,
+    // and replaced only once it has completed. A pending accept holds no
+    // stream: quinn takes a stream from its queue and returns it in the same
+    // poll, so the one this future is waiting for stays queued until then.
+    let mut accept = std::pin::pin!(handle.quic.accept_uni());
 
     loop {
         tokio::select! {
@@ -917,12 +922,13 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
                 return;
             }
 
-            accepted = handle.quic.accept_uni() => {
+            accepted = &mut accept => {
                 let Ok(recv) = accepted else {
                     // The connection is gone; so is anything that could arrive
                     // on it.
                     return;
                 };
+                accept.set(handle.quic.accept_uni());
 
                 // Reap the handlers that have finished, so a peer opening
                 // streams in a loop cannot make this set grow without bound.
