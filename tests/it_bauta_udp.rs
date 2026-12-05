@@ -90,14 +90,24 @@ async fn send(socket: &UdpSocket, relay: SocketAddr, target: SocketAddr, payload
         .expect("send a datagram");
 }
 
-/// The next datagram on `socket`, as the target its header names and its
-/// payload.
-async fn receive(socket: &UdpSocket) -> (SocketAddr, Vec<u8>) {
+/// The next datagram on `socket` from `relay`, as the target its header names
+/// and its payload.
+///
+/// A datagram from any other sender is skipped: the socket's ephemeral port
+/// may have been another test's a moment ago, and that test's server or
+/// forwarder can still be sending to it.
+async fn receive(socket: &UdpSocket, relay: SocketAddr) -> (SocketAddr, Vec<u8>) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
     let mut datagram = vec![0; 65536];
-    let (length, _) = tokio::time::timeout(TIMEOUT, socket.recv_from(&mut datagram))
-        .await
-        .expect("a datagram must arrive")
-        .expect("receive a datagram");
+    let length = loop {
+        let (length, from) = tokio::time::timeout_at(deadline, socket.recv_from(&mut datagram))
+            .await
+            .expect("a datagram must arrive")
+            .expect("receive a datagram");
+        if from == relay {
+            break length;
+        }
+    };
     assert_eq!(
         datagram[..4],
         [0, 0, 0, 1],
@@ -111,11 +121,20 @@ async fn receive(socket: &UdpSocket) -> (SocketAddr, Vec<u8>) {
     )
 }
 
-/// Asserts that nothing arrives on `socket` for [`SILENCE`].
-async fn assert_silent(socket: &UdpSocket) {
+/// Asserts that nothing arrives on `socket` from `relay` for [`SILENCE`].
+/// Datagrams from other senders are skipped, as in [`receive`].
+async fn assert_silent(socket: &UdpSocket, relay: SocketAddr) {
+    let deadline = tokio::time::Instant::now() + SILENCE;
     let mut datagram = vec![0; 65536];
-    let arrived = tokio::time::timeout(SILENCE, socket.recv_from(&mut datagram)).await;
-    assert!(arrived.is_err(), "nothing must arrive: {arrived:?}");
+    while let Ok(arrived) = tokio::time::timeout_at(deadline, socket.recv_from(&mut datagram)).await
+    {
+        let (length, from) = arrived.expect("receive a datagram");
+        assert!(
+            from != relay,
+            "nothing must arrive from {relay}: {:02x?}",
+            &datagram[..length.min(16)]
+        );
+    }
 }
 
 /// One datagram goes to the target, and its reply comes back with a header
@@ -131,7 +150,7 @@ async fn one_datagram_goes_out_and_back() {
 
         send(&socket, relay, target, b"ping").await;
         assert_eq!(
-            receive(&socket).await,
+            receive(&socket, relay).await,
             (target, b"ping".to_vec()),
             "{datapath}"
         );
@@ -167,7 +186,7 @@ async fn a_masked_bauta_and_a_plain_client_carry_udp_on_one_port() {
         let plain_answer = udp_round_trip(&plain, quarter_stream_id, b"plain").await;
         assert_eq!(&plain_answer[..], b"plain");
         assert_eq!(
-            receive(&socket).await,
+            receive(&socket, relay).await,
             (target, b"masked".to_vec()),
             "{datapath}"
         );
@@ -238,7 +257,7 @@ async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic
     let socket = client_socket().await;
     for round in 0..64_u8 {
         send(&socket, relay, target, &[round; 200]).await;
-        assert_eq!(receive(&socket).await, (target, vec![round; 200]));
+        assert_eq!(receive(&socket, relay).await, (target, vec![round; 200]));
     }
 
     let recorded = forwarder.recorded();
@@ -278,8 +297,9 @@ async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic
 }
 
 /// Sends `flight` to `server` from a new socket, asserts that the server
-/// logged each datagram as a replay, and returns what came back until nothing
-/// came for [`SILENCE`].
+/// logged each datagram as a replay, and returns what came back from the
+/// server until nothing came for [`SILENCE`]. Datagrams from other senders are
+/// skipped, as in [`receive`].
 async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mark = log.mark();
     let prober = client_socket().await;
@@ -291,8 +311,11 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> 
     }
     let mut answers = Vec::new();
     let mut buf = vec![0; 65536];
-    while let Ok(received) = tokio::time::timeout(SILENCE, prober.recv(&mut buf)).await {
-        answers.push(buf[..received.expect("receive")].to_vec());
+    while let Ok(received) = tokio::time::timeout(SILENCE, prober.recv_from(&mut buf)).await {
+        let (length, from) = received.expect("receive");
+        if from == server.addr {
+            answers.push(buf[..length].to_vec());
+        }
     }
     let remote = format!("remote={}", prober.local_addr().expect("an address"));
     let refused = log.lines_since(mark, &["refusing a masked first Initial", &remote]);
@@ -494,7 +517,7 @@ async fn many_datagrams_cross_in_both_directions() {
     let (_control, relay) = associate(&bauta).await;
     let socket = client_socket().await;
     send(&socket, relay, target, b"open").await;
-    assert_eq!(receive(&socket).await, (target, b"open".to_vec()));
+    assert_eq!(receive(&socket, relay).await, (target, b"open".to_vec()));
 
     for round in 0..8 {
         let sent: HashSet<Vec<u8>> = (0..25)
@@ -505,7 +528,7 @@ async fn many_datagrams_cross_in_both_directions() {
         }
         let mut received = HashSet::new();
         while received.len() < sent.len() {
-            let (from, payload) = receive(&socket).await;
+            let (from, payload) = receive(&socket, relay).await;
             assert_eq!(from, target);
             received.insert(payload);
         }
@@ -538,7 +561,7 @@ async fn a_payload_larger_than_a_quic_datagram_carries() {
         let payload = vec![0xa5; usize::try_from(length).expect("a length")];
         send(&socket, relay, target, &payload).await;
         assert_eq!(
-            receive(&socket).await,
+            receive(&socket, relay).await,
             (target, length.to_be_bytes().to_vec())
         );
     }
@@ -567,7 +590,7 @@ async fn two_targets_and_two_associations_do_not_cross() {
                 send(socket, *relay, target, format!("{name} {round}").as_bytes()).await;
             }
         }
-        for (socket, _, name) in &associations {
+        for (socket, relay, name) in &associations {
             let expected: HashSet<(SocketAddr, Vec<u8>)> = targets
                 .iter()
                 .map(|&(target, tag)| {
@@ -579,7 +602,7 @@ async fn two_targets_and_two_associations_do_not_cross() {
                 .collect();
             let mut received = HashSet::new();
             for _ in 0..expected.len() {
-                received.insert(receive(socket).await);
+                received.insert(receive(socket, *relay).await);
             }
             assert_eq!(received, expected, "{name} association, round {round}");
         }
@@ -605,11 +628,11 @@ async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
     let socket = client_socket().await;
 
     send(&socket, relay, refused, b"refused").await;
-    assert_silent(&socket).await;
+    assert_silent(&socket, relay).await;
     send(&socket, relay, refused, b"refused again").await;
     send(&socket, relay, target, b"allowed").await;
-    assert_eq!(receive(&socket).await, (target, b"allowed".to_vec()));
-    assert_silent(&socket).await;
+    assert_eq!(receive(&socket, relay).await, (target, b"allowed".to_vec()));
+    assert_silent(&socket, relay).await;
 
     let port = refused.port().to_string();
     let asked = log
@@ -650,14 +673,17 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
 
     for &target in &targets[..bound] {
         send(&first_socket, first_relay, target, b"fill").await;
-        assert_eq!(receive(&first_socket).await, (target, b"fill".to_vec()));
+        assert_eq!(
+            receive(&first_socket, first_relay).await,
+            (target, b"fill".to_vec())
+        );
     }
 
     let mark = log.mark();
     for &target in &targets[bound..bound + 2] {
         send(&second_socket, second_relay, target, b"over").await;
     }
-    assert_silent(&second_socket).await;
+    assert_silent(&second_socket, second_relay).await;
 
     let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
     tunnel.write_all(b"tcp").await.expect("write");
@@ -670,7 +696,10 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
 
     let newest = targets[bound + 2];
     send(&first_socket, first_relay, newest, b"new").await;
-    assert_eq!(receive(&first_socket).await, (newest, b"new".to_vec()));
+    assert_eq!(
+        receive(&first_socket, first_relay).await,
+        (newest, b"new".to_vec())
+    );
 
     let client = format!(
         "client={} ",
@@ -704,7 +733,7 @@ async fn the_association_ends_with_its_tcp_connection() {
     let mut sessions = Vec::new();
     for target in targets {
         send(&socket, relay, target, b"open").await;
-        assert_eq!(receive(&socket).await, (target, b"open".to_vec()));
+        assert_eq!(receive(&socket, relay).await, (target, b"open".to_vec()));
         let established = log
             .wait_for_line(
                 mark,
@@ -746,12 +775,12 @@ async fn a_restarted_server_is_reached_on_a_new_connection() {
     let socket = client_socket().await;
 
     send(&socket, relay, target, b"before").await;
-    assert_eq!(receive(&socket).await, (target, b"before".to_vec()));
+    assert_eq!(receive(&socket, relay).await, (target, b"before".to_vec()));
 
     server.restart().await;
 
     send(&socket, relay, target, b"after").await;
-    assert_eq!(receive(&socket).await, (target, b"after".to_vec()));
+    assert_eq!(receive(&socket, relay).await, (target, b"after".to_vec()));
 }
 
 /// Once an address has sent, a datagram from any other address is ignored.
@@ -765,13 +794,13 @@ async fn a_datagram_from_another_address_is_ignored() {
     let other = client_socket().await;
 
     send(&client, relay, target, b"first").await;
-    assert_eq!(receive(&client).await, (target, b"first".to_vec()));
+    assert_eq!(receive(&client, relay).await, (target, b"first".to_vec()));
 
     send(&other, relay, target, b"other").await;
-    assert_silent(&other).await;
+    assert_silent(&other, relay).await;
     send(&client, relay, target, b"second").await;
     assert_eq!(
-        receive(&client).await,
+        receive(&client, relay).await,
         (target, b"second".to_vec()),
         "the other address's datagram went nowhere"
     );
@@ -841,9 +870,9 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
     let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53));
 
     send(&socket, relay, target, b"before").await;
-    assert_eq!(receive(&socket).await, (target, b"before".to_vec()));
+    assert_eq!(receive(&socket, relay).await, (target, b"before".to_vec()));
     send(&socket, relay, target, b"after").await;
-    assert_eq!(receive(&socket).await, (target, b"after".to_vec()));
+    assert_eq!(receive(&socket, relay).await, (target, b"after".to_vec()));
 
     drop(control);
     assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
