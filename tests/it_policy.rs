@@ -311,6 +311,44 @@ async fn special_purpose_addresses_are_reachable_when_private_space_is_allowed()
     }
 }
 
+/// Addresses no setting opens: multicast, the limited broadcast, and each of
+/// them carried in the IPv4-mapped, IPv4-compatible and IPv4-translated forms.
+const NEVER_ALLOWED: [&str; 8] = [
+    "224.0.0.1",
+    "255.255.255.255",
+    "ff02::1",
+    "::ffff:224.0.0.1",
+    "::224.0.0.1",
+    "::ffff:0:224.0.0.1",
+    "::255.255.255.255",
+    "::ffff:0:255.255.255.255",
+];
+
+/// A never-allowed address is refused on both methods with private space
+/// open, in every form that carries it, so no form reaches a dial.
+///
+/// The connect budget is pinned low so that, should the policy let one
+/// through, the answer is a prompt gateway error and not the 403 asserted
+/// here.
+#[tokio::test]
+async fn never_allowed_addresses_are_refused_in_every_form_with_private_space_open() {
+    let server =
+        TestServer::start_with(&format!("[limits]\nconnect_timeout = 1\n{ALLOW_PRIVATE}")).await;
+    let mut client = H3Client::connect(&server).await;
+
+    for host in NEVER_ALLOWED {
+        let authority = if host.contains(':') {
+            format!("[{host}]:443")
+        } else {
+            format!("{host}:443")
+        };
+        let response = respond_to(&mut client, connect_request(&authority)).await;
+        assert_refused(&response, Status::FORBIDDEN, "destination_ip_prohibited");
+        let response = respond_to(&mut client, connect_udp_request(server.addr, host, 443)).await;
+        assert_refused(&response, Status::FORBIDDEN, "destination_ip_prohibited");
+    }
+}
+
 #[tokio::test]
 async fn connect_udp_to_a_prohibited_address_is_refused() {
     let server = TestServer::start_with("").await;
