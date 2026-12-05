@@ -311,9 +311,7 @@ impl Supervisor {
                 self.current.fail();
             }
             Action::Rebind { id, old, new } => {
-                let Some(next) = self.candidate.take() else {
-                    return None;
-                };
+                let next = self.candidate.take()?;
                 let interface = |path: &Option<volto_nwflow::Path>| {
                     path.as_ref().map(|path| path.interface.clone())
                 };

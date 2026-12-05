@@ -629,11 +629,14 @@ mod tests {
     fn a_file_others_can_read_is_warned_about() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let key = crate::config::tests::OBFUSCATION_KEY;
+        let key = format!(
+            "obfuscation_key = \"{}\"",
+            crate::config::tests::OBFUSCATION_KEY
+        );
         for (server, secrets) in [
             ("", "the [auth] password in clear text"),
             (
-                &format!("obfuscation_key = \"{key}\"") as &str,
+                key.as_str(),
                 "the [auth] password and server.obfuscation_key in clear text",
             ),
         ] {
