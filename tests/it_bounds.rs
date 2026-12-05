@@ -540,9 +540,16 @@ fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
 const LARGE_GREASE: usize = 1024 * 1024;
 
 /// Live bytes a request stream may cost while it skips [`LARGE_GREASE`] bytes
-/// of a frame it does not know: the stream's state on both ends, and nothing of
-/// the payload.
-const HELD_WHILE_SKIPPING_CEILING: i64 = 64 * 1024;
+/// of a frame it does not know: a quarter of the payload.
+///
+/// What stays live is the stream's state on both ends and what the two QUIC
+/// connections keep of their buffers after a megabyte has passed through them.
+/// That differs by platform and from run to run (the readings are on the test),
+/// so the ceiling is set against the payload and not against one host's
+/// reading. It tells a payload that is kept from one that is skipped. It does
+/// not tell a decoder that holds a bounded part of the payload under the
+/// ceiling from one that holds nothing.
+const HELD_WHILE_SKIPPING_CEILING: i64 = LARGE_GREASE as i64 / 4;
 
 /// A grease frame larger than any frame the server buffers is skipped as it
 /// arrives, not collected, and the request behind it is served.
@@ -562,9 +569,10 @@ const HELD_WHILE_SKIPPING_CEILING: i64 = 64 * 1024;
 ///
 /// # Measured
 ///
-/// On the dev host (macOS, debug build): 30 to 38 KiB once the tally settles,
-/// in five runs. A decoder that kept each skipped chunk alive held 1134486
-/// bytes and the tally never settled.
+/// Debug builds, once the tally stops falling: 30 to 38 KiB on the dev host
+/// (macOS) in five runs; 54150 to 89184 bytes in six runs in a Linux container
+/// on the same machine, and 66653 bytes in one CI run. A decoder that kept each
+/// skipped chunk alive held 1134486 bytes and the tally never settled.
 #[test]
 fn a_large_unknown_frame_is_skipped_without_being_held() {
     on_the_scales(async {
