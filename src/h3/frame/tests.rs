@@ -4,7 +4,9 @@
 #![allow(clippy::as_conversions)]
 
 use super::*;
+use crate::h3::HEADERS_BUFFER_BUDGET;
 use std::assert_matches;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn goaway_carries_exactly_one_varint() {
