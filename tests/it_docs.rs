@@ -1384,7 +1384,7 @@ fn every_unit_directive_the_pages_quote_is_the_value_the_unit_sets() {
                     continue;
                 };
                 read += 1;
-                if !directives[*directive].iter().any(|known| *known == value) {
+                if !directives[*directive].contains(&value) {
                     wrong.push(format!(
                         "{name}:{number}: says the unit uses {value} for {directive}, and \
                          the unit sets {directive}={}",
