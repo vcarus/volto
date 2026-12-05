@@ -69,10 +69,17 @@ async fn blackhole_is_information(buffer: &SharedBuffer) {
         "a blackholed name is accepted and closed, not refused (D49)"
     );
 
+    // Matched by this connection's remote as well:
+    // `tunnel_lines_carry_the_remote_of_their_connection` writes the same line
+    // into the same buffer, for a port of its own, while this test runs.
     let line = buffer
         .wait_for_line(
             mark,
-            &[" INFO ", "every address of the target is a DNS blackhole"],
+            &[
+                " INFO ",
+                "every address of the target is a DNS blackhole",
+                &format!("remote={} ", client.local_addr()),
+            ],
         )
         .await;
     assert_eq!(
