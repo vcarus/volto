@@ -63,8 +63,9 @@ pub use placement::StreamKind;
 #[cfg(test)]
 pub(super) use reader::loopback;
 pub use reader::{FrameReader, READ_AHEAD_CHUNKS};
+pub use seal::DATA_HEADER_ROOM;
 pub(in crate::h3) use seal::seal;
-pub use seal::{DATA_HEADER_ROOM, seal_data};
+pub(crate) use seal::seal_data;
 
 /// DATA (RFC 9114 §7.2.1).
 pub const DATA: u64 = 0x00;

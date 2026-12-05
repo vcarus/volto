@@ -26,7 +26,7 @@ impl Code {
     }
 
     /// Wraps a raw code, including ones outside the registry.
-    pub const fn new(value: u64) -> Self {
+    pub(crate) const fn new(value: u64) -> Self {
         Self(value)
     }
 }
@@ -175,7 +175,7 @@ impl Violation {
     /// reserved-frame flood carries the same code with no header field sent, so
     /// a 431 there would tell the peer to fix something it never did. A new
     /// source of this code gets the bare reset unless it is marked here.
-    pub fn field_section_too_large(detail: impl Into<Cow<'static, str>>) -> Self {
+    pub(crate) fn field_section_too_large(detail: impl Into<Cow<'static, str>>) -> Self {
         Self {
             code: Code::H3_EXCESSIVE_LOAD,
             class: Class::FieldSectionTooLarge,
@@ -197,7 +197,7 @@ impl Violation {
     ///
     /// True only for [`Self::field_section_too_large`], which says why, and
     /// false once such a violation is escalated to a connection error.
-    pub fn is_field_section_too_large(&self) -> bool {
+    pub(crate) fn is_field_section_too_large(&self) -> bool {
         self.class == Class::FieldSectionTooLarge
     }
 
@@ -269,13 +269,13 @@ impl From<quicapi::ConnectionError> for ConnectionError {
     ///
     /// Both kinds of QUIC close carry a reason phrase the peer writes, and it
     /// reaches the `WARN` that [`crate::quic`] writes for a connection that
-    /// ended badly; [`crate::logfmt::peer_error`] says what that would cost.
+    /// ended badly; `crate::logfmt::peer_error` says what that would cost.
     ///
     /// For an application close only the code survives the conversion, because
     /// `quic::graded` grades on the code and nothing downstream reads the
     /// text. The transport case keeps quinn's error whole, because a
     /// peer's QUIC stack reports useful detail there. Its phrase is bounded and
-    /// escaped here by [`crate::logfmt::peer_error`], where the peer's bytes
+    /// escaped here by `crate::logfmt::peer_error`, where the peer's bytes
     /// enter this type, rather than where they are logged.
     fn from(error: quicapi::ConnectionError) -> Self {
         match error {

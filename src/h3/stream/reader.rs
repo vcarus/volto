@@ -86,7 +86,7 @@ impl Reader {
     /// them.
     ///
     /// Does not take the connection's lock.
-    pub fn try_recv_data(&mut self) -> Option<Bytes> {
+    pub(crate) fn try_recv_data(&mut self) -> Option<Bytes> {
         if self.deferred.is_some() {
             return None;
         }
@@ -222,7 +222,7 @@ impl Reader {
     }
 
     /// Asks the peer to stop sending on this stream.
-    pub fn stop_receiving(&mut self, code: Code) {
+    pub(crate) fn stop_receiving(&mut self, code: Code) {
         self.frames.stop(code);
     }
 

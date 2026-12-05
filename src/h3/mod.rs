@@ -2,7 +2,7 @@
 //!
 //! There are two halves. The server half accepts request streams, decodes a
 //! request, sends a response, moves body bytes, and hands each inbound HTTP
-//! Datagram to the request stream it names. The client half ([`client`])
+//! Datagram to the request stream it names. The client half (`client`)
 //! performs the handshake as a client, sends classic and extended CONNECT
 //! requests, reads their responses, and moves the tunnel's bytes and HTTP
 //! Datagrams. Both halves share the connection's state and tasks (`handle`
@@ -37,9 +37,9 @@
 //! * [`request`]: a decoded field section checked and turned into a request.
 //! * [`response`]: a decoded field section checked and turned into a
 //!   response, for the client half.
-//! * [`client`]: the client half: the handshake as a client, a classic or
+//! * `client`: the client half: the handshake as a client, a classic or
 //!   extended CONNECT, and the reading of its response.
-//! * [`stream`]: one request stream, from its HEADERS to its last byte.
+//! * `stream`: one request stream, from its HEADERS to its last byte.
 //! * `answers`: the count of answers being written on a connection, the room
 //!   in the send window it opens, and the hold it puts on relays (D136).
 //!
@@ -67,7 +67,7 @@
 //!   fails on its own.
 
 pub(crate) mod answers;
-pub mod client;
+pub(crate) mod client;
 pub mod connection;
 mod control;
 pub mod error;
@@ -80,7 +80,7 @@ pub mod request;
 pub mod response;
 mod router;
 pub mod settings;
-pub mod stream;
+pub(crate) mod stream;
 
 use error::Code;
 

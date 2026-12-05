@@ -43,7 +43,7 @@ use crate::quicapi;
 /// on both, so the read-ahead adds nothing to what such a peer can make this
 /// server hold: a request stream becomes a tunnel only once its request has
 /// passed the credentials check (`crate::conn`) and been answered with a 2xx.
-/// A refused request is stopped first, and [`FrameReader::stop`] releases the
+/// A refused request is stopped first, and `FrameReader::stop` releases the
 /// one chunk its stream holds while the refusal is written.
 /// [`BufferBudget`] and `MAX_SKIPPED_FRAMES` apply only to streams that read one
 /// chunk at a time, since a tunnel buffers no frame and counts no skip.
@@ -208,7 +208,7 @@ impl FrameReader {
     /// decoded when it was stopped. Dropping them also releases the chunk,
     /// which can be as large as the stream receive window, while the stream
     /// lives on to carry a refusal.
-    pub fn stop(&mut self, code: Code) {
+    pub(crate) fn stop(&mut self, code: Code) {
         // Fails only if the stream is already closed, which needs no reporting.
         let _ = self.recv.stop(super::super::varint(code));
         if let Some(ahead) = &mut self.ahead {

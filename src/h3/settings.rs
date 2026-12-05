@@ -69,7 +69,7 @@ pub struct Settings {
     /// server ignores it, and `parse_settings` logs it when it is neither 0
     /// nor 1. A client refuses such a value, in the reader of the control
     /// stream (`super::control`).
-    pub connect_protocol: u64,
+    pub(crate) connect_protocol: u64,
 }
 
 /// Parses a SETTINGS payload (RFC 9114 §7.2.4) that an endpoint of `role`

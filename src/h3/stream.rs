@@ -328,7 +328,7 @@ impl Stream {
     /// and reason, except that the close is also recorded as the connection's
     /// reason. The connection's error then names this close, even if another
     /// task finds a violation afterwards in stream data buffered before it.
-    pub fn close_connection(&self, code: Code, reason: &'static str) {
+    pub(crate) fn close_connection(&self, code: Code, reason: &'static str) {
         let _ = self.handle.close_for(code, reason);
     }
 
@@ -414,12 +414,12 @@ impl Stream {
     /// over and returns, and the FIN travels with the bytes already queued.
     /// There is nothing to wait for, and a caller that wants the peer's
     /// acknowledgement is asking a different question.
-    pub fn finish(&mut self) -> Result<(), StreamError> {
+    pub(crate) fn finish(&mut self) -> Result<(), StreamError> {
         self.writer.finish()
     }
 
     /// Asks the peer to stop sending on this stream.
-    pub fn stop_receiving(&mut self, code: Code) {
+    pub(crate) fn stop_receiving(&mut self, code: Code) {
         self.frames.stop(code);
     }
 
@@ -432,7 +432,7 @@ impl Stream {
     /// leaves at once. So this is the way to abandon a response nobody is
     /// reading. Abandoning it ends the stream and returns the peer's stream
     /// allowance.
-    pub fn reset(&mut self, code: Code) {
+    pub(crate) fn reset(&mut self, code: Code) {
         self.writer.reset(code);
     }
 

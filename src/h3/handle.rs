@@ -84,7 +84,7 @@ impl PeerSettings {
     /// Until the peer's SETTINGS have been read it is `false`, which is the
     /// safe direction to be wrong in. One atomic load, because a session asks
     /// for every packet.
-    pub fn datagrams(&self) -> bool {
+    pub(crate) fn datagrams(&self) -> bool {
         self.datagrams.load(Ordering::Relaxed)
     }
 
@@ -104,7 +104,7 @@ impl PeerSettings {
     ///
     /// Until the peer's SETTINGS have been read it is `false`, as
     /// [`Self::datagrams`] is.
-    pub fn connect_protocol(&self) -> bool {
+    pub(crate) fn connect_protocol(&self) -> bool {
         self.connect_protocol.load(Ordering::Relaxed)
     }
 
@@ -127,7 +127,7 @@ impl PeerSettings {
     /// the caller reads [`Self::datagrams`] afterwards, which says `false`
     /// for SETTINGS that did not come in time just as it does for SETTINGS
     /// that do not allow datagrams, and the caller acts the same on both.
-    pub async fn read(&self) {
+    pub(crate) async fn read(&self) {
         let mut read = self.read.clone();
         // An error means the sender was dropped. At a server that means the
         // connection is gone, and the caller finds that out from the stream it

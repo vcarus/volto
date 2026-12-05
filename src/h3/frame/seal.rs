@@ -6,7 +6,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use super::{DATA, put_header};
 use crate::varint::{len_u64, varint_len};
 
-/// Bytes a caller leaves at the front of a buffer for [`seal_data`] to write a
+/// Bytes a caller leaves at the front of a buffer for `seal_data` to write a
 /// DATA frame header into.
 ///
 /// The type byte of DATA plus a 4-byte length varint, the longest one a
@@ -23,7 +23,7 @@ pub const DATA_HEADER_ROOM: usize = 5;
 /// If `block` holds no payload behind its room. A read of zero bytes is EOF,
 /// and this server never sends an empty DATA frame. Also if the payload is
 /// 2^30 bytes or more, which the room cannot describe.
-pub fn seal_data(block: BytesMut) -> Bytes {
+pub(crate) fn seal_data(block: BytesMut) -> Bytes {
     assert!(
         block.len() > DATA_HEADER_ROOM,
         "a block to seal holds a payload: an empty DATA frame is never sent"

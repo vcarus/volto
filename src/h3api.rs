@@ -7,7 +7,7 @@
 //!
 //! The vocabulary of an HTTP message ([`Request`], [`Status`], [`Fields`]) is
 //! [`crate::h3::message`]'s, re-exported unwrapped, and so is the one list of
-//! connection-specific field names ([`CONNECTION_SPECIFIC_FIELDS`]), which
+//! connection-specific field names (`CONNECTION_SPECIFIC_FIELDS`), which
 //! the tunnels and the client half both judge by. Nothing outside
 //! [`crate::h3`] reaches into it, so this module is the whole of what the crate
 //! may assume about HTTP/3.
@@ -41,7 +41,7 @@
 //! classic and extended CONNECT requests. A client request's [`Writer`] is
 //! handed out before its response, and [`PendingResponse::response`] turns
 //! the response into a [`ConnectResponse`]. An extended CONNECT request comes
-//! as an [`ExtendedConnect`], with its datagrams. [`Writer`], [`Reader`],
+//! as an `ExtendedConnect`, with its datagrams. [`Writer`], [`Reader`],
 //! [`PeerSettings`], [`DatagramReceiver`] and the error types are the same
 //! types on both halves.
 //!
@@ -50,15 +50,15 @@
 //! caller reads its [`Violation::code`] to tell one such ending from another.
 
 pub use crate::h3::answers::ANSWER_ROOM;
+pub(crate) use crate::h3::client::ExtendedConnect;
 pub use crate::h3::client::{
-    ClientConnection, ConnectResponse, ExtendedConnect, PendingResponse, refused_after_goaway,
+    ClientConnection, ConnectResponse, PendingResponse, refused_after_goaway,
 };
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
-pub use crate::h3::message::{
-    CONNECTION_SPECIFIC_FIELDS, FieldValue, Fields, Method, Request, Status,
-};
+pub(crate) use crate::h3::message::CONNECTION_SPECIFIC_FIELDS;
+pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
 pub use crate::h3::{MAX_FIELD_SECTION_SIZE, varint};
 

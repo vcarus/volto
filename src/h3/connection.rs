@@ -1,7 +1,7 @@
 //! One server-side HTTP/3 connection: SETTINGS, the control stream, GOAWAY.
 //!
 //! The connection's state, the handshake and the handle every stream holds are
-//! shared with the client half ([`super::client`]) and live in `super::handle`.
+//! shared with the client half (`super::client`) and live in `super::handle`.
 //! The task that serves the peer's unidirectional streams and datagrams is
 //! shared too, and lives in `super::control`. The few places where a rule
 //! depends on which end this is read `Role` from the connection's shared state.
@@ -19,7 +19,7 @@
 //! * [`Connection::accept`], which hands request streams to the caller.
 //!
 //! The background task reads the peer's control stream on its own, so the flag
-//! the sessions hold ([`Connection::peer_settings`]) changes when SETTINGS is
+//! the sessions hold (`Connection::peer_settings`) changes when SETTINGS is
 //! read.
 //!
 //! A request can still be served before that reader has run, although the
@@ -27,7 +27,7 @@
 //! nothing orders the two. A CONNECT-UDP session set up in that window would
 //! send its first answers as capsules to a peer that asked for datagrams. So a
 //! session waits for the frame to be read before it is set up, within a bound
-//! that starts at the handshake ([`PeerSettings::read`],
+//! that starts at the handshake (`PeerSettings::read`,
 //! [`PEER_SETTINGS_WAIT`], D119).
 //!
 //! # HTTP Datagrams
@@ -85,7 +85,7 @@ use super::varint;
 const REQUEST_STREAM_STEP: u64 = 4;
 
 /// How long after the handshake a request that needs the peer's SETTINGS waits
-/// for them to be read ([`PeerSettings::read`], D119).
+/// for them to be read (`PeerSettings::read`, D119).
 ///
 /// The wait is for a frame the peer has to send before anything else:
 ///
@@ -188,7 +188,7 @@ impl Connection {
     /// A CONNECT-UDP session falls back to capsules on the request stream
     /// while [`PeerSettings::datagrams`] is false. The view is handed out
     /// rather than sampled, for the reason the module documentation gives.
-    pub fn peer_settings(&self) -> PeerSettings {
+    pub(crate) fn peer_settings(&self) -> PeerSettings {
         self.core.peer_settings()
     }
 
@@ -303,7 +303,7 @@ impl Connection {
     ///
     /// It is `Handle::close_for` with that code, so a violation recorded first
     /// is what goes on the wire and what is returned.
-    pub fn close_quietly(&self, reason: &'static str) -> ConnectionError {
+    pub(crate) fn close_quietly(&self, reason: &'static str) -> ConnectionError {
         self.core.handle.close_for(Code::H3_NO_ERROR, reason)
     }
 }

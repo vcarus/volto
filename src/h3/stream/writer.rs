@@ -81,7 +81,7 @@ impl Writer {
     /// backpressure.
     ///
     /// `block` is [`frame::DATA_HEADER_ROOM`] bytes of room followed by a
-    /// payload that is not empty; [`frame::seal_data`] writes the header into
+    /// payload that is not empty; `frame::seal_data` writes the header into
     /// that room. The frame then reaches quinn as one chunk that shares the
     /// buffer the payload was read into: no second `Bytes`, no scratch block
     /// for the header, and no copy.
@@ -147,7 +147,7 @@ impl Writer {
 
     /// Ends the sending side cleanly (a QUIC stream FIN), without awaiting.
     ///
-    /// Synchronous for the reason [`Stream::finish`](super::Stream::finish)
+    /// Synchronous for the reason `Stream::finish`
     /// gives.
     pub fn finish(&mut self) -> Result<(), StreamError> {
         self.send.finish()?;

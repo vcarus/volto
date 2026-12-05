@@ -59,13 +59,13 @@ impl ClientConnection {
     ///
     /// Its [`PeerSettings::read`] waits until one idle timeout after the
     /// handshake at most. That method says why the bound is this long.
-    pub fn peer_settings(&self) -> PeerSettings {
+    pub(crate) fn peer_settings(&self) -> PeerSettings {
         self.core.peer_settings()
     }
 
     /// Whether a new request may be sent: the connection is open, and the
     /// server has sent no GOAWAY.
-    pub fn takes_requests(&self) -> bool {
+    pub(crate) fn takes_requests(&self) -> bool {
         self.core.handle.quic.close_reason().is_none()
             && self.core.handle.shared.goaway_received().is_none()
     }
@@ -159,7 +159,7 @@ impl ClientConnection {
     /// [`ExtendedConnect::inbound`]. Returns once the HEADERS frame is handed
     /// to QUIC, as [`Self::connect`] does, and the request ends without a
     /// tunnel in the same ways.
-    pub async fn extended_connect(
+    pub(crate) async fn extended_connect(
         &self,
         protocol: &str,
         authority: &str,
@@ -306,7 +306,7 @@ fn goaway_refusal() -> Violation {
 }
 
 /// Whether `error` is the refusal [`ClientConnection::connect`] and
-/// [`ClientConnection::extended_connect`] give, with nothing sent, on a
+/// `ClientConnection::extended_connect` give, with nothing sent, on a
 /// connection that has received GOAWAY. Such a request may be sent on another
 /// connection.
 ///
@@ -344,15 +344,15 @@ pub struct ConnectResponse {
 
 /// An extended CONNECT request whose response has not been read yet
 /// ([`ClientConnection::extended_connect`]).
-pub struct ExtendedConnect {
+pub(crate) struct ExtendedConnect {
     /// The request stream's sending side.
-    pub writer: Writer,
+    pub(crate) writer: Writer,
     /// The response. After a 2xx its tunnel is the stream's receiving side.
-    pub response: PendingResponse,
+    pub(crate) response: PendingResponse,
     /// The HTTP Datagrams the server sends for this request.
-    pub inbound: DatagramReceiver,
+    pub(crate) inbound: DatagramReceiver,
     /// Sends HTTP Datagrams for this request.
-    pub outbound: DatagramSender,
+    pub(crate) outbound: DatagramSender,
 }
 
 /// Sends the HTTP Datagrams of one extended CONNECT request, in QUIC
@@ -361,7 +361,7 @@ pub struct ExtendedConnect {
 /// It sends at once, also before the response has arrived. Whether the
 /// protocol allows that is the caller's to know. A request that is then
 /// refused has lost them.
-pub struct DatagramSender {
+pub(crate) struct DatagramSender {
     quic: quicapi::Connection,
     quarter_stream_id: u64,
 }
@@ -373,7 +373,7 @@ impl DatagramSender {
     /// transport parameters allow no QUIC datagrams, or the connection has
     /// ended. The caller may then send it as a DATAGRAM capsule on the
     /// request stream.
-    pub fn send(&self, payload: &[u8]) -> bool {
+    pub(crate) fn send(&self, payload: &[u8]) -> bool {
         self.quic
             .send_datagram(datagram::encode_udp_payload(
                 self.quarter_stream_id,

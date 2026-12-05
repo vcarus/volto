@@ -575,7 +575,7 @@ impl DatagramReceiver {
     ///
     /// `None` means nothing is queued at this moment, so a caller that drains
     /// the queue with this goes back to [`Self::recv`] once it sees `None`.
-    pub fn try_recv(&mut self) -> Option<Bytes> {
+    pub(crate) fn try_recv(&mut self) -> Option<Bytes> {
         self.inbound.try_recv().ok()
     }
 }

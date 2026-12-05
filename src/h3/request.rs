@@ -2,7 +2,7 @@
 //! the reason it is malformed (RFC 9114 §4.1.2).
 //!
 //! Pure functions with no QUIC stream, called by `stream::read_request`. The
-//! stream's life is in [`super::stream`].
+//! stream's life is in `super::stream`.
 
 use std::borrow::Cow;
 

@@ -38,7 +38,7 @@ impl Status {
     /// 407 Proxy Authentication Required (RFC 9110 §15.5.8).
     pub const PROXY_AUTHENTICATION_REQUIRED: Self = Self(*b"407");
     /// 431 Request Header Fields Too Large (RFC 6585 §5, RFC 9114 §4.2.2).
-    pub const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self(*b"431");
+    pub(crate) const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self(*b"431");
     /// 500 Internal Server Error: a fault on this side of the tunnel.
     pub const INTERNAL_SERVER_ERROR: Self = Self(*b"500");
     /// 501 Not Implemented: a method or `:protocol` this proxy does not serve.
@@ -73,13 +73,13 @@ impl Status {
     }
 
     /// Whether this is an interim response, a 1xx (RFC 9110 §15.2).
-    pub fn is_informational(&self) -> bool {
+    pub(crate) fn is_informational(&self) -> bool {
         self.0[0] == b'1'
     }
 
     /// Whether this is a 2xx, the class that opens a CONNECT tunnel (RFC 9114
     /// §4.4).
-    pub fn is_successful(&self) -> bool {
+    pub(crate) fn is_successful(&self) -> bool {
         self.0[0] == b'2'
     }
 
@@ -199,7 +199,7 @@ impl FieldValue {
     /// The same octets are accepted and refused. The buffer becomes the value.
     /// One with spare capacity, such as a Huffman decoder's output, is shrunk to
     /// its length, which can reallocate.
-    pub fn from_vec(value: Vec<u8>) -> Option<Self> {
+    pub(crate) fn from_vec(value: Vec<u8>) -> Option<Self> {
         is_field_value(&value).then(|| Self(value.into_boxed_slice()))
     }
 
@@ -415,7 +415,7 @@ pub fn field_name(bytes: &[u8]) -> Option<&str> {
 /// ([`super::response::build_response`]), the server's request decoder
 /// `connection` and the value of `te` ([`super::request`]), and
 /// `crate::tunnel` the other four in a request.
-pub const CONNECTION_SPECIFIC_FIELDS: [&str; 6] = [
+pub(crate) const CONNECTION_SPECIFIC_FIELDS: [&str; 6] = [
     "connection",
     "proxy-connection",
     "keep-alive",
