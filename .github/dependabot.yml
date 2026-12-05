@@ -39,12 +39,13 @@ updates:
 
   # Actions are pinned to commit SHAs with the release in a trailing comment;
   # Dependabot updates the SHA and the comment together.
-  # `/` is the workflows; the second entry is the composite action they
-  # share, which pins an action of its own and is not found under `/`.
+  # `/` is the workflows; the other entries are the composite actions they
+  # share, each of which pins an action of its own and is not found under `/`.
   - package-ecosystem: github-actions
     directories:
       - "/"
       - "/.github/actions/cmake-libclang"
+      - "/.github/actions/release-build"
     schedule:
       interval: weekly
 

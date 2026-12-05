@@ -248,70 +248,14 @@ fn the_documentation_the_scripts_point_at_is_packaged() {
 }
 
 // ---------------------------------------------------------------------------
-// cross.yml mirrors release.yml's build step
+// release.yml and cross.yml run one release build
 // ---------------------------------------------------------------------------
 
-/// Opens the block both workflow files must spell identically.
-const MIRROR_OPEN: &str = ">>> mirrored build step";
-/// And closes it.
-const MIRROR_CLOSE: &str = "<<< mirrored build step";
+/// The composite action that builds, runs and checks the release binary.
+const RELEASE_BUILD: &str = "release-build";
 
-/// Opens the smoke block both workflow files must spell identically.
-const SMOKE_OPEN: &str = ">>> mirrored smoke step";
-/// And closes it.
-const SMOKE_CLOSE: &str = "<<< mirrored smoke step";
-
-/// The lines between a pair of mirror markers in `.github/workflows/<name>`.
-///
-/// Markers rather than line numbers: the blocks sit at different offsets in
-/// files of different lengths, and an offset is wrong the first time either file
-/// grows a line — silently, since a wrong offset still yields *some* text to
-/// compare. The prose above each block differs on purpose and stays outside the
-/// markers; everything inside them, comments included, has to match byte for
-/// byte.
-fn mirrored_block(name: &str, open: &str, close: &str) -> String {
-    let path = repo_root().join(".github/workflows").join(name);
-    let text = read_text(&path);
-
-    let mut block: Vec<&str> = Vec::new();
-    let mut inside = false;
-    let mut closed = false;
-
-    for line in text.lines() {
-        if line.contains(open) {
-            assert!(
-                !inside && !closed,
-                "{} opens the mirrored block more than once",
-                path.display()
-            );
-            inside = true;
-        } else if line.contains(close) {
-            assert!(
-                inside,
-                "{} closes a mirrored block it never opened",
-                path.display()
-            );
-            inside = false;
-            closed = true;
-        } else if inside {
-            block.push(line);
-        }
-    }
-
-    assert!(
-        closed,
-        "{} carries no `{open}` … `{close}` block. Has the step moved, or were \
-         the markers dropped?",
-        path.display()
-    );
-    assert!(
-        !block.is_empty(),
-        "the mirrored block in {} is empty",
-        path.display()
-    );
-
-    block.join("\n")
-}
+/// How a workflow step calls [`RELEASE_BUILD`].
+const RELEASE_BUILD_USES: &str = "uses: ./.github/actions/release-build";
 
 /// The `target:` list under `matrix:` in `.github/workflows/<name>`, in order.
 fn matrix_targets(name: &str) -> Vec<String> {
@@ -346,22 +290,76 @@ fn matrix_targets(name: &str) -> Vec<String> {
 
 /// A green cross build is only evidence about the release build if it *is* the
 /// release build.
+///
+/// The `build` jobs of release.yml and cross.yml each call [`RELEASE_BUILD`]
+/// once, with their matrix target, and neither workflow names the cross-build
+/// action itself, so neither can build the binary another way. In release.yml
+/// the call comes before the `Package` step, and in cross.yml before the upload
+/// the `installed` job installs from. The build is the same for every target,
+/// so it is evidence about a target only while cross.yml builds that target
+/// too. cross.yml runs when the action changes, and Dependabot watches the
+/// action it pins.
 #[test]
-fn cross_yml_runs_the_release_build_step_verbatim() {
-    let release = mirrored_block("release.yml", MIRROR_OPEN, MIRROR_CLOSE);
-    let cross = mirrored_block("cross.yml", MIRROR_OPEN, MIRROR_CLOSE);
+fn release_yml_and_cross_yml_run_the_same_release_build() {
+    for (name, after) in [
+        ("release.yml", "- name: Package"),
+        ("cross.yml", "- uses: actions/upload-artifact@"),
+    ] {
+        let path = repo_root().join(".github/workflows").join(name);
+        let code = job_code(name, "build");
+        let calls: Vec<usize> = code
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.ends_with(RELEASE_BUILD_USES))
+            .map(|(at, _)| at)
+            .collect();
+        let [call] = calls[..] else {
+            panic!(
+                "the `build` job of {} calls .github/actions/{RELEASE_BUILD} {} times \
+                 where once is expected",
+                path.display(),
+                calls.len()
+            );
+        };
+        assert_eq!(
+            code.get(call + 1..call + 3),
+            Some(
+                &[
+                    "with:".to_owned(),
+                    "target: ${{ matrix.target }}".to_owned()
+                ][..]
+            ),
+            "the `build` job of {} does not pass its matrix target to the release \
+             build",
+            path.display()
+        );
+        let next = code
+            .iter()
+            .position(|line| line.starts_with(after))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the `build` job of {} has no `{after}` line",
+                    path.display()
+                )
+            });
+        assert!(
+            call < next,
+            "the `build` job of {} reaches `{after}` before it builds",
+            path.display()
+        );
 
-    assert_eq!(
-        release, cross,
-        "the build step in .github/workflows/cross.yml has drifted from the one \
-         in release.yml. cross.yml exists so a dependency bump that breaks the \
-         musl cross-build fails on the pull request instead of at tag time; a \
-         step that differs proves something about a build nobody ships.\n\n\
-         release.yml:\n{release}\n\ncross.yml:\n{cross}"
-    );
+        assert!(
+            !read_text(&path)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with('#'))
+                .any(|line| line.contains("houseabsolute/actions-rust-cross")),
+            "{} names the cross-build action itself; the release build is the \
+             one in .github/actions/{RELEASE_BUILD}",
+            path.display()
+        );
+    }
 
-    // The step is the same for every target, so it is evidence about a target
-    // only while cross.yml builds that target too.
     let release_targets = matrix_targets("release.yml");
     let cross_targets = matrix_targets("cross.yml");
     assert_eq!(
@@ -369,39 +367,86 @@ fn cross_yml_runs_the_release_build_step_verbatim() {
         "cross.yml builds {cross_targets:?} and release.yml builds \
          {release_targets:?}; a target only release.yml builds breaks at tag time"
     );
+
+    let entry = format!("- .github/actions/{RELEASE_BUILD}/**");
+    let (under_push, under_pull_request) = cross_trigger_halves();
+    for (key, half) in [("push", &under_push), ("pull_request", &under_pull_request)] {
+        assert_eq!(
+            half.matches(&entry).count(),
+            1,
+            "cross.yml must list `{entry}` once in its `{key}` paths filter, or a \
+             change to the release build runs nothing"
+        );
+    }
+
+    let dependabot = read_text(&repo_root().join(".github/dependabot.yml"));
+    assert!(
+        dependabot.contains(&format!("- \"/.github/actions/{RELEASE_BUILD}\"\n")),
+        ".github/dependabot.yml does not watch /.github/actions/{RELEASE_BUILD}, so \
+         the action it pins would never be updated"
+    );
 }
 
 /// A green cross build is not evidence that the released binary runs.
 ///
-/// The smoke step runs the built binary with `--version`
-/// and with `--check-config` on a minimal planted configuration.
+/// [`RELEASE_BUILD`] runs the built binary, after the build, with `--version`
+/// and with `--check-config` on a minimal planted configuration. The build
+/// step cross-builds the committed lockfile in release mode for the target it
+/// is given, from an action pinned to a commit.
 ///
-/// The step is gated to `x86_64-unknown-linux-musl` because the aarch64 artifact
+/// The run is gated to `x86_64-unknown-linux-musl` because the aarch64 artifact
 /// cannot execute on the x86_64 runner. The aarch64 artifact is still covered by
-/// the strip assertion in cross.yml and by the packaging assertion in
-/// release.yml.
+/// the strip assertion and by the packaging assertion in release.yml. Both
+/// workflows call the action, and release.yml before it packages
+/// ([`release_yml_and_cross_yml_run_the_same_release_build`]).
 #[test]
 fn the_released_binary_is_executed_before_publishing() {
-    let release = mirrored_block("release.yml", SMOKE_OPEN, SMOKE_CLOSE);
-    let cross = mirrored_block("cross.yml", SMOKE_OPEN, SMOKE_CLOSE);
-
-    assert_eq!(
-        release, cross,
-        "the smoke step in .github/workflows/cross.yml has drifted from the one \
-         in release.yml. The two exist so that the same binary is executed on the \
-         pull request that can break it and before it is published; a step that \
-         differs proves something about a binary nobody ships.\n\n\
-         release.yml:\n{release}\n\ncross.yml:\n{cross}"
+    let steps = composite_steps(RELEASE_BUILD);
+    let build = steps
+        .iter()
+        .position(|step| {
+            step_uses(step)
+                .is_some_and(|uses| uses.starts_with("houseabsolute/actions-rust-cross@"))
+        })
+        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs actions-rust-cross"));
+    let pin = step_uses(&steps[build])
+        .and_then(|uses| uses.split_once('@'))
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap_or_default();
+    assert!(
+        pin.len() == 40 && pin.chars().all(|c| c.is_ascii_hexdigit()),
+        "the {RELEASE_BUILD} action pins actions-rust-cross to {pin:?}, not to a commit"
     );
+    for needle in [
+        "command: build",
+        "target: ${{ inputs.target }}",
+        "args: \"--locked --release\"",
+        "force-use-cross: true",
+    ] {
+        assert!(
+            steps[build].iter().any(|line| line == needle),
+            "the build step of the {RELEASE_BUILD} action no longer carries `{needle}`"
+        );
+    }
 
+    let smoke = steps
+        .iter()
+        .position(|step| step.iter().any(|line| line.contains("--check-config")))
+        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs the binary"));
+    assert!(
+        build < smoke,
+        "the {RELEASE_BUILD} action runs the binary before it builds it"
+    );
+    let text = steps[smoke].join("\n");
     for needle in [
         "--version",
         "--check-config",
-        "matrix.target == 'x86_64-unknown-linux-musl'",
+        "if: inputs.target == 'x86_64-unknown-linux-musl'",
     ] {
         assert!(
-            release.contains(needle),
-            "the mirrored smoke step no longer contains {needle:?}:\n{release}"
+            text.contains(needle),
+            "the smoke step of the {RELEASE_BUILD} action no longer contains \
+             {needle:?}:\n{text}"
         );
     }
 }
@@ -1798,8 +1843,8 @@ fn the_corpus_minimisation_runs_with_the_runs_limits_and_filter() {
         );
     }
     assert!(
-        code.iter()
-            .any(|line| line == "*\" ${{ matrix.target }} \"*) minimize 2>&1 | awk -f fuzz/withhold-input.awk ;;"),
+        code.iter().any(|line| line
+            == "*\" ${{ matrix.target }} \"*) minimize 2>&1 | awk -f fuzz/withhold-input.awk ;;"),
         "the corpus minimisation of a withheld target does not go through the filter"
     );
     assert_eq!(

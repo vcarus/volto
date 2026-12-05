@@ -4,9 +4,10 @@ name: Cross
 # cross-builds, so a dependency bump that breaks one -- aws-lc-sys carries a
 # large C build that only these targets compile through a cross toolchain --
 # would otherwise surface at tag time, after the fix window has closed. This
-# runs the exact build step release.yml runs, on a change to the dependency
-# surface, to the build itself, to `script/` or to `src/`. A pull request that
-# changes only documentation, tests or another workflow does not run it.
+# runs the build release.yml runs, from the same action, on a change to the
+# dependency surface, to the build itself, to `script/` or to `src/`. A pull
+# request that changes only documentation, tests or another workflow does not
+# run it.
 #
 # A workflow of its own rather than a job in ci.yml because the gate is the
 # `paths` filter, and `on.paths` is workflow-scoped.
@@ -17,11 +18,12 @@ name: Cross
 # and the unit are what it runs, and a source change is what can add a system
 # call the unit's filter refuses or a read of a `/proc` path the unit hides.
 #
-# `release.yml` is in the filter because the build step below is a copy of its
-# own: a change to that step is exactly the change this workflow exists to run,
-# and without the entry it would be the one change that runs nothing.
+# `.github/actions/release-build/` is in the filter because it is the build
+# both workflows run, and `release.yml` because it chooses how that build is
+# called: a change to either is exactly the change this workflow exists to
+# run, and without the entries it would be the one change that runs nothing.
 # `Cross.toml` and `.github/cross/` are in it because they choose the image
-# that step builds in, and a Dependabot bump of that image changes nothing else.
+# that build runs in, and a Dependabot bump of that image changes nothing else.
 on:
   push:
     branches: [main]
@@ -30,6 +32,7 @@ on:
       - Cargo.lock
       - .github/workflows/cross.yml
       - .github/workflows/release.yml
+      - .github/actions/release-build/**
       - Cross.toml
       - .github/cross/**
       - script/**
@@ -40,6 +43,7 @@ on:
       - Cargo.lock
       - .github/workflows/cross.yml
       - .github/workflows/release.yml
+      - .github/actions/release-build/**
       - Cross.toml
       - .github/cross/**
       - script/**
@@ -73,54 +77,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Mirrors the build step in release.yml verbatim -- same action, same
-      # pinned SHA, same arguments -- so a green run here is evidence about
-      # the release build itself, not about a similar one. "Verbatim" is not a
-      # request: `tests/it_release_assets.rs` compares the two blocks between
-      # the markers below and fails if they differ by a byte, and release.yml is
-      # in this workflow's `paths` filter so editing that side runs this side.
-      # >>> mirrored build step (release.yml <-> cross.yml) >>>
-      # `force-use-cross: true` builds both targets inside a `cross` image. The
-      # server's TLS (D115) builds AWS-LC's libssl, which is C++, through cmake
-      # and generates its bindings with bindgen. The `cross` images carry
-      # cmake, libclang, a musl C++ compiler and the bindgen sysroot for each
-      # target. The runner does not: the action would otherwise build the
-      # x86_64 target on the runner with musl-gcc, where no musl C++ compiler
-      # exists and bindgen finds no C headers for a musl target.
-      # `Cross.toml` names each target's image by tag and digest.
-      # What strips the binary is `strip = true` in `[profile.release]` of
-      # Cargo.toml, and a readelf check after the build proves that it ran.
-      - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
+      # The action release.yml's `build` job calls, with the same target, so a
+      # green run here is evidence about the release build itself, not about a
+      # similar one. `tests/it_release_assets.rs` holds both jobs to it, and
+      # release.yml and the action are in this workflow's `paths` filter, so
+      # editing either runs this.
+      - name: Build the release binary
+        uses: ./.github/actions/release-build
         with:
-          command: build
           target: ${{ matrix.target }}
-          args: "--locked --release"
-          force-use-cross: true
-          # The `cross` program itself. Without this the action installs
-          # whatever release is the latest on the day of the build, so the
-          # tool that drives the pinned image could change under a release.
-          # It matches the image tag in `.github/cross/`; Dependabot does
-          # not read this line, so move the two together by hand.
-          cross-version: v0.2.5
-      # <<< mirrored build step (release.yml <-> cross.yml) <<<
-
-      # >>> mirrored smoke step (release.yml <-> cross.yml) >>>
-      - name: The built binary runs
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          set -euo pipefail
-          binary="target/${{ matrix.target }}/release/volto"
-          work="$(mktemp -d)"
-          : > "$work/cert.pem"
-          : > "$work/key.pem"
-          printf '[server]\nlisten = "127.0.0.1:14443"\ncert = "%s"\nkey = "%s"\n' \
-            "$work/cert.pem" "$work/key.pem" > "$work/config.toml"
-          "$binary" --version
-          "$binary" --check-config --config "$work/config.toml"
-      # <<< mirrored smoke step (release.yml <-> cross.yml) <<<
 
       # release.yml makes this assertion on the copy in `dist/`, inside the step
-      # that packages the tarball, so it cannot be part of the mirrored block.
+      # that packages the tarball, so it cannot be part of the shared action.
       # Made here on the binary this workflow just built, it moves the signal to
       # the pull request that changes `Cargo.toml`, which is what this
       # workflow's `paths` filter already selects.

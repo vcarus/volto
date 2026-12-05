@@ -1,0 +1,61 @@
+name: release build
+description: Cross-build the static musl release binary for one target, and run it where the runner can.
+
+# The build release.yml publishes, in one place. The `build` jobs of
+# release.yml and cross.yml both call this action after checkout, with their
+# matrix target, so a green cross.yml run on a pull request is evidence about
+# the release build itself and not about a copy of it.
+#
+# Static musl binaries, so a release runs on any glibc vintage. Since D115
+# AWS-LC needs a musl C and C++ toolchain, cmake and libclang for both
+# targets, which is what the `cross` images provide; Go is still not needed.
+# --locked builds the committed lockfile and nothing else.
+#
+# The binary is left at `target/<target>/release/volto` for the caller.
+
+inputs:
+  target:
+    description: The target triple to build, one of the release matrix.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # `force-use-cross: true` builds both targets inside a `cross` image. The
+    # server's TLS (D115) builds AWS-LC's libssl, which is C++, through cmake
+    # and generates its bindings with bindgen. The `cross` images carry
+    # cmake, libclang, a musl C++ compiler and the bindgen sysroot for each
+    # target. The runner does not: the action would otherwise build the
+    # x86_64 target on the runner with musl-gcc, where no musl C++ compiler
+    # exists and bindgen finds no C headers for a musl target.
+    # `Cross.toml` names each target's image by tag and digest.
+    # What strips the binary is `strip = true` in `[profile.release]` of
+    # Cargo.toml, and a readelf check after the build proves that it ran.
+    - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
+      with:
+        command: build
+        target: ${{ inputs.target }}
+        args: "--locked --release"
+        force-use-cross: true
+        # The `cross` program itself. Without this the action installs
+        # whatever release is the latest on the day of the build, so the
+        # tool that drives the pinned image could change under a release.
+        # It matches the image tag in `.github/cross/`; Dependabot does
+        # not read this line, so move the two together by hand.
+        cross-version: v0.2.5
+
+    # A green build is not evidence that the binary runs. The aarch64 binary
+    # cannot execute on the x86_64 runner, so only the x86_64 one is run.
+    - name: The built binary runs
+      if: inputs.target == 'x86_64-unknown-linux-musl'
+      shell: bash
+      run: |
+        set -euo pipefail
+        binary="target/${{ inputs.target }}/release/volto"
+        work="$(mktemp -d)"
+        : > "$work/cert.pem"
+        : > "$work/key.pem"
+        printf '[server]\nlisten = "127.0.0.1:14443"\ncert = "%s"\nkey = "%s"\n' \
+          "$work/cert.pem" "$work/key.pem" > "$work/config.toml"
+        "$binary" --version
+        "$binary" --check-config --config "$work/config.toml"

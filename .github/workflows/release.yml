@@ -98,55 +98,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Static musl binaries, so a release runs on any glibc vintage. Since D115
-      # AWS-LC needs a musl C and C++ toolchain, cmake and libclang for both
-      # targets, which is what the `cross` images provide; Go is still not
-      # needed. --locked builds the committed lockfile and nothing else.
-      #
-      # cross.yml runs this exact step on the pull requests that can break it,
-      # which is only worth anything while the two are identical. The markers
-      # below delimit what `tests/it_release_assets.rs` compares between the two
-      # files; this prose is outside them and differs per file, and everything
-      # inside them, comments included, has to match byte for byte.
-      # >>> mirrored build step (release.yml <-> cross.yml) >>>
-      # `force-use-cross: true` builds both targets inside a `cross` image. The
-      # server's TLS (D115) builds AWS-LC's libssl, which is C++, through cmake
-      # and generates its bindings with bindgen. The `cross` images carry
-      # cmake, libclang, a musl C++ compiler and the bindgen sysroot for each
-      # target. The runner does not: the action would otherwise build the
-      # x86_64 target on the runner with musl-gcc, where no musl C++ compiler
-      # exists and bindgen finds no C headers for a musl target.
-      # `Cross.toml` names each target's image by tag and digest.
-      # What strips the binary is `strip = true` in `[profile.release]` of
-      # Cargo.toml, and a readelf check after the build proves that it ran.
-      - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
+      # The build, and the run of the x86_64 binary. cross.yml calls the same
+      # action on the pull requests that can break it.
+      - name: Build the release binary
+        uses: ./.github/actions/release-build
         with:
-          command: build
           target: ${{ matrix.target }}
-          args: "--locked --release"
-          force-use-cross: true
-          # The `cross` program itself. Without this the action installs
-          # whatever release is the latest on the day of the build, so the
-          # tool that drives the pinned image could change under a release.
-          # It matches the image tag in `.github/cross/`; Dependabot does
-          # not read this line, so move the two together by hand.
-          cross-version: v0.2.5
-      # <<< mirrored build step (release.yml <-> cross.yml) <<<
-
-      # >>> mirrored smoke step (release.yml <-> cross.yml) >>>
-      - name: The built binary runs
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: |
-          set -euo pipefail
-          binary="target/${{ matrix.target }}/release/volto"
-          work="$(mktemp -d)"
-          : > "$work/cert.pem"
-          : > "$work/key.pem"
-          printf '[server]\nlisten = "127.0.0.1:14443"\ncert = "%s"\nkey = "%s"\n' \
-            "$work/cert.pem" "$work/key.pem" > "$work/config.toml"
-          "$binary" --version
-          "$binary" --check-config --config "$work/config.toml"
-      # <<< mirrored smoke step (release.yml <-> cross.yml) <<<
 
       - name: Package
         run: |
