@@ -103,17 +103,17 @@ pub struct Context {
     ///
     /// Counted once per request that gets past [`Quota::acquire`], TCP and
     /// CONNECT-UDP alike, so this is slots taken rather than requests made: a
-    /// request refused before the slot (407, a malformed message, the tunnel
-    /// limit itself) never reaches it. The slot is taken before the request is
-    /// routed, so a request that never becomes a tunnel is counted too: one
-    /// answered 501 for a method other than CONNECT or a `:protocol` this
-    /// server does not serve, and one answered 400 for a malformed authority
-    /// or a malformed CONNECT-UDP request. It is *not* tunnels that carried
-    /// anything either: the slot is taken before the target is judged, so a
-    /// destination the policy rejects and a target that cannot be reached are
-    /// both counted here. Owned by [`crate::quic`], which reads it once when
-    /// the connection ends to report it on the closing line (D72); nothing here
-    /// ever reads it back.
+    /// request refused before the slot never reaches it. That is a 407, a
+    /// malformed message, the tunnel limit itself, and a 501 for a method
+    /// other than CONNECT or a `:protocol` this server does not serve, since
+    /// the request is routed before the slot is taken. A request whose tunnel
+    /// then refuses it is counted: the 400 for a malformed authority or a
+    /// malformed CONNECT-UDP request is decided inside the tunnel, after the
+    /// slot. It is *not* tunnels that carried anything either: the slot is
+    /// taken before the target is judged, so a destination the policy rejects
+    /// and a target that cannot be reached are both counted here. Owned by
+    /// [`crate::quic`], which reads it once when the connection ends to report
+    /// it on the closing line (D72); nothing here ever reads it back.
     pub tunnels: Arc<AtomicU64>,
     /// The setups on this connection that failed at the lookup or at the
     /// target; see [`FailedSetups`]. Owned by [`crate::quic`] as `tunnels` is.

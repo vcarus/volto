@@ -19,7 +19,7 @@ use common::{
     proxy_status, respond_to, send_and_respond, send_udp_payload, spawn_echo_target,
     spawn_silent_udp_target, spawn_udp_echo_target, udp_round_trip,
 };
-use volto::h3api::{FieldValue, Request, Status};
+use volto::h3api::{FieldValue, Method, Request, Status};
 use volto::quicapi;
 
 /// The credentials the test servers below are configured with.
@@ -788,6 +788,46 @@ async fn a_finished_tunnel_returns_its_slot() {
     // The slot is released when the server-side task ends, a moment after the
     // stream closes, so the request is repeated rather than raced.
     connect_until_accepted(&mut client, &target.to_string(), TIMEOUT).await;
+}
+
+/// Two requests that name no tunnel this server serves: a method other than
+/// CONNECT, and a CONNECT whose `:protocol` is one it does not implement.
+fn requests_for_no_tunnel(server: &TestServer) -> [Request; 2] {
+    let mut get = Request::new(Method::Other("GET".into()));
+    get.scheme = Some("https".into());
+    get.authority = Some(server.addr.to_string().into());
+    get.path = Some("/".into());
+
+    let mut connect_ip = Request::new(Method::Connect);
+    connect_ip.scheme = Some("https".into());
+    connect_ip.authority = Some(server.addr.to_string().into());
+    connect_ip.path = Some("/.well-known/masque/ip/*/*/".into());
+    connect_ip.protocol = Some("connect-ip".into());
+
+    [get, connect_ip]
+}
+
+/// A request that names no tunnel needs no slot, so a connection at its
+/// tunnel limit still answers it with the 501 it earns, not with the limit.
+#[tokio::test]
+async fn a_request_for_no_tunnel_is_answered_501_at_the_tunnel_limit() {
+    let server = TestServer::start_with(&format!(
+        "[limits]\nmax_targets_per_conn = 1\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+
+    let _held = open_tcp_tunnel(&mut client, &target.to_string()).await;
+
+    for request in requests_for_no_tunnel(&server) {
+        let response = respond_to(&mut client, request).await;
+        assert_eq!(
+            response.status,
+            Status::NOT_IMPLEMENTED,
+            "a request for no tunnel is answered 501, at the limit or not"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -31,7 +31,7 @@ use common::{
     spawn_echo_target, spawn_reset_after_read_target, spawn_udp_target, udp_round_trip,
     unresolvable_host,
 };
-use volto::h3api::{Code, Status};
+use volto::h3api::{Code, Method, Request, Status};
 use volto::quicapi;
 
 /// A name whose every address is the unspecified one: the shape a filtering
@@ -751,4 +751,39 @@ async fn a_udp_session_the_client_resets_reports_a_client_abort() {
         (vec![1, 64, 1, 64], "client_abort"),
         "line was:\n{line}"
     );
+}
+
+/// D72: a request that names no tunnel this server serves is answered 501
+/// before it takes a slot, so the connection's closing line does not count
+/// it in `tunnels`.
+#[tokio::test]
+async fn a_request_for_no_tunnel_is_not_counted_on_the_closing_line() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start().await;
+    let mark = buffer.mark();
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+
+    let mut get = Request::new(Method::Other("GET".into()));
+    get.scheme = Some("https".into());
+    get.authority = Some(server.addr.to_string().into());
+    get.path = Some("/".into());
+    let mut connect_ip = Request::new(Method::Connect);
+    connect_ip.scheme = Some("https".into());
+    connect_ip.authority = Some(server.addr.to_string().into());
+    connect_ip.path = Some("/.well-known/masque/ip/*/*/".into());
+    connect_ip.protocol = Some("connect-ip".into());
+    for request in [get, connect_ip] {
+        let response = respond_to(&mut client, request).await;
+        assert_eq!(response.status, Status::NOT_IMPLEMENTED);
+    }
+
+    client.quic.close(quicapi::VarInt::from_u32(0), b"");
+    let closed = buffer
+        .wait_for_line(
+            mark,
+            &[" INFO ", "connection closed", &format!("remote={remote} ")],
+        )
+        .await;
+    assert_eq!(numeric_field(&closed, "tunnels"), 0, "{closed}");
 }

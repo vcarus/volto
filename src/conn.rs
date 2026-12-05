@@ -401,8 +401,8 @@ async fn next_request(
 /// Resolves one request, authenticates it, and routes it to a tunnel.
 ///
 /// Four phases, in this order, and each may answer the request and end it: the
-/// checks on the message, the credentials, the connection's tunnel quota, and
-/// the route.
+/// checks on the message, the credentials, the route, and the connection's
+/// tunnel quota. The tunnel the route names runs once the slot is taken.
 async fn handle_request(resolver: h3api::Resolver, context: Arc<Context>) {
     let Some((req, mut stream)) = resolve(resolver).await else {
         return;
@@ -420,12 +420,22 @@ async fn handle_request(resolver: h3api::Resolver, context: Arc<Context>) {
         return;
     }
 
+    // Before the slot: a request that names no tunnel this server serves is
+    // answered without one, so it is not counted in `tunnels` (D72) and the
+    // tunnel limit does not decide its answer.
+    let Some(wanted) = route(&req, &mut stream).await else {
+        return;
+    };
+
     // One slot per request, held until this task ends however it ends.
     let Some(_slot) = take_slot(&context, &mut stream).await else {
         return;
     };
 
-    route(&req, stream, &context).await;
+    match wanted {
+        Tunnel::Tcp(authority) => tunnel::tcp::run(authority, stream, &context).await,
+        Tunnel::Udp => udp::run(&req, stream, &context).await,
+    }
 }
 
 /// Reads a request's headers, or `None` when the stream has already been dealt
@@ -498,7 +508,7 @@ fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
 
 /// Checks the request's credentials, and answers it when they fail.
 ///
-/// `true` means the request may go on to the quota and the route.
+/// `true` means the request may go on to the route and the quota.
 async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stream) -> bool {
     let stream_id = stream.id();
 
@@ -628,15 +638,23 @@ async fn take_slot(context: &Context, stream: &mut h3api::Stream) -> Option<tunn
     Some(slot)
 }
 
-/// Hands an admitted request to the tunnel its method and `:protocol` name.
-async fn route(req: &Request, mut stream: h3api::Stream, context: &Context) {
+/// A tunnel this server serves, as a request's method and `:protocol` name it.
+enum Tunnel<'a> {
+    /// A TCP tunnel to this `:authority` (RFC 9114 §4.4).
+    Tcp(&'a str),
+    /// A CONNECT-UDP tunnel (RFC 9298).
+    Udp,
+}
+
+/// The tunnel an authenticated request's method and `:protocol` name, or
+/// `None` once the request has been answered because they name none this
+/// server serves.
+async fn route<'a>(req: &'a Request, stream: &mut h3api::Stream) -> Option<Tunnel<'a>> {
     let stream_id = stream.id();
 
     match tunnel::route(req) {
         Route::Tcp => match req.authority.as_deref() {
-            Some(authority) => {
-                tunnel::tcp::run(authority, stream, context).await;
-            }
+            Some(authority) => Some(Tunnel::Tcp(authority)),
             None => {
                 // Unreachable: RFC 9114 §4.4 makes a CONNECT request whose
                 // `:authority` is missing malformed, the codec rejects it
@@ -646,12 +664,11 @@ async fn route(req: &Request, mut stream: h3api::Stream, context: &Context) {
                 // unreachable arm: a panic would take the connection down over
                 // a request nobody can send.
                 debug!(stream_id, "CONNECT request without :authority");
-                tunnel::refuse(&mut stream, Status::BAD_REQUEST).await;
+                tunnel::refuse(stream, Status::BAD_REQUEST).await;
+                None
             }
         },
-        Route::ConnectUdp => {
-            udp::run(req, stream, context).await;
-        }
+        Route::ConnectUdp => Some(Tunnel::Udp),
         Route::UnsupportedProtocol(protocol) => {
             debug!(
                 stream_id,
@@ -660,7 +677,8 @@ async fn route(req: &Request, mut stream: h3api::Stream, context: &Context) {
                 protocol = bounded(protocol).as_ref(),
                 "unsupported :protocol"
             );
-            tunnel::refuse(&mut stream, Status::NOT_IMPLEMENTED).await;
+            tunnel::refuse(stream, Status::NOT_IMPLEMENTED).await;
+            None
         }
         Route::NotConnect => {
             debug!(
@@ -668,7 +686,8 @@ async fn route(req: &Request, mut stream: h3api::Stream, context: &Context) {
                 method = %req.method,
                 "not a CONNECT request; this server only proxies"
             );
-            tunnel::refuse(&mut stream, Status::NOT_IMPLEMENTED).await;
+            tunnel::refuse(stream, Status::NOT_IMPLEMENTED).await;
+            None
         }
     }
 }
