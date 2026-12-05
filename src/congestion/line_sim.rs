@@ -1568,10 +1568,11 @@ const CLIENT_WINDOW: u64 = 16 * 1024 * 1024;
 /// Before, the first congestion event ends the startup, the cap is at its
 /// floor for most of the run, and the send rate is within 10 percent of the
 /// recorded one. After, the startup ends at the same event, and having lost
-/// more than 5 percent it starts the first probe at once. A run whose reading
-/// is kept within 2 s reaches [`CLIENT_WINDOW`] within 20 s. A probe at the
-/// floor on a path with a long RTT counts under 100 packets and gives no
-/// reading, and such a run stays at the floor; it is printed and not asserted.
+/// more than 5 percent it starts the first probe at once. Every run after
+/// keeps a base-loss reading. A run whose reading is kept within 2 s reaches
+/// [`CLIENT_WINDOW`] within 20 s. A probe at the floor on a path with a long
+/// RTT counts under 100 packets, so its reading can come later, and for such
+/// a run the window is printed and not asserted.
 #[test]
 fn paths_that_drop_a_quarter_to_a_third_without_a_limit() {
     for (name, rtt_ms, drop_share, recorded) in [
@@ -1594,6 +1595,10 @@ fn paths_that_drop_a_quarter_to_a_third_without_a_limit() {
                 before.floor_share > 0.5,
                 "{name} seed {seed}: before, the cap was at the floor {:.2} of the time",
                 before.floor_share
+            );
+            assert!(
+                !after.readings.is_empty(),
+                "{name} seed {seed}: after, no base-loss reading was kept"
             );
             if after.readings.first().is_some_and(|&(at, _)| at <= 2.0) {
                 assert!(
@@ -1877,7 +1882,8 @@ fn a_clean_policer_ends_the_first_startup_as_before() {
 /// round trip, the startup measures several times the token rate, and the
 /// estimate keeps that sample for ten intervals. A probe at half of such an
 /// estimate is above the path's rate and reads its own loss. Asserts, over 30
-/// s from the start, that every reading is under 0.02.
+/// s from the start, that a reading closed and that every reading kept is
+/// under 0.02.
 ///
 /// Sent over delivered is not asserted. Each probe behind such a policer lets
 /// the bucket fill while it holds half the window, and the window overshoots
@@ -1893,6 +1899,10 @@ fn a_policer_with_a_large_burst_allowance_reads_no_base_loss() {
             sc.warmup = 0;
             let name = format!("{mbps} Mbit/s with 4 MB");
             let (_, after) = both(&name, sc, series());
+            assert!(
+                !after.closes.is_empty(),
+                "{name} seed {seed}: no reading closed"
+            );
             for &(at, share) in &after.readings {
                 assert!(
                     share < 0.02,
