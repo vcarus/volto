@@ -37,6 +37,7 @@ ROWS = [
     ("close: protocol_violation", "connections/outcome_share/protocol_violation", "{:.4f}"),
     ("close: server_violation", "connections/outcome_share/server_violation", "{:.4f}"),
     ("close: drained", "connections/outcome_share/drained", "{:.4f}"),
+    ("close: server_shutdown", "connections/outcome_share/server_shutdown", "{:.4f}"),
     ("close: other_error", "connections/outcome_share/other_error", "{:.4f}"),
     ("concurrency mean", "connections/concurrency/mean", "{:.2f}"),
     ("concurrency p90", "connections/concurrency/p90", "{:.0f}"),

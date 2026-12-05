@@ -1408,7 +1408,9 @@ async fn production_shapes_are_replayed() {
     join_all(drivers, true).await;
 
     // Nothing is left driving; give the last closing lines time to be written,
-    // then take the server down so anything still open is logged as drained.
+    // then take the server down. A connection still open is logged with
+    // `reason="drained"` when its drain completes inside the grace, and with
+    // `reason="grace_expired"` when the grace runs out first.
     sleep_until(outlive_release).await;
     let mut server =
         Arc::try_unwrap(server).unwrap_or_else(|_| panic!("the server outlived every driver"));

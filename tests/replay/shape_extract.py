@@ -206,10 +206,43 @@ TUNNEL_MESSAGES = {
 }
 
 
+# The `reason` values of the INFO closing line, which are the strings
+# `CloseReason::as_str` in `src/quic/close.rs` returns, each with the outcome a
+# profile files it under. `grace_expired` is the shutdown grace running out with
+# the connection still open, which releases up to v2.1.0 wrote as the WARN line
+# with `error=closed`; both read as `server_shutdown`, so a capture across that
+# deploy keeps one row for the event. `shape_extract_test.py` reads `as_str` and
+# fails when a reason there has no entry here.
+REASONS = {
+    "idle": "idle",
+    "peer_close": "peer_close",
+    "drained": "drained",
+    "evicted": "evicted",
+    "grace_expired": "server_shutdown",
+}
+
+# Every name `close_outcome` returns for a reason it knows. `ending_of` in
+# `shape.rs` has an arm for each, and `shape_extract_test.py` checks both lists.
+OUTCOMES = (
+    "idle",
+    "peer_close",
+    "drained",
+    "evicted",
+    "server_shutdown",
+    "unrecorded",
+    "server_violation",
+    "protocol_violation",
+    "peer_error",
+    "other_error",
+)
+
+
 def close_outcome(fields: dict[str, str]) -> str:
     """Names how a connection ended, across every release in the capture.
 
-    The `reason=` field is what the current INFO closing line logs. The WARN
+    The `reason=` field is what the current INFO closing line logs, read
+    through `REASONS`. A reason not in that table passes through under its own
+    name, so a profile shows it and the replay's planner refuses it. The WARN
     one, and every line of older releases, logs the `ConnectionError`, whose
     `Display` says the same things in other words, and in three different
     vocabularies as the HTTP/3 layer was rewritten under it. All of them are
@@ -231,7 +264,8 @@ def close_outcome(fields: dict[str, str]) -> str:
     client-reported protocol violation.
     """
     if "reason" in fields:
-        return unquote(fields["reason"])
+        reason = unquote(fields["reason"])
+        return REASONS.get(reason, reason)
 
     # Older still than any of the error vocabularies below: before there was a
     # reason at all, the closing line carried one boolean saying whether the
@@ -262,9 +296,11 @@ def close_outcome(fields: dict[str, str]) -> str:
         # one this profile counts.
         return "peer_error"
     if error.endswith("closed"):
-        # `ConnectionError::LocallyClosed`: this endpoint closed the connection,
-        # which at INFO level only happens when the grace period expired during
-        # a shutdown. A deploy, not a fault of the connection.
+        # quinn's `LocallyClosed`: this endpoint closed the connection, which
+        # releases up to v2.1.0 log here when the shutdown grace ran out with
+        # the connection open. Later releases log the same event on the INFO
+        # line as `reason="grace_expired"`, which `REASONS` files under this
+        # name too. A deploy, not a fault of the connection.
         return "server_shutdown"
     return "other_error"
 

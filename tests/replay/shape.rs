@@ -764,12 +764,32 @@ impl JointTable {
     }
 }
 
+/// The ending a replayed connection is given for an outcome in the profile.
+///
+/// One arm per name `shape_extract.py` can write (its `OUTCOMES`), and no
+/// default: a name with no arm stops the plan, because a default would replay
+/// an event it does not know as some other event. `shape_extract_test.py`
+/// checks that the arms cover `OUTCOMES`.
+///
+/// * `server_shutdown` and `drained` are both a connection open when the
+///   server went down, so both are left open for the run's own shutdown.
+/// * `peer_error` is the peer closing with a code the plan does not send; a
+///   clean close is the nearest the replay may send.
+/// * `server_violation` and `other_error` are endings the replay cannot make
+///   the server produce; the client closes cleanly instead.
+/// * `evicted` and `unrecorded` are a client that went quiet as far as the
+///   replay can tell: an evicted connection never authenticated, which the
+///   replay's client always does, and an unrecorded one has no reason at all.
 fn ending_of(outcome: &str) -> Ending {
     match outcome {
         "protocol_violation" => Ending::ProtocolViolation,
-        "peer_close" | "server_shutdown" | "server_violation" | "other_error" => Ending::PeerClose,
-        "drained" => Ending::Outlive,
-        _ => Ending::Idle,
+        "peer_close" | "peer_error" | "server_violation" | "other_error" => Ending::PeerClose,
+        "drained" | "server_shutdown" => Ending::Outlive,
+        "idle" | "evicted" | "unrecorded" => Ending::Idle,
+        other => panic!(
+            "the profile names the outcome `{other}`, which the planner has no ending for: \
+             give it an arm in `ending_of` and a name in `OUTCOMES` in shape_extract.py"
+        ),
     }
 }
 
@@ -1085,6 +1105,35 @@ mod tests {
     fn an_absent_joint_table_is_not_an_error() {
         let table = JointTable::read(&Json::parse(r#"{"connections": {}}"#).expect("json"));
         assert!(table.draw(&mut Rng::new(3)).is_none());
+    }
+
+    /// Every outcome `close_outcome` in shape_extract.py can return, with the
+    /// ending each is replayed as.
+    #[test]
+    fn every_outcome_the_extractor_names_has_its_ending() {
+        let expected = [
+            ("idle", Ending::Idle),
+            ("evicted", Ending::Idle),
+            ("unrecorded", Ending::Idle),
+            ("peer_close", Ending::PeerClose),
+            ("peer_error", Ending::PeerClose),
+            ("server_violation", Ending::PeerClose),
+            ("other_error", Ending::PeerClose),
+            ("protocol_violation", Ending::ProtocolViolation),
+            ("drained", Ending::Outlive),
+            ("server_shutdown", Ending::Outlive),
+        ];
+        for (outcome, ending) in expected {
+            assert_eq!(ending_of(outcome), ending, "{outcome}");
+        }
+    }
+
+    /// The INFO line's own name for the grace cut is not an outcome: the
+    /// extractor files it as `server_shutdown`, and the planner refuses it.
+    #[test]
+    #[should_panic(expected = "has no ending for")]
+    fn a_name_the_extractor_does_not_write_stops_the_plan() {
+        ending_of("grace_expired");
     }
 
     /// A small capture can leave a fan-out curve of one point, and past that
