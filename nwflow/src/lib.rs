@@ -336,6 +336,25 @@ extern "C" fn release<H: Handler>(ctx: *mut c_void) {
     drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
 }
 
+fn path_from(raw: &ffi::Path) -> Path {
+    let text = |bytes: &[u8]| {
+        CStr::from_bytes_until_nul(bytes)
+            .ok()
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let local = text(&raw.local_ip)
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, raw.local_port));
+    Path {
+        interface: text(&raw.interface),
+        local,
+        max_datagram: usize::try_from(raw.max_datagram).unwrap_or(usize::MAX),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -369,24 +388,5 @@ mod tests {
         recv::<Received>(ctx, std::ptr::null(), 0);
         release::<Received>(ctx);
         assert_eq!(*handler.0.lock().unwrap(), [Vec::<u8>::new()]);
-    }
-}
-
-fn path_from(raw: &ffi::Path) -> Path {
-    let text = |bytes: &[u8]| {
-        CStr::from_bytes_until_nul(bytes)
-            .ok()
-            .and_then(|s| s.to_str().ok())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let local = text(&raw.local_ip)
-        .parse::<IpAddr>()
-        .ok()
-        .map(|ip| SocketAddr::new(ip, raw.local_port));
-    Path {
-        interface: text(&raw.interface),
-        local,
-        max_datagram: usize::try_from(raw.max_datagram).unwrap_or(usize::MAX),
     }
 }
