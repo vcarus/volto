@@ -8,7 +8,7 @@
 //!
 //! Its own test binary because it sets a process-wide environment variable, which
 //! must happen before the server's TLS configuration is built and must not race
-//! other tests. The two tests here serialize against each other explicitly, so
+//! other tests. The tests here serialize against each other explicitly, so
 //! the guarantee does not depend on how the runner is invoked.
 
 // An argued exception to the package's `unsafe_code = "deny"`: the two
@@ -20,10 +20,12 @@ mod common;
 
 use std::sync::LazyLock;
 
-use common::{ALLOW_PRIVATE, H3Client, TempDir, TestServer, open_tcp_tunnel, spawn_echo_target};
+use common::{
+    ALLOW_PRIVATE, H3Client, TempDir, TestServer, echoes, open_tcp_tunnel, spawn_echo_target,
+};
 use tokio::sync::Mutex;
 
-/// Serializes the two tests: `SSLKEYLOGFILE` is process-wide, and rustls reads it
+/// Serializes the tests: `SSLKEYLOGFILE` is process-wide, and rustls reads it
 /// when a server's TLS configuration is built, so a concurrent test would see the
 /// other's value.
 ///
@@ -91,6 +93,31 @@ async fn enabling_keylog_writes_the_tls_secrets() {
             );
         }
     }
+}
+
+/// With the switch on and an `SSLKEYLOGFILE` that cannot be opened, the
+/// server starts and serves, and writes no secrets anywhere: a debugging aid
+/// that cannot do its job does not take the server down with it.
+#[tokio::test]
+async fn a_keylog_file_that_cannot_be_opened_leaves_the_server_serving() {
+    let _guard = ENV.lock().await;
+
+    let dir = TempDir::new("keylog-missing");
+    let keylog = dir.path().join("no-such-directory").join("keys.log");
+    // Safe for the same reason as above: serialized by `ENV`, set before the
+    // server builds its TLS configuration.
+    unsafe { std::env::set_var("SSLKEYLOGFILE", &keylog) };
+
+    let server = TestServer::start_with_log(ALLOW_PRIVATE, "keylog = true\n").await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    echoes(&mut stream, b"served without a key log").await;
+
+    assert!(
+        !keylog.exists(),
+        "a path in a directory that does not exist must stay absent"
+    );
 }
 
 /// With the switch off — the default — nothing is written even though the

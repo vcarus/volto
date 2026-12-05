@@ -2390,6 +2390,75 @@ fn a_datagram_that_arrives_twice_is_read_with_the_same_result() {
     );
 }
 
+/// Asserts that a three-piece ECH flight whose packets have `shapes` is held
+/// and released whole in every layout, with `edit` applied to each datagram
+/// after it is built.
+#[track_caller]
+fn released_in_every_layout(shapes: &[Shape; 3], edit: fn(&mut Vec<u8>), what: &str) {
+    let crypto = nameless_crypto();
+    let key = ech_key(7);
+    let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
+    for layout in LAYOUTS {
+        let mut flight = three_piece_flight(&*crypto, &hello, shapes, layout);
+        flight.iter_mut().for_each(edit);
+        let mut screening = Screening::new(hold_policy(&key, &["localhost"], true));
+        released_whole(
+            &mut screening,
+            from(1),
+            &flight,
+            &format!("{what}, datagrams {layout:?}"),
+        );
+    }
+}
+
+/// A later packet numbered below the flight's first is read as quinn reads
+/// it. After a first packet numbered 255, quinn expands a one-byte field of
+/// 200 from 256, and the number closest to 256 that ends in that byte is 200
+/// itself, which is what the packet is sealed under; 201 after it the same.
+/// So quinn reads every packet, and the flight is released.
+#[test]
+fn a_later_packet_numbered_below_the_first_is_read_as_quinn_expands_it() {
+    let mut shapes = three_shapes();
+    for (shape, number) in shapes.iter_mut().zip([255, 200, 201]) {
+        shape.number = number;
+    }
+    released_in_every_layout(&shapes, |_| {}, "packets numbered 255, 200 and 201");
+}
+
+/// Zero bytes after the last packet of each datagram, as aioquic pads its
+/// datagrams, leave a held flight as it was: quinn-proto reads them as a
+/// short header and stops there, and so does the hold.
+#[test]
+fn zero_bytes_after_the_last_packet_of_a_held_flight_change_nothing() {
+    released_in_every_layout(
+        &three_shapes(),
+        |datagram| datagram.resize(datagram.len() + 64, 0),
+        "64 zero bytes after the last packet",
+    );
+}
+
+/// The later packets of a held flight may carry their numbers in three or
+/// four bytes, as the first one may. With numbers 200, 5 and 6 the length
+/// decides what quinn reads: a one-byte 5 after 200 expands to 261, and a
+/// longer field holds 5 itself, which is what the packet is sealed under.
+#[test]
+fn packet_numbers_of_three_and_four_bytes_are_read_as_quinn_reads_them() {
+    for number_length in [3, 4] {
+        for numbers in [[0, 1, 2], [200, 5, 6]] {
+            let mut shapes = three_shapes();
+            for (shape, number) in shapes.iter_mut().zip(numbers) {
+                shape.number = number;
+                shape.number_length = number_length;
+            }
+            released_in_every_layout(
+                &shapes,
+                |_| {},
+                &format!("{number_length}-byte packet numbers {numbers:?}"),
+            );
+        }
+    }
+}
+
 /// The flight after a Retry: the same ClientHello, so the same `enc`, from
 /// the same address, but addressed to the connection ID the Retry chose,
 /// carrying its token, and keyed by that connection ID (RFC 9001 §5.2), so
@@ -3812,6 +3881,45 @@ async fn require_ech_is_reloadable_and_refused_without_a_key() {
         &Offer::Plain,
         &groups,
         "after the refused reload, which left require_ech on, a client without the list",
+    )
+    .await;
+}
+
+/// The hold's drop line names why a flight was dropped: a flight with another
+/// Source Connection ID on its second packet is logged, by the probe's own
+/// address, as one with a packet quinn would not read as the gate reads it.
+#[tokio::test]
+async fn a_flight_with_a_packet_quinn_reads_otherwise_is_logged_as_unmatched() {
+    let log = SharedBuffer::shared(LOG_FILTER);
+    let crypto = nameless_crypto();
+    let key = ech_key(46);
+    let (server, _keys) = ech_server(&key, true, &["localhost"]).await;
+    let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
+    let mut shapes = three_shapes();
+    shapes[1].scid = vec![0xdd; 8];
+    let flight = three_piece_flight(&*crypto, &hello, &shapes, LAYOUTS[0]);
+
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a probe");
+    let remote = format!(
+        "remote={}",
+        probe.local_addr().expect("the probe's address")
+    );
+    let mark = log.mark();
+    for datagram in &flight {
+        probe
+            .send_to(datagram, server.addr)
+            .await
+            .expect("send the probe");
+    }
+    log.wait_for_line(
+        mark,
+        &[
+            &remote,
+            "dropping a first flight: one of its packets is one quinn would not read as the \
+             gate reads it",
+        ],
     )
     .await;
 }
