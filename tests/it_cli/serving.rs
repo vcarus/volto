@@ -3,6 +3,43 @@
 
 use super::*;
 
+/// A loopback UDP address for a server that a test starts as a child process.
+///
+/// The child binds the port itself, so the test cannot hold it, and the test
+/// has to know it beforehand to write it into the configuration. A port the
+/// kernel handed out for port 0 and the test let go of can be handed out
+/// again before the child binds it, because every socket bound to port 0 on
+/// the host draws from the same range, the sockets of this binary's other
+/// tests among them. The child then fails to start and its test waits for a
+/// server that is not there. Seen once in a full run: `READY=1` had not come
+/// after 20 s.
+///
+/// So the port is taken from below the range a bind to port 0 draws from on
+/// both platforms (49152 and up on macOS, 32768 and up on Linux). Each call
+/// takes the next port of the span, counted from an offset the process id
+/// gives, and passes over one that something else holds.
+fn a_port_for_a_child() -> std::net::SocketAddr {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const FIRST: u32 = 20_000;
+    const SPAN: u32 = 10_000;
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+    for _ in 0..SPAN {
+        let nth = TAKEN.fetch_add(1, Ordering::Relaxed);
+        let port = FIRST + (std::process::id().wrapping_add(nth)) % SPAN;
+        let port = u16::try_from(port).expect("a port below the ephemeral range");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::UdpSocket::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+    panic!(
+        "no loopback UDP port from {FIRST} to {} is free",
+        FIRST + SPAN - 1
+    );
+}
+
 /// A volto serving a real certificate on a loopback port of its own, with
 /// its stdout read line by line.
 ///
@@ -38,11 +75,7 @@ impl Serving {
         fs::write(&cert, issued.cert.pem()).expect("the cert must be writable");
         fs::write(&key, issued.signing_key.serialize_pem()).expect("the key must be writable");
 
-        // A port the kernel just handed out and this test let go of, so that
-        // the test knows which port to ask about afterwards.
-        let addr = std::net::UdpSocket::bind("127.0.0.1:0")
-            .and_then(|socket| socket.local_addr())
-            .expect("an ephemeral port must be free");
+        let addr = a_port_for_a_child();
         let path = dir.join("config.toml");
         write_private(
             &path,
