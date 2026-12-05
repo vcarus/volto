@@ -46,19 +46,22 @@ use volto::quicapi;
 /// `it_udp::a_client_that_stops_reading_capsules_gets_the_stream_reset`.
 const STREAM_WINDOW: u32 = 64 * 1024;
 
-/// Long enough for the server to have filled a window and parked in its write.
+/// How long a write into a tunnel whose target stopped reading must make no
+/// progress before the server's pump is taken to have parked.
 ///
-/// Not a synchronisation point -- nothing on the wire says "the peer is now
-/// blocked in a write" -- so it is a wait rather than a wake-up. Too short is
-/// the direction in which it can be wrong, and that direction is not safe: a
-/// session or a pump still draining when the assertion runs makes it easier to
-/// pass, so a router that waited for queue room could still find room and the
-/// test would be green. What keeps that from happening is the margin: on
-/// loopback the server parks within milliseconds of the trigger, and this is
-/// hundreds of times that. The stall it produces lasts a whole
-/// `udp_session_timeout` (180 s by default), so there is no upper end to get
-/// wrong.
+/// A wait rather than a wake-up, because nothing on the wire says the pump has
+/// stopped reading. The client's STREAM_DATA_BLOCKED and DATA_BLOCKED say only
+/// that the client has reached the current limit. While the target's socket
+/// buffer still takes bytes, the pump goes on reading and the server raises
+/// the limit: on loopback it did so 70 to 250 ms after the client's first
+/// STREAM_DATA_BLOCKED, on each of eleven stalled tunnels. Too short is the
+/// direction in which this can be wrong, and that direction is not safe: a
+/// pump still draining makes the tests easier to pass. What keeps that from
+/// happening is the margin.
 const PARK: Duration = Duration::from_millis(750);
+
+/// How often a wait reads the client's frame counters.
+const POLL: Duration = Duration::from_millis(10);
 
 /// Reads DATAGRAM capsules off a session's request stream until `payload`
 /// arrives.
@@ -180,17 +183,37 @@ async fn a_session_with_a_full_queue(server: &TestServer) -> (H3Client, u64, Cli
         H3Client::connect_without_datagrams_with_stream_window(server, STREAM_WINDOW).await;
 
     let (qsid, mut stalled) = open_udp_session(&mut client, server, target).await;
+    let blocked = client.quic.stats().frame_rx.stream_data_blocked;
 
     // One capsule wakes the flooding target; from here its replies fill the
     // window on this stream and the server parks in its write, because nothing
-    // ever reads it.
+    // ever reads it. The server's STREAM_DATA_BLOCKED is the moment its write
+    // meets the window, and the window never moves again, because the client
+    // raises it only when it reads.
     stalled
         .send_data(capsule::encode_datagram(0, b"go"))
         .await
         .expect("send the trigger capsule");
-    tokio::time::sleep(PARK).await;
+    until(
+        "the server's write to the stalled session is held by its window",
+        || client.quic.stats().frame_rx.stream_data_blocked > blocked,
+    )
+    .await;
 
     (client, qsid, stalled)
+}
+
+/// Waits until `condition` holds, reading it every [`POLL`], and fails after
+/// [`TIMEOUT`] with `what` in the message.
+async fn until(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while !condition() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: not within {TIMEOUT:?}"
+        );
+        tokio::time::sleep(POLL).await;
+    }
 }
 
 /// Sends four times `INBOUND_QUEUE_DEPTH` datagrams at one session, so its queue
