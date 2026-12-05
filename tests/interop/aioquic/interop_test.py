@@ -805,6 +805,33 @@ async def test_credentials_in_authorization_pass_after_a_challenge():
         transport.close()
 
 
+async def test_a_wrong_password_is_challenged_under_either_header():
+    """A wrong password draws the same 407 and challenge as missing
+    credentials, whether it arrives in Proxy-Authorization or in
+    Authorization. One connection per header, because the server closes a
+    connection after a number of refused credentials."""
+    user = os.environ.get("VOLTO_USER")
+    if not user:
+        raise Skipped("VOLTO_USER is not set, authentication is disabled")
+    plain = f"{user}:not-{os.environ.get('VOLTO_PASSWORD', '')}".encode()
+    wrong = b"Basic " + base64.b64encode(plain)
+    transport, host, port = await start_tagged_udp_echo(0xCE)
+    try:
+        for header in (b"proxy-authorization", b"authorization"):
+            async with proxy_connection() as client:
+                request = udp_request(host, port, credential_header=None) + [(header, wrong)]
+                try:
+                    await client._request(request)
+                except Refused as refusal:
+                    assert refusal.status == 407, f"{header!r}: status {refusal.status}, want 407"
+                    challenge = refusal.headers.get(b"proxy-authenticate")
+                    assert challenge == b'Basic realm="proxy"', f"{header!r}: {challenge!r}"
+                else:
+                    raise AssertionError(f"a wrong password in {header!r} opened a session")
+    finally:
+        transport.close()
+
+
 async def test_a_session_the_client_resets_leaves_the_connection_working():
     """A client that resets a CONNECT-UDP stream (RFC 9000 §19.4) and stops
     reading it ends that session only: a new session on the same connection
@@ -909,6 +936,7 @@ TESTS = [
     test_a_blackholed_target_is_accepted_then_closed,
     test_denied_tcp_target_is_refused_with_proxy_status,
     test_credentials_in_authorization_pass_after_a_challenge,
+    test_a_wrong_password_is_challenged_under_either_header,
     test_a_session_the_client_resets_leaves_the_connection_working,
     test_unknown_stream_and_frame_types_are_ignored,
     test_settings_carry_what_a_masque_client_needs,

@@ -172,8 +172,8 @@ wait_until_ready() {
 # half of a line. 3gmzhaq7 is the "authentication failed"
 # statement in src/conn.rs.
 # The `reason=` field stays in the pattern: the id covers every authentication
-# failure, including a wrong password, and only the credential-less one is
-# expected here. The private-networks filter stays on the message text, because
+# failure, including a malformed credentials field, and only the
+# credential-less one and the wrong password listed below are expected here. The private-networks filter stays on the message text, because
 # that warning reaches the log through the generic configuration-warning
 # statement in src/bin/volto/main.rs, whose id f9be058r covers every
 # configuration warning there is; keying on it would suppress the rest of
@@ -185,6 +185,9 @@ wait_until_ready() {
 # - wh1im9zt, a UDP payload over 65527 bytes aborting its session in
 #   src/tunnel/udp/session.rs, with the 65528 bytes of
 #   test_a_payload_over_65527_bytes_aborts_its_session.
+# - 3gmzhaq7 with reason "credentials rejected", the wrong password of
+#   test_a_wrong_password_is_challenged_under_either_header. The reason is the
+#   whole key, as for the credential-less 407 above.
 check_log() {
     local log="$1" pid="${2:-}"
     [ -s "$log" ] || {
@@ -228,7 +231,7 @@ check_log() {
     local unexpected
     unexpected="$(printf '%s\n' "$plain" | grep -E ' (WARN|ERROR) ' \
         | grep -v "allow_private_networks is on" \
-        | grep -vE 'log_id="3gmzhaq7".*reason="no credentials"' \
+        | grep -vE 'log_id="3gmzhaq7".*reason="(no credentials|credentials rejected)"' \
         | grep -vE 'log_id="wh1im9zt".* length=65528( |$)' || true)"
     if [ -n "$unexpected" ]; then
         echo "unexpected WARN/ERROR in $log:" >&2
