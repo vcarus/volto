@@ -104,7 +104,15 @@ impl Flows {
             interface: None,
         });
         let supervised = first
-            .map(|target| supervise(endpoint, sockets, target))
+            .map(|target| {
+                // The one test seam of the datapath, compiled only into the
+                // unit tests: see `tests::FAILED_FALLBACK`.
+                #[cfg(test)]
+                if let Some(fallen_back) = tests::FAILED_FALLBACK.take() {
+                    return tests::after_a_failed_fallback(endpoint, sockets, target, fallen_back);
+                }
+                supervise(endpoint, sockets, target)
+            })
             .transpose()?;
         Ok(Self(Mutex::new(supervised)))
     }

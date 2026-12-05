@@ -1,9 +1,14 @@
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
 use super::decide::FAILED_FLOWS;
 use super::*;
+use crate::client::config::{Address, Config};
+use crate::h3api::{self, Fields};
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
 
@@ -199,4 +204,165 @@ async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
     );
     fallen.retarget(on_loopback).expect("the socket serves it");
     assert_eq!(client.local_addr().unwrap(), on_socket);
+}
+
+// ---------------------------------------------------------------------------
+// The link's attempt after a failed fallback
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The test seam of [`Flows::new`]. When a test on this thread sets it,
+    /// the next `Flows::new` for a server given as an address takes it, and
+    /// leaves the endpoint as [`after_a_failed_fallback`] says, with this flag
+    /// as the supervisor's `fallen_back`. It is `None` for every other test.
+    ///
+    /// The seam exists because the real way to that state cannot be run in a
+    /// test: it takes at least 15 s of failed flows (`decide::FAILED_FLOWS`),
+    /// and then a plain socket for an address on no interface that cannot be
+    /// opened. A test also cannot hand the state to `bauta`'s link: the link
+    /// is private to `client` and this module is private to `quic`, so
+    /// neither can name the other. So the test builds the public `Client`,
+    /// whose endpoint is built through `Flows::new` on the test's thread.
+    pub(super) static FAILED_FALLBACK: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) };
+}
+
+/// The datapath of `endpoint` for `target` as a fallback leaves it when its
+/// plain socket cannot be opened: the endpoint on a flow that failed and drops
+/// every transmit, no socket recorded, and a task that answers each target
+/// through [`Fallen::retarget`], as the end of [`Supervisor::run`] does.
+///
+/// The fallback is made to fail as in
+/// `a_failed_fallback_opens_the_socket_at_the_next_target`, by a target held
+/// to an interface that does not exist. The target is then set back, so the
+/// state is the one a failed fallback for `target` itself leaves.
+pub(super) fn after_a_failed_fallback(
+    endpoint: &quicapi::Endpoint,
+    sockets: &ClientSockets,
+    target: Target,
+    fallen_back: Arc<AtomicBool>,
+) -> io::Result<Supervised> {
+    let (reports, _inbox) = mpsc::unbounded_channel();
+    let mut supervisor = Supervisor::new(endpoint, sockets, target, reports)?;
+    supervisor.fallen_back = fallen_back.clone();
+    supervisor.act(Action::Fail {
+        id: FIRST_FLOW,
+        why: "the test fails it",
+    });
+    supervisor.target = Target {
+        interface: NonZeroU32::new(u32::MAX),
+        ..target
+    };
+    let mut fallen = supervisor
+        .act(Action::FallBack {
+            failed: FAILED_FLOWS,
+        })
+        .expect("the fallback ends the flows");
+    assert!(fallen.bound.is_none(), "the fallback opened no socket");
+    fallen.target = target;
+    drop(supervisor);
+
+    let (targets, mut retargets) = mpsc::unbounded_channel::<Retarget>();
+    let task = tokio::spawn(async move {
+        while let Some((target, answer)) = retargets.recv().await {
+            let _ = answer.send(fallen.retarget(target));
+        }
+    });
+    Ok(Supervised {
+        targets,
+        task: task.abort_handle(),
+        fallen_back,
+    })
+}
+
+/// A `bauta` whose server is given as an address recovers from a fallback
+/// that could not open its plain socket: its next connection attempt opens
+/// the socket and reaches the server over it.
+///
+/// `Link::open` names the server's address to the endpoint before every
+/// attempt, and for such a server only that call reaches [`Fallen::retarget`].
+/// Without it the endpoint stays on the failed flow, which drops every
+/// transmit, so the attempt ends at the link's 10 s handshake timeout and the
+/// SOCKS5 client is told that its request failed.
+#[tokio::test]
+async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt() {
+    let (server_config, client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = server.local_addr().unwrap();
+    // The server half of each connection, held until the test ends.
+    let serving = tokio::spawn(async move {
+        let mut halves = Vec::new();
+        while let Some(incoming) = server.accept().await {
+            let Ok(quic) = incoming.await else {
+                continue;
+            };
+            let half = h3api::Connection::handshake(
+                quic,
+                Duration::from_secs(5),
+                crate::quic::SEND_WINDOW,
+                Arc::default(),
+            )
+            .await;
+            halves.push(half);
+        }
+    });
+
+    let config = Config {
+        server: Address::Ip(address),
+        sni: "localhost".to_owned(),
+        tls: client_config,
+        datapath: Datapath::NetworkFramework,
+        obfuscation_key: None,
+        credentials: Fields::new(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        log_level: "info".to_owned(),
+        warnings: Vec::new(),
+    };
+    let fallen_back = Arc::new(AtomicBool::new(false));
+    FAILED_FALLBACK.set(Some(fallen_back.clone()));
+    let client = crate::client::Client::bind(config)
+        .await
+        .expect("bind the client");
+    assert!(
+        FAILED_FALLBACK.take().is_none(),
+        "the client's endpoint took the seam"
+    );
+    assert!(
+        !fallen_back.load(Ordering::Relaxed),
+        "no plain socket is under the endpoint before the attempt"
+    );
+    let listener = client.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running = tokio::spawn(client.run(async {
+        let _ = stopped.await;
+    }));
+
+    let mut socks = tokio::net::TcpStream::connect(listener).await.unwrap();
+    socks.write_all(&[5, 1, 0]).await.unwrap();
+    let mut method = [0; 2];
+    socks.read_exact(&mut method).await.unwrap();
+    assert_eq!(method, [5, 0], "no authentication");
+    // A CONNECT to a documentation address, which the server half never
+    // dials. `bauta` answers it once the link has a connection.
+    let mut request = vec![5, 1, 0, 1, 192, 0, 2, 1];
+    request.extend_from_slice(&SERVER.port().to_be_bytes());
+    socks.write_all(&request).await.unwrap();
+    let mut reply = [0; 10];
+    tokio::time::timeout(Duration::from_secs(20), socks.read_exact(&mut reply))
+        .await
+        .expect("an answer within the link's handshake timeout")
+        .unwrap();
+    assert_eq!(
+        reply[..2],
+        [5, 0],
+        "success, so the attempt opened a connection: {reply:?}"
+    );
+    assert!(
+        fallen_back.load(Ordering::Relaxed),
+        "a plain socket is under the endpoint"
+    );
+
+    drop(stop);
+    running.await.unwrap();
+    serving.abort();
 }
