@@ -59,3 +59,25 @@ runs:
           "$work/cert.pem" "$work/key.pem" > "$work/config.toml"
         "$binary" --version
         "$binary" --check-config --config "$work/config.toml"
+
+    # Nothing else proves the released binary is stripped (`strip = true` in
+    # Cargo.toml). The check reads the binary where the build left it, before
+    # release.yml packages a copy, which has the same sections. readelf reads
+    # an ELF of either architecture, so both targets are checked.
+    - name: The built binary is stripped
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v readelf >/dev/null ||
+          { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils; }
+        binary="target/${{ inputs.target }}/release/volto"
+        sections="$(readelf -S --wide "$binary")"
+        # Floor first: a reader that found nothing must fail rather than
+        # report a clean binary.
+        printf '%s\n' "$sections" | grep -q '[[:space:]]\.text[[:space:]]' ||
+          { echo "::error::readelf -S found no .text section in ${binary}; this check is broken, not the binary" >&2; exit 1; }
+        carried="$(printf '%s\n' "$sections" |
+          awk '{ for (i = 1; i <= NF; i++) if ($i == ".symtab" || $i == ".debug_info") print $i }' |
+          sort -u | tr '\n' ' ')"
+        [ -z "$carried" ] ||
+          { echo "::error::${binary} still carries ${carried}-- a release binary built from this commit is not stripped" >&2; exit 1; }

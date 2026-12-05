@@ -451,6 +451,69 @@ fn the_released_binary_is_executed_before_publishing() {
     }
 }
 
+/// The release build proves the binary is stripped, for every target.
+///
+/// `strip = true` in Cargo.toml is what strips the binary
+/// ([`the_package_table_repeats_the_strip_setting`]), and nothing but this
+/// check sees a release binary that keeps its symbols. It runs in
+/// [`RELEASE_BUILD`] after the build, on the binary where the build left it,
+/// with no condition, so both targets are checked on every cross.yml run and
+/// before release.yml packages. Its floor fails a reader that found no
+/// `.text` section. It is written once: neither workflow runs readelf itself.
+#[test]
+fn the_release_build_checks_that_the_binary_is_stripped() {
+    let steps = composite_steps(RELEASE_BUILD);
+    let build = steps
+        .iter()
+        .position(|step| {
+            step_uses(step)
+                .is_some_and(|uses| uses.starts_with("houseabsolute/actions-rust-cross@"))
+        })
+        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs actions-rust-cross"));
+    let strip = steps
+        .iter()
+        .position(|step| step.iter().any(|line| line.contains("readelf -S")))
+        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs readelf"));
+    assert!(
+        build < strip,
+        "the {RELEASE_BUILD} action checks the binary before it builds it"
+    );
+    let step = &steps[strip];
+    assert!(
+        !step.iter().any(|line| line.starts_with("if:")),
+        "the strip check of the {RELEASE_BUILD} action runs under a condition, so a \
+         target can skip it"
+    );
+    for needle in [
+        "binary=\"target/${{ inputs.target }}/release/volto\"",
+        "sections=\"$(readelf -S --wide \"$binary\")\"",
+        "printf '%s\\n' \"$sections\" | grep -q '[[:space:]]\\.text[[:space:]]' ||",
+        "awk '{ for (i = 1; i <= NF; i++) if ($i == \".symtab\" || $i == \".debug_info\") print $i }' |",
+        "[ -z \"$carried\" ] ||",
+    ] {
+        assert!(
+            step.iter().any(|line| line == needle),
+            "the strip check of the {RELEASE_BUILD} action no longer carries \
+             `{needle}`:\n{}",
+            step.join("\n")
+        );
+    }
+
+    for name in ["release.yml", "cross.yml"] {
+        let path = repo_root().join(".github/workflows").join(name);
+        assert!(
+            !read_text(&path)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with('#'))
+                .any(|line| line.contains("readelf")),
+            "{} runs readelf itself; the strip check is the one in \
+             .github/actions/{RELEASE_BUILD}",
+            path.display()
+        );
+    }
+}
+
 /// The workflow must not publish. A published release without `SHA256SUMS.sig`
 /// is one every host refuses and the README's one-line install fails on, and
 /// the signature is made off GitHub, after the provenance of the tarballs has
@@ -2271,8 +2334,9 @@ fn the_release_profile_checks_overflow_in_this_crate() {
 /// With a `[profile.release.package.volto]` table, cargo passes volto's own
 /// units `-C strip=debuginfo` unless the table repeats the setting, and the
 /// binary is linked as one of those units, so it keeps its symbol table. No
-/// test run links a release binary; cross.yml's strip step is the only other
-/// thing that notices, and only on a pull request that touches `Cargo.toml`.
+/// test run links a release binary; the strip check of the release build
+/// ([`the_release_build_checks_that_the_binary_is_stripped`]) is the only other
+/// thing that notices, and only on a pull request that runs cross.yml.
 #[test]
 fn the_package_table_repeats_the_strip_setting() {
     let manifest = read_text(&repo_root().join("Cargo.toml"));
