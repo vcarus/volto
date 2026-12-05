@@ -25,7 +25,8 @@
 //! 4. **A procedure written twice is written once.** The manual installation
 //!    appears in `docs/deployment.md`'s `## systemd` section and again in
 //!    `script/masque.service`'s header comment, and the two command sequences
-//!    have to be the same one.
+//!    have to be the same one. A value the pages state for a directive of that
+//!    unit, such as `WatchdogSec=60`, is the value the unit sets.
 //! 5. **A default written twice is written once.** The `# Default: X` line the
 //!    example writes above each optional key and the Default column of the
 //!    page's reference table are the same value, and so are that line and the
@@ -1281,6 +1282,131 @@ fn the_manual_installation_is_written_the_same_way_in_both_places() {
             source.display()
         );
     }
+}
+
+/// What the pages quote from the shipped unit, at the very least.
+const UNIT_QUOTE_FLOOR: usize = 10;
+
+/// The directives `script/masque.service` sets, by name: every `Name=value`
+/// line at column zero. A name set more than once keeps every value.
+fn unit_directives() -> BTreeMap<String, Vec<String>> {
+    let text = read_text(&repo_root().join("script/masque.service"));
+    let mut directives: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let directive = name.starts_with(|c: char| c.is_ascii_uppercase())
+            && name.chars().all(|c| c.is_ascii_alphanumeric());
+        if directive {
+            directives
+                .entry(name.to_owned())
+                .or_default()
+                .push(value.trim().to_owned());
+        }
+    }
+    directives
+}
+
+/// The text of each backticked span on `line`.
+fn backticked(line: &str) -> Vec<&str> {
+    line.split('`').skip(1).step_by(2).collect()
+}
+
+/// Every value a page states for a directive of the shipped unit is the value
+/// the unit sets.
+///
+/// Two forms are read, in the prose of `README.md` and of [`DOC_PAGES`]:
+///
+/// - a backticked `` `Name=value` ``, such as `` `WatchdogSec=60` ``, whose
+///   name the unit sets and whose value is not empty;
+/// - a sentence that says "unit uses" a value and names one directive of the
+///   unit in backticks, as `docs/deployment.md` does for `TimeoutStopSec`.
+///
+/// Fenced blocks are not read: the drop-ins there set other values on
+/// purpose. A number that restates one of these values elsewhere in the
+/// prose, such as "every half of that, 30 s", is not read either.
+#[test]
+fn every_unit_directive_the_pages_quote_is_the_value_the_unit_sets() {
+    let directives = unit_directives();
+    assert!(
+        directives.contains_key("WatchdogSec") && directives.len() >= 20,
+        "only {} directives were read out of script/masque.service; the reader \
+         is broken, not the unit",
+        directives.len()
+    );
+
+    let mut pages = vec![repo_root().join("README.md")];
+    pages.extend(DOC_PAGES.iter().map(|page| doc_path(page)));
+
+    let mut read = 0;
+    let mut wrong = Vec::new();
+    for page in &pages {
+        let text = read_text(page);
+        let name = page.file_name().expect("a page").to_string_lossy();
+        for (number, line) in prose_lines(&text) {
+            for span in backticked(line) {
+                let Some((directive, value)) = span.split_once('=') else {
+                    continue;
+                };
+                let Some(set) = directives.get(directive) else {
+                    continue;
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                read += 1;
+                if !set.iter().any(|known| known == value) {
+                    wrong.push(format!(
+                        "{name}:{number}: `{span}`, and the unit sets {directive}={}",
+                        set.join(", ")
+                    ));
+                }
+            }
+
+            for sentence in line.split(". ") {
+                let Some((_, after)) = sentence.split_once("unit uses ") else {
+                    continue;
+                };
+                let value: String = after
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, ',' | '.' | ';' | ':'))
+                    .collect();
+                let named: Vec<&str> = backticked(sentence)
+                    .into_iter()
+                    .filter(|span| directives.contains_key(*span))
+                    .collect();
+                let [directive] = named.as_slice() else {
+                    wrong.push(format!(
+                        "{name}:{number}: a sentence says the unit uses {value:?} and names \
+                         {named:?}, so the reader cannot tell which directive it means"
+                    ));
+                    continue;
+                };
+                read += 1;
+                if !directives[*directive].iter().any(|known| *known == value) {
+                    wrong.push(format!(
+                        "{name}:{number}: says the unit uses {value} for {directive}, and \
+                         the unit sets {directive}={}",
+                        directives[*directive].join(", ")
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        read >= UNIT_QUOTE_FLOOR,
+        "only {read} values of the shipped unit were read out of the pages; the \
+         reader is broken, not the pages"
+    );
+    assert!(
+        wrong.is_empty(),
+        "a page states a value of script/masque.service that the unit does not \
+         set. The unit is what lands on the host, so the page or the unit is \
+         wrong:\n  {}",
+        wrong.join("\n  ")
+    );
 }
 
 // ---------------------------------------------------------------------------
