@@ -65,6 +65,8 @@
 //! for good, a later climb from below half of the old rate also uses the
 //! startup gain, until the same two rules end it.
 
+use super::base_loss::share_ppm;
+
 /// How much the estimate has to rise, in percent of its value when it last
 /// rose, to count as growth: BBR's full-bandwidth test.
 const GROWTH_PERCENT: u128 = 125;
@@ -190,8 +192,7 @@ impl Startup {
     /// The share of its bytes the startup has lost so far, in parts per
     /// million: lost over acknowledged plus lost.
     pub(super) fn lost_ppm(&self) -> u64 {
-        let bytes = u128::from(self.total.0.saturating_add(self.total.1));
-        u64::try_from(u128::from(self.total.1) * 1_000_000 / bytes.max(1)).unwrap_or(u64::MAX)
+        share_ppm(self.total.0, self.total.1, 1).unwrap_or(0)
     }
 
     /// Brings the startup back once [`RISES_TO_RESTART`] samples in a row,

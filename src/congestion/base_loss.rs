@@ -175,7 +175,7 @@ pub(super) const EARLY_PROBE_PPM: u64 = 50_000;
 
 /// The loss share of `lost` bytes among `acked + lost`, in parts per million;
 /// `None` when the two are fewer than `least` bytes.
-fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
+pub(super) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
     let bytes = acked.saturating_add(lost);
     if bytes == 0 || bytes < least {
         return None;

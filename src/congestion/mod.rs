@@ -452,10 +452,13 @@ impl Bbr {
         let was_ended = self.startup.ended;
         let flight = std::mem::take(&mut self.flight);
         let (cap, window) = self.before_probe.take().unwrap_or((self.cap, self.window));
+        // Nothing below changes the estimate or the base loss.
+        let estimate = self.rate.max().unwrap_or(0);
+        let base_ppm = self.base.ppm();
         // 1.5 times the base loss: any lost byte while it is zero.
-        let exit_above = self.base.ppm() * 3 / 2;
+        let exit_above = base_ppm * 3 / 2;
         let (acked, lost) = self.startup.on_interval(
-            self.rate.max().unwrap_or(0),
+            estimate,
             sample.app_limited,
             exit_above,
             self.exit_packets() * self.mtu,
@@ -477,7 +480,7 @@ impl Bbr {
                 window,
                 flight: (acked, flight),
                 min_rtt: self.min_rtt.map_or(Duration::ZERO, |(min, _)| min),
-                base_loss_ppm: self.base.ppm(),
+                base_loss_ppm: base_ppm,
                 gain_permille: self.gain.permille,
             });
         }
@@ -491,7 +494,6 @@ impl Bbr {
         }
         if self.startup.ended {
             self.slow_start = None;
-            let estimate = self.rate.max().unwrap_or(0);
             let packets = WINDOW_PACKETS * self.mtu;
             let probing = self.probe.is_some();
             self.gain.on_interval(
@@ -500,7 +502,7 @@ impl Bbr {
                 sample.app_limited,
                 estimate,
                 packets,
-                self.base.ppm(),
+                base_ppm,
             );
         } else {
             self.gain = Gain::default();
