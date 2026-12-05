@@ -47,6 +47,10 @@ EXCHANGE_TIMEOUT = 10.0
 # A port volto's default policy refuses (SMTP), used to drive a refusal.
 DENIED_PORT = 25
 
+# How long a check that nothing more arrives waits first. Loopback delivers in
+# well under a millisecond.
+SURPLUS_WAIT = 0.3
+
 
 def env_addr():
     addr = os.environ.get("VOLTO_ADDR")
@@ -473,10 +477,41 @@ async def udp_sessions_do_not_cross_talk(client, streams, tags):
                 "session means datagrams are misrouted)"
             )
 
+    # The replies above must be the only ones. A reply delivered twice, or to
+    # every session, in the last round has no later round to show it, and a
+    # datagram the server sent on a Quarter Stream ID with no session lands in
+    # a queue nobody reads. So after a wait that bounds loopback delivery,
+    # every queue is taken: a session's must be empty, and no other may hold a
+    # datagram.
+    await asyncio.sleep(SURPLUS_WAIT)
+    for stream_id, queued in client._events.items():
+        events = []
+        while not queued.empty():
+            events.append(queued.get_nowait())
+        if stream_id in streams:
+            assert not events, (
+                f"session {stream_id}: a datagram beyond its own replies "
+                f"arrived: {events!r}"
+            )
+        else:
+            strays = [e for e in events if isinstance(e, DatagramReceived)]
+            assert not strays, (
+                f"stream {stream_id} holds no session and received datagrams: "
+                f"{strays!r}"
+            )
+
 
 async def test_udp_sessions_do_not_cross_talk():
-    """Three sessions on one connection: the Quarter-Stream-ID baseline."""
-    tags = [0xB1, 0xB2, 0xB3]
+    """Twenty sessions on one connection: the Quarter-Stream-ID baseline.
+
+    Twenty, as the Rust baseline in tests/it_udp.rs has. Before a request on a
+    connection passes the credentials check, the server allows it 16
+    concurrent request streams (docs/architecture.md), and the first request
+    that passes raises that limit. So the last four sessions exist only if the
+    raise reached this client, and the routing holds twenty sessions at once
+    rather than three.
+    """
+    tags = list(range(0xB1, 0xB1 + 20))
     transports = []
     try:
         async with proxy_connection() as client:
