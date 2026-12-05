@@ -13,6 +13,9 @@
 //!
 //! For CONNECT-UDP the Context ID is 0, meaning "the payload is a raw UDP
 //! datagram" (RFC 9298 §4).
+//!
+//! `Count` is the tally of UDP payloads in one direction that the close lines
+//! of the server's UDP session and of the client's UDP association report.
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -174,10 +177,51 @@ pub fn decode(mut datagram: Bytes) -> Result<Datagram, DecodeError> {
     })
 }
 
+/// UDP payloads and their bytes, carried in one direction: what a close line
+/// reports for a direction of the server's UDP session and of the client's
+/// UDP association.
+///
+/// Saturating, so a count that could ever reach the top stays there rather
+/// than wrapping to a small number or panicking in a debug build.
+#[derive(Debug, Default)]
+pub(crate) struct Count {
+    /// Payloads counted.
+    pub(crate) datagrams: u64,
+    /// Their bytes, without any header.
+    pub(crate) bytes: u64,
+}
+
+impl Count {
+    /// Counts one payload of `len` bytes.
+    pub(crate) fn add(&mut self, len: usize) {
+        self.datagrams = self.datagrams.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::varint::VARINT_MAX;
+
+    /// A count adds one payload and its length per call, and stops at the
+    /// top instead of wrapping.
+    #[test]
+    fn a_count_adds_payloads_and_saturates() {
+        let mut count = Count::default();
+        count.add(0);
+        count.add(1200);
+        assert_eq!((count.datagrams, count.bytes), (2, 1200));
+
+        let mut full = Count {
+            datagrams: u64::MAX,
+            bytes: u64::MAX - 1,
+        };
+        full.add(5);
+        assert_eq!((full.datagrams, full.bytes), (u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn quarter_stream_id_is_the_stream_id_over_four() {

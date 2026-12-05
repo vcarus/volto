@@ -17,7 +17,7 @@ use tracing::{debug, warn};
 use super::block::PacketBlock;
 use super::path::DatagramPath;
 use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
-use crate::datagram::{self, MAX_UDP_PAYLOAD};
+use crate::datagram::{self, Count, MAX_UDP_PAYLOAD};
 use crate::h3api::{self, DatagramReceiver, Reader, Stream, Writer};
 use crate::tunnel::{Context, ended};
 
@@ -45,23 +45,6 @@ pub(super) struct Record {
     /// How the session ended, once [`Session::run`] has decided. `None` at the
     /// drop means the task was ended from outside.
     pub(super) ended: Option<Ended>,
-}
-
-/// Packets and their payload bytes, one direction of a [`Record`].
-#[derive(Default)]
-struct Count {
-    packets: u64,
-    bytes: u64,
-}
-
-impl Count {
-    /// Counts one packet of `len` payload bytes.
-    fn add(&mut self, len: usize) {
-        self.packets = self.packets.saturating_add(1);
-        self.bytes = self
-            .bytes
-            .saturating_add(u64::try_from(len).unwrap_or(u64::MAX));
-    }
 }
 
 /// How a UDP session ended, as the close line's `ended` names it.
@@ -108,9 +91,9 @@ impl Drop for Record {
             remote = %self.remote,
             stream_id = self.stream_id,
             quarter_stream_id = self.quarter_stream_id,
-            to_target_packets = self.to_target.packets,
+            to_target_packets = self.to_target.datagrams,
             to_target_bytes = self.to_target.bytes,
-            to_client_packets = self.to_client.packets,
+            to_client_packets = self.to_client.datagrams,
             to_client_bytes = self.to_client.bytes,
             life_ms = self.started.elapsed().as_millis(),
             ended = %self.ended.unwrap_or(Ended::Cut).token(),

@@ -253,7 +253,7 @@ async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
             .expect("the session ends at its idle timeout");
     }
     assert_eq!(session.record.ended, Some(Ended::IdleTimeout));
-    assert_eq!(session.record.to_client.packets, 1);
+    assert_eq!(session.record.to_client.datagrams, 1);
     let _recv = reader.await.expect("the client's reader");
     drop((send, client));
 }

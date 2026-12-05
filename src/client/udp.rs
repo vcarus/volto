@@ -38,7 +38,7 @@ use tracing::debug;
 
 use super::link::Link;
 use super::socks5::{self, Address, Unusable};
-use crate::datagram::MAX_UDP_PAYLOAD;
+use crate::datagram::{Count, MAX_UDP_PAYLOAD};
 pub(super) use flow::request_fields;
 use flow::{Outcome, Reply};
 use table::{Delivery, Table};
@@ -148,20 +148,6 @@ struct Record {
     dropped: Dropped,
 }
 
-/// Datagrams and their payload bytes, one direction of a [`Record`].
-#[derive(Default)]
-struct Count {
-    datagrams: u64,
-    bytes: u64,
-}
-
-impl Count {
-    fn add(&mut self, payload: &[u8]) {
-        self.datagrams += 1;
-        self.bytes += u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    }
-}
-
 /// Datagrams dropped, by reason.
 #[derive(Default)]
 struct Dropped {
@@ -263,7 +249,7 @@ impl Association {
                 }
             }
         }
-        self.record.sent.add(payload);
+        self.record.sent.add(payload.len());
     }
 
     /// Opens a flow to `target` with `first` in its queue, and says whether
@@ -307,7 +293,7 @@ impl Association {
         socks5::put_udp_header(&mut self.reply, &reply.target);
         self.reply.extend_from_slice(&reply.payload);
         match self.socket.send_to(&self.reply, client).await {
-            Ok(_) => self.record.received.add(&reply.payload),
+            Ok(_) => self.record.received.add(reply.payload.len()),
             Err(_) => self.record.dropped.unsent += 1,
         }
     }
