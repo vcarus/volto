@@ -112,7 +112,7 @@ fn is_the_proxys_own(address: std::net::SocketAddr) -> bool {
 /// Pure, so both forms and the scope are tested without a transition or
 /// link-local address on the test host.
 fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6};
+    use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
     let written = match (policy::canonical(address.ip()), address) {
         (IpAddr::V6(v6), SocketAddr::V6(original)) => SocketAddr::V6(SocketAddrV6::new(
@@ -126,12 +126,10 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 
     let carried = match policy::routed_form(address.ip()) {
         IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(v6)
-            if v6.octets()[..12] == [0; 12] && !v6.is_unspecified() && !v6.is_loopback() =>
-        {
-            let [.., a, b, c, d] = v6.octets();
-            Some(Ipv4Addr::new(a, b, c, d))
-        }
+        // `compatible_ipv4` returns `::` and `::1` as 0.0.0.0 and 0.0.0.1,
+        // which are not what those two addresses mean, so neither carries an
+        // IPv4 form here.
+        IpAddr::V6(v6) if !v6.is_unspecified() && !v6.is_loopback() => policy::compatible_ipv4(v6),
         IpAddr::V6(_) => None,
     };
 
@@ -509,6 +507,10 @@ mod tests {
 
         let probes = own_address_probes("[64:ff9b::7f00:1]:22".parse().unwrap());
         assert_eq!(probes, vec!["[64:ff9b::7f00:1]:0".parse().unwrap()]);
+
+        // `::` is IPv4-compatible in form, and it is probed as written only.
+        let probes = own_address_probes("[::]:22".parse().unwrap());
+        assert_eq!(probes, vec!["[::]:0".parse().unwrap()]);
     }
 
     /// The same rule against this host's real address, where one can be found.
