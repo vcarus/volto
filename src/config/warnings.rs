@@ -210,16 +210,15 @@ impl Config {
                  loss anywhere else",
                 self.limits.initial_mtu
             ));
-        }
 
-        if let (false, Some(upper_bound)) = (self.limits.mtu_discovery, self.limits.mtu_upper_bound)
-        {
-            warnings.push(format!(
-                "limits.mtu_upper_bound = {} has no effect while limits.mtu_discovery \
-                 is off: the value is a ceiling for the upward search, and there is no \
-                 search to bound",
-                upper_bound
-            ));
+            if let Some(upper_bound) = self.limits.mtu_upper_bound {
+                warnings.push(format!(
+                    "limits.mtu_upper_bound = {} has no effect while limits.mtu_discovery \
+                     is off: the value is a ceiling for the upward search, and there is no \
+                     search to bound",
+                    upper_bound
+                ));
+            }
         }
     }
 
