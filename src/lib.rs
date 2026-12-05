@@ -15,13 +15,13 @@
 //! * [`tls`]: certificate/key loading and the server's TLS, volto's own quinn
 //!   provider on AWS-LC's libssl with optional ECH.
 //! * [`gate`]: the SNI gate: which handshakes reach quinn at all.
-//! * [`names`]: the host-name list both SNI gates accept, and the host-name
-//!   rule.
+//! * `names`: the host-name list both SNI gates accept, and the host-name
+//!   rule (a private module).
 //! * [`hello`]: the ClientHello parser the gate, the TLS provider and the
 //!   tests share.
 //! * [`quic`]: the QUIC endpoint, transport parameters and the accept loop.
 //! * [`quicapi`]: the facade over quinn, and the only file that names it.
-//! * [`congestion`]: the default `bbr` controller, volto's own.
+//! * `congestion`: the default `bbr` controller, volto's own (a private module).
 //! * [`shutdown`]: the graceful-shutdown signal shared by endpoint and connections.
 //! * [`subscriber`]: the log subscriber both binaries install.
 //! * [`systemd`]: the service manager's notification protocol: readiness and
@@ -31,7 +31,7 @@
 //!   stream each one names.
 //! * [`h3api`]: the facade over that layer, and the only HTTP/3 vocabulary
 //!   the rest of the crate uses.
-//! * [`conn`]: per-connection driving and request dispatch.
+//! * `conn`: per-connection driving and request dispatch (a private module).
 //! * [`capsule`]: the Capsule Protocol (RFC 9297 §3) incremental decoder.
 //! * [`datagram`]: HTTP Datagram payload coding (RFC 9297).
 //! * [`varint`]: QUIC varints, and the type-and-length header of frames and
@@ -79,15 +79,15 @@ mod base64;
 pub mod capsule;
 pub mod client;
 pub mod config;
-pub mod congestion;
-pub mod conn;
+mod congestion;
+mod conn;
 pub mod datagram;
 pub mod gate;
 pub mod h3;
 pub mod h3api;
 pub mod hello;
 pub mod logfmt;
-pub mod names;
+mod names;
 pub mod net;
 pub mod policy;
 pub mod quic;

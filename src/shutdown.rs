@@ -13,7 +13,7 @@
 //!
 //! This module is mostly the signal: a one-way latch that many tasks can wait on
 //! and that never un-fires, so a task arriving late still observes it. Steps 1, 3
-//! and 4 live in [`crate::quic`]; step 2 lives in [`crate::conn`]; step 5 is
+//! and 4 live in [`crate::quic`]; step 2 lives in `crate::conn`; step 5 is
 //! [`stop_runtime`] here, called by the binary once the runtime's own work is
 //! done.
 
@@ -91,12 +91,12 @@ pub struct Trigger {
 
 /// Observes the shutdown signal.
 #[derive(Clone)]
-pub struct Shutdown {
+pub(crate) struct Shutdown {
     receiver: watch::Receiver<bool>,
 }
 
 /// Creates a fresh signal, unfired.
-pub fn channel() -> (Trigger, Shutdown) {
+pub(crate) fn channel() -> (Trigger, Shutdown) {
     let (sender, receiver) = watch::channel(false);
     (Trigger { sender }, Shutdown { receiver })
 }
@@ -112,7 +112,7 @@ impl Trigger {
 
 impl Shutdown {
     /// Whether shutdown has already begun.
-    pub fn is_fired(&self) -> bool {
+    pub(crate) fn is_fired(&self) -> bool {
         *self.receiver.borrow()
     }
 
@@ -121,7 +121,7 @@ impl Shutdown {
     /// Cancel-safe, so it can be a `select!` branch that loses the race any
     /// number of times: the latch is sticky, unlike a oneshot that a lost race
     /// would consume.
-    pub async fn fired(&mut self) {
+    pub(crate) async fn fired(&mut self) {
         // `wait_for` checks the current value first, seen or not, and fails only
         // when every trigger is gone and the last value was `false`: the signal
         // can then never fire, so this waits forever rather than reporting a

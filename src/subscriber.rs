@@ -23,11 +23,11 @@ use tracing_subscriber::registry::LookupSpan;
 /// `RUST_LOG` wins over `log.level`, here and for the life of the process, so
 /// a unit can fix the filter without touching the config file. A `RUST_LOG`
 /// value that does not parse, or that parses and is
-/// [`FilterRefusal::NotALevel`], is not silently treated as absent: the
+/// `FilterRefusal::NotALevel`, is not silently treated as absent: the
 /// subscriber is installed on `log.level` and the reason is reported
 /// immediately after, so the operator can see that the variable did not do what
 /// they meant. A value that would turn this server's own lines off
-/// ([`FilterRefusal::Silences`]) is an error, returned before any subscriber
+/// (`FilterRefusal::Silences`) is an error, returned before any subscriber
 /// exists, so startup fails the way a refused configuration does.
 ///
 /// Under systemd each line additionally carries a syslog priority prefix; see
@@ -218,7 +218,7 @@ pub struct ChosenFilter {
 /// `log.level`, with what chose it and the reason to report when a set
 /// `RUST_LOG` was ignored.
 ///
-/// Either text is installed as [`crate::config::normalise_filter`] returns it,
+/// Either text is installed as `crate::config::normalise_filter` returns it,
 /// which is the text the shared rule judged. Split from [`init_tracing`] so a
 /// test can ask the filter what it enables without installing it.
 pub fn chosen_filter(rust_log: Option<&OsStr>, level: &str) -> Result<ChosenFilter> {

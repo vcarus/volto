@@ -32,13 +32,13 @@ use crate::tunnel::{self, Context, ProxyError, Route, udp};
 /// Created by [`crate::quic`] and not inside the connection, so that they are
 /// still there to read once the connection is over.
 #[derive(Debug, Clone, Default)]
-pub struct Counts {
+pub(crate) struct Counts {
     /// Requests granted a tunnel slot ([`Context::tunnels`]).
-    pub tunnels: Arc<AtomicU64>,
+    pub(crate) tunnels: Arc<AtomicU64>,
     /// Tunnel setups that failed at the lookup or at the target.
-    pub failed_setups: Arc<tunnel::FailedSetups>,
+    pub(crate) failed_setups: Arc<tunnel::FailedSetups>,
     /// Inbound HTTP Datagrams the connection's router dropped.
-    pub dropped_datagrams: Arc<AtomicU64>,
+    pub(crate) dropped_datagrams: Arc<AtomicU64>,
 }
 
 /// Drives one QUIC connection until the peer stops sending requests.
@@ -119,7 +119,7 @@ pub struct Counts {
 /// full. Of `counts`, the tunnel counter and the failed setups go to every
 /// request through the context, and `dropped_datagrams` is handed on to the
 /// HTTP/3 connection, whose datagram router is the thing that drops.
-pub async fn handle(
+pub(crate) async fn handle(
     quic: quicapi::Connection,
     generation: Arc<tunnel::Generation>,
     mut shutdown: Shutdown,
