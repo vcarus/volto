@@ -128,29 +128,35 @@ func TestECHWithTheServersListIsAcceptedUnderRequireECH(t *testing.T) {
 // the server's own list has to complete a handshake with ECH accepted.
 func TestECHWithoutTheServersKeyGetsNoReply(t *testing.T) {
 	addr, list, other := echEnv(t)
-	for _, tc := range []struct {
-		name string
-		list []byte
-	}{
-		{"a list for another key", other},
-		{"no list", nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
+	// The two cases wait out the silence at the same time: they dial the same
+	// server and share nothing. The group returns once both have ended, so the
+	// check below runs after them.
+	t.Run("no reply", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			list []byte
+		}{
+			{"a list for another key", other},
+			{"no list", nil},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
 
-			conn, err := dialECH(t, ctx, addr, tc.list, silence)
-			if err == nil {
-				_ = conn.CloseWithError(0, "")
-				t.Fatalf("a handshake completed with %s", tc.name)
-			}
-			var idle *quic.IdleTimeoutError
-			var handshake *quic.HandshakeTimeoutError
-			if !errors.As(err, &idle) && !errors.As(err, &handshake) {
-				t.Fatalf("with %s the handshake must time out with no answer, got: %v", tc.name, err)
-			}
-		})
-	}
+				conn, err := dialECH(t, ctx, addr, tc.list, silence)
+				if err == nil {
+					_ = conn.CloseWithError(0, "")
+					t.Fatalf("a handshake completed with %s", tc.name)
+				}
+				var idle *quic.IdleTimeoutError
+				var handshake *quic.HandshakeTimeoutError
+				if !errors.As(err, &idle) && !errors.As(err, &handshake) {
+					t.Fatalf("with %s the handshake must time out with no answer, got: %v", tc.name, err)
+				}
+			})
+		}
+	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
