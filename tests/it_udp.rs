@@ -1075,7 +1075,7 @@ async fn bytes_that_finish_no_capsule_do_not_postpone_the_session_timeout() {
 /// skipped bytes is one pass of the session loop however many bytes it carries,
 /// so this flood asks the deadline one question per chunk. The datagram half
 /// asks it one per *payload*, and that is where the poll order really did win.
-/// The `before_deadline` unit tests in `src/tunnel/udp/tests.rs` pin that on a paused
+/// The `before_deadline` unit tests in `src/tunnel/udp/session/tests.rs` pin that on a paused
 /// clock, and `it_udp_idle` drives the same flood end to end, with the RFC 9298
 /// §7 budget dropping every payload after the first.
 #[tokio::test(flavor = "multi_thread")]

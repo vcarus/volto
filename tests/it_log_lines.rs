@@ -463,7 +463,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "uemzs420",
-        file: "tunnel/udp.rs",
+        file: "tunnel/udp/setup.rs",
         message: "udp session established",
         bound: Bound::PerTunnel,
         reason: "D97's exemption, and the cheapest tunnel there is, so this is the \
@@ -472,7 +472,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "wh1im9zt",
-        file: "tunnel/udp.rs",
+        file: "tunnel/udp/session.rs",
         message: "client sent an oversized UDP payload, aborting the session",
         bound: Bound::UnsampledOnPurpose,
         reason: "D97's exemption: a payload over `MAX_UDP_PAYLOAD` costs the peer \
@@ -491,7 +491,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "xc3zqhh7",
-        file: "tunnel/udp.rs",
+        file: "tunnel/udp/session.rs",
         message: "the connection's unanswered packet budget is spent, closing this session; \
                   further closures on this connection are logged at debug level until the count \
                   doubles",

@@ -89,7 +89,7 @@ async fn a_socket_the_os_reported_broken_is_not_logged_as_a_dropped_packet() {
     // The needle is a negative, so a reworded line would satisfy it for ever;
     // the first assertion holds it to a line the server still writes.
     assert!(
-        include_str!("../src/tunnel/udp.rs").contains(DROPPED),
+        include_str!("../src/tunnel/udp/session.rs").contains(DROPPED),
         "the needle must name a line the server still writes"
     );
     let dropped = buffer.lines_since(mark, &[DROPPED]);

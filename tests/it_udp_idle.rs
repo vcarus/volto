@@ -10,7 +10,7 @@
 //! allows.
 //!
 //! The verdict on D92 belongs to the `before_deadline` unit tests in
-//! `src/tunnel/udp/tests.rs`, which flood a paused clock. This binary cannot catch
+//! `src/tunnel/udp/session/tests.rs`, which flood a paused clock. This binary cannot catch
 //! that regression, because the close comes once the flood stops. What it
 //! checks is the end-to-end shape: the session closes on its own, the flood ran
 //! while the deadline did, and the budget forwarded one packet and no more.
