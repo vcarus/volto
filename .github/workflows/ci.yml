@@ -49,6 +49,9 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --check
+      # `cargo fmt` at the root formats the root package alone. `fuzz/` is a
+      # workspace of its own, so it is checked by its own manifest.
+      - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
 
       # shellcheck reads every line of the tracked scripts, including the lines
       # no test runs. It sits in this job because this job compiles nothing, and
