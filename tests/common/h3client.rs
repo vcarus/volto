@@ -861,17 +861,7 @@ pub fn ends_cleanly<'a>(
 ) -> impl Future<Output = ()> + 'a {
     let caller = Location::caller();
     async move {
-        let drained = async {
-            loop {
-                match stream.recv_data().await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => return Ok(()),
-                    Err(error) => return Err(error),
-                }
-            }
-        };
-
-        let ended = tokio::time::timeout(super::TIMEOUT, drained)
+        let ended = tokio::time::timeout(super::TIMEOUT, read_past_data(stream))
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -885,6 +875,16 @@ pub fn ends_cleanly<'a>(
             "{what}, awaited at {caller}, should end cleanly, got {ended:?}"
         );
     }
+}
+
+/// Reads `stream` until it ends, passing over every chunk of data: `Ok` for a
+/// clean end of stream, the error for any other end.
+///
+/// The read behind [`ends_cleanly`] and [`ends_with_reset`], which judge the
+/// two kinds of end.
+async fn read_past_data(stream: &mut ClientStream) -> Result<(), StreamError> {
+    while stream.recv_data().await?.is_some() {}
+    Ok(())
 }
 
 /// Asserts that the very first read on `stream` is the end of it.
@@ -1530,20 +1530,7 @@ pub fn ends_with_reset<'a>(
 ) -> impl Future<Output = ()> + 'a {
     let caller = Location::caller();
     async move {
-        let drained = async {
-            loop {
-                match stream.recv_data().await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => panic!(
-                        "{what}, awaited at {caller}, ended cleanly: a truncated response is \
-                         indistinguishable from a complete one"
-                    ),
-                    Err(error) => return error,
-                }
-            }
-        };
-
-        let error = tokio::time::timeout(super::TIMEOUT, drained)
+        let ended = tokio::time::timeout(super::TIMEOUT, read_past_data(stream))
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -1551,6 +1538,12 @@ pub fn ends_with_reset<'a>(
                     super::TIMEOUT
                 )
             });
+        let Err(error) = ended else {
+            panic!(
+                "{what}, awaited at {caller}, ended cleanly: a truncated response is \
+                 indistinguishable from a complete one"
+            );
+        };
 
         assert_eq!(
             volto::h3api::peer_reset_code(&error),
