@@ -13,7 +13,8 @@
 //!
 //! Every function takes a borrowed slice and answers with an `Option` or an
 //! enum, and every read is bounds-checked: all of these bytes are chosen by a
-//! peer that has not authenticated. Nothing here allocates.
+//! peer that has not authenticated. Nothing here allocates, except the
+//! test helper `extensions`, which builds its list in a `Vec`.
 
 #![forbid(unsafe_code)]
 
