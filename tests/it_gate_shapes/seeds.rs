@@ -244,15 +244,14 @@ fn run_hold_input(
 /// the reader and the keys the target uses; the assertion is the outcome of
 /// its last record. Bit 2 of the policy byte puts the previous key beside the
 /// current one, and the `previous-` seeds carry ECH under it, with and without
-/// that bit. The `sealed-` seeds carry the
-/// same flights as frames for the target to seal, which is how the fuzzer
-/// edits what the hold reads rather than ciphertext. The `unlike-` and
-/// `sealed-unlike-` seeds carry flights that break one rule of the hold's
-/// `read_alike` each, as raw and as sealed records. The `coalesced-` seeds carry, behind a first Initial,
-/// a long header that neither the gate nor quinn reads. Every seed also runs
-/// through the target's own body, so
-/// its oracles hold for each. It runs with every `cargo test`, as the gate
-/// corpus does.
+/// that bit. The `sealed-` seeds carry the same flights as frames for the
+/// target to seal, which is how the fuzzer edits what the hold reads rather
+/// than ciphertext. The `unlike-` and `sealed-unlike-` seeds carry flights
+/// that break one rule of the hold's `read_alike` each, as raw and as sealed
+/// records. The `coalesced-` seeds carry, behind a first Initial, a long
+/// header that neither the gate nor quinn reads. Every seed also runs through
+/// the target's own body, so its oracles hold for each. It runs with every
+/// `cargo test`, as the gate corpus does.
 #[test]
 fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let crypto = nameless_crypto();

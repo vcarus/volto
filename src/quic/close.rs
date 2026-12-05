@@ -92,8 +92,12 @@ pub(super) fn graded(error: h3api::ConnectionError) -> Result<CloseReason, h3api
 /// server's own doing. The accept fails with a local close that carries no
 /// recorded reason, which [`graded`] would report as an error, or the last
 /// tunnel ends in the same moment and the loop reports a completed drain
-/// before it sees the close. Both are the cut. A violation, a close by the peer or an idle
-/// timeout that ended the connection first keeps its own grading.
+/// before it sees the close. Both are the cut. A connection whose last tunnel
+/// ended by itself a moment before the grace ran out, and whose task reads the
+/// flag only after `drain` set it, reports the same completed drain and is
+/// graded as cut too: the two cannot be told apart without more state. A
+/// violation, a close by the peer or an idle timeout that ended the connection
+/// first keeps its own grading.
 pub(super) fn cut_by_the_grace(
     closed: Result<CloseReason, h3api::ConnectionError>,
 ) -> Result<CloseReason, h3api::ConnectionError> {
