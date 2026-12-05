@@ -1,3 +1,6 @@
+//! The client's endpoint and what carries its datagrams: a plain UDP socket,
+//! or Network.framework flows on macOS, each masked when the client masks.
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;

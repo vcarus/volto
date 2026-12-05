@@ -1,3 +1,6 @@
+//! Loopback connection pairs, for the tests of `quic` and of the modules
+//! that run over a QUIC connection.
+
 use std::sync::Arc;
 
 use crate::quicapi::{self, crypto::QuicServerConfig};

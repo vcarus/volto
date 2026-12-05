@@ -1,3 +1,6 @@
+//! The server's endpoint: binding it, the accept loop, each connection's
+//! handshake and task, and the drain at shutdown.
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};

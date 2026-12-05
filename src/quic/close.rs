@@ -1,3 +1,6 @@
+//! The line each connection writes when it ends: how its ending is graded,
+//! and the fields the line carries.
+
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 
