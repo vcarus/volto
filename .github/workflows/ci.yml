@@ -506,13 +506,16 @@ jobs:
           tests/interop/serve.sh check interop/server-shutdown.log
 
       # Runs even when an earlier step failed, including before the server was
-      # started, so neither file is assumed to exist. The log is the half of a
+      # started, so no file is assumed to exist. The log is the half of a
       # failure the Go client cannot see: it says which request was refused and
-      # why, where the client only knows a packet never came back.
+      # why, where the client only knows a packet never came back. The aioquic
+      # suite starts and stops the shutdown server itself, so it has no pid
+      # file and only its log is printed. The suite writes that log to
+      # server-shutdown.log beside the server's configuration.
       - name: Stop the server and show its log
         if: always()
         run: |
-          for name in server server-ech; do
+          for name in server server-ech server-shutdown; do
             if [ -f "interop/$name.pid" ]; then
               kill "$(cat "interop/$name.pid")" 2>/dev/null || true
             fi
