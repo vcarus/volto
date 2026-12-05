@@ -9,9 +9,9 @@
 
 #![no_main]
 
-use std::assert_matches;
 use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
+use std::assert_matches;
 use volto::capsule::{self, Capsule, CapsuleDecoder, MAX_DATAGRAM_CAPSULE_VALUE};
 use volto::varint::{VARINT_MAX, varint_len};
 

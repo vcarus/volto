@@ -22,7 +22,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use volto::tunnel::tcp::split_authority;
-use volto::tunnel::udp::{parse_target, WELL_KNOWN_PREFIX};
+use volto::tunnel::udp::{WELL_KNOWN_PREFIX, parse_target};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
