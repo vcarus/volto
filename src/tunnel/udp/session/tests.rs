@@ -121,6 +121,77 @@ async fn loopback_pair_with_client_window(
     )
 }
 
+/// The context of a session on `server` whose peer sent no
+/// SETTINGS_H3_DATAGRAM, so every packet goes out as a capsule.
+fn capsule_context(server: crate::quicapi::Connection) -> Context {
+    let config: crate::config::Config = toml::from_str(
+        r#"
+            [server]
+            listen = "127.0.0.1:0"
+            cert = "unused.pem"
+            key = "unused.pem"
+        "#,
+    )
+    .expect("the test configuration must parse");
+    Context::new(
+        std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
+        server,
+        crate::h3api::PeerSettings::for_tests(false),
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        std::sync::Arc::default(),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
+        crate::quic::AuthGate::closed(),
+    )
+}
+
+/// A DATAGRAM capsule with Context ID 0 and a payload one byte longer than a
+/// UDP datagram can carry ends the session as malformed, and resets the
+/// request stream with H3_DATAGRAM_ERROR in both directions (RFC 9298 §5).
+#[tokio::test]
+async fn an_oversized_capsule_payload_aborts_the_session() {
+    let (client, server) = loopback_pair_with_client_window(1 << 20).await;
+    let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
+    let capsule = crate::capsule::encode_datagram(
+        datagram::CONTEXT_ID_UDP_PAYLOAD,
+        &[0; MAX_UDP_PAYLOAD + 1],
+    );
+    let mut frame = Vec::new();
+    crate::varint::put_varint(&mut frame, 0);
+    crate::varint::put_varint(&mut frame, crate::varint::len_u64(capsule.len()));
+    frame.extend_from_slice(&capsule);
+    send.write_all(&frame)
+        .await
+        .expect("write the client's capsule");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
+    let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+    let inbound = stream.datagrams().expect("the stream's datagrams");
+    let ctx = capsule_context(server);
+    let (socket, _target) = block::socket_pair().await;
+    let mut session = Session::new(stream, socket, inbound, &ctx);
+
+    tokio::time::timeout(Duration::from_secs(10), session.run())
+        .await
+        .expect("the session ends at once");
+
+    assert_eq!(session.record.ended, Some(Ended::Malformed));
+    let code = crate::h3api::varint(h3api::Code::H3_DATAGRAM_ERROR);
+    let read = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(1 << 20))
+        .await
+        .expect("the reset arrives");
+    assert!(
+        matches!(read, Err(crate::quicapi::ReadToEndError::Read(crate::quicapi::ReadError::Reset(reset))) if reset == code),
+        "{read:?}"
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(10), send.stopped())
+        .await
+        .expect("the STOP_SENDING arrives");
+    assert!(
+        matches!(stopped, Ok(Some(stop)) if stop == code),
+        "{stopped:?}"
+    );
+}
+
 /// On the capsule path the idle timeout counts from the end of the write
 /// that carried the last packet to the client, not from the packet's
 /// arrival: the timeout covers the wait for work and not the work.
@@ -147,26 +218,7 @@ async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
     let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
     let inbound = stream.datagrams().expect("the stream's datagrams");
 
-    let config: crate::config::Config = toml::from_str(
-        r#"
-            [server]
-            listen = "127.0.0.1:0"
-            cert = "unused.pem"
-            key = "unused.pem"
-        "#,
-    )
-    .expect("the test configuration must parse");
-    let mut ctx = Context::new(
-        std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
-        server,
-        // No SETTINGS_H3_DATAGRAM, so every packet goes out as a capsule.
-        crate::h3api::PeerSettings::for_tests(false),
-        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
-        std::sync::Arc::default(),
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
-        crate::quic::AuthGate::closed(),
-    );
+    let mut ctx = capsule_context(server);
     ctx.stall_budget = BUDGET;
 
     let (socket, target) = block::socket_pair().await;

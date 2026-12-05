@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 
 use super::block::PacketBlock;
 use super::path::DatagramPath;
-use crate::capsule::{Capsule, CapsuleDecoder};
+use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::datagram::{self, MAX_UDP_PAYLOAD};
 use crate::h3api::{self, DatagramReceiver, Reader, Stream, Writer};
 use crate::tunnel::Context;
@@ -527,19 +527,26 @@ impl<'a> Session<'a> {
         self.deadline = tokio::time::Instant::now() + self.ctx.stall_budget;
     }
 
+    /// Ends the session on a context-0 payload of `length` bytes from the
+    /// client, more than a UDP datagram can carry. RFC 9298 §5 makes that an
+    /// abort of the stream, so the payload is not truncated.
+    fn oversized(&mut self, length: usize) -> Step {
+        warn!(
+            log_id = "wh1im9zt",
+            quarter_stream_id = self.quarter_stream_id,
+            length,
+            "client sent an oversized UDP payload, aborting the session"
+        );
+        self.record.ended = Some(Ended::Malformed);
+        self.abort(h3api::Code::H3_DATAGRAM_ERROR)
+    }
+
     /// Forwards a payload received from the client to the target.
     async fn forward_to_target(&mut self, payload: Bytes) -> Step {
-        // RFC 9298 §5: a context-0 payload larger than this cannot be a UDP
-        // datagram, so the stream is aborted rather than truncating it.
+        // The capsule reader applies this rule to a capsule; this is the
+        // same rule for a QUIC datagram.
         if payload.len() > MAX_UDP_PAYLOAD {
-            warn!(
-                log_id = "wh1im9zt",
-                quarter_stream_id = self.quarter_stream_id,
-                length = payload.len(),
-                "client sent an oversized UDP payload, aborting the session"
-            );
-            self.record.ended = Some(Ended::Malformed);
-            return self.abort(h3api::Code::H3_DATAGRAM_ERROR);
+            return self.oversized(payload.len());
         }
 
         // RFC 9298 §7. The packet is dropped rather than the session closed: a
@@ -695,26 +702,25 @@ impl<'a> Session<'a> {
                 self.decoder.push(data);
 
                 loop {
-                    match self.decoder.next_capsule() {
-                        Ok(Some(Capsule::Datagram {
-                            context_id,
-                            payload,
-                        })) => {
-                            if context_id != datagram::CONTEXT_ID_UDP_PAYLOAD {
-                                // RFC 9298 §5, as for datagrams: drop silently.
-                                debug!(
-                                    stream_id,
-                                    context_id, "dropping capsule with an unknown context id"
-                                );
-                                continue;
-                            }
+                    match self.decoder.next_udp_capsule() {
+                        Ok(Some(UdpCapsule::Payload(payload))) => {
                             match self.forward_to_target(payload).await {
                                 Step::Continue => {}
                                 over => return over,
                             }
                         }
+                        // RFC 9298 §5, as for datagrams: drop silently.
+                        Ok(Some(UdpCapsule::OtherContext(context_id))) => {
+                            debug!(
+                                stream_id,
+                                context_id, "dropping capsule with an unknown context id"
+                            );
+                        }
                         // More bytes needed.
                         Ok(None) => return Step::Continue,
+                        Err(capsule::Error::PayloadTooLarge { length }) => {
+                            return self.oversized(length);
+                        }
                         Err(error) => {
                             debug!(stream_id, %error, "malformed capsule");
                             self.record.ended = Some(Ended::Malformed);

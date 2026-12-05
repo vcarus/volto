@@ -14,10 +14,9 @@ use tokio::sync::mpsc;
 use tracing::debug;
 
 use super::FLOW_TIMEOUT;
-use crate::capsule::{self, Capsule, CapsuleDecoder};
+use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::client::link::Link;
 use crate::client::socks5::Address;
-use crate::datagram::CONTEXT_ID_UDP_PAYLOAD;
 use crate::h3api::{
     Code, ExtendedConnect, FieldValue, Fields, Reader, Status, StreamError, Writer,
 };
@@ -303,11 +302,13 @@ impl Flow {
     /// Reads the capsules in `chunk`, a read of the tunnel, and says whether
     /// the flow goes on.
     ///
-    /// The rules are the server's for the same stream (`tunnel::udp`): a
-    /// DATAGRAM capsule with Context ID 0 is a payload, one with another
-    /// Context ID is dropped, a capsule that cannot be decoded resets the
-    /// stream with the code [`capsule::Error::code`] gives, and a stream that
-    /// ends inside a capsule resets it with H3_MESSAGE_ERROR.
+    /// The rules are the server's for the same stream (`tunnel::udp`), from
+    /// the same reader, [`CapsuleDecoder::next_udp_capsule`]: a DATAGRAM
+    /// capsule with Context ID 0 is a payload, one with another Context ID is
+    /// dropped, a payload longer than a UDP datagram and a capsule that cannot
+    /// be decoded reset the stream with the code [`capsule::Error::code`]
+    /// gives, and a stream that ends inside a capsule resets it with
+    /// H3_MESSAGE_ERROR.
     async fn read_capsules(
         &mut self,
         reader: &mut Reader,
@@ -317,16 +318,13 @@ impl Flow {
             Ok(Some(data)) => {
                 self.decoder.push(data);
                 loop {
-                    match self.decoder.next_capsule() {
-                        Ok(Some(Capsule::Datagram {
-                            context_id: CONTEXT_ID_UDP_PAYLOAD,
-                            payload,
-                        })) => {
+                    match self.decoder.next_udp_capsule() {
+                        Ok(Some(UdpCapsule::Payload(payload))) => {
                             if !self.reply(payload).await {
                                 return false;
                             }
                         }
-                        Ok(Some(Capsule::Datagram { .. })) => {}
+                        Ok(Some(UdpCapsule::OtherContext(_))) => {}
                         Ok(None) => return true,
                         Err(error) => break error.code(),
                     }

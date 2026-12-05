@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::BytesMut;
 use common::bauta::{
     Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, obfuscation, start_bauta,
     start_bauta_at, start_bauta_on, start_bauta_with, tcp_connect, unmasked, with_obfuscation,
@@ -26,8 +27,8 @@ use common::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
-use volto::datagram;
-use volto::h3api::{Connection, Fields, Status};
+use volto::h3api::{Code, Connection, DATA_HEADER_ROOM, Fields, Status, peer_reset_code};
+use volto::{capsule, datagram};
 
 /// How long a test waits for a datagram that must not come.
 const SILENCE: Duration = Duration::from_millis(500);
@@ -837,4 +838,76 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
 
     drop(control);
     assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
+}
+
+/// A DATAGRAM capsule with Context ID 0 whose payload is longer than 65527
+/// bytes aborts the stream with H3_DATAGRAM_ERROR (RFC 9298 §5).
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in
+/// the test above, because volto never sends such a capsule. It answers the
+/// one request 200 and writes one capsule of 65528 bytes of payload on the
+/// request stream, then reads the stream until the client ends it.
+#[tokio::test]
+async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
+    let (endpoint, ca) = common::h3_server_endpoint();
+    let addr = endpoint.local_addr().expect("the server's address");
+    let server = tokio::spawn(async move {
+        let quic = endpoint
+            .accept()
+            .await
+            .expect("an incoming connection")
+            .await
+            .expect("the QUIC handshake");
+        let mut connection = Connection::handshake(
+            quic.clone(),
+            TIMEOUT,
+            volto::quic::SEND_WINDOW,
+            Arc::default(),
+        )
+        .await
+        .expect("the HTTP/3 handshake");
+        let (_request, mut stream) = connection
+            .accept()
+            .await
+            .expect("a request")
+            .resolve()
+            .await
+            .expect("the request's headers");
+        let _inbound = stream.datagrams().expect("the first claim");
+        stream
+            .respond_within(Status::OK, Fields::default())
+            .await
+            .expect("the 200");
+        let (mut writer, mut reader) = stream.split();
+        let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
+        block.extend_from_slice(&capsule::encode_datagram(0, &[0; 65528]));
+        writer
+            .send_data_in_place(block)
+            .await
+            .expect("write the capsule");
+        let ended = loop {
+            match tokio::time::timeout(TIMEOUT, reader.recv_data())
+                .await
+                .expect("the client must end the stream")
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the stream was finished, not reset"),
+                Err(error) => break error,
+            }
+        };
+        drop((writer, connection, quic, endpoint));
+        peer_reset_code(&ended)
+    });
+
+    let bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    // The server half connects to no target, so any address will do.
+    let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53));
+    send(&socket, relay, target, b"open").await;
+
+    assert_eq!(
+        server.await.expect("the server task"),
+        Some(Code::H3_DATAGRAM_ERROR.value())
+    );
 }

@@ -330,6 +330,42 @@ fn a_datagram_capsule_without_a_context_id_is_malformed() {
     assert_eq!(decoder.next_capsule(), Err(Error::MalformedDatagram));
 }
 
+/// The tunnel's reader gives a payload of Context ID 0 up to 65527 bytes, the
+/// id of a capsule of another Context ID, and refuses a payload of Context ID 0
+/// one byte longer with H3_DATAGRAM_ERROR (RFC 9298 §5). The longest payload
+/// of another Context ID is not held to that rule.
+#[test]
+fn the_udp_reader_applies_rfc_9298_section_5() {
+    let mut decoder = CapsuleDecoder::new();
+    decoder.push(encode_datagram(0, &[1; MAX_UDP_PAYLOAD]));
+    decoder.push(encode_datagram(2, &[2; MAX_UDP_PAYLOAD + 1]));
+    assert_eq!(
+        decoder.next_udp_capsule(),
+        Ok(Some(UdpCapsule::Payload(Bytes::from(vec![
+            1;
+            MAX_UDP_PAYLOAD
+        ]))))
+    );
+    assert_eq!(
+        decoder.next_udp_capsule(),
+        Ok(Some(UdpCapsule::OtherContext(2)))
+    );
+    assert_eq!(decoder.next_udp_capsule(), Ok(None));
+
+    decoder.push(encode_datagram(0, &[3; MAX_UDP_PAYLOAD + 1]));
+    let refused = decoder.next_udp_capsule();
+    assert_eq!(
+        refused,
+        Err(Error::PayloadTooLarge {
+            length: MAX_UDP_PAYLOAD + 1
+        })
+    );
+    assert_eq!(
+        refused.unwrap_err().code(),
+        crate::h3api::Code::H3_DATAGRAM_ERROR
+    );
+}
+
 #[test]
 fn an_empty_udp_payload_round_trips() {
     let mut decoder = CapsuleDecoder::new();
