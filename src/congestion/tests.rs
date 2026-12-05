@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use super::gain::SETTLE_INTERVALS;
 use super::gain::{lowered, settled};
 use super::rate::SAMPLES;
-use super::test_support::{SRTT, ms};
+use super::test_support::{SRTT, build, ms};
 use super::*;
 use crate::quicapi;
 
@@ -21,15 +21,6 @@ impl Bbr {
     fn cap(&self) -> Option<u64> {
         self.cap
     }
-}
-
-/// The controller the default factory builds at `mtu`.
-fn build(mtu: u16) -> Bbr {
-    *Arc::new(BbrConfig)
-        .build(Instant::now(), mtu)
-        .into_any()
-        .downcast::<Bbr>()
-        .expect("the factory builds a Bbr")
 }
 
 /// A controller as the default factory builds it, still in its startup.
@@ -774,10 +765,7 @@ fn a_first_startup_ends_as_it_did_before_the_base_loss() {
     for before in [false, true] {
         let mut c = starting();
         if before {
-            // The controller as it was before it read the base loss.
-            c.base.bound = 0;
-            c.base.early = u64::MAX;
-            c.exit_packets = 0;
+            c.before_base_loss();
         }
         let mut t = Instant::now();
         end_acks(&mut c, t, false);

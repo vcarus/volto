@@ -17,13 +17,13 @@
 //! a seeded xorshift generator, so a run depends only on its [`Scenario`].
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::quicapi::congestion::{Controller, ControllerFactory};
+use crate::quicapi::congestion::Controller;
 
 use super::base_loss::{Closed, READINGS};
-use super::{Bbr, BbrConfig, INITIAL_WINDOW, LOSS_TIME_THRESHOLD, MIN_RTT_LIFETIME, Record};
+use super::test_support::build;
+use super::{Bbr, INITIAL_WINDOW, LOSS_TIME_THRESHOLD, MIN_RTT_LIFETIME, Record};
 
 /// quinn's `TIMER_GRANULARITY` in quinn-proto `src/lib.rs`: the shortest loss
 /// delay.
@@ -751,15 +751,9 @@ fn seconds_of(ns: u64) -> f64 {
 impl Sim {
     fn new(sc: Scenario) -> Self {
         let t0 = Instant::now();
-        let mut c = *Arc::new(BbrConfig)
-            .build(t0, sc.packet)
-            .into_any()
-            .downcast::<Bbr>()
-            .expect("the factory builds a Bbr");
+        let mut c = build(sc.packet);
         if sc.before {
-            c.base.bound = 0;
-            c.base.early = u64::MAX;
-            c.exit_packets = 0;
+            c.before_base_loss();
         } else {
             let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse().ok());
             c.base.bound = sc

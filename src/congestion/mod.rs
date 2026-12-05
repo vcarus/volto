@@ -397,6 +397,16 @@ impl Bbr {
         self.exit_packets
     }
 
+    /// Runs the controller as it was before it read the base loss: the bound
+    /// of [`BaseLoss`] at zero, so the base loss is always zero, no early
+    /// probe, and the startup's one-interval exit from its first packet.
+    #[cfg(test)]
+    fn before_base_loss(&mut self) {
+        self.base.bound = 0;
+        self.base.early = u64::MAX;
+        self.exit_packets = 0;
+    }
+
     /// Stores the cap and the window after a change to one of their inputs.
     fn refresh(&mut self) {
         self.cap = self.compute_cap();
