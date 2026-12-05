@@ -81,7 +81,14 @@ SERVER_PID=$!
 "$ROOT/target/debug/volto" --config "$WORK/config-ech.toml" \
     > "$WORK/server-ech.log" 2>&1 &
 ECH_PID=$!
-trap 'kill "$SERVER_PID" "$ECH_PID" 2>/dev/null; wait "$SERVER_PID" "$ECH_PID" 2>/dev/null || true' EXIT
+# The Go suites start sing-box and bauta as processes of their own and stop
+# them in their cleanups, which a `go test` that times out never runs: those
+# processes outlive it. Each suite gets this directory as TMPDIR, so the
+# binary or the configuration of every such process is under it, and the trap
+# stops whatever still runs from it and nothing started outside this run.
+GO_TMP="$WORK/go-tmp"
+mkdir -p "$GO_TMP"
+trap 'kill "$SERVER_PID" "$ECH_PID" 2>/dev/null; pkill -f "$GO_TMP/" || true; wait "$SERVER_PID" "$ECH_PID" 2>/dev/null || true' EXIT
 
 "$ROOT/tests/interop/serve.sh" wait "$WORK/server.log" "$SERVER_PID"
 "$ROOT/tests/interop/serve.sh" wait "$WORK/server-ech.log" "$ECH_PID"
@@ -94,12 +101,12 @@ export VOLTO_ECH_CONFIG VOLTO_ECH_OTHER_CONFIG
 # without a single packet being sent.
 # The root package alone: `./...` would take in bauta/ as well, which runs
 # in the next step.
-(cd "$ROOT/tests/interop" && go test -v -count=1 -timeout 120s .)
+(cd "$ROOT/tests/interop" && TMPDIR="$GO_TMP" go test -v -count=1 -timeout 120s .)
 
 # bauta against the quic-go judge, in the same module. It needs no server
 # from this script, only the binary. `-count=1` for the reason above.
 (cd "$ROOT/tests/interop" \
-    && VOLTO_BAUTA="$ROOT/target/debug/bauta" go test -v -count=1 -timeout 120s ./bauta)
+    && TMPDIR="$GO_TMP" VOLTO_BAUTA="$ROOT/target/debug/bauta" go test -v -count=1 -timeout 120s ./bauta)
 
 # aioquic, in a virtualenv rebuilt when its requirements change or when it no
 # longer imports. Where no wheel fits the local Python, pip builds cryptography
@@ -128,7 +135,7 @@ fi
 # sing-box, built from the version singbox/go.mod pins and driven through its
 # SOCKS5 inbounds. `-count=1` for the reason the masque-go step gives. The
 # timeout covers a cold build of sing-box as well as the tests.
-(cd "$ROOT/tests/interop/singbox" && go test -v -count=1 -timeout 600s ./...)
+(cd "$ROOT/tests/interop/singbox" && TMPDIR="$GO_TMP" go test -v -count=1 -timeout 600s ./...)
 
 # curl, built by curl/build.sh on the first run and when a pin moves. The
 # suite needs only the Python standard library, so it runs on the system
