@@ -84,6 +84,14 @@ impl SocketBuffer {
         }
     }
 
+    /// The socket option that sets this buffer.
+    fn option(self) -> &'static str {
+        match self {
+            Self::Recv => "SO_RCVBUF",
+            Self::Send => "SO_SNDBUF",
+        }
+    }
+
     /// The Linux sysctl that caps what may be asked for.
     fn ceiling_sysctl(self) -> &'static str {
         match self {
@@ -107,6 +115,16 @@ impl SocketBuffer {
             Self::Send => socket.send_buffer_size(),
         }
     }
+}
+
+/// Which end asks for a socket's buffers, which decides what a shortfall is
+/// reported as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asker {
+    /// The server, for the sizes `[limits]` names.
+    Server,
+    /// The client, `bauta`, for the default sizes.
+    Client,
 }
 
 /// The socket buffer sizes `[limits]` asked for, as configured rather than as
@@ -142,11 +160,33 @@ pub(super) struct SocketBuffers {
 impl SocketBuffers {
     /// Asks for the configured sizes and reads back what the kernel granted.
     pub(super) fn request(socket: &std::net::UdpSocket, limits: &crate::config::Limits) -> Self {
+        Self::ask(
+            socket,
+            limits.socket_recv_buffer,
+            limits.socket_send_buffer,
+            Asker::Server,
+        )
+    }
+
+    /// The client's: asks for the sizes the server asks for by default
+    /// ([`crate::config::DEFAULT_SOCKET_RECV_BUFFER`]), which the client has
+    /// no key to change.
+    pub(super) fn request_for_client(socket: &std::net::UdpSocket) -> Self {
+        Self::ask(
+            socket,
+            crate::config::DEFAULT_SOCKET_RECV_BUFFER,
+            crate::config::DEFAULT_SOCKET_SEND_BUFFER,
+            Asker::Client,
+        )
+    }
+
+    /// Asks for `recv` and `send` bytes on behalf of `asker`.
+    fn ask(socket: &std::net::UdpSocket, recv: usize, send: usize, asker: Asker) -> Self {
         let socket = SockRef::from(socket);
 
         Self {
-            recv: request_socket_buffer(&socket, SocketBuffer::Recv, limits.socket_recv_buffer),
-            send: request_socket_buffer(&socket, SocketBuffer::Send, limits.socket_send_buffer),
+            recv: request_socket_buffer(&socket, SocketBuffer::Recv, recv, asker),
+            send: request_socket_buffer(&socket, SocketBuffer::Send, send, asker),
         }
     }
 }
@@ -162,19 +202,34 @@ impl SocketBuffers {
 /// for do: Linux at `net.core.rmem_max`, macOS at `kern.ipc.maxsockbuf` (8 MiB
 /// by default). Or it can fail the call outright, which older macOS releases
 /// are documented to do above the same ceiling and which costs nothing to
-/// handle. Both endings are warned about and neither stops the server. `0`
+/// handle. Neither ending stops the server or the client. The server warns
+/// about both and names the key that asked; the client, which has no key for
+/// these sizes, says so at DEBUG and names the host's ceiling alone. `0`
 /// asks for nothing at all, for a host whose operator has already sized these
 /// elsewhere.
 fn request_socket_buffer(
     socket: &SockRef<'_>,
     which: SocketBuffer,
     requested: usize,
+    asker: Asker,
 ) -> Option<usize> {
     let refused = if requested == 0 {
         false
     } else {
         match which.set(socket, requested) {
             Ok(()) => false,
+            Err(error) if asker == Asker::Client => {
+                debug!(
+                    option = which.option(),
+                    requested,
+                    %error,
+                    "the kernel refused the client's UDP socket buffer, so the socket keeps \
+                     the operating system default. This host's ceiling is {} on Linux, \
+                     kern.ipc.maxsockbuf on macOS.",
+                    which.ceiling_sysctl(),
+                );
+                true
+            }
             Err(error) => {
                 warn!(
                     log_id = "djabk3lf",
@@ -206,7 +261,20 @@ fn request_socket_buffer(
 
     // Skipped after a refusal: that path has already said its piece, and the
     // read-back would only repeat it in different words.
-    if requested > 0 && !refused && socket_buffer_was_capped(requested, granted) {
+    let capped = requested > 0 && !refused && socket_buffer_was_capped(requested, granted);
+    if capped && asker == Asker::Client {
+        // DEBUG, and no key: the client asks for a size no configuration of
+        // its own names, and opens a socket on every retarget.
+        debug!(
+            option = which.option(),
+            requested,
+            actual = granted,
+            "the kernel granted the client's UDP socket less buffer than it asks for. \
+             Raise this host's ceiling (sysctl -w {}=<bytes> on Linux, \
+             kern.ipc.maxsockbuf on macOS) to give it more.",
+            which.ceiling_sysctl(),
+        );
+    } else if capped {
         warn!(
             log_id = "einsvqj5",
             key = which.key(),
@@ -393,7 +461,7 @@ mod tests {
 
         for which in [SocketBuffer::Recv, SocketBuffer::Send] {
             let granted =
-                request_socket_buffer(&socket, which, MODEST).expect("the kernel reports the size");
+                request_socket_buffer(&socket, which, MODEST, Asker::Server).expect("the kernel reports the size");
             assert!(
                 !socket_buffer_was_capped(MODEST, granted),
                 "{which:?}: 128 KiB is below every stock ceiling, but the kernel \
@@ -419,7 +487,7 @@ mod tests {
 
         for which in [SocketBuffer::Recv, SocketBuffer::Send] {
             let granted =
-                request_socket_buffer(&socket, which, ABSURD).expect("the kernel reports the size");
+                request_socket_buffer(&socket, which, ABSURD, Asker::Server).expect("the kernel reports the size");
             assert!(
                 socket_buffer_was_capped(ABSURD, granted),
                 "{which:?}: 1 GiB cannot have been granted, but the kernel reported \
@@ -440,15 +508,53 @@ mod tests {
         let untouched = SockRef::from(&untouched);
 
         assert_eq!(
-            request_socket_buffer(&asked, SocketBuffer::Recv, 0),
+            request_socket_buffer(&asked, SocketBuffer::Recv, 0, Asker::Server),
             untouched.recv_buffer_size().ok(),
             "a zero receive buffer request must not touch the socket"
         );
         assert_eq!(
-            request_socket_buffer(&asked, SocketBuffer::Send, 0),
+            request_socket_buffer(&asked, SocketBuffer::Send, 0, Asker::Server),
             untouched.send_buffer_size().ok(),
             "a zero send buffer request must not touch the socket"
         );
+    }
+
+    /// What a buffer the kernel would not grant is reported as, asked for by
+    /// `asker`, for each direction.
+    fn shortfall_lines(asker: Asker) -> Vec<(SocketBuffer, String)> {
+        const ABSURD: usize = 1024 * 1024 * 1024;
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a UDP socket");
+        let socket = SockRef::from(&socket);
+        [SocketBuffer::Recv, SocketBuffer::Send]
+            .into_iter()
+            .map(|which| {
+                let logged = crate::logfmt::captured("debug", || {
+                    request_socket_buffer(&socket, which, ABSURD, asker);
+                });
+                (which, logged)
+            })
+            .collect()
+    }
+
+    /// The client has no `[limits]`, so a buffer the kernel would not grant
+    /// it is reported at DEBUG, naming the host's ceiling and no key.
+    #[test]
+    fn a_client_shortfall_names_the_ceiling_and_no_server_key() {
+        for (which, logged) in shortfall_lines(Asker::Client) {
+            assert!(logged.contains(which.ceiling_sysctl()), "{which:?}: {logged}");
+            assert!(!logged.contains("limits."), "{which:?}: {logged}");
+            assert!(!logged.contains("WARN"), "{which:?}: {logged}");
+        }
+    }
+
+    /// The server's shortfall is a WARN that names the key that asked.
+    #[test]
+    fn a_server_shortfall_warns_and_names_its_key() {
+        for (which, logged) in shortfall_lines(Asker::Server) {
+            assert!(logged.contains("WARN"), "{which:?}: {logged}");
+            assert!(logged.contains(which.key()), "{which:?}: {logged}");
+        }
     }
 
     #[test]

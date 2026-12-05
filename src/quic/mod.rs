@@ -969,7 +969,7 @@ fn rebind_socket(
 }
 
 /// A UDP socket for the client, on the wildcard address of IPv6 or of IPv4,
-/// asking for the buffer sizes the server's socket asks for (D56).
+/// asking for the buffer sizes the server's socket asks for by default (D56).
 ///
 /// With `interface`, the socket sends and receives through that interface
 /// alone (`IP_BOUND_IF` or `IPV6_BOUND_IF` on macOS), whatever the routing
@@ -1001,7 +1001,7 @@ fn client_socket(ipv6: bool, interface: Option<NonZeroU32>) -> Result<std::net::
         .bind(&SocketAddr::new(wildcard, 0).into())
         .context("failed to bind the client's UDP socket")?;
     let socket = std::net::UdpSocket::from(socket);
-    SocketBuffers::request(&socket, &crate::config::Limits::default());
+    SocketBuffers::request_for_client(&socket);
     Ok(socket)
 }
 
