@@ -1458,19 +1458,8 @@ impl Serving {
 
     /// Starts the binary as [`Self::spawn`] does and reads its stdout.
     fn start(dir: &Path, body: &str, env: &[(&str, &std::ffi::OsStr)]) -> Self {
-        use std::io::{BufRead, BufReader};
-
         let (mut child, addr, ca) = Self::spawn(dir, body, env);
-        let (sender, lines) = std::sync::mpsc::channel();
-        let stdout = child.0.stdout.take().expect("stdout is piped");
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let lines = lines_of(child.0.stdout.take().expect("stdout is piped"));
 
         Self {
             child,
@@ -1532,6 +1521,23 @@ impl Serving {
             String::from_utf8_lossy(&stderr).into_owned(),
         )
     }
+}
+
+/// The lines of `pipe`, sent one at a time by a thread that reads it until it
+/// closes or nobody receives.
+fn lines_of(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+    use std::io::{BufRead, BufReader};
+
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
 }
 
 /// A child that is killed and reaped when this is dropped, so that a test
@@ -1786,7 +1792,6 @@ fn a_filter_that_hides_warnings_does_not_hide_the_configuration_warnings() {
 /// target. The test reads stderr until the copy arrives.
 #[test]
 fn a_filter_that_hides_warnings_does_not_hide_a_reloads_configuration_warnings() {
-    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixDatagram;
 
     use rustix::process::{Pid, Signal, kill_process};
@@ -1814,16 +1819,7 @@ fn a_filter_that_hides_warnings_does_not_hide_a_reloads_configuration_warnings()
         }
         let log = format!("[log]\nlevel = \"{level}\"\n");
         let mut serving = Serving::start(&dir, &log, &env);
-        let stderr = serving.child.0.stderr.take().expect("stderr is piped");
-        let (sender, copies) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines() {
-                let Ok(line) = line else { break };
-                if sender.send(line).is_err() {
-                    break;
-                }
-            }
-        });
+        let copies = lines_of(serving.child.0.stderr.take().expect("stderr is piped"));
 
         let mut buf = [0u8; 64];
         let len = receiver
