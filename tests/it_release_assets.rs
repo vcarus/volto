@@ -1151,10 +1151,10 @@ fn opens_a_patch_table(line: &str) -> bool {
 ///
 /// Without this, a patch put back in either manifest costs two things and
 /// announces neither. Dependabot proposes no bump for a git revision, so
-/// quinn-proto stops being watched; and cargo-audit skips a lockfile entry whose
-/// source is not the default registry, so an advisory filed against the version
-/// that entry records is never reported. Both are absences, and a green CI run
-/// looks exactly the same either way.
+/// quinn-proto stops being watched; and the advisory check (cargo-deny) skips a
+/// lockfile entry whose source is not the default registry, so an advisory
+/// filed against the version that entry records is never reported. Both are
+/// absences, and a green CI run looks exactly the same either way.
 #[test]
 fn quinn_proto_is_an_unpatched_registry_dependency() {
     const REGISTRY: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
@@ -1178,8 +1178,8 @@ fn quinn_proto_is_an_unpatched_registry_dependency() {
             patches.is_empty(),
             "{} carries a patch table: {patches:?}. D60 removed the quinn-proto \
              patch when 0.11.18 shipped its fixes; a patch here puts a crate \
-             outside Dependabot and outside cargo-audit, and nothing else in this \
-             tree says so.",
+             outside Dependabot and outside the advisory check, and nothing \
+             else in this tree says so.",
             path.display()
         );
     }
@@ -1193,7 +1193,7 @@ fn quinn_proto_is_an_unpatched_registry_dependency() {
             .collect();
         assert!(
             from_git.is_empty(),
-            "{} takes crates from git, which cargo-audit does not check and \
+            "{} takes crates from git, which the advisory check skips and \
              Dependabot does not bump: {from_git:?}",
             path.display()
         );
@@ -1203,7 +1203,7 @@ fn quinn_proto_is_an_unpatched_registry_dependency() {
         assert!(
             entry.contains(REGISTRY),
             "{}: quinn-proto does not come from the crates.io registry, so \
-             cargo-audit skips it:\n{entry}",
+             the advisory check skips it:\n{entry}",
             path.display()
         );
         assert!(

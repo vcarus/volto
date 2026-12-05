@@ -192,53 +192,27 @@ jobs:
           workspaces: fuzz
       - run: cargo check --manifest-path fuzz/Cargo.toml --locked
 
-  audit:
-    # RustSec advisories against the committed `Cargo.lock`. Dependabot already
-    # proposes version bumps, but a Dependabot PR is only a suggestion: nothing
-    # goes red while it sits unmerged, so a published vulnerability in a
-    # transitive dependency would keep shipping until somebody happened to look.
-    # This turns it into a failing build instead.
-    #
-    # A job of its own, and a cheap one: cargo-audit reads the lockfile and never
-    # builds the crate, so it shares no cache with the test matrix and cannot
-    # slow it down.
-    #
-    # cargo-audit skips every lockfile entry whose source is not the default
-    # registry, and it does not fall back to the version a git dependency
-    # declares. No entry is in that position today. A git dependency added
-    # later would fall out of RustSec coverage without saying so, and would
-    # need a step here to recover it.
-    name: audit (RustSec)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      # All the action writes: one check run carrying the report. It only opens
-      # issues on a `schedule` trigger, which this workflow does not have.
-      checks: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Fails the check on a vulnerability. Informational advisories -- an
-      # unmaintained or yanked crate -- are reported in the check run without
-      # failing, so they can be seen and acted on at leisure. Should a real
-      # vulnerability ever have to be accepted, add its RUSTSEC id to
-      # `ignore:` with the reason rather than deleting this job.
-      #
-      # Pinned to a main-branch commit rather than a release: v2.0.0 still
-      # declares Node 20, which GitHub now forces onto Node 24 with a warning on
-      # every run, and the commit that moved the action to Node 24 (#48,
-      # 2026-03-20) has not been tagged. Re-pin to the release once one exists.
-      - uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432 # main 2026-03-20 (Node 24, unreleased)
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
   deny:
-    # Where every dependency comes from and under what licence, for both lock
-    # files (`deny.toml`). The `audit` job above reads advisories and nothing
-    # else, and it skips a lock entry that is not from crates.io without saying
-    # so; this job is what fails when such an entry appears. cargo-deny reads
-    # `cargo metadata` and builds nothing.
-    name: deny (sources and licences)
+    # RustSec advisories, and where every dependency comes from and under what
+    # licence, for both lock files (`deny.toml`). cargo-deny reads `cargo
+    # metadata` and the advisory database and builds nothing.
+    #
+    # Advisories: Dependabot proposes version bumps, but a Dependabot PR is
+    # only a suggestion: nothing goes red while it sits unmerged, so a
+    # published vulnerability in a dependency would keep shipping until
+    # somebody happened to look. A vulnerability fails this job instead. An
+    # unmaintained, unsound or yanked crate, or a notice, is reported as a
+    # warning in the log and does not fail it, so it can be seen and acted on
+    # at leisure. `deny.toml` makes every unmaintained and unsound advisory a
+    # finding, and the `--warn` flags below make those and notices warnings;
+    # cargo-deny has no setting in the file that reports them without failing.
+    # Should a real vulnerability ever have to be accepted, its RUSTSEC id goes
+    # into `ignore` in `deny.toml` with the reason.
+    #
+    # The advisory check skips a lock entry that is not from crates.io without
+    # saying so. The `sources` check in the same command is what fails when
+    # such an entry appears.
+    name: deny (advisories, sources and licences)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -263,9 +237,15 @@ jobs:
           tar xzf "${name}.tar.gz" -C "$HOME/.local/bin" --strip-components=1 "${name}/cargo-deny"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Check the root workspace
-        run: cargo deny --manifest-path Cargo.toml --locked check licenses sources
+        run: |
+          cargo deny --manifest-path Cargo.toml --locked check \
+            --warn unmaintained --warn unsound --warn notice \
+            advisories licenses sources
       - name: Check the fuzz workspace
-        run: cargo deny --manifest-path fuzz/Cargo.toml --locked check licenses sources
+        run: |
+          cargo deny --manifest-path fuzz/Cargo.toml --locked check \
+            --warn unmaintained --warn unsound --warn notice \
+            advisories licenses sources
 
   test:
     # Linux is the deployment target and the only platform a release is built

@@ -1,7 +1,7 @@
 # cargo-deny, run by the `deny` job in `.github/workflows/ci.yml` on the root
-# workspace and on `fuzz/`. Two checks only: where a dependency comes from and
-# under what licence. Advisories are the `audit` job's (cargo-audit), and there
-# is no ban list.
+# workspace and on `fuzz/`. Three checks: RustSec advisories, where a
+# dependency comes from, and under what licence. There is no ban list, and the
+# job does not run the `bans` check.
 
 [graph]
 # Every feature of the workspace members, so a dependency that a feature turns
@@ -13,10 +13,10 @@ all-features = true
 
 [sources]
 # Every dependency comes from crates.io. A git dependency or a second registry
-# fails the check: cargo-audit skips a lock entry from any other source without
-# saying so, the three-day minimum publish age in `.cargo/config.toml` applies
-# to registry versions only, and D60 and D70 keep `quinn-proto` unpatched for
-# the same reason.
+# fails the check: the advisory check skips a lock entry from any other source
+# without saying so, the three-day minimum publish age in `.cargo/config.toml`
+# applies to registry versions only, and D60 and D70 keep `quinn-proto`
+# unpatched for the same reason.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
@@ -53,9 +53,22 @@ unused-allowed-license = "allow"
 ignore = true
 
 [advisories]
-# Not run here; see the top of this file. The table is present so that a bare
-# `cargo deny check` without arguments still reads the same advisory database
-# the `audit` job does and nothing else.
+# The RustSec database, cargo-deny's default. A vulnerability is an error in
+# cargo-deny 0.21 whatever this table says, and fails the job. The job keeps
+# an unmaintained, unsound or notice advisory as a warning, which only its
+# command line can do: cargo-deny 0.21 either fails on one of these or drops
+# it without a word, by the scopes below, and `--warn unmaintained --warn
+# unsound --warn notice` turns the failure into a warning. So both scopes are
+# `all`, which reports every one of them; a narrower scope would drop the rest
+# unseen. A local run takes the same flags (ci.yml, the `deny` job).
+unmaintained = "all"
+unsound = "all"
+# A yanked crate is a warning.
+yanked = "warn"
+# An advisory accepted on purpose goes here as
+# `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }`; cargo-deny still notes it
+# when it is seen.
+ignore = []
 
 [bans]
 # No bans. Two versions of one crate are reported as a warning, not an error:
