@@ -2112,8 +2112,13 @@ impl Host {
 
     /// [`Host::publish`], with the binary in the archive at `mode`.
     fn publish_with_mode(&self, tag: &str, candidate: Candidate, mode: u32) -> String {
+        self.publish_for(tag, candidate, mode, "x86_64-unknown-linux-musl")
+    }
+
+    /// [`Host::publish_with_mode`], with the archive built for `target`.
+    fn publish_for(&self, tag: &str, candidate: Candidate, mode: u32, target: &str) -> String {
         let version = tag.trim_start_matches('v');
-        let name = format!("volto-{version}-x86_64-unknown-linux-musl");
+        let name = format!("volto-{version}-{target}");
         let unpacked = self.staging.join(&name);
         fs::create_dir_all(unpacked.join("script")).expect("the staging tree must be creatable");
 
@@ -2252,11 +2257,51 @@ impl Host {
     /// A run of `script/deploy.sh` on this host: [`deploy`] with the stubs,
     /// the release page's repository and the run's `TMPDIR`.
     fn command(&self) -> Command {
-        let mut command = deploy(&self.root, &self.stubs);
+        self.command_running(&deploy_script())
+    }
+
+    /// [`Host::command`], running the script at `script` in place of
+    /// `script/deploy.sh`.
+    fn command_running(&self, script: &Path) -> Command {
+        let mut command = deploy_shell(&self.root, &self.stubs);
         command
+            .arg(script)
             .env("REPO", "example/volto")
             .env("TMPDIR", &self.tmp);
         command
+    }
+
+    /// Writes a copy of `script/deploy.sh` whose `RELEASE_SIGNER` is `signer`
+    /// and returns its path. Only the key's value differs from the script.
+    fn script_trusting(&self, signer: &str) -> PathBuf {
+        let script =
+            fs::read_to_string(deploy_script()).expect("the deploy script must be readable");
+        let assignment = script
+            .lines()
+            .find(|line| line.starts_with("RELEASE_SIGNER='"))
+            .expect("the script must assign RELEASE_SIGNER");
+        assert_eq!(
+            script.matches(assignment).count(),
+            1,
+            "the key's assignment must appear once"
+        );
+        let copy = self.logs.join("deploy-trusting-the-test-key.sh");
+        write_executable(
+            &copy,
+            &script.replace(assignment, &format!("RELEASE_SIGNER='{signer}'")),
+        );
+        copy
+    }
+
+    /// Makes `uname -m` answer `machine`.
+    fn report_machine(&self, machine: &str) {
+        write_executable(
+            &self.stubs.join("uname"),
+            &format!(
+                "#!/bin/sh
+case \"$1\" in -m) echo {machine} ;; *) echo Linux ;; esac\n"
+            ),
+        );
     }
 
     /// Runs `script/deploy.sh` on this host with `args`. Every fetch of the
@@ -2473,6 +2518,120 @@ fn an_unsigned_release_does_not_replace_the_installed_script() {
         calls.starts_with("daemon-reload\nrestart volto\nis-active --quiet volto\n")
             && calls.contains("enable --now volto-deploy.timer\n"),
         "systemctl must see the update and the timer: {calls}"
+    );
+}
+
+/// The archive is chosen by `uname -m`: `aarch64` and `arm64` take the
+/// aarch64 build, and a machine with no build is refused before the first
+/// download.
+///
+/// The `Host` stand-in reports x86_64 everywhere else, so this is the test of
+/// the other arms.
+#[test]
+fn the_archive_is_the_one_built_for_the_hosts_machine() {
+    for machine in ["aarch64", "arm64"] {
+        let host = Host::new(&format!("machine-{machine}"), Service::ComesUp);
+        host.plant_install();
+        host.report_machine(machine);
+        let candidate = host.publish_for(
+            UNSIGNED_TAG,
+            Candidate::LoadsTheConfig,
+            0o755,
+            "aarch64-unknown-linux-musl",
+        );
+
+        let output = host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG]);
+
+        let stdout = stdout_of(&output);
+        assert!(output.status.success(), "{machine}: {}", stderr_of(&output));
+        assert!(
+            stdout.contains("==> downloading volto-1.3.7-aarch64-unknown-linux-musl.tar.gz"),
+            "{machine}: the aarch64 archive must be the one fetched: {stdout}"
+        );
+        assert!(
+            host.calls("curl").contains(
+                "/releases/download/v1.3.7/volto-1.3.7-aarch64-unknown-linux-musl.tar.gz\n"
+            ),
+            "{machine}: {}",
+            host.calls("curl")
+        );
+        assert_eq!(
+            fs::read_to_string(host.bin()).ok(),
+            Some(candidate),
+            "{machine}: the aarch64 binary must be installed: {stdout}"
+        );
+    }
+
+    let host = Host::new("machine-unknown", Service::ComesUp);
+    host.plant_install();
+    host.report_machine("riscv64");
+    host.publish(UNSIGNED_TAG, Candidate::LoadsTheConfig);
+
+    let output = host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG]);
+
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{}", stdout_of(&output));
+    assert!(
+        stderr.contains("no release build for this architecture: riscv64"),
+        "{stderr}"
+    );
+    assert_eq!(
+        host.calls("curl"),
+        "",
+        "nothing may be downloaded: {stderr}"
+    );
+    assert_eq!(
+        host.calls("systemctl"),
+        "",
+        "the service must be left alone: {stderr}"
+    );
+}
+
+/// A signed release replaces the installed copy of this script with the copy
+/// the release carries.
+///
+/// The run is of a copy of `script/deploy.sh` that trusts a key made for the
+/// test; `Host::script_trusting` changes only the key's value. The unsigned
+/// side is `an_unsigned_release_does_not_replace_the_installed_script`.
+#[test]
+fn a_signed_release_replaces_the_installed_script() {
+    let host = Host::new("signed-self", Service::ComesUp);
+    host.plant_install();
+    let candidate = host.publish("v1.4.0", Candidate::LoadsTheConfig);
+    let signer = host.sign_release("v1.4.0");
+    let script = host.script_trusting(&signer);
+    let installed =
+        fs::read_to_string(deploy_script()).expect("the deploy script must be readable");
+    fs::write(host.installed_script(), &installed).expect("the installed copy must be writable");
+
+    let output =
+        host.run_command(
+            host.command_running(&script)
+                .args(["--tag", "v1.4.0", "--enable-timer"]),
+        );
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{stdout}{}", stderr_of(&output));
+    assert!(
+        !stdout.contains("keeping this script as it is"),
+        "the release must be taken as signed: {stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(host.installed_script()).ok().as_deref(),
+        Some("#!/bin/sh\n# the copy of deploy.sh inside the release archive\nexit 1\n"),
+        "the installed copy must be the release's own: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "installed this script as {}",
+            host.installed_script().display()
+        )),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(host.bin()).ok(),
+        Some(candidate),
+        "the release's binary must be installed: {stdout}"
     );
 }
 
@@ -3061,14 +3220,24 @@ fn a_stale_prev_from_an_earlier_update_is_never_restored() {
 
     let stderr = stderr_of(&output);
     assert!(!output.status.success(), "{}", stdout_of(&output));
-    assert_ne!(
+    assert_eq!(
         fs::read_to_string(host.unit()).ok().as_deref(),
-        Some("a stale unit\n"),
-        "the stale unit must not be restored: {stderr}"
+        Some("# the unit inside the release archive\n"),
+        "the stale unit must not be restored, so the release's unit stays: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(host.bin()).ok(),
+        Some(format!("#!/bin/sh\necho \"volto {INSTALLED_VERSION}\"\n")),
+        "the previous binary must be back: {stderr}"
     );
     assert!(
         stderr.contains("installing volto 1.3.7 failed; restored the previous binary --"),
         "the run must say it restored the binary alone: {stderr}"
+    );
+    assert_eq!(
+        host.calls("systemctl"),
+        "daemon-reload\nrestart volto\ndaemon-reload\nstart volto\n",
+        "the failed restart must be followed by one start on the restored binary: {stderr}"
     );
 
     // No executable binary; the health check finds nothing to roll back to.
@@ -3095,6 +3264,11 @@ fn a_stale_prev_from_an_earlier_update_is_never_restored() {
             "volto 1.3.7 failed to start and there is no previous binary to roll back to"
         ),
         "{stderr}"
+    );
+    assert_eq!(
+        host.calls("systemctl"),
+        "daemon-reload\nrestart volto\nis-active --quiet volto\n",
+        "the failed health check must restart nothing: {stderr}"
     );
 }
 
