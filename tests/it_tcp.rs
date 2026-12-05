@@ -23,7 +23,7 @@ use common::{
     spawn_reset_after_read_target, spawn_tcp_target, windowless_connection,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::TcpListener;
 use volto::h3api::{FieldValue, Method, Request, Status};
 use volto::quicapi;
 
@@ -1511,47 +1511,6 @@ fn the_test_client_refuses_a_malformed_response() {
     }
 }
 
-/// Arms an address that black-holes SYNs, in the only portable way there is.
-///
-/// A listening socket with the smallest possible backlog whose `accept` is never
-/// called: once the accept queue is full the kernel simply drops further SYNs,
-/// which is exactly what a target behind a silently discarding firewall looks
-/// like from here — the connect neither completes nor fails, it just never
-/// finishes. Filling the queue is done by connecting until an attempt stops
-/// completing, which is also the proof that the arming worked.
-///
-/// Returns the address, the connections holding the queue full, and the listener
-/// — all three must stay alive for the address to keep black-holing. `None`
-/// means this kernel does not behave that way, and the caller should skip rather
-/// than fail: a differently tuned host must not make the suite red. The skip's
-/// reason is printed here.
-async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpListener)> {
-    let socket = TcpSocket::new_v4().ok()?;
-    socket
-        .bind("127.0.0.1:0".parse().expect("bind address"))
-        .ok()?;
-    let listener = socket.listen(1).ok()?;
-    let addr = listener.local_addr().ok()?;
-
-    let mut holding = Vec::new();
-    for _ in 0..20 {
-        match tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
-            // The queue has room still; keep the connection so it stays taken.
-            Ok(Ok(held)) => holding.push(held),
-            // Refused rather than dropped: this kernel does not black-hole.
-            Ok(Err(_)) => break,
-            // A SYN that draws no answer at all: the queue is full.
-            Err(_) => return Some((addr, holding, listener)),
-        }
-    }
-
-    eprintln!(
-        "skipping: this kernel does not drop SYNs for a full accept queue, so no black-holed \
-         address can be arranged"
-    );
-    None
-}
-
 /// A target that swallows SYNs must cost the client its connect budget and then
 /// a refusal, rather than holding the tunnel slot for the operating system's own
 /// retry schedule — around two minutes on Linux.
@@ -1560,7 +1519,7 @@ async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpLi
 /// after this one holds the same budget with the 200 sent first.
 #[tokio::test]
 async fn a_black_holed_target_is_refused_when_the_connect_budget_expires() {
-    let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
+    let Some((blackhole, _holding, _listener)) = common::arm_a_blackholed_address().await else {
         return;
     };
 
@@ -1607,7 +1566,7 @@ async fn a_black_holed_target_is_refused_when_the_connect_budget_expires() {
 /// the wire that the 200 does not wait for the connect.
 #[tokio::test]
 async fn a_black_holed_target_after_the_200_is_reset_when_the_connect_budget_expires() {
-    let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
+    let Some((blackhole, _holding, _listener)) = common::arm_a_blackholed_address().await else {
         return;
     };
 
@@ -1728,7 +1687,7 @@ async fn a_request_still_connecting_ends_with_its_connection_in_rfc_order() {
 
 /// The test above, with `order` among the server's `[limits]` keys.
 async fn a_request_still_connecting_ends_with_its_connection_in(order: &str) {
-    let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
+    let Some((blackhole, _holding, _listener)) = common::arm_a_blackholed_address().await else {
         return;
     };
 

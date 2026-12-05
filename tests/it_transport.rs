@@ -15,7 +15,6 @@
 mod common;
 
 use std::assert_matches;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -30,7 +29,6 @@ use common::{
     client_endpoint_with_transport, connect_quic, finish_connect, open_tcp_tunnel, read_at_least,
     spawn_echo_target,
 };
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use volto::quicapi;
 use volto::varint;
 
@@ -442,37 +440,6 @@ async fn the_window_raise_reaches_the_client_with_the_first_answer() {
 /// Spelled out rather than imported, for the reason [`INITIAL_STREAMS`] is.
 const STREAM_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
 
-/// Arms an address that black-holes SYNs: a listener with the smallest backlog,
-/// whose accept queue is filled and never drained, so the kernel drops further
-/// SYNs and a connect to it neither completes nor fails.
-///
-/// The same arrangement as `it_tcp`'s, which says more about it. Returns the
-/// address and what must stay alive for it to keep black-holing; `None` means
-/// this kernel refuses rather than drops, and the caller skips.
-async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpListener)> {
-    let socket = TcpSocket::new_v4().ok()?;
-    socket
-        .bind("127.0.0.1:0".parse().expect("bind address"))
-        .ok()?;
-    let listener = socket.listen(1).ok()?;
-    let addr = listener.local_addr().ok()?;
-
-    let mut holding = Vec::new();
-    for _ in 0..20 {
-        match tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
-            Ok(Ok(held)) => holding.push(held),
-            Ok(Err(_)) => break,
-            Err(_) => return Some((addr, holding, listener)),
-        }
-    }
-
-    eprintln!(
-        "skipping: this kernel does not drop SYNs for a full accept queue, so no black-holed \
-         address can be arranged"
-    );
-    None
-}
-
 /// DATA that arrives behind a CONNECT is not read until the CONNECT completes,
 /// so it costs the server no more than the stream's receive window (D112).
 ///
@@ -499,7 +466,7 @@ async fn data_behind_a_connect_is_not_read_before_the_connect_completes() {
     /// is what the server grants.
     const OFFERED: u64 = 4 * STREAM_RECEIVE_WINDOW;
 
-    let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
+    let Some((blackhole, _holding, _listener)) = common::arm_a_blackholed_address().await else {
         return;
     };
     let server = TestServer::start_with(&format!(

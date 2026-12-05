@@ -394,3 +394,51 @@ pub async fn closed_address() -> SocketAddr {
     drop(listener);
     addr
 }
+
+/// Arms an address that black-holes SYNs, in the only portable way there is.
+///
+/// A listening socket with the smallest possible backlog whose `accept` is never
+/// called: once the accept queue is full the kernel drops further SYNs, which is
+/// what a target behind a silently discarding firewall looks like from here. The
+/// connect neither completes nor fails. Filling the queue is done by connecting
+/// until an attempt stops completing, which is also the proof that the arming
+/// worked.
+///
+/// Returns the address, the connections holding the queue full, and the
+/// listener. All three must stay alive for the address to keep black-holing.
+///
+/// `None` means this kernel does not behave that way, and the caller returns
+/// without judging anything: a differently tuned host must not make the suite
+/// red. That is a pass that tested nothing, so it is allowed only where nobody
+/// relies on the run. On macOS, the platform that must stay green, and on a CI
+/// runner (`CI=true`), a kernel that does not black-hole is a failure here, as
+/// `it_family` treats a host without both loopback families.
+pub async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpListener)> {
+    let socket = TcpSocket::new_v4().ok()?;
+    socket
+        .bind("127.0.0.1:0".parse().expect("bind address"))
+        .ok()?;
+    let listener = socket.listen(1).ok()?;
+    let addr = listener.local_addr().ok()?;
+
+    let mut holding = Vec::new();
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
+            // The queue has room still; keep the connection so it stays taken.
+            Ok(Ok(held)) => holding.push(held),
+            // Refused rather than dropped: this kernel does not black-hole.
+            Ok(Err(_)) => break,
+            // A SYN that draws no answer at all: the queue is full.
+            Err(_) => return Some((addr, holding, listener)),
+        }
+    }
+
+    let reason = "this kernel does not drop SYNs for a full accept queue, so no black-holed \
+                  address can be arranged";
+    assert!(
+        !cfg!(target_os = "macos") && !std::env::var("CI").is_ok_and(|ci| ci == "true"),
+        "{reason}; on macOS and under CI=true the tests that need one must run"
+    );
+    eprintln!("skipping: {reason}");
+    None
+}
