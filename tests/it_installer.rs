@@ -825,15 +825,12 @@ fn server_accepts_username(name: &str) -> bool {
 ///
 /// `id -u` prints 0 and `id -u volto` succeeds, so the root check passes and no
 /// user is created. `apt-get` is only looked up before the certificate step.
-/// `systemctl` reports `service_status` for `is-active`: the `--quiet` form
-/// exits 0 only when the status is `active`, the plain form prints the status
-/// and exits 0, and every other invocation exits 0; every call is recorded in
-/// `systemctl.log` beside it, except `show`, a query, which goes to
-/// `systemctl-show.log` and answers `show -p Environment` from
-/// `unit-environment` beside it. `chown` changes nothing and records its arguments
-/// in `chown.log`. `install` records its arguments in `install.log`, drops its
-/// `-o` and `-g` arguments, which name a user this host does not have, and runs
-/// the real `install`. `mv` counts its calls in `mv-calls` beside it.
+/// `systemctl` is [`plant_systemctl`]'s, for a service whose status is
+/// `service_status` throughout. `chown` changes nothing and records its
+/// arguments in `chown.log`. `install` records its arguments in `install.log`,
+/// drops its `-o` and `-g` arguments, which name a user this host does not
+/// have, and runs the real `install`. `mv` counts its calls in `mv-calls`
+/// beside it.
 fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str) -> PathBuf {
     let dir = root.join("stubs");
     fs::create_dir_all(&dir).expect("the stub directory must be creatable");
@@ -842,30 +839,7 @@ fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str) -> PathBu
         &dir.join("id"),
         "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = -u ]; then echo 0; fi\nexit 0\n",
     );
-    write_executable(
-        &dir.join("systemctl"),
-        &format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = show ]; then\n\
-             \x20 printf '%s\\n' \"$*\" >> '{shown}'\n\
-             \x20 [ \"$3\" = Environment ] && cat '{environment}' 2>/dev/null\n\
-             \x20 exit 0\n\
-             fi\n\
-             printf '%s\\n' \"$*\" >> '{log}'\n\
-             if [ \"$1\" = is-active ]; then\n\
-             \x20 if [ \"$2\" = --quiet ]; then\n\
-             \x20   [ \"{service_status}\" = active ] || exit 1\n\
-             \x20   exit 0\n\
-             \x20 fi\n\
-             \x20 echo \"{service_status}\"\n\
-             \x20 exit 0\n\
-             fi\n\
-             exit 0\n",
-            log = dir.join("systemctl.log").display(),
-            shown = dir.join("systemctl-show.log").display(),
-            environment = dir.join("unit-environment").display(),
-        ),
-    );
+    plant_systemctl(&dir, Service::steady(service_status));
     write_executable(&dir.join("apt-get"), "#!/bin/sh\nexit 0\n");
     write_executable(
         &dir.join("chown"),
@@ -908,6 +882,100 @@ fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str) -> PathBu
         ),
     );
     dir
+}
+
+/// How the stand-in `systemctl` of [`plant_systemctl`] answers.
+#[derive(Clone, Copy)]
+struct Service<'a> {
+    /// What `is-active` reports until the first `start` or `restart`:
+    /// `active`, or a status that is not, such as `failed` or `inactive`.
+    status: &'a str,
+    /// What `is-active` reports from the first `start` or `restart` on, when
+    /// that differs: a service that comes up and then dies.
+    after_start: Option<&'a str>,
+    /// The exit status of `start volto`.
+    start: u8,
+    /// The exit status of `restart volto`.
+    restart: u8,
+    /// A call on which the stand-in sends a signal to the script: the call,
+    /// the signal's name, and whether only the first such call sends it.
+    signal: Option<(&'a str, &'a str, bool)>,
+}
+
+impl<'a> Service<'a> {
+    /// A service whose status is `status` throughout, and every call succeeds.
+    fn steady(status: &'a str) -> Self {
+        Service {
+            status,
+            after_start: None,
+            start: 0,
+            restart: 0,
+            signal: None,
+        }
+    }
+}
+
+/// Writes the stand-in `systemctl` into `stubs`, answering as `service` says.
+///
+/// `show` is a query: it is recorded in `systemctl-show.log` and answers
+/// `show -p Environment` from `unit-environment` beside it. Every other call
+/// is recorded in `systemctl.log`, so the sequences the tests assert are the
+/// sequences of actions. `is-active --quiet` exits 0 when the status is
+/// `active` and 3 otherwise; the plain form prints the status and exits the
+/// same way. `start` and `restart` exit as `service` says, and every other
+/// call exits 0.
+fn plant_systemctl(stubs: &Path, service: Service<'_>) {
+    let started = stubs.join("systemctl-started");
+    let after_start = service.after_start.map_or(String::new(), |status| {
+        format!(
+            "[ -e '{started}' ] && status='{status}'\n",
+            started = started.display()
+        )
+    });
+    let signal = service
+        .signal
+        .map_or(String::new(), |(call, signal, once)| {
+            let marker = stubs.join("systemctl-signalled");
+            let once = if once {
+                format!("[ ! -e '{m}' ] && : > '{m}' && ", m = marker.display())
+            } else {
+                String::new()
+            };
+            // The stand-in is run by the script's own shell, so `$PPID` is the
+            // script.
+            format!("[ \"$*\" = '{call}' ] && {once}kill -{signal} \"$PPID\"\n")
+        });
+    write_executable(
+        &stubs.join("systemctl"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = show ]; then\n\
+             \x20 printf '%s\\n' \"$*\" >> '{shown}'\n\
+             \x20 [ \"$3\" = Environment ] && cat '{environment}' 2>/dev/null\n\
+             \x20 exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> '{log}'\n\
+             {signal}\
+             status='{status}'\n\
+             {after_start}\
+             case \"$1\" in\n\
+             \x20 start) : > '{started}'; exit {start} ;;\n\
+             \x20 restart) : > '{started}'; exit {restart} ;;\n\
+             \x20 is-active)\n\
+             \x20   [ \"$2\" = --quiet ] || echo \"$status\"\n\
+             \x20   [ \"$status\" = active ] || exit 3\n\
+             \x20   exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+            log = stubs.join("systemctl.log").display(),
+            shown = stubs.join("systemctl-show.log").display(),
+            environment = stubs.join("unit-environment").display(),
+            started = started.display(),
+            status = service.status,
+            start = service.start,
+            restart = service.restart,
+        ),
+    );
 }
 
 /// A failed rename in the certificate swap must leave the configured paths
@@ -1279,19 +1347,12 @@ fn an_install_whose_service_failed_is_not_reported_as_success() {
 fn a_first_install_whose_start_fails_still_prints_the_report() {
     let root = host_root("start-fails");
     let stubs = plant_root_stubs(&root, 0, "failed");
-    write_executable(
-        &stubs.join("systemctl"),
-        &format!(
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> '{}'\n\
-             case \"$*\" in\n\
-             \x20 'start volto') exit 1 ;;\n\
-             \x20 'is-active --quiet volto') exit 3 ;;\n\
-             \x20 'is-active volto') echo failed; exit 3 ;;\n\
-             esac\n\
-             exit 0\n",
-            stubs.join("systemctl.log").display()
-        ),
+    plant_systemctl(
+        &stubs,
+        Service {
+            start: 1,
+            ..Service::steady("failed")
+        },
     );
 
     let output = run_full_install_with_stubs(&root, &stubs, &[]);
@@ -1563,22 +1624,15 @@ fn replacing_the_binary_keeps_the_previous_one_and_restarts() {
     );
 }
 
-/// Replaces the stand-in `systemctl` in `stubs` with one whose `restart volto`
-/// fails and whose `is-active volto` prints `active`. It records every call in
-/// `systemctl.log`, `show` included, and succeeds otherwise.
+/// Replaces the stand-in `systemctl` in `stubs` with one for an active
+/// service whose `restart volto` fails.
 fn restart_fails(stubs: &Path) {
-    write_executable(
-        &stubs.join("systemctl"),
-        &format!(
-            "#!/bin/sh\n\
-             printf '%s\\n' \"$*\" >> '{}'\n\
-             case \"$*\" in\n\
-             \x20 'restart volto') exit 1 ;;\n\
-             \x20 'is-active volto') echo active ;;\n\
-             esac\n\
-             exit 0\n",
-            stubs.join("systemctl.log").display()
-        ),
+    plant_systemctl(
+        stubs,
+        Service {
+            restart: 1,
+            ..Service::steady("active")
+        },
     );
 }
 
@@ -1644,17 +1698,7 @@ fn the_unit_is_replaced_by_a_rename() {
             ),
         );
         if rollback {
-            write_executable(
-                &stubs.join("systemctl"),
-                &format!(
-                    "#!/bin/sh\n\
-                     [ \"$1\" = show ] && exit 0\n\
-                     printf '%s\\n' \"$*\" >> '{}'\n\
-                     [ \"$*\" = 'restart volto' ] && exit 1\n\
-                     exit 0\n",
-                    stubs.join("systemctl.log").display()
-                ),
-            );
+            restart_fails(&stubs);
         }
 
         let args: &[&str] = if rollback { &["--replace-binary"] } else { &[] };
@@ -1728,26 +1772,13 @@ fn a_signal_while_replacing_the_binary_rolls_it_back() {
     {
         let root = configured_root(&format!("replace-signal-{n}"), "");
         let stubs = plant_root_stubs(&root, 0, "active");
-        let marker = stubs.join("signalled");
         // `restart volto` is signalled every time, `daemon-reload` once.
-        let once = if trigger == "daemon-reload" {
-            format!("[ ! -e '{m}' ] && : > '{m}' && ", m = marker.display())
-        } else {
-            String::new()
-        };
-        write_executable(
-            &stubs.join("systemctl"),
-            &format!(
-                "#!/bin/sh\n\
-                 [ \"$1\" = show ] && exit 0\n\
-                 printf '%s\\n' \"$*\" >> '{log}'\n\
-                 [ \"$*\" = '{trigger}' ] && {once}kill -{signal} \"$PPID\"\n\
-                 case \"$*\" in\n\
-                 \x20 'is-active volto') echo active ;;\n\
-                 esac\n\
-                 exit 0\n",
-                log = stubs.join("systemctl.log").display()
-            ),
+        plant_systemctl(
+            &stubs,
+            Service {
+                signal: Some((trigger, signal, trigger == "daemon-reload")),
+                ..Service::steady("active")
+            },
         );
 
         let output = run_full_install_with_stubs(&root, &stubs, &["--replace-binary"]);
