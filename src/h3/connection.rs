@@ -176,7 +176,6 @@ impl Connection {
             dropped_datagrams,
             Role::Server,
             settings_wait_until,
-            |_| std::future::pending(),
         )
         .await?;
 

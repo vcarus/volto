@@ -16,6 +16,7 @@ use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
 
 use super::answers::Answers;
+use super::client::refuse_server_streams;
 #[cfg(doc)]
 use super::connection::{Connection, PEER_SETTINGS_WAIT};
 #[cfg(doc)]
@@ -578,7 +579,9 @@ pub(super) struct Established {
     /// the closure of either stream a connection error at the peer. A
     /// STOP_SENDING on either is seen by [`stop_requested`].
     _qpack: [quicapi::SendStream; 2],
-    /// The task reading the peer's unidirectional streams and datagrams.
+    /// The task reading the peer's unidirectional streams and datagrams, and
+    /// on the client half also refusing the server's bidirectional streams
+    /// ([`Established::start`]).
     peer: JoinHandle<()>,
     /// When a wait for the peer's SETTINGS ends ([`PeerSettings::read`]).
     settings_wait_until: tokio::time::Instant,
@@ -588,43 +591,39 @@ impl Established {
     /// The handshake as `role` ([`Handle::start`]), then the task that serves
     /// the peer for the life of the connection.
     ///
-    /// The task runs [`serve_peer`] over this endpoint's three critical
-    /// streams, and beside it the future `beside` makes from the handle. The
-    /// task ends when either of the two ends. The server half passes a future
-    /// that never ends, the client half the refusal of the server's
-    /// bidirectional streams.
+    /// For the server half the task is [`serve_peer`] over this endpoint's
+    /// three critical streams, and nothing else. For the client half it runs
+    /// [`refuse_server_streams`] beside `serve_peer`, and ends when either of
+    /// the two ends.
     ///
     /// `settings_wait_until` is when a wait for the peer's SETTINGS ends, which
     /// each half chooses for itself.
-    pub(super) async fn start<B, F>(
+    pub(super) async fn start(
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
         role: Role,
         settings_wait_until: tokio::time::Instant,
-        beside: B,
-    ) -> Result<Self, ConnectionError>
-    where
-        B: FnOnce(Handle) -> F,
-        F: Future<Output = ()> + Send + 'static,
-    {
+    ) -> Result<Self, ConnectionError> {
         let (handle, [control, encoder, decoder]) =
             Handle::start(quic, within, send_window, dropped_datagrams, role).await?;
 
         let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
-        let beside = beside(handle.clone());
-        let peer = tokio::spawn({
-            let handle = handle.clone();
-            async move {
-                // Both end only with the connection, so whichever ends first
-                // ends the task.
-                tokio::select! {
-                    () = serve_peer(handle, stopped) => {}
-                    () = beside => {}
+        let peer = match role {
+            Role::Server => tokio::spawn(serve_peer(handle.clone(), stopped)),
+            Role::Client => tokio::spawn({
+                let handle = handle.clone();
+                async move {
+                    // Both end only with the connection, so whichever ends
+                    // first ends the task.
+                    tokio::select! {
+                        () = serve_peer(handle.clone(), stopped) => {}
+                        () = refuse_server_streams(handle) => {}
+                    }
                 }
-            }
-        });
+            }),
+        };
 
         Ok(Self {
             handle,

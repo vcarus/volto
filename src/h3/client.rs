@@ -32,6 +32,9 @@ pub struct ClientConnection {
 impl ClientConnection {
     /// Performs the HTTP/3 handshake as a client on an established QUIC
     /// connection.
+    ///
+    /// From then on the connection is closed on the first bidirectional
+    /// stream the server opens (`refuse_server_streams`).
     pub async fn handshake(
         quic: quicapi::Connection,
         within: Duration,
@@ -47,7 +50,6 @@ impl ClientConnection {
             dropped_datagrams,
             Role::Client,
             settings_wait_until,
-            refuse_server_streams,
         )
         .await?;
 
@@ -454,8 +456,9 @@ impl Drop for PendingResponse {
 //# been negotiated.
 ///
 /// This client negotiates no such extension. Returns once the connection has
-/// ended, for either reason.
-async fn refuse_server_streams(handle: Handle) {
+/// ended, for either reason. The client half's peer task runs it beside
+/// `serve_peer` ([`Established::start`]).
+pub(super) async fn refuse_server_streams(handle: Handle) {
     if handle.quic.accept_bi().await.is_ok() {
         handle.fail(Violation::connection(
             Code::H3_STREAM_CREATION_ERROR,
