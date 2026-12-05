@@ -15,15 +15,24 @@
 mod common;
 
 use std::assert_matches;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use common::rawstream::{H3_REQUEST_CANCELLED, stays_open};
+use bytes::BytesMut;
+use common::rawstream::{
+    FRAME_DATA, FRAME_HEADERS, H3_REQUEST_CANCELLED, connect_headers_frame, read_frame, status_of,
+    stays_open,
+};
 use common::{
-    ALLOW_PRIVATE, H3Client, IMPATIENT, TIMEOUT, TestServer, auth_section,
+    ALLOW_PRIVATE, H3Client, IMPATIENT, RFC_ORDER, TIMEOUT, TestServer, auth_section,
     client_endpoint_with_transport, connect_quic, finish_connect, open_tcp_tunnel, read_at_least,
     spawn_echo_target,
 };
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use volto::quicapi;
+use volto::varint;
 
 /// The longest a connection idle under the configured one second may take to
 /// close: the timeout and 750 ms of slack. quinn waits at least three probe
@@ -420,5 +429,136 @@ async fn the_window_raise_reaches_the_client_with_the_first_answer() {
     assert!(
         client.quic.stats().frame_rx.max_data >= 1,
         "the raise must have reached the client by the time the 200 did"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A request stream before its CONNECT completes
+// ---------------------------------------------------------------------------
+
+/// What one request stream may make the server hold in stream data it has not
+/// read: quinn's per-stream receive window, `quic::STREAM_RECEIVE_WINDOW`.
+///
+/// Spelled out rather than imported, for the reason [`INITIAL_STREAMS`] is.
+const STREAM_RECEIVE_WINDOW: u64 = 2 * 1024 * 1024;
+
+/// Arms an address that black-holes SYNs: a listener with the smallest backlog,
+/// whose accept queue is filled and never drained, so the kernel drops further
+/// SYNs and a connect to it neither completes nor fails.
+///
+/// The same arrangement as `it_tcp`'s, which says more about it. Returns the
+/// address and what must stay alive for it to keep black-holing; `None` means
+/// this kernel refuses rather than drops, and the caller skips.
+async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpListener)> {
+    let socket = TcpSocket::new_v4().ok()?;
+    socket
+        .bind("127.0.0.1:0".parse().expect("bind address"))
+        .ok()?;
+    let listener = socket.listen(1).ok()?;
+    let addr = listener.local_addr().ok()?;
+
+    let mut holding = Vec::new();
+    for _ in 0..20 {
+        match tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr)).await {
+            Ok(Ok(held)) => holding.push(held),
+            Ok(Err(_)) => break,
+            Err(_) => return Some((addr, holding, listener)),
+        }
+    }
+
+    eprintln!(
+        "skipping: this kernel does not drop SYNs for a full accept queue, so no black-holed \
+         address can be arranged"
+    );
+    None
+}
+
+/// DATA that arrives behind a CONNECT is not read until the CONNECT completes,
+/// so it costs the server no more than the stream's receive window (D112).
+///
+/// The request stream reads one chunk at a time until its request is read, and
+/// nothing reads it again until `Stream::split` hands it to the tunnel, which
+/// happens only once the target has connected. Here the target never connects:
+/// its SYNs are dropped, so the request waits out `connect_timeout` and is
+/// answered 504 in RFC 9114 §4.4's order, and the split never happens.
+/// Meanwhile the client streams a body far larger than the stream window.
+///
+/// What it is allowed to send is the signal. Bytes the server read off the
+/// stream would be credited back to the client in MAX_STREAM_DATA frames, and
+/// bytes it held would be the bytes it read. So a request path that read ahead
+/// before the split, whether it kept the bytes or dropped them, lets the client
+/// send past the window, and one that does not keeps it at the window, with
+/// quinn holding what arrived. quinn credits read bytes back once they add up
+/// to an eighth of the window, so a read-ahead smaller than 256 KiB is not
+/// seen here; it would also hold no more than quinn would have held for it. The client's own STREAM_DATA_BLOCKED, sent when
+/// it has used all the credit it was given, proves the window was reached
+/// before the answer arrived, so the bound is not met merely by sending little.
+#[tokio::test(flavor = "multi_thread")]
+async fn data_behind_a_connect_is_not_read_before_the_connect_completes() {
+    /// The body the client offers, four stream windows: what it may send of it
+    /// is what the server grants.
+    const OFFERED: u64 = 4 * STREAM_RECEIVE_WINDOW;
+
+    let Some((blackhole, _holding, _listener)) = arm_a_blackholed_address().await else {
+        return;
+    };
+    let server = TestServer::start_with(&format!(
+        "[limits]\nconnect_timeout = 3\n{RFC_ORDER}{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let (_endpoint, connection) = connect_quic(&server).await;
+    let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
+
+    // The CONNECT and the header of one DATA frame that declares the whole
+    // body, so everything after it is payload the server could only read.
+    let mut opening = BytesMut::from(&connect_headers_frame(&blackhole.to_string())[..]);
+    varint::put_varint(&mut opening, FRAME_DATA);
+    varint::put_varint(&mut opening, OFFERED);
+    let sent = Arc::new(AtomicU64::new(opening.len() as u64));
+    let window_reached_before = connection.stats().frame_tx.stream_data_blocked;
+
+    // Writes until the body is out or the stream is stopped, counting what the
+    // client's flow control lets through.
+    let writer = tokio::spawn({
+        let sent = Arc::clone(&sent);
+        async move {
+            if send.write_all(&opening).await.is_err() {
+                return send;
+            }
+            let chunk = vec![0x5a; 64 * 1024];
+            let mut offered = 0;
+            while offered < OFFERED {
+                match send.write(&chunk).await {
+                    Ok(written) => {
+                        offered += written as u64;
+                        sent.fetch_add(written as u64, Ordering::Relaxed);
+                    }
+                    Err(_) => break,
+                }
+            }
+            send
+        }
+    });
+
+    let (frame_type, payload) = read_frame(&mut recv).await;
+    let allowed = sent.load(Ordering::Relaxed);
+    let window_reached = connection.stats().frame_tx.stream_data_blocked > window_reached_before;
+    writer.abort();
+
+    assert_eq!(frame_type, FRAME_HEADERS, "a response begins with HEADERS");
+    assert_eq!(
+        status_of(&payload),
+        "504",
+        "the target never connects, so the request is answered when the connect budget ends"
+    );
+    assert!(
+        allowed <= STREAM_RECEIVE_WINDOW,
+        "the client was let send {allowed} bytes on a stream whose CONNECT never completed, \
+         past the {STREAM_RECEIVE_WINDOW}-byte window: the server read the body before the split"
+    );
+    assert!(
+        window_reached,
+        "the client sent {allowed} bytes and never used up its stream credit before the answer, \
+         so this measures nothing"
     );
 }
