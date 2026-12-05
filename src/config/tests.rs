@@ -13,10 +13,10 @@ fn defaults_are_applied() {
     assert_eq!(cfg.limits.udp_session_timeout, 180);
     assert_eq!(cfg.limits.max_targets_per_conn, 256);
     assert_eq!(cfg.limits.max_connections, 256);
-    assert_eq!(cfg.limits.connect_timeout, 10);
+    assert_eq!(cfg.limits.connect_timeout, 5);
     assert_eq!(
         cfg.limits.connect_timeout(),
-        Some(std::time::Duration::from_secs(10))
+        Some(std::time::Duration::from_secs(5))
     );
     assert_eq!(cfg.limits.max_streams_bidi, 1024);
     assert_eq!(cfg.security.max_auth_failures, 5);

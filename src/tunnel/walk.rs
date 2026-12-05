@@ -38,9 +38,9 @@ pub const REMEMBERED_ATTEMPT_DELAY: Duration = Duration::from_millis(100);
 /// The most connect attempts one tunnel has in flight at once (D128).
 ///
 /// Our own rule, not a protocol number. The walk this replaced gave each
-/// attempt at least three seconds of the budget, so at the default
-/// `connect_timeout` of ten seconds it reached at most four addresses. Four in
-/// flight at once reach no fewer.
+/// attempt at least three seconds of the budget, so at the `connect_timeout`
+/// of ten seconds that was then the default it reached at most four addresses.
+/// Four in flight at once reach no fewer.
 pub const MAX_ATTEMPTS_IN_FLIGHT: usize = 4;
 
 /// [`first_reachable_then`] with no other family behind `addresses`, and a

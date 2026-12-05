@@ -125,8 +125,8 @@ users = [
 # and is warned about: a black-holed target then holds its slot until the kernel
 # gives up on the connect, and a client resetting the request stream in the
 # meantime does not shorten that.
-# Default: 10
-#connect_timeout = 10
+# Default: 5
+#connect_timeout = 5
 
 # Which address family a resolved target name is tried on first:
 # "ipv4", "ipv6" or "system" (the resolver's own RFC 6724 order).

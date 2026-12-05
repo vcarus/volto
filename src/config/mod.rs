@@ -82,11 +82,13 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 /// for ordinary browsing to a black-holed address to exhaust
 /// `max_targets_per_conn` on its own.
 ///
-/// Ten seconds is well past a healthy connect on any path this proxy serves (the
-/// production RTT is under 100 ms) and short enough that one dead target does
-/// not consume a client's budget. Zero removes the bound and leaves the wait to
-/// the operating system.
-pub const DEFAULT_CONNECT_TIMEOUT: u64 = 10;
+/// Five seconds is well past a healthy connect. On a production host the
+/// slowest of 21,000 connects that succeeded in two days took 1.3 s, and every
+/// connect that ran out of the ten seconds this default had before was to a
+/// target that never answered. A shorter wait for those lets the client try
+/// again sooner. One lookup of 23,000 that succeeded took longer than five
+/// seconds. Zero removes the bound and leaves the wait to the operating system.
+pub const DEFAULT_CONNECT_TIMEOUT: u64 = 5;
 
 /// Default number of authentication failures tolerated on one connection.
 const DEFAULT_MAX_AUTH_FAILURES: u32 = 5;
