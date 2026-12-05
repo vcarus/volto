@@ -1042,6 +1042,68 @@ async fn an_extended_connect_is_read_by_the_server_half() {
     );
 }
 
+/// The first `len` bytes of the next request stream the raw server accepts,
+/// with the stream's two sides kept so it stays open.
+async fn first_request_bytes(
+    server: &quicapi::Connection,
+    len: usize,
+) -> (Vec<u8>, quicapi::SendStream, quicapi::RecvStream) {
+    let (send, mut recv) = tokio::time::timeout(TIMEOUT, server.accept_bi())
+        .await
+        .expect("the request must arrive")
+        .expect("accept the request stream");
+    let mut wire = vec![0; len];
+    tokio::time::timeout(TIMEOUT, recv.read_exact(&mut wire))
+        .await
+        .expect("the request's HEADERS must arrive")
+        .expect("read the request's HEADERS");
+    (wire, send, recv)
+}
+
+/// A request's HEADERS frame on the wire is its frame header and then the
+/// QPACK block of its lines in order, for a classic CONNECT and for an
+/// extended one. The credential is long enough that the extended request's
+/// section passes the first capacity `headers_frame` reserves.
+#[tokio::test]
+async fn a_requests_headers_frame_is_its_frame_header_and_its_qpack_block() {
+    const CREDENTIAL: &str = "Basic dXNlcjE6YS1wYXNzd29yZC1vZi10aGlydHktdHdvLWJ5dGVz";
+    let raw = Raw::start().await;
+    let _control = raw.control(&server_settings()).await;
+    let mut fields = Fields::new();
+    fields.append("proxy-authorization", FieldValue::from_static(CREDENTIAL));
+    let credential = (&b"proxy-authorization"[..], CREDENTIAL.as_bytes());
+
+    let _classic = raw
+        .client
+        .connect(AUTHORITY, &fields)
+        .await
+        .expect("send the CONNECT");
+    let want = headers(&[
+        (b":method", b"CONNECT"),
+        (b":authority", AUTHORITY.as_bytes()),
+        credential,
+    ]);
+    let (wire, _send, _recv) = first_request_bytes(&raw.server, want.len()).await;
+    assert_eq!(wire, want, "the classic CONNECT's HEADERS frame");
+
+    let _extended = raw
+        .client
+        .extended_connect(PROTOCOL, AUTHORITY, PATH, &fields)
+        .await
+        .expect("send the extended CONNECT");
+    let want = headers(&[
+        (b":method", b"CONNECT"),
+        (b":protocol", PROTOCOL.as_bytes()),
+        (b":scheme", b"https"),
+        (b":path", PATH.as_bytes()),
+        (b":authority", AUTHORITY.as_bytes()),
+        credential,
+    ]);
+    assert!(want.len() > 128, "{} bytes", want.len());
+    let (wire, _send, _recv) = first_request_bytes(&raw.server, want.len()).await;
+    assert_eq!(wire, want, "the extended CONNECT's HEADERS frame");
+}
+
 /// Without both SETTINGS the request is refused here, with an error that
 /// names them, and nothing reaches the server. A server that sends no
 /// SETTINGS at all is waited for within the bound, then refused the same way.

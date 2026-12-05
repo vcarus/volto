@@ -1,6 +1,5 @@
-//! The sending half of a request stream: the response's HEADERS frame and a
-//! tunnel's DATA frames, written so that an answer on the same connection
-//! goes first (D136).
+//! The sending half of a request stream: a HEADERS frame and a tunnel's DATA
+//! frames, written so that an answer on the same connection goes first (D136).
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
@@ -9,27 +8,22 @@ use crate::h3::connection::Handle;
 use crate::h3::error::{Code, StreamError, Violation};
 use crate::h3::{frame, qpack, varint};
 use crate::quicapi;
-use crate::varint::VARINT_MAX_LEN;
-
-/// A frame header on its own, the first chunk of a two-chunk write.
-///
-/// A fresh buffer per frame. quinn keeps a chunk until the peer acknowledges
-/// it, so a buffer kept for reuse would still be shared at the next frame and
-/// would allocate again on every frame anyway.
-pub(in crate::h3) fn frame_header(kind: u64, payload_len: usize) -> Bytes {
-    let mut header = BytesMut::with_capacity(2 * VARINT_MAX_LEN);
-    frame::put_header(&mut header, kind, crate::varint::len_u64(payload_len));
-    header.freeze()
-}
 
 /// One HEADERS frame carrying the field section `lines`, QPACK-encoded, as
 /// one `Bytes`.
 ///
 /// The section is encoded behind [`frame::DATA_HEADER_ROOM`] bytes of room and
 /// the frame header is written into that room ([`frame::seal`]), so the frame
-/// is one chunk for quinn. The first capacity is sized for the responses this
-/// server sends, a status and at most two short fields, so one allocation
-/// usually serves; a larger section grows the buffer as any `BytesMut` does.
+/// is one chunk for quinn. Both halves send their HEADERS through here: the
+/// server its responses, the client half its requests.
+///
+/// The first capacity is sized for the responses this server sends, a status
+/// and at most two short fields, so one allocation usually serves for those.
+/// A request is often longer: an extended CONNECT with its `:protocol`, its
+/// expanded `:path` and an HTTP Basic credential passes 128 bytes, and so
+/// may a classic CONNECT with a long credential. Such a section grows the
+/// buffer as any `BytesMut` does, which for a request is usually one
+/// reallocation.
 pub(in crate::h3) fn headers_frame<'a>(
     lines: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Bytes {

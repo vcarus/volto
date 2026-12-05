@@ -47,7 +47,7 @@ mod writer;
 
 pub use reader::Reader;
 pub use writer::Writer;
-pub(super) use writer::{frame_header, headers_frame};
+pub(super) use writer::headers_frame;
 
 /// An accepted request stream whose headers have not been read yet.
 pub struct Resolver {

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use bytes::BytesMut;
 use tokio::sync::watch;
 
 use crate::{datagram, quicapi};
@@ -19,7 +18,7 @@ use super::qpack;
 use super::request::uri_authority;
 use super::response::build_response;
 use super::router::DatagramReceiver;
-use super::stream::{Reader, Writer, frame_header};
+use super::stream::{Reader, Writer, headers_frame};
 use super::{MAX_FIELD_SECTION_SIZE, varint};
 
 /// An HTTP/3 connection on which this endpoint is the client.
@@ -262,19 +261,15 @@ impl ClientConnection {
         lines: &[(&[u8], &[u8])],
         fields: &Fields,
     ) -> Result<(Writer, PendingResponse), StreamError> {
-        let mut block = BytesMut::new();
-        qpack::encode(
-            &mut block,
+        let frame = headers_frame(
             lines.iter().copied().chain(
                 fields
                     .iter()
                     .map(|(name, value)| (name.as_bytes(), value.as_bytes())),
             ),
         );
-        let mut chunks = [frame_header(frame::HEADERS, block.len()), block.freeze()];
 
-        match tokio::time::timeout(self.core.handle.idle, send.write_all_chunks(&mut chunks)).await
-        {
+        match tokio::time::timeout(self.core.handle.idle, send.write_chunk(frame)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 frames.stop(Code::H3_REQUEST_CANCELLED);
@@ -400,10 +395,9 @@ impl PendingResponse {
         // Any other final status leaves `frames` for the drop to stop, so
         // its body is not read.
         let tunnel = if status.is_successful() {
-            self.frames.take().map(|mut frames| {
-                frames.connect_completed();
-                Reader::for_tunnel(self.handle.clone(), frames)
-            })
+            self.frames
+                .take()
+                .map(|frames| Reader::for_tunnel(self.handle.clone(), frames))
         } else {
             None
         };
