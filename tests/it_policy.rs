@@ -586,10 +586,15 @@ fn the_address_listing_is_read_in_both_formats() {
     );
 }
 
-/// A name whose every address is the unspecified one was blackholed by the
-/// resolver upstream, not refused by this proxy, so it is not answered like a
-/// refusal (decision D49): the tunnel is accepted and closed at once, which is
-/// what a target that accepts and immediately hangs up looks like on the wire.
+/// The unspecified address, as the request may write it: IPv4, IPv6, and
+/// IPv6 in the IPv4-mapped form.
+const UNSPECIFIED: [&str; 3] = ["0.0.0.0", "::", "::ffff:0.0.0.0"];
+
+/// The unspecified address as a literal target is what a resolver upstream
+/// answers for a name it blackholes, so it is not answered like a refusal
+/// (decision D49): the tunnel is accepted and closed at once, which is what a
+/// target that accepts and immediately hangs up looks like on the wire. The
+/// same holds for each form in [`UNSPECIFIED`].
 ///
 /// The address is in the never-allowed bucket, so `allow_private_networks` makes
 /// no difference to it — it is on here to show that.
@@ -598,21 +603,28 @@ async fn a_blackholed_tcp_target_is_accepted_then_closed() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
     let mut client = H3Client::connect(&server).await;
 
-    let (response, mut stream) =
-        send_and_respond(&mut client, connect_request("0.0.0.0:443")).await;
-    assert_eq!(response.status, Status::OK);
-    assert!(
-        proxy_status(&response).is_none(),
-        "an accepted request carries no refusal reason"
-    );
+    for host in UNSPECIFIED {
+        let authority = if host.contains(':') {
+            format!("[{host}]:443")
+        } else {
+            format!("{host}:443")
+        };
+        let (response, mut stream) =
+            send_and_respond(&mut client, connect_request(&authority)).await;
+        assert_eq!(response.status, Status::OK, "{authority}");
+        assert!(
+            proxy_status(&response).is_none(),
+            "{authority}: an accepted request carries no refusal reason"
+        );
 
-    // Reading must reach end of stream rather than fail: the server finished its
-    // sending side, and never reset the stream.
-    let payload = common::read_to_end(&mut stream).await;
-    assert!(
-        payload.is_empty(),
-        "nothing may be sent through a tunnel with no target"
-    );
+        // Reading must reach end of stream rather than fail: the server
+        // finished its sending side, and never reset the stream.
+        let payload = common::read_to_end(&mut stream).await;
+        assert!(
+            payload.is_empty(),
+            "{authority}: nothing may be sent through a tunnel with no target"
+        );
+    }
 }
 
 /// The same on the UDP path, where the 200 also has to keep the RFC 9297
@@ -622,30 +634,29 @@ async fn a_blackholed_udp_target_is_accepted_then_closed() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
     let mut client = H3Client::connect(&server).await;
 
-    let (response, mut stream) = send_and_respond(
-        &mut client,
-        connect_udp_request(server.addr, "0.0.0.0", 443),
-    )
-    .await;
-    assert_eq!(response.status, Status::OK);
-    assert_eq!(
-        response
-            .fields
-            .get("capsule-protocol")
-            .and_then(FieldValue::to_str),
-        Some("?1"),
-        "a 2xx to connect-udp must still carry the capsule protocol field"
-    );
-    assert!(
-        proxy_status(&response).is_none(),
-        "an accepted request carries no refusal reason"
-    );
+    for host in UNSPECIFIED {
+        let (response, mut stream) =
+            send_and_respond(&mut client, connect_udp_request(server.addr, host, 443)).await;
+        assert_eq!(response.status, Status::OK, "{host}");
+        assert_eq!(
+            response
+                .fields
+                .get("capsule-protocol")
+                .and_then(FieldValue::to_str),
+            Some("?1"),
+            "{host}: a 2xx to connect-udp must still carry the capsule protocol field"
+        );
+        assert!(
+            proxy_status(&response).is_none(),
+            "{host}: an accepted request carries no refusal reason"
+        );
 
-    let capsules = common::read_to_end(&mut stream).await;
-    assert!(
-        capsules.is_empty(),
-        "no capsule may precede the close of a session with no socket"
-    );
+        let capsules = common::read_to_end(&mut stream).await;
+        assert!(
+            capsules.is_empty(),
+            "{host}: no capsule may precede the close of a session with no socket"
+        );
+    }
 }
 
 /// The tunnel accepted and closed on the spot asks the client to stop sending
