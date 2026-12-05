@@ -1708,19 +1708,18 @@ fn a_notification_socket_nobody_listens_on_is_one_warning_and_no_outage() {
 
     let (status, lines, stderr) = serving.stop();
     assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
-    // Only the lines of `volto::systemd` are counted. Startup has WARN lines of
-    // its own that depend on the host, such as a socket buffer the kernel
-    // capped, which a Linux runner at its default `rmem_max` writes.
-    const NOTIFICATION_LINES: [&str; 5] = [
-        "log_id=\"wkj009dk\"",
-        "log_id=\"h6ro04gv\"",
-        "log_id=\"kyd7134y\"",
-        "log_id=\"4s9p4dd7\"",
-        "log_id=\"30nndon9\"",
-    ];
+    // Only the lines of `volto::systemd`, by the target the formatter prints,
+    // are counted, at every level the shipped filter keeps. Startup has WARN
+    // lines of its own that depend on the host, such as a socket buffer the
+    // kernel capped, which a Linux runner at its default `rmem_max` writes.
     let warnings: Vec<&String> = lines
         .iter()
-        .filter(|line| NOTIFICATION_LINES.iter().any(|id| line.contains(id)))
+        .filter(|line| {
+            line.contains(" volto::systemd")
+                && [" INFO ", " WARN ", " ERROR "]
+                    .iter()
+                    .any(|level| line.contains(level))
+        })
         .collect();
     assert_eq!(
         warnings.len(),
