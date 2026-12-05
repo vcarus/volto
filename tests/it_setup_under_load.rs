@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     ALLOW_PRIVATE, H3Client, IMPATIENT, SharedBuffer, TIMEOUT, TestServer, connect_request, echoes,
-    open_tcp_tunnel, spawn_echo_target,
+    numeric_field, open_tcp_tunnel, spawn_echo_target,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket};
@@ -210,17 +210,6 @@ struct Cell {
     seconds: f64,
 }
 
-/// The value of `key` in a log line, as a number.
-fn field(line: &str, key: &str) -> u128 {
-    let at = line.find(key).expect("the field") + key.len();
-    line[at..]
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .expect("digits")
-        .parse()
-        .expect("a number")
-}
-
 /// The element at `share` of the way through `sorted`, or 0 if it is empty.
 fn at(sorted: &[u128], share: f64) -> u128 {
     // A count of probes, far inside an `f64`'s exact range.
@@ -307,9 +296,11 @@ async fn cell(setup: Setup) -> Cell {
         .lines_since(mark, &["tcp tunnel established", &format!("target={echo}")])
         .iter()
         .map(|line| {
-            field(line, "setup_ms=")
-                .saturating_sub(field(line, "resolve_ms="))
-                .saturating_sub(field(line, "connect_ms="))
+            u128::from(
+                numeric_field(line, "setup_ms")
+                    .saturating_sub(numeric_field(line, "resolve_ms"))
+                    .saturating_sub(numeric_field(line, "connect_ms")),
+            )
         })
         .collect();
     writes.sort_unstable();

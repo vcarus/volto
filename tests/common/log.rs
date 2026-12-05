@@ -100,21 +100,37 @@ pub fn numeric_field(line: &str, name: &str) -> u64 {
 ///
 /// For a value written with `%`, such as an address, which the line carries
 /// without quotes. The field is found by its whole name, as in
-/// [`numeric_field`].
+/// [`numeric_field`]. Panics when the line has no such field; [`maybe_field`]
+/// is the reader for a field that may be absent.
 #[track_caller]
 pub fn field_text<'a>(line: &'a str, name: &str) -> &'a str {
+    maybe_field(line, name).unwrap_or_else(|| panic!("no {name}= in:\n{line}"))
+}
+
+/// Reads a field's value off a formatted log line as text, or `None` if the
+/// line has no such field.
+///
+/// The value is everything after `name=` up to the next whitespace or the end
+/// of the line. The field is found by its whole name: `name=` at the start of
+/// the line or after whitespace, so `len` is not read off `encoded_len=`. The
+/// first such field on the line is the one read. A `str` value, which tracing
+/// writes quoted, such as `reason="idle"`, comes back with its quotes, and one
+/// with a space inside its quotes is cut at that space.
+pub fn maybe_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     let key = format!("{name}=");
-    let rest = line
-        .match_indices(&key)
+    line.match_indices(&key)
         .find(|(at, _)| {
             line[..*at]
                 .chars()
                 .next_back()
                 .is_none_or(char::is_whitespace)
         })
-        .map(|(at, _)| &line[at + key.len()..])
-        .unwrap_or_else(|| panic!("no {name}= in:\n{line}"));
-    rest.split(char::is_whitespace).next().unwrap_or("")
+        .map(|(at, _)| {
+            line[at + key.len()..]
+                .split(char::is_whitespace)
+                .next()
+                .unwrap_or("")
+        })
 }
 
 impl std::io::Write for SharedBuffer {

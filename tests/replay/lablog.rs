@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::common::maybe_field;
+
 // --------------------------------------------------------------------------
 // Reading the lab's own log
 // --------------------------------------------------------------------------
@@ -105,15 +107,10 @@ impl LabLog {
     }
 }
 
-fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!(" {key}=");
-    let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
-    Some(rest.split(' ').next().unwrap_or(rest))
-}
-
+/// The numeric field `key` of `line`, quoted or not, or 0 if the line has no
+/// such field or its value is not a number.
 fn number(line: &str, key: &str) -> u64 {
-    field(line, key)
+    maybe_field(line, key)
         .and_then(|value| value.trim_matches('"').parse().ok())
         .unwrap_or(0)
 }
@@ -149,7 +146,7 @@ pub(crate) fn read_log(text: &str) -> LabLog {
             }
         } else if line.contains("connection closed") {
             log.absorb(line);
-            let reason = field(line, "reason")
+            let reason = maybe_field(line, "reason")
                 .unwrap_or("?")
                 .trim_matches('"')
                 .to_owned();
@@ -206,4 +203,54 @@ fn read_log_files_each_closing_line_by_who_decided_it() {
         log.transport_endings_that_are_news(),
         ["aborted by peer: received more data than permitted in advertised data limits"]
     );
+}
+
+// --------------------------------------------------------------------------
+// The field reader `read_log` shares with `tests/common`
+// --------------------------------------------------------------------------
+
+/// The cases where a reader of log fields could go wrong, on
+/// `common::maybe_field`, which `number` and `read_log` read through, and
+/// `common::field_text`, which every other binary reads through. Here because
+/// a test in `tests/common` would run once in every binary that loads it.
+const FIELDS: &str = "x_remote=192.0.2.1:51001 remote=192.0.2.2:40002 encoded_len=1464 len=20 reason=\"idle\" tunnels=3";
+
+/// A value ends at the next space, or at the end of the line.
+#[test]
+fn a_field_value_ends_at_a_space_or_the_end_of_the_line() {
+    assert_eq!(maybe_field(FIELDS, "remote"), Some("192.0.2.2:40002"));
+    assert_eq!(maybe_field(FIELDS, "tunnels"), Some("3"));
+    assert_eq!(maybe_field("tunnels=", "tunnels"), Some(""));
+}
+
+/// A quoted value comes back with its quotes; `number` reads through them.
+#[test]
+fn a_quoted_field_value_keeps_its_quotes() {
+    assert_eq!(maybe_field(FIELDS, "reason"), Some("\"idle\""));
+    assert_eq!(number("rtt_ms=\"7\"", "rtt_ms"), 7);
+}
+
+/// A field is found by its whole name: `remote` is not read off `x_remote=`,
+/// nor `len` off `encoded_len=`, even where those come first.
+#[test]
+fn a_field_is_found_by_its_whole_name() {
+    assert_eq!(maybe_field(FIELDS, "len"), Some("20"));
+    assert_eq!(maybe_field("encoded_len=1464 mtu=1464", "len"), None);
+    assert_eq!(maybe_field("x_remote=192.0.2.1:51001", "remote"), None);
+}
+
+/// A field at the start of the line is a field.
+#[test]
+fn a_field_at_the_start_of_the_line_is_read() {
+    assert_eq!(maybe_field(FIELDS, "x_remote"), Some("192.0.2.1:51001"));
+}
+
+/// A missing field is `None` to `maybe_field`, 0 to `number`, and a panic
+/// that names the field to `field_text`.
+#[test]
+#[should_panic(expected = "no mtu= in:")]
+fn a_missing_field_is_none_zero_or_a_panic() {
+    assert_eq!(maybe_field(FIELDS, "mtu"), None);
+    assert_eq!(number(FIELDS, "mtu"), 0);
+    crate::common::field_text(FIELDS, "mtu");
 }
