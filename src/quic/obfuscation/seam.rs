@@ -65,8 +65,6 @@ impl Unmasking {
     pub const WINDOW: u32 = WINDOW;
     /// The length of `bauta`'s first connection ID.
     pub const FIRST_ID_LEN: usize = FIRST_ID_LEN;
-    /// The random bytes of a first connection ID.
-    pub const NONCE_LEN: usize = NONCE_LEN;
     /// The bytes at the start of a datagram's body that the mask always
     /// covers.
     pub const HEAD_LEN: usize = HEAD_LEN;

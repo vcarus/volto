@@ -212,7 +212,7 @@ pub async fn handle(
                 NextRequest::Stream(resolver) => {
                     // Taken before the spawn and held for the task's life, so
                     // the drain counts a request whose headers are still
-                    // arriving (see [`crate::tunnel::Pending`]).
+                    // arriving (see [`crate::tunnel::quota::Pending`]).
                     let pending = context.quota.enter();
                     let context = Arc::clone(&context);
                     requests.spawn(async move {

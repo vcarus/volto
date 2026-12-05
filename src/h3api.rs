@@ -21,7 +21,7 @@
 //! stays outside: `tunnel::udp` writes datagrams straight onto the
 //! `quicapi::Connection` it already holds for the send-buffer and
 //! datagram-size questions it asks. The client half sends through a
-//! [`DatagramSender`].
+//! `DatagramSender`.
 //!
 //! [`DATA_HEADER_ROOM`] is the one number about frame layout a caller needs:
 //! the TCP relay leaves that many bytes in front of each read, and
@@ -51,8 +51,7 @@
 
 pub use crate::h3::answers::ANSWER_ROOM;
 pub use crate::h3::client::{
-    ClientConnection, ConnectResponse, DatagramSender, ExtendedConnect, PendingResponse,
-    refused_after_goaway,
+    ClientConnection, ConnectResponse, ExtendedConnect, PendingResponse, refused_after_goaway,
 };
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};

@@ -33,8 +33,8 @@ mod walk;
 use std::time::Duration;
 
 pub(crate) use admit::{Admitted, admit_target, usable_addresses};
-pub use context::{AuthFailures, Context, FailedSetups, Generation};
-pub use quota::{Pending, Quota, Slot};
+pub use context::{Context, FailedSetups, Generation};
+pub use quota::{Quota, Slot};
 pub use request::connection_specific_field;
 pub(crate) use request::{Route, parse_host, parse_port, route};
 #[cfg(test)]
