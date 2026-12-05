@@ -65,9 +65,9 @@
 //!   more changes. `bauta` unmasks the datagrams of a batch as it unmasks
 //!   each alone.
 //!
-//! The body is `obfuscation/body.rs`, which `tests/it_fuzz.rs` also runs, on
-//! the seeds it writes to `fuzz/corpus/obfuscation/` and on inputs drawn from
-//! a fixed seed.
+//! The body is `obfuscation/body.rs`, which `tests/it_fuzz/obfuscation.rs`
+//! also runs, on the seeds it writes to `fuzz/corpus/obfuscation/` and on
+//! inputs drawn from a fixed seed.
 
 #![no_main]
 

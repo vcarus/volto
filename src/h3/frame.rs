@@ -294,7 +294,7 @@ enum State {
 ///
 /// Public, though nothing outside this module constructs one at run time:
 /// [`FrameReader`] is what the server uses, and `crate::h3api` deliberately
-/// re-exports neither. `tests/it_fuzz.rs` and the fuzz target
+/// re-exports neither. `tests/it_fuzz/` and the fuzz target
 /// `fuzz/fuzz_targets/frame.rs` need it, to state the properties about chunk
 /// boundaries and about which frame type belongs on which stream
 /// against the state machine itself: a byte at a time, at chosen split points,

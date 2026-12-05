@@ -1,4 +1,4 @@
-//! Coverage-guided companion to the proptest suite in `tests/it_fuzz.rs`: the
+//! Coverage-guided companion to the proptest suite in `tests/it_fuzz/`: the
 //! same [`FrameDecoder`] state machine, fed arbitrary bytes at arbitrary chunk
 //! boundaries on any of the six [`StreamKind`]s, chosen by the fuzzer: the
 //! server's reading of a peer's streams and the client half's reading of the

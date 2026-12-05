@@ -17,7 +17,7 @@ use super::qpack::Field;
 /// placement and identity (§4.3), then the per-method shape (§4.3.1, §4.4,
 /// RFC 8441 §4).
 ///
-/// Public for `tests/it_fuzz.rs`, `tests/it_diff_oracle.rs` and the `request`
+/// Public for `tests/it_fuzz/`, `tests/it_diff_oracle.rs` and the `request`
 /// fuzz target, which state properties over pseudo-header combinations without
 /// a QUIC connection.
 pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {

@@ -2,9 +2,9 @@
 //! of its datagrams through `volto::quic::Unmasking`, and the oracles. The
 //! format and the oracles are in the module documentation of
 //! `fuzz_targets/obfuscation.rs`, which runs [`run`] under libFuzzer.
-//! `tests/it_fuzz.rs` runs this same file on stable, on the seeds it writes
-//! and on inputs drawn from a fixed seed, so an oracle that is wrong for
-//! ordinary inputs fails there before it fails in CI.
+//! `tests/it_fuzz/obfuscation.rs` runs this same file on stable, on the seeds
+//! it writes and on inputs drawn from a fixed seed, so an oracle that is wrong
+//! for ordinary inputs fails there before it fails in CI.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
