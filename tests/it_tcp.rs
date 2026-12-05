@@ -1044,15 +1044,23 @@ async fn a_half_closed_tunnel_whose_client_stops_reading_is_cut() {
     let (target, mut ended) = spawn_quiet_burst_target(BURST).await;
     let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(CHUNKLESS_WINDOW.into());
-    let mut client = H3Client::connect_with_transport(&server, transport).await;
+    let client = H3Client::connect_with_transport(&server, transport).await;
 
-    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    // Raw, as in `park_both_pumps`, so that the client's half can be judged by
+    // `received_reset`, which reads nothing and so grants no credit.
+    let (mut send, mut recv) = client.quic.open_bi().await.expect("open a request stream");
+    send.write_all(&connect_headers_frame(&target.to_string()))
+        .await
+        .expect("send the CONNECT request");
+    let (kind, payload) = read_frame(&mut recv).await;
+    assert_eq!(kind, FRAME_HEADERS, "the tunnel must open with a response");
+    assert_eq!(status_of(&payload), "200", "the tunnel must be accepted");
 
     // The half-close, and then nothing: the target's burst is more than the
     // window allows, so the proxy is parked in `send_data_in_place`. Reading
     // here is what must not happen — a read would grant credit, the write would
     // complete, and the next one would start on a budget of its own.
-    stream.finish().expect("finish the sending side");
+    send.finish().expect("finish the sending side");
 
     // What the cut looks like from the target depends on the kernel. The
     // proxy's clean FIN went out the moment the client half-closed — that is
@@ -1062,10 +1070,10 @@ async fn a_half_closed_tunnel_whose_client_stops_reading_is_cut() {
     // FIN_WAIT_2, so the close there is silent and the target keeps reading a
     // clean EOF. The proof the cut happened is therefore split: the target-side
     // reset is asserted where the stack can express it, and the client-side
-    // reset below is asserted everywhere.
-    // Waiting here is load-bearing either way: the client must still not be
-    // reading when the bound fires, because a read grants credit, the parked
-    // write completes, and the tunnel is legitimately rescued.
+    // reset below is asserted everywhere. Neither wait reads the stream: the
+    // client must still not be reading when the bound fires, because a read
+    // grants credit, the parked write completes, and the tunnel is
+    // legitimately rescued.
     if cfg!(target_os = "macos") {
         let end = tokio::time::timeout(CUT_WITHIN, ended.recv())
             .await
@@ -1078,16 +1086,20 @@ async fn a_half_closed_tunnel_whose_client_stops_reading_is_cut() {
             std::io::ErrorKind::ConnectionReset,
             "a tunnel cut short must reach the target as a reset, not as a clean end of stream"
         );
-    } else {
-        // No report to wait for on this kernel, so the deafness is held for
-        // three budgets instead — the cut lands after one — and the reset
-        // asserted below is the whole proof.
-        tokio::time::sleep(HALF_CLOSED_BUDGET * 3).await;
     }
 
     // And the client's own half is cancelled rather than left to a FIN, which a
-    // truncated response would otherwise be indistinguishable from.
-    ends_with_reset(&mut stream, H3_REQUEST_CANCELLED, "the abandoned download").await;
+    // truncated response would otherwise be indistinguishable from. On Linux
+    // this is the whole proof.
+    let reset = tokio::time::timeout(CUT_WITHIN, recv.received_reset())
+        .await
+        .expect("a half-closed tunnel whose client stopped reading must be cut")
+        .expect("the connection must outlive the abandoned download");
+    assert_eq!(
+        reset.map(quicapi::VarInt::into_inner),
+        Some(H3_REQUEST_CANCELLED),
+        "the abandoned download must end in a reset, a cancelled request, not a FIN"
+    );
 }
 
 /// A TCP target that writes `total` bytes, ends its sending side, and then
