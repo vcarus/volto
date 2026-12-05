@@ -174,16 +174,12 @@ fn black_hole(nth: usize) -> String {
 #[test]
 #[ignore = "rewrites /etc/resolv.conf and binds 127.0.0.1:53; run it in a container"]
 fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
-    let resolver = match BlackholeResolver::install() {
-        Ok(resolver) => resolver,
-        Err(reason) => {
-            // Not a failure: the fault is host-wide, so the only sane place to
-            // inject it is a container, and saying so beats a panic that reads
-            // like a bug in the server.
-            eprintln!("skipped: {reason}");
-            return;
-        }
-    };
+    // The test only runs when asked for by name, so a run that cannot inject
+    // the fault fails: a pass would say the server was tested when it was not.
+    // The message names the cause, so it does not read as a bug in the server.
+    let resolver = BlackholeResolver::install().unwrap_or_else(|reason| {
+        panic!("cannot inject the fault, run this in a container: {reason}")
+    });
 
     // Built by hand for the same reason the binary does it (D90): the pool has
     // to have a thread for every slot the budget can hand out, and that is a
