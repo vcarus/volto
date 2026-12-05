@@ -2,7 +2,7 @@ use super::*;
 use bytes::BytesMut;
 
 use crate::h3::error::Violation;
-use crate::h3::handle::Shared;
+use crate::h3::handle::{Established, Shared};
 
 /// The stream ids of client-initiated bidirectional streams are multiples
 /// of four, so "the next one" is four past the last (RFC 9000 §2.1).
@@ -128,16 +128,12 @@ async fn a_quiet_close_does_not_hide_an_earlier_violation() {
     let handle = Handle::for_tests(server.clone());
     let uni = || async { server.open_uni().await.expect("open a stream") };
     let connection = Connection {
-        handle,
-        control: uni().await,
-        _qpack: [uni().await, uni().await],
-        peer: tokio::spawn(async {}),
-        settings_wait_until: tokio::time::Instant::now(),
+        core: Established::for_tests(handle, [uni().await, uni().await, uni().await]),
         last_accepted: None,
         going_away: None,
     };
 
-    let _ = connection.handle.fail(Violation::connection(
+    let _ = connection.core.handle.fail(Violation::connection(
         Code::H3_FRAME_UNEXPECTED,
         "a frame the peer may not send",
     ));
@@ -155,16 +151,12 @@ async fn a_goaway_after_a_violation_reports_the_violation() {
     let handle = Handle::for_tests(server.clone());
     let uni = || async { server.open_uni().await.expect("open a stream") };
     let mut connection = Connection {
-        handle,
-        control: uni().await,
-        _qpack: [uni().await, uni().await],
-        peer: tokio::spawn(async {}),
-        settings_wait_until: tokio::time::Instant::now(),
+        core: Established::for_tests(handle, [uni().await, uni().await, uni().await]),
         last_accepted: None,
         going_away: None,
     };
 
-    let _ = connection.handle.fail(Violation::connection(
+    let _ = connection.core.handle.fail(Violation::connection(
         Code::H3_FRAME_UNEXPECTED,
         "a frame the peer may not send",
     ));

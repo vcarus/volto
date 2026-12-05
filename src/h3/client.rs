@@ -8,14 +8,12 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 use crate::{datagram, quicapi};
 
-use super::control::{serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
-use super::handle::{Handle, PeerSettings, Role};
+use super::handle::{Established, Handle, PeerSettings, Role};
 use super::message::{Fields, Status};
 use super::qpack;
 use super::request::uri_authority;
@@ -26,16 +24,9 @@ use super::{MAX_FIELD_SECTION_SIZE, varint};
 
 /// An HTTP/3 connection on which this endpoint is the client.
 pub struct ClientConnection {
-    handle: Handle,
-    /// This endpoint's control stream, held open for the connection's life.
-    _control: quicapi::SendStream,
-    /// The QPACK encoder and decoder streams, held open for the connection's
-    /// life.
-    _qpack: [quicapi::SendStream; 2],
-    /// The task reading the server's unidirectional streams and datagrams.
-    peer: JoinHandle<()>,
-    /// When a wait for the server's SETTINGS ends.
-    settings_wait_until: tokio::time::Instant,
+    /// What both halves hold. A wait for the server's SETTINGS ends one idle
+    /// timeout after the handshake began.
+    core: Established,
 }
 
 impl ClientConnection {
@@ -49,29 +40,18 @@ impl ClientConnection {
     ) -> Result<Self, ConnectionError> {
         let settings_wait_until = tokio::time::Instant::now() + within;
 
-        let (handle, [control, encoder, decoder]) =
-            Handle::start(quic, within, send_window, dropped_datagrams, Role::Client).await?;
-
-        let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
-        let peer = tokio::spawn({
-            let handle = handle.clone();
-            async move {
-                // Both end only with the connection, so whichever ends first
-                // ends the task.
-                tokio::select! {
-                    () = serve_peer(handle.clone(), stopped) => {}
-                    () = refuse_server_streams(&handle) => {}
-                }
-            }
-        });
-
-        Ok(Self {
-            handle,
-            _control: control,
-            _qpack: [encoder, decoder],
-            peer,
+        let core = Established::start(
+            quic,
+            within,
+            send_window,
+            dropped_datagrams,
+            Role::Client,
             settings_wait_until,
-        })
+            refuse_server_streams,
+        )
+        .await?;
+
+        Ok(Self { core })
     }
 
     /// A live view of the server's SETTINGS.
@@ -79,18 +59,19 @@ impl ClientConnection {
     /// Its [`PeerSettings::read`] waits until one idle timeout after the
     /// handshake at most. That method says why the bound is this long.
     pub fn peer_settings(&self) -> PeerSettings {
-        self.handle.shared.peer_settings(self.settings_wait_until)
+        self.core.peer_settings()
     }
 
     /// Whether a new request may be sent: the connection is open, and the
     /// server has sent no GOAWAY.
     pub fn takes_requests(&self) -> bool {
-        self.handle.quic.close_reason().is_none() && self.handle.shared.goaway_received().is_none()
+        self.core.handle.quic.close_reason().is_none()
+            && self.core.handle.shared.goaway_received().is_none()
     }
 
     /// A receiver of the identifier of the server's last GOAWAY.
     pub fn goaway(&self) -> watch::Receiver<Option<u64>> {
-        self.handle.shared.goaway()
+        self.core.handle.shared.goaway()
     }
 
     /// Sends a classic CONNECT for `authority`, with `fields` after the
@@ -206,6 +187,7 @@ impl ClientConnection {
         let quarter_stream_id = datagram::quarter_stream_id(send.id().into());
         // A stream just opened has no claim on it yet, so this is the first.
         let inbound = self
+            .core
             .handle
             .register_datagrams(quarter_stream_id)
             .expect("a new request stream's datagrams are unclaimed");
@@ -233,7 +215,7 @@ impl ClientConnection {
             response,
             inbound,
             outbound: DatagramSender {
-                quic: self.handle.quic.clone(),
+                quic: self.core.handle.quic.clone(),
                 quarter_stream_id,
             },
         })
@@ -245,19 +227,19 @@ impl ClientConnection {
         //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
         //# Endpoints MUST NOT initiate new requests or promise new pushes on the
         //# connection after receipt of a GOAWAY frame from the peer.
-        if self.handle.shared.goaway_received().is_some() {
+        if self.core.handle.shared.goaway_received().is_some() {
             return Err(StreamError::Local(Violation::stream(
                 Code::H3_REQUEST_REJECTED,
                 "the server has sent GOAWAY, so no new request is sent on this connection",
             )));
         }
 
-        match tokio::time::timeout(self.handle.idle, self.handle.quic.open_bi()).await {
+        match tokio::time::timeout(self.core.handle.idle, self.core.handle.quic.open_bi()).await {
             Ok(Ok((send, recv))) => Ok((
                 send,
-                FrameReader::on_response_stream(recv, self.handle.budget()),
+                FrameReader::on_response_stream(recv, self.core.handle.budget()),
             )),
-            Ok(Err(error)) => Err(StreamError::Connection(self.handle.interpret(error))),
+            Ok(Err(error)) => Err(StreamError::Connection(self.core.handle.interpret(error))),
             Err(_elapsed) => Err(StreamError::Local(Violation::stream(
                 Code::H3_REQUEST_CANCELLED,
                 "no request stream could be opened within one idle timeout",
@@ -289,7 +271,8 @@ impl ClientConnection {
         );
         let mut chunks = [frame_header(frame::HEADERS, block.len()), block.freeze()];
 
-        match tokio::time::timeout(self.handle.idle, send.write_all_chunks(&mut chunks)).await {
+        match tokio::time::timeout(self.core.handle.idle, send.write_all_chunks(&mut chunks)).await
+        {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 frames.stop(Code::H3_REQUEST_CANCELLED);
@@ -306,27 +289,16 @@ impl ClientConnection {
         }
 
         let pending = PendingResponse {
-            handle: self.handle.clone(),
+            handle: self.core.handle.clone(),
             frames: Some(frames),
         };
-        Ok((Writer::new(&self.handle, send), pending))
+        Ok((Writer::new(&self.core.handle, send), pending))
     }
 
     /// Waits for the connection to end, and says why it ended.
     async fn closed(&self) -> ConnectionError {
-        let error = self.handle.quic.closed().await;
-        self.handle.interpret(error)
-    }
-}
-
-impl Drop for ClientConnection {
-    fn drop(&mut self) {
-        self.handle.quic.close(
-            varint(Code::H3_NO_ERROR),
-            b"connection closed by the client",
-        );
-        self.peer.abort();
-        self.handle.shared.router.close_routes();
+        let error = self.core.handle.quic.closed().await;
+        self.core.handle.interpret(error)
     }
 }
 
@@ -483,7 +455,7 @@ impl Drop for PendingResponse {
 ///
 /// This client negotiates no such extension. Returns once the connection has
 /// ended, for either reason.
-async fn refuse_server_streams(handle: &Handle) {
+async fn refuse_server_streams(handle: Handle) {
     if handle.quic.accept_bi().await.is_ok() {
         handle.fail(Violation::connection(
             Code::H3_STREAM_CREATION_ERROR,

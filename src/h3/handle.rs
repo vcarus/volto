@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::quicapi;
@@ -18,7 +19,8 @@ use super::answers::Answers;
 #[cfg(doc)]
 use super::connection::{Connection, PEER_SETTINGS_WAIT};
 #[cfg(doc)]
-use super::control::{serve_stream, stop_requested};
+use super::control::serve_stream;
+use super::control::{serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, Violation};
 use super::frame::{self, BufferBudget};
 use super::router::{DatagramReceiver, Router};
@@ -444,7 +446,7 @@ impl Handle {
     ///
     /// The same verdict covers the two QPACK streams this endpoint opens, on the
     /// strength of RFC 9204 §4.2 rather than this sentence (the reasoning is on
-    /// [`Connection::_qpack`]); three of this endpoint's streams write through
+    /// [`Established::_qpack`]); three of this endpoint's streams write through
     /// here and all three are critical.
     ///
     /// It goes through [`Self::fail`], so the CONNECTION_CLOSE carries the code
@@ -556,6 +558,130 @@ impl Handle {
         };
 
         Ok((handle, streams))
+    }
+}
+
+/// What both halves of an HTTP/3 connection hold once the handshake is done.
+///
+/// [`super::connection::Connection`] and [`super::client::ClientConnection`]
+/// are each this, with what only their half needs beside it. Its `Drop` is
+/// the one close of either.
+pub(super) struct Established {
+    pub(super) handle: Handle,
+    /// This endpoint's control stream. The server half writes GOAWAY on it;
+    /// the client half writes nothing after SETTINGS.
+    pub(super) control: quicapi::SendStream,
+    /// The QPACK encoder and decoder streams.
+    ///
+    /// Never written to again, and never dropped before the connection is:
+    /// dropping a [`quinn::SendStream`] finishes it, and RFC 9204 §4.2 makes
+    /// the closure of either stream a connection error at the peer. A
+    /// STOP_SENDING on either is seen by [`stop_requested`].
+    _qpack: [quicapi::SendStream; 2],
+    /// The task reading the peer's unidirectional streams and datagrams.
+    peer: JoinHandle<()>,
+    /// When a wait for the peer's SETTINGS ends ([`PeerSettings::read`]).
+    settings_wait_until: tokio::time::Instant,
+}
+
+impl Established {
+    /// The handshake as `role` ([`Handle::start`]), then the task that serves
+    /// the peer for the life of the connection.
+    ///
+    /// The task runs [`serve_peer`] over this endpoint's three critical
+    /// streams, and beside it the future `beside` makes from the handle. The
+    /// task ends when either of the two ends. The server half passes a future
+    /// that never ends, the client half the refusal of the server's
+    /// bidirectional streams.
+    ///
+    /// `settings_wait_until` is when a wait for the peer's SETTINGS ends, which
+    /// each half chooses for itself.
+    pub(super) async fn start<B, F>(
+        quic: quicapi::Connection,
+        within: Duration,
+        send_window: u64,
+        dropped_datagrams: Arc<AtomicU64>,
+        role: Role,
+        settings_wait_until: tokio::time::Instant,
+        beside: B,
+    ) -> Result<Self, ConnectionError>
+    where
+        B: FnOnce(Handle) -> F,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (handle, [control, encoder, decoder]) =
+            Handle::start(quic, within, send_window, dropped_datagrams, role).await?;
+
+        let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
+        let beside = beside(handle.clone());
+        let peer = tokio::spawn({
+            let handle = handle.clone();
+            async move {
+                // Both end only with the connection, so whichever ends first
+                // ends the task.
+                tokio::select! {
+                    () = serve_peer(handle, stopped) => {}
+                    () = beside => {}
+                }
+            }
+        });
+
+        Ok(Self {
+            handle,
+            control,
+            _qpack: [encoder, decoder],
+            peer,
+            settings_wait_until,
+        })
+    }
+
+    /// A live view of the peer's SETTINGS, whose [`PeerSettings::read`] waits
+    /// until `settings_wait_until` at the latest.
+    pub(super) fn peer_settings(&self) -> PeerSettings {
+        self.handle.shared.peer_settings(self.settings_wait_until)
+    }
+}
+
+#[cfg(test)]
+impl Established {
+    /// A connection on `handle` with `streams` as this endpoint's control and
+    /// QPACK streams, no task serving the peer, and no wait for its SETTINGS,
+    /// for the tests that need no handshake.
+    pub(super) fn for_tests(handle: Handle, streams: [quicapi::SendStream; 3]) -> Self {
+        let [control, encoder, decoder] = streams;
+        Self {
+            handle,
+            control,
+            _qpack: [encoder, decoder],
+            peer: tokio::spawn(async {}),
+            settings_wait_until: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for Established {
+    /// Closes the QUIC connection and stops reading the peer's streams and
+    /// datagrams.
+    ///
+    /// H3_NO_ERROR is RFC 9114 §8.1's code for when "the connection or stream
+    /// needs to be closed, but there is no error to signal". The reason phrase
+    /// names the end that closed. `quic/mod.rs` depends on this happening: it
+    /// is why `quinn::Connection::close_reason()` cannot be used to grade a
+    /// connection's closing log line, and why the error *value* returned by
+    /// `conn::handle` is graded instead.
+    ///
+    /// It also lets go of the datagrams held for sessions that never claimed
+    /// them, and counts them, here rather than when the last handle goes:
+    /// `quic/mod.rs` writes the closing line, with the drop count, right after
+    /// this, while aborted request tasks may still hold a handle.
+    fn drop(&mut self) {
+        let reason: &[u8] = match self.handle.shared.role {
+            Role::Server => b"connection closed by the server",
+            Role::Client => b"connection closed by the client",
+        };
+        self.handle.quic.close(varint(Code::H3_NO_ERROR), reason);
+        self.peer.abort();
+        self.handle.shared.router.close_routes();
     }
 }
 

@@ -63,15 +63,14 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::quicapi;
 use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
 
-use super::control::{serve_peer, stop_requested};
 use super::error::{Code, ConnectionError};
 use super::frame;
+use super::handle::Established;
 // `answers`, `frame`, `settings` and `stream` name `Handle` and `Role`
 // through this module.
 pub(crate) use super::handle::Handle;
@@ -120,21 +119,10 @@ pub const PEER_SETTINGS_WAIT: Duration = Duration::from_millis(333);
 
 /// An accepted HTTP/3 connection.
 pub struct Connection {
-    handle: Handle,
-    /// This endpoint's control stream, kept for the GOAWAY that ends it.
-    control: quicapi::SendStream,
-    /// The QPACK encoder and decoder streams.
-    ///
-    /// Never written to again, and never dropped before the connection is:
-    /// dropping a [`quinn::SendStream`] finishes it, and RFC 9204 §4.2 makes
-    /// the closure of either stream a connection error at the peer. A
-    /// STOP_SENDING on either is seen by [`stop_requested`].
-    _qpack: [quicapi::SendStream; 2],
-    /// The task reading the peer's unidirectional streams and datagrams.
-    peer: JoinHandle<()>,
-    /// When a request stops waiting for the peer's SETTINGS:
-    /// [`PEER_SETTINGS_WAIT`] after [`Self::handshake`] began.
-    settings_wait_until: tokio::time::Instant,
+    /// What both halves hold. Its control stream is kept for the GOAWAY that
+    /// ends the connection, and a request stops waiting for the peer's
+    /// SETTINGS [`PEER_SETTINGS_WAIT`] after [`Self::handshake`] began.
+    core: Established,
     /// The highest request stream id handed to the caller.
     last_accepted: Option<u64>,
     /// The identifier sent in GOAWAY, once [`Self::shutdown`] has sent one.
@@ -181,18 +169,19 @@ impl Connection {
         // before this endpoint's was.
         let settings_wait_until = tokio::time::Instant::now() + PEER_SETTINGS_WAIT;
 
-        let (handle, [control, encoder, decoder]) =
-            Handle::start(quic, within, send_window, dropped_datagrams, Role::Server).await?;
-
-        let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
-        let peer = tokio::spawn(serve_peer(handle.clone(), stopped));
+        let core = Established::start(
+            quic,
+            within,
+            send_window,
+            dropped_datagrams,
+            Role::Server,
+            settings_wait_until,
+            |_| std::future::pending(),
+        )
+        .await?;
 
         Ok(Self {
-            handle,
-            control,
-            _qpack: [encoder, decoder],
-            peer,
-            settings_wait_until,
+            core,
             last_accepted: None,
             going_away: None,
         })
@@ -205,7 +194,7 @@ impl Connection {
     /// while [`PeerSettings::datagrams`] is false. The view is handed out
     /// rather than sampled, for the reason the module documentation gives.
     pub fn peer_settings(&self) -> PeerSettings {
-        self.handle.shared.peer_settings(self.settings_wait_until)
+        self.core.peer_settings()
     }
 
     /// Waits for the next request stream.
@@ -222,11 +211,12 @@ impl Connection {
     pub async fn accept(&mut self) -> Result<Resolver, ConnectionError> {
         loop {
             let (send, recv) = self
+                .core
                 .handle
                 .quic
                 .accept_bi()
                 .await
-                .map_err(|error| self.handle.interpret(error))?;
+                .map_err(|error| self.core.handle.interpret(error))?;
 
             let id = u64::from(send.id());
 
@@ -254,7 +244,7 @@ impl Connection {
             }
 
             self.last_accepted = Some(id);
-            return Ok(Resolver::new(self.handle.clone(), send, recv));
+            return Ok(Resolver::new(self.core.handle.clone(), send, recv));
         }
     }
 
@@ -290,10 +280,11 @@ impl Connection {
         frame::put_header(&mut goaway, frame::GOAWAY, len_u64(varint_len(identifier)));
         put_varint(&mut goaway, identifier);
 
-        // Written before the answer is judged, so the borrow of `self.control`
-        // is over by the time `self.handle` is asked what a failure means.
-        let written = self.control.write_all(&goaway).await;
-        written.map_err(|error| self.handle.critical_write(error))
+        // Written before the answer is judged, so the borrow of
+        // `self.core.control` is over by the time `self.core.handle` is asked
+        // what a failure means.
+        let written = self.core.control.write_all(&goaway).await;
+        written.map_err(|error| self.core.handle.critical_write(error))
     }
 
     /// Ends the connection because this endpoint is done with it, not because
@@ -318,31 +309,7 @@ impl Connection {
     /// It is `Handle::close_for` with that code, so a violation recorded first
     /// is what goes on the wire and what is returned.
     pub fn close_quietly(&self, reason: &'static str) -> ConnectionError {
-        self.handle.close_for(Code::H3_NO_ERROR, reason)
-    }
-}
-
-impl Drop for Connection {
-    /// Closes the QUIC connection and stops reading the peer's streams and
-    /// datagrams.
-    ///
-    /// H3_NO_ERROR is RFC 9114 §8.1's code for when "the connection or stream
-    /// needs to be closed, but there is no error to signal". `quic/mod.rs`
-    /// depends on this happening: it is why `quinn::Connection::close_reason()`
-    /// cannot be used to grade a connection's closing log line, and why the
-    /// error *value* returned by `conn::handle` is graded instead.
-    ///
-    /// It also lets go of the datagrams held for sessions that never claimed
-    /// them, and counts them, here rather than when the last handle goes:
-    /// `quic/mod.rs` writes the closing line, with the drop count, right after
-    /// this, while aborted request tasks may still hold a handle.
-    fn drop(&mut self) {
-        self.handle.quic.close(
-            varint(Code::H3_NO_ERROR),
-            b"connection closed by the server",
-        );
-        self.peer.abort();
-        self.handle.shared.router.close_routes();
+        self.core.handle.close_for(Code::H3_NO_ERROR, reason)
     }
 }
 
