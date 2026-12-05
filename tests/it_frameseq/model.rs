@@ -1,3 +1,10 @@
+//! The model of the control stream that property 1 and its fixed cases are
+//! judged against: the events a script is made of, their bytes on the wire,
+//! and the close code RFC 9114 gives the first offence among them.
+//!
+//! Nothing here touches the server, so a verdict computed here cannot agree
+//! with it by asking it.
+
 use bytes::BytesMut;
 
 use crate::FILL;
