@@ -920,18 +920,12 @@ async fn a_reload_cannot_move_the_listening_socket() {
         "the reloadable half of that file must have applied"
     );
 
-    // And nothing came up on the address it named.
-    let endpoint = common::client_endpoint(&server.ca, &["h3"]);
-    let connecting = endpoint
-        .connect(elsewhere, "localhost")
-        .expect("start connecting");
-    assert!(
-        !matches!(
-            tokio::time::timeout(Duration::from_secs(2), connecting).await,
-            Ok(Ok(_))
-        ),
-        "a reload must not bind the address it was handed"
-    );
+    // And nothing came up on the address it named. The server binds its
+    // socket without SO_REUSEADDR or SO_REUSEPORT, so a bind that succeeds
+    // here shows that nothing holds the address.
+    std::net::UdpSocket::bind(elsewhere).unwrap_or_else(|error| {
+        panic!("a reload must not bind the address it was handed: {error}")
+    });
 }
 
 /// A `SIGHUP` that lands after `SIGTERM` must not reopen the door.
