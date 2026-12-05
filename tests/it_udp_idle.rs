@@ -48,8 +48,8 @@ use volto::datagram;
 /// warns about — because no test can wait out a realistic one.
 const NOMINAL: Duration = Duration::from_secs(1);
 
-/// How long the flood keeps running after the deadline it is trying to hold
-/// open has passed.
+/// The longest the flood keeps running after the deadline it is trying to hold
+/// open has passed, if the session has not closed by then.
 ///
 /// Long enough that the deadline is unambiguously behind the session while the
 /// queue is still being supplied, which is the situation in which the unfixed
@@ -89,8 +89,17 @@ async fn a_flooded_session_closes_once_the_flood_stops_and_the_flood_crosses_not
     let (target, received) = spawn_silent_udp_target().await;
     let mut client = H3Client::connect(&server).await;
 
-    let (qsid, _stream) = open_udp_session(&mut client, &server, target).await;
+    let (qsid, stream) = open_udp_session(&mut client, &server, target).await;
     let mark = buffer.mark();
+
+    // The session's idle close, found by its own stream id and timeout: the
+    // line carries no other field that names the session.
+    let this_session = format!(
+        "stream_id={} timeout_secs={}",
+        stream.id(),
+        NOMINAL.as_secs()
+    );
+    let idle_close = ["udp session idle timeout", this_session.as_str()];
 
     // The flood starts first, and its own first payload is the one the budget
     // allows: that packet crosses, arms the deadline, and every one after it is
@@ -150,22 +159,21 @@ async fn a_flooded_session_closes_once_the_flood_stops_and_the_flood_crosses_not
     }
     let armed = Instant::now();
 
-    // Hold the flood over the whole deadline window and past it, then stop it
+    // Hold the flood until the session closes or until the deadline window and
+    // `FLOOD_OVERRUN` past it are over, whichever is first, then stop it
     // deliberately before judging. Judging during the flood is what a loaded
-    // machine defeats (see `SLACK`). On a quiet host the close lands mid-flood
-    // at ~1 s and the
-    // wait below finds the line already written; the flood outliving the close
-    // costs nothing, since `send_datagram` on a closing connection just starts
-    // failing.
-    tokio::time::sleep(NOMINAL + FLOOD_OVERRUN).await;
+    // machine defeats (see `SLACK`), so a close not seen by then is waited for
+    // below with the flood stopped. On a quiet host the close lands mid-flood
+    // at about 1 s, so the flood ran while the deadline did either way.
+    let flood_until = armed + NOMINAL + FLOOD_OVERRUN;
+    while Instant::now() < flood_until && buffer.lines_since(mark, &idle_close).is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     flood.abort();
 
     let give_up = Instant::now() + SLACK;
     let closed = loop {
-        if !buffer
-            .lines_since(mark, &["udp session idle timeout"])
-            .is_empty()
-        {
+        if !buffer.lines_since(mark, &idle_close).is_empty() {
             break true;
         }
         if Instant::now() >= give_up {
