@@ -672,10 +672,19 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
     send(&first_socket, first_relay, newest, b"new").await;
     assert_eq!(receive(&first_socket).await, (newest, b"new".to_vec()));
 
+    let client = format!(
+        "client={} ",
+        second_socket.local_addr().expect("an address")
+    );
     drop(second);
     log.wait_for_line(
         mark,
-        &["udp association ended", "flows=0 ", "dropped_no_slot=2 "],
+        &[
+            "udp association ended",
+            &client,
+            "flows=0 ",
+            "dropped_no_slot=2 ",
+        ],
     )
     .await;
 }
