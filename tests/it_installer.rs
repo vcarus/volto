@@ -830,7 +830,8 @@ fn server_accepts_username(name: &str) -> bool {
 /// arguments in `chown.log`. `install` records its arguments in `install.log`,
 /// drops its `-o` and `-g` arguments, which name a user this host does not
 /// have, and runs the real `install`. `mv` counts its calls in `mv-calls`
-/// beside it.
+/// beside it. `sleep` returns at once: the installer waits before its health
+/// check and before its report, and the stand-in `systemctl` answers at once.
 fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str) -> PathBuf {
     let dir = root.join("stubs");
     fs::create_dir_all(&dir).expect("the stub directory must be creatable");
@@ -840,6 +841,7 @@ fn plant_root_stubs(root: &Path, fail_at: usize, service_status: &str) -> PathBu
         "#!/bin/sh\nif [ \"$#\" -eq 1 ] && [ \"$1\" = -u ]; then echo 0; fi\nexit 0\n",
     );
     plant_systemctl(&dir, Service::steady(service_status));
+    write_executable(&dir.join("sleep"), "#!/bin/sh\nexit 0\n");
     write_executable(&dir.join("apt-get"), "#!/bin/sh\nexit 0\n");
     write_executable(
         &dir.join("chown"),
