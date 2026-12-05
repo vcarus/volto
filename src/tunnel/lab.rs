@@ -26,12 +26,13 @@ use super::{Admitted, Later, SlowAddresses, later_addresses};
 
 /// The value `future` has *without waiting*, or `None` if it would wait.
 ///
-/// The negative half of every deadline in [`super::resolve`] and in
-/// [`super::tcp`]: a timer that has not fired is a future that is still
+/// The negative half of a deadline, for [`super::resolve`] and for the tests
+/// of the walk, the relay and the other modules that use it: a timer that has
+/// not fired is a future that is still
 /// pending, and one poll is the whole question. Polled through a bare waker
 /// rather than awaited, so a `None` is the future's own answer and not a
 /// race with the runtime: `tokio::time` advances only where a test says
-/// so, and nothing in either module wakes anything but a timer.
+/// so, and nothing there wakes anything but a timer.
 pub(crate) fn poll_once<F: std::future::Future>(
     mut future: std::pin::Pin<&mut F>,
 ) -> Option<F::Output> {

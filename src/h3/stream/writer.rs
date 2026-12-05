@@ -17,17 +17,15 @@ use crate::quicapi;
 /// is one chunk for quinn. Both halves send their HEADERS through here: the
 /// server its responses, the client half its requests.
 ///
-/// The first capacity is sized for the responses this server sends, a status
-/// and at most two short fields, so one allocation usually serves for those.
-/// A request is often longer: an extended CONNECT with its `:protocol`, its
-/// expanded `:path` and an HTTP Basic credential passes 128 bytes, and so
-/// may a classic CONNECT with a long credential. Such a section grows the
-/// buffer as any `BytesMut` does, which for a request is usually one
-/// reallocation.
+/// The first capacity holds what either half sends: a response is a status
+/// and at most two short fields, and a request with its `:protocol`, its
+/// expanded `:path` and an HTTP Basic credential is usually 140 to 170 bytes.
+/// So one allocation serves both, and a longer section grows the buffer as any
+/// `BytesMut` does.
 pub(in crate::h3) fn headers_frame<'a>(
     lines: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Bytes {
-    let mut block = BytesMut::with_capacity(128);
+    let mut block = BytesMut::with_capacity(256);
     block.resize(frame::DATA_HEADER_ROOM, 0);
     qpack::encode(&mut block, lines);
     frame::seal(frame::HEADERS, block)
