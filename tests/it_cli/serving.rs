@@ -1,0 +1,662 @@
+//! A server that runs: its readiness and keep-alives, the signals it takes,
+//! and its reloads.
+
+use super::*;
+
+/// A volto serving a real certificate on a loopback port of its own, with
+/// its stdout read line by line.
+///
+/// `JOURNAL_STREAM`, `RUST_LOG` and the three variables of the notification
+/// protocol are removed before `env` is set, so the run depends on none of
+/// the test runner's own.
+struct Serving {
+    child: Reaped,
+    lines: std::sync::mpsc::Receiver<String>,
+    seen: Vec<String>,
+    addr: std::net::SocketAddr,
+    ca: rustls::pki_types::CertificateDer<'static>,
+}
+
+impl Serving {
+    /// Starts the binary on a configuration written into `dir`, with `body`
+    /// appended to it and stdin and both output streams piped and nothing
+    /// reading or writing them yet. Returns the child, the address it listens
+    /// on and its certificate.
+    fn spawn(
+        dir: &Path,
+        body: &str,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> (
+        Reaped,
+        std::net::SocketAddr,
+        rustls::pki_types::CertificateDer<'static>,
+    ) {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("a self-signed certificate must be generated");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        fs::write(&cert, issued.cert.pem()).expect("the cert must be writable");
+        fs::write(&key, issued.signing_key.serialize_pem()).expect("the key must be writable");
+
+        // A port the kernel just handed out and this test let go of, so that
+        // the test knows which port to ask about afterwards.
+        let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("an ephemeral port must be free");
+        let path = dir.join("config.toml");
+        write_private(
+            &path,
+            &loadable_config_text(&cert, &key, &addr.to_string(), SECRET, body),
+        );
+
+        let child = Command::new(real_binary())
+            .args(["--config", path.to_str().unwrap()])
+            .env_remove("JOURNAL_STREAM")
+            .env_remove("RUST_LOG")
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("WATCHDOG_USEC")
+            .env_remove("WATCHDOG_PID")
+            // Plain text, so a line can be matched on its fields.
+            .env("NO_COLOR", "1")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the volto binary must be runnable");
+        (Reaped(child), addr, issued.cert.der().clone())
+    }
+
+    /// Starts the binary as [`Self::spawn`] does and reads its stdout.
+    fn start(dir: &Path, body: &str, env: &[(&str, &std::ffi::OsStr)]) -> Self {
+        let (mut child, addr, ca) = Self::spawn(dir, body, env);
+        let lines = lines_of(child.0.stdout.take().expect("stdout is piped"));
+
+        Self {
+            child,
+            lines,
+            seen: Vec::new(),
+            addr,
+            ca,
+        }
+    }
+
+    /// Reads stdout until a line contains `needle`, failing on an exit or
+    /// after 20 s.
+    #[track_caller]
+    fn wait_for(&mut self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.0.try_wait().expect("the child must be waitable") {
+                panic!(
+                    "volto exited with {status} while waiting for {needle:?}; stdout so far:\n{}",
+                    self.seen.join("\n")
+                );
+            }
+            if let Ok(line) = self.lines.recv_timeout(Duration::from_millis(20)) {
+                let found = line.contains(needle);
+                self.seen.push(line);
+                if found {
+                    return;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {needle:?} within 20 s; stdout so far:\n{}",
+                self.seen.join("\n")
+            );
+        }
+    }
+
+    /// Stops the server with `SIGTERM` and returns its exit status with
+    /// every stdout line it wrote.
+    fn stop(mut self) -> (std::process::ExitStatus, Vec<String>, String) {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        kill_process(Pid::from_child(&self.child.0), Signal::TERM)
+            .expect("SIGTERM must be deliverable");
+        // Read to the pipe's end, which the exit closes, before the wait, so
+        // that a child with a full pipe is not waited for while it waits.
+        let mut stderr = Vec::new();
+        if let Some(mut pipe) = self.child.0.stderr.take() {
+            use std::io::Read as _;
+            pipe.read_to_end(&mut stderr)
+                .expect("the child's stderr must be readable");
+        }
+        let status = self.child.0.wait().expect("the child must be waitable");
+        // The reader thread ends at the pipe's end, which the exit closes.
+        self.seen.extend(self.lines.iter());
+        (
+            status,
+            self.seen,
+            String::from_utf8_lossy(&stderr).into_owned(),
+        )
+    }
+}
+
+/// The lines of `pipe`, sent one at a time by a thread that reads it until it
+/// closes or nobody receives.
+fn lines_of(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+    use std::io::{BufRead, BufReader};
+
+    let (sender, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// A child that is killed and reaped when this is dropped, so that a test
+/// which fails before it stops its server leaves no process behind.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A server that can write neither its log nor a complaint about it still
+/// starts, and still stops on `SIGTERM`.
+///
+/// The test closes the reading ends of the server's stdout and stderr, so every
+/// write to either fails with a broken pipe. tracing-subscriber's default is to
+/// report a log line it could not write with `eprintln!`, and `eprintln!`
+/// panics when stderr cannot be written. The server turns that report off
+/// (`log_internal_errors(false)`), so a broken pipe costs the line and nothing
+/// else. `READY=1` on a notification socket is how the test knows the server is
+/// up without reading its output, and the second keep-alive after it is how
+/// the test knows the startup line has been written.
+#[test]
+fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
+    use std::os::unix::net::UnixDatagram;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "log-closed", &[]);
+    let socket = dir.join("notify");
+    let receiver = UnixDatagram::bind(&socket).expect("the notification socket must bind");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("a read timeout");
+    let (mut child, _addr, _ca) = Serving::spawn(
+        &dir,
+        "",
+        &[
+            ("NOTIFY_SOCKET", socket.as_os_str()),
+            ("WATCHDOG_USEC", std::ffi::OsStr::new("200000")),
+        ],
+    );
+    drop(child.0.stdout.take());
+    drop(child.0.stderr.take());
+
+    let mut buf = [0u8; 64];
+    let len = receiver
+        .recv(&mut buf)
+        .expect("READY=1 must arrive within 20 s from a server that cannot write its log");
+    assert_eq!(&buf[..len], b"READY=1");
+    // The accept loop writes its startup line, the first write after
+    // `READY=1` that has to fail without a panic, before it awaits anything.
+    // `with_keep_alive` polls it and the keep-alive in one future, and the
+    // keep-alive sends its first `WATCHDOG=1` on its first poll, so a second
+    // one is sent only after the accept loop has been polled.
+    for keep_alive in 1..=2 {
+        let len = receiver
+            .recv(&mut buf)
+            .unwrap_or_else(|error| panic!("keep-alive {keep_alive} must arrive: {error}"));
+        assert_eq!(&buf[..len], b"WATCHDOG=1", "keep-alive {keep_alive}");
+    }
+
+    kill_process(Pid::from_child(&child.0), Signal::TERM).expect("SIGTERM must be deliverable");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().expect("the child must be waitable") {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server was still running 20 s after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "the server must stop cleanly on SIGTERM: {status}"
+    );
+}
+
+/// Under `Type=notify` the server says `READY=1` once its listener is bound,
+/// and not before, and under `WatchdogSec=` keep-alives follow.
+///
+/// The test owns the notification socket, as systemd does. When the message
+/// arrives the test tries to bind the server's port itself, and that bind has
+/// to fail: the server's socket already holds it. `WATCHDOG_USEC` is 200 ms, so
+/// a keep-alive is due every 100 ms, and at least two have to arrive.
+#[test]
+fn readiness_is_sent_once_the_listener_is_bound_and_keep_alives_follow() {
+    use std::os::unix::net::UnixDatagram;
+
+    let dir = scratch_tree("cli", "ready", &[]);
+    let socket = dir.join("notify");
+    let receiver = UnixDatagram::bind(&socket).expect("the notification socket must bind");
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("a read timeout");
+    let serving = Serving::start(
+        &dir,
+        "",
+        &[
+            ("NOTIFY_SOCKET", socket.as_os_str()),
+            ("WATCHDOG_USEC", std::ffi::OsStr::new("200000")),
+        ],
+    );
+
+    let mut buf = [0u8; 256];
+    let len = receiver
+        .recv(&mut buf)
+        .expect("READY=1 must arrive within 20 s");
+    assert_eq!(&buf[..len], b"READY=1");
+    let probe = std::net::UdpSocket::bind(serving.addr);
+    assert_eq!(
+        probe.as_ref().map_err(std::io::Error::kind).err(),
+        Some(std::io::ErrorKind::AddrInUse),
+        "the listener must be bound by the time READY=1 arrives: {probe:?}"
+    );
+    for keep_alive in 1..=2 {
+        let len = receiver
+            .recv(&mut buf)
+            .unwrap_or_else(|error| panic!("keep-alive {keep_alive} must arrive: {error}"));
+        assert_eq!(&buf[..len], b"WATCHDOG=1", "keep-alive {keep_alive}");
+    }
+
+    let (status, lines, stderr) = serving.stop();
+    assert!(
+        status.success(),
+        "volto must stop cleanly on SIGTERM: {status} {stderr}\n{}",
+        lines.join("\n")
+    );
+}
+
+/// A notification socket nobody listens on is one WARN line, and the server
+/// starts and serves without notifications.
+#[test]
+fn a_notification_socket_nobody_listens_on_is_one_warning_and_no_outage() {
+    let dir = scratch_tree("cli", "notify-absent", &[]);
+    let socket = dir.join("nobody");
+    let mut serving = Serving::start(
+        &dir,
+        "",
+        &[
+            ("NOTIFY_SOCKET", socket.as_os_str()),
+            ("WATCHDOG_USEC", std::ffi::OsStr::new("200000")),
+        ],
+    );
+    serving.wait_for("accepting QUIC connections");
+
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the client");
+    runtime.block_on(async {
+        let endpoint = common::client_endpoint(&serving.ca, &["h3"]);
+        let connection = common::finish_connect(&endpoint, serving.addr)
+            .await
+            .expect("the server must complete a QUIC handshake");
+        connection.close(0u32.into(), b"done");
+        endpoint.wait_idle().await;
+    });
+
+    let (status, lines, stderr) = serving.stop();
+    assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
+    // Only the lines of `volto::systemd`, by the target the formatter prints,
+    // are counted, at every level the shipped filter keeps. Startup has WARN
+    // lines of its own that depend on the host, such as a socket buffer the
+    // kernel capped, which a Linux runner at its default `rmem_max` writes.
+    let warnings: Vec<&String> = lines
+        .iter()
+        .filter(|line| {
+            line.contains(" volto::systemd")
+                && [" INFO ", " WARN ", " ERROR "]
+                    .iter()
+                    .any(|level| line.contains(level))
+        })
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "exactly one line about notifications: {warnings:#?}\n{}",
+        lines.join("\n")
+    );
+    assert!(
+        warnings[0].contains("WARN") && warnings[0].contains("log_id=\"h6ro04gv\""),
+        "the line is the WARN for a socket that cannot be reached: {}",
+        warnings[0]
+    );
+}
+
+/// A filter that hides WARN for this server still lets the configuration
+/// warnings reach the operator: they are written to stderr as well, once each.
+///
+/// `log.level = "error"` is an accepted value, and the configuration warnings
+/// are WARN lines, so without the copy a server whose file switches
+/// authentication off would start with no line about it. The copy carries the
+/// warning priority when journald reads stderr. Where the filter shows WARN,
+/// stderr stays empty and the warning is the log line alone. `READY=1` comes
+/// after the warnings, so the server is stopped only once they are written.
+#[test]
+fn a_filter_that_hides_warnings_does_not_hide_the_configuration_warnings() {
+    use std::os::unix::net::UnixDatagram;
+
+    const WARNING: &str = "security.allow_private_networks is on";
+
+    for (name, level, journal, copy) in [
+        ("error", "error", None, Some("warning: ")),
+        (
+            "error-journal",
+            "warn,volto=error",
+            Some("8:12345"),
+            Some("<4>warning: "),
+        ),
+        ("info", "info", None, None),
+    ] {
+        let dir = scratch_tree("cli", &format!("hidden-warnings-{name}"), &[]);
+        let socket = dir.join("notify");
+        let receiver = UnixDatagram::bind(&socket).expect("the notification socket must bind");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("a read timeout");
+        let mut env = vec![("NOTIFY_SOCKET", socket.as_os_str())];
+        if let Some(value) = journal {
+            env.push(("JOURNAL_STREAM", std::ffi::OsStr::new(value)));
+        }
+        let serving = Serving::start(
+            &dir,
+            &format!("[security]\nallow_private_networks = true\n[log]\nlevel = \"{level}\"\n"),
+            &env,
+        );
+
+        let mut buf = [0u8; 64];
+        let len = receiver
+            .recv(&mut buf)
+            .unwrap_or_else(|error| panic!("{name}: READY=1 must arrive within 20 s: {error}"));
+        assert_eq!(&buf[..len], b"READY=1", "{name}");
+
+        let (status, lines, stderr) = serving.stop();
+        assert!(status.success(), "{name}: {status} {stderr}");
+        let copies: Vec<&str> = stderr.lines().filter(|l| l.contains(WARNING)).collect();
+        let logged = lines.iter().filter(|l| l.contains(WARNING)).count();
+        match copy {
+            Some(prefix) => {
+                assert_eq!(copies.len(), 1, "{name}: one copy on stderr:\n{stderr}");
+                assert!(
+                    copies[0].starts_with(&format!("{prefix}{WARNING}")),
+                    "{name}: the copy starts with {prefix:?}: {:?}",
+                    copies[0]
+                );
+                assert_eq!(logged, 0, "{name}: the filter hides the log line");
+            }
+            None => {
+                assert!(copies.is_empty(), "{name}: no copy on stderr:\n{stderr}");
+                assert_eq!(logged, 1, "{name}: the log line:\n{}", lines.join("\n"));
+            }
+        }
+    }
+}
+
+/// A reload's configuration warnings reach stderr as well when the filter in
+/// force hides WARN at the target the reload logs from.
+///
+/// The filter in force is the one before the reload: a reloaded `log.level`
+/// is applied only after the reload's own lines are written, and this file
+/// keeps the level anyway. A reload that
+/// empties `[auth] users` makes the server an open proxy, and under
+/// `log.level = "error"` its warning would otherwise be written nowhere.
+/// `warn,volto::quic=error` shows WARN at startup and hides it at the reload's
+/// target. The test reads stderr until the copy arrives.
+#[test]
+fn a_filter_that_hides_warnings_does_not_hide_a_reloads_configuration_warnings() {
+    use std::os::unix::net::UnixDatagram;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    const WARNING: &str = "[auth].users is empty, so authentication is DISABLED";
+
+    for (name, level, journal, prefix) in [
+        ("error", "error", None, "warning: "),
+        (
+            "quic-journal",
+            "warn,volto::quic=error",
+            Some("8:12345"),
+            "<4>warning: ",
+        ),
+    ] {
+        let dir = scratch_tree("cli", &format!("reload-hidden-{name}"), &[]);
+        let socket = dir.join("notify");
+        let receiver = UnixDatagram::bind(&socket).expect("the notification socket must bind");
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("a read timeout");
+        let mut env = vec![("NOTIFY_SOCKET", socket.as_os_str())];
+        if let Some(value) = journal {
+            env.push(("JOURNAL_STREAM", std::ffi::OsStr::new(value)));
+        }
+        let log = format!("[log]\nlevel = \"{level}\"\n");
+        let mut serving = Serving::start(&dir, &log, &env);
+        let copies = lines_of(serving.child.0.stderr.take().expect("stderr is piped"));
+
+        let mut buf = [0u8; 64];
+        let len = receiver
+            .recv(&mut buf)
+            .unwrap_or_else(|error| panic!("{name}: READY=1 must arrive within 20 s: {error}"));
+        assert_eq!(&buf[..len], b"READY=1", "{name}");
+
+        write_private(
+            &dir.join("config.toml"),
+            &format!(
+                "{}[auth]\nusers = []\n{log}",
+                server_section(
+                    &dir.join("cert.pem"),
+                    &dir.join("key.pem"),
+                    &serving.addr.to_string()
+                )
+            ),
+        );
+        kill_process(Pid::from_child(&serving.child.0), Signal::HUP)
+            .expect("SIGHUP must be deliverable");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = Vec::new();
+        let copy = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match copies.recv_timeout(left) {
+                Ok(line) if line.contains(WARNING) => break line,
+                Ok(line) => seen.push(line),
+                Err(_) => panic!(
+                    "{name}: no copy of the reload's warning on stderr within 20 s; \
+                     stderr so far:\n{}",
+                    seen.join("\n")
+                ),
+            }
+        };
+        assert!(
+            copy.starts_with(&format!("{prefix}{WARNING}")),
+            "{name}: the copy starts with {prefix:?}: {copy:?}"
+        );
+
+        let (status, lines, _) = serving.stop();
+        assert!(status.success(), "{name}: {status}");
+        assert!(
+            !lines.iter().any(|l| l.contains(WARNING)),
+            "{name}: the filter hides the log line:\n{}",
+            lines.join("\n")
+        );
+    }
+}
+
+/// Rewrites the configuration [`Serving::spawn`] wrote into `dir`, with
+/// `listen` and `[log] level` given.
+fn rewrite_serving_config(dir: &Path, listen: &str, level: &str) {
+    write_private(
+        &dir.join("config.toml"),
+        &loadable_config_text(
+            &dir.join("cert.pem"),
+            &dir.join("key.pem"),
+            listen,
+            SECRET,
+            &format!("[log]\nlevel = \"{level}\"\n"),
+        ),
+    );
+}
+
+/// A reload applies a changed `log.level` to the server that is running.
+///
+/// The server starts at `info`, and a reload lowers it to `warn`. The next
+/// reload shows that the new filter is in force: its INFO line `received
+/// SIGHUP` is not written, while the WARN its changed `server.listen` draws is.
+/// A reload back to `info` writes the INFO line that reports the change.
+#[test]
+fn a_reload_applies_a_changed_log_level() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "reload-level", &[]);
+    let mut serving = Serving::start(&dir, "[log]\nlevel = \"info\"\n", &[]);
+    serving.wait_for("accepting QUIC connections");
+    let pid = Pid::from_child(&serving.child.0);
+    let bound = serving.addr.to_string();
+
+    rewrite_serving_config(&dir, &bound, "warn");
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("configuration reloaded");
+
+    let mark = serving.seen.len();
+    rewrite_serving_config(&dir, "127.0.0.1:1", "warn");
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("server.listen changed");
+    let since = &serving.seen[mark..];
+    assert!(
+        !since.iter().any(|line| line.contains("received SIGHUP")),
+        "the reload to warn hides INFO lines from then on:\n{}",
+        since.join("\n")
+    );
+
+    rewrite_serving_config(&dir, &bound, "info");
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("log_id=\"retzfd0c\"");
+    let line = serving.seen.last().expect("the line just read");
+    assert!(
+        line.contains(" INFO ") && line.contains("previous=warn level=info"),
+        "the change back to info is reported with both levels: {line}"
+    );
+
+    let (status, lines, stderr) = serving.stop();
+    assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
+}
+
+/// A `RUST_LOG` that chose the filter at startup keeps it across a reload that
+/// changes `log.level`, and the change is reported once.
+///
+/// The first reload writes the WARN, and a second reload of the same file does
+/// not repeat it. A third reload is sent only so that its INFO line `received
+/// SIGHUP`, written after the second reload has applied its level, marks the
+/// end of what the second one wrote. That line is also what shows that INFO
+/// lines are still written under `RUST_LOG=info` after the file asked for
+/// `warn`.
+#[test]
+fn a_rust_log_keeps_its_filter_when_a_reload_changes_the_level() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "reload-level-rust-log", &[]);
+    let mut serving = Serving::start(
+        &dir,
+        "[log]\nlevel = \"info\"\n",
+        &[("RUST_LOG", std::ffi::OsStr::new("info"))],
+    );
+    serving.wait_for("accepting QUIC connections");
+    let pid = Pid::from_child(&serving.child.0);
+
+    rewrite_serving_config(&dir, &serving.addr.to_string(), "warn");
+    for _ in 0..2 {
+        kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+        serving.wait_for("configuration reloaded");
+    }
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    serving.wait_for("received SIGHUP");
+
+    let warnings: Vec<&String> = serving
+        .seen
+        .iter()
+        .filter(|line| line.contains("log_id=\"7xbev1yj\""))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "one warning for one change:\n{}",
+        serving.seen.join("\n")
+    );
+    assert!(
+        warnings[0].contains(" WARN ")
+            && warnings[0].contains("previous=info configured=warn rust_log=info"),
+        "the warning names the file's levels and RUST_LOG: {}",
+        warnings[0]
+    );
+
+    let (status, lines, stderr) = serving.stop();
+    assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
+}
+
+/// Under `Type=notify` the unit is active only once the server has sent
+/// `READY=1`, which is after the handler exists. A `SIGHUP` sent by other means,
+/// such as `kill` or a renewal hook that does not go through systemd, can still
+/// arrive earlier. Until a handler is installed
+/// the signal's default action ends the process, and systemd does not restart a
+/// service that died by `SIGHUP` unless the unit says so. The startup warnings
+/// are written before `Server::bind`. The handler has to exist by then, so the
+/// signal sent at a warning line must come back as a reload, and the process
+/// must still stop cleanly on `SIGTERM`.
+///
+/// Without help the window between the warning line and `Server::bind` lasts
+/// microseconds, and the signal sent here reaches the process only after the
+/// line has crossed a pipe, a reader thread and a channel; a handler created
+/// inside that window would pass. So a debug build run with
+/// `VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS` waits for a line on stdin after the
+/// warnings, the signal is sent during that wait, and the line is written
+/// after it. A release build has no such wait (`cfg(debug_assertions)` in
+/// `src/bin/volto/main.rs`), so under `cargo test --release` this catches
+/// only a handler created after `Server::bind`.
+#[test]
+fn a_sighup_during_startup_is_taken_as_a_reload() {
+    use std::io::Write;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let dir = scratch_tree("cli", "early-sighup", &[]);
+    // A keep-alive of 0 draws a startup warning, so there is a line to send
+    // the signal at.
+    let mut serving = Serving::start(
+        &dir,
+        "\n[limits]\nkeep_alive_interval = 0\n",
+        &[(
+            "VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS",
+            std::ffi::OsStr::new("1"),
+        )],
+    );
+    let pid = Pid::from_child(&serving.child.0);
+    let mut stdin = serving.child.0.stdin.take().expect("stdin is piped");
+
+    serving.wait_for("limits.keep_alive_interval = 0");
+    // The process is now waiting for this line, before `Server::bind`. A
+    // signal whose action is still the default ends it at once, before the
+    // line can be read.
+    kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
+    writeln!(stdin, "go").expect("the paused process must read its stdin");
+    serving.wait_for("received SIGHUP");
+
+    let (status, _, stderr) = serving.stop();
+    assert!(
+        status.success(),
+        "volto must stop cleanly on SIGTERM after the reload: {status} {stderr}"
+    );
+}
