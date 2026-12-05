@@ -455,7 +455,7 @@ where
 #[tokio::test(start_paused = true)]
 async fn the_connect_budget_bounds_a_target_that_never_answers() {
     let addresses = [address("192.0.2.1:443")];
-    let budget = Duration::from_secs(10);
+    let budget = Duration::from_secs(crate::config::DEFAULT_CONNECT_TIMEOUT);
 
     let mut attempt = Box::pin(connect_any_with(&addresses, Some(budget), |_| {
         std::future::pending::<io::Result<TcpStream>>()
@@ -531,8 +531,8 @@ async fn every_address_draws_on_the_same_budget() {
 ///
 /// Eight addresses that never answer. At 500 ms the deadline comes at the
 /// moment the third would start, and the deadline is checked first, so two
-/// are started. At two and at the default ten seconds four are started, at
-/// 0, 250, 500 and 750 ms, and no more, because
+/// are started. At two seconds, at the shipped default and at ten seconds
+/// four are started, at 0, 250, 500 and 750 ms, and no more, because
 /// [`crate::tunnel::MAX_ATTEMPTS_IN_FLIGHT`] are then in flight. The paused
 /// clock moves only to the next timer, so the time the walk took is
 /// exact: the budget, to the nanosecond.
@@ -542,7 +542,8 @@ async fn attempts_in_flight_together_never_extend_the_budget() {
         .map(|host| address(&format!("192.0.2.{host}:443")))
         .collect();
 
-    for (millis, tried) in [(500, 2), (2_000, 4), (10_000, 4)] {
+    let default = crate::config::DEFAULT_CONNECT_TIMEOUT * 1_000;
+    for (millis, tried) in [(500, 2), (2_000, 4), (default, 4), (10_000, 4)] {
         let budget = Duration::from_millis(millis);
         let seconds = budget.as_secs_f64();
         let attempted = std::cell::RefCell::new(Vec::new());
