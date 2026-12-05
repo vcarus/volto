@@ -250,16 +250,13 @@ async fn a_refused_name_is_logged_escaped_by_both_gates() {
         let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("bind a probe");
-        let remote = format!(
-            "remote={}",
-            probe.local_addr().expect("the probe's address")
-        );
+        let local = probe.local_addr().expect("the probe's address");
         let mark = log.mark();
         probe
             .send_to(&datagram, server.addr)
             .await
             .expect("send the probe");
-        let line = log.wait_for_line(mark, &[text, &remote]).await;
+        let line = log.wait_for_own_line(mark, local, &[text]).await;
         assert!(line.contains(HOSTILE_LOGGED), "{text}: {line}");
         assert!(
             !log.since(mark).contains(['\r', '\u{1b}']),

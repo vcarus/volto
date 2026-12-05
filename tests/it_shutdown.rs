@@ -706,21 +706,21 @@ async fn the_drain_lines_carry_the_remote() {
     let target = spawn_echo_target().await;
     let mut client = H3Client::connect(&server).await;
     let remote = client.local_addr().to_string();
-    let needle = format!("remote={remote}");
     let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
 
     let mark = buffer.mark();
     server.shutdown();
     let sent = buffer
-        .wait_for_line(mark, &[" INFO ", "sent GOAWAY, draining tunnels", &needle])
+        .wait_for_own_line(mark, &remote, &[" INFO ", "sent GOAWAY, draining tunnels"])
         .await;
     assert_eq!(common::field_text(&sent, "remote"), remote, "{sent}");
 
     close_and_drain(&mut stream).await;
     let finished = buffer
-        .wait_for_line(
+        .wait_for_own_line(
             mark,
-            &[" INFO ", "every tunnel finished after GOAWAY", &needle],
+            &remote,
+            &[" INFO ", "every tunnel finished after GOAWAY"],
         )
         .await;
     assert_eq!(

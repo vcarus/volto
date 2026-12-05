@@ -245,6 +245,31 @@ fn a_field_at_the_start_of_the_line_is_read() {
     assert_eq!(maybe_field(FIELDS, "x_remote"), Some("192.0.2.1:51001"));
 }
 
+/// A line is a connection's own when its `remote` field is that address
+/// exactly: at the end of the line or before another field, and never for an
+/// address that only begins with it.
+#[test]
+fn a_line_is_own_by_its_whole_remote_field() {
+    use crate::common::is_own;
+    assert!(is_own(
+        "dropping a first flight remote=192.0.2.1:5000",
+        "192.0.2.1:5000"
+    ));
+    assert!(is_own(
+        "connection closed remote=192.0.2.1:5000 reason=\"idle\"",
+        "192.0.2.1:5000"
+    ));
+    assert!(!is_own(
+        "connection closed remote=192.0.2.1:50001 reason=\"idle\"",
+        "192.0.2.1:5000"
+    ));
+    assert!(!is_own(
+        "dropping a first flight remote=192.0.2.1:50001",
+        "192.0.2.1:5000"
+    ));
+    assert!(!is_own("x_remote=192.0.2.1:5000 len=20", "192.0.2.1:5000"));
+}
+
 /// A missing field is `None` to `maybe_field`, 0 to `number`, and a panic
 /// that names the field to `field_text`.
 #[test]

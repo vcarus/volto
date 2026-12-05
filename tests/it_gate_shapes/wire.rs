@@ -642,10 +642,7 @@ async fn a_flight_with_a_packet_quinn_reads_otherwise_is_logged_as_unmatched() {
     let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind a probe");
-    let remote = format!(
-        "remote={}",
-        probe.local_addr().expect("the probe's address")
-    );
+    let local = probe.local_addr().expect("the probe's address");
     let mark = log.mark();
     for datagram in &flight {
         probe
@@ -653,10 +650,10 @@ async fn a_flight_with_a_packet_quinn_reads_otherwise_is_logged_as_unmatched() {
             .await
             .expect("send the probe");
     }
-    log.wait_for_line(
+    log.wait_for_own_line(
         mark,
+        local,
         &[
-            &remote,
             "dropping a first flight: one of its packets is one quinn would not read as the \
              gate reads it",
         ],

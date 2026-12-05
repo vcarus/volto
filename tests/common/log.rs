@@ -87,19 +87,37 @@ impl SharedBuffer {
     ///
     /// The tests of a binary share this buffer, so a test finds its own line
     /// by the connection's `remote` field: the client's address as the server
-    /// sees it, which only that client has. The needle is `remote=<local>`
-    /// followed by a space, the separator before the next field. Without the
-    /// space, `remote=127.0.0.1:5000` would also match a line about
-    /// `remote=127.0.0.1:50001`, another test's client. Every line the server
-    /// writes with a `remote` field has a field after it.
+    /// sees it, which only that client has. The field is read whole
+    /// ([`maybe_field`]) and compared with `local`, so `127.0.0.1:5000` does
+    /// not match a line about `remote=127.0.0.1:50001`, another test's client,
+    /// as a needle of `remote=127.0.0.1:5000` would. That holds where `remote`
+    /// is the last field of its line as well as where another follows.
     pub async fn wait_for_own_line(
         &self,
         mark: usize,
         local: impl std::fmt::Display,
         needles: &[&str],
     ) -> String {
-        let own = own_remote(local);
-        self.wait_for_line(mark, &with_own(needles, &own)).await
+        let local = local.to_string();
+        let deadline = Instant::now() + TIMEOUT;
+
+        loop {
+            if let Some(line) = self
+                .own_lines_since(mark, &local, needles)
+                .into_iter()
+                .next()
+            {
+                return line;
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "no line with remote={local} containing {needles:?} within {TIMEOUT:?}; log \
+                 was:\n{}",
+                self.since(mark)
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     /// The lines logged after `mark` that contain every one of `needles` and
@@ -111,21 +129,18 @@ impl SharedBuffer {
         local: impl std::fmt::Display,
         needles: &[&str],
     ) -> Vec<String> {
-        let own = own_remote(local);
-        self.lines_since(mark, &with_own(needles, &own))
+        let local = local.to_string();
+        self.lines_since(mark, needles)
+            .into_iter()
+            .filter(|line| is_own(line, &local))
+            .collect()
     }
 }
 
-/// The needle of [`SharedBuffer::wait_for_own_line`].
-fn own_remote(local: impl std::fmt::Display) -> String {
-    format!("remote={local} ")
-}
-
-/// `needles` and then `own`.
-fn with_own<'a>(needles: &[&'a str], own: &'a str) -> Vec<&'a str> {
-    let mut all = needles.to_vec();
-    all.push(own);
-    all
+/// Whether `line` was written for the connection whose client is at `local`:
+/// its `remote` field, read whole, is that address.
+pub fn is_own(line: &str, local: &str) -> bool {
+    maybe_field(line, "remote") == Some(local)
 }
 
 /// Reads a numeric field's value off a formatted log line.
