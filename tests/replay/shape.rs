@@ -594,7 +594,9 @@ pub enum Ending {
     /// An application close with H3_GENERAL_PROTOCOL_ERROR: the peer reporting
     /// that this server broke the protocol.
     ProtocolViolation,
-    /// Left open, to be caught by the server's shutdown at the end of the run.
+    /// Left open to be ended by the server's shutdown at the end of the run. Its
+    /// client sends a keep-alive under the lab idle timeout, so the server's
+    /// idle timer does not end it first.
     Outlive,
 }
 

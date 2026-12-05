@@ -355,9 +355,15 @@ struct Tally {
     ended_peer_close: AtomicU64,
     ended_violation: AtomicU64,
     ended_outlive: AtomicU64,
+    /// `Outlive` connections still open when their plan ran out, which the
+    /// server's shutdown then ends. An unshaped run asserts that the log calls
+    /// exactly this many `drained`.
+    outlived: AtomicU64,
     aborted_by_burst: AtomicU64,
 
-    /// Connections whose transport was still live when their plan ran out.
+    /// Connections whose transport was still live when their plan ran out,
+    /// `Outlive` ones apart: those are kept open on purpose, and counted in
+    /// `outlived`.
     ///
     /// Zero on loopback, where a connection has always finished and idled out
     /// before the run's release instants come round. Non-zero once the path has
@@ -425,7 +431,11 @@ impl Tally {
             }
             NoClient::Lost(other) => other.to_string(),
         };
+        self.no_client_named(kind);
+    }
 
+    /// Records a handshake that produced no client under `kind`.
+    fn no_client_named(&self, kind: String) {
         *self
             .handshake_endings
             .lock()
@@ -916,7 +926,8 @@ fn skip_remaining(tally: &Tally, plan: &shape::ConnectionPlan, done: usize) {
 }
 
 /// What every connection driver shares: the server, its targets, the counters,
-/// the connections a burst may abort, the slots, and the run's three instants.
+/// the connections a burst may abort, the slots, the run's three instants, and
+/// the keep-alive an `Outlive` connection's client sends.
 #[derive(Clone)]
 struct Run {
     server: Arc<TestServer>,
@@ -927,6 +938,42 @@ struct Run {
     run_end: Instant,
     idle_release: Instant,
     outlive_release: Instant,
+    keep_alive: Duration,
+}
+
+/// A client whose transport sends a keep-alive every `interval`, for a
+/// connection planned to outlive the run.
+///
+/// [`Ending::Outlive`] is a connection still open when the server shuts down.
+/// The replay's other clients use quinn's default transport, which sends no
+/// keep-alive, and the lab server sends none (`keep_alive_interval = 0`), so
+/// without one the server's idle timer ends the connection one lab idle
+/// timeout after its last tunnel, long before the shutdown, and the log calls
+/// it idle.
+///
+/// `tests/common` has no constructor that both takes a transport and returns
+/// a failed handshake as a value, so `H3Client::connect_on`, which panics on
+/// one, runs in a task of its own under the bound every handshake here has. A
+/// panic or the bound is a handshake that produced no client. A handshake
+/// still running at the bound is left to finish in its task, whose client then
+/// closes with code 0 as it drops.
+async fn connect_kept_alive(
+    server: &Arc<TestServer>,
+    interval: Duration,
+) -> Result<H3Client, String> {
+    let mut transport = quicapi::TransportConfig::default();
+    transport.keep_alive_interval(Some(interval));
+    let endpoint = common::client_endpoint_with_transport(&server.ca, &["h3"], transport);
+    let server = server.clone();
+    let handshake = tokio::spawn(async move { H3Client::connect_on(endpoint, &server).await });
+    match timeout(HANDSHAKE_TIMEOUT, handshake).await {
+        Ok(Ok(client)) => Ok(client),
+        Ok(Err(_panicked)) => Err("kept-alive client: handshake failed".to_owned()),
+        Err(_elapsed) => Err(format!(
+            "kept-alive client: no handshake within {}s",
+            HANDSHAKE_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u64) {
@@ -939,6 +986,7 @@ async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u
         run_end,
         idle_release,
         outlive_release,
+        keep_alive,
     } = run;
 
     // A restart burst is a client that came back: whatever it was holding is
@@ -963,11 +1011,23 @@ async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u
     // full, one it evicted to make room (D76), and one whose packets never got
     // there are all outcomes a lossy run is entitled to produce. Which one it
     // was is kept, because only the last of the three is the path.
-    let mut client = match H3Client::try_connect_within(&server, HANDSHAKE_TIMEOUT).await {
+    let connected = if plan.ending == Ending::Outlive {
+        connect_kept_alive(&server, keep_alive).await
+    } else {
+        H3Client::try_connect_within(&server, HANDSHAKE_TIMEOUT)
+            .await
+            .map_err(|error| {
+                tally.no_client(&error);
+                String::new()
+            })
+    };
+    let mut client = match connected {
         Ok(client) => client,
-        Err(error) => {
+        Err(kind) => {
             tally.bump(&tally.handshakes_failed);
-            tally.no_client(&error);
+            if !kind.is_empty() {
+                tally.no_client_named(kind);
+            }
             skip_remaining(&tally, &plan, 0);
             tally.slot_given_back();
             return;
@@ -1095,8 +1155,12 @@ async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u
             sleep_until(idle_release).await;
         }
         Ending::Outlive => {
+            // Held open by its keep-alive until the server's shutdown ends it.
             tally.bump(&tally.ended_outlive);
             sleep_until(outlive_release).await;
+            if quic.close_reason().is_none() {
+                tally.bump(&tally.outlived);
+            }
         }
     }
 
@@ -1114,7 +1178,7 @@ async fn run_connection(run: Run, plan: shape::ConnectionPlan, connection_tag: u
     // the two endings that close explicitly this resolves at once and nothing
     // changes. The endpoint goes with it, which is also why a quiet client keeps
     // its socket for as long as production's would.
-    if quic.close_reason().is_none() {
+    if plan.ending != Ending::Outlive && quic.close_reason().is_none() {
         tally.bump(&tally.handed_over_live);
     }
     tokio::spawn(async move {
@@ -1527,6 +1591,9 @@ async fn production_shapes_are_replayed() {
         run_end,
         idle_release,
         outlive_release,
+        // A third of the lab idle timeout, so two keep-alives can go missing
+        // before the server's timer fires.
+        keep_alive: Duration::from_millis(settings.idle_seconds * 1000 / 3),
     };
     let mut drivers = Vec::with_capacity(plan.connections.len());
     for (index, connection) in plan.connections.into_iter().enumerate() {
@@ -1543,11 +1610,17 @@ async fn production_shapes_are_replayed() {
     // which for an idle ending is after the server's timer has had time to fire.
     join_all(drivers, true).await;
 
-    // Nothing is left driving; give the last closing lines time to be written,
-    // then take the server down. A connection still open is logged with
-    // `reason="drained"` when its drain completes inside the grace, and with
-    // `reason="grace_expired"` when the grace runs out first.
-    sleep_until(outlive_release).await;
+    // Nothing is left driving. Wait one lab idle timeout and a second more
+    // past the last driver, or to `outlive_release` if that is later, so the
+    // server's idle timer has ended every connection whose plan ends in
+    // silence and the last closing lines are written. What is open then is the
+    // `Outlive` connections, which their keep-alive holds. Then take the server
+    // down. A connection still open is logged with `reason="drained"` when its
+    // drain completes inside the grace, and with `reason="grace_expired"` when
+    // the grace runs out first; an `Outlive` connection has no tunnel left, so
+    // its drain completes.
+    let settled = Instant::now() + Duration::from_secs(settings.idle_seconds + 1);
+    sleep_until(outlive_release.max(settled)).await;
     let mut server =
         Arc::try_unwrap(server).unwrap_or_else(|_| panic!("the server outlived every driver"));
     server.shutdown();
@@ -1569,6 +1642,7 @@ async fn production_shapes_are_replayed() {
          overran their window  {}  (still working when their planned active window\n\
          \x20                     closed, so they held their slot past it)\n\
          endings driven        idle {}, peer_close {}, protocol_violation {}, outlive {}\n\
+         outlived the run      {}  (outlive connections still open at the shutdown)\n\
          burst aborts          {}\n\
          still live at hand-off {}  (kept until the connection ended, never dropped live)\n\
          tunnels requested     {} ({} never asked for: the connection went first)\n\
@@ -1596,6 +1670,7 @@ async fn production_shapes_are_replayed() {
         tally.ended_peer_close.load(Ordering::Relaxed),
         tally.ended_violation.load(Ordering::Relaxed),
         tally.ended_outlive.load(Ordering::Relaxed),
+        tally.outlived.load(Ordering::Relaxed),
         tally.aborted_by_burst.load(Ordering::Relaxed),
         tally.handed_over_live.load(Ordering::Relaxed),
         tally.tunnels_requested.load(Ordering::Relaxed),
@@ -1833,6 +1908,17 @@ async fn production_shapes_are_replayed() {
             0,
             "a CONNECT-UDP session waited out an answer that never came, on a path \
              that cannot lose one"
+        );
+        // Every connection planned to outlive the run and still open at its
+        // end is the server's to end, and only those: the settle wait above
+        // has let every other one go.
+        assert_eq!(
+            summary.by_reason.get("drained").copied().unwrap_or(0),
+            tally.outlived.load(Ordering::Relaxed),
+            "the shutdown drained other connections than the {} the plan left open \
+             ({} planned to outlive the run)",
+            tally.outlived.load(Ordering::Relaxed),
+            tally.ended_outlive.load(Ordering::Relaxed),
         );
     }
     // Both a tunnel handed another tunnel's bytes and an answer under an id no
