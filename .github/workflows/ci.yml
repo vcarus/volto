@@ -274,13 +274,6 @@ jobs:
           # on a push to this repository the test fails instead, so a missing or
           # renamed secret cannot quietly disarm it.
           VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
-      # The unit under a real systemd: the start waits for READY=1, a start
-      # without it fails at the start timeout, keep-alives pass the unit's
-      # sandbox, and a stopped process is restarted by the watchdog. No cargo
-      # test can reach these, and the dev host has no systemd. `cargo test`
-      # above has built target/debug/volto, so nothing is built again.
-      - name: The unit under systemd
-        run: tests/systemd-check.sh target/debug/volto
 
   interop:
     # Cross-implementation checks. `cargo test` has volto on both ends: its
@@ -506,3 +499,27 @@ jobs:
               cat "interop/$name.log"
             fi
           done
+
+      # The unit under a real systemd: the start waits for READY=1, a start
+      # without it fails at the start timeout, keep-alives pass the unit's
+      # sandbox, and a stopped process is restarted by the watchdog. No cargo
+      # test can reach these, and the dev host has no systemd. It needs root,
+      # which sudo gives on the runner without a password, and the debug
+      # binary `cargo build` above has built. It runs here rather than in the
+      # `test` job, which is the longer of the two, and after every other step
+      # has passed: the unit binds UDP port 14443, which the interop server
+      # held, so the step first waits for both servers to exit after the
+      # SIGTERM the step above sent.
+      - name: The unit under systemd
+        run: |
+          set -euo pipefail
+          for name in server server-ech; do
+            pid="$(cat "interop/$name.pid")"
+            for _ in $(seq 1 100); do
+              kill -0 "$pid" 2>/dev/null || continue 2
+              sleep 0.2
+            done
+            echo "::error::the interop ${name} (pid ${pid}) still runs 20 s after the step above sent it SIGTERM" >&2
+            exit 1
+          done
+          tests/systemd-check.sh target/debug/volto
