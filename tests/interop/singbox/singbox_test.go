@@ -70,6 +70,10 @@ const singBoxPackage = "github.com/sagernet/sing-box/cmd/sing-box"
 // when something is broken.
 const exchangeTimeout = 10 * time.Second
 
+// How long a session is read after its last expected reply, to show that
+// nothing more arrives. Loopback delivers in well under a millisecond.
+const surplusWait = 300 * time.Millisecond
+
 // How long sing-box has to open its SOCKS5 inbounds after it starts.
 const startTimeout = 30 * time.Second
 
@@ -600,6 +604,15 @@ func (a *association) send(t *testing.T, target *net.UDPAddr, payload []byte) {
 // receive returns the next payload that comes back through the association.
 func (a *association) receive(t *testing.T) []byte {
 	t.Helper()
+	_, _, payload := a.receiveFrom(t)
+	return payload
+}
+
+// receiveFrom returns the next payload that comes back through the
+// association, with the address its SOCKS5 header names. The IP is nil when
+// the header names a domain.
+func (a *association) receiveFrom(t *testing.T) (net.IP, int, []byte) {
+	t.Helper()
 	_ = a.socket.SetReadDeadline(time.Now().Add(exchangeTimeout))
 	buf := make([]byte, 65535)
 	n, err := a.socket.Read(buf)
@@ -611,11 +624,12 @@ func (a *association) receive(t *testing.T) []byte {
 	if _, err := io.ReadFull(reader, head); err != nil || head[2] != 0 {
 		t.Fatalf("a SOCKS5 UDP reply without a valid header: %x", buf[:n])
 	}
-	if _, _, err := readSocksAddress(reader); err != nil {
+	ip, port, err := readSocksAddress(reader)
+	if err != nil {
 		t.Fatalf("a SOCKS5 UDP reply with an unreadable address: %v", err)
 	}
 	payload, _ := io.ReadAll(reader)
-	return payload
+	return ip, port, payload
 }
 
 // --- targets ------------------------------------------------------------------
@@ -860,11 +874,27 @@ func TestConcurrentSessionsDoNotCrossTalk(t *testing.T) {
 			session.send(t, targets[i], payloads[i])
 		}
 		for i, session := range sessions {
-			reply := session.receive(t)
+			ip, port, reply := session.receiveFrom(t)
 			if want := append([]byte{byte(0xB0 + i)}, payloads[i]...); !bytes.Equal(reply, want) {
 				t.Fatalf("session %d round %d: reply = %q, want %q (a reply tagged for another session means datagrams are misrouted)",
 					i, round, reply, want)
 			}
+			if !ip.Equal(targets[i].IP) || port != targets[i].Port {
+				t.Fatalf("session %d round %d: the reply names %s, want its target %s",
+					i, round, net.JoinHostPort(ip.String(), strconv.Itoa(port)), targets[i])
+			}
+		}
+	}
+
+	// The replies above must be the only ones. A reply delivered twice, or to
+	// every session, in the last round has no later round to show it, so each
+	// association is read once more, and the read has to run out of time.
+	for i, session := range sessions {
+		_ = session.socket.SetReadDeadline(time.Now().Add(surplusWait))
+		buf := make([]byte, 65535)
+		n, err := session.socket.Read(buf)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("session %d: a datagram beyond its own replies arrived: %x (%v)", i, buf[:n], err)
 		}
 	}
 
