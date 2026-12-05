@@ -245,6 +245,7 @@ pub(crate) async fn admit_target(
             match ctx.policy_refusals.record() {
                 Some(refusals) => info!(
                     log_id = "ucmaf4w6",
+                    remote = %ctx.remote,
                     stream_id,
                     host,
                     port,
@@ -254,6 +255,7 @@ pub(crate) async fn admit_target(
                      this connection are logged at debug level until the count doubles"
                 ),
                 None => debug!(
+                    remote = %ctx.remote,
                     stream_id,
                     host,
                     port,

@@ -180,9 +180,9 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
 /// is on, so a tunnel's lines join to that connection's `connection
 /// established` and `connection closed` lines.
 ///
-/// Held for the two established lines, the blackhole line and the two
-/// failed-setup lines a test can provoke: a target that refuses the connect
-/// and a name no resolver can answer.
+/// Held for the two established lines, the blackhole line, the policy refusal
+/// and the two failed-setup lines a test can provoke: a target that refuses
+/// the connect and a name no resolver can answer.
 ///
 /// In RFC 9114 §4.4's order, where the refused connect is answered with its
 /// 502 (D135).
@@ -278,6 +278,28 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
             "the tunnel line must carry its connection's remote: {line}"
         );
     }
+
+    // The policy refusal, on a server of its own: the one above allows
+    // loopback, and this one prohibits it. The first refusal on a connection
+    // is INFO. Matched by this connection's remote, so another test's refusal
+    // cannot be the line found.
+    let strict = TestServer::start_with("").await;
+    let mut client = H3Client::connect(&strict).await;
+    let remote = client.local_addr().to_string();
+    let response = respond_to(&mut client, connect_request(&tcp_target.to_string())).await;
+    assert_eq!(response.status, Status::FORBIDDEN);
+    let prohibited = buffer
+        .wait_for_line(
+            mark,
+            &[
+                " INFO ",
+                "every address of the target is prohibited by policy",
+                &format!("remote={remote} "),
+            ],
+        )
+        .await;
+    assert_eq!(field_text(&prohibited, "remote"), remote, "{prohibited}");
+    assert_eq!(numeric_field(&prohibited, "refusals"), 1, "{prohibited}");
 }
 
 /// A setup that failed says how long the client had waited, as the established
