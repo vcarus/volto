@@ -89,22 +89,18 @@ async fn dual_stack_udp_sockets() -> Option<(UdpSocket, UdpSocket, u16)> {
 
 /// Answers every accepted connection with `tag` and then holds it open.
 fn announce_tcp(listener: TcpListener, tag: &'static [u8]) {
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                if socket.write_all(tag).await.is_err() {
-                    return;
-                }
-                // Held open so the proxy does not see an EOF that could be
-                // mistaken for the target being unusable.
-                let mut buf = [0u8; 64];
-                loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => {}
-                    }
-                }
-            });
+    common::spawn_tcp_target_on(listener, move |mut socket| async move {
+        if socket.write_all(tag).await.is_err() {
+            return;
+        }
+        // Held open so the proxy does not see an EOF that could be
+        // mistaken for the target being unusable.
+        let mut buf = [0u8; 64];
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
         }
     });
 }

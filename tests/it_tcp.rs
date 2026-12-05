@@ -20,7 +20,7 @@ use common::{
     finish_connect, h3_server_endpoint, open_tcp_tunnel, proxy_status, read_at_least, read_to_end,
     read_to_end_within, respond_to, send_and_respond, spawn_drain_then_reply_target,
     spawn_echo_target, spawn_end_reporting_target, spawn_flood_then_reset_target,
-    spawn_reset_after_read_target, windowless_connection,
+    spawn_reset_after_read_target, spawn_tcp_target, windowless_connection,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -93,31 +93,23 @@ async fn spawn_slow_counting_target() -> SocketAddr {
     /// than catching up in one.
     const PER_READ: Duration = Duration::from_millis(20);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
-                let mut counted = 0usize;
-                tokio::time::sleep(BEFORE_FIRST_READ).await;
-                loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            counted += n;
-                            tokio::time::sleep(PER_READ).await;
-                        }
-                        Err(_) => return,
-                    }
+    spawn_tcp_target(|mut socket| async move {
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut counted = 0usize;
+        tokio::time::sleep(BEFORE_FIRST_READ).await;
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    counted += n;
+                    tokio::time::sleep(PER_READ).await;
                 }
-                let _ = socket.write_all(counted.to_string().as_bytes()).await;
-            });
+                Err(_) => return,
+            }
         }
-    });
-
-    addr
+        let _ = socket.write_all(counted.to_string().as_bytes()).await;
+    })
+    .await
 }
 
 /// An upload that arrives faster than the target drains it must still end in a
@@ -181,23 +173,15 @@ async fn a_burst_upload_that_outruns_the_target_still_half_closes_cleanly() {
 async fn spawn_late_echo_after_eof_target() -> SocketAddr {
     const BEFORE_FIRST_READ: Duration = Duration::from_millis(300);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                tokio::time::sleep(BEFORE_FIRST_READ).await;
-                let mut received = Vec::new();
-                if socket.read_to_end(&mut received).await.is_err() {
-                    return;
-                }
-                let _ = socket.write_all(&received).await;
-            });
+    spawn_tcp_target(|mut socket| async move {
+        tokio::time::sleep(BEFORE_FIRST_READ).await;
+        let mut received = Vec::new();
+        if socket.read_to_end(&mut received).await.is_err() {
+            return;
         }
-    });
-
-    addr
+        let _ = socket.write_all(&received).await;
+    })
+    .await
 }
 
 /// An upload of many small DATA frames reaches the target whole and in order,
@@ -693,24 +677,20 @@ async fn a_client_stop_sending_cancels_the_request_direction_too() {
 /// reports by silence.
 async fn spawn_deaf_flooding_target()
 -> (SocketAddr, tokio::sync::mpsc::Receiver<std::io::ErrorKind>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let payload = vec![0x5au8; 64 * 1024];
-                loop {
-                    if let Err(error) = socket.write_all(&payload).await {
-                        let _ = tx.send(error.kind()).await;
-                        return;
-                    }
+    let addr = spawn_tcp_target(move |mut socket| {
+        let tx = tx.clone();
+        async move {
+            let payload = vec![0x5au8; 64 * 1024];
+            loop {
+                if let Err(error) = socket.write_all(&payload).await {
+                    let _ = tx.send(error.kind()).await;
+                    return;
                 }
-            });
+            }
         }
-    });
+    })
+    .await;
 
     (addr, rx)
 }
@@ -989,35 +969,31 @@ async fn spawn_quiet_burst_target(
     /// Between two polls of a socket that is only ever going to say `Ok(0)`.
     const POLL: Duration = Duration::from_millis(20);
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
     let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let addr = spawn_tcp_target(move |mut socket| {
+        let tx = tx.clone();
+        async move {
+            // One write, so it reaches the proxy as one segment and one
+            // read. Nothing follows it: another burst would refill the
+            // receive queue this test needs empty.
+            if socket.write_all(&vec![0x5au8; burst]).await.is_err() {
+                return;
+            }
 
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                // One write, so it reaches the proxy as one segment and one
-                // read. Nothing follows it: another burst would refill the
-                // receive queue this test needs empty.
-                if socket.write_all(&vec![0x5au8; burst]).await.is_err() {
-                    return;
-                }
-
-                let mut buf = [0u8; 1024];
-                loop {
-                    match socket.read(&mut buf).await {
-                        // The client's own half-close, arriving as it should.
-                        Ok(_) => tokio::time::sleep(POLL).await,
-                        Err(error) => {
-                            let _ = tx.send(error.kind()).await;
-                            return;
-                        }
+            let mut buf = [0u8; 1024];
+            loop {
+                match socket.read(&mut buf).await {
+                    // The client's own half-close, arriving as it should.
+                    Ok(_) => tokio::time::sleep(POLL).await,
+                    Err(error) => {
+                        let _ = tx.send(error.kind()).await;
+                        return;
                     }
                 }
-            });
+            }
         }
-    });
+    })
+    .await;
 
     (addr, rx)
 }
@@ -1111,36 +1087,28 @@ async fn a_half_closed_tunnel_whose_client_stops_reading_is_cut() {
 /// a tunnel that survived from one that was cut: the bytes all arrive and the
 /// stream then ends cleanly.
 async fn spawn_bounded_flood_target(total: usize) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let payload = vec![0x5au8; 64 * 1024];
-                let mut written = 0usize;
-                while written < total {
-                    let take = payload.len().min(total - written);
-                    if socket.write_all(&payload[..take]).await.is_err() {
-                        return;
-                    }
-                    written += take;
-                }
-                // EOF on this side only; the read side stays open so the
-                // half-close under test is the client's to make.
-                let _ = socket.shutdown().await;
-
-                let mut buf = [0u8; 4096];
-                while let Ok(read) = socket.read(&mut buf).await {
-                    if read == 0 {
-                        return;
-                    }
-                }
-            });
+    spawn_tcp_target(move |mut socket| async move {
+        let payload = vec![0x5au8; 64 * 1024];
+        let mut written = 0usize;
+        while written < total {
+            let take = payload.len().min(total - written);
+            if socket.write_all(&payload[..take]).await.is_err() {
+                return;
+            }
+            written += take;
         }
-    });
+        // EOF on this side only; the read side stays open so the
+        // half-close under test is the client's to make.
+        let _ = socket.shutdown().await;
 
-    addr
+        let mut buf = [0u8; 4096];
+        while let Ok(read) = socket.read(&mut buf).await {
+            if read == 0 {
+                return;
+            }
+        }
+    })
+    .await
 }
 
 /// The pin on the bound above: a tunnel whose client has **not** finished its
@@ -2007,27 +1975,19 @@ fn request_on(
 /// The tag says which target answered, so a tunnel delivered to another
 /// tunnel's target is caught even when the bytes it carries come back intact.
 async fn spawn_tagged_echo_target(tag: u8) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                while let Ok(read) = socket.read(&mut buf).await {
-                    if read == 0 {
-                        return;
-                    }
-                    let reply = [&[tag][..], &buf[..read]].concat();
-                    if socket.write_all(&reply).await.is_err() {
-                        return;
-                    }
-                }
-            });
+    spawn_tcp_target(move |mut socket| async move {
+        let mut buf = vec![0u8; 4096];
+        while let Ok(read) = socket.read(&mut buf).await {
+            if read == 0 {
+                return;
+            }
+            let reply = [&[tag][..], &buf[..read]].concat();
+            if socket.write_all(&reply).await.is_err() {
+                return;
+            }
         }
-    });
-
-    addr
+    })
+    .await
 }
 
 /// Several tunnels multiplexed on one QUIC connection must stay independent.

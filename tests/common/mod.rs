@@ -1721,30 +1721,54 @@ pub async fn close_and_drain_at(
     read_while(stream, |_| false, TIMEOUT, caller).await.0
 }
 
-/// A TCP target that echoes every chunk straight back.
-pub async fn spawn_echo_target() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
-    let addr = listener.local_addr().expect("echo address");
+/// A TCP target on an ephemeral loopback port that hands every connection it
+/// accepts to `handler`, each on a task of its own.
+///
+/// The TCP twin of [`spawn_udp_target`]: the accept loop every TCP target
+/// shares. What the target does with each connection is `handler`. The loop
+/// ends when `accept` fails.
+pub async fn spawn_tcp_target<F, Fut>(handler: F) -> SocketAddr
+where
+    F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let addr = listener.local_addr().expect("target address");
+    spawn_tcp_target_on(listener, handler);
+    addr
+}
 
+/// [`spawn_tcp_target`] on a listener the caller has bound.
+///
+/// The TCP twin of [`spawn_udp_target_on`].
+pub fn spawn_tcp_target_on<F, Fut>(listener: TcpListener, handler: F)
+where
+    F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => {
-                            if socket.write_all(&buf[..n]).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(handler(socket));
         }
     });
+}
 
-    addr
+/// A TCP target that echoes every chunk straight back.
+pub async fn spawn_echo_target() -> SocketAddr {
+    spawn_tcp_target(|mut socket| async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if socket.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    })
+    .await
 }
 
 /// A TCP target that reads until EOF and only *then* replies.
@@ -1753,25 +1777,16 @@ pub async fn spawn_echo_target() -> SocketAddr {
 /// on the write side alone — which is exactly the half-close behaviour under
 /// test. It appends `suffix` so the reply is distinguishable from an echo.
 pub async fn spawn_drain_then_reply_target(suffix: &'static str) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut socket: TcpStream = socket;
-                let mut received = Vec::new();
-                if socket.read_to_end(&mut received).await.is_err() {
-                    return;
-                }
-                received.extend_from_slice(suffix.as_bytes());
-                let _ = socket.write_all(&received).await;
-                // Dropping the socket signals EOF to the proxy.
-            });
+    spawn_tcp_target(move |mut socket| async move {
+        let mut received = Vec::new();
+        if socket.read_to_end(&mut received).await.is_err() {
+            return;
         }
-    });
-
-    addr
+        received.extend_from_slice(suffix.as_bytes());
+        let _ = socket.write_all(&received).await;
+        // Dropping the socket signals EOF to the proxy.
+    })
+    .await
 }
 
 /// A TCP target that sends a TCP RST once it has received some data.
@@ -1781,24 +1796,16 @@ pub async fn spawn_drain_then_reply_target(suffix: &'static str) -> SocketAddr {
 /// the ordering deterministic: the client only writes after it has seen the 200,
 /// so the reset cannot overtake the response.
 pub async fn spawn_reset_after_read_target() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 64];
-                if socket.read(&mut buf).await.is_err() {
-                    return;
-                }
-                // A zero linger turns the close into a reset.
-                let _ = socket.set_zero_linger();
-                drop(socket);
-            });
+    spawn_tcp_target(|mut socket| async move {
+        let mut buf = [0u8; 64];
+        if socket.read(&mut buf).await.is_err() {
+            return;
         }
-    });
-
-    addr
+        // A zero linger turns the close into a reset.
+        let _ = socket.set_zero_linger();
+        drop(socket);
+    })
+    .await
 }
 
 /// A TCP target that floods `flood` bytes, never reads, and sends a RST once
@@ -1821,40 +1828,32 @@ pub async fn spawn_reset_after_read_target() -> SocketAddr {
 /// The reset waits for that state rather than for a timer: see
 /// [`until_stalled`].
 pub async fn spawn_flood_then_reset_target(flood: usize) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let written = AtomicU64::new(0);
-                {
-                    let (mut reader, mut writer) = socket.split();
-                    let flooding = async {
-                        let payload = vec![0x5au8; 64 * 1024];
-                        while written.load(Ordering::Relaxed) < flood as u64 {
-                            if writer.write_all(&payload).await.is_err() {
-                                return;
-                            }
-                            written.fetch_add(payload.len() as u64, Ordering::Relaxed);
-                        }
-                        // Written out, and still not reading.
-                        std::future::pending::<()>().await;
-                    };
-                    tokio::select! {
-                        () = flooding => {}
-                        () = until_stalled(&mut reader, &written) => {}
+    spawn_tcp_target(move |mut socket| async move {
+        let written = AtomicU64::new(0);
+        {
+            let (mut reader, mut writer) = socket.split();
+            let flooding = async {
+                let payload = vec![0x5au8; 64 * 1024];
+                while written.load(Ordering::Relaxed) < flood as u64 {
+                    if writer.write_all(&payload).await.is_err() {
+                        return;
                     }
+                    written.fetch_add(payload.len() as u64, Ordering::Relaxed);
                 }
-
-                // A zero linger turns the close into a reset.
-                let _ = socket.set_zero_linger();
-                drop(socket);
-            });
+                // Written out, and still not reading.
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = flooding => {}
+                () = until_stalled(&mut reader, &written) => {}
+            }
         }
-    });
 
-    addr
+        // A zero linger turns the close into a reset.
+        let _ = socket.set_zero_linger();
+        drop(socket);
+    })
+    .await
 }
 
 /// Resolves once neither direction of the target's socket has moved for
@@ -1909,26 +1908,22 @@ pub enum ConnectionEnd {
 /// collapsing both into "closed".
 pub async fn spawn_end_reporting_target() -> (SocketAddr, tokio::sync::mpsc::Receiver<ConnectionEnd>)
 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
-    let addr = listener.local_addr().expect("target address");
     let (tx, rx) = tokio::sync::mpsc::channel(1);
-
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let end = loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) => break ConnectionEnd::Eof,
-                        Ok(_) => {}
-                        Err(error) => break ConnectionEnd::Failed(error.kind()),
-                    }
-                };
-                let _ = tx.send(end).await;
-            });
+    let addr = spawn_tcp_target(move |mut socket| {
+        let tx = tx.clone();
+        async move {
+            let mut buf = [0u8; 1024];
+            let end = loop {
+                match socket.read(&mut buf).await {
+                    Ok(0) => break ConnectionEnd::Eof,
+                    Ok(_) => {}
+                    Err(error) => break ConnectionEnd::Failed(error.kind()),
+                }
+            };
+            let _ = tx.send(end).await;
         }
-    });
+    })
+    .await;
 
     (addr, rx)
 }
