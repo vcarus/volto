@@ -112,7 +112,7 @@ impl EchKey {
     /// ECHConfigList every time. [`EchKey::generate`] calls this with a key it
     /// drew; the fuzz target `hold` and the test that writes its seeds call it
     /// with fixed bytes, so that a seed's ECH opens under the target's key.
-    pub fn from_private_bytes(
+    pub(crate) fn from_private_bytes(
         private: &[u8; X25519_KEY_LEN],
         public_name: &str,
         config_id: u8,
@@ -363,7 +363,7 @@ impl EchKeySet {
     ///
     /// Errors name the file by the configuration key that names it:
     /// `server.ech_key` or `server.ech_previous_key`.
-    pub fn load(current: &Path, previous: Option<&Path>) -> Result<Self> {
+    pub(crate) fn load(current: &Path, previous: Option<&Path>) -> Result<Self> {
         let set = Self::new(Arc::new(EchKey::load(current)?));
         match previous {
             Some(path) => {
@@ -374,12 +374,12 @@ impl EchKeySet {
     }
 
     /// The key whose ECHConfigList the clients are given.
-    pub fn current(&self) -> &Arc<EchKey> {
+    pub(crate) fn current(&self) -> &Arc<EchKey> {
         &self.current
     }
 
     /// The key still accepted during a rotation, if there is one.
-    pub fn previous(&self) -> Option<&Arc<EchKey>> {
+    pub(crate) fn previous(&self) -> Option<&Arc<EchKey>> {
         self.previous.as_ref()
     }
 
@@ -389,7 +389,7 @@ impl EchKeySet {
     }
 
     /// The key whose ECHConfig has `config_id`, if the set holds one.
-    pub fn by_config_id(&self, config_id: u8) -> Option<&EchKey> {
+    pub(crate) fn by_config_id(&self, config_id: u8) -> Option<&EchKey> {
         self.all().find(|key| key.config_id == config_id)
     }
 

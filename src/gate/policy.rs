@@ -15,7 +15,7 @@ use crate::tls::EchKeySet;
 /// `server.ech_key` and `server.ech_previous_key` name, at bind and on every
 /// reload. The gate is on when the list holds a name or there is a key; with
 /// neither, every datagram passes untouched until the drain begins
-/// ([`Expected::close`]). A key turns on the hold the
+/// (`Expected::close`). A key turns on the hold the
 /// module documentation describes.
 #[derive(Debug)]
 pub struct Policy {
@@ -74,7 +74,7 @@ pub(super) fn follow(memory: &mut Memory, new: Arc<Policy>) {
 /// without being rebuilt, since rebuilding it would mean rebinding the port.
 ///
 /// The policy sits under one lock with the hold and the replay record, which
-/// live here rather than in [`Gate`](super::Gate) because a reload has to
+/// live here rather than in `Gate` because a reload has to
 /// reach the hold: a policy without a key clears it. A receive batch takes the
 /// lock once and reads the policy under it.
 ///
@@ -108,7 +108,7 @@ impl fmt::Debug for Expected {
 
 impl Expected {
     /// A handle starting on `policy`, with an empty hold.
-    pub fn new(policy: impl Into<Policy>) -> Self {
+    pub(crate) fn new(policy: impl Into<Policy>) -> Self {
         let policy = policy.into();
         let any = AtomicBool::new(policy.is_on());
         Self(Arc::new(Held {
@@ -146,7 +146,7 @@ impl Expected {
     /// call and a reload interleave (D115): a flight held just before the
     /// reload is in the hold the reload clears, and one that arrives just
     /// after is judged by the new policy.
-    pub fn set(&self, policy: impl Into<Policy>) {
+    pub(crate) fn set(&self, policy: impl Into<Policy>) {
         let policy = Arc::new(policy.into());
         let any = policy.is_on();
         follow(&mut self.memory(), policy);
@@ -184,7 +184,7 @@ impl Expected {
     ///
     /// The hold is left as it is: nothing delivers from it again, it is
     /// bounded, and the process is ending.
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
     }
 

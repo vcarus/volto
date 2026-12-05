@@ -2,7 +2,7 @@
 //!
 //! The handshake runs on AWS-LC's libssl through volto's own quinn crypto
 //! provider in `tls/awslc/` (D115), which also carries the ECH keys. The
-//! server's configuration comes from [`server_config`], and a client's from
+//! server's configuration comes from `server_config`, and a client's from
 //! [`client_config`], which checks the server's certificate by its SHA-256
 //! fingerprint alone (D139).
 //!
@@ -25,10 +25,11 @@ use zeroize::{Zeroize as _, Zeroizing};
 #[allow(unsafe_code)]
 mod awslc;
 
+pub(crate) use awslc::server_config;
 pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys};
 pub use awslc::{
     ClientSettings, EchKey, EchKeySet, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, client_config,
-    probe_server_config, server_config,
+    probe_server_config,
 };
 
 /// What an operator is told when the two configured files do not pair up.

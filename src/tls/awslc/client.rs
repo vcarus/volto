@@ -45,11 +45,11 @@ pub struct ClientSettings {
     /// The SHA-256 fingerprint of the server's leaf certificate, taken over
     /// its DER encoding. It is the only thing the client checks about the
     /// certificate.
-    pub fingerprint: [u8; FINGERPRINT_LEN],
+    pub(crate) fingerprint: [u8; FINGERPRINT_LEN],
     /// An ECHConfigList: what `volto ech-config` prints, base64-decoded. With
     /// one, the client offers ECH and fails every handshake on which the
     /// server did not accept it.
-    pub ech_config_list: Option<Vec<u8>>,
+    pub(crate) ech_config_list: Option<Vec<u8>>,
 }
 
 impl ClientSettings {

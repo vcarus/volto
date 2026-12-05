@@ -8,7 +8,7 @@
 //! outer ClientHello for one debug line; and the tests, which find and alter
 //! extensions in ClientHellos a real client wrote. They share this one module,
 //! so that a field read one way in the gate cannot be read another way in the
-//! provider. The ECHConfig reader in `tls::awslc` uses [`Reader`] from here as
+//! provider. The ECHConfig reader in `tls::awslc` uses `Reader` from here as
 //! well.
 //!
 //! Every function takes a borrowed slice and answers with an `Option` or an
@@ -21,7 +21,7 @@
 use std::ops::Range;
 
 /// The TLS `client_hello` handshake message type (RFC 8446 §4).
-pub const CLIENT_HELLO: u8 = 1;
+pub(crate) const CLIENT_HELLO: u8 = 1;
 
 /// The most Initial-level CRYPTO bytes libssl takes, so the longest
 /// ClientHello it reads.
@@ -31,14 +31,14 @@ pub const CLIENT_HELLO: u8 = 1;
 /// that would grow past it, so nothing past it can be a ClientHello libssl
 /// reads. The gate's hold reassembles no more than this, and the TLS provider
 /// keeps no more than this for reading the outer ClientHello.
-pub const MAX_INITIAL_FLIGHT: usize = 16 * 1024;
+pub(crate) const MAX_INITIAL_FLIGHT: usize = 16 * 1024;
 
 /// The `server_name` extension type. RFC 6066 §1.1: "server_name(0)".
-pub const EXT_SERVER_NAME: u16 = 0;
+pub(crate) const EXT_SERVER_NAME: u16 = 0;
 
 /// The `encrypted_client_hello` extension type. RFC 9849 §5:
 /// "encrypted_client_hello(0xfe0d), (65535)".
-pub const EXT_ECH: u16 = 0xfe0d;
+pub(crate) const EXT_ECH: u16 = 0xfe0d;
 
 /// The `host_name` NameType of a `server_name` entry (RFC 6066 §3).
 const HOST_NAME: u8 = 0;
@@ -54,29 +54,29 @@ const ECH_OUTER: u8 = 0;
 /// [`Reader::position`] says how far into the original slice the cursor is,
 /// which is how `walk_extensions` reports where each extension's data lies.
 #[derive(Debug, Clone)]
-pub struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
 }
 
 impl<'a> Reader<'a> {
     /// A cursor at the start of `bytes`.
-    pub fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
     }
 
     /// How many bytes have been read.
-    pub fn position(&self) -> usize {
+    pub(crate) fn position(&self) -> usize {
         self.at
     }
 
     /// Whether every byte has been read.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.at >= self.bytes.len()
     }
 
     /// The next `count` bytes.
-    pub fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, count: usize) -> Option<&'a [u8]> {
         let end = self.at.checked_add(count)?;
         let bytes = self.bytes.get(self.at..end)?;
         self.at = end;
@@ -84,30 +84,30 @@ impl<'a> Reader<'a> {
     }
 
     /// One byte.
-    pub fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         Some(self.take(1)?[0])
     }
 
     /// A big-endian 16-bit integer.
-    pub fn u16(&mut self) -> Option<u16> {
+    pub(crate) fn u16(&mut self) -> Option<u16> {
         let bytes = self.take(2)?;
         Some(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
     /// A big-endian 24-bit integer, the length of a handshake message.
-    pub fn u24(&mut self) -> Option<usize> {
+    pub(crate) fn u24(&mut self) -> Option<usize> {
         let bytes = self.take(3)?;
         Some((usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]))
     }
 
     /// A vector with a one-byte length prefix.
-    pub fn vec8(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn vec8(&mut self) -> Option<&'a [u8]> {
         let length = usize::from(self.u8()?);
         self.take(length)
     }
 
     /// A vector with a two-byte length prefix.
-    pub fn vec16(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn vec16(&mut self) -> Option<&'a [u8]> {
         let length = usize::from(self.u16()?);
         self.take(length)
     }
@@ -115,7 +115,7 @@ impl<'a> Reader<'a> {
 
 /// How far a run of handshake bytes is from being a ClientHello.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Message<'a> {
+pub(crate) enum Message<'a> {
     /// Not enough bytes yet to say, or a ClientHello whose declared length
     /// has not all arrived.
     Incomplete,
@@ -130,7 +130,7 @@ pub enum Message<'a> {
 /// Only the declared length decides whether the message is whole, so a cut
 /// anywhere before its last byte is [`Message::Incomplete`], whichever field it
 /// lands in. Bytes after the message are not looked at.
-pub fn client_hello(handshake: &[u8]) -> Message<'_> {
+pub(crate) fn client_hello(handshake: &[u8]) -> Message<'_> {
     let mut reader = Reader::new(handshake);
     let Some(kind) = reader.u8() else {
         return Message::Incomplete;
@@ -317,13 +317,13 @@ pub fn server_name(body: &[u8]) -> Option<&[u8]> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EchOuter {
     /// The HPKE KDF of `cipher_suite`.
-    pub kdf: u16,
+    pub(crate) kdf: u16,
     /// The HPKE AEAD of `cipher_suite`.
-    pub aead: u16,
+    pub(crate) aead: u16,
     /// The config_id the client chose.
-    pub config_id: u8,
+    pub(crate) config_id: u8,
     /// Where the HPKE encapsulated key lies in the body.
-    pub enc: Range<usize>,
+    pub(crate) enc: Range<usize>,
     /// Where the encrypted inner ClientHello lies in the body.
     pub payload: Range<usize>,
 }

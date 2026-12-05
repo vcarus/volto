@@ -62,7 +62,7 @@ pub const HOLD_LIFETIME: Duration = Duration::from_secs(8);
 pub const HOLD_FLIGHTS: usize = 64;
 
 /// The most CRYPTO stream bytes the hold reassembles for one flight:
-/// libssl's limit for the Initial level, [`hello::MAX_INITIAL_FLIGHT`], since
+/// libssl's limit for the Initial level, `hello::MAX_INITIAL_FLIGHT`, since
 /// no ClientHello libssl reads is longer. A flight whose CRYPTO bytes reach
 /// past it, or whose ClientHello says it is longer, is dropped.
 pub const HOLD_HELLO_BYTES: usize = hello::MAX_INITIAL_FLIGHT;

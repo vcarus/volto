@@ -64,7 +64,7 @@ impl std::fmt::Debug for ServerConfig {
 
 impl ServerConfig {
     /// The ECH keys this configuration was built with, if ECH is on.
-    pub fn ech(&self) -> Option<&Arc<EchKeySet>> {
+    pub(crate) fn ech(&self) -> Option<&Arc<EchKeySet>> {
         self.ech.as_ref()
     }
 }
@@ -75,7 +75,7 @@ impl ServerConfig {
 /// key is picked up: the files are re-read here and the result is handed to
 /// `Endpoint::set_server_config`. `server.ech_previous_key` is read only beside
 /// `server.ech_key`; the configuration refuses it alone (`Config::validate`).
-pub fn server_config(config: &config::Config) -> Result<ServerConfig> {
+pub(crate) fn server_config(config: &config::Config) -> Result<ServerConfig> {
     let server = &config.server;
     let certs = super::super::load_certs(&server.cert)?;
     let key = super::super::load_key(&server.key)?;

@@ -22,7 +22,7 @@ pub enum Family {
 impl Family {
     /// The family `preference` asks for first, or `None` for
     /// [`System`](IpFamilyPreference::System), which asks for both in one call.
-    pub fn preferred(preference: IpFamilyPreference) -> Option<Self> {
+    pub(crate) fn preferred(preference: IpFamilyPreference) -> Option<Self> {
         match preference {
             IpFamilyPreference::Ipv4 => Some(Self::Ipv4),
             IpFamilyPreference::Ipv6 => Some(Self::Ipv6),
@@ -31,7 +31,7 @@ impl Family {
     }
 
     /// The family that is not this one.
-    pub fn other(self) -> Self {
+    pub(crate) fn other(self) -> Self {
         match self {
             Self::Ipv4 => Self::Ipv6,
             Self::Ipv6 => Self::Ipv4,
@@ -431,7 +431,7 @@ const SPARE_BURST_IN_USE: usize = BURST_LOOKUPS / 2;
 /// cannot get a slot in time is refused exactly as a resolver that did not
 /// answer in time is, with the same 504 and the same `Proxy-Status` (D90).
 /// One of these per connection, made by [`ResolverBudget::per_connection`] and
-/// held for the connection's whole life by its [`crate::tunnel::Context`].
+/// held for the connection's whole life by its `crate::tunnel::Context`.
 /// Deliberately not [`Clone`]: the bound is the connection's, so a second handle
 /// counting separately would be no bound at all. With one owner, the
 /// semaphores need no outer `Arc`; each has its own because `acquire_owned`
@@ -457,7 +457,7 @@ impl ConnectionResolver {
     /// An IP literal never reaches the resolver and so never occupies a thread:
     /// it is answered without taking a slot at all, which keeps the budget
     /// spent on the only thing that can block.
-    pub async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    pub(crate) async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         if let Some(address) = literal(host, port) {
             return Ok(vec![address]);
         }
@@ -466,10 +466,10 @@ impl ConnectionResolver {
         answered(host, &mut self.system.spawn(host, port, None, slot)).await
     }
 
-    /// [`lookup`](Self::lookup) of `family` alone, with the lookup of the
+    /// `lookup` of `family` alone, with the lookup of the
     /// other family started beside it when this connection has a slot to spare.
     ///
-    /// This lookup takes its slot exactly as [`lookup`](Self::lookup) does.
+    /// This lookup takes its slot exactly as `lookup` does.
     /// Once it holds one, `other` is started at once if a slot of the shared
     /// allowance is spare (`SPARE_BURST_IN_USE`), and is left unstarted
     /// otherwise. Either way the answer
@@ -606,7 +606,7 @@ enum LookupSlot {
 ///
 /// Started beside the preferred family's lookup when the connection has a
 /// slot to spare ([`ConnectionResolver::lookup_family`]), and otherwise only
-/// when [`addresses`](Self::addresses) is first awaited, which a tunnel does
+/// when `addresses` is first awaited, which a tunnel does
 /// only once it needs this family. A lookup that has started holds its slot
 /// until the resolver returns, as every lookup does, even when this value is
 /// dropped first.
@@ -640,7 +640,7 @@ impl OtherFamily {
     }
 
     /// Whether the lookup has been started.
-    pub fn is_started(&self) -> bool {
+    pub(crate) fn is_started(&self) -> bool {
         !matches!(self.state, OtherState::NotStarted)
     }
 
@@ -670,7 +670,7 @@ impl OtherFamily {
     /// tunnel waits for. Safe to stop awaiting and await again: a slot not yet taken
     /// is given back, and a lookup already started stays started. Gives the
     /// answer once; after that it is an error.
-    pub async fn addresses(
+    pub(crate) async fn addresses(
         &mut self,
         resolver: &ConnectionResolver,
     ) -> io::Result<Vec<SocketAddr>> {

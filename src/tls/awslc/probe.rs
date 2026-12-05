@@ -15,14 +15,14 @@ use crate::quicapi::crypto;
 
 /// The ceiling on what one probed handshake may hold in this provider's own
 /// buffers: the outer ClientHello copy, bounded by libssl's Initial flight
-/// limit [`hello::MAX_INITIAL_FLIGHT`], plus the handshake bytes libssl queued
+/// limit `hello::MAX_INITIAL_FLIGHT`, plus the handshake bytes libssl queued
 /// and quinn has not taken, which are the server's own flight (a certificate
 /// chain and a few small messages).
 pub const PROBE_HELD_LIMIT: usize = hello::MAX_INITIAL_FLIGHT + 64 * 1024;
 
 /// A server configuration for [`ProbeSession`]: the certificate and key as
 /// DER, ALPN `h3`, no gate list, and the ECH key if given, as the only key of
-/// its set. Everything else is what [`server_config`](super::server_config) builds.
+/// its set. Everything else is what `server_config` builds.
 pub fn probe_server_config(
     cert: &[u8],
     key: &[u8],

@@ -14,7 +14,7 @@
 //! quinn would answer never reaches it. It is off unless `[security]
 //! expected_sni` names at least one host or `[server] ech_key` names an ECH
 //! key: with neither, which is the shipped default, every datagram passes
-//! through untouched until the drain begins ([`Expected::close`]). Without a
+//! through untouched until the drain begins (`Expected::close`). Without a
 //! key the gate keeps no state and judges each
 //! datagram on its own, as the next four sections describe. A key adds the
 //! hold of the section after them.
@@ -199,7 +199,7 @@
 //! for the life of the process up to `REPLAY_ENTRIES`, and does not expire by
 //! time. Only a flight a key opened adds to it, so a peer without a key cannot
 //! grow it. No reload empties it, whatever it does to the keys
-//! ([`Expected::set`] says why). It is not kept across a restart.
+//! (`Expected::set` says why). It is not kept across a restart.
 //!
 //! **Limits.** Three are known and not handled. First, the replay record admits
 //! whichever copy of a flight completes first. A copy that reaches the server
@@ -314,14 +314,14 @@ const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 /// GRO is used at all and `may_fragment` controls whether MTU discovery runs,
 /// so a wrapper that answered them itself would quietly change the transport.
 #[derive(Debug)]
-pub struct Gate {
+pub(crate) struct Gate {
     inner: Arc<dyn AsyncUdpSocket>,
     expected: Expected,
 }
 
 impl Gate {
     /// Wraps `inner`, judging against `expected`.
-    pub fn new(inner: Arc<dyn AsyncUdpSocket>, expected: Expected) -> Self {
+    pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, expected: Expected) -> Self {
         Self { inner, expected }
     }
 

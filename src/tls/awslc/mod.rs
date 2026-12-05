@@ -68,7 +68,8 @@ pub use ech::{EchKey, EchKeySet};
 pub(crate) use keys::ClientInitialKeys;
 use keys::Version;
 pub use probe::{PROBE_HELD_LIMIT, ProbeSession, probe_server_config};
-pub use server::{ServerConfig, server_config};
+pub use server::ServerConfig;
+pub(crate) use server::server_config;
 use session::{Level, Origin, Session, Shared, lock, shared, start};
 
 /// What a finished handshake reports to `quic::establish`, which downcasts
