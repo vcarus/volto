@@ -28,11 +28,14 @@
 //!
 //! * **Tunnel slots and stream credit come back.** `max_targets_per_conn` and
 //!   `max_streams_bidi` are both set to [`CHURN_SLOTS`], far below the number of
-//!   tunnels and streams the run uses. A slot that is not released fails the run
-//!   at cycle ~16 with a 503; QUIC stream credit that is never returned parks
-//!   `open_bi` for ever a cycle later. Neither is reachable at the scale the
-//!   rest of the default suite runs at; `it_stress`'s churn tests, which run
-//!   past the default 1024-stream credit, are ignored by default.
+//!   tunnels and streams the run uses. A slot that is not released on every
+//!   cycle fails the run at cycle ~16 with a 503; QUIC stream credit that is
+//!   never returned parks `open_bi` a cycle later. A rarer leak lets the churn
+//!   go on with fewer slots, so after it the run opens all [`CHURN_SLOTS`] at
+//!   once ([`every_slot_comes_back`]), and one slot or one unit of credit that
+//!   never came back fails it. Neither is reachable at the scale the rest of
+//!   the default suite runs at; `it_stress`'s churn tests, which run past the
+//!   default 1024-stream credit, are ignored by default.
 //! * **Descriptors are flat.** Sampled mid-run and again at the end, once for
 //!   the tunnel churn and once for the connection churn, so process warm-up is
 //!   outside each comparison and only the steady state is measured. A socket
@@ -82,11 +85,13 @@ use std::time::{Duration, Instant};
 
 use common::{
     ALLOW_PRIVATE, ClientStream, H3Client, SharedBuffer, TIMEOUT, TestServer, close_and_drain,
-    close_and_drain_at, echoes_at, numeric_field, open_tcp_tunnel, open_udp_session, read_to_end,
-    recv_datagram, send_udp_payload, spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
+    close_and_drain_at, connect_request, echoes_at, numeric_field, open_tcp_tunnel,
+    open_udp_session, proxy_status, read_to_end, recv_datagram, send_udp_payload,
+    spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
 use fds::settled_fds;
 use volto::datagram;
+use volto::h3api::Status;
 use volto::quicapi;
 use volto::varint;
 
@@ -184,13 +189,27 @@ const SESSION_TIMEOUT_SECS: u64 = 1;
 /// session during the busy window instead.
 const RECLAIM_BOUND: Duration = Duration::from_secs(3);
 
+/// How long, after the busy window closes, a quiet session's end may take to
+/// be read.
+///
+/// The session was reclaimed a timeout after its last packet, a second into the
+/// two-second window, so its end is buffered before the window closes. The
+/// bound is what is left for the scheduler. On the dev host, in 20 runs at a
+/// load average between 26 and 51, every quiet session's end was read in under
+/// a millisecond.
+const QUIET_READ_BOUND: Duration = Duration::from_millis(250);
+
 /// How many descriptors the steady state may drift by between two samples.
 ///
 /// Not zero: the runtime opens and closes descriptors of its own — timers,
 /// wakers, the odd DNS handle — and a sample is a directory listing rather than
 /// a barrier. Measured drift between the two samples on the dev host is zero or
-/// one, so this is an order of magnitude of headroom over the noise and still
-/// two orders below what a descriptor leaked per cycle would come to.
+/// one, so this is an order of magnitude of headroom over the noise. A
+/// descriptor leaked per cycle comes to 86 or more between the tunnel churn's
+/// samples (80 cycles and 6 batches) and to 40 between the connection churn's,
+/// three to seven times this bound. A leak rarer than about one tunnel in 19
+/// passes it; the slot refill and the closing line's counts are the exact
+/// checks.
 const FD_SLACK: usize = 12;
 
 /// How long to leave between the descriptor samples [`fds::settled_fds`] takes.
@@ -277,6 +296,52 @@ fn use_and_close_tcp<'a>(
             "an echo tunnel used at {caller} owes nothing past its echo, got {trailing:?}"
         );
     }
+}
+
+/// Opens every one of the connection's [`CHURN_SLOTS`] tunnel slots at once,
+/// then closes them all, and returns how many tunnels that was.
+///
+/// The exact check, where the churn before it is a rate: a slot that leaked
+/// on one tunnel in a hundred leaves the churn running, with one slot fewer,
+/// but leaves one of these opens refused for good. An open refused with a 503
+/// is the server still releasing a tunnel the client has already seen end, so
+/// it is tried again until [`TIMEOUT`]; a leaked slot never comes back, so the
+/// run fails on one. Holding all of them open at once also needs every unit of
+/// `max_streams_bidi` back, since it is set to the same number: an open that
+/// waits for stream credit fails at [`TIMEOUT`] through [`opened`].
+async fn every_slot_comes_back(client: &mut H3Client, authority: &str, after: &str) -> u64 {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut held = Vec::with_capacity(CHURN_SLOTS as usize);
+    while held.len() < CHURN_SLOTS as usize {
+        let what = format!("slot {} of {CHURN_SLOTS} after {after}", held.len() + 1);
+        let mut stream = opened(&what, client.send.send_request(connect_request(authority)))
+            .await
+            .unwrap_or_else(|error| panic!("{what}: the request failed: {error:?}"));
+        let response = opened(&what, stream.recv_response())
+            .await
+            .unwrap_or_else(|error| panic!("{what}: the response failed: {error:?}"));
+        if response.status == Status::OK {
+            held.push(stream);
+            continue;
+        }
+        assert_eq!(
+            response.status,
+            Status::SERVICE_UNAVAILABLE,
+            "{what} was refused with proxy-status {:?}",
+            proxy_status(&response)
+        );
+        assert!(
+            Instant::now() < deadline,
+            "only {} of the connection's {CHURN_SLOTS} tunnel slots came back within \
+             {TIMEOUT:?} of the end of {after}: a slot outlived its tunnel",
+            held.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for (index, tunnel) in held.iter_mut().enumerate() {
+        use_and_close_tcp(tunnel, &format!("slot-{index:02}")).await;
+    }
+    held.len() as u64
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -409,6 +474,14 @@ async fn a_long_mixed_run_leaks_nothing_and_counts_everything() {
             close_and_drain(&mut stream).await;
         }
     }
+
+    // Every slot and every unit of stream credit the churn used is back.
+    expected_tunnels += every_slot_comes_back(
+        &mut client,
+        &tcp_authority,
+        &format!("{CYCLES} cycles and {BATCHES} batches"),
+    )
+    .await;
 
     // --- Phase 3: descriptors are flat between the two samples. ---
     let baseline_fds = baseline_fds.expect("both CI platforms list this process's descriptors");
@@ -564,16 +637,24 @@ async fn deadlines_hold_across_many_rearms() {
         }
     }
 
+    // The busy sessions go quiet from here, so their reclaim is timed from
+    // here, before anything else waits.
+    let went_quiet = Instant::now();
+
     // The quiet sessions have had the whole window to be reclaimed, which is
-    // twice their timeout. Their streams are closed, and reading one returns its
-    // end rather than blocking.
+    // twice their timeout, so each one's end is already buffered at the
+    // client and reading it takes no wait worth the name. The short bound is
+    // what holds them to their own timeout: a deadline the busy sessions'
+    // packets re-armed would end them one timeout after the busy ones stop,
+    // past the bound.
     for (qsid, stream) in &mut quiet {
-        let trailing = tokio::time::timeout(TIMEOUT, read_to_end(stream))
+        let trailing = tokio::time::timeout(QUIET_READ_BOUND, read_to_end(stream))
             .await
             .unwrap_or_else(|_| {
                 panic!(
                     "the session on quarter stream id {qsid} sent nothing for {BUSY_WINDOW:?} \
-                     and must have been reclaimed at its {SESSION_TIMEOUT_SECS}s timeout"
+                     and was not reclaimed at its {SESSION_TIMEOUT_SECS}s timeout: its end \
+                     did not arrive within {QUIET_READ_BOUND:?} of the window's close"
                 )
             });
         assert!(
@@ -585,7 +666,6 @@ async fn deadlines_hold_across_many_rearms() {
     // And now the point of the many re-arms: each busy session goes quiet, and
     // must be reclaimed one timeout later. A deadline pushed out by addition
     // would be twenty timeouts away instead.
-    let went_quiet = Instant::now();
     for (qsid, stream) in &mut busy {
         let trailing = tokio::time::timeout(RECLAIM_BOUND, read_to_end(stream))
             .await
