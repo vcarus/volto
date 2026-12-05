@@ -385,7 +385,23 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
         "the median write of the 200 was {median} ms, above {BOUND_MS} ms: {:?}",
         measured.writes
     );
+    // The probes were measured beside downloads only if the bulk tunnels
+    // carried data while they ran. The rate the client sees in that window
+    // ranged from 0.01 to 0.76 MB/s over 20 runs on a loaded machine, so the
+    // floor is half the lowest of them.
+    // A byte count, far inside an `f64`'s exact range.
+    #[allow(clippy::as_conversions)]
+    let rate = measured.bulk_bytes as f64 / measured.seconds;
+    assert!(
+        rate >= BULK_FLOOR,
+        "the bulk tunnels carried {rate:.0} bytes a second while the probes ran, below {BULK_FLOOR}"
+    );
 }
+
+/// The lowest rate, in bytes a second, at which the bulk tunnels of
+/// [`a_200_is_written_at_once_beside_bulk_downloads`] must carry data while
+/// its probes run.
+const BULK_FLOOR: f64 = 2_500.0;
 
 /// An answer the client does not take holds the relays of its own connection
 /// until it lapses, and no longer.
