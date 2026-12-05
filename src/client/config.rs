@@ -205,11 +205,14 @@ impl Config {
             let mode = std::fs::metadata(path)
                 .map(|metadata| metadata.permissions().mode())
                 .unwrap_or(0);
-            config.warnings.extend(crate::config::readable_by_others(
-                path,
-                mode,
-                "the [auth] password",
-            ));
+            let secrets = if config.obfuscation_key.is_some() {
+                "the [auth] password and server.obfuscation_key"
+            } else {
+                "the [auth] password"
+            };
+            config
+                .warnings
+                .extend(crate::config::readable_by_others(path, mode, secrets));
         }
         Ok(config)
     }
@@ -619,23 +622,35 @@ mod tests {
         assert!(!refusal(&text).contains("s3cret"));
     }
 
+    /// The warning names each secret the file holds: the password always,
+    /// and the obfuscation key when it is set.
     #[cfg(unix)]
     #[test]
     fn a_file_others_can_read_is_warned_about() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let path = std::env::temp_dir().join(format!("bauta-config-{}.toml", std::process::id()));
-        std::fs::write(&path, file("", "")).expect("write the file");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-            .expect("open the file to others");
-        let open = Config::load(&path).expect("a valid file");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            .expect("close the file to others");
-        let closed = Config::load(&path).expect("a valid file");
-        std::fs::remove_file(&path).expect("clean up");
+        let key = crate::config::tests::OBFUSCATION_KEY;
+        for (server, secrets) in [
+            ("", "the [auth] password in clear text"),
+            (
+                &format!("obfuscation_key = \"{key}\"") as &str,
+                "the [auth] password and server.obfuscation_key in clear text",
+            ),
+        ] {
+            let path =
+                std::env::temp_dir().join(format!("bauta-config-{}.toml", std::process::id()));
+            std::fs::write(&path, file(server, "")).expect("write the file");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                .expect("open the file to others");
+            let open = Config::load(&path).expect("a valid file");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("close the file to others");
+            let closed = Config::load(&path).expect("a valid file");
+            std::fs::remove_file(&path).expect("clean up");
 
-        assert_eq!(open.warnings.len(), 1);
-        assert!(open.warnings[0].contains("the [auth] password in clear text"));
-        assert!(closed.warnings.is_empty());
+            assert_eq!(open.warnings.len(), 1);
+            assert!(open.warnings[0].contains(secrets), "{}", open.warnings[0]);
+            assert!(closed.warnings.is_empty());
+        }
     }
 }

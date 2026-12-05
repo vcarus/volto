@@ -38,7 +38,7 @@ level = "info"
 
 `address` is the server's IP address and port, or the relay's behind a [UDP relay](deployment.md#running-behind-a-udp-relay). It may also be a host name and a port, as under [A host name as the address](#a-host-name-as-the-address). `sni`, `certificate_sha256`, `ech_config`, `username` and `password` take the values of the policy line's `sni=`, `server-cert-fingerprint-sha256=`, `ech-config=`, `username=` and `password=`. [The configuration file](#the-configuration-file) gives the rule for each key.
 
-The file holds the password in clear text, so make it readable by its owner alone with `chmod 600`. `bauta` warns at start and in `--check-config` when every user on the host can read the file.
+The file holds the password in clear text, and the obfuscation key when it is set, so make it readable by its owner alone with `chmod 600`. `bauta` warns at start and in `--check-config` when every user on the host can read the file, and the warning names the secrets the file holds.
 
 ### Surge
 
