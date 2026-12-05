@@ -42,13 +42,17 @@
 //! as an [`ExtendedConnect`], with its datagrams. [`Writer`], [`Reader`],
 //! [`PeerSettings`], [`DatagramReceiver`] and the error types are the same
 //! types on both halves.
+//!
+//! [`Violation`] is what this endpoint ended a stream or the connection for,
+//! the payload of [`StreamError::Local`] and [`ConnectionError::Local`]. A
+//! caller reads its [`Violation::code`] to tell one such ending from another.
 
 pub use crate::h3::answers::ANSWER_ROOM;
 pub use crate::h3::client::{
     ClientConnection, ConnectResponse, DatagramSender, ExtendedConnect, PendingResponse,
 };
 pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
-pub use crate::h3::error::{Code, ConnectionError, StreamError};
+pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
 pub use crate::h3::message::{FieldValue, Fields, Method, Request, Status};
 pub use crate::h3::stream::{Reader, Resolver, RespondError, Stream, Writer};
@@ -73,11 +77,6 @@ pub fn peer_reset_code(error: &StreamError) -> Option<u64> {
         _ => None,
     }
 }
-
-/// For `quic`'s tests of how a connection's end is graded, which build a
-/// local close.
-#[cfg(test)]
-pub(crate) use crate::h3::error::Violation;
 
 /// For the TCP tunnel's tests, which drive its setup and its two pumps over a
 /// live request stream.
