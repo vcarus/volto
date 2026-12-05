@@ -154,7 +154,7 @@ impl PacketBlock {
     /// The `io::Result` is the socket's own: `WouldBlock` when nothing is
     /// queued, which is what lets tokio's `async_io` and `try_io` drive this,
     /// and every other error unchanged for
-    /// [`is_per_packet_error`](super::is_per_packet_error). A failed receive
+    /// [`is_per_packet_error`](super::session::is_per_packet_error). A failed receive
     /// changes nothing about the packet in hand.
     pub(super) fn recv(&mut self, socket: &UdpSocket) -> std::io::Result<usize> {
         if !self.prepared {
@@ -267,7 +267,7 @@ impl PacketBlock {
     /// front of the packet, which is not copied.
     ///
     /// A session whose block has no capsule room never sends a capsule: see
-    /// [`Session::run`](super::Session::run). Should one ask, the frame is built in a buffer of its
+    /// [`Session::run`](super::session::Session::run). Should one ask, the frame is built in a buffer of its
     /// own, which costs a copy and not the session.
     pub(super) fn take_capsule(&mut self) -> BytesMut {
         let header = capsule::datagram_header_len(datagram::CONTEXT_ID_UDP_PAYLOAD, self.len);
