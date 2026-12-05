@@ -92,6 +92,9 @@ const (
 type fixture struct {
 	cmd *exec.Cmd
 	log *syncBuffer
+	// work is the temporary directory that holds the binary and its
+	// configuration, removed once the process has exited.
+	work string
 	// SOCKS5 address per outbound tag. A tag is absent when the environment
 	// does not supply what its outbound needs.
 	inbounds map[string]string
@@ -122,6 +125,7 @@ func TestMain(m *testing.M) {
 		if code != 0 {
 			fmt.Fprintf(os.Stderr, "--- sing-box log ---\n%s--- end of sing-box log ---\n", running.log.String())
 		}
+		_ = os.RemoveAll(running.work)
 	}
 	os.Exit(code)
 }
@@ -285,12 +289,18 @@ func freePort() (int, error) {
 }
 
 // start builds sing-box, writes its configuration and starts it, then waits
-// until every SOCKS5 inbound accepts.
-func start() (*fixture, error) {
+// until every SOCKS5 inbound accepts. On an error no process is left running,
+// and the temporary directory is removed.
+func start() (_ *fixture, err error) {
 	work, err := os.MkdirTemp("", "volto-singbox-")
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(work)
+		}
+	}()
 	binary := filepath.Join(work, "sing-box")
 	// `with_quic` is the build tag that includes HTTP/3. The official release
 	// builds carry it as well.
@@ -305,7 +315,7 @@ func start() (*fixture, error) {
 	}
 	user, password := os.Getenv(envUser), os.Getenv(envPassword)
 
-	f := &fixture{log: &syncBuffer{}, inbounds: map[string]string{}, exited: make(chan struct{})}
+	f := &fixture{log: &syncBuffer{}, work: work, inbounds: map[string]string{}, exited: make(chan struct{})}
 	var outbounds []httpOutbound
 
 	plain, err := newOutbound(tagPlain, os.Getenv(envAddr), user, password, pin)
