@@ -1,24 +1,12 @@
 use super::*;
 use crate::config::IpFamilyPreference;
 use crate::net::Family;
-use crate::tunnel::lab::{Answer, Dial, Lab, at, ms};
+use crate::tunnel::lab::{Answer, Dial, Lab, at, ms, new_lab, reached};
 use crate::tunnel::poll_once;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::TcpStream;
-
-fn new_lab() -> Lab {
-    Lab::new(Answer::Never, Answer::Never, Answer::Never)
-}
-
-/// The address a walk reached, or a panic naming its failure.
-fn reached(walk: &Walk<SocketAddr>) -> SocketAddr {
-    match &walk.result {
-        Ok(address) => *address,
-        Err(failure) => panic!("nothing was reached: {}", failure.error),
-    }
-}
 
 /// The failure a walk ended with, or a panic naming what it reached.
 fn failure(walk: &Walk<SocketAddr>) -> &Unreachable {
@@ -1140,89 +1128,6 @@ async fn an_address_in_flight_when_the_budget_ends_is_remembered() {
     assert_eq!(lab.dialled()[3..], [(at("192.0.2.3"), ms(650))]);
 }
 
-/// A remembered address that answers is forgotten, so the walk after
-/// that tries it in resolution order again (D134).
-#[tokio::test(start_paused = true)]
-async fn a_remembered_address_that_answers_is_forgotten() {
-    let lab = new_lab();
-    let addresses = ["192.0.2.1", "192.0.2.2"];
-    lab.walk(&addresses, Some(ms(10_000)), |address| {
-        if address == at("192.0.2.1") {
-            Dial::Silent
-        } else {
-            Dial::Connects(ms(0))
-        }
-    })
-    .await;
-    assert_eq!(lab.slow.since(at("192.0.2.1")), Some(ms(0)));
-
-    // Tried second, and reached when the first refuses.
-    let answers = lab
-        .walk(&addresses, Some(ms(10_000)), |address| {
-            if address == at("192.0.2.1") {
-                Dial::Connects(ms(0))
-            } else {
-                Dial::Refuses(ms(0))
-            }
-        })
-        .await;
-    assert_eq!(reached(&answers), at("192.0.2.1"));
-    assert_eq!(lab.slow.since(at("192.0.2.1")), None);
-    assert_eq!(lab.slow.len(), 0);
-
-    let after = lab
-        .walk(&addresses, Some(ms(10_000)), |_| Dial::Connects(ms(0)))
-        .await;
-    assert_eq!(reached(&after), at("192.0.2.1"));
-    assert_eq!(
-        lab.dialled(),
-        vec![
-            (at("192.0.2.1"), ms(0)),
-            (at("192.0.2.2"), ms(250)),
-            (at("192.0.2.2"), ms(250)),
-            (at("192.0.2.1"), ms(250)),
-            (at("192.0.2.1"), ms(250)),
-        ]
-    );
-}
-
-/// [`SLOW_ADDRESS_LIFETIME`] after it last did not answer, a remembered
-/// address is tried in resolution order again, and not a millisecond
-/// before (D134).
-///
-/// [`SLOW_ADDRESS_LIFETIME`]: crate::tunnel::SLOW_ADDRESS_LIFETIME
-#[tokio::test(start_paused = true)]
-async fn after_the_lifetime_a_remembered_address_is_first_again() {
-    let lifetime = crate::tunnel::SLOW_ADDRESS_LIFETIME;
-    let lab = new_lab();
-    let addresses = ["192.0.2.1", "192.0.2.2"];
-    let plan = |address| {
-        if address == at("192.0.2.1") {
-            Dial::Silent
-        } else {
-            Dial::Connects(ms(0))
-        }
-    };
-    lab.walk(&addresses, Some(ms(10_000)), plan).await;
-    // Remembered at 250 ms.
-
-    tokio::time::advance(lifetime - ms(1)).await;
-    let before = lab.walk(&addresses, Some(ms(10_000)), plan).await;
-    assert_eq!(before.addresses, vec![at("192.0.2.2"), at("192.0.2.1")]);
-    assert_eq!(before.attempts, 1);
-
-    tokio::time::advance(ms(1)).await;
-    let after = lab.walk(&addresses, Some(ms(10_000)), plan).await;
-    assert_eq!(after.addresses, vec![at("192.0.2.1"), at("192.0.2.2")]);
-    assert_eq!(
-        lab.dialled()[3..],
-        [
-            (at("192.0.2.1"), ms(250) + lifetime),
-            (at("192.0.2.2"), ms(500) + lifetime),
-        ]
-    );
-}
-
 /// A target whose only address is remembered is dialled at once, as if
 /// nothing were remembered: the memory only orders, and skips nothing
 /// (D134).
@@ -1391,60 +1296,6 @@ async fn the_later_familys_addresses_are_ordered_by_the_same_rule() {
             at("2001:db8::1"),
         ]
     );
-}
-
-/// The table holds at most [`SLOW_ADDRESS_CAPACITY`] addresses. A new
-/// address in a full table takes the place of the expired entries
-/// first, and when none has expired, of the entry that did not answer
-/// longest ago (D134).
-///
-/// [`SLOW_ADDRESS_CAPACITY`]: crate::tunnel::SLOW_ADDRESS_CAPACITY
-#[tokio::test(start_paused = true)]
-async fn a_full_table_drops_expired_entries_first_and_then_the_oldest() {
-    use crate::tunnel::{SLOW_ADDRESS_CAPACITY, SLOW_ADDRESS_LIFETIME, SlowAddresses};
-
-    let numbered = |n: usize| {
-        SocketAddr::new(
-            std::net::Ipv4Addr::from(u32::try_from(n).expect("small") + 0x0a00_0000).into(),
-            443,
-        )
-    };
-    let table = SlowAddresses::new();
-    // Entry n did not answer at n seconds.
-    for n in 0..SLOW_ADDRESS_CAPACITY {
-        table.record(numbered(n));
-        tokio::time::advance(ms(1_000)).await;
-    }
-    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
-
-    // Entries 0 to 9 have expired, 9 at this very instant, and they stay
-    // until a full table drops them.
-    tokio::time::advance(SLOW_ADDRESS_LIFETIME + ms(9_000) - ms(256_000)).await;
-    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
-    let new = numbered(SLOW_ADDRESS_CAPACITY);
-    table.record(new);
-    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY - 9);
-    assert_eq!(table.since(numbered(9)), None);
-    assert!(table.since(numbered(10)).is_some());
-    assert_eq!(table.since(new), Some(ms(0)));
-
-    // Full again with nothing expired: the oldest entry, 10, goes.
-    for n in 1..10 {
-        table.record(numbered(SLOW_ADDRESS_CAPACITY + n));
-    }
-    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
-    table.record(numbered(SLOW_ADDRESS_CAPACITY + 10));
-    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
-    assert_eq!(table.since(numbered(10)), None);
-    assert!(table.since(numbered(11)).is_some());
-    assert!(table.since(new).is_some());
-
-    // An address already in a full table is refreshed in place, and
-    // nothing is dropped for it.
-    table.record(numbered(11));
-    assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
-    assert_eq!(table.since(numbered(11)), Some(ms(0)));
-    assert!(table.since(numbered(12)).is_some());
 }
 
 /// An address moved behind another is reported once per walk, although

@@ -338,3 +338,15 @@ impl Lab {
             .await
     }
 }
+
+pub(crate) fn new_lab() -> Lab {
+    Lab::new(Answer::Never, Answer::Never, Answer::Never)
+}
+
+/// The address a walk reached, or a panic naming its failure.
+pub(crate) fn reached(walk: &Walk<SocketAddr>) -> SocketAddr {
+    match &walk.result {
+        Ok(address) => *address,
+        Err(failure) => panic!("nothing was reached: {}", failure.error),
+    }
+}
