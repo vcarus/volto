@@ -49,6 +49,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use scripts::{Scratch, repo_root, scratch_tree};
 
@@ -587,17 +588,30 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
     }
 }
 
+/// What the next commit of this checkout can carry, as [`listing`] reads it
+/// for the gate here, or `None` where the gate is skipped. Panics where the
+/// gate must run and cannot.
+///
+/// Listed once per run, and shared by the two tests that read this checkout,
+/// so its files are read once.
+fn checkout_listing() -> Option<&'static [Listed]> {
+    static LISTING: OnceLock<Result<Option<Vec<Listed>>, String>> = OnceLock::new();
+    LISTING
+        .get_or_init(|| listing(&Gate::here(&repo_root())))
+        .as_ref()
+        .unwrap_or_else(|reason| panic!("{reason}"))
+        .as_deref()
+}
+
 /// Public repository, English only: no CJK anywhere the next commit can carry,
 /// in a path or in a file, and no file in an encoding the check cannot read.
 #[test]
 fn no_tracked_file_contains_cjk_characters() {
-    let root = repo_root();
-    let Some(files) = listing(&Gate::here(&root)).unwrap_or_else(|reason| panic!("{reason}"))
-    else {
+    let Some(files) = checkout_listing() else {
         return;
     };
 
-    let violations = cjk_violations(&files);
+    let violations = cjk_violations(files);
     assert!(
         violations.is_empty(),
         "tracked files must be English only ({} occurrence(s)):\n{}",
@@ -612,7 +626,7 @@ fn no_tracked_file_contains_a_private_literal() {
     let root = repo_root();
     let gate = Gate::here(&root);
     let patterns = scrub_patterns(&gate).unwrap_or_else(|reason| panic!("{reason}"));
-    let files = listing(&gate).unwrap_or_else(|reason| panic!("{reason}"));
+    let files = checkout_listing();
     let line = mode_line(&gate, files.is_some(), patterns.len());
     eprintln!("{line}");
     append_step_summary(std::env::var_os("GITHUB_STEP_SUMMARY").as_deref(), &line);
@@ -623,7 +637,7 @@ fn no_tracked_file_contains_a_private_literal() {
         return;
     }
 
-    let violations = literal_violations(&files, &patterns);
+    let violations = literal_violations(files, &patterns);
     assert!(
         violations.is_empty(),
         "tracked files must not carry private literals ({} occurrence(s), \
