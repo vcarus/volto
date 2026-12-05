@@ -5,7 +5,8 @@
 //! the rest of the crate uses:
 //!
 //! * `request`: how a request is routed, and the host and port rules of both routes.
-//! * `context`: the per-connection context, its configuration generation and its failed setups.
+//! * `context`: the per-connection context, its configuration generation, its failed setups and
+//!   its authentication failure buckets.
 //! * `resolve`: a target's name resolution, under its budget and family preference.
 //! * `walk`: the staggered walk over a target's addresses (D128).
 //! * `slow`: the process's table of target addresses that recently did not answer (D134).

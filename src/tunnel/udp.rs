@@ -44,6 +44,9 @@
 //!   packet loop, the idle deadline and the RFC 9298 §7 amplification limit.
 //! * `block.rs` and `path.rs`: the block each target packet is received into,
 //!   and the QUIC datagram path that sends it.
+//! * `budget.rs`: the two per-connection budgets the sessions share, the
+//!   unanswered-packet allowance and the bound on the room in quinn's datagram
+//!   queue.
 
 use crate::h3api::{Request, Stream};
 use crate::tunnel::Context;

@@ -1,4 +1,6 @@
-//! The two per-connection budgets only the UDP sessions spend.
+//! The two per-connection budgets only the UDP sessions spend: the
+//! unanswered-packet allowance (RFC 9298 §7) and the bound on the room in
+//! quinn's datagram queue. [`crate::tunnel::Context`] holds one of each.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 

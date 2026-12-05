@@ -1,6 +1,4 @@
-//! The per-connection budgets: the tunnel budget and its two guards, the
-//! unanswered-packet allowance of the UDP sessions, the bound on the room in
-//! quinn's datagram queue, and the authentication failure buckets.
+//! The per-connection tunnel budget and its two guards.
 //!
 //! [`Slot`] is a rationed tunnel and [`Pending`] an accepted request that has
 //! not reached the ration yet; the graceful-shutdown drain has to watch both.

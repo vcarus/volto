@@ -1,5 +1,6 @@
 //! The per-connection context, the configuration generation it was accepted
-//! under, and the count of a connection's failed setups.
+//! under, the count of a connection's failed setups, and its authentication
+//! failure buckets.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
