@@ -81,3 +81,14 @@ runs:
           sort -u | tr '\n' ' ')"
         [ -z "$carried" ] ||
           { echo "::error::${binary} still carries ${carried}-- a release binary built from this commit is not stripped" >&2; exit 1; }
+        # The binary is built for the machine of its target. The aarch64 one
+        # is never executed, so this is the only check of its architecture.
+        # The names are the ones GNU readelf -h prints after `Machine:`.
+        case "${{ inputs.target }}" in
+          x86_64-*) machine="Advanced Micro Devices X86-64" ;;
+          aarch64-*) machine="AArch64" ;;
+          *) echo "::error::no ELF machine is known for ${{ inputs.target }}" >&2; exit 1 ;;
+        esac
+        found="$(readelf -h "$binary" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')"
+        [ "$found" = "$machine" ] ||
+          { echo "::error::${binary} is built for ${found:-a machine readelf -h did not name}, not ${machine}" >&2; exit 1; }

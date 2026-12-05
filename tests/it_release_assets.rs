@@ -646,6 +646,13 @@ fn the_released_binary_is_executed_before_publishing() {
 /// with no condition, so both targets are checked on every cross.yml run and
 /// before release.yml packages. Its floor fails a reader that found no
 /// `.text` section. It is written once: neither workflow runs readelf itself.
+///
+/// The same step reads the machine field of the ELF header with `readelf -h`
+/// and fails unless it is the target's: `Advanced Micro Devices X86-64` for an
+/// `x86_64-` target and `AArch64` for an `aarch64-` one, the names GNU
+/// readelf prints after `Machine:`. The aarch64 binary is never executed, so
+/// nothing else would see an archive that carries a binary of the other
+/// machine. Every target of the release matrix has its arm.
 #[test]
 fn the_release_build_checks_that_the_binary_is_stripped() {
     let steps = composite_steps(RELEASE_BUILD);
@@ -708,9 +715,9 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
         .collect();
     assert_eq!(
         decisions.len(),
-        2,
-        "the strip check of the {RELEASE_BUILD} action decides twice, the floor and \
-         the symbols:\n{}",
+        3,
+        "the strip check of the {RELEASE_BUILD} action decides three times, the \
+         floor, the symbols and the machine:\n{}",
         step.join("\n")
     );
     for at in decisions {
@@ -720,6 +727,37 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
             "the strip check of the {RELEASE_BUILD} action no longer fails after \
              `{}`: {failure:?}",
             run[at]
+        );
+    }
+
+    // The machine check: one arm per architecture and a failure for any other
+    // target, then the `Machine:` field of the header compared whole.
+    let mut from = 0;
+    for line in [
+        "case \"${{ inputs.target }}\" in",
+        "x86_64-*) machine=\"Advanced Micro Devices X86-64\" ;;",
+        "aarch64-*) machine=\"AArch64\" ;;",
+        "*) echo \"::error::no ELF machine is known for ${{ inputs.target }}\" >&2; exit 1 ;;",
+        "esac",
+        "found=\"$(readelf -h \"$binary\" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')\"",
+        "[ \"$found\" = \"$machine\" ] ||",
+    ] {
+        let at = run[from..]
+            .iter()
+            .position(|code| code == line)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the strip check of the {RELEASE_BUILD} action no longer runs `{line}` \
+                     in its place:\n{}",
+                    step.join("\n")
+                )
+            });
+        from += at + 1;
+    }
+    for target in matrix_targets("release.yml") {
+        assert!(
+            target.starts_with("x86_64-") || target.starts_with("aarch64-"),
+            "release.yml builds {target}, for which the machine check has no arm"
         );
     }
 
