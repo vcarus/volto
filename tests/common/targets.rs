@@ -407,19 +407,43 @@ pub async fn closed_address() -> SocketAddr {
 /// Returns the address, the connections holding the queue full, and the
 /// listener. All three must stay alive for the address to keep black-holing.
 ///
-/// `None` means this kernel does not behave that way, and the caller returns
-/// without judging anything: a differently tuned host must not make the suite
-/// red. That is a pass that tested nothing, so it is allowed only where nobody
-/// relies on the run. On macOS, the platform that must stay green, and on a CI
-/// runner (`CI=true`), a kernel that does not black-hole is a failure here, as
+/// `None` means the address could not be armed: the socket, its bind, its
+/// listen or its address failed, or this kernel does not drop SYNs for a full
+/// accept queue. The caller then returns without judging anything: a
+/// differently tuned host must not make the suite red. That is a pass that
+/// tested nothing, so it is allowed only where nobody relies on the run. On
+/// macOS, the platform that must stay green, and on a CI runner (`CI=true`),
+/// every way of failing to arm is a failure here, with its reason, as
 /// `it_family` treats a host without both loopback families.
 pub async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, TcpListener)> {
-    let socket = TcpSocket::new_v4().ok()?;
+    let reason = match try_to_arm_a_blackholed_address().await {
+        Ok(armed) => return Some(armed),
+        Err(reason) => reason,
+    };
+    assert!(
+        !cfg!(target_os = "macos") && !std::env::var("CI").is_ok_and(|ci| ci == "true"),
+        "no black-holed address can be arranged: {reason}; on macOS and under CI=true the \
+         tests that need one must run"
+    );
+    eprintln!("skipping: no black-holed address can be arranged: {reason}");
+    None
+}
+
+/// One attempt of [`arm_a_blackholed_address`], or the reason it failed,
+/// naming the step that failed.
+async fn try_to_arm_a_blackholed_address()
+-> Result<(SocketAddr, Vec<TcpStream>, TcpListener), String> {
+    let socket =
+        TcpSocket::new_v4().map_err(|error| format!("no TCP socket could be opened: {error}"))?;
     socket
         .bind("127.0.0.1:0".parse().expect("bind address"))
-        .ok()?;
-    let listener = socket.listen(1).ok()?;
-    let addr = listener.local_addr().ok()?;
+        .map_err(|error| format!("the socket could not be bound to 127.0.0.1: {error}"))?;
+    let listener = socket
+        .listen(1)
+        .map_err(|error| format!("the socket could not listen: {error}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|error| format!("the listener's address could not be read: {error}"))?;
 
     let mut holding = Vec::new();
     for _ in 0..20 {
@@ -427,18 +451,18 @@ pub async fn arm_a_blackholed_address() -> Option<(SocketAddr, Vec<TcpStream>, T
             // The queue has room still; keep the connection so it stays taken.
             Ok(Ok(held)) => holding.push(held),
             // Refused rather than dropped: this kernel does not black-hole.
-            Ok(Err(_)) => break,
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "a connect was refused ({error}) and not dropped, so this kernel does not \
+                     drop SYNs for a full accept queue"
+                ));
+            }
             // A SYN that draws no answer at all: the queue is full.
-            Err(_) => return Some((addr, holding, listener)),
+            Err(_) => return Ok((addr, holding, listener)),
         }
     }
-
-    let reason = "this kernel does not drop SYNs for a full accept queue, so no black-holed \
-                  address can be arranged";
-    assert!(
-        !cfg!(target_os = "macos") && !std::env::var("CI").is_ok_and(|ci| ci == "true"),
-        "{reason}; on macOS and under CI=true the tests that need one must run"
-    );
-    eprintln!("skipping: {reason}");
-    None
+    Err(format!(
+        "{} connects completed, so the accept queue of backlog 1 never filled",
+        holding.len()
+    ))
 }
