@@ -747,6 +747,36 @@ async def test_a_percent_sign_without_two_hex_digits_is_refused_on_its_stream():
         transport.close()
 
 
+async def test_a_request_outside_the_template_is_a_400():
+    """A CONNECT-UDP request whose path is not the RFC 9298 §2 template, whose
+    port is 0, or whose host carries a bracket that is not an enclosing pair,
+    is answered 400 on its own stream. The connection carries on: a session
+    on it then carries datagrams."""
+    transport, host, port = await start_tagged_udp_echo(0xCF)
+    try:
+        async with proxy_connection() as client:
+            not_the_template = [
+                (name, b"/not-masque/1.2.3.4/53/" if name == b":path" else value)
+                for name, value in udp_request(host, port)
+            ]
+            for what, request in [
+                ("a path that is not the template", not_the_template),
+                ("port 0", udp_request(host, 0)),
+                # Percent-encoded, as a template expansion writes it. A bare
+                # bracket makes the :path malformed, and the stream is reset
+                # instead of answered.
+                ("a stray bracket", udp_request(f"{host}%5D", port)),
+            ]:
+                stream_id = client.send_request(request)
+                fields, _, _ = await client.response(stream_id)
+                assert fields[b":status"] == b"400", f"{what}: {fields}"
+
+            stream_id = await client.connect_udp(host, port)
+            await udp_round_trip(client, stream_id, 0xCF, b"after-the-400s")
+    finally:
+        transport.close()
+
+
 async def test_a_blackholed_target_is_accepted_then_closed():
     """D49: a target whose every address is the unspecified one draws a 200
     and the end of the stream, with no data, as a target that accepts and
@@ -933,6 +963,7 @@ TESTS = [
     test_datagram_capsule_without_a_context_id_is_a_malformed_message,
     test_a_payload_over_65527_bytes_aborts_its_session,
     test_a_percent_sign_without_two_hex_digits_is_refused_on_its_stream,
+    test_a_request_outside_the_template_is_a_400,
     test_a_blackholed_target_is_accepted_then_closed,
     test_denied_tcp_target_is_refused_with_proxy_status,
     test_credentials_in_authorization_pass_after_a_challenge,
