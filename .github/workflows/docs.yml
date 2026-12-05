@@ -20,15 +20,18 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A running deployment is never cancelled: Pages serves whichever finished
-# last, and cancelling one midway would leave a stale site behind a newer
-# commit. GitHub keeps one pending run per group, so a newer push replaces a
-# run that is still waiting, and the newest commit is always the one deployed.
-# A pull request gets a group of its own, so it never waits behind a
-# deployment, and a new push to it supersedes its running check.
+# Runs of `main`, a push or a manual one, share the `pages` group, and only
+# they do. A running deployment is never cancelled: Pages serves whichever
+# finished last, and cancelling one midway would leave a stale site behind a
+# newer commit. GitHub keeps one pending run per group, so a newer run of
+# `main` replaces one that is still waiting, and the newest commit is always
+# the one deployed. Every other ref, a pull request or a manual run from a
+# branch, gets a group of its own: it never waits behind a deployment, it
+# cannot replace a pending run of `main`, and a newer run of the same ref
+# supersedes its running check.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('docs-{0}', github.ref) || 'pages' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('docs-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read

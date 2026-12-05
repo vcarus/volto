@@ -878,7 +878,8 @@ fn auto_merge_reaches_only_the_interop_manifests() {
 }
 
 // ---------------------------------------------------------------------------
-// ci.yml and cross.yml give every push to main its own concurrency group
+// Concurrency groups: every push to main in ci.yml and cross.yml, and the
+// deployment group of docs.yml
 // ---------------------------------------------------------------------------
 
 /// A push to main keys its concurrency group on the commit, not on the branch.
@@ -926,6 +927,41 @@ fn every_push_to_main_keys_its_concurrency_group_on_the_commit() {
             path.display()
         );
     }
+}
+
+/// Only runs of `main` share docs.yml's deployment group.
+///
+/// docs.yml deploys from `main` alone, and its group for `main` keeps a running
+/// deployment and one pending run. GitHub cancels the older pending run of a
+/// group when a newer one arrives, so a run from any other ref in that group,
+/// such as a manual run from a branch, would replace a pending run of `main`,
+/// then build without deploying and leave the site on an older commit. Every
+/// other ref keys a group of its own and cancels its own superseded run.
+#[test]
+fn only_runs_of_main_share_the_pages_deployment_group() {
+    let path = repo_root().join(".github/workflows/docs.yml");
+    let text = read_text(&path);
+    let line = |key: &str| {
+        text.lines()
+            .map(str::trim)
+            .find(|line| line.starts_with(key))
+            .unwrap_or_else(|| panic!("{} carries no `{key}` line", path.display()))
+            .to_owned()
+    };
+
+    assert_eq!(
+        line("group: "),
+        "group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('docs-{0}', github.ref) }}",
+        "{} must put runs of main, and nothing else, in the `pages` group",
+        path.display()
+    );
+    assert_eq!(
+        line("cancel-in-progress: "),
+        "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}",
+        "{} must never cancel a deployment of main, and must cancel a superseded \
+         run of any other ref",
+        path.display()
+    );
 }
 
 /// The floor of ci.yml's shellcheck step is the number of shell scripts the
