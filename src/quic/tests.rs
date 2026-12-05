@@ -185,6 +185,36 @@ fn a_reported_problem_still_warns() {
     assert!(graded(ConnectionError::from(transport)).is_err());
 }
 
+/// Once the grace period has run out, the two endings the endpoint's close
+/// draws are the cut, and an ending that came first keeps its grading.
+#[test]
+fn the_endings_the_grace_cut_draws_are_graded_as_the_cut() {
+    use h3api::{Code, ConnectionError, Violation};
+    let local = ConnectionError::Transport(quicapi::ConnectionError::LocallyClosed);
+    assert_eq!(
+        cut_by_the_grace(graded(local)).ok(),
+        Some(CloseReason::GraceExpired)
+    );
+    assert_eq!(
+        cut_by_the_grace(Ok(CloseReason::Drained)).ok(),
+        Some(CloseReason::GraceExpired)
+    );
+    for routine in [CloseReason::Idle, CloseReason::PeerClosed] {
+        assert_eq!(cut_by_the_grace(Ok(routine)).ok(), Some(routine));
+    }
+    let violation = Violation::connection(
+        Code::H3_FRAME_UNEXPECTED,
+        "a frame that may not appear here",
+    );
+    assert!(cut_by_the_grace(graded(ConnectionError::Local(violation))).is_err());
+    assert!(
+        cut_by_the_grace(graded(ConnectionError::ApplicationClose {
+            code: Code::new(42)
+        }))
+        .is_err()
+    );
+}
+
 /// Connections accepted under one configuration generation share its
 /// credentials and destination rules, and a reload's generation gets its
 /// own.

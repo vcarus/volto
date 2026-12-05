@@ -12,7 +12,7 @@ mod transport;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -101,6 +101,10 @@ pub struct Server {
     trigger: Trigger,
     /// The other end of the same latch, cloned into every connection.
     shutdown: Shutdown,
+    /// Set by [`Self::drain`] when the grace period ends with connections
+    /// still open, just before it closes them, and read by each connection's
+    /// task to grade its ending ([`cut_by_the_grace`]).
+    grace_expired: Arc<AtomicBool>,
     /// The `[server] listen` this endpoint was bound with.
     ///
     /// Kept beside the endpoint rather than read back off it, because the two
@@ -224,6 +228,7 @@ impl Server {
             swap: ConfigSwap::new(),
             trigger,
             shutdown,
+            grace_expired: Arc::default(),
         })
     }
 
@@ -570,6 +575,7 @@ impl Server {
         let accepted = incoming.accept_with(live.quic.clone());
 
         let shutdown = self.shutdown.clone();
+        let grace_expired = self.grace_expired.clone();
         let resolver = self.resolver.per_connection();
         let slow_addresses = self.slow_addresses.clone();
 
@@ -626,11 +632,18 @@ impl Server {
                         authenticated,
                     )
                     .await;
-                    Some(match handled {
+                    let closed = match handled {
                         // The accept loop ended on its own terms: the GOAWAY
                         // drain completed.
                         Ok(()) => Ok(CloseReason::Drained),
                         Err(error) => graded(error),
+                    };
+                    // Read once the connection has ended, so a connection
+                    // that ended after the drain closed it is graded as cut.
+                    Some(if grace_expired.load(Ordering::Acquire) {
+                        cut_by_the_grace(closed)
+                    } else {
+                        closed
                     })
                 } => closed,
             };
@@ -660,6 +673,10 @@ impl Server {
     /// The GOAWAY frames are not sent from here. Every connection watches the
     /// same signal and sends its own, so a connection starts draining the
     /// instant the signal fires rather than waiting to be told.
+    ///
+    /// A connection still open when the grace period ends is closed with the
+    /// endpoint, and its task is then given the flush bound to write its
+    /// closing line, which names the cut ([`CloseReason::GraceExpired`]).
     async fn drain(&self, connections: &mut JoinSet<()>) {
         // Stop new handshakes at the source. Packets for existing connections are
         // unaffected. A client that arrives now hears nothing and gives up at
@@ -705,6 +722,9 @@ impl Server {
                 grace_secs = grace.as_secs(),
                 "grace period expired, closing the remaining connections"
             );
+            // Before the close, so that every connection the close ends finds
+            // it set when its task grades the ending.
+            self.grace_expired.store(true, Ordering::Release);
         }
 
         // Unconditional: a tunnel that never ends must not keep the process alive.
@@ -713,10 +733,15 @@ impl Server {
         self.endpoint
             .close(VarInt::from_u32(0), b"server shutting down");
 
-        // Give the CONNECTION_CLOSE frames a moment to leave the socket. Bounded,
+        // Give the CONNECTION_CLOSE frames a moment to leave the socket, and
+        // the tasks of the connections just closed the same moment to write
+        // their closing lines: a task dropped unpolled writes none. Bounded,
         // because this is the last thing standing between us and exiting.
-        let _ =
-            tokio::time::timeout(shutdown::CLOSE_FLUSH_TIMEOUT, self.endpoint.wait_idle()).await;
+        let _ = tokio::time::timeout(shutdown::CLOSE_FLUSH_TIMEOUT, async {
+            while connections.join_next().await.is_some() {}
+            self.endpoint.wait_idle().await;
+        })
+        .await;
     }
 }
 
@@ -1148,6 +1173,9 @@ enum CloseReason {
     /// The peer closed the connection cleanly: an application close with code
     /// 0 or `H3_NO_ERROR`, or a transport close with `NO_ERROR`.
     PeerClosed,
+    /// The shutdown grace period ended with the connection still open, and
+    /// the endpoint closed it ([`cut_by_the_grace`]).
+    GraceExpired,
 }
 
 /// How a connection that `conn::handle` ended with `error` is reported: an
@@ -1205,6 +1233,28 @@ fn graded(error: h3api::ConnectionError) -> Result<CloseReason, h3api::Connectio
     }
 }
 
+/// How a connection that ended after the shutdown grace period ran out is
+/// reported, given how it would be reported otherwise.
+///
+/// `Server::drain` closes the endpoint when the grace period ends, and that
+/// close reaches a connection's accept loop in one of two ways, both this
+/// server's own doing. The accept fails with a local close that carries no
+/// recorded reason, which [`graded`] would report as an error, or the last
+/// tunnel ends in the same moment and the loop reports a completed drain
+/// before it sees the close. Both are the cut. A violation, a close by the peer or an idle
+/// timeout that ended the connection first keeps its own grading.
+fn cut_by_the_grace(
+    closed: Result<CloseReason, h3api::ConnectionError>,
+) -> Result<CloseReason, h3api::ConnectionError> {
+    match closed {
+        Ok(CloseReason::Drained)
+        | Err(h3api::ConnectionError::Transport(quicapi::ConnectionError::LocallyClosed)) => {
+            Ok(CloseReason::GraceExpired)
+        }
+        other => other,
+    }
+}
+
 impl CloseReason {
     /// The value of the `reason` field on log line `8ro19wv6`.
     ///
@@ -1216,6 +1266,7 @@ impl CloseReason {
             Self::Drained => "drained",
             Self::Idle => "idle",
             Self::PeerClosed => "peer_close",
+            Self::GraceExpired => "grace_expired",
         }
     }
 }

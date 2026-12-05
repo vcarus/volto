@@ -712,3 +712,41 @@ async fn the_drain_lines_carry_the_remote() {
     assert_eq!(common::field_text(&finished, "remote"), remote, "{finished}");
     server.wait_until_stopped(PROMPT_STOP).await;
 }
+
+/// A connection still open when the grace period ends is closed by the
+/// server, and its closing line says so: one line, at INFO, with a reason of
+/// its own rather than an error or a drain.
+#[tokio::test]
+async fn a_connection_cut_when_the_grace_ends_is_logged_once_as_cut() {
+    let buffer = common::SharedBuffer::shared(FILTER);
+    let mut server = TestServer::start_with(&format!("shutdown_grace = 1\n{ALLOW_PRIVATE}")).await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    echoes(&mut stream, b"unfinished").await;
+
+    let mark = buffer.mark();
+    server.shutdown();
+    server.wait_until_stopped(STOP_TIMEOUT).await;
+
+    let closes = buffer.lines_since(mark, &["connection closed", &format!("remote={remote} ")]);
+    assert_eq!(
+        closes.len(),
+        1,
+        "a cut connection has one closing line; lines were:\n{closes:#?}"
+    );
+    let line = &closes[0];
+    assert!(
+        line.contains(" INFO ") && line.contains("reason=\"grace_expired\""),
+        "the closing line must name the cut; line was:\n{line}"
+    );
+    let logged = buffer.since(mark);
+    let expired = logged
+        .find("grace period expired")
+        .unwrap_or_else(|| panic!("the grace must have expired; log was:\n{logged}"));
+    assert!(
+        logged.find(line.as_str()).is_some_and(|at| expired < at),
+        "the cut follows the end of the grace; log was:\n{logged}"
+    );
+}
