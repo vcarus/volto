@@ -35,6 +35,10 @@
 //! canonical repository fails the same way, since the secret must be there.
 //! Anywhere else (a fork, a fork's or Dependabot's pull request) the word list does not
 //! exist, so the literal check is skipped and the CJK check still runs.
+//!
+//! Which of these ran is one line, written to the test's output and, when CI
+//! names a step summary in `GITHUB_STEP_SUMMARY`, appended to it, so a run
+//! that passed shows whether it checked the word list too.
 
 #[path = "common/scripts.rs"]
 mod scripts;
@@ -342,6 +346,62 @@ fn scrub_patterns(gate: &Gate) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Where the literals came from: the variable when it names one, and the word
+/// list when this is the dev host.
+fn pattern_sources(gate: &Gate) -> Vec<&'static str> {
+    let mut sources = Vec::new();
+    let from_env = gate.env_patterns.as_deref().is_some_and(|value| {
+        value
+            .split('|')
+            .any(|candidate| !candidate.trim().is_empty())
+    });
+    if from_env {
+        sources.push("the VOLTO_SCRUB_PATTERNS variable");
+    }
+    if gate.dev_host() {
+        sources.push(WORD_LIST);
+    }
+    sources
+}
+
+/// One line that says which checks the gate ran here, and where the literals
+/// came from; never the literals or their number.
+///
+/// `listed` is whether the tree could be listed, and `patterns` the number of
+/// literals [`scrub_patterns`] found.
+fn mode_line(gate: &Gate, listed: bool, patterns: usize) -> String {
+    if !listed {
+        return "scrub gate: no check ran, because the tree could not be listed here".to_owned();
+    }
+    if patterns == 0 {
+        return "scrub gate: the CJK check only, because no word list is set here".to_owned();
+    }
+    format!(
+        "scrub gate: the CJK check and the word list, from {}",
+        pattern_sources(gate).join(" and ")
+    )
+}
+
+/// Appends `line` to the file `summary` names, when it names one.
+///
+/// CI names the job's step summary in `GITHUB_STEP_SUMMARY`. GitHub shows that
+/// file on the run's page, and a passing test's own output is captured and
+/// shown nowhere, so this is where a reader sees which checks ran.
+fn append_step_summary(summary: Option<&std::ffi::OsStr>, line: &str) {
+    use std::io::Write as _;
+
+    let Some(path) = summary else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap_or_else(|error| panic!("the step summary {path:?} cannot be opened: {error}"));
+    writeln!(file, "{line}")
+        .unwrap_or_else(|error| panic!("the step summary {path:?} cannot be written: {error}"));
+}
+
 /// Every CJK character in a path or in the text of a file, and every file that
 /// is neither UTF-8 nor binary by its extension.
 fn cjk_violations(files: &[Listed]) -> Vec<String> {
@@ -552,11 +612,14 @@ fn no_tracked_file_contains_a_private_literal() {
     let root = repo_root();
     let gate = Gate::here(&root);
     let patterns = scrub_patterns(&gate).unwrap_or_else(|reason| panic!("{reason}"));
-    let Some(files) = listing(&gate).unwrap_or_else(|reason| panic!("{reason}")) else {
+    let files = listing(&gate).unwrap_or_else(|reason| panic!("{reason}"));
+    let line = mode_line(&gate, files.is_some(), patterns.len());
+    eprintln!("{line}");
+    append_step_summary(std::env::var_os("GITHUB_STEP_SUMMARY").as_deref(), &line);
+    let Some(files) = files else {
         return;
     };
     if patterns.is_empty() {
-        eprintln!("no scrub patterns here, so only the CJK check ran");
         return;
     }
 
@@ -800,5 +863,43 @@ fn the_gate_reads_what_git_would_publish() {
             "pic.png: carries a compressed text chunk, which the search cannot read",
             "upper.md:1 (pattern #2, len 10)",
         ]
+    );
+}
+
+/// The mode line names the checks that ran and where the literals came from,
+/// and it is appended to the step summary when one is named and written
+/// nowhere when none is.
+#[test]
+fn the_mode_line_says_which_checks_ran_and_reaches_the_step_summary() {
+    let root = scratch_tree("scrub", "mode-line", &["dev_docs"]);
+    let dev_host = Gate {
+        env_patterns: Some(format!("|{MADE_UP_LITERAL}")),
+        ..scratch_gate(&root)
+    };
+    assert_eq!(
+        mode_line(&dev_host, true, 1),
+        "scrub gate: the CJK check and the word list, from the \
+         VOLTO_SCRUB_PATTERNS variable and dev_docs/scrub-patterns.txt"
+    );
+    let away = scratch_tree("scrub", "mode-line-away", &[]);
+    let empty_secret = Gate {
+        env_patterns: Some(String::new()),
+        ..scratch_gate(&away)
+    };
+    assert!(pattern_sources(&empty_secret).is_empty());
+    assert_eq!(
+        mode_line(&empty_secret, true, 0),
+        "scrub gate: the CJK check only, because no word list is set here"
+    );
+    assert!(mode_line(&empty_secret, false, 0).contains("no check ran"));
+
+    let summary = root.join("summary.md");
+    fs::write(&summary, "an earlier step's line\n").expect("write the summary");
+    append_step_summary(Some(summary.as_os_str()), "first");
+    append_step_summary(Some(summary.as_os_str()), "second");
+    append_step_summary(None, "nowhere");
+    assert_eq!(
+        fs::read_to_string(&summary).expect("read the summary"),
+        "an earlier step's line\nfirst\nsecond\n"
     );
 }
