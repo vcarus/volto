@@ -647,15 +647,17 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644))
         .expect("open the file to others");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_bauta"))
-        .args(["--config", path(&config)])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("start bauta");
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_bauta"))
+            .args(["--config", path(&config)])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start bauta"),
+    );
     // Read on a thread, so that a missing line is a failure after TIMEOUT
     // and not a wait for ever.
-    let stdout = child.stdout.take().expect("stdout is piped");
+    let stdout = child.0.stdout.take().expect("stdout is piped");
     let (lines, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -668,14 +670,12 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     while !log.contains("bauta is listening for SOCKS5 clients") {
         match read.recv_timeout(TIMEOUT) {
             Ok(line) => log.push_str(&(line + "\n")),
-            Err(_) => {
-                let _ = child.kill();
-                panic!("no listening line within {TIMEOUT:?}:\n{log}");
-            }
+            Err(_) => panic!("no listening line within {TIMEOUT:?}:\n{log}"),
         }
     }
-    kill_process(Pid::from_child(&child), Signal::TERM).expect("send SIGTERM");
-    let ended = child.wait().expect("bauta ends");
+    kill_process(Pid::from_child(&child.0), Signal::TERM).expect("send SIGTERM");
+    let ended = exit_within(&mut child.0, TIMEOUT)
+        .unwrap_or_else(|| panic!("bauta did not end within {TIMEOUT:?} of SIGTERM:\n{log}"));
     log.extend(read.iter().map(|line| line + "\n"));
     assert!(ended.success(), "{log}");
 
@@ -685,6 +685,35 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
         "bauta stopped",
     ] {
         assert!(log.contains(line), "{line:?} is missing:\n{log}");
+    }
+}
+
+/// A child process that is killed and reaped when dropped, so a test that
+/// fails while it runs leaves no process behind.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The exit status of `child` once it has exited, or `None` if it is still
+/// running after `within`.
+fn exit_within(
+    child: &mut std::process::Child,
+    within: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().expect("read bauta's state") {
+            return Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
