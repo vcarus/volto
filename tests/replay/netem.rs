@@ -70,6 +70,11 @@
 //! [`Shaper::install`] panics rather than degrading if any of that is missing. A
 //! replay that believes it is lossy and is not would report the loopback result
 //! under a lossy heading, which is worse than not running at all.
+//!
+//! Run it only in a network namespace you can throw away, such as the
+//! container above. It changes the namespace's `lo`: its root qdisc, its MTU
+//! and its segmentation offloads. Dropping the [`Shaper`] puts the three back,
+//! but a run killed without unwinding (SIGKILL, an abort) leaves them changed.
 
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its
 // allow: the link parameters are ones this module writes out itself.
@@ -257,9 +262,18 @@ pub struct Shaper {
     spec: Spec,
     /// `lo`'s MTU before the run, to be put back.
     previous_mtu: Option<u32>,
-    /// Whether offloads were turned off, and so should be turned back on.
-    offloads_disabled: bool,
+    /// Each offload turned off, by its `ethtool -K` name, with whether it was
+    /// on before, to be put back.
+    previous_offloads: Vec<(&'static str, bool)>,
 }
+
+/// The offloads the shaper turns off: each one's `ethtool -K` name, and the
+/// name `ethtool -k` prints it under.
+const OFFLOADS: [(&str, &str); 3] = [
+    ("gso", "generic-segmentation-offload"),
+    ("tso", "tcp-segmentation-offload"),
+    ("tx-udp-segmentation", "tx-udp-segmentation"),
+];
 
 impl Shaper {
     /// Installs `spec` around the lab server's UDP `port`.
@@ -277,7 +291,7 @@ impl Shaper {
         let mut shaper = Self {
             spec,
             previous_mtu: None,
-            offloads_disabled: false,
+            previous_offloads: Vec::new(),
         };
 
         // The device behaves like a NIC rather than a loopback shortcut; netem
@@ -285,6 +299,11 @@ impl Shaper {
         // effort: a kernel without one of these features refuses the flag, and
         // the run is still worth having -- but it is worth knowing about, so it
         // is said out loud rather than swallowed.
+        let before = Command::new("ethtool")
+            .args(["-k", DEVICE])
+            .output()
+            .map(|output| parse_offloads(&String::from_utf8_lossy(&output.stdout)))
+            .unwrap_or_default();
         match Command::new("ethtool")
             .args(["-K", DEVICE, "gso", "off", "tso", "off"])
             .output()
@@ -293,7 +312,7 @@ impl Shaper {
                 let _ = Command::new("ethtool")
                     .args(["-K", DEVICE, "tx-udp-segmentation", "off"])
                     .output();
-                shaper.offloads_disabled = true;
+                shaper.previous_offloads = before;
             }
             _ => eprintln!(
                 "netem: could not turn segmentation offload off on {DEVICE}; \
@@ -360,12 +379,9 @@ impl Drop for Shaper {
         if let Some(mtu) = self.previous_mtu {
             set_mtu(mtu);
         }
-        if self.offloads_disabled {
+        for (name, on) in &self.previous_offloads {
             let _ = Command::new("ethtool")
-                .args(["-K", DEVICE, "gso", "on", "tso", "on"])
-                .output();
-            let _ = Command::new("ethtool")
-                .args(["-K", DEVICE, "tx-udp-segmentation", "on"])
+                .args(["-K", DEVICE, name, if *on { "on" } else { "off" }])
                 .output();
         }
     }
@@ -477,6 +493,21 @@ fn set_mtu(mtu: u32) {
     );
 }
 
+/// Reads the state of each of [`OFFLOADS`] out of an `ethtool -k` listing, by
+/// its `ethtool -K` name. One the listing does not name is left out, and so
+/// is not touched when the shaper is dropped.
+fn parse_offloads(listing: &str) -> Vec<(&'static str, bool)> {
+    OFFLOADS
+        .iter()
+        .filter_map(|(short, long)| {
+            listing.lines().find_map(|line| {
+                let value = line.trim_start().strip_prefix(long)?.strip_prefix(": ")?;
+                Some((*short, value.split_whitespace().next()? == "on"))
+            })
+        })
+        .collect()
+}
+
 /// Pulls one netem's `Sent ... pkt (dropped ...` line out of a `tc -s` dump.
 fn parse_counters(dump: &str, handle: &str) -> Counters {
     let mut lines = dump.lines();
@@ -558,6 +589,23 @@ mod tests {
         assert!(Spec::parse("spke").is_err());
         assert!(Spec::parse("loss=lots").is_err());
         assert!(Spec::parse("lsos=1").is_err());
+    }
+
+    #[test]
+    fn the_offloads_put_back_are_the_ones_read_before() {
+        let listing = "\
+Features for lo:
+rx-checksumming: on [fixed]
+tcp-segmentation-offload: on
+\ttx-tcp-segmentation: on
+generic-segmentation-offload: off
+tx-udp-segmentation: on [fixed]
+";
+        assert_eq!(
+            parse_offloads(listing),
+            [("gso", false), ("tso", true), ("tx-udp-segmentation", true)]
+        );
+        assert_eq!(parse_offloads("Features for lo:\n"), []);
     }
 
     #[test]

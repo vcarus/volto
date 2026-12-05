@@ -243,11 +243,21 @@ struct Settings {
     netem: Option<netem::Spec>,
 }
 
+/// The variable `name` parsed, or `fallback` when it is unset.
+///
+/// A value that is set and does not parse stops the run with the variable's
+/// name: `VOLTO_REPLAY_SECONDS=3O` is a typing error, not a request for the
+/// default.
 fn env_or<T: std::str::FromStr>(name: &str, fallback: T) -> T {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(fallback)
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={value:?} does not parse")),
+        Err(std::env::VarError::NotPresent) => fallback,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            panic!("{name}={value:?} is not UTF-8")
+        }
+    }
 }
 
 impl Settings {
@@ -1418,8 +1428,10 @@ fn read_log_files_each_closing_line_by_who_decided_it() {
 /// `tests/replay/shape_extract_test.py` holds the fixture lines and the checks.
 /// It is run from here so that `cargo test`, locally and in CI, runs it. `-I`
 /// keeps the environment and the working directory out of the interpreter's
-/// import path, and `-B` writes no bytecode into the checkout. The test is
-/// skipped, with the reason printed, only when no `python3` is on `PATH`.
+/// import path, and `-B` writes no bytecode into the checkout. When no
+/// `python3` is on `PATH` the test is skipped with the reason printed, except
+/// under CI (the `CI` variable set), where the run must have it and the test
+/// fails.
 #[test]
 fn the_shape_extractor_reads_the_current_log_lines() {
     let script = concat!(
@@ -1432,6 +1444,10 @@ fn the_shape_extractor_reads_the_current_log_lines() {
     {
         Ok(output) => output,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "no python3 on PATH to run {script}, and CI must run it"
+            );
             eprintln!("skipped: no python3 on PATH to run {script}");
             return;
         }

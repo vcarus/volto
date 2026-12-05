@@ -253,9 +253,10 @@ path = "tests/interop/difforacle/oracle.rs"
 # them typechecked and linted, so they cannot rot behind the flag.
 #
 # `tests/it_replay.rs` is deliberately not here even though its one heavy test
-# is `#[ignore]`d too: it compiles `tests/replay/shape.rs` and `replay/netem.rs`,
-# whose eleven unit tests do run in `cargo test`, and gating the binary would
-# take those out of CI.
+# is `#[ignore]`d too: its other 18 tests run in `cargo test` (8 in
+# `tests/replay/shape.rs`, 7 in `replay/netem.rs`, and 3 in the binary, one of
+# which runs the Python test of the shape extractor), and gating the binary
+# would take those out of CI.
 [features]
 operator-runs = []
 

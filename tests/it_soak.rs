@@ -22,7 +22,8 @@
 //! alone for a deep local run — `CYCLES = 5_000` is 10 060 tunnels and 15 000
 //! dropped datagrams on one connection and takes about a minute in a debug
 //! build. The committed figures
-//! are sized for CI, where this runs on every push on two platforms.
+//! are sized for CI, where this runs on every push in the one test job, on
+//! Ubuntu, and for the macOS dev host, where the local suite runs it.
 //!
 //! # What is asserted, and why each is a soak assertion
 //!
@@ -100,8 +101,8 @@ use volto::varint;
 /// One cycle is one TCP tunnel and one CONNECT-UDP session, overlapping, both
 /// used and both closed. A hundred and twenty is chosen to clear [`CHURN_SLOTS`]
 /// many times over — the point is to run long past every per-connection limit,
-/// not to run long — while keeping the whole binary inside a few seconds on the
-/// slower of the two CI platforms.
+/// not to run long — while keeping the whole binary inside a few seconds on
+/// both platforms it runs on: CI's Ubuntu job and the macOS dev host.
 ///
 /// This is the one-line change for a deeper local run; nothing else in the file
 /// needs touching.
@@ -484,7 +485,7 @@ async fn a_long_mixed_run_leaks_nothing_and_counts_everything() {
     .await;
 
     // --- Phase 3: descriptors are flat between the two samples. ---
-    let baseline_fds = baseline_fds.expect("both CI platforms list this process's descriptors");
+    let baseline_fds = baseline_fds.expect("Linux and macOS both list this process's descriptors");
     let final_fds = settled_fds(FD_SAMPLE_INTERVAL)
         .await
         .expect("descriptor listing");
@@ -578,7 +579,7 @@ async fn connections_release_everything_they_held() {
         }
     }
 
-    let baseline_fds = baseline_fds.expect("both CI platforms list this process's descriptors");
+    let baseline_fds = baseline_fds.expect("Linux and macOS both list this process's descriptors");
     let final_fds = settled_fds(FD_SAMPLE_INTERVAL)
         .await
         .expect("descriptor listing");

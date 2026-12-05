@@ -220,10 +220,10 @@ const PROXY_THREAD: &str = "volto-proxy";
 
 /// The runtime every benchmark's proxy runs on, built once per process.
 ///
-/// Built as `src/bin/volto/main.rs` builds the release binary's runtime
-/// (multi-thread, every driver enabled, one worker per CPU), with two
-/// additions: the thread name, and an hour of keep-alive for idle blocking
-/// threads. It lives in a static and is never shut down, so its workers exist
+/// Built as `volto::shutdown::runtime` builds the release binary's runtime,
+/// which `src/bin/volto/main.rs` calls (multi-thread, every driver enabled,
+/// one worker per CPU), with two additions: the thread name, and an hour of
+/// keep-alive for idle blocking threads. It lives in a static and is never shut down, so its workers exist
 /// before the first window opens and none of its threads exits inside a window.
 /// [`proxy_cpu_since`] relies on both. The release binary's
 /// `max_blocking_threads` is not copied: no benchmark target needs name
@@ -658,11 +658,21 @@ fn medians(kind: Kind, reps: &[Rep]) -> String {
 // Knobs
 // ---------------------------------------------------------------------------
 
+/// The variable `name` as a number, or `default` when it is unset.
+///
+/// A value that is set and does not parse stops the run with the variable's
+/// name, rather than measuring the default under a heading that says
+/// otherwise.
 fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={value:?} is not a whole number")),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            panic!("{name}={value:?} is not UTF-8")
+        }
+    }
 }
 
 fn megabytes() -> usize {
