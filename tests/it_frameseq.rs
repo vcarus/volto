@@ -602,9 +602,23 @@ async fn drive_control_script(events: &[ControlEvent], end: ControlEnd) -> (u64,
 }
 
 /// Identifier values that make monotonicity interesting: repeats, near
-/// neighbours, and every varint length class.
+/// neighbours, and every varint length class (RFC 9000 §16): one byte up to
+/// 0x3f, two up to 0x3fff, four up to 0x3fff_ffff, and eight above that.
 fn any_push_value() -> impl Strategy<Value = u64> {
-    prop::sample::select(vec![0u64, 1, 2, 4, 8, 0x3f, 0x40, 0x3fff, 0x4000])
+    prop::sample::select(vec![
+        0u64,
+        1,
+        2,
+        4,
+        8,
+        0x3f,
+        0x40,
+        0x3fff,
+        0x4000,
+        0x3fff_ffff,
+        0x4000_0000,
+        1 << 40,
+    ])
 }
 
 fn any_control_event() -> impl Strategy<Value = ControlEvent> {
@@ -853,6 +867,55 @@ fn every_control_offence_draws_its_modelled_code() {
             assert_eq!(
                 code, H3_MISSING_SETTINGS,
                 "a first {first:?}: the reason was {reason:?}"
+            );
+        });
+    }
+}
+
+/// GOAWAY and MAX_PUSH_ID values in the eight-byte varint class are compared
+/// as the numbers they are.
+///
+/// 2^40 needs the eight-byte form (RFC 9000 §16). Repeating it is legal for
+/// both frames; one more is a GOAWAY that grew (RFC 9114 §5.2) and one less a
+/// MAX_PUSH_ID that shrank (§7.2.7), each H3_ID_ERROR. A server that read only
+/// the low bytes of a long varint, or compared the encodings rather than the
+/// values, would refuse a repeat or accept the change, and the reason phrase
+/// names the identifier it read.
+#[test]
+fn eight_byte_identifiers_are_compared_by_value() {
+    const LARGE: u64 = 1 << 40;
+
+    for (events, names) in [
+        (
+            vec![
+                ControlEvent::Settings,
+                ControlEvent::Goaway(LARGE),
+                ControlEvent::Goaway(LARGE),
+                ControlEvent::Goaway(LARGE + 1),
+            ],
+            format!("GOAWAY identifier that grew to {}", LARGE + 1),
+        ),
+        (
+            vec![
+                ControlEvent::Settings,
+                ControlEvent::MaxPushId(LARGE),
+                ControlEvent::MaxPushId(LARGE),
+                ControlEvent::MaxPushId(LARGE - 1),
+            ],
+            format!("MAX_PUSH_ID that shrank to {}", LARGE - 1),
+        ),
+    ] {
+        assert_eq!(
+            first_offence(&events),
+            Some((3, H3_ID_ERROR)),
+            "the model must find the offence in the last event of {events:?}"
+        );
+        run_case(async {
+            let (code, reason) = drive_control_script(&events, ControlEnd::FinishCleanly).await;
+            assert_eq!(code, H3_ID_ERROR, "{events:?}: the reason was {reason:?}");
+            assert!(
+                reason.contains(names.as_str()),
+                "{events:?}: the reason {reason:?} does not name the identifier that broke the rule"
             );
         });
     }
