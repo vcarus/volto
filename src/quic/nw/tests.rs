@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Wake;
 use std::time::Duration;
@@ -646,7 +647,7 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
     let sockets = ClientSockets::new(None).unwrap();
     let supervisor = Supervisor::new(&client, &sockets, target, reports.clone()).unwrap();
     let (_targets, retargets) = mpsc::unbounded_channel();
-    let supervisor = tokio::spawn(supervisor.run(inbox, retargets, Arc::default()));
+    let supervisor = tokio::spawn(supervisor.run(inbox, retargets));
 
     let (connection, accepted) = tokio::join!(
         async { client.connect(address, "localhost").unwrap().await.unwrap() },
@@ -758,4 +759,55 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
     tell(&mut supervisor, next, Report::Event(Event::Waiting(None)));
     let candidate = supervisor.candidate.as_ref().expect("a candidate");
     assert_eq!(candidate.shared.target, held);
+}
+
+/// A fallback whose plain socket cannot be opened leaves the endpoint marked
+/// as on Network.framework, and the next target opens the socket again, even
+/// the same one: for a server given as an address, the next connection
+/// attempt names that same target. Once a socket is open, a target it serves
+/// already replaces nothing.
+///
+/// The fallback is made to fail by a target held to an interface that does
+/// not exist. A flow cannot be opened to that target, so the supervisor
+/// starts on loopback and the target is changed under it.
+#[tokio::test]
+async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
+    let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (reports, _inbox) = mpsc::unbounded_channel();
+    let sockets = ClientSockets::new(None).unwrap();
+    let on_loopback = Target {
+        remote: SERVER,
+        interface: None,
+    };
+    let mut supervisor = Supervisor::new(&client, &sockets, on_loopback, reports).unwrap();
+    let nowhere = Target {
+        interface: NonZeroU32::new(u32::MAX),
+        ..on_loopback
+    };
+    supervisor.target = nowhere;
+
+    let mut fallen = supervisor
+        .act(Action::FallBack {
+            failed: FAILED_FLOWS,
+        })
+        .expect("the fallback ends the flows");
+    assert!(
+        !supervisor.fallen_back.load(Ordering::Relaxed),
+        "no plain socket is under the endpoint"
+    );
+    assert!(
+        fallen.retarget(nowhere).is_err(),
+        "the same target tries the socket again"
+    );
+    assert!(!supervisor.fallen_back.load(Ordering::Relaxed));
+
+    fallen.retarget(on_loopback).expect("a socket on loopback");
+    assert!(supervisor.fallen_back.load(Ordering::Relaxed));
+    let on_socket = client.local_addr().unwrap();
+    assert!(
+        on_socket.ip().is_unspecified() && on_socket.port() != 0,
+        "a plain socket on the wildcard address: {on_socket}"
+    );
+    fallen.retarget(on_loopback).expect("the socket serves it");
+    assert_eq!(client.local_addr().unwrap(), on_socket);
 }

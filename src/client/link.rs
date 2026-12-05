@@ -15,7 +15,8 @@
 //!
 //! When the server's address is a host name, each attempt first asks Surge for
 //! the name's address and the interface to send through, and has the endpoint
-//! send there.
+//! send there. For an IP address each attempt names that address, which
+//! moves the endpoint only after a failed fallback (`quic::nw`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -185,7 +186,18 @@ impl Link {
     async fn open(&self) -> Result<ClientConnection> {
         let (connection, handshake, route, took) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (remote, route) = match &self.server {
-                Address::Ip(address) => (*address, None),
+                // The target never changes. On Network.framework, an
+                // endpoint whose fallback could not open its socket opens it
+                // here; otherwise this moves nothing.
+                Address::Ip(address) => {
+                    self.endpoint
+                        .retarget(Target {
+                            remote: *address,
+                            interface: None,
+                        })
+                        .await?;
+                    (*address, None)
+                }
                 Address::Name { name, port, cli } => {
                     let route = surge::route(cli, name).await?;
                     let remote = SocketAddr::new(route.address, *port);

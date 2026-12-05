@@ -26,7 +26,11 @@
 //! UDP socket bound for the target, and from then on a retarget moves it as on
 //! the plain datapath. Only failures lead there, never waiting: a flow that
 //! waits has no network, and the plain socket would have none either, so a
-//! fallback on waiting would end the datapath after every outage.
+//! fallback on waiting would end the datapath after every outage. When the
+//! plain socket cannot be opened, the endpoint stays on the last flow, and the
+//! next retarget opens it, to the same target too. The link retargets before
+//! every connection attempt, so a server given as an address gets that retry
+//! as well.
 
 mod decide;
 
@@ -156,7 +160,8 @@ impl Flows {
         answered.await.map_err(|_| ended())?
     }
 
-    /// The socket after the fallback, and Network.framework before it.
+    /// The socket after the fallback, and Network.framework before it and
+    /// while the fallback has not opened its socket.
     pub(crate) fn datapath(&self) -> Datapath {
         let supervised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &*supervised {
@@ -191,8 +196,8 @@ fn supervise(
     let (reports, inbox) = mpsc::unbounded_channel();
     let supervisor = Supervisor::new(endpoint, sockets, target, reports)?;
     let (targets, retargets) = mpsc::unbounded_channel();
-    let fallen_back = Arc::new(AtomicBool::new(false));
-    let task = tokio::spawn(supervisor.run(inbox, retargets, fallen_back.clone()));
+    let fallen_back = supervisor.fallen_back.clone();
+    let task = tokio::spawn(supervisor.run(inbox, retargets));
     Ok(Supervised {
         targets,
         task: task.abort_handle(),
@@ -212,6 +217,8 @@ struct Supervisor {
     current: Arc<NwSocket>,
     candidate: Option<Arc<NwSocket>>,
     decide: Decide,
+    /// Set once the endpoint is on a plain socket for good.
+    fallen_back: Arc<AtomicBool>,
 }
 
 impl Supervisor {
@@ -233,19 +240,18 @@ impl Supervisor {
             current: first,
             candidate: None,
             decide: Decide::new(Instant::now()),
+            fallen_back: Arc::default(),
         })
     }
 
-    /// Runs until it is aborted. After the fallback, which it marks in
-    /// `fallen_back`, the endpoint is on a plain socket for good, and a target
-    /// moves it as on the plain datapath.
+    /// Runs until it is aborted. After the fallback the flows are closed,
+    /// and a target moves the endpoint as on the plain datapath ([`Fallen`]).
     async fn run(
         mut self,
         mut inbox: mpsc::UnboundedReceiver<(FlowId, Report)>,
         mut retargets: mpsc::UnboundedReceiver<Retarget>,
-        fallen_back: Arc<AtomicBool>,
     ) {
-        'flows: loop {
+        let mut fallen = 'flows: loop {
             let tick = self.decide.next_tick();
             let actions = tokio::select! {
                 Some((id, report)) = inbox.recv() => self.decide.report(id, report, Instant::now()),
@@ -256,26 +262,14 @@ impl Supervisor {
                 () = sleep_until(tick) => self.decide.tick(Instant::now()),
             };
             for action in actions {
-                if self.act(action) {
-                    break 'flows;
+                if let Some(fallen) = self.act(action) {
+                    break 'flows fallen;
                 }
             }
-        }
-        fallen_back.store(true, Ordering::Relaxed);
-        let Self {
-            endpoint,
-            sockets,
-            target,
-            ..
-        } = self;
-        let mut bound = Binding::of(target);
+        };
+        drop(self);
         while let Some((target, answer)) = retargets.recv().await {
-            let _ = answer.send(super::rebind_socket(
-                &endpoint,
-                &sockets,
-                &mut bound,
-                Binding::of(target),
-            ));
+            let _ = answer.send(fallen.retarget(target));
         }
     }
 
@@ -309,8 +303,9 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Carries out one action; true after the fallback.
-    fn act(&mut self, action: Action) -> bool {
+    /// Carries out one action; the endpoint's state after the fallback, once
+    /// it has fallen back.
+    fn act(&mut self, action: Action) -> Option<Fallen> {
         match action {
             Action::Open { id, why } => {
                 debug!(
@@ -344,7 +339,7 @@ impl Supervisor {
             }
             Action::Rebind { id, old, new } => {
                 let Some(next) = self.candidate.take() else {
-                    return false;
+                    return None;
                 };
                 let interface = |path: &Option<volto_nwflow::Path>| {
                     path.as_ref().map(|path| path.interface.clone())
@@ -358,7 +353,7 @@ impl Supervisor {
                     .rebind_abstract(self.sockets.wrap(next.clone()))
                 {
                     debug!(flow = id, %error, "the endpoint could not move to the new flow");
-                    return false;
+                    return None;
                 }
                 debug!(
                     flow = id,
@@ -371,7 +366,14 @@ impl Supervisor {
                 self.current = next;
             }
             Action::FallBack { failed } => {
-                match self.fall_back() {
+                let mut fallen = Fallen {
+                    endpoint: self.endpoint.clone(),
+                    sockets: self.sockets.clone(),
+                    target: self.target,
+                    bound: None,
+                    fallen_back: self.fallen_back.clone(),
+                };
+                match fallen.open() {
                     Ok(local) => warn!(
                         log_id = "n4w8fb2k",
                         failed_flows = failed,
@@ -381,21 +383,53 @@ impl Supervisor {
                     Err(error) => warn!(
                         log_id = "v7k2q9mx",
                         error = %format!("{error:#}"),
-                        "the plain UDP socket could not take over from the failed Network.framework flows, so the client carries nothing more"
+                        "the plain UDP socket could not take over from the failed Network.framework flows, so the client carries nothing until a connection attempt opens it"
                     ),
                 }
-                return true;
+                return Some(fallen);
             }
         }
-        false
+        None
     }
+}
 
+/// The endpoint after the fallback: on a plain UDP socket bound for the
+/// target, or still on the last flow when no socket could be opened.
+struct Fallen {
+    endpoint: quicapi::Endpoint,
+    sockets: ClientSockets,
+    target: Target,
+    /// The binding of the plain socket under the endpoint, `None` while there
+    /// is none.
+    bound: Option<Binding>,
+    fallen_back: Arc<AtomicBool>,
+}
+
+impl Fallen {
     /// Moves the endpoint to a plain UDP socket bound for the target, and
     /// returns its local address.
-    fn fall_back(&self) -> anyhow::Result<SocketAddr> {
-        self.endpoint
-            .rebind_abstract(self.sockets.open(Binding::of(self.target))?)?;
+    ///
+    /// On a failure the endpoint stays where it is, on the last flow, and
+    /// nothing records a socket, so the next [`Fallen::retarget`] tries again.
+    fn open(&mut self) -> anyhow::Result<SocketAddr> {
+        let wanted = Binding::of(self.target);
+        self.endpoint.rebind_abstract(self.sockets.open(wanted)?)?;
+        self.bound = Some(wanted);
+        self.fallen_back.store(true, Ordering::Relaxed);
         Ok(self.endpoint.local_addr()?)
+    }
+
+    /// Moves the endpoint to a plain socket for `target`, as on the plain
+    /// datapath. With no socket under the endpoint yet, because the fallback
+    /// could not open one, it opens one now, also for the target it had.
+    fn retarget(&mut self, target: Target) -> anyhow::Result<()> {
+        self.target = target;
+        match &mut self.bound {
+            Some(bound) => {
+                super::rebind_socket(&self.endpoint, &self.sockets, bound, Binding::of(target))
+            }
+            None => self.open().map(drop),
+        }
     }
 }
 

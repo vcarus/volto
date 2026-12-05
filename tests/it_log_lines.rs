@@ -614,9 +614,9 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "v7k2q9mx",
         file: "quic/nw.rs",
-        message: "the plain UDP socket could not take over from the failed Network.framework flows, so the client carries nothing more",
+        message: "the plain UDP socket could not take over from the failed Network.framework flows, so the client carries nothing until a connection attempt opens it",
         bound: Bound::Lifecycle,
-        reason: "Once per client endpoint, in place of the line above, when the plain socket cannot be bound or put under the endpoint.",
+        reason: "Once per client endpoint, in place of the line above, when the plain socket cannot be bound or put under the endpoint. A later attempt that fails to open it reports through `sb751up7`, not here.",
     },
 ];
 
