@@ -198,6 +198,8 @@ MSG_EVICTION = "QUIC datagram send buffer full, older datagrams evicted"
 # *attempts*; the `outcome` field is what tells them apart afterwards. Each is
 # matched on how the message starts: the policy refusal's INFO line adds a
 # sentence about its sampling after the text above, and its DEBUG line does not.
+# A policy refusal's INFO line stands for more than one attempt; see
+# `sampled_count`.
 TUNNEL_MESSAGES = {
     MSG_TCP_TUNNEL: "tcp",
     MSG_UDP_SESSION: "udp",
@@ -303,6 +305,25 @@ def close_outcome(fields: dict[str, str]) -> str:
         # name too. A deploy, not a fault of the connection.
         return "server_shutdown"
     return "other_error"
+
+
+def sampled_count(fields: dict[str, str], name: str) -> int:
+    """How many events a line on a doubling schedule stands for.
+
+    The policy refusal, the oversize drop and the eviction are written at INFO
+    only when the count on their connection or session reaches a power of two
+    (`logfmt::Sampler`), and the line carries that count as `name`. The others
+    are DEBUG and absent from an INFO capture. A line with count N follows the
+    one with N // 2, so it stands for the N - N // 2 events since then, and the
+    lines of one connection add up to its count at its last INFO line. What
+    came after that line, fewer than its N, is not seen. A line from a release
+    without the field stands for one.
+    """
+    raw = fields.get(name, "")
+    if not raw.isdigit():
+        return 1
+    count = int(raw)
+    return max(1, count - count // 2)
 
 
 def port_class(port: int | None) -> str:
@@ -521,8 +542,11 @@ def reconstruct(events: list[tuple]) -> dict:
     tunnels: list[dict] = []
     restarts: list[int] = []
     goaways = 0
+    # Lines, and the events they stand for (`sampled_count`).
     oversize_drops = 0
+    oversize_lines = 0
     datagram_evictions = 0
+    eviction_lines = 0
     versions: Counter = Counter()
 
     # Open connections, keyed by (pid, peer address). The peer address is the
@@ -591,10 +615,12 @@ def reconstruct(events: list[tuple]) -> dict:
             goaways += 1
             continue
         if message.startswith(MSG_OVERSIZE):
-            oversize_drops += 1
+            oversize_lines += 1
+            oversize_drops += sampled_count(fields, "drops")
             continue
         if message.startswith(MSG_EVICTION):
-            datagram_evictions += 1
+            eviction_lines += 1
+            datagram_evictions += sampled_count(fields, "evictions")
             continue
 
         kind = next(
@@ -617,6 +643,9 @@ def reconstruct(events: list[tuple]) -> dict:
         record = {
             "at_us": stamp,
             "kind": kind,
+            # The attempts this line stands for: more than one only for a
+            # policy refusal's INFO line, which is sampled.
+            "weight": sampled_count(fields, "refusals") if kind == "policy_denied" else 1,
             "version": running.get(pid, "unknown"),
             "target": targets.key(f"{host}:{port}"),
             "port_class": port_class(port),
@@ -642,7 +671,9 @@ def reconstruct(events: list[tuple]) -> dict:
         "restarts": restarts,
         "goaways": goaways,
         "oversize_drops": oversize_drops,
+        "oversize_lines": oversize_lines,
         "datagram_evictions": datagram_evictions,
+        "eviction_lines": eviction_lines,
         "versions": versions,
         "distinct_targets": len(targets),
         "distinct_peers": len(peers),
@@ -881,7 +912,9 @@ def by_release(connections: list[Connection], tunnels: list[dict]) -> dict:
     whole window into one figure would average a fixed release together with the
     one that had the bug.
     """
-    attempts = Counter(record["version"] for record in tunnels)
+    attempts: Counter = Counter()
+    for record in tunnels:
+        attempts[record["version"]] += record["weight"]
     rows: dict[str, dict] = {}
 
     for version in sorted(set(attempts) | {c.version for c in connections}):
@@ -926,7 +959,14 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
     tunnel_counts = [c.tunnels for c in connections if c.tunnels is not None]
     tunnels_reported = sum(tunnel_counts)
 
-    kinds = Counter(record["kind"] for record in tunnels)
+    # Attempts, each line counted for the attempts it stands for
+    # (`sampled_count`); `len(tunnels)` is the lines.
+    attempts = sum(record["weight"] for record in tunnels)
+    kinds: Counter = Counter()
+    port_classes: Counter = Counter()
+    for record in tunnels:
+        kinds[record["kind"]] += record["weight"]
+        port_classes[record["port_class"]] += record["weight"]
     established = kinds["tcp"] + kinds["udp"]
 
     # Concurrency, sampled at every connection event rather than on a clock: an
@@ -1039,21 +1079,28 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
             ),
         },
         "tunnels": {
+            "attempts": attempts,
             "attempts_logged": len(tunnels),
-            "attempts_per_hour": round(3600 * len(tunnels) / span_s, 2),
+            "attempts_note": (
+                "attempts counts every tunnel line once and a policy refusal line "
+                "with refusals=N as the N - N // 2 refusals since the previous one "
+                "on its connection; the refusals after a connection's last INFO "
+                "line, fewer than its N, are not seen. attempts_logged counts lines. "
+                "Every share of attempts is over attempts; name_length, popularity, "
+                "spacing and fanout are over lines"
+            ),
+            "attempts_per_hour": round(3600 * attempts / span_s, 2),
             "reported_by_closing_lines": tunnels_reported,
             "kind": dict(kinds.most_common()),
             "udp_share_of_established": (
                 round(kinds["udp"] / established, 5) if established else 0.0
             ),
-            "blackhole_share_of_attempts": round(kinds["blackhole"] / len(tunnels), 5),
-            "policy_denied_share_of_attempts": round(
-                kinds["policy_denied"] / len(tunnels), 5
-            ),
+            "blackhole_share_of_attempts": round(kinds["blackhole"] / attempts, 5),
+            "policy_denied_share_of_attempts": round(kinds["policy_denied"] / attempts, 5),
             "literal_share_of_attempts": round(
-                sum(1 for r in tunnels if r["literal"]) / len(tunnels), 5
+                sum(r["weight"] for r in tunnels if r["literal"]) / attempts, 5
             ),
-            "port_class": dict(Counter(r["port_class"] for r in tunnels).most_common()),
+            "port_class": dict(port_classes.most_common()),
             "name_length": summarize(
                 [r["name_len"] for r in tunnels if not r["literal"]], "characters"
             ),
@@ -1086,13 +1133,13 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
                 "connections the peer closed with H3_GENERAL_PROTOCOL_ERROR; "
                 "the server-visible half of a client-reported protocol violation. "
                 "Rate it against tunnel attempts, which are counted from the "
-                "tunnel lines themselves and are complete; the closing line's "
+                "tunnel lines themselves (see tunnels/attempts_note); the closing line's "
                 "own tunnel count is a newer field and covers only part of a "
                 "multi-release capture"
             ),
             "count": len(violations),
             "per_1000_connections": round(1000 * len(violations) / len(connections), 4),
-            "per_1000_tunnel_attempts": round(1000 * len(violations) / len(tunnels), 4),
+            "per_1000_tunnel_attempts": round(1000 * len(violations) / attempts, 4),
             "per_1000_reported_tunnels": (
                 round(1000 * len(violations) / tunnels_reported, 4)
                 if tunnels_reported
@@ -1119,8 +1166,16 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
             ),
         },
         "datagrams": {
-            "oversize_drops_logged": world["oversize_drops"],
-            "send_buffer_evictions_logged": world["datagram_evictions"],
+            "oversize_drops": world["oversize_drops"],
+            "oversize_drops_logged": world["oversize_lines"],
+            "send_buffer_evictions": world["datagram_evictions"],
+            "send_buffer_evictions_logged": world["eviction_lines"],
+            "note": (
+                "the _logged figures count INFO lines; the others count the events "
+                "they stand for, a line with drops=N or evictions=N being the "
+                "N - N // 2 since the previous one on its session. The events after "
+                "a session's last INFO line, fewer than its N, are not seen"
+            ),
         },
         "by_server_version": by_release(connections, tunnels),
     }
@@ -1176,7 +1231,7 @@ def main(argv: list[str]) -> int:
     print(
         f"{args.name}: {source['lines_kept']} lines over "
         f"{source['window_days']} days -> {profile['connections']['count']} "
-        f"connections, {profile['tunnels']['attempts_logged']} tunnel attempts, "
+        f"connections, {profile['tunnels']['attempts']} tunnel attempts, "
         f"{profile['violations']['count']} protocol violations "
         f"({profile['violations']['per_1000_tunnel_attempts']} per 1000 tunnel "
         f"attempts)",

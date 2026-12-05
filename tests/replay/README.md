@@ -125,6 +125,14 @@ was tried and does not work: ids from every open connection interleave and
 advance past requests that never reach INFO level, and it got the tunnel count
 right for 18% of connections against the closing line's own 100%.
 
+**Sampled lines.** A policy refusal, an oversize drop and a send-buffer
+eviction are written at INFO only when the count on their connection or session
+reaches a power of two, and the line carries that count. A line with count N
+stands for the N - N // 2 events since the previous one, so `tunnels/attempts`
+and the event counts under `datagrams/` are exact up to each connection's or
+session's last INFO line, and the fewer than N events after it are not seen.
+`tunnels/attempts_logged` and the `_logged` figures count lines.
+
 Everything else per connection — lifetime, tunnel count, bytes, packets, loss,
 dropped datagrams, close reason — is read off the closing line, exactly, for
 every connection that has one.

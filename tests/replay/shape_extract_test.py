@@ -56,8 +56,27 @@ GRACE_CUT = """\
 2026-12-05T10:00:03.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.21:51001 remote_now=192.0.2.21:51001 reason="grace_expired" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=3 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 """
 
+# Lines on a doubling schedule. The server writes a policy refusal, an
+# oversize drop and an eviction at INFO only when the count on its connection
+# or session reaches a power of two, and puts the count on the line; the
+# others are at DEBUG and not in an INFO capture. Here one connection has had
+# 4 refusals, 4 oversize drops and 2 evictions, of which 3, 3 and 2 lines show.
+SAMPLED = """\
+2026-12-05T11:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.30:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T11:00:01.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.30:40000 stream_id=0 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=1
+2026-12-05T11:00:02.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.30:40000 stream_id=4 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=2
+2026-12-05T11:00:04.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.30:40000 stream_id=12 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=4
+2026-12-05T11:00:05.000000Z  INFO volto::tunnel::udp::setup: udp session established log_id="uemzs420" remote=192.0.2.30:40000 stream_id=16 quarter_stream_id=4 host="dns.example" port=853 target=198.51.100.8:853 datagrams_at_setup=true resolve_ms=2 setup_ms=3
+2026-12-05T11:00:06.000000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" quarter_stream_id=4 encoded_len=1400 limit=1180 mtu=1252 drops=1
+2026-12-05T11:00:07.000000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" quarter_stream_id=4 encoded_len=1400 limit=1180 mtu=1252 drops=2
+2026-12-05T11:00:08.000000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" quarter_stream_id=4 encoded_len=1400 limit=1180 mtu=1252 drops=4
+2026-12-05T11:00:09.000000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" stream_id=16 quarter_stream_id=4 space=100 len=1200 evictions=1
+2026-12-05T11:00:10.000000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" stream_id=16 quarter_stream_id=4 space=100 len=1200 evictions=2
+2026-12-05T11:00:11.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.30:40000 remote_now=192.0.2.30:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=5 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+"""
+
 # Every fixture above, for the check against the source.
-FIXTURES = [FIXTURE, GRACE_CUT]
+FIXTURES = [FIXTURE, GRACE_CUT, SAMPLED]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -240,6 +259,19 @@ class CurrentLogShape(unittest.TestCase):
         profile = shape_extract.build_profile("fixture", world, {}, [])
         self.assertEqual(profile["connections"]["joint"]["connections"], 3)
         self.assertEqual(profile["tunnels"]["reported_by_closing_lines"], 4)
+
+    def test_a_sampled_line_counts_the_events_since_the_last_one(self):
+        # A line with `refusals=N` stands for N - N // 2 refusals: 1 + 1 + 2.
+        profile = shape_extract.build_profile("fixture", reconstructed(SAMPLED), {}, [])
+        self.assertEqual(profile["tunnels"]["kind"], {"policy_denied": 4, "udp": 1})
+        self.assertEqual(profile["tunnels"]["attempts"], 5)
+        self.assertEqual(profile["tunnels"]["attempts_logged"], 4)
+        self.assertEqual(profile["tunnels"]["policy_denied_share_of_attempts"], 0.8)
+        # The mirror on the UDP path: `drops=` and `evictions=` likewise.
+        self.assertEqual(profile["datagrams"]["oversize_drops"], 4)
+        self.assertEqual(profile["datagrams"]["oversize_drops_logged"], 3)
+        self.assertEqual(profile["datagrams"]["send_buffer_evictions"], 2)
+        self.assertEqual(profile["datagrams"]["send_buffer_evictions_logged"], 2)
 
     def test_the_grace_cut_has_one_name_in_every_release(self):
         outcomes = [c.outcome for c in reconstructed(GRACE_CUT)["connections"]]

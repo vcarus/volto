@@ -46,7 +46,8 @@ ROWS = [
     ("dropped datagrams per connection", "connections/dropped_datagrams/mean", "{:.4f}"),
     ("dropped datagrams worst connection", "connections/dropped_datagrams/max", "{:.0f}"),
     ("", None, None),
-    ("tunnel attempts", "tunnels/attempts_logged", "{:.0f}"),
+    ("tunnel attempts", "tunnels/attempts", "{:.0f}"),
+    ("tunnel lines logged", "tunnels/attempts_logged", "{:.0f}"),
     ("tunnels per connection p50", "tunnels/per_connection/p50", "{:.0f}"),
     ("tunnels per connection p90", "tunnels/per_connection/p90", "{:.0f}"),
     ("tunnels per connection mean", "tunnels/per_connection/mean", "{:.2f}"),
@@ -65,6 +66,7 @@ ROWS = [
 SCALE_FREE = {
     "connections",
     "tunnel attempts",
+    "tunnel lines logged",
     "violations",
     "lifetime p50 (ms)",
     "interarrival p50 (ms)",
