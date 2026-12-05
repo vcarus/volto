@@ -1669,6 +1669,55 @@ fn the_asan_job_fails_when_its_library_filter_runs_no_test() {
     }
 }
 
+/// The corpus minimisation runs a target under the limits of the run that
+/// grew the corpus, and its output goes through the same filter.
+///
+/// `cargo fuzz cmin` runs the target over every input in the corpus. With
+/// libFuzzer's default limits, an input the run admitted under its own limits
+/// could fail there, and for a withheld target its bytes would then reach the
+/// public log unfiltered. The limits are one value in the workflow's `env`, so
+/// the commands cannot drift apart, and both steps choose the filter from the
+/// same `WITHHELD` list.
+#[test]
+fn the_corpus_minimisation_runs_with_the_runs_limits_and_filter() {
+    let workflow = read_text(&repo_root().join(".github/workflows/fuzz.yml"));
+    let limits: Vec<&str> = workflow
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("FUZZ_LIMITS:"))
+        .collect();
+    assert_eq!(
+        limits,
+        ["FUZZ_LIMITS: -rss_limit_mb=4096 -timeout=60"],
+        "fuzz.yml must set libFuzzer's limits once, in `FUZZ_LIMITS`"
+    );
+
+    let code = job_code("fuzz.yml", "fuzz");
+    for command in ["cargo fuzz run ", "cargo fuzz cmin "] {
+        let line = code
+            .iter()
+            .find(|line| line.starts_with(command))
+            .unwrap_or_else(|| panic!("the `fuzz` job of fuzz.yml no longer runs `{command}`"));
+        assert!(
+            line.contains(" -- ") && line.split_whitespace().last() == Some("$FUZZ_LIMITS"),
+            "`{}` in fuzz.yml does not pass $FUZZ_LIMITS to libFuzzer: {line}",
+            command.trim()
+        );
+    }
+    assert!(
+        code.iter()
+            .any(|line| line == "*\" ${{ matrix.target }} \"*) minimize 2>&1 | awk -f fuzz/withhold-input.awk ;;"),
+        "the corpus minimisation of a withheld target does not go through the filter"
+    );
+    assert_eq!(
+        code.iter()
+            .filter(|line| *line == "case \" $WITHHELD \" in")
+            .count(),
+        2,
+        "the run and the minimisation must each choose the filter from `WITHHELD`"
+    );
+}
+
 /// Both workflows that need nightly name the same dated one.
 #[test]
 fn the_nightly_workflows_name_the_same_toolchain() {
