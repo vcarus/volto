@@ -190,6 +190,13 @@ enum ControlEvent {
     /// it and §7.2.4's rule for an identifier not understood ignores it; legal
     /// in the same way as [`ControlEvent::SettingsUnknownId`].
     SettingsZeroId,
+    /// A well-formed SETTINGS frame whose type and length are written as
+    /// eight-byte varints. RFC 9000 §16: "Values do not need to be encoded on
+    /// the minimum number of bytes necessary, with the sole exception of the
+    /// Frame Type field; see Section 12.4." That exception is QUIC's frame
+    /// type, not an HTTP/3 one, so the frame is as legal as
+    /// [`ControlEvent::Settings`].
+    SettingsLongHeader,
     /// SETTINGS_H3_DATAGRAM with a value that is neither 0 nor 1
     /// (RFC 9297 §2.1.1).
     SettingsBadDatagramValue,
@@ -264,6 +271,17 @@ impl ControlEvent {
                 settings_frame(&[(RESERVED_HTTP2_SETTINGS[*index], 0)])
             }
             Self::SettingsZeroId => settings_frame(&[(0x00, 0)]),
+            Self::SettingsLongHeader => {
+                let minimal = settings_frame(&[(SETTINGS_MAX_FIELD_SECTION_SIZE, 65536)]);
+                // The minimal header is one byte of type and one of length.
+                let payload = &minimal[2..];
+                let mut wire = eight_byte_varint(FRAME_SETTINGS).to_vec();
+                wire.extend_from_slice(&eight_byte_varint(
+                    u64::try_from(payload.len()).expect("a short payload"),
+                ));
+                wire.extend_from_slice(payload);
+                wire
+            }
             Self::SettingsBadDatagramValue => settings_frame(&[(SETTINGS_H3_DATAGRAM, 2)]),
             Self::SettingsTruncatedPair => {
                 // An identifier with no value behind it, inside a length that
@@ -292,6 +310,12 @@ impl ControlEvent {
             Self::ReservedH2(index) => frame(RESERVED_HTTP2_TYPES[*index], b"as HTTP/2"),
         }
     }
+}
+
+/// `value` as an eight-byte varint (RFC 9000 §16), whatever its size.
+fn eight_byte_varint(value: u64) -> [u8; 8] {
+    assert!(value < 1 << 62, "{value} does not fit a varint");
+    (value | 0xc0_u64 << 56).to_be_bytes()
 }
 
 /// The close code the first offence in `events` draws, or `None` if every
@@ -343,6 +367,7 @@ fn first_offence(events: &[ControlEvent]) -> Option<(usize, u64)> {
             | ControlEvent::SettingsDuplicatePair
             | ControlEvent::SettingsReservedId(_)
             | ControlEvent::SettingsZeroId
+            | ControlEvent::SettingsLongHeader
             | ControlEvent::SettingsBadDatagramValue
             | ControlEvent::SettingsTruncatedPair
                 if settings_seen =>
@@ -370,11 +395,14 @@ fn first_offence(events: &[ControlEvent]) -> Option<(usize, u64)> {
             // parameter with an identifier it does not understand", which
             // covers an unknown identifier and 0x00 (HTTP/2 never defined it,
             // so §7.2.4.1's MUST does not reach it), and RFC 8441 §3 gives
-            // ENABLE_CONNECT_PROTOCOL no effect at a server. So all four
-            // patterns differ only in what a *wrong* server would do.
+            // ENABLE_CONNECT_PROTOCOL no effect at a server. A frame header
+            // in longer varints than it needs is the same frame (RFC 9000
+            // §16). So all five patterns differ only in what a *wrong* server
+            // would do.
             ControlEvent::Settings
             | ControlEvent::SettingsUnknownId
             | ControlEvent::SettingsZeroId
+            | ControlEvent::SettingsLongHeader
             | ControlEvent::SettingsConnectProtocolOutOfRange => {
                 settings_seen = true;
             }
@@ -591,6 +619,7 @@ fn any_control_event() -> impl Strategy<Value = ControlEvent> {
         1 => Just(ControlEvent::SettingsDuplicatePair),
         1 => (0usize..RESERVED_HTTP2_SETTINGS.len()).prop_map(ControlEvent::SettingsReservedId),
         1 => Just(ControlEvent::SettingsZeroId),
+        1 => Just(ControlEvent::SettingsLongHeader),
         1 => Just(ControlEvent::SettingsBadDatagramValue),
         1 => Just(ControlEvent::SettingsTruncatedPair),
         1 => Just(ControlEvent::GoawayMalformed),
@@ -690,6 +719,7 @@ fn every_control_offence_draws_its_modelled_code() {
         (ControlEvent::SettingsDuplicatePair, H3_FRAME_UNEXPECTED),
         (ControlEvent::SettingsReservedId(0), H3_FRAME_UNEXPECTED),
         (ControlEvent::SettingsZeroId, H3_FRAME_UNEXPECTED),
+        (ControlEvent::SettingsLongHeader, H3_FRAME_UNEXPECTED),
         (ControlEvent::SettingsBadDatagramValue, H3_FRAME_UNEXPECTED),
         (ControlEvent::SettingsTruncatedPair, H3_FRAME_UNEXPECTED),
         (ControlEvent::Goaway(9), H3_ID_ERROR),
@@ -758,6 +788,7 @@ fn every_control_offence_draws_its_modelled_code() {
         ControlEvent::SettingsUnknownId,
         ControlEvent::SettingsZeroId,
         ControlEvent::SettingsConnectProtocolOutOfRange,
+        ControlEvent::SettingsLongHeader,
     ] {
         let events = vec![first.clone(), ControlEvent::Goaway(4)];
         assert_eq!(script_verdict(&events, ControlEnd::Sentinel), H3_ID_ERROR);
