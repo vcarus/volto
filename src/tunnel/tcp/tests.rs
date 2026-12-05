@@ -1075,12 +1075,25 @@ struct Setup {
 /// stream is handed over, and the server has received that STOP_SENDING by
 /// then, so the write of any answer fails.
 async fn setup(limits: &str, stop_first: bool) -> Setup {
+    setup_on(
+        crate::quic::tests::default_loopback_pair().await,
+        limits,
+        stop_first,
+    )
+    .await
+}
+
+/// [`setup`] on the connection `(client, server)`.
+async fn setup_on(
+    (client, server): (quicapi::Connection, quicapi::Connection),
+    limits: &str,
+    stop_first: bool,
+) -> Setup {
     let config: crate::config::Config = toml::from_str(&format!(
         "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n\
          [security]\nallow_private_networks = true\n[limits]\n{limits}"
     ))
     .expect("the test configuration must parse");
-    let (client, server) = crate::quic::tests::default_loopback_pair().await;
     let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
     send.write_all(&[0x00, 0x00])
         .await
@@ -1415,4 +1428,87 @@ async fn with_the_key_off_the_status_follows_the_connect() {
         .expect("the refusal is a frame, not a reset");
     assert_eq!(kind, [0x01], "the refusal is a HEADERS frame");
     assert_eq!(ctx.failed_setups.read().1, 1);
+}
+
+/// A loopback connection whose client grants four bytes of window per stream
+/// and reads nothing, as `tests/it_setup_under_load.rs` builds one. A 200 is a
+/// HEADERS frame of five bytes ([`ANSWERED_200`]), so its write stays one byte
+/// short and parks.
+async fn narrow_loopback_pair() -> (quicapi::Connection, quicapi::Connection) {
+    let (server_config, mut client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let mut transport = quicapi::TransportConfig::default();
+    transport.stream_receive_window(4u32.into());
+    client_config.transport_config(std::sync::Arc::new(transport));
+
+    let bind = "127.0.0.1:0".parse().expect("bind address");
+    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
+    let address = server.local_addr().expect("local address");
+    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
+    client.set_default_client_config(client_config);
+    let (connection, accepted) = tokio::join!(
+        client
+            .connect(address, "localhost")
+            .expect("start connecting"),
+        async {
+            server
+                .accept()
+                .await
+                .expect("an incoming connection")
+                .await
+                .expect("the server side of the handshake")
+        }
+    );
+    (
+        connection.expect("the client side of the handshake"),
+        accepted,
+    )
+}
+
+/// With the key off, a setup cut while its 200 is being written closes the
+/// target it reached with a reset, as RFC 9114 §4.4 asks for a stream that
+/// ends under a tunnel, and not with a FIN.
+///
+/// The client's window holds the 200 one byte short, so the write parks after
+/// the target has accepted. Dropping the setup there is what `conn::handle`
+/// does to its request tasks when the connection ends.
+#[tokio::test]
+async fn a_setup_cut_while_its_200_is_written_resets_the_target() {
+    let Setup {
+        ctx,
+        mut stream,
+        send: _send,
+        recv: _recv,
+        _client,
+    } = setup_on(
+        narrow_loopback_pair().await,
+        "answer_before_connect = false",
+        false,
+    )
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let authority = listener.local_addr().expect("address").to_string();
+
+    let mut setup = Box::pin(super::establish(
+        &authority,
+        &mut stream,
+        &ctx,
+        TcpStream::connect,
+    ));
+    let mut target = tokio::select! {
+        tcp = &mut setup => panic!("the setup ended before the target accepted: {tcp:?}"),
+        accepted = tokio::time::timeout(PROMPTLY, listener.accept()) => {
+            accepted.expect("the target is dialled").expect("accept").0
+        }
+    };
+    let parked = tokio::time::timeout(Duration::from_millis(300), &mut setup).await;
+    assert!(
+        parked.is_err(),
+        "the 200 fitted the client's window, so nothing was cut while it was written: {parked:?}"
+    );
+    drop(setup);
+
+    the_target_reads_a_reset(&mut target).await;
 }

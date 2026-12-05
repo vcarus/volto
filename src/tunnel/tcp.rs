@@ -413,7 +413,7 @@ where
     let allowed = walk.addresses;
     let attempts = walk.attempts;
     let tcp = match walk.result {
-        Ok(tcp) => tcp,
+        Ok(tcp) => Reached(Some(tcp)),
         Err(failure) => {
             // Counted and logged the same in both orders: the failed setup
             // and the time the client waited for its answer.
@@ -448,15 +448,16 @@ where
     };
 
     // A proxy should not add Nagle delay on top of whatever the endpoints do.
-    if let Err(error) = tcp.set_nodelay(true) {
+    if let Err(error) = tcp.stream().set_nodelay(true) {
         debug!(stream_id, %error, "failed to set TCP_NODELAY on the target socket");
     }
 
-    let target = tcp.peer_addr().ok();
+    let target = tcp.stream().peer_addr().ok();
 
-    // In RFC 9114 §4.4's order, a 200 that did not land, by failure or by
-    // lapse, leaves a target connection that will carry nothing: reset it
-    // (RFC 9114 §4.4, quoted at [`abort_target`]).
+    // In RFC 9114 §4.4's order, a 200 that did not land, by failure, by lapse
+    // or by the task being ended during the write, leaves a target connection
+    // that will carry nothing. Every one of those returns or is dropped here
+    // without `established`, so [`Reached`]'s drop resets the target.
     if !early && !answer_ok(stream).await {
         // The established line's fields at debug, for a target that was
         // reached for a client that did not take the answer. `setup_ms` ends
@@ -473,7 +474,6 @@ where
             setup_ms = started.elapsed().as_millis(),
             "tcp tunnel not established: the 200 was not sent"
         );
-        abort_target(&tcp);
         return None;
     }
 
@@ -508,7 +508,43 @@ where
         setup_ms = started.elapsed().as_millis(),
         "tcp tunnel established"
     );
-    Some(tcp)
+    Some(tcp.established())
+}
+
+/// The target the walk reached, for as long as [`establish`] holds it.
+///
+/// Dropping it resets the target, and [`Self::established`] is the one way to
+/// let it go without a reset. In RFC 9114 §4.4's order the 200 is written
+/// while this is held, and a 200 that does not land leaves a connection that
+/// will carry nothing: §4.4 asks for it to be closed with a reset (quoted at
+/// [`abort_target`]). That covers the write that fails, the write that lapses,
+/// and the task ended from outside during the write, which is the reason the
+/// reset is in a drop, as it is for [`UploadHalf`]. With the 200 sent before
+/// the connect (D135), nothing awaits while this is held.
+struct Reached(Option<TcpStream>);
+
+impl Reached {
+    /// The target connection.
+    fn stream(&self) -> &TcpStream {
+        self.0
+            .as_ref()
+            .expect("the stream is taken out only by `established`, which consumes the wrapper")
+    }
+
+    /// The tunnel is established: the target goes to the relay.
+    fn established(mut self) -> TcpStream {
+        self.0
+            .take()
+            .expect("the stream is taken out only here, and this consumes the wrapper")
+    }
+}
+
+impl Drop for Reached {
+    fn drop(&mut self) {
+        if let Some(tcp) = self.0.take() {
+            abort_target(&tcp);
+        }
+    }
 }
 
 /// Writes a CONNECT's 200 and answers whether it reached the stream.
@@ -1142,8 +1178,9 @@ pub(crate) fn ready_for_read(buf: &mut BytesMut) {
 ///
 /// Armed by `UploadHalf`'s drop for every ending of the upload pump but the
 /// client's FIN (D45), by the three client-abort arms of `target_to_client`,
-/// and by `establish` for a 200 that did not land after the target connected,
-/// which happens only with `[limits] answer_before_connect` off. With it on, a
+/// and by `Reached`'s drop for a 200 that did not land after the target
+/// connected, a task ended during that write included, which happens only
+/// with `[limits] answer_before_connect` off. With it on, a
 /// 200 that does not land starts no connect at all. The two clean endings
 /// never arm it.
 ///
