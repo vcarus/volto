@@ -80,7 +80,7 @@ pub enum GreetingRefusal {
     /// an answer, so none is sent.
     Version,
     /// "No authentication" is not among the methods offered. The answer is
-    /// [`METHOD_REFUSED`].
+    /// `METHOD_REFUSED`.
     NoAcceptableMethod,
 }
 
