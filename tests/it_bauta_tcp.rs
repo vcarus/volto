@@ -612,6 +612,90 @@ async fn check_config_accepts_a_good_file_and_refuses_a_bad_one() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("not a loopback address"));
 }
 
+/// Runs the `bauta` binary with `args`, with one of its output streams a pipe
+/// whose reading end is already closed, so every write to it fails with a
+/// broken pipe, and the other stream captured.
+fn run_bauta_with_a_closed(stream: &str, args: &[&str]) -> std::process::Output {
+    use std::process::Stdio;
+
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bauta"));
+    command.args(args);
+    match stream {
+        "stdout" => command.stdout(writer).stderr(Stdio::piped()),
+        "stderr" => command.stdout(Stdio::piped()).stderr(writer),
+        _ => unreachable!("{stream}"),
+    };
+    command
+        .spawn()
+        .expect("start bauta")
+        .wait_with_output()
+        .expect("wait for bauta")
+}
+
+/// `--check-config` whose reader has gone stops with its normal status and
+/// without a panic, and a refused file exits 1 whatever stderr is.
+///
+/// `println!` and `eprintln!` panic when the write fails, and a Rust binary
+/// ignores `SIGPIPE`, so a closed pipe is a failed write and not a signal. The
+/// file is readable by others, so the check writes a warning to stderr as well
+/// as its answer to stdout.
+#[cfg(unix)]
+#[test]
+fn check_config_ends_without_a_panic_when_its_reader_has_gone() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new("bauta-reader-gone");
+    let good = write_config(&dir, &serverless_config_text());
+    std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644))
+        .expect("open the file to others");
+    let args = ["--config", path(&good), "--check-config"];
+
+    let output = run_bauta(&args);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("the [auth] password in clear text"),
+        "the check must write a warning for the stderr case: {output:?}"
+    );
+
+    for stream in ["stdout", "stderr"] {
+        let output = run_bauta_with_a_closed(stream, &args);
+        assert_eq!(output.status.code(), Some(0), "{stream}: {output:?}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("panicked"),
+            "{stream}: {output:?}"
+        );
+    }
+
+    let bad_dir = TempDir::new("bauta-reader-gone-bad");
+    let bad = write_config(
+        &bad_dir,
+        &serverless_config_text().replace("127.0.0.1:0", "0.0.0.0:1080"),
+    );
+    let output = run_bauta_with_a_closed("stderr", &["--config", path(&bad), "--check-config"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+/// A configuration for a server at a loopback port nothing serves, with a
+/// fingerprint no certificate has, for a test that never reaches the server.
+fn serverless_config_text() -> String {
+    format!(
+        "[server]\n\
+         address = \"127.0.0.1:9\"\n\
+         sni = \"localhost\"\n\
+         certificate_sha256 = \"{}\"\n\
+         [auth]\n\
+         username = \"user1\"\n\
+         password = \"unused\"\n\
+         [socks5]\n\
+         listen = \"127.0.0.1:0\"\n\
+         [log]\n\
+         level = \"volto=debug\"\n",
+        "00".repeat(32)
+    )
+}
+
 /// The client's own lines survive a filter that keeps only the `volto`
 /// target: a configuration warning, the listening line and the stop line.
 ///
@@ -629,21 +713,7 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     use rustix::process::{Pid, Signal, kill_process};
 
     let dir = TempDir::new("bauta-lines");
-    let text = format!(
-        "[server]\n\
-         address = \"127.0.0.1:9\"\n\
-         sni = \"localhost\"\n\
-         certificate_sha256 = \"{}\"\n\
-         [auth]\n\
-         username = \"user1\"\n\
-         password = \"unused\"\n\
-         [socks5]\n\
-         listen = \"127.0.0.1:0\"\n\
-         [log]\n\
-         level = \"volto=debug\"\n",
-        "00".repeat(32)
-    );
-    let config = write_config(&dir, &text);
+    let config = write_config(&dir, &serverless_config_text());
     // Readable by others, so that loading the file writes a warning.
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644))
         .expect("open the file to others");
