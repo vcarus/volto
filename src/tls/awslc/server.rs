@@ -1,0 +1,510 @@
+//! The server side of the provider: its configuration, built once per
+//! startup or reload into one `SSL_CTX`, and the callbacks that context
+//! registers.
+
+use std::ffi::{CStr, c_int, c_void};
+use std::fs::File;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use anyhow::{Context, Result, ensure};
+use aws_lc_sys as sys;
+use tracing::debug;
+use zeroize::Zeroizing;
+
+use super::ffi::{self, SslCtx};
+use super::keys::{self, Version};
+use super::session::{FailedSession, Session, on_keylog};
+use super::{
+    ALERT_HANDSHAKE_FAILURE, ALERT_UNRECOGNIZED_NAME, EchKeySet, GROUPS, OP_NO_TICKET, TLS13,
+    session_index,
+};
+use crate::config;
+use crate::hello;
+use crate::names::Names;
+use crate::quicapi::ConnectionId;
+use crate::quicapi::crypto::{self, Keys, Side, TransportParameters, UnsupportedVersion};
+use crate::tls::UNUSABLE_PAIR;
+
+/// What the configuration-level callbacks read.
+struct CtxData {
+    /// ALPN identifiers, in server preference order.
+    alpn: Vec<Vec<u8>>,
+    /// The D106 list; empty means every name.
+    names: Names,
+    /// Whether to refuse a ClientHello that carried an ECH extension libssl did
+    /// not accept. On whenever an ECH key is configured.
+    refuse_unaccepted_ech: bool,
+    /// `[security] require_ech`: refuse every ClientHello libssl accepted no
+    /// ECH on.
+    require_ech: bool,
+}
+
+/// The server side of the provider: one `SSL_CTX`, shared by every session.
+pub struct ServerConfig {
+    pub(super) ctx: SslCtx,
+    data: Arc<CtxData>,
+    /// The ECH keys the context holds. The startup line reports them and the
+    /// socket gate opens ECH extensions with them before libssl is given the
+    /// ClientHello, so all three use the one set loaded per build.
+    ech: Option<Arc<EchKeySet>>,
+    /// Where the keylog callback writes, when `[log] keylog` is on. Each
+    /// session copies it into its `Shared`, where the callback reads it.
+    pub(super) keylog: Option<Arc<KeyLog>>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("tls::ServerConfig")
+            .field("alpn", &self.data.alpn)
+            .field("ech", &self.ech)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerConfig {
+    /// The ECH keys this configuration was built with, if ECH is on.
+    pub fn ech(&self) -> Option<&Arc<EchKeySet>> {
+        self.ech.as_ref()
+    }
+}
+
+/// Builds the provider from the configuration.
+///
+/// Called again on `SIGHUP`, which is how a renewed certificate or a new ECH
+/// key is picked up: the files are re-read here and the result is handed to
+/// `Endpoint::set_server_config`. `server.ech_previous_key` is read only beside
+/// `server.ech_key`; the configuration refuses it alone (`Config::validate`).
+pub fn server_config(config: &config::Config) -> Result<ServerConfig> {
+    let server = &config.server;
+    let certs = super::super::load_certs(&server.cert)?;
+    let key = super::super::load_key(&server.key)?;
+    let ech = server
+        .ech_key
+        .as_deref()
+        .map(|current| EchKeySet::load(current, server.ech_previous_key.as_deref()))
+        .transpose()?
+        .map(Arc::new);
+    Builder {
+        alpn: server.alpn_wire(),
+        names: Names::new(&config.security.expected_sni),
+        require_ech: config.security.require_ech,
+        keylog: config.log.keylog.then(KeyLog::from_env).flatten(),
+        ..Builder::new(
+            certs.iter().map(|c| c.as_ref().to_vec()).collect(),
+            key,
+            ech,
+        )
+    }
+    .build()
+}
+
+/// Everything [`ServerConfig`] is built from, already decoded.
+pub(super) struct Builder {
+    pub(super) certs: Vec<Vec<u8>>,
+    pub(super) key: Zeroizing<Vec<u8>>,
+    pub(super) alpn: Vec<Vec<u8>>,
+    pub(super) names: Names,
+    pub(super) ech: Option<Arc<EchKeySet>>,
+    pub(super) refuse_unaccepted_ech: bool,
+    pub(super) require_ech: bool,
+    pub(super) keylog: Option<Arc<KeyLog>>,
+}
+
+impl Builder {
+    /// A builder for `certs`, `key` and `ech` with everything else at its
+    /// default: ALPN `h3`, no gate list, the second ECH line on whenever there
+    /// is an ECH key, no `require_ech` and no keylog.
+    pub(super) fn new(
+        certs: Vec<Vec<u8>>,
+        key: Zeroizing<Vec<u8>>,
+        ech: Option<Arc<EchKeySet>>,
+    ) -> Self {
+        Self {
+            certs,
+            key,
+            alpn: vec![b"h3".to_vec()],
+            names: Names::new(&[]),
+            refuse_unaccepted_ech: ech.is_some(),
+            ech,
+            require_ech: false,
+            keylog: None,
+        }
+    }
+
+    pub(super) fn build(self) -> Result<ServerConfig> {
+        ensure!(!self.certs.is_empty(), "no certificate to present");
+        // Before libssl reads it, because libssl reads leaves webpki does not.
+        super::super::check_leaf(&rustls_pki_types::CertificateDer::from(
+            self.certs[0].as_slice(),
+        ))?;
+        ffi::clear_errors();
+        // Here as well as in `start`, so that startup and a reload fail with
+        // the reason rather than every connection.
+        session_index()?;
+        // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns
+        // a new context or null, which `from_ptr` turns into an error.
+        let ctx = SslCtx::from_ptr(
+            unsafe { sys::SSL_CTX_new(sys::TLS_method()) },
+            "SSL_CTX_new",
+        )?;
+        let data = Arc::new(CtxData {
+            alpn: self.alpn,
+            names: self.names,
+            refuse_unaccepted_ech: self.refuse_unaccepted_ech,
+            require_ech: self.require_ech,
+        });
+
+        // SAFETY (every call on `ctx` in this block): `ctx` is a valid SSL_CTX
+        // that no SSL has been created from and no other thread can see, so
+        // configuring it cannot race. Every pointer passed is valid for the
+        // duration of its call; AWS-LC copies what it keeps, except the
+        // callback `arg`, whose lifetime the comment at its call gives.
+        unsafe {
+            // TLS 1.3 and nothing else. RFC 9001 §4.2: "An endpoint MUST
+            // terminate the connection if a version of TLS older than 1.3 is
+            // negotiated."
+            ffi::check(
+                sys::SSL_CTX_set_min_proto_version(ctx.as_ptr(), TLS13),
+                "SSL_CTX_set_min_proto_version",
+            )?;
+            ffi::check(
+                sys::SSL_CTX_set_max_proto_version(ctx.as_ptr(), TLS13),
+                "SSL_CTX_set_max_proto_version",
+            )?;
+            ffi::check(
+                sys::SSL_CTX_set1_group_ids(ctx.as_ptr(), GROUPS.as_ptr(), GROUPS.len()),
+                "SSL_CTX_set1_group_ids",
+            )?;
+
+            // 1-RTT only. No early data, which RFC 9001 §9.2 puts on the
+            // application protocol to justify, and this one does not use:
+            // "Disabling 0-RTT entirely is the most effective defense against
+            // replay attack." Every request here is a CONNECT carrying
+            // credentials. No session tickets either (D115 item 3), so 0-RTT
+            // is refused twice over;
+            // `tests::a_ticket_would_not_offer_early_data_either` pins the
+            // early-data switch on its own.
+            sys::SSL_CTX_set_early_data_enabled(ctx.as_ptr(), 0);
+            sys::SSL_CTX_set_options(ctx.as_ptr(), OP_NO_TICKET);
+            ffi::check(
+                sys::SSL_CTX_set_num_tickets(ctx.as_ptr(), 0),
+                "SSL_CTX_set_num_tickets",
+            )?;
+            sys::SSL_CTX_set_session_cache_mode(ctx.as_ptr(), sys::SSL_SESS_CACHE_OFF);
+
+            // The chain, leaf first, as `server.cert` holds it.
+            let leaf = ffi::x509_from_der(&self.certs[0])
+                .context("the first certificate in server.cert does not parse")?;
+            ffi::check(
+                sys::SSL_CTX_use_certificate(ctx.as_ptr(), leaf.as_ptr()),
+                "SSL_CTX_use_certificate",
+            )
+            .context(UNUSABLE_PAIR)?;
+            for (index, der) in self.certs[1..].iter().enumerate() {
+                let cert = ffi::x509_from_der(der).with_context(|| {
+                    format!("certificate {} in server.cert does not parse", index + 2)
+                })?;
+                // `add1` takes its own reference, so `cert` is freed on drop.
+                ffi::check(
+                    sys::SSL_CTX_add1_chain_cert(ctx.as_ptr(), cert.as_ptr()),
+                    "SSL_CTX_add1_chain_cert",
+                )?;
+            }
+            let key = ffi::private_key_from_der(&self.key).context(UNUSABLE_PAIR)?;
+            // Refuses a key of the leaf's type that is not the leaf's key
+            // (KEY_VALUES_MISMATCH). A key of another type goes to the
+            // certificate slot of its own type, which holds no certificate, so
+            // it passes here, and `SSL_CTX_check_private_key` below refuses it
+            // (NO_CERTIFICATE_ASSIGNED).
+            ffi::check(
+                sys::SSL_CTX_use_PrivateKey(ctx.as_ptr(), key.as_ptr()),
+                "SSL_CTX_use_PrivateKey",
+            )
+            .context(UNUSABLE_PAIR)?;
+            ffi::check(
+                sys::SSL_CTX_check_private_key(ctx.as_ptr()),
+                "SSL_CTX_check_private_key",
+            )
+            .context(UNUSABLE_PAIR)?;
+
+            // The address of the `CtxData` allocation. It stays valid for as
+            // long as any SSL made from this context can call back: the
+            // `ServerConfig` returned below owns this `Arc`, and every session
+            // holds an `Arc` of that `ServerConfig` and drops its SSL first.
+            let arg = Arc::as_ptr(&data).cast_mut().cast::<c_void>();
+            sys::SSL_CTX_set_alpn_select_cb(ctx.as_ptr(), Some(select_alpn), arg);
+            sys::SSL_CTX_set_client_hello_cb(ctx.as_ptr(), Some(judge_client_hello), arg);
+            if self.keylog.is_some() {
+                sys::SSL_CTX_set_keylog_callback(ctx.as_ptr(), Some(on_keylog));
+            }
+        }
+
+        if let Some(set) = &self.ech {
+            let keys = set.ssl_keys()?;
+            // SAFETY: `keys` holds the current key's ECHConfig marked as a
+            // retry config, and the previous key's after it when there is one;
+            // SSL_CTX_set1_ech_keys takes its own reference to it, and the
+            // context is still unshared.
+            ffi::check(
+                unsafe { sys::SSL_CTX_set1_ech_keys(ctx.as_ptr(), keys.as_ptr()) },
+                "SSL_CTX_set1_ech_keys",
+            )?;
+        }
+
+        Ok(ServerConfig {
+            ctx,
+            data,
+            ech: self.ech,
+            keylog: self.keylog,
+        })
+    }
+}
+
+/// ALPN: the first of the server's identifiers that the client offered.
+///
+/// A client that offers none of them, or no ALPN at all, is refused with
+/// `no_application_protocol` by libssl: for QUIC, `ssl_negotiate_alpn` turns
+/// a missing extension and a "no match" answer here into that alert.
+/// RFC 9001 §8.1: "When using ALPN, endpoints MUST immediately close a
+/// connection (see Section 10.2 of [QUIC-TRANSPORT]) with a
+/// no_application_protocol TLS alert (QUIC error code 0x0178; see Section 4.8)
+/// if an application protocol is not negotiated."
+///
+/// # Safety
+///
+/// Called by AWS-LC only, as registered with `SSL_CTX_set_alpn_select_cb`,
+/// with the `arg` given there and the arguments `ssl.h` describes.
+unsafe extern "C" fn select_alpn(
+    _ssl: *mut sys::SSL,
+    out: *mut *const u8,
+    out_len: *mut u8,
+    input: *const u8,
+    input_len: std::ffi::c_uint,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: `arg` is the `CtxData` registered with this callback, alive for
+    // as long as any SSL from its context (see `Builder::build`).
+    let Some(data) = (unsafe { arg.cast::<CtxData>().as_ref() }) else {
+        return sys::SSL_TLSEXT_ERR_ALERT_FATAL;
+    };
+    let Ok(input_len) = usize::try_from(input_len) else {
+        return sys::SSL_TLSEXT_ERR_ALERT_FATAL;
+    };
+    // SAFETY: AWS-LC passes the client's protocol list, `input_len` bytes, valid
+    // for the call. libssl has already checked that it is a well-formed list
+    // (`ssl_is_valid_alpn_list`); it is parsed again here with bounds checks
+    // anyway.
+    let offered = unsafe { std::slice::from_raw_parts(input, input_len) };
+    for ours in &data.alpn {
+        let mut list = hello::Reader::new(offered);
+        while let Some(len) = list.u8() {
+            let start = list.position();
+            let Some(protocol) = list.take(usize::from(len)) else {
+                return sys::SSL_TLSEXT_ERR_ALERT_FATAL;
+            };
+            if protocol == ours.as_slice() {
+                // SAFETY: both out-pointers are valid for writes. The pointer
+                // written points into AWS-LC's own buffer, at an offset inside
+                // it, which is what `ssl.h` requires of `*out`.
+                unsafe {
+                    *out = input.add(start);
+                    *out_len = len;
+                }
+                return sys::SSL_TLSEXT_ERR_OK;
+            }
+        }
+    }
+    sys::SSL_TLSEXT_ERR_ALERT_FATAL
+}
+
+/// The D106 second gate and the second ECH line, run after ECH has been
+/// decided.
+///
+/// The ECH line comes first. With an ECH key configured, a ClientHello that
+/// carried an ECH extension libssl did not accept is refused, and under
+/// `require_ech` so is every ClientHello libssl accepted no ECH on. The socket
+/// gate drops both before libssl sees them, so neither should ever fire; they
+/// are here so that a defect in the gate costs an alert and not the
+/// ECHConfigList, which libssl would otherwise send as `retry_configs` in
+/// EncryptedExtensions (RFC 9849 §7.1). The callback runs before the server
+/// writes any handshake message, so a refusal here sends no ServerHello and no
+/// EncryptedExtensions. `SSL_client_hello_get0_ext` reads the same
+/// ClientHello `SSL_get_servername` reports (below), so with ECH accepted it
+/// finds the inner variant, which the rule does not ask about.
+///
+/// `SSL_get_servername` reports the inner ClientHello's name when ECH was
+/// accepted and the outer one otherwise (`ssl.h`, `SSL_CTX_set1_ech_keys`: "If
+/// ECH is negotiated, the reported |SSL_CLIENT_HELLO| structure and
+/// |SSL_get_servername| function will transparently reflect the inner
+/// ClientHello."), so that is the name judged. A refusal is the alert RFC 6066
+/// §3 names: "If the server understood the ClientHello extension but does not
+/// recognize the server name, the server SHOULD take one of two actions: either
+/// abort the handshake by sending a fatal-level unrecognized_name(112) alert or
+/// continue the handshake."
+///
+/// # Safety
+///
+/// Called by AWS-LC only, as registered with `SSL_CTX_set_client_hello_cb`,
+/// with the `arg` given there, the SSL being handshaken and a writable alert.
+unsafe extern "C" fn judge_client_hello(
+    ssl: *mut sys::SSL,
+    alert: *mut c_int,
+    arg: *mut c_void,
+) -> c_int {
+    // SAFETY: `arg` is the registered `CtxData`, alive as in `select_alpn`.
+    let Some(data) = (unsafe { arg.cast::<CtxData>().as_ref() }) else {
+        return sys::SSL_CLIENT_HELLO_ERROR;
+    };
+    // SAFETY: `ssl` is the SSL being handshaken; both getters only read it.
+    let (name, ech_accepted) = unsafe { (server_name(ssl), sys::SSL_ech_accepted(ssl) == 1) };
+    // SAFETY: as above. `SSL_client_hello_get0_ext` only looks the extension up
+    // in the ClientHello libssl holds for this handshake, and with null
+    // out-pointers it writes nothing.
+    let ech_offered = unsafe {
+        sys::SSL_client_hello_get0_ext(
+            ssl,
+            std::ffi::c_uint::from(hello::EXT_ECH),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 1
+    };
+    if !ech_accepted && (data.require_ech || (data.refuse_unaccepted_ech && ech_offered)) {
+        debug!(
+            ech_offered,
+            require_ech = data.require_ech,
+            "TLS: refused a ClientHello whose ECH was not accepted, which the socket gate should \
+             have dropped"
+        );
+        // SAFETY: AWS-LC passes a writable alert slot.
+        unsafe { *alert = ALERT_HANDSHAKE_FAILURE };
+        return sys::SSL_CLIENT_HELLO_ERROR;
+    }
+    let admitted = data.names.is_empty() || name.as_deref().is_some_and(|n| data.names.accepts(n));
+    debug!(
+        name = %crate::logfmt::or_dash(name.as_deref()),
+        ech_accepted,
+        admitted,
+        "TLS: the second SNI gate judged the ClientHello"
+    );
+    if admitted {
+        sys::SSL_CLIENT_HELLO_SUCCESS
+    } else {
+        // SAFETY: AWS-LC passes a writable alert slot.
+        unsafe { *alert = ALERT_UNRECOGNIZED_NAME };
+        sys::SSL_CLIENT_HELLO_ERROR
+    }
+}
+
+/// The server name the client asked for, if it is a DNS name.
+///
+/// `SSL_get_servername` returns the `host_name` bytes as the client sent them,
+/// checked only for length and for a zero byte (`extract_sni`). Only a DNS
+/// name is handed on, judged by the rustls-pki-types parser: the name is
+/// written into the `connection established` line with `Display`
+/// (`logfmt::or_dash`), so a name carrying a newline or a terminal escape must
+/// never reach it.
+///
+/// # Safety
+///
+/// `ssl` must be a valid SSL.
+pub(super) unsafe fn server_name(ssl: *const sys::SSL) -> Option<String> {
+    // SAFETY: per the contract. AWS-LC returns null or a NUL-terminated string
+    // owned by the SSL, which is copied before anything else touches the SSL.
+    let raw = unsafe {
+        let name = sys::SSL_get_servername(ssl, sys::TLSEXT_NAMETYPE_host_name);
+        if name.is_null() {
+            return None;
+        }
+        CStr::from_ptr(name).to_str().ok()?.to_owned()
+    };
+    dns_name(&raw)
+}
+
+/// `raw` if it is a DNS name by the rustls-pki-types `DnsName` rule
+/// (`names::host_name`).
+pub(super) fn dns_name(raw: &str) -> Option<String> {
+    crate::names::host_name(raw).map(|name| name.as_ref().to_owned())
+}
+
+/// The file `[log] keylog` writes to, opened once per configuration build.
+///
+/// `SSLKEYLOGFILE` is read when the configuration is built, the file is opened
+/// for appending and created if missing, and an unset variable or a file that
+/// cannot be opened makes keylog a no-op rather than a startup failure. The
+/// no-op is reported at debug. A file created here is readable by its owner
+/// only, because it holds every traffic secret; an existing file keeps its
+/// mode.
+pub(super) struct KeyLog(Mutex<File>);
+
+impl KeyLog {
+    fn from_env() -> Option<Arc<Self>> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let path = std::env::var_os("SSLKEYLOGFILE")?;
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => Some(Arc::new(Self(Mutex::new(file)))),
+            Err(error) => {
+                debug!(
+                    path = ?path,
+                    error = %error,
+                    "TLS: SSLKEYLOGFILE cannot be opened, so no TLS secrets are written"
+                );
+                None
+            }
+        }
+    }
+
+    /// Appends `line` and a newline, as one write under the lock, which is the
+    /// synchronisation `ssl.h` asks of the callback.
+    pub(super) fn write(&self, line: &[u8]) {
+        let mut record = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+        record.extend_from_slice(line);
+        record.push(b'\n');
+        let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A failed write loses one debugging line; the handshake goes on.
+        let _ = file.write_all(&record);
+    }
+}
+
+impl crypto::ServerConfig for ServerConfig {
+    fn initial_keys(
+        &self,
+        version: u32,
+        dst_cid: &ConnectionId,
+    ) -> Result<Keys, UnsupportedVersion> {
+        let version = Version::from_wire(version).ok_or(UnsupportedVersion)?;
+        Ok(keys::initial_keys(version, dst_cid, Side::Server))
+    }
+
+    fn retry_tag(&self, version: u32, orig_dst_cid: &ConnectionId, packet: &[u8]) -> [u8; 16] {
+        // quinn never asks for a version `initial_keys` refused, since it seals
+        // a Retry only for a connection whose Initial it could decrypt.
+        let version = Version::from_wire(version).unwrap_or(Version::V1);
+        keys::retry_tag(version, orig_dst_cid, packet)
+    }
+
+    fn start_session(
+        self: Arc<Self>,
+        version: u32,
+        params: &TransportParameters,
+    ) -> Box<dyn crypto::Session> {
+        let version = Version::from_wire(version).unwrap_or(Version::V1);
+        let mut encoded = Vec::new();
+        params.write(&mut encoded);
+        match Session::new(self, version, &encoded) {
+            Ok(session) => Box::new(session),
+            // The trait has no error path. A session that failed to start fails
+            // its first `read_handshake` with the reason instead.
+            Err(error) => Box::new(FailedSession {
+                version,
+                reason: format!("{error:#}"),
+            }),
+        }
+    }
+}

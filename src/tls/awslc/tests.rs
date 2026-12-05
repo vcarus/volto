@@ -31,11 +31,13 @@ use zeroize::Zeroizing;
 
 use super::ech::pem_block;
 use super::ffi::{self, OpensslBytes};
+use super::server::Builder;
 use super::{
-    Builder, EchKey, EchKeySet, HandshakeData, Names, OP_NO_TICKET, ProbeSession, ServerConfig,
-    Session, Version, keys,
+    EchKey, EchKeySet, HandshakeData, OP_NO_TICKET, ProbeSession, ServerConfig, Session, Version,
+    keys,
 };
 use crate::hello::{self, EXT_ECH};
+use crate::names::Names;
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
 use crate::varint::peek_varint;
@@ -1478,7 +1480,7 @@ fn a_key_that_does_not_match_the_certificate_is_refused_by_that_name() {
             .expect_err(what);
         let message = format!("{error:#}");
         assert!(
-            message.starts_with(super::UNUSABLE_PAIR)
+            message.starts_with(crate::tls::UNUSABLE_PAIR)
                 && message.contains(call)
                 && message.contains(reason),
             "{what}: {message}"

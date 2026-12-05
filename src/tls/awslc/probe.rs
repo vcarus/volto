@@ -1,0 +1,100 @@
+//! A server handshake driven by hand, for the `tls` fuzz target and the
+//! benchmark.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use zeroize::Zeroizing;
+
+use super::keys::Version;
+use super::server::{Builder, ServerConfig};
+use super::session::Session;
+use super::{EchKey, EchKeySet};
+use crate::hello;
+use crate::quicapi::crypto;
+
+/// The ceiling on what one probed handshake may hold in this provider's own
+/// buffers: the outer ClientHello copy, bounded by libssl's Initial flight
+/// limit [`hello::MAX_INITIAL_FLIGHT`], plus the handshake bytes libssl queued
+/// and quinn has not taken, which are the server's own flight (a certificate
+/// chain and a few small messages).
+pub const PROBE_HELD_LIMIT: usize = hello::MAX_INITIAL_FLIGHT + 64 * 1024;
+
+/// A server configuration for [`ProbeSession`]: the certificate and key as
+/// DER, ALPN `h3`, no gate list, and the ECH key if given, as the only key of
+/// its set. Everything else is what [`server_config`](super::server_config) builds.
+pub fn probe_server_config(
+    cert: &[u8],
+    key: &[u8],
+    ech: Option<&Arc<EchKey>>,
+) -> Result<Arc<ServerConfig>> {
+    let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
+    Builder::new(vec![cert.to_vec()], Zeroizing::new(key.to_vec()), ech)
+        .build()
+        .map(Arc::new)
+}
+
+/// One server handshake driven by hand rather than by quinn.
+///
+/// This is how `fuzz/fuzz_targets/tls.rs` reaches the provider: it reads CRYPTO
+/// bytes at the level whose keys quinn would hold, and writes the way quinn's
+/// `Connection::write_crypto` does, so the session moves through its levels as
+/// it would on a real connection. Nothing here is used by the server itself.
+pub struct ProbeSession(pub(super) Session);
+
+impl ProbeSession {
+    /// A fresh server session on `config`, for QUIC version 1, with
+    /// `transport_parameters` as the server's own encoded parameters. The
+    /// debug line's work is done whatever the subscriber enables, so that the
+    /// fuzz target, which installs no subscriber, reaches the outer
+    /// ClientHello copy.
+    pub fn new(config: Arc<ServerConfig>, transport_parameters: &[u8]) -> Result<Self> {
+        let mut session = Session::new(config, Version::V1, transport_parameters)?;
+        session.debug_line = true;
+        Ok(Self(session))
+    }
+
+    /// Hands `bytes` to the session at its current level, as quinn hands the
+    /// bytes of one CRYPTO frame. `false` when the session refused them, which
+    /// ends a real connection.
+    pub fn read(&mut self, bytes: &[u8]) -> bool {
+        crypto::Session::read_handshake(&mut self.0, bytes).is_ok()
+    }
+
+    /// Takes everything the session has to send, as quinn does after every
+    /// read: one `(level, bytes)` entry per level that had bytes, where the
+    /// level is 0 for Initial, 2 for Handshake and 3 for 1-RTT.
+    pub fn write(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        loop {
+            let level = self.level();
+            let mut buf = Vec::new();
+            let keys = crypto::Session::write_handshake(&mut self.0, &mut buf);
+            let empty = buf.is_empty();
+            if !empty {
+                out.push((level, buf));
+            }
+            if keys.is_none() && empty {
+                return out;
+            }
+        }
+    }
+
+    /// The level the session reads at: 0 Initial, 2 Handshake, 3 1-RTT.
+    pub fn level(&self) -> u8 {
+        u8::try_from(self.0.level.index()).expect("a level index is at most 3")
+    }
+
+    /// Whether the handshake is still running.
+    pub fn is_handshaking(&self) -> bool {
+        self.0.handshaking
+    }
+
+    /// The bytes this provider holds for the session in its own buffers: the
+    /// outer ClientHello copy and the queued handshake bytes. At most
+    /// [`PROBE_HELD_LIMIT`] if buffering is bounded.
+    pub fn held_bytes(&self) -> usize {
+        let queued: usize = self.0.lock().out.iter().map(Vec::len).sum();
+        self.0.initial.len() + queued
+    }
+}

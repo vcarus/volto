@@ -12,8 +12,9 @@ use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use zeroize::Zeroizing;
 
+use super::super::server::Builder;
 use super::super::tests::hex;
-use super::super::{Builder, EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
+use super::super::{EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
 use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
