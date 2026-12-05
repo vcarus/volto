@@ -8,8 +8,9 @@
 //!
 //! The environment decides whether this is testable at all: `localhost` must
 //! resolve to both families and `::1` must be bindable. Both hold on the macOS
-//! development host, which must stay green, so a missing premise fails there.
-//! Some Linux CI images ship neither, so the tests skip with a reason there.
+//! development host, which must stay green, so a missing premise fails there,
+//! and it fails under `CI=true` as well. Elsewhere, on a Linux host that has
+//! neither, the tests skip with a reason.
 //!
 //! Both halves of each test are discriminating on any resolver: the server asks
 //! for the preferred family first, one family at a time (`net::Family`), so the
@@ -141,12 +142,13 @@ fn tag_through_udp_tunnel(server: &TestServer, port: u16) -> impl Future<Output 
     }
 }
 
-/// Reports that this host cannot run `test`, and fails on macOS.
+/// Reports that this host cannot run `test`, and fails on macOS and in CI.
 ///
-/// One message per reason, so a skip in CI says which premise was missing.
-/// These two tests are the only wire-level coverage `ip_family_preference` has,
-/// and a skip prints only under `--nocapture`, so on the platform that must stay
-/// green a missing premise is a failure rather than a skip.
+/// One message per reason, so a failure or a skip says which premise was
+/// missing. These two tests are the only wire-level coverage
+/// `ip_family_preference` has, and a skip prints only under `--nocapture`, so
+/// on the platform that must stay green, and on a CI runner (`CI=true`, which
+/// GitHub Actions sets), a missing premise is a failure rather than a skip.
 fn skip_or_fail(test: &str, dual_stack: bool) {
     let reason = if dual_stack {
         "could not bind the same port on both 127.0.0.1 and ::1 (no IPv6 loopback, or every \
@@ -157,6 +159,9 @@ fn skip_or_fail(test: &str, dual_stack: bool) {
     };
     if cfg!(target_os = "macos") {
         panic!("{test}: {reason}; this is the platform that must stay green");
+    }
+    if std::env::var("CI").is_ok_and(|ci| ci == "true") {
+        panic!("{test}: {reason}; CI=true, where the premise must hold");
     }
     eprintln!("skipping {test}: {reason}");
 }
