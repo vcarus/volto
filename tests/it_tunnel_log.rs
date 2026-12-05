@@ -253,20 +253,7 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
 
     let response = respond_to(&mut client, connect_request(&refusing.to_string())).await;
     assert_eq!(response.status, Status::BAD_GATEWAY);
-    // Matched by the connection as well as by the address: the address is a
-    // port the system gave out and took back, and it can give the same port to
-    // another test of this binary, whose refused dial then names it too.
-    let unreachable = buffer
-        .wait_for_line(
-            mark,
-            &[
-                " DEBUG ",
-                "failed to connect to target",
-                &format!("remote={remote} "),
-                &format!("authority=\"{refusing}\""),
-            ],
-        )
-        .await;
+    let unreachable = failed_connect(&buffer, mark, &remote, refusing).await;
 
     let unresolvable = unresolvable_host();
     let response = respond_to(&mut client, connect_request(&format!("{unresolvable}:443"))).await;
@@ -339,20 +326,8 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
     let mut client = H3Client::connect(&server).await;
     let response = respond_to(&mut client, connect_request(&refusing.to_string())).await;
     assert_eq!(response.status, Status::BAD_GATEWAY);
-    // Matched by the connection as well as by the address: the address is a
-    // port the system gave out and took back, and it can give the same port to
-    // another test of this binary, whose refused dial then names it too.
-    let unreachable = buffer
-        .wait_for_line(
-            mark,
-            &[
-                " DEBUG ",
-                "failed to connect to target",
-                &format!("remote={} ", client.local_addr()),
-                &format!("authority=\"{refusing}\""),
-            ],
-        )
-        .await;
+    let remote = client.local_addr().to_string();
+    let unreachable = failed_connect(&buffer, mark, &remote, refusing).await;
     // An IP literal on loopback that refuses at once: no lookup, one attempt.
     assert_eq!(
         numeric_field(&unreachable, "resolve_ms"),
@@ -453,17 +428,7 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
         .await
         .expect("send the request");
     let _ = tokio::time::timeout(common::TIMEOUT, request.recv_response()).await;
-    let unreachable = buffer
-        .wait_for_line(
-            mark,
-            &[
-                " DEBUG ",
-                "failed to connect to target",
-                &format!("remote={remote} "),
-                &format!("authority=\"{refusing}\""),
-            ],
-        )
-        .await;
+    let unreachable = failed_connect(&buffer, mark, &remote, refusing).await;
     assert_eq!(
         numeric_field(&unreachable, "resolve_ms"),
         0,
@@ -508,21 +473,40 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     for absent in ["target=", "connect_ms=", "attempts="] {
         assert!(!tcp.contains(absent), "nothing was dialled: {tcp}");
     }
-    // Matched by the connection as well as by the address: the address is a
-    // port the system gave out and took back, and it can give the same port to
-    // another test of this binary, whose refused dial then names it too.
-    let dialled = buffer.lines_since(
-        mark,
-        &[
-            "failed to connect to target",
-            &format!("remote={} ", field_text(&tcp, "remote")),
-            &format!("authority=\"{unsent}\""),
-        ],
-    );
+    let needles = failed_connect_needles(field_text(&tcp, "remote"), unsent);
+    let dialled = buffer.lines_since(mark, &needles.each_ref().map(String::as_str));
     assert!(
         dialled.is_empty(),
         "a 200 that was not sent must dial nothing: {dialled:?}"
     );
+}
+
+/// What finds the `failed to connect to target` line of a dial to `authority`
+/// from the connection whose client is at `remote`, at any level.
+///
+/// Matched by the connection as well as by the address: the address is a port
+/// the system gave out and took back, and it can give the same port to another
+/// test of this binary, whose refused dial then names it too.
+fn failed_connect_needles(remote: &str, authority: SocketAddr) -> [String; 3] {
+    [
+        "failed to connect to target".to_owned(),
+        format!("remote={remote} "),
+        format!("authority=\"{authority}\""),
+    ]
+}
+
+/// The DEBUG `failed to connect to target` line of a dial to `authority`
+/// from the connection whose client is at `remote`, logged after `mark`.
+async fn failed_connect(
+    buffer: &SharedBuffer,
+    mark: usize,
+    remote: &str,
+    authority: SocketAddr,
+) -> String {
+    let [message, remote, authority] = failed_connect_needles(remote, authority);
+    buffer
+        .wait_for_line(mark, &[" DEBUG ", &message, &remote, &authority])
+        .await
 }
 
 /// The `tcp tunnel closed` line of the tunnel to `target`, logged after `mark`.
