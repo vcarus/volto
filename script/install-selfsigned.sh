@@ -907,8 +907,6 @@ fi
 # As in deploy.sh, a run that replaced the binary puts the unit back only
 # together with the binary: a unit's .prev without a binary's, from a host
 # whose binary was not executable, would put the new binary under the old unit.
-# A run that placed only the unit (the binary was kept) puts the unit back
-# alone, which is the pair the host had.
 put_back() {
     trap '' INT TERM HUP PIPE
     trap - ERR
@@ -923,8 +921,6 @@ put_back() {
                 restored="binary and unit"
             fi
         fi
-    elif [ -f "$UNIT.prev" ] && install -m 0644 "$UNIT.prev" "$UNIT.new" && mv -f "$UNIT.new" "$UNIT"; then
-        restored="unit"
     fi
     systemctl daemon-reload || true
     systemctl "$1" "$SERVICE_NAME" || true
