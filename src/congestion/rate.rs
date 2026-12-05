@@ -80,6 +80,7 @@ impl DeliveryRate {
         if std::mem::take(&mut self.idle) {
             self.started = Some(sent);
             self.earliest = None;
+            self.app_limited = false;
         }
         self.bytes = self.bytes.saturating_add(bytes);
         self.app_limited |= app_limited;
@@ -170,11 +171,13 @@ impl DeliveryRate {
     /// ACK batch that emptied the flight, and nothing until data was in flight
     /// again was the path's. The interval then starts again at the send time
     /// of the first packet it acknowledges, and an ACK batch before that
-    /// closes nothing. quinn calls `on_sent` for a packet that carries only
-    /// ACK frames too, but passes only ack-eliciting packets to `on_ack`, so
-    /// the interval cannot start at such a packet. Every packet acknowledged
-    /// before was sent before that time, so the send interval starts at the
-    /// earliest packet acknowledged in the interval.
+    /// closes nothing. Starting again also clears the app-limited flag, which
+    /// an ACK batch between the interval's start and the gap can have set.
+    /// quinn calls `on_sent` for a packet that carries only ACK frames too,
+    /// but passes only ack-eliciting packets to `on_ack`, so the interval
+    /// cannot start at such a packet. Every packet acknowledged before was
+    /// sent before that time, so the send interval starts at the earliest
+    /// packet acknowledged in the interval.
     ///
     /// An interval that has acknowledged something is left as it is. The ACK
     /// that emptied the flight is in it, and quinn reports a sender with

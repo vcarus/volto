@@ -182,6 +182,37 @@ fn an_idle_gap_is_not_counted_as_time_the_window_held_the_sender() {
     }
 }
 
+/// An ACK frame that acknowledges only an ACK-only packet, after the batch
+/// that emptied the flight and within one smoothed RTT of it, finds the
+/// sender with nothing to send and so app-limited. The gap that follows
+/// restarts the interval at the first send after it, and that interval is
+/// the window's: the flag from before the gap does not carry into it.
+#[test]
+fn an_app_limited_ack_before_an_idle_gap_does_not_mark_the_interval_after_it() {
+    let mut c = capped();
+    let mut t = Instant::now();
+    end_acks(&mut c, t, false);
+    t = interval(&mut c, t, 2_000_000, false);
+    ack(&mut c, t + SRTT, MIN_RTT, 200_000, false);
+    t += SRTT;
+    c.on_end_acks(t, 0, false, None);
+    assert_eq!(c.record().window_limited, 2 * SRTT);
+    c.on_end_acks(t + ms(10), 0, true, None);
+
+    let resumed = t + Duration::from_secs(30);
+    c.on_sent(resumed, 1200, 1000);
+    let first = resumed + MIN_RTT;
+    ack(&mut c, first, MIN_RTT, 24_000, false);
+    c.on_end_acks(first, 200_000, false, None);
+    interval(&mut c, first, 2_000_000, false);
+    let r = c.record();
+    assert_eq!(
+        r.window_limited,
+        3 * SRTT + MIN_RTT,
+        "the interval from the send after the gap counts: {r:?}"
+    );
+}
+
 /// quinn calls `on_sent` for a datagram that carries only ACK frames too.
 /// Such a packet is not in flight and is never acknowledged, so an ACK-only
 /// send in the gap does not start the interval: it starts at the send of
