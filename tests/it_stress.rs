@@ -84,8 +84,9 @@ async fn concurrent_tunnels(count: usize) {
 /// leaked slot never comes back, so the run fails on one.
 async fn every_slot_comes_back(client: &mut H3Client, request: impl Fn() -> Request, after: &str) {
     let deadline = Instant::now() + TIMEOUT;
-    let mut held = Vec::with_capacity(CHURN_SLOTS as usize);
-    while held.len() < CHURN_SLOTS as usize {
+    let slots = usize::try_from(CHURN_SLOTS).expect("the slot count fits a usize");
+    let mut held = Vec::with_capacity(slots);
+    while held.len() < slots {
         let what = format!("slot {} of {CHURN_SLOTS} after {after}", held.len() + 1);
         let mut stream = tokio::time::timeout(TIMEOUT, client.send.send_request(request()))
             .await
