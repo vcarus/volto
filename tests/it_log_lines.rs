@@ -27,6 +27,11 @@
 //! rewording a line means updating its row without arguing about its bound
 //! again.
 //!
+//! The level is a column too, held to the source the same way, because it is
+//! what the operator reads the line by: the shipped filter keeps or drops it by
+//! level, and journald files it under the matching priority. A page that states
+//! the level of a quoted `log_id` is held to the column.
+//!
 //! # What is in scope
 //!
 //! `info!`, `warn!` and `error!`, because the shipped filter is `volto=info`
@@ -94,6 +99,51 @@ enum Bound {
     UnsampledOnPurpose,
 }
 
+/// The level a log statement writes at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Level {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    /// The level the macro `name` writes at, or `None` for `event!`, whose
+    /// level is its first argument.
+    fn of_macro(name: &str) -> Option<Self> {
+        match name {
+            "info!" => Some(Self::Info),
+            "warn!" => Some(Self::Warn),
+            "error!" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    /// The level a `Level::` constant names: `Level::WARN`, and the same
+    /// constant through a path such as `tracing::Level::WARN`.
+    fn of_constant(argument: &str) -> Option<Self> {
+        let (path, constant) = argument.rsplit_once("Level::")?;
+        let path_only = path.is_empty()
+            || (path.ends_with("::")
+                && path
+                    .chars()
+                    .all(|ch| is_identifier(ch) || ch == ':' || ch.is_whitespace()));
+        if !path_only {
+            return None;
+        }
+        match constant.trim() {
+            "TRACE" => Some(Self::Trace),
+            "DEBUG" => Some(Self::Debug),
+            "INFO" => Some(Self::Info),
+            "WARN" => Some(Self::Warn),
+            "ERROR" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
 /// One production log statement, and the answer to "what bounds this?".
 struct Accounted {
     /// The statement's permanent id: the value of its `log_id` field.
@@ -108,6 +158,16 @@ struct Accounted {
     /// [`every_entry_names_its_statements_file_and_message`] holds it to the
     /// source.
     file: &'static str,
+    /// The level it writes at: the macro's name, or the `Level::` argument of
+    /// an `event!`.
+    ///
+    /// The level decides whether the shipped `volto=info` filter keeps the
+    /// line and which journald priority files it, so `journalctl -p` and an
+    /// alert read it. [`every_entry_names_its_statements_file_and_message`]
+    /// holds it to the source, and
+    /// [`every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at`]
+    /// holds the pages to it.
+    level: Level,
     /// The message it writes, exactly — the last string literal of the macro
     /// invocation, with Rust's escapes resolved.
     ///
@@ -131,6 +191,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "2rquy1sk",
         file: "conn.rs",
+        level: Level::Info,
         message: "sent GOAWAY, draining tunnels",
         bound: Bound::PerConnection,
         reason: "The shutdown arm is guarded by `going_away`, so it runs once per \
@@ -139,6 +200,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "2l3q6ors",
         file: "conn.rs",
+        level: Level::Info,
         message: "every tunnel finished after GOAWAY",
         bound: Bound::PerConnection,
         reason: "The last thing a draining connection says before its loop ends; \
@@ -147,6 +209,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "3gmzhaq7",
         file: "conn.rs",
+        level: Level::Warn,
         message: "authentication failed",
         bound: Bound::Budgeted,
         reason: "D97's exemption: at most `security.max_auth_failures` per \
@@ -156,6 +219,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "4fmkbtxl",
         file: "conn.rs",
+        level: Level::Warn,
         message: "closing the connection after repeated authentication failures",
         bound: Bound::PerConnection,
         reason: "Written once, immediately before the close that ends the \
@@ -164,6 +228,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "6qq80h9t",
         file: "conn.rs",
+        level: Level::Warn,
         message: "connection is at its tunnel limit; further refusals on this connection are \
                   logged at debug level until the count doubles",
         bound: Bound::Sampled,
@@ -174,6 +239,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "f9be058r",
         file: "bin/volto/main.rs",
+        level: Level::Warn,
         message: "{warning}",
         bound: Bound::Lifecycle,
         reason: "One per warning the loaded configuration produced, at startup, \
@@ -182,6 +248,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "fle471bm",
         file: "bin/volto/main.rs",
+        level: Level::Info,
         message: "volto stopped",
         bound: Bound::Lifecycle,
         reason: "The last line the process writes.",
@@ -189,6 +256,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "9lq1eh39",
         file: "bin/volto/main.rs",
+        level: Level::Error,
         message: "the QUIC endpoint stopped without a shutdown; exiting with an error \
                   so that the service manager starts volto again",
         bound: Bound::Lifecycle,
@@ -198,6 +266,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "huvnt4b6",
         file: "bin/volto/signals.rs",
+        level: Level::Warn,
         message: "could not install the SIGHUP handler; reload is unavailable",
         bound: Bound::Lifecycle,
         reason: "Once at startup, on the path that then gives up on reload \
@@ -206,6 +275,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "ihxwv0oi",
         file: "bin/volto/signals.rs",
+        level: Level::Info,
         message: "received SIGHUP, reloading configuration",
         bound: Bound::Lifecycle,
         reason: "One per SIGHUP, and a signal comes from the host's own operator \
@@ -214,6 +284,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "k977pzqe",
         file: "bin/volto/signals.rs",
+        level: Level::Error,
         message: "configuration reload failed; the running configuration is unchanged",
         bound: Bound::Lifecycle,
         reason: "At most one per SIGHUP, on the same operator-driven path.",
@@ -221,6 +292,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "r7m2xq4p",
         file: "bin/volto/signals.rs",
+        level: Level::Error,
         message: "the configuration reload task panicked; the running configuration \
                   may have changed",
         bound: Bound::Lifecycle,
@@ -230,6 +302,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "retzfd0c",
         file: "subscriber.rs",
+        level: Level::Info,
         message: "log.level changed, and the new filter is in force",
         bound: Bound::Lifecycle,
         reason: "At most one per successful reload, and only when the operator's \
@@ -239,6 +312,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "7xbev1yj",
         file: "subscriber.rs",
+        level: Level::Warn,
         message: "log.level changed, but RUST_LOG is set and overrides it; the filter in \
                   force is unchanged. Unset RUST_LOG in the service environment and restart \
                   for log.level to apply.",
@@ -250,6 +324,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "u0squu9v",
         file: "subscriber.rs",
+        level: Level::Error,
         message: "log.level could not be applied; the filter in force is unchanged",
         bound: Bound::Lifecycle,
         reason: "At most one per successful reload whose log.level differs from \
@@ -259,6 +334,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "c3n8kq2w",
         file: "subscriber.rs",
+        level: Level::Warn,
         message: "RUST_LOG is set but is not a valid filter, so it was ignored; \
                   log.level is in force instead. Fix or unset RUST_LOG and restart.",
         bound: Bound::Lifecycle,
@@ -269,6 +345,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "kuce6ga8",
         file: "bin/volto/signals.rs",
+        level: Level::Warn,
         message: "could not install the SIGTERM handler",
         bound: Bound::Lifecycle,
         reason: "Once at startup; the watcher then waits for SIGINT alone.",
@@ -276,6 +353,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "mkf6oai0",
         file: "bin/volto/signals.rs",
+        level: Level::Warn,
         message: "could not wait for SIGINT",
         bound: Bound::Lifecycle,
         reason: "Once at startup; the watcher then waits for SIGTERM alone.",
@@ -283,6 +361,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "osdc324g",
         file: "bin/volto/signals.rs",
+        level: Level::Info,
         message: "received a termination signal",
         bound: Bound::Lifecycle,
         reason: "Once: the watcher fires the shutdown trigger and ends.",
@@ -290,6 +369,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "r387h9om",
         file: "bin/volto/signals.rs",
+        level: Level::Warn,
         message: "could not wait for Ctrl-C",
         bound: Bound::Lifecycle,
         reason: "The non-unix arm of the same watcher, and it returns after it.",
@@ -297,6 +377,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "rob6myh8",
         file: "bin/volto/signals.rs",
+        level: Level::Info,
         message: "received Ctrl-C",
         bound: Bound::Lifecycle,
         reason: "The non-unix arm of the same watcher, once per process.",
@@ -304,6 +385,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "77jqt7xj",
         file: "quic/server.rs",
+        level: Level::Info,
         message: "accepting QUIC connections",
         bound: Bound::Lifecycle,
         reason: "Once, when the endpoint starts its accept loop.",
@@ -311,6 +393,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "7l4svyo3",
         file: "quic/server.rs",
+        level: Level::Info,
         message: "connection established",
         bound: Bound::PerConnection,
         reason: "One per completed QUIC handshake, which is the price D76 makes \
@@ -319,6 +402,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "8ro19wv6",
         file: "quic/close.rs",
+        level: Level::Info,
         message: "connection closed",
         bound: Bound::PerConnection,
         reason: "The other end of the same pair: one per connection, carrying the \
@@ -327,6 +411,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "9pds6tk6",
         file: "quic/close.rs",
+        level: Level::Warn,
         message: "connection closed with error",
         bound: Bound::PerConnection,
         reason: "The same line for a connection that ended badly -- one per \
@@ -336,6 +421,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "7x7xt92f",
         file: "quic/server.rs",
+        level: Level::Info,
         message: "shutting down: no new connections, letting existing tunnels finish",
         bound: Bound::Lifecycle,
         reason: "Once, when `drain` closes the door.",
@@ -343,6 +429,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "85kda9tt",
         file: "quic/server.rs",
+        level: Level::Info,
         message: "every connection finished within the grace period",
         bound: Bound::Lifecycle,
         reason: "One of the two outcomes of the single drain, written once.",
@@ -350,6 +437,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "89143be4",
         file: "quic/server.rs",
+        level: Level::Warn,
         message: "grace period expired, closing the remaining connections",
         bound: Bound::Lifecycle,
         reason: "The other outcome of the same single drain.",
@@ -357,6 +445,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "aie853ib",
         file: "quic/reload.rs",
+        level: Level::Info,
         message: "configuration reloaded; new connections will use it",
         bound: Bound::Lifecycle,
         reason: "One per successful reload, and a reload starts with SIGHUP.",
@@ -364,6 +453,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "amplq5bv",
         file: "quic/reload.rs",
+        level: Level::Warn,
         message: "server.listen changed, but a reload cannot move the listening socket; the \
                   server is still bound where it started. Restart to apply it.",
         bound: Bound::Lifecycle,
@@ -374,6 +464,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "q3vx8n2d",
         file: "quic/reload.rs",
+        level: Level::Warn,
         message: "server.obfuscation_key changed, but a reload cannot change the key the \
                   socket was built with; the server keeps the key it started with. Restart \
                   to apply it.",
@@ -385,6 +476,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "om0np2q6",
         file: "quic/reload.rs",
+        level: Level::Warn,
         message: "a startup-only socket buffer changed, but a reload cannot resize the \
                   socket the endpoint is bound to; it keeps the size it started with. \
                   Restart to apply it.",
@@ -396,6 +488,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "bg9ux69o",
         file: "quic/reload.rs",
+        level: Level::Warn,
         message: "{warning}",
         bound: Bound::Lifecycle,
         reason: "One per warning the reloaded configuration produced, on the same \
@@ -404,6 +497,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "bt1hbfco",
         file: "quic/socket.rs",
+        level: Level::Warn,
         message: "RLIMIT_NOFILE leaves no room for limits.max_connections x \
                   limits.max_targets_per_conn: clients at their quotas can exhaust the \
                   process. Raise LimitNOFILE (systemd) or lower either limit.",
@@ -414,6 +508,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "djabk3lf",
         file: "quic/socket.rs",
+        level: Level::Warn,
         message: "the kernel refused the UDP socket buffer {} asks for, so the socket keeps the \
                   operating system default. Lower the value, or raise this host's ceiling ({} on \
                   Linux, kern.ipc.maxsockbuf on macOS).",
@@ -424,6 +519,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "einsvqj5",
         file: "quic/socket.rs",
+        level: Level::Warn,
         message: "the kernel granted less UDP socket buffer than {} asks for: a burst that \
                   outruns this socket is dropped there, silently, and has to be sent again. Raise \
                   this host's ceiling (sysctl -w {}=<bytes> on Linux, kern.ipc.maxsockbuf on \
@@ -435,6 +531,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "t9hu0cd2",
         file: "tunnel/admit.rs",
+        level: Level::Info,
         message: "every address of the target is a DNS blackhole",
         bound: Bound::UnsampledOnPurpose,
         reason: "D97's exemption: this is D49's evidence line, and it fires on \
@@ -445,6 +542,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "ucmaf4w6",
         file: "tunnel/admit.rs",
+        level: Level::Info,
         message: "every address of the target is prohibited by policy; further refusals on this \
                   connection are logged at debug level until the count doubles",
         bound: Bound::Sampled,
@@ -455,6 +553,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "rr3u3t70",
         file: "tunnel/tcp.rs",
+        level: Level::Info,
         message: "tcp tunnel established",
         bound: Bound::PerTunnel,
         reason: "D97's exemption: this is the access log, and an access log that \
@@ -464,6 +563,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "uemzs420",
         file: "tunnel/udp/setup.rs",
+        level: Level::Info,
         message: "udp session established",
         bound: Bound::PerTunnel,
         reason: "D97's exemption, and the cheapest tunnel there is, so this is the \
@@ -473,6 +573,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "wh1im9zt",
         file: "tunnel/udp/session.rs",
+        level: Level::Warn,
         message: "client sent an oversized UDP payload, aborting the session",
         bound: Bound::UnsampledOnPurpose,
         reason: "D97's exemption: a payload over `MAX_UDP_PAYLOAD` costs the peer \
@@ -482,6 +583,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "ybux2nd9",
         file: "tunnel/udp/path.rs",
+        level: Level::Info,
         message: "target packet too large for a QUIC datagram, dropping; further drops on this \
                   session are logged at debug level until the count doubles",
         bound: Bound::Sampled,
@@ -492,6 +594,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "xc3zqhh7",
         file: "tunnel/udp/session.rs",
+        level: Level::Warn,
         message: "the connection's unanswered packet budget is spent, closing this session; \
                   further closures on this connection are logged at debug level until the count \
                   doubles",
@@ -504,6 +607,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "zh8bm6bi",
         file: "tunnel/udp/path.rs",
+        level: Level::Info,
         message: "QUIC datagram send buffer full, older datagrams evicted; further evictions on \
                   this session are logged at debug level until the count doubles",
         bound: Bound::Sampled,
@@ -513,6 +617,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "wkj009dk",
         file: "systemd.rs",
+        level: Level::Warn,
         message: "NOTIFY_SOCKET cannot be used, so the service manager is not notified",
         bound: Bound::Lifecycle,
         reason: "Once at startup, from the environment the service manager or the \
@@ -521,6 +626,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "h6ro04gv",
         file: "systemd.rs",
+        level: Level::Warn,
         message: "could not connect to the service manager's notification socket, \
                   so it is not notified",
         bound: Bound::Lifecycle,
@@ -530,6 +636,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "kyd7134y",
         file: "systemd.rs",
+        level: Level::Warn,
         message: "could not tell the service manager that volto is ready",
         bound: Bound::Lifecycle,
         reason: "Once at startup: readiness is sent one time, after the listener \
@@ -538,6 +645,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "4s9p4dd7",
         file: "systemd.rs",
+        level: Level::Warn,
         message: "the watchdog variables cannot be used, so no keep-alive is sent",
         bound: Bound::Lifecycle,
         reason: "Once at startup, from the environment the service manager or the \
@@ -546,6 +654,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "30nndon9",
         file: "systemd.rs",
+        level: Level::Warn,
         message: "could not send the watchdog keep-alive to the service manager; \
                   further failures are logged when the count doubles",
         bound: Bound::Sampled,
@@ -556,6 +665,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "36uj2u7o",
         file: "tls/awslc/client.rs",
+        level: Level::Warn,
         message: "TLS: a client session could not start",
         bound: Bound::PerConnection,
         reason: "At most once per connection the client starts, and before any \
@@ -566,6 +676,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "rz70dow1",
         file: "client/link.rs",
+        level: Level::Info,
         message: "connected to the server",
         bound: Bound::PerConnection,
         reason: "The client's line for a connection it opened, once per handshake \
@@ -575,6 +686,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "sb751up7",
         file: "client/link.rs",
+        level: Level::Error,
         message: "cannot connect to the server; further failures are logged only when \
                   the reason changes or after a connection succeeds",
         bound: Bound::PerConnection,
@@ -586,6 +698,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "9yb31u25",
         file: "client/mod.rs",
+        level: Level::Warn,
         message: "{warning}",
         bound: Bound::Lifecycle,
         reason: "One per warning the loaded configuration produced, at startup.",
@@ -593,6 +706,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "rsrl181d",
         file: "client/mod.rs",
+        level: Level::Info,
         message: "bauta is listening for SOCKS5 clients",
         bound: Bound::Lifecycle,
         reason: "Once, when the client has bound its listener.",
@@ -600,6 +714,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "9fl3u4f6",
         file: "client/mod.rs",
+        level: Level::Info,
         message: "bauta stopped",
         bound: Bound::Lifecycle,
         reason: "The last line the client writes, after SIGTERM or SIGINT.",
@@ -607,6 +722,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "n4w8fb2k",
         file: "quic/nw.rs",
+        level: Level::Warn,
         message: "Network.framework flows kept failing, so the client sends over a plain UDP socket from now on",
         bound: Bound::Lifecycle,
         reason: "Once per client endpoint, when it binds the plain socket that replaces the Network.framework datapath for good.",
@@ -614,6 +730,7 @@ const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "v7k2q9mx",
         file: "quic/nw.rs",
+        level: Level::Warn,
         message: "the plain UDP socket could not take over from the failed Network.framework flows, so the client carries nothing until a connection attempt opens it",
         bound: Bound::Lifecycle,
         reason: "Once per client endpoint, in place of the line above, when the plain socket cannot be bound or put under the endpoint. A later attempt that fails to open it reports through `sb751up7`, not here.",
@@ -627,7 +744,8 @@ const ACCOUNTED: &[Accounted] = &[
 ///
 /// `event!` is listed though `src/` writes none, so the first one is red; its
 /// level is an argument, so `event!(Level::DEBUG, ..)` is accounted too, which
-/// is the safe direction.
+/// is the safe direction. Its level is read from that argument when it is a
+/// `Level::` constant, and the call is refused when it is not.
 const PRODUCTION_MACROS: [&str; 4] = ["info!", "warn!", "error!", "event!"];
 
 /// The names of [`PRODUCTION_MACROS`] without the `!`, as a `use` item names
@@ -646,6 +764,8 @@ struct Statement {
     /// `None` is the whole point of the option: a statement written without one
     /// has to be red rather than invisible.
     id: Option<String>,
+    /// The level it writes at.
+    level: Level,
     /// The message the statement writes.
     message: String,
 }
@@ -981,6 +1101,69 @@ fn invocation(chars: &[(usize, char)], open: usize) -> (usize, String) {
     (chars.len(), message)
 }
 
+/// The top-level arguments of a macro invocation, `body` being the text
+/// between its delimiters: split at each comma outside any bracket and any
+/// literal, each trimmed, and the empty tail a trailing comma leaves dropped.
+fn arguments(body: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let (mut depth, mut start, mut at) = (0usize, 0, 0);
+    while at < body.len() {
+        if let Some(len) = literal_len(body, at) {
+            at += len;
+            continue;
+        }
+        let ch = body[at..].chars().next().expect("at is inside body");
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(body[start..at].trim());
+                start = at + 1;
+            }
+            _ => {}
+        }
+        at += ch.len_utf8();
+    }
+    let last = body[start..].trim();
+    if !last.is_empty() {
+        items.push(last);
+    }
+    items
+}
+
+/// The arguments after the ones that name no field and no level: `target:`,
+/// `parent:` and `name:`, which `tracing`'s macros take before the rest.
+fn after_prefixes<'a>(items: &'a [&'a str]) -> &'a [&'a str] {
+    let prefixed = |item: &str| {
+        ["target", "parent", "name"].iter().any(|key| {
+            item.strip_prefix(key)
+                .map(str::trim_start)
+                .is_some_and(|rest| rest.starts_with(':') && !rest.starts_with("::"))
+        })
+    };
+    let skip = items.iter().take_while(|item| prefixed(item)).count();
+    &items[skip..]
+}
+
+/// The level the invocation of `name`, whose arguments are `items`, writes at.
+///
+/// `info!`, `warn!` and `error!` carry it in their name. `event!` carries it as
+/// its first argument after the prefixes, which is read when it is a `Level::`
+/// constant and refused otherwise, because a level held in a variable is one
+/// the scanner cannot see.
+fn statement_level(name: &str, items: &[&str]) -> Result<Level, String> {
+    if let Some(level) = Level::of_macro(name) {
+        return Ok(level);
+    }
+    let first = after_prefixes(items).first().copied().unwrap_or_default();
+    Level::of_constant(first).ok_or_else(|| {
+        format!(
+            "an `event!` whose level is {first:?}, not a `Level::` constant, so the \
+             scanner cannot read the level it writes at"
+        )
+    })
+}
+
 /// Whether `ch` could be part of an identifier, and so whether a macro name
 /// starting here is really the start of one.
 fn is_identifier(ch: char) -> bool {
@@ -1020,7 +1203,8 @@ fn log_statements(file: &str, code: &str) -> Vec<Statement> {
 /// name, a `macro_rules!` whose body calls a level macro or a macro passed in
 /// as `$name!`, and a `#[instrument]` attribute with `err` or `ret`, which
 /// writes an event of its own. A call with brackets or braces is read like
-/// one with parentheses.
+/// one with parentheses. A statement whose level the scanner cannot read, an
+/// `event!` whose level is not a `Level::` constant, is refused too.
 fn read_file(file: &str, code: &str) -> FileScan {
     let chars: Vec<(usize, char)> = code.char_indices().collect();
     let mut scanned = FileScan {
@@ -1075,12 +1259,19 @@ fn read_file(file: &str, code: &str) -> FileScan {
             let close = chars
                 .get(end)
                 .map_or(code.len(), |(byte_offset, _)| *byte_offset);
-            scanned.statements.push(Statement {
-                file: file.to_string(),
-                line: line_at(code, offset),
-                id: log_id(&code[offset..close]),
-                message,
-            });
+            // Between the delimiters: each is one byte.
+            let body = &code[chars[open].0 + 1..close.saturating_sub(1).max(chars[open].0 + 1)];
+            let line = line_at(code, offset);
+            match statement_level(name, &arguments(body)) {
+                Ok(level) => scanned.statements.push(Statement {
+                    file: file.to_string(),
+                    line,
+                    id: log_id(&code[offset..close]),
+                    level,
+                    message,
+                }),
+                Err(reason) => scanned.refused.push(format!("src/{file}:{line}: {reason}")),
+            }
             index = end;
             continue;
         }
@@ -1299,10 +1490,10 @@ fn the_table_names_no_statement_that_is_gone() {
     );
 }
 
-/// The file and message columns say what the source says.
+/// The file, level and message columns say what the source says.
 ///
-/// They are not part of the key, so a moved or reworded statement keeps its row,
-/// and this test makes that row be updated with it.
+/// They are not part of the key, so a moved, reworded or re-levelled statement
+/// keeps its row, and this test makes that row be updated with it.
 #[test]
 fn every_entry_names_its_statements_file_and_message() {
     let found = scan();
@@ -1328,6 +1519,16 @@ fn every_entry_names_its_statements_file_and_message() {
                 entry.id, entry.message, statement.file, statement.line, statement.message
             ));
         }
+        if entry.level != statement.level {
+            wrong.push(format!(
+                "{}: `level` is {:?} in the table, and src/{}:{} writes it at {:?}. The \
+                 level decides whether the shipped `volto=info` filter keeps the line and \
+                 the journald priority it is filed under, so `journalctl -p` and an alert \
+                 on it read a different set of lines. If the change is meant, copy it into \
+                 the row and name it in the release notes; if not, restore the macro",
+                entry.id, entry.level, statement.file, statement.line, statement.level
+            ));
+        }
     }
 
     assert!(
@@ -1349,23 +1550,11 @@ fn every_log_id_the_docs_quote_names_a_statement() {
     let ids: BTreeSet<String> = scan().into_iter().filter_map(|s| s.id).collect();
 
     let root = repo_root();
-    let mut pages = vec![root.join("README.md"), root.join("SECURITY.md")];
-    let docs = fs::read_dir(root.join("docs")).expect("docs/ must exist");
-    pages.extend(
-        docs.map(|entry| entry.expect("directory entry").path())
-            .filter(|path| path.extension().is_some_and(|kind| kind == "md")),
-    );
-
     let mut quoted = 0;
     let mut unknown = Vec::new();
-    for page in &pages {
+    for page in &tracked_pages() {
         let text = read_text(page);
-        for (offset, _) in text.match_indices("log_id=") {
-            let rest = text[offset + "log_id=".len()..].trim_start_matches('"');
-            let id: String = rest
-                .chars()
-                .take_while(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
-                .collect();
+        for (_, id) in quoted_log_ids(&text) {
             quoted += 1;
             if !ids.contains(&id) {
                 let relative = page.trim_prefix(&root);
@@ -1383,6 +1572,153 @@ fn every_log_id_the_docs_quote_names_a_statement() {
         unknown.is_empty(),
         "these pages quote a `log_id` that no production statement in src/ carries:\n  {}",
         unknown.join("\n  ")
+    );
+}
+
+/// The tracked pages a `log_id` may be quoted on: `README.md`, `SECURITY.md`
+/// and every `*.md` under `docs/`.
+fn tracked_pages() -> Vec<PathBuf> {
+    let root = repo_root();
+    let mut pages = vec![root.join("README.md"), root.join("SECURITY.md")];
+    let docs = fs::read_dir(root.join("docs")).expect("docs/ must exist");
+    pages.extend(
+        docs.map(|entry| entry.expect("directory entry").path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "md")),
+    );
+    pages
+}
+
+/// Each `log_id=` quote in `text`: its byte offset and the id after it, with
+/// or without the double quotes the journal writes around it.
+fn quoted_log_ids(text: &str) -> Vec<(usize, String)> {
+    text.match_indices("log_id=")
+        .map(|(offset, _)| {
+            let rest = text[offset + "log_id=".len()..].trim_start_matches('"');
+            let id = rest
+                .chars()
+                .take_while(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+                .collect();
+            (offset, id)
+        })
+        .collect()
+}
+
+/// The phrases that state a level in a sentence of a page, and the level each
+/// states.
+///
+/// These are the phrasings the pages use beside a quoted `log_id`: "logs
+/// `log_id=…` at `err`", with the journald priority name, and "logs one warning
+/// (`log_id=…`, …)". The rest are the same phrase with the other spellings a
+/// page uses for a level: the priority name in backticks, or the formatter's
+/// word in capitals.
+const STATED_LEVELS: [(&str, Level); 11] = [
+    ("at `err`", Level::Error),
+    ("at `error`", Level::Error),
+    ("at ERROR", Level::Error),
+    ("at `warning`", Level::Warn),
+    ("at `warn`", Level::Warn),
+    ("at WARN", Level::Warn),
+    ("one warning", Level::Warn),
+    ("a warning", Level::Warn),
+    ("at `info`", Level::Info),
+    ("at INFO", Level::Info),
+    ("at `debug`", Level::Debug),
+];
+
+/// The sentence of `text` that holds the byte `at`: from the end of the
+/// sentence before it to the end of its own, where a sentence ends at a `.`
+/// followed by white space or at a blank line.
+fn sentence_around(text: &str, at: usize) -> &str {
+    let ends = |text: &str| -> Vec<usize> {
+        let mut ends: Vec<usize> = text
+            .match_indices(". ")
+            .chain(text.match_indices(".\n"))
+            .map(|(end, _)| end + 1)
+            .chain(text.match_indices("\n\n").map(|(end, _)| end))
+            .collect();
+        ends.sort_unstable();
+        ends
+    };
+    let start = ends(&text[..at]).last().copied().unwrap_or(0);
+    let end = ends(&text[at..]).first().map_or(text.len(), |end| at + end);
+    text[start..end].trim()
+}
+
+/// The levels the phrases of [`STATED_LEVELS`] state in `sentence`, each
+/// phrase matched as whole words.
+fn stated_levels(sentence: &str) -> BTreeSet<Level> {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    STATED_LEVELS
+        .iter()
+        .filter(|(phrase, _)| {
+            sentence.match_indices(phrase).any(|(at, _)| {
+                !sentence[..at].chars().next_back().is_some_and(word)
+                    && !sentence[at + phrase.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(word)
+            })
+        })
+        .map(|(_, level)| *level)
+        .collect()
+}
+
+/// A level a page states beside a quoted `log_id` is the level the table, and
+/// so the source, writes that line at.
+///
+/// A sentence that quotes one or more ids and states a level with one of the
+/// [`STATED_LEVELS`] phrases states it for each id it quotes. A sentence that
+/// states two levels is refused, because the reader cannot tell which id each
+/// belongs to. A level stated in another sentence, such as the paragraph
+/// before a fenced `grep log_id=…` block, is not read.
+#[test]
+fn every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at() {
+    let root = repo_root();
+    let mut held = 0;
+    let mut wrong = Vec::new();
+    for page in &tracked_pages() {
+        let text = read_text(page);
+        let relative = page.trim_prefix(&root).display().to_string();
+        for (offset, id) in quoted_log_ids(&text) {
+            let sentence = sentence_around(&text, offset);
+            let levels = stated_levels(sentence);
+            let stated = match levels.len() {
+                0 => continue,
+                1 => *levels.first().expect("one level"),
+                _ => {
+                    wrong.push(format!(
+                        "{relative}: a sentence states {levels:?} beside log_id={id}, and the \
+                         reader cannot tell which is its level: {sentence:?}"
+                    ));
+                    continue;
+                }
+            };
+            held += 1;
+            let Some(entry) = ACCOUNTED.iter().find(|entry| entry.id == id) else {
+                // `every_log_id_the_docs_quote_names_a_statement` names it.
+                continue;
+            };
+            if entry.level != stated {
+                wrong.push(format!(
+                    "{relative}: says log_id={id} is written at {stated:?}, and src/{} \
+                     writes it at {:?}: {sentence:?}",
+                    entry.file, entry.level
+                ));
+            }
+        }
+    }
+
+    assert!(
+        held >= 2,
+        "only {held} quoted `log_id` had a level read beside it, and \
+         docs/deployment.md states one for four: the reader is broken, not the pages"
+    );
+    assert!(
+        wrong.is_empty(),
+        "a page states a level for a log line that the source does not write it \
+         at. An operator filters the journal by that level, so the page or the \
+         line is wrong:\n  {}",
+        wrong.join("\n  ")
     );
 }
 
@@ -1637,11 +1973,34 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     assert_eq!(evented.len(), 1);
     assert_eq!(evented[0].message, "the sentinel fired");
     assert_eq!(evented[0].id.as_deref(), Some("55ab77cd"));
+    assert_eq!(evented[0].level, Level::Warn);
+    let quiet = log_statements("x.rs", "    event!(Level::DEBUG, \"quiet\");\n");
     assert_eq!(
-        log_statements("x.rs", "    event!(Level::DEBUG, \"quiet\");\n").len(),
-        1,
+        quiet.iter().map(|s| s.level).collect::<Vec<_>>(),
+        vec![Level::Debug],
         "an `event!` is accounted whatever level it names, because the level is \
          an argument rather than part of the spelling"
+    );
+
+    // The level is the macro's name, or an `event!`'s `Level::` argument after
+    // any `target:` or `parent:`, through any path. A level in a variable is
+    // refused: the scanner cannot see what it holds.
+    let levelled = log_statements(
+        "x.rs",
+        "info!(\"i\");\nwarn!(\"w\");\nerror!(\"e\");\n\
+         event!(target: \"volto::x\", parent: None, tracing::Level::ERROR, \"t\");\n",
+    );
+    assert_eq!(
+        levelled.iter().map(|s| s.level).collect::<Vec<_>>(),
+        vec![Level::Info, Level::Warn, Level::Error, Level::Error]
+    );
+    let variable = read_file("x.rs", "event!(level, log_id = \"ab12cd34\", \"m\");\n");
+    assert!(variable.statements.is_empty());
+    assert_eq!(variable.refused.len(), 1, "{:?}", variable.refused);
+    assert!(
+        variable.refused[0].starts_with("src/x.rs:1: an `event!` whose level is \"level\""),
+        "{:?}",
+        variable.refused
     );
 
     // Parentheses inside a message are message, not structure -- a naive
