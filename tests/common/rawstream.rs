@@ -657,6 +657,25 @@ async fn closed(
     }
 }
 
+/// Asserts that `connection` is still open after `within`.
+///
+/// The negative half of many hostile cases: what the peer observes is that
+/// nothing happened to it. `what` is the caller's claim, printed with the
+/// caller's location and the error the connection ended with if it did end.
+#[track_caller]
+pub fn stays_open<'a>(
+    connection: &'a quicapi::Connection,
+    within: Duration,
+    what: impl std::fmt::Display + 'a,
+) -> impl Future<Output = ()> + 'a {
+    let caller = Location::caller();
+    async move {
+        if let Ok(error) = tokio::time::timeout(within, connection.closed()).await {
+            panic!("at {caller}: {what}: the connection was closed within {within:?}: {error}");
+        }
+    }
+}
+
 /// Field sections of the largest advertised size one connection may hold
 /// half-received at once (D77): what [`announce_full_sized_headers`] announces,
 /// counted against the connection's buffering budget.
