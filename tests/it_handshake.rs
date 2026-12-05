@@ -736,10 +736,11 @@ async fn a_full_server_makes_a_newcomer_validate_its_address_before_it_evicts() 
     // first one's `Incoming` while that is still undecided and drops it with
     // the Retry; if the second arrives after the decision it is a new
     // `Incoming` and gets a Retry of its own. So the first flight draws one
-    // Retry or two, by timing, and the client acts on the first (RFC 9000
-    // §17.2.5.2: "A client MUST accept and process at most one Retry packet
-    // for each connection attempt"). What comes back with the token draws
-    // none, which is what the upper bound holds.
+    // Retry or two, by timing: through this relay it drew two in 40 of 40 runs
+    // on macOS, and one on the Linux CI runner. The client acts on the first
+    // (RFC 9000 §17.2.5.2: "A client MUST accept and process at most one Retry
+    // packet for each connection attempt"). What comes back with the token
+    // draws none, which is what the upper bound holds.
     let (retries, unvalidated) = (
         retries.load(Ordering::Relaxed),
         unvalidated.load(Ordering::Relaxed),

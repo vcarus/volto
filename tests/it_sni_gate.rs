@@ -587,7 +587,10 @@ async fn a_reload_replaces_the_names_the_gate_admits() {
 async fn an_empty_list_answers_to_any_name_the_certificate_covers() {
     let server = TestServer::start_with_certificate_names(GATE_OFF, &[OTHER]).await;
 
-    // The same client and the same name that time out in the first test here.
+    // The name that times out in the first test here, asked by the same
+    // one-packet client, which the gate off answers, and by the common
+    // client, whose handshake completes.
+    assert_replied(&server, OTHER).await;
     let opened = assert_answered(&server, OTHER).await;
     drop(opened);
     let opened = assert_answered(&server, "localhost").await;

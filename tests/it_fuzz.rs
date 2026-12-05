@@ -121,9 +121,9 @@ fn split_at(bytes: &[u8], cuts: &[u16]) -> Vec<Vec<u8>> {
 // ---------------------------------------------------------------------------
 //
 // The varint codec lives in `src/varint.rs`, not in an `h3` module, and these
-// tests reach it through the re-export in `volto::datagram`: `src/h3/frame.rs`
-// imports `peek_varint`/`put_varint` from `crate::varint`, and there is no
-// second implementation.
+// tests import it as `volto::varint`: `src/h3/frame.rs` imports
+// `peek_varint`/`put_varint` from `crate::varint`, and there is no second
+// implementation.
 //
 // `it_props` already states the two properties that matter most about it:
 // `a_varint_round_trips_and_leaves_the_remainder_alone` (encode then decode is

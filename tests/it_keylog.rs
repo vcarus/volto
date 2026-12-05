@@ -25,9 +25,9 @@ use common::{
 };
 use tokio::sync::Mutex;
 
-/// Serializes the tests: `SSLKEYLOGFILE` is process-wide, and rustls reads it
-/// when a server's TLS configuration is built, so a concurrent test would see the
-/// other's value.
+/// Serializes the tests: `SSLKEYLOGFILE` is process-wide, and the server's TLS
+/// (`KeyLog::from_env` in `tls::awslc`) reads it when a server's TLS
+/// configuration is built, so a concurrent test would see the other's value.
 ///
 /// An async mutex because the guard is deliberately held across awaits — the whole
 /// test, from setting the variable to reading the file, is the critical section.
@@ -40,9 +40,9 @@ async fn enabling_keylog_writes_the_tls_secrets() {
     let dir = TempDir::new("keylog");
     let keylog = dir.path().join("keys.log");
 
-    // `KeyLogFile` reads this once, when the rustls configuration is built, so it
-    // has to be set before the server starts. Sound because `ENV` serializes
-    // every access to the environment in this binary.
+    // `KeyLog::from_env` reads this once, when the server's TLS configuration
+    // is built, so it has to be set before the server starts. Sound because
+    // `ENV` serializes every access to the environment in this binary.
     unsafe { std::env::set_var("SSLKEYLOGFILE", &keylog) };
 
     let server = TestServer::start_with_log(ALLOW_PRIVATE, "keylog = true\n").await;
