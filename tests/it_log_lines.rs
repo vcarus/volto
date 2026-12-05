@@ -1032,17 +1032,29 @@ fn well_formed(id: &str) -> bool {
 /// `quic::transport`'s test-only window). See [`test_item_len`] for where an
 /// item ends.
 fn production_code(text: &str) -> String {
+    split_tests(text).0
+}
+
+/// One walk over the code of `text`, for [`production_code`] and
+/// [`test_module_files`]: the code with the comments and the test-only items
+/// blanked out, line for line, and the names of the modules it declares
+/// test-only with their body in a file of their own.
+fn split_tests(text: &str) -> (String, BTreeSet<String>) {
     let code: String = code_lines(text)
         .into_iter()
         .map(|line| line.unwrap_or_default() + "\n")
         .collect();
 
     let mut out = String::with_capacity(code.len());
+    let mut names = BTreeSet::new();
     let mut at = 0;
     while at < code.len() {
         let rest = &code[at..];
         if let Some(attribute) = test_only_attribute(rest) {
             let len = test_item_len(&code, at, attribute);
+            if let Some(name) = file_module_name(&rest[attribute..len]) {
+                names.insert(name.to_string());
+            }
             out.extend(rest[..len].chars().filter(|ch| *ch == '\n'));
             at += len;
             continue;
@@ -1053,7 +1065,7 @@ fn production_code(text: &str) -> String {
         at += len;
     }
 
-    out
+    (out, names)
 }
 
 /// The length in bytes of the `#[cfg(...)]` attribute at the start of `rest`
@@ -1150,27 +1162,7 @@ fn test_item_len(code: &str, at: usize, attribute: usize) -> usize {
 /// the parent's text and the body in another file. [`is_test_file`] uses this
 /// to leave the file out instead.
 fn test_module_files(text: &str) -> BTreeSet<String> {
-    let code: String = code_lines(text)
-        .into_iter()
-        .map(|line| line.unwrap_or_default() + "\n")
-        .collect();
-
-    let mut names = BTreeSet::new();
-    let mut at = 0;
-    while at < code.len() {
-        let rest = &code[at..];
-        if let Some(attribute) = test_only_attribute(rest) {
-            let len = test_item_len(&code, at, attribute);
-            if let Some(name) = file_module_name(&rest[attribute..len]) {
-                names.insert(name.to_string());
-            }
-            at += len;
-            continue;
-        }
-        at +=
-            literal_len(&code, at).unwrap_or_else(|| rest.chars().next().map_or(1, char::len_utf8));
-    }
-    names
+    split_tests(text).1
 }
 
 /// The module's name when `item` is `mod NAME;`, a module whose body is a
