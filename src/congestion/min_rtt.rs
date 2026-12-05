@@ -34,21 +34,22 @@
 //! # The probe
 //!
 //! A sample equal to the minimum restarts its 10 s lifetime, BBR's
-//! MinRTTFilterLen. The first ACK after the lifetime ends that does not find
-//! the sender app-limited starts a probe: the window is held at half the
-//! estimated bandwidth-delay product, the target of BBRv2's ProbeRTT, and at
-//! least four packets. Once in-flight data has fallen to that window, the
-//! probe lasts 200 ms or one smoothed RTT, whichever is longer. The new
-//! minimum is then taken from the samples since the probe started: the
-//! highest of the lowest samples of the three values of `now` that gave the
-//! lowest ones, without the limit of a second, or the lowest sample when the
-//! probe saw fewer than three values of `now`. While the sender is app-limited
-//! the probe does not start, because the window does not limit an app-limited
-//! sender. Nor does it start while the base-loss reading of the previous probe
-//! is still open. ACKs that arrive during a probe count as app-limited for the
-//! delivery rate, so the probe's own low samples do not lower the estimate.
-//! Linux BBR does the same during ProbeRTT (`bbr_update_min_rtt` in
-//! `net/ipv4/tcp_bbr.c`).
+//! MinRTTFilterLen. The first ACK after the lifetime ends whose sample is
+//! above the minimum and that does not find the sender app-limited starts a
+//! probe (a sample under the minimum goes to the rule above instead): the
+//! window is held at half the estimated bandwidth-delay product, the target of
+//! BBRv2's ProbeRTT, and at least four packets. Once in-flight data has fallen
+//! to that window, the probe lasts 200 ms or one smoothed RTT, whichever is
+//! longer. The new minimum is then taken from the samples since the probe
+//! started: the highest of the lowest samples of the three values of `now`
+//! that gave the lowest ones, without the limit of a second, or the lowest
+//! sample when the probe saw fewer than three values of `now`. While the
+//! sender is app-limited the probe does not start, because the window does not
+//! limit an app-limited sender. Nor does it start while the base-loss reading
+//! of the previous probe is still open. ACKs that arrive during a probe count
+//! as app-limited for the delivery rate, so the probe's own low samples do not
+//! lower the estimate. Linux BBR does the same during ProbeRTT
+//! (`bbr_update_min_rtt` in `net/ipv4/tcp_bbr.c`).
 //!
 //! A lasting RTT rise therefore lowers throughput until the next probe, which
 //! starts 10 s after the minimum was last taken, or later while the sender is
