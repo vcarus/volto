@@ -1219,8 +1219,8 @@ fn commented_commands(comment: &str) -> Vec<String> {
 /// header comment carry the same sequence of commands. The copy in the unit
 /// exists so the file that lands on the host explains itself without a browser,
 /// and it is worth exactly as much as the two agree, the way
-/// `it_release_assets::cross_yml_runs_the_release_build_step_verbatim` holds the
-/// mirrored build step of two workflow files to the same rule.
+/// `it_release_assets::release_yml_and_cross_yml_run_the_same_release_build`
+/// holds the mirrored build step of two workflow files to the same rule.
 ///
 /// `enable` and `start` stay separate: `enable --now` would start the server on
 /// the placeholder password before the operator replaces it.

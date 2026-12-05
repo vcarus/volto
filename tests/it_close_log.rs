@@ -5,7 +5,8 @@
 //! fault, so neither may reach WARN; anything else still has to.
 //!
 //! Only a test that drives a real idle timeout and reads the real line can tell
-//! a graded close from one read off `close_reason()` (`quic::graded`, D36).
+//! a graded close from one read off `close_reason()` (`quic::close::graded`,
+//! D36).
 
 mod common;
 

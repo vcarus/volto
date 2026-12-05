@@ -4,10 +4,11 @@
 //! for the peer's `max_datagram_frame_size` (D48 §3). The policy refusal, INFO
 //! by D111, is held by `it_log_amplification`.
 //!
-//! None of that is visible to a test that only checks the response: the decision
-//! functions behind these lines (`policy::is_dns_blackhole`, `tunnel::udp::path::grade`)
-//! are unit-tested and stay green if the line they feed is renamed, demoted, or
-//! bypassed entirely. That last hop is what this binary drives.
+//! None of that is visible to a test that only checks the response: the
+//! decisions behind these lines (`policy::is_dns_blackhole`, and the session's
+//! `oversize_drops` sampler in `tunnel::udp::path`) are unit-tested and stay
+//! green if the line they feed is renamed, demoted, or bypassed entirely. That
+//! last hop is what this binary drives.
 //!
 //! The tunnel records (D127) are the other half: the `remote` that joins a
 //! tunnel's lines to its connection, and the figures on the two close lines.
