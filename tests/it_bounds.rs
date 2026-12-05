@@ -35,9 +35,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use common::rawstream::{FRAME_HEADERS, connect_headers_frame, grease_type, read_frame, status_of};
 use common::{
-    ClientStream, H3Client, TIMEOUT, TestServer, close_and_drain, connect_request, open_tcp_tunnel,
-    open_udp_session, send_and_respond, spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
+    ClientStream, H3Client, TIMEOUT, TestServer, close_and_drain, connect_quic, connect_request,
+    open_tcp_tunnel, open_udp_session, send_and_respond, spawn_echo_target, spawn_udp_echo_target,
+    udp_round_trip,
 };
 use volto::h3api::{FieldValue, Request, Status};
 use volto::varint::put_varint;
@@ -526,6 +528,92 @@ fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
     );
 
     drop(decoder);
+}
+
+// ---------------------------------------------------------------------------
+// A large frame of an unknown type, skipped
+// ---------------------------------------------------------------------------
+
+/// The payload of the grease frame the next test sends: past
+/// `MAX_BUFFERED_FRAME`, the 64 KiB the frame decoder will buffer for one
+/// frame, sixteen times over.
+const LARGE_GREASE: usize = 1024 * 1024;
+
+/// Live bytes a request stream may cost while it skips [`LARGE_GREASE`] bytes
+/// of a frame it does not know: the stream's state on both ends, and nothing of
+/// the payload.
+const HELD_WHILE_SKIPPING_CEILING: i64 = 64 * 1024;
+
+/// A grease frame larger than any frame the server buffers is skipped as it
+/// arrives, not collected, and the request behind it is served.
+///
+/// RFC 9114 §9 has an unknown frame type ignored, and the frame decoder skips
+/// its payload by its declared length without allocating for it. The client
+/// declares 1 MiB of grease on a request stream and sends all of it but the
+/// last byte, so the frame is unfinished. Whatever the server had read of it
+/// and kept would still be live; whatever it had not read would be in quinn's
+/// receive buffer, which this process counts too. So the tally is waited on to
+/// fall under the ceiling, which happens only once the server has read the
+/// payload and kept none of it. The last byte and a CONNECT then follow, and
+/// the 200 proves the frame was skipped to its end and no further.
+///
+/// Before authentication on purpose: that is where the per-frame cap and the
+/// D77 budget matter, and the grease is past both.
+///
+/// # Measured
+///
+/// On the dev host (macOS, debug build): 30 to 38 KiB once the tally settles,
+/// in five runs. A decoder that kept each skipped chunk alive held 1134486
+/// bytes and the tally never settled.
+#[test]
+fn a_large_unknown_frame_is_skipped_without_being_held() {
+    on_the_scales(async {
+        let server = TestServer::start().await;
+        let echo = spawn_echo_target().await.to_string();
+        let (_endpoint, connection) = connect_quic(&server).await;
+        let payload = vec![0x5a; LARGE_GREASE];
+
+        let ((mut send, mut recv), held) = while_holding(async {
+            let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
+            let mut header = BytesMut::new();
+            put_varint(&mut header, grease_type(5));
+            put_varint(&mut header, LARGE_GREASE as u64);
+            send.write_all(&header)
+                .await
+                .expect("send the grease header");
+            send.write_all(&payload[..LARGE_GREASE - 1])
+                .await
+                .expect("send all but the last byte of the grease");
+
+            // The client's own copy of what it sent is freed once it is
+            // acknowledged, and quinn's receive buffer once the server has
+            // read it: the tally falls when both have happened.
+            settle(|live| live < HELD_WHILE_SKIPPING_CEILING).await;
+            (send, recv)
+        })
+        .await;
+
+        assert!(
+            held < HELD_WHILE_SKIPPING_CEILING,
+            "a request stream holds {held} bytes with {} bytes of an unknown frame sent, past \
+             the {HELD_WHILE_SKIPPING_CEILING} it may cost: the payload is being kept, or was \
+             never read",
+            LARGE_GREASE - 1
+        );
+
+        let mut rest = payload[LARGE_GREASE - 1..].to_vec();
+        rest.extend_from_slice(&connect_headers_frame(&echo));
+        send.write_all(&rest)
+            .await
+            .expect("send the last byte of the grease and a CONNECT");
+        let (frame_type, response) = read_frame(&mut recv).await;
+        assert_eq!(frame_type, FRAME_HEADERS, "a response begins with HEADERS");
+        assert_eq!(
+            status_of(&response),
+            "200",
+            "the CONNECT behind the skipped frame must be served"
+        );
+    });
 }
 
 // ---------------------------------------------------------------------------
