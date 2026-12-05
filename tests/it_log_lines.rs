@@ -65,9 +65,10 @@
 #[path = "common/scripts.rs"]
 mod scripts;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use scripts::{code_lines, literal_len, read_text, repo_root, rust_files, source_root};
 
@@ -1192,11 +1193,11 @@ fn file_module_name(item: &str) -> Option<&str> {
 ///
 /// This is how D133 lays out a test module of 300 lines or more: a sibling
 /// `tests.rs`, declared with `#[cfg(test)] mod tests;`. Nothing in that file's
-/// own text says it is test code. `read` returns the text of a file under
-/// `src/`, or `None` when there is no such file. A crate root, `lib.rs` or
-/// `main.rs`, has no parent and is production code. `#[path]` is not read,
-/// because this crate does not use it.
-fn is_test_file(relative: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool {
+/// own text says it is test code. `modules` returns what [`test_module_files`]
+/// reads out of a file under `src/`, or `None` when there is no such file. A
+/// crate root, `lib.rs` or `main.rs`, has no parent and is production code.
+/// `#[path]` is not read, because this crate does not use it.
+fn is_test_file(relative: &Path, modules: &dyn Fn(&Path) -> Option<BTreeSet<String>>) -> bool {
     let stem = relative.file_stem().and_then(|stem| stem.to_str());
     let directory = relative.parent().unwrap_or(Path::new(""));
     let (name, home) = match stem {
@@ -1220,20 +1221,49 @@ fn is_test_file(relative: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool
         ]
     };
     parents.iter().any(|parent| {
-        read(parent).is_some_and(|text| {
-            test_module_files(&text).contains(name) || is_test_file(parent, read)
-        })
+        modules(parent).is_some_and(|names| names.contains(name) || is_test_file(parent, modules))
     })
 }
 
-/// Every `.rs` file under `root`, `src/`, that is not test code as a whole by
-/// [`is_test_file`].
-fn production_files(root: &Path) -> Vec<PathBuf> {
-    let read = |relative: &Path| fs::read_to_string(root.join(relative)).ok();
-    rust_files(root)
-        .into_iter()
-        .filter(|path| !is_test_file(path.trim_prefix(root), &read))
-        .collect()
+/// A production file under `src/`: its path relative to `src/`, and its code
+/// as [`production_code`] returns it.
+struct Source {
+    file: String,
+    code: String,
+}
+
+/// Every `.rs` file under `src/` that is not test code as a whole by
+/// [`is_test_file`], with its production code.
+///
+/// Each file is read and walked once per run of this binary, and every test
+/// that reads the source shares the result: the walk of a parent that
+/// [`is_test_file`] asks about is the one its own entry already made.
+fn production_sources() -> &'static [Source] {
+    static SOURCES: OnceLock<Vec<Source>> = OnceLock::new();
+    SOURCES.get_or_init(|| {
+        let root = source_root();
+        assert!(
+            root.is_dir(),
+            "there is no {} to scan: this gate cannot pass by finding nothing",
+            root.display()
+        );
+        let walked: BTreeMap<PathBuf, (String, BTreeSet<String>)> = rust_files(&root)
+            .into_iter()
+            .map(|path| {
+                let walk = split_tests(&read_text(&path));
+                (path.trim_prefix(&root).to_path_buf(), walk)
+            })
+            .collect();
+        let modules = |relative: &Path| walked.get(relative).map(|(_, names)| names.clone());
+        walked
+            .iter()
+            .filter(|(relative, _)| !is_test_file(relative, &modules))
+            .map(|(relative, (code, _))| Source {
+                file: relative.display().to_string(),
+                code: code.clone(),
+            })
+            .collect()
+    })
 }
 
 /// The line an offset into [`production_code`]'s output belongs to.
@@ -1695,27 +1725,18 @@ fn balanced_len(text: &str) -> usize {
     text.len()
 }
 
-/// Every production log statement in `src/`, in a stable order.
-fn scan() -> Vec<Statement> {
-    let root = source_root();
-    assert!(
-        root.is_dir(),
-        "there is no {} to scan: this gate cannot pass by finding nothing",
-        root.display()
-    );
-
-    let mut found = Vec::new();
-    for path in production_files(&root) {
-        let text = read_text(&path);
-        let relative = path.trim_prefix(&root);
-        found.extend(log_statements(
-            &relative.display().to_string(),
-            &production_code(&text),
-        ));
-    }
-
-    found.sort();
-    found
+/// Every production log statement in `src/`, in a stable order: read once per
+/// run of this binary and shared by the tests that read it.
+fn scan() -> &'static [Statement] {
+    static STATEMENTS: OnceLock<Vec<Statement>> = OnceLock::new();
+    STATEMENTS.get_or_init(|| {
+        let mut found: Vec<Statement> = production_sources()
+            .iter()
+            .flat_map(|source| log_statements(&source.file, &source.code))
+            .collect();
+        found.sort();
+        found
+    })
 }
 
 /// Nothing writes a production log line without somebody having said what
@@ -1769,7 +1790,7 @@ fn every_production_log_statement_carries_its_own_well_formed_log_id() {
     assert!(!found.is_empty(), "the scanner found nothing to check");
 
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for statement in &found {
+    for statement in found {
         let Some(id) = statement.id.as_deref() else {
             panic!(
                 "{} has no `log_id` field. Every production log line carries one, \
@@ -1800,7 +1821,7 @@ fn every_production_log_statement_carries_its_own_well_formed_log_id() {
 /// longer exists to be judged against it.
 #[test]
 fn the_table_names_no_statement_that_is_gone() {
-    let found: BTreeSet<String> = scan().into_iter().filter_map(|s| s.id).collect();
+    let found: BTreeSet<&str> = scan().iter().filter_map(|s| s.id.as_deref()).collect();
 
     let stale: Vec<String> = ACCOUNTED
         .iter()
@@ -1829,7 +1850,7 @@ fn every_entry_names_its_statements_file_and_message() {
     assert!(!found.is_empty(), "the scanner found nothing to check");
 
     let mut wrong = Vec::new();
-    for statement in &found {
+    for statement in found {
         let Some(entry) = ACCOUNTED
             .iter()
             .find(|entry| statement.id.as_deref() == Some(entry.id))
@@ -1886,7 +1907,7 @@ fn every_entry_names_its_statements_file_and_message() {
 /// journal writes around it.
 #[test]
 fn every_log_id_the_docs_quote_names_a_statement() {
-    let ids: BTreeSet<String> = scan().into_iter().filter_map(|s| s.id).collect();
+    let ids: BTreeSet<&str> = scan().iter().filter_map(|s| s.id.as_deref()).collect();
 
     let root = repo_root();
     let mut quoted = 0;
@@ -1895,7 +1916,7 @@ fn every_log_id_the_docs_quote_names_a_statement() {
         let text = read_text(page);
         for (_, id) in quoted_log_ids(&text) {
             quoted += 1;
-            if !ids.contains(&id) {
+            if !ids.contains(id.as_str()) {
                 let relative = page.trim_prefix(&root);
                 unknown.push(format!("{}: log_id={id}", relative.display()));
             }
@@ -2115,7 +2136,11 @@ fn a_sampled_entry_lives_beside_a_sampler() {
     );
 
     for entry in ACCOUNTED.iter().filter(|e| e.bound == Bound::Sampled) {
-        let code = production_code(&read_text(&root.join(entry.file)));
+        let code = &production_sources()
+            .iter()
+            .find(|source| source.file == entry.file)
+            .unwrap_or_else(|| panic!("src/{} is not a production file", entry.file))
+            .code;
         let records = samplers.iter().any(|name| {
             code.match_indices(&format!("{name}.record()"))
                 .any(|(at, _)| !code[..at].chars().next_back().is_some_and(is_identifier))
@@ -2136,8 +2161,7 @@ fn a_sampled_entry_lives_beside_a_sampler() {
 /// type's name, its path stripped.
 fn sampler_names() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    for path in production_files(&source_root()) {
-        let code = production_code(&read_text(&path));
+    for Source { code, .. } in production_sources() {
         for (at, _) in code.match_indices("Sampler") {
             let before = code[..at]
                 .trim_end_matches("crate::logfmt::")
@@ -2464,7 +2488,7 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
             "#[cfg(test)]\nmod tests;\n// #[cfg(test)]\nmod quoted;\n",
         ),
     ]);
-    let read = |path: &Path| tree.get(path.to_str()?).map(|text| text.to_string());
+    let read = |path: &Path| tree.get(path.to_str()?).map(|text| test_module_files(text));
     for (file, test) in [
         ("lib.rs", false),
         ("logic.rs", false),
@@ -2508,7 +2532,7 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     let read = |path: &Path| {
         compound_tree
             .get(path.to_str()?)
-            .map(|text| text.to_string())
+            .map(|text| test_module_files(text))
     };
     assert!(is_test_file(Path::new("tests.rs"), &read));
     assert!(!is_test_file(Path::new("helpers.rs"), &read));
