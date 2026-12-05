@@ -151,45 +151,6 @@ const MAX_WAIT: u16 = 256;
 /// percent of the highest one since the gain was last 1.25.
 const GUARD_PERCENT: u128 = 75;
 
-/// One step of the rule: what [`Gain::set`] was called for, which its debug
-/// line names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Change {
-    /// A lower gain went on trial.
-    LowerTried,
-    /// The lower gain on trial stays.
-    LowerKept,
-    /// The lower gain on trial lost no less, and the gain before it is back.
-    LowerRefused,
-    /// A higher gain went on trial.
-    HigherTried,
-    /// The higher gain on trial stays.
-    HigherKept,
-    /// The higher gain on trial lost as a short queue does, and the gain
-    /// before it is back.
-    HigherRefused,
-    /// The guard gave a lowered gain up for 1.25.
-    EstimateFell,
-    /// No loss window filled in time, and a lowered gain went back to 1.25.
-    TooSlow,
-}
-
-impl Change {
-    /// The `why` of the debug line.
-    fn why(self) -> &'static str {
-        match self {
-            Self::LowerTried => "lower tried",
-            Self::LowerKept => "lower kept",
-            Self::LowerRefused => "lower refused",
-            Self::HigherTried => "higher tried",
-            Self::HigherKept => "higher kept",
-            Self::HigherRefused => "higher refused",
-            Self::EstimateFell => "the estimate fell",
-            Self::TooSlow => "too slow for a loss window",
-        }
-    }
-}
-
 /// The steady gain and the rule that moves it; see the [module
 /// documentation](super).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,14 +303,19 @@ impl Gain {
             self.recent_len = 0;
             self.hold = FIRST_HOLD;
             if self.permille < CWND_GAIN_PERMILLE {
-                self.set(CWND_GAIN_PERMILLE, Change::TooSlow, 0, estimate);
+                self.set(
+                    CWND_GAIN_PERMILLE,
+                    "too slow for a loss window",
+                    0,
+                    estimate,
+                );
             }
         }
     }
 
-    /// Sets the gain and writes one debug line. Off under the shipped
-    /// `volto=info` filter.
-    fn set(&mut self, permille: u64, change: Change, loss_ppm: u64, estimate: u64) {
+    /// Sets the gain and writes one debug line, whose `why` names the step
+    /// of the rule. Off under the shipped `volto=info` filter.
+    fn set(&mut self, permille: u64, why: &'static str, loss_ppm: u64, estimate: u64) {
         tracing::debug!(
             from_permille = self.permille,
             to_permille = permille,
@@ -357,7 +323,7 @@ impl Gain {
             loss_ppm,
             estimate_bytes_per_sec = estimate,
             reference_bytes_per_sec = self.reference,
-            why = change.why(),
+            why,
             "bbr gain"
         );
         if permille != self.permille {
@@ -387,7 +353,7 @@ impl Gain {
                 self.trial = None;
                 self.hold = FIRST_HOLD;
                 self.refuse_lower();
-                self.set(CWND_GAIN_PERMILLE, Change::EstimateFell, loss_ppm, estimate);
+                self.set(CWND_GAIN_PERMILLE, "the estimate fell", loss_ppm, estimate);
                 return;
             }
             self.reference = self.reference.max(estimate);
@@ -410,7 +376,7 @@ impl Gain {
                     judged_ppm: 0,
                 });
                 let higher = (self.permille + GAIN_STEP_UP_PERMILLE).min(CWND_GAIN_PERMILLE);
-                self.set(higher, Change::HigherTried, loss_ppm, estimate);
+                self.set(higher, "higher tried", loss_ppm, estimate);
             }
         }
     }
@@ -452,7 +418,7 @@ impl Gain {
             windows: 0,
             judged_ppm: 0,
         });
-        self.set(target, Change::LowerTried, loss_ppm, estimate);
+        self.set(target, "lower tried", loss_ppm, estimate);
         true
     }
 
@@ -481,7 +447,7 @@ impl Gain {
                 || (judged == TRIAL_WINDOWS && judged_ppm > middle * TRIAL_WINDOWS_U64)
             {
                 self.refuse_lower();
-                self.set(trial.from, Change::LowerRefused, loss_ppm, estimate);
+                self.set(trial.from, "lower refused", loss_ppm, estimate);
             } else if judged < TRIAL_WINDOWS {
                 self.trial = Some(Trial {
                     windows,
@@ -491,17 +457,17 @@ impl Gain {
             } else {
                 self.backoff = FIRST_BACKOFF;
                 self.up_wait = self.hold;
-                self.set(self.permille, Change::LowerKept, loss_ppm, estimate);
+                self.set(self.permille, "lower kept", loss_ppm, estimate);
             }
         } else if loss_ppm >= middle {
             self.hold = (self.hold * 2).min(MAX_WAIT);
             self.up_wait = self.hold;
-            self.set(trial.from, Change::HigherRefused, loss_ppm, estimate);
+            self.set(trial.from, "higher refused", loss_ppm, estimate);
         } else if limited {
             self.trial = Some(trial);
         } else {
             self.up_wait = self.hold;
-            self.set(self.permille, Change::HigherKept, loss_ppm, estimate);
+            self.set(self.permille, "higher kept", loss_ppm, estimate);
         }
         if self.permille == CWND_GAIN_PERMILLE && self.trial.is_none() {
             self.hold = FIRST_HOLD;
