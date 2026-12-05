@@ -3979,6 +3979,11 @@ fn hold_input(policy: u8, records: &[Record]) -> Vec<u8> {
     input
 }
 
+// The body of `fuzz/fuzz_targets/hold.rs`, which this binary compiles as a
+// module, so the target's oracles run here on stable, on every seed below.
+#[path = "../fuzz/fuzz_targets/hold/body.rs"]
+mod hold_target;
+
 /// Runs a hold fuzz input through `volto::gate::HoldInput`, the reader the
 /// target uses, with the target's current key `key` and previous key
 /// `previous`, and returns what became of its last datagram and the flights
@@ -4021,8 +4026,11 @@ fn run_hold_input(
 /// current one, and the `previous-` seeds carry ECH under it, with and without
 /// that bit. The `sealed-` seeds carry the
 /// same flights as frames for the target to seal, which is how the fuzzer
-/// edits what the hold reads rather than ciphertext. It runs with every
-/// `cargo test`, as the gate corpus does.
+/// edits what the hold reads rather than ciphertext. The `unlike-` seeds carry
+/// flights that break one rule of the hold's `read_alike` each, which no
+/// sealed record can. Every seed also runs through the target's own body, so
+/// its oracles hold for each. It runs with every `cargo test`, as the gate
+/// corpus does.
 #[test]
 fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let crypto = nameless_crypto();
@@ -4087,7 +4095,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let mut older_replayed = sealed_two(0, &older);
     older_replayed.extend(sealed_two(1, &older));
 
-    let seeds: Vec<(&str, Vec<u8>, Screened)> = vec![
+    let mut seeds: Vec<(&str, Vec<u8>, Screened)> = vec![
         (
             "ech-in-two-packets",
             hold_input(0x01, &[record(0, 0, &two[0]), record(0, 0, &two[1])]),
@@ -4287,10 +4295,50 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             Screened::Held,
         ),
     ];
+    // Flights that break one rule of the hold's `read_alike` each, as raw
+    // records, under `require_ech` with the current key. A sealed record
+    // carries no Source Connection ID, no token and no Reserved Bits, so these
+    // are the only flights of a run that differ in them, and the fuzzer can
+    // splice their records into others.
+    let unlike = |edit: fn(&mut [Shape; 3])| {
+        let mut shapes = three_shapes();
+        edit(&mut shapes);
+        let flight = three_piece_flight(&*crypto, &ours, &shapes, LAYOUTS[0]);
+        let records: Vec<Record> = flight
+            .iter()
+            .map(|datagram| record(0, 0, datagram))
+            .collect();
+        hold_input(0x01, &records)
+    };
+    seeds.extend([
+        (
+            "unlike-another-source-connection-id",
+            unlike(|shapes| shapes[2].scid = vec![0xdd; 8]),
+            Screened::Dropped,
+        ),
+        (
+            "unlike-another-token",
+            unlike(|shapes| shapes[2].token = b"another token".to_vec()),
+            Screened::Dropped,
+        ),
+        (
+            "unlike-reserved-bits",
+            unlike(|shapes| shapes[2].reserved = 0x08),
+            Screened::Dropped,
+        ),
+        (
+            "unlike-a-repeated-packet-number",
+            unlike(|shapes| shapes[2].number = shapes[1].number),
+            Screened::Dropped,
+        ),
+    ]);
 
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/hold");
     std::fs::create_dir_all(&directory).expect("a corpus directory to write seeds into");
     for (name, input, outcome) in seeds {
+        // The target's own body first, so that an oracle it holds is what
+        // fails for a seed the hold mishandles.
+        hold_target::run(&input);
         assert_eq!(
             run_hold_input(&key, &previous, &input).0,
             outcome,
@@ -4337,6 +4385,7 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     records.extend([ping(1), ping(1)]);
     records.extend((0..=b_fits).map(|_| ping(2)));
     let input = hold_input(0x20, &records);
+    hold_target::run(&input);
     let source = |index: u16| SocketAddr::from(([127, 0, 0, 1], 40_000 + index));
     assert_eq!(
         run_hold_input(&key, &previous, &input),
