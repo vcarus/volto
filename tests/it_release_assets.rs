@@ -632,9 +632,11 @@ fn job_code(name: &str, job: &str) -> Vec<String> {
 ///
 /// A `pull_request` run reports the pull request's head commit as its SHA, so
 /// a query by commit alone also finds it. That run tested the merge with the
-/// base rather than the commit, and it ran without the scrub secret. The query
-/// asks GitHub for push runs on `main`, and the `jq` filter that counts green
-/// runs checks the same two fields again, so neither half alone decides.
+/// base rather than the commit, and its scrub gate does not fail when the
+/// secret is missing, as it is on a pull request from a fork or from
+/// Dependabot. The query asks GitHub for push runs on `main`, and the `jq`
+/// filter that counts green runs checks the same two fields again, so neither
+/// half alone decides.
 #[test]
 fn the_release_gate_counts_only_a_push_run_on_main() {
     let code = job_code("release.yml", "ci-passed");

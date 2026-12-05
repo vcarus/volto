@@ -86,8 +86,9 @@ jobs:
           cp -R target/book/. site/
           test -f site/index.html
 
-      # The same invocation the CI gate runs, so what gets published is exactly
-      # what passed.
+      # The public build of the crate's documentation, which is what gets
+      # published. ci.yml's `clippy` job builds the other half, with
+      # `--document-private-items`; the comment there says why the two differ.
       - run: cargo doc --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

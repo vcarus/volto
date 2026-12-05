@@ -340,7 +340,7 @@ libc = "0.2"
 # Property tests over the parsers that read untrusted bytes, and the CI-side
 # half of a two-part arrangement: `cargo fuzz` needs a nightly toolchain, and
 # the dev host has stable Rust only, so coverage-guided fuzzing lives in the
-# `fuzz/` crate and runs on demand in a Linux container (see fuzz/README.md)
+# `fuzz/` crate, which fuzz.yml runs daily and the dev host in a container,
 # while these run everywhere on stable. `tests/it_props.rs` covers the datagram
 # and capsule decoders and the CONNECT-UDP path template; the rest are unit
 # tests next to the code, in `src/h3/frame/tests.rs` (the frame decoder),

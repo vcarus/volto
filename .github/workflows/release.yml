@@ -22,7 +22,9 @@ jobs:
     # Only a run triggered by a push to `main` counts. A pull-request run
     # reports the pull request's head commit as its SHA, so the same commit can
     # carry one, but that run tested the merge with the base rather than this
-    # commit, and it ran without the scrub secret (ci.yml, the `test` job).
+    # commit, and its scrub gate does not fail when the secret is missing, as
+    # it is on a pull request from a fork or from Dependabot (ci.yml, the
+    # `test` job).
     # GitHub starts one push run per push, for the push's head commit, so the
     # tagged commit must be the head of a push to `main`: a commit that
     # arrived as a middle commit of a longer push has no run of its own, and
@@ -36,8 +38,9 @@ jobs:
     # this one.
     name: require CI on the tagged commit
     runs-on: ubuntu-latest
-    # Every job here carries the same limit as ci.yml's: about five times the
-    # slowest job, so a hang ends in minutes rather than after six hours.
+    # Every job here carries the limit most of ci.yml's jobs carry, well above
+    # what any of these jobs takes, so a hang ends in minutes rather than after
+    # six hours.
     timeout-minutes: 15
     permissions:
       contents: read

@@ -33,9 +33,10 @@ env:
   # why they all pass `--locked`.
   CARGO_INCREMENTAL: 0
 
-# Every job carries `timeout-minutes: 15`. The slowest job takes about three
-# minutes, and without a limit a hung test holds its runner for GitHub's
-# default of six hours while a release waits on the result.
+# Every job carries `timeout-minutes: 15`, except `interop`, which says why
+# it carries 20. The longest job, `test`, takes about four minutes, and
+# without a limit a hung test holds its runner for GitHub's default of six
+# hours while a release waits on the result.
 
 jobs:
   fmt:
@@ -93,10 +94,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # `--all-features` is what keeps the `operator-runs` targets honest.
       # `it_bench` and `it_resolver_pool` are gated out of `cargo test`
-      # (see Cargo.toml), so nothing else in CI compiles them at all and a
-      # rename in `src/` or `tests/common/` would break them silently, to be
-      # discovered by whoever next runs a benchmark. This is the only job that
-      # sees them.
+      # (see Cargo.toml), so without the flag a rename in `src/` or
+      # `tests/common/` would break them silently, to be discovered by
+      # whoever next runs a benchmark. This job and `msrv`, which checks every
+      # target with the same flag, are the only ones that compile them.
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       # rustdoc's own lints are warnings by default, so they would accumulate
       # unseen. The two builds split the work. docs.yml builds the public docs
@@ -269,10 +270,11 @@ jobs:
         env:
           # The scrub gate (tests/it_scrub.rs) looks for private literals that
           # cannot be written down in a public repository, so the list comes
-          # from a repository secret. Absent -- on a fork or a pull request,
-          # say -- the variable is empty and only the CJK half of the gate runs;
-          # on a push to this repository the test fails instead, so a missing or
-          # renamed secret cannot quietly disarm it.
+          # from a repository secret. A pull request from a branch of this
+          # repository receives it. A pull request from a fork or from
+          # Dependabot does not: there the variable is empty and only the CJK
+          # half of the gate runs. On a push to this repository the test fails
+          # instead, so a missing or renamed secret cannot quietly disarm it.
           VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
 
   interop:

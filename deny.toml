@@ -71,6 +71,8 @@ yanked = "warn"
 ignore = []
 
 [bans]
-# No bans. Two versions of one crate are reported as a warning, not an error:
-# the graph has a few and each comes from an upstream that has not moved yet.
+# Not run by CI: the `deny` job does not name the `bans` check. For a bare
+# local `cargo deny check`: no bans, and two versions of one crate are a
+# warning, not an error, since the graph has a few and each comes from an
+# upstream that has not moved yet.
 multiple-versions = "warn"

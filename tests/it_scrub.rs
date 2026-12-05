@@ -33,7 +33,7 @@
 //! test: a missing or empty word list, a `git` that fails, a listing shorter
 //! than [`TRACKED_FLOOR`], or a listed file that cannot be read. A push to the
 //! canonical repository fails the same way, since the secret must be there.
-//! Anywhere else (a fork, a pull request, a fresh clone) the word list does not
+//! Anywhere else (a fork, a fork's or Dependabot's pull request) the word list does not
 //! exist, so the literal check is skipped and the CJK check still runs.
 
 #[path = "common/scripts.rs"]

@@ -25,7 +25,9 @@ name: Fuzz
 on:
   schedule:
     # 19:17 UTC, a quiet minute. GitHub delays scheduled runs that start on
-    # the hour.
+    # the hour. Even so a run can start hours after this time or not at all
+    # on a given day: eight runs up to 2026-12-04 started between 00:34 and
+    # 20:10 UTC, and none started on 2026-12-04.
     - cron: "17 19 * * *"
   # A change to a target or to this file runs every target for one minute in
   # the `fuzz` job, so a target that no longer starts, or a step here that no
