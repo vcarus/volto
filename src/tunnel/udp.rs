@@ -185,14 +185,8 @@ async fn establish(
     // The start of what the established line reports as `setup_ms`.
     let started = tokio::time::Instant::now();
 
-    if let Err(reason) = validate(req) {
-        debug!(stream_id, reason, "malformed connect-udp request");
-        tunnel::refuse(stream, Status::BAD_REQUEST).await;
-        return None;
-    }
-
     let path = req.path.as_deref().unwrap_or_default();
-    let (host, port) = match parse_target(path, req.query.as_deref()) {
+    let (host, port) = match validate(req).and_then(|()| parse_target(path, req.query.as_deref())) {
         Ok(target) => target,
         Err(reason) => {
             debug!(stream_id, path, reason, "malformed connect-udp request");
