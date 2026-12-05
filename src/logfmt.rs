@@ -227,12 +227,6 @@ impl Sampler {
 }
 
 /// Formats an optional log field: the value itself, or [`ABSENT`].
-///
-/// ```
-/// # use volto::logfmt::or_dash;
-/// assert_eq!(or_dash(Some("h3")).to_string(), "h3");
-/// assert_eq!(or_dash(None::<&str>).to_string(), "-");
-/// ```
 pub fn or_dash<T: fmt::Display>(value: Option<T>) -> impl fmt::Display {
     /// Carries the option to the point tracing actually formats the field, so
     /// nothing is allocated for a field that a filter discards.
@@ -277,13 +271,6 @@ const MAX_ADDRESSES: usize = 8;
 /// are `SocketAddr`s this server parsed, not bytes a peer chose, which is the
 /// third rule above. Written as a lazy adapter so a filtered-out line pays for
 /// none of it.
-///
-/// ```
-/// # use volto::logfmt::addresses;
-/// # use std::net::SocketAddr;
-/// let one: Vec<SocketAddr> = vec!["127.0.0.1:443".parse().unwrap()];
-/// assert_eq!(addresses(&one).to_string(), "[127.0.0.1:443]");
-/// ```
 pub fn addresses(list: &[std::net::SocketAddr]) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| {
         f.write_str("[")?;
@@ -353,6 +340,21 @@ mod tests {
 
         let address: SocketAddr = "127.0.0.1:443".parse().expect("address");
         assert_eq!(or_dash(Some(address)).to_string(), "127.0.0.1:443");
+    }
+
+    /// A value prints as itself and an absent one as a dash, the dash spelled
+    /// out here rather than read from [`ABSENT`].
+    #[test]
+    fn or_dash_prints_the_value_or_a_dash() {
+        assert_eq!(or_dash(Some("h3")).to_string(), "h3");
+        assert_eq!(or_dash(None::<&str>).to_string(), "-");
+    }
+
+    /// One address prints in brackets, with no count after it.
+    #[test]
+    fn one_address_prints_in_brackets() {
+        let one: Vec<SocketAddr> = vec!["127.0.0.1:443".parse().expect("address")];
+        assert_eq!(addresses(&one).to_string(), "[127.0.0.1:443]");
     }
 
     /// An absent value prints as the placeholder, so the field keeps its shape.
