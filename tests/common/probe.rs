@@ -124,6 +124,52 @@ pub async fn udp_answers_on(
     heard
 }
 
+/// Sends each of `datagrams` once, in order, from a fresh socket and returns
+/// the first datagram that comes back, or `None` if nothing arrives within
+/// `patience`.
+///
+/// For a test that needs "answered at all": it returns as soon as one datagram
+/// lands, where [`udp_answers`] spends the whole wait collecting. The socket's
+/// port stays taken afterwards ([`PROBE_PORT_HELD`]).
+pub async fn udp_first_answer(
+    addr: SocketAddr,
+    datagrams: &[Vec<u8>],
+    patience: Duration,
+) -> Option<Vec<u8>> {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a probing socket");
+    let answer = udp_first_answer_on(&socket, addr, datagrams, patience).await;
+    hold_port(socket);
+    answer
+}
+
+/// [`udp_first_answer`] from `socket`, so that a test can send from an
+/// address the server already knows.
+pub async fn udp_first_answer_on(
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    datagrams: &[Vec<u8>],
+    patience: Duration,
+) -> Option<Vec<u8>> {
+    for datagram in datagrams {
+        socket
+            .send_to(datagram, addr)
+            .await
+            .expect("send the probe");
+    }
+
+    let mut buffer = vec![0u8; usize::from(u16::MAX)];
+    match tokio::time::timeout(patience, socket.recv(&mut buffer)).await {
+        Ok(Ok(read)) => {
+            buffer.truncate(read);
+            Some(buffer)
+        }
+        Ok(Err(error)) => panic!("the probing socket failed: {error}"),
+        Err(_elapsed) => None,
+    }
+}
+
 /// Which way a datagram is crossing a [`udp_relay`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Leg {

@@ -49,7 +49,7 @@ use bytes::BytesMut;
 use common::{
     ALLOW_PRIVATE, CLIENT_IDLE, GATE_LOCALHOST, Leg, Offer, Relayed, SharedBuffer, TIMEOUT,
     TempDir, TestServer, bulk_alpn, endpoint_from, impatient_rustls, nameless_crypto, roots_of,
-    rustls_client, udp_answer, udp_answers, udp_relay,
+    rustls_client, udp_answer, udp_answers, udp_first_answer, udp_relay,
 };
 use rustls::crypto::SupportedKxGroup;
 use rustls::crypto::aws_lc_rs::kx_group;
@@ -3431,8 +3431,12 @@ async fn an_ech_flight_is_answered_and_its_copy_from_elsewhere_draws_nothing() {
     let flight = hold_flight(&*crypto, &CLIENT_CID, &[], &hello, 2);
     let rewrapped = hold_flight(&*crypto, &[0x5c; 8], &[], &hello, 2);
 
-    let heard = udp_answers(server.addr, &flight, PATIENCE).await;
-    assert!(!heard.is_empty(), "a flight whose ECH opens is answered");
+    assert!(
+        udp_first_answer(server.addr, &flight, PATIENCE)
+            .await
+            .is_some(),
+        "a flight whose ECH opens is answered"
+    );
 
     let copy = udp_answers(server.addr, &rewrapped, PATIENCE).await;
     assert!(
@@ -3462,9 +3466,9 @@ async fn every_flight_the_rule_table_drops_draws_nothing_either_way() {
     for require_ech in [false, true] {
         let (server, _keys) = ech_server(&key, require_ech, &["localhost"]).await;
         assert!(
-            !udp_answers(server.addr, &flight(&ours), PATIENCE)
+            udp_first_answer(server.addr, &flight(&ours), PATIENCE)
                 .await
-                .is_empty(),
+                .is_some(),
             "require_ech = {require_ech}: the control flight is answered"
         );
         let mut shapes = vec![
@@ -3512,14 +3516,14 @@ async fn without_require_ech_a_flight_without_ech_is_judged_by_its_name() {
     let key = ech_key(7);
     let (server, _keys) = ech_server(&key, false, &["localhost"]).await;
     let hello = rustls_hello(&Offer::Plain, &surge_groups(), "localhost");
-    let heard = udp_answers(
+    let heard = udp_first_answer(
         server.addr,
         &hold_flight(&*crypto, &CLIENT_CID, &[], &hello, 2),
         PATIENCE,
     )
     .await;
     assert!(
-        !heard.is_empty(),
+        heard.is_some(),
         "a plain flight naming a listed host is answered"
     );
 }
@@ -3552,13 +3556,13 @@ async fn a_flight_that_never_completes_draws_nothing() {
 
     let (server, _keys) = ech_server(&key, false, &[]).await;
     assert!(
-        !udp_answers(
+        udp_first_answer(
             server.addr,
             &hold_flight(&*crypto, &[0x77; 8], &[], &hello, 2),
             PATIENCE
         )
         .await
-        .is_empty(),
+        .is_some(),
         "the same server answers the whole flight"
     );
     let mut shapes = residue();
@@ -3694,16 +3698,18 @@ async fn require_ech_admits_a_client_with_the_list_and_nothing_else() {
     handshake_with(&server, &Offer::Ech(key.config_list()), &groups)
         .await
         .expect("a client with the list connects");
-    for (what, offer) in [
-        ("a client with no list", Offer::Plain),
-        (
-            "a client with another key's list",
-            Offer::Ech(ech_key(9).config_list()),
+    // Each costs the client's whole idle timeout, so they wait together.
+    let another = Offer::Ech(ech_key(9).config_list());
+    tokio::join!(
+        hears_nothing(&server, &Offer::Plain, &groups, "a client with no list"),
+        hears_nothing(
+            &server,
+            &another,
+            &groups,
+            "a client with another key's list"
         ),
-        ("a client with GREASE", Offer::Grease),
-    ] {
-        hears_nothing(&server, &offer, &groups, what).await;
-    }
+        hears_nothing(&server, &Offer::Grease, &groups, "a client with GREASE"),
+    );
 
     let (open, _keys) = ech_server(&key, false, &["localhost"]).await;
     handshake_with(&open, &Offer::Plain, &groups)
@@ -4262,8 +4268,21 @@ async fn the_port_of_a_finished_probe_is_not_free_for_the_next_one() {
         .await
         .expect("udp_answer sends its probe")
         .expect("the probe");
+    assert!(
+        udp_first_answer(addr, &[vec![3u8; 8]], brief)
+            .await
+            .is_none()
+    );
+    let (_, first) = tokio::time::timeout(TIMEOUT, target.recv_from(&mut probe))
+        .await
+        .expect("udp_first_answer sends its probe")
+        .expect("the probe");
 
-    for (helper, from) in [("udp_answers", many), ("udp_answer", one)] {
+    for (helper, from) in [
+        ("udp_answers", many),
+        ("udp_answer", one),
+        ("udp_first_answer", first),
+    ] {
         let again = tokio::net::UdpSocket::bind(from).await;
         assert_eq!(
             again.as_ref().err().map(std::io::Error::kind),

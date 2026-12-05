@@ -35,7 +35,8 @@ use common::{
     TestServer, bulk_alpn, client_endpoint, client_endpoint_with_transport, echoes,
     finish_connect_as, impatient_rustls, impatient_transport, is_version_negotiation,
     open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_udp_echo_target, udp_answer,
-    udp_answers, udp_answers_on, udp_relay, udp_round_trip, version_probe,
+    udp_answers, udp_answers_on, udp_first_answer, udp_first_answer_on, udp_relay, udp_round_trip,
+    version_probe,
 };
 use rustls::pki_types::CertificateDer;
 use volto::quicapi;
@@ -275,9 +276,9 @@ async fn recording_relay(server: SocketAddr) -> (Relay, Arc<Mutex<Vec<Vec<u8>>>>
     (relay, recorded)
 }
 
-/// The answers to a short-header packet of a connection that the server at
-/// `server` has forgotten, sent again from the address the connection used
-/// and from another.
+/// A short-header packet of a connection that the server at `server` has
+/// forgotten, and the socket of the relay the connection used, from which the
+/// packet can be sent again at the address the server knew.
 ///
 /// A client connects to `server` through a relay that records its
 /// short-header packets, waits for the server's first uni stream (whose 1-RTT
@@ -286,11 +287,11 @@ async fn recording_relay(server: SocketAddr) -> (Relay, Arc<Mutex<Vec<Vec<u8>>>>
 /// server's endpoint holds; it must count this one before the close, and the
 /// replay goes out once it reads zero, which is when quinn has drained the
 /// connection and removed its connection IDs from the endpoint's index.
-async fn replay_of_a_forgotten_connection(
+async fn a_forgotten_connection(
     server: SocketAddr,
     ca: &CertificateDer<'static>,
     open_connections: impl Fn() -> usize,
-) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+) -> (Arc<tokio::net::UdpSocket>, Vec<u8>) {
     let (mut relay, recorded) = recording_relay(server).await;
 
     let endpoint = client_endpoint(ca, &["h3"]);
@@ -330,14 +331,11 @@ async fn replay_of_a_forgotten_connection(
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // Stopped, so that what comes back to the relay's socket is read here.
+    // Stopped, so that what comes back to the relay's socket is read by the
+    // caller.
     relay.task.abort();
     let _ = (&mut relay.task).await;
-
-    let replay = std::slice::from_ref(&packet);
-    let same = udp_answers_on(&relay.socket, server, replay, CLIENT_IDLE).await;
-    let other = udp_answers(server, replay, CLIENT_IDLE).await;
-    (same, other)
+    (relay.socket, packet)
 }
 
 /// A short-header packet of a connection the server has forgotten draws
@@ -356,10 +354,12 @@ async fn replay_of_a_forgotten_connection(
 async fn a_packet_of_a_forgotten_connection_draws_no_stateless_reset() {
     let server = TestServer::start_with(GATE_OFF).await;
 
-    let (same, other) =
-        replay_of_a_forgotten_connection(server.addr, &server.ca, || server.open_connections())
-            .await;
+    let (socket, packet) =
+        a_forgotten_connection(server.addr, &server.ca, || server.open_connections()).await;
 
+    let replay = std::slice::from_ref(&packet);
+    let same = udp_answers_on(&socket, server.addr, replay, CLIENT_IDLE).await;
+    let other = udp_answers(server.addr, replay, CLIENT_IDLE).await;
     assert!(
         same.is_empty() && other.is_empty(),
         "replayed, it drew {} datagrams at the connection's own address and {} at another",
@@ -392,16 +392,24 @@ async fn a_packet_of_a_forgotten_connection_draws_a_stateless_reset_from_quinns_
         connection.closed().await;
     });
 
-    let (same, other) =
-        replay_of_a_forgotten_connection(addr, &ca, || endpoint.open_connections()).await;
+    let (socket, packet) = a_forgotten_connection(addr, &ca, || endpoint.open_connections()).await;
     serving.await.expect("the serving task");
 
-    for (answers, at) in [(&same, "its own address"), (&other, "another address")] {
+    // The first answer is enough: a reset comes at once, and the test above
+    // is the one that spends the whole wait.
+    let replay = std::slice::from_ref(&packet);
+    let same = udp_first_answer_on(&socket, addr, replay, CLIENT_IDLE).await;
+    // quinn-proto's endpoint sends no Stateless Reset within
+    // `min_reset_interval` (20 ms by default) of the last one, so the second
+    // probe waits five times that after the first was answered.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let other = udp_first_answer(addr, replay, CLIENT_IDLE).await;
+    for (answer, at) in [(&same, "its own address"), (&other, "another address")] {
         assert!(
-            answers
-                .first()
+            answer
+                .as_ref()
                 .is_some_and(|reset| reset.first().is_some_and(|first| first & 0x80 == 0)),
-            "replayed at {at}, it drew {answers:?} and not a Stateless Reset"
+            "replayed at {at}, it drew {answer:?} and not a Stateless Reset"
         );
     }
 }
