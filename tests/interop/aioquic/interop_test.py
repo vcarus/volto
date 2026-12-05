@@ -635,6 +635,26 @@ async def test_a_quarter_stream_id_past_2_60_closes_the_connection():
         transport.close()
 
 
+async def test_a_truncated_context_id_is_dropped():
+    """A datagram whose Quarter Stream ID names a session and which ends
+    before its Context ID is dropped, and the session carries on. RFC 9297
+    §2.1 states its connection errors about the Quarter Stream ID field
+    alone, so this is not one of them."""
+    transport, host, port = await start_tagged_udp_echo(0xD4)
+    try:
+        async with proxy_connection() as client:
+            stream_id = await client.connect_udp(host, port)
+
+            client._quic.send_datagram_frame(encode_uint_var(stream_id // 4))
+            client.transmit()
+
+            await udp_round_trip(client, stream_id, 0xD4, b"after-the-truncated-one")
+            later = await client.datagrams_after(stream_id)
+            assert not later, f"the truncated datagram was answered: {later!r}"
+    finally:
+        transport.close()
+
+
 async def test_datagram_before_its_request_is_delivered():
     """RFC 9297 §2.1 lets the receiver hold a datagram whose request stream
     does not exist yet, and volto does: a datagram sent before the request's
@@ -994,6 +1014,7 @@ TESTS = [
     test_udp_sessions_past_quarter_stream_id_64_do_not_cross_talk,
     test_unknown_context_id_is_dropped_silently,
     test_a_quarter_stream_id_past_2_60_closes_the_connection,
+    test_a_truncated_context_id_is_dropped,
     test_datagram_before_its_request_is_delivered,
     test_missing_credentials_are_challenged,
     test_denied_target_is_refused_with_proxy_status,
