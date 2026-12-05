@@ -664,14 +664,14 @@ impl Drop for Established {
     ///
     /// H3_NO_ERROR is RFC 9114 §8.1's code for when "the connection or stream
     /// needs to be closed, but there is no error to signal". The reason phrase
-    /// names the end that closed. `quic/mod.rs` depends on this happening: it
+    /// names the end that closed. `quic/close.rs` depends on this happening: it
     /// is why `quinn::Connection::close_reason()` cannot be used to grade a
     /// connection's closing log line, and why the error *value* returned by
     /// `conn::handle` is graded instead.
     ///
     /// It also lets go of the datagrams held for sessions that never claimed
     /// them, and counts them, here rather than when the last handle goes:
-    /// `quic/mod.rs` writes the closing line, with the drop count, right after
+    /// `quic/close.rs` writes the closing line, with the drop count, right after
     /// this, while aborted request tasks may still hold a handle.
     fn drop(&mut self) {
         let reason: &[u8] = match self.handle.shared.role {

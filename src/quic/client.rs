@@ -158,7 +158,10 @@ enum Carrier {
 
 impl ClientEndpoint {
     /// Has the endpoint's packets go to `target` from now on. The link calls
-    /// it before each connect to a server named by a host name.
+    /// it before each connection attempt: with the address Surge gives for a
+    /// server named by a host name, and with the same address every time for
+    /// a server given as one, which moves nothing except after a fallback
+    /// that could not open its socket (`nw`).
     ///
     /// A plain socket is replaced when `target` has another family or
     /// interface, and a Network.framework flow when it has another address or
