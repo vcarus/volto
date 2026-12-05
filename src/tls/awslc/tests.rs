@@ -40,6 +40,16 @@ use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
 use crate::varint::peek_varint;
 
+/// The bytes a hex string spells, whitespace ignored, for the RFC test
+/// vectors the tests here and in `keys` and `client` copy.
+pub(super) fn hex(s: &str) -> Vec<u8> {
+    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
 /// A certificate for `localhost` and its key, as DER.
 struct Identity {
     cert: Vec<u8>,

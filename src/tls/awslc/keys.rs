@@ -469,15 +469,8 @@ impl HeaderKey for AeadHeaderKey {
 mod tests {
     //! Values from RFC 9001 Appendix A, copied from `dev_docs/rfc/rfc9001.txt`.
 
+    use super::super::tests::hex;
     use super::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-            .collect()
-    }
 
     const CID: &str = "8394c8f03e515708";
 

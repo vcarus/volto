@@ -12,6 +12,7 @@ use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use zeroize::Zeroizing;
 
+use super::super::tests::hex;
 use super::super::{Builder, EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
 use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
@@ -317,14 +318,6 @@ async fn the_client_completes_after_a_retry() {
     let connection = ends.client.as_ref().expect("the client completes");
     let server = ends.server.as_ref().expect("the server completes");
     round_trip(connection, server, b"after", b"retry").await;
-}
-
-fn hex(s: &str) -> Vec<u8> {
-    let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
-        .collect()
 }
 
 /// RFC 9001 Appendix A.4, the Retry packet, whose last 16 bytes are the tag,
