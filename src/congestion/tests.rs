@@ -2,6 +2,8 @@ use std::sync::Mutex;
 
 use super::gain::SETTLE_INTERVALS;
 use super::gain::{lowered, settled};
+use super::min_rtt::MIN_RTT_LIFETIME;
+use super::probes::CONFIRM_INTERVALS;
 use super::rate::SAMPLES;
 use super::test_support::{SRTT, build, ms};
 use super::*;

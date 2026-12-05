@@ -1,5 +1,5 @@
 //! The confirmation of a lower minimum RTT, and the probe that measures it
-//! again. [`Bbr`](super::Bbr) applies the rules below.
+//! again. [`Bbr`] applies the rules below.
 //!
 //! The minimum RTT expires. quinn's `RttEstimator::min` never does within a
 //! path, so with it a lasting RTT rise would leave the window below the new
@@ -60,6 +60,19 @@
 
 use std::time::{Duration, Instant};
 
+use super::Bbr;
+
+/// How long a sample under the minimum waits for the others that confirm it.
+const LOW_SAMPLE_LIFETIME: Duration = Duration::from_secs(1);
+
+/// How long a minimum RTT holds without a sample equal to it or a confirmed
+/// lower one before a probe measures it again: BBR's MinRTTFilterLen.
+pub(super) const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
+
+/// The shortest time a probe holds its window once in-flight data has fallen
+/// to it: BBR's ProbeRTTDuration.
+const PROBE_TIME: Duration = Duration::from_millis(200);
+
 /// How many ACK batches with different arrival times have to give an RTT sample
 /// under the minimum before the minimum comes down, to the highest of their
 /// lowest samples.
@@ -112,4 +125,81 @@ pub(super) struct Probe {
     /// When the probe ends; `None` until in-flight data has fallen to the
     /// probe window.
     pub(super) ends: Option<Instant>,
+}
+
+impl Bbr {
+    /// The rules above for the RTT sample `rtt` of a packet acknowledged at
+    /// `now`, once [`Bbr::record_ack`] has counted it.
+    pub(super) fn on_rtt_sample(&mut self, now: Instant, rtt: Duration, app_limited: bool) {
+        if let Some(probe) = &mut self.probe {
+            probe.min = probe.min.min(rtt);
+            self.low.add(now, rtt, None);
+            return;
+        }
+        match self.min_rtt {
+            Some((min, at)) if rtt > min => {
+                let expired =
+                    self.probe_due || now.saturating_duration_since(at) > MIN_RTT_LIFETIME;
+                if !app_limited && expired && !self.base.open() {
+                    self.probe_due = false;
+                    // The round trip before the probe, by send time.
+                    self.base.enter(now, min);
+                    // This ACK is already in the open sample interval, and it
+                    // did not count as a probe's. The record counts that
+                    // interval with the cap and the window that held the
+                    // sender through it, not the probe's.
+                    self.before_probe = Some((self.cap, self.window));
+                    self.probe = Some(Probe {
+                        min: rtt,
+                        ends: None,
+                    });
+                    self.low = LowSamples::default();
+                    self.low.add(now, rtt, None);
+                    self.refresh();
+                }
+            }
+            // An equal sample only restarts the lifetime.
+            Some((min, _)) if rtt == min => self.min_rtt = Some((rtt, now)),
+            // A lower sample waits for two more arrival times that confirm it.
+            Some(_) => {
+                self.low.add(now, rtt, Some(LOW_SAMPLE_LIFETIME));
+                if let Some(confirmed) = self.low.confirmed() {
+                    self.min_rtt = Some((confirmed, now));
+                    self.low = LowSamples::default();
+                    self.refresh();
+                }
+            }
+            None => {
+                self.min_rtt = Some((rtt, now));
+                self.refresh();
+            }
+        }
+    }
+
+    /// Starts the probe's clock once in-flight data has fallen to the probe
+    /// window, and ends the probe when that time is up. Returns whether the
+    /// probe ended.
+    pub(super) fn update_probe(&mut self, now: Instant, in_flight: u64) -> bool {
+        let cap = self.cap;
+        let Some(probe) = &mut self.probe else {
+            return false;
+        };
+        match probe.ends {
+            None if cap.is_none_or(|cap| in_flight <= cap) => {
+                probe.ends = Some(now + PROBE_TIME.max(self.srtt));
+                self.base.begin(now);
+            }
+            Some(ends) if now >= ends => {
+                self.base.end(now);
+                // A probe too short for the confirmations takes its lowest sample.
+                let min = self.low.confirmed().unwrap_or(probe.min);
+                self.min_rtt = Some((min, now));
+                self.low = LowSamples::default();
+                self.probe = None;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
 }

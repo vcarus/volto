@@ -87,43 +87,6 @@
 //! limit. A probe whose rate stays above a limit while the allowance that fed
 //! the arrivals before it runs out inside it could pass; `line_sim` did not
 //! reproduce that case.
-//!
-//! # The probes a reading needs
-//!
-//! [`Bbr`](super::Bbr) brings probes forward for the readings. The first
-//! regular probe would come when the minimum RTT expires, 10 s after it was
-//! last taken. So when a startup ends having lost [`EARLY_PROBE_PPM`] or more
-//! of its bytes, and no reading is kept, the minimum RTT's lifetime is treated
-//! as over, and the probe starts at the next ACK whose sample is above the
-//! minimum RTT, that does not find the sender app-limited and that comes while
-//! no reading is open. Nothing else about the probe changes. After a startup
-//! that lost that much, the path either drops a share of everything or the
-//! startup overshot a limit, and only a reading below the path's rate tells the
-//! two apart. Under that share the factor is under 1.07, and waiting costs
-//! little.
-//!
-//! While no reading is kept after such a startup, a probe whose reading closes
-//! short makes the next one due at once, provided it counted at least a
-//! quarter of [`READING_PACKETS`] and the bytes carried so far, its own
-//! included, lost [`EARLY_PROBE_PPM`] or more. Four such probes complete a
-//! reading, so the early probes are at most four. Under a quarter four probes
-//! cannot complete a reading, and a short probe that lost less has shown that
-//! the startup's loss was its own; either ends the repeat, and the bytes stay
-//! carried for the regular probes. An unverified or a cleared reading ends it
-//! too, because arrivals that did not fall mean that the startup's loss was a
-//! limit's. On a path with a clean limit the rule therefore costs one probe
-//! about a second into the connection: half the window for 200 ms or one
-//! smoothed RTT.
-//!
-//! The first reading can be an episode's or an outage's. So a reading that
-//! brings the base loss from zero to [`EARLY_PROBE_PPM`] or more acts at once
-//! and is confirmed: a further probe is due ten sample intervals later, the
-//! estimate's window, and its reading enters the lowest of four like any
-//! other, or clears the base loss. This happens each time a reading takes the
-//! base loss up from zero, so again after a clearing. A reading taken in an
-//! outage or an episode then acts until that probe has closed, about thirteen
-//! round trips, not until the next regular probe 10 s or more later. It costs
-//! one probe and the lower of two readings.
 
 use std::time::{Duration, Instant};
 

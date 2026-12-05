@@ -22,8 +22,9 @@ use std::time::{Duration, Instant};
 use crate::quicapi::congestion::Controller;
 
 use super::base_loss::{Closed, READINGS};
+use super::min_rtt::MIN_RTT_LIFETIME;
 use super::test_support::build;
-use super::{Bbr, INITIAL_WINDOW, LOSS_TIME_THRESHOLD, MIN_RTT_LIFETIME, Record};
+use super::{Bbr, INITIAL_WINDOW, LOSS_TIME_THRESHOLD, Record};
 
 /// quinn's `TIMER_GRANULARITY` in quinn-proto `src/lib.rs`: the shortest loss
 /// delay.

@@ -66,6 +66,7 @@ mod gain;
 #[cfg(test)]
 mod line_sim;
 mod min_rtt;
+mod probes;
 mod rate;
 mod record;
 mod recovery;
@@ -73,7 +74,9 @@ mod startup;
 #[cfg(test)]
 mod test_support;
 
-use base_loss::{BaseLoss, Closed, READING_PACKETS};
+#[cfg(test)]
+use base_loss::Closed;
+use base_loss::{BaseLoss, READING_PACKETS};
 use gain::{Gain, WINDOW_PACKETS};
 use min_rtt::{LowSamples, Probe};
 use rate::{DeliveryRate, Sample};
@@ -97,22 +100,6 @@ const PROBE_GAIN_PERMILLE: u128 = 500;
 /// The window until the estimate stops growing, in per mille: BBR's Startup
 /// gain, 2/ln 2, to three decimals.
 const STARTUP_GAIN_PERMILLE: u128 = 2_885;
-
-/// How long a sample under the minimum waits for the others that confirm it.
-const LOW_SAMPLE_LIFETIME: Duration = Duration::from_secs(1);
-
-/// How long a minimum RTT holds without a sample equal to it or a confirmed
-/// lower one before a probe measures it again: BBR's MinRTTFilterLen.
-const MIN_RTT_LIFETIME: Duration = Duration::from_secs(10);
-
-/// How many sample intervals after a first reading of 5 percent or more the
-/// probe that confirms it is due: the estimate's window, so that the reading
-/// acts for about as long as the estimate holds a sample. Our own value (D117).
-const CONFIRM_INTERVALS: usize = rate::SAMPLES;
-
-/// The shortest time a probe holds its window once in-flight data has fallen
-/// to it: BBR's ProbeRTTDuration.
-const PROBE_TIME: Duration = Duration::from_millis(200);
 
 /// The smallest probe window and the smallest recovery window, in packets:
 /// BBR's minimum congestion window.
@@ -237,7 +224,7 @@ pub struct Bbr {
     /// is open: set when a startup that lost [`base_loss::EARLY_PROBE_PPM`]
     /// of its bytes or more ends with no reading kept, again for `repeat`,
     /// and when `confirm` runs out. The rules of these three fields are in
-    /// the [`base_loss`] documentation (D117).
+    /// the [`probes`] documentation (D117).
     probe_due: bool,
     /// Whether the early probe repeats: set with `probe_due` at the end of a
     /// startup. Cleared once a reading is kept, when a probe closes short
@@ -312,76 +299,7 @@ impl Bbr {
         // count as app-limited and its low samples do not lower the estimate.
         let probing = self.probe.is_some();
         self.rate.on_ack(sent, bytes, app_limited || probing);
-        if let Some(probe) = &mut self.probe {
-            probe.min = probe.min.min(rtt);
-            self.low.add(now, rtt, None);
-            return;
-        }
-        match self.min_rtt {
-            Some((min, at)) if rtt > min => {
-                let expired =
-                    self.probe_due || now.saturating_duration_since(at) > MIN_RTT_LIFETIME;
-                if !app_limited && expired && !self.base.open() {
-                    self.probe_due = false;
-                    // The round trip before the probe, by send time.
-                    self.base.enter(now, min);
-                    // This ACK is already in the open sample interval, and it
-                    // did not count as a probe's. The record counts that
-                    // interval with the cap and the window that held the
-                    // sender through it, not the probe's.
-                    self.before_probe = Some((self.cap, self.window));
-                    self.probe = Some(Probe {
-                        min: rtt,
-                        ends: None,
-                    });
-                    self.low = LowSamples::default();
-                    self.low.add(now, rtt, None);
-                    self.refresh();
-                }
-            }
-            // An equal sample only restarts the lifetime.
-            Some((min, _)) if rtt == min => self.min_rtt = Some((rtt, now)),
-            // A lower sample waits for two more arrival times that confirm it.
-            Some(_) => {
-                self.low.add(now, rtt, Some(LOW_SAMPLE_LIFETIME));
-                if let Some(confirmed) = self.low.confirmed() {
-                    self.min_rtt = Some((confirmed, now));
-                    self.low = LowSamples::default();
-                    self.refresh();
-                }
-            }
-            None => {
-                self.min_rtt = Some((rtt, now));
-                self.refresh();
-            }
-        }
-    }
-
-    /// Starts the probe's clock once in-flight data has fallen to the probe
-    /// window, and ends the probe when that time is up. Returns whether the
-    /// probe ended.
-    fn update_probe(&mut self, now: Instant, in_flight: u64) -> bool {
-        let cap = self.cap;
-        let Some(probe) = &mut self.probe else {
-            return false;
-        };
-        match probe.ends {
-            None if cap.is_none_or(|cap| in_flight <= cap) => {
-                probe.ends = Some(now + PROBE_TIME.max(self.srtt));
-                self.base.begin(now);
-            }
-            Some(ends) if now >= ends => {
-                self.base.end(now);
-                // A probe too short for the confirmations takes its lowest sample.
-                let min = self.low.confirmed().unwrap_or(probe.min);
-                self.min_rtt = Some((min, now));
-                self.low = LowSamples::default();
-                self.probe = None;
-                return true;
-            }
-            _ => {}
-        }
-        false
+        self.on_rtt_sample(now, rtt, app_limited);
     }
 
     /// The packets of the current MTU a startup counts before one interval
@@ -485,14 +403,7 @@ impl Bbr {
                 gain_permille: self.gain.permille,
             });
         }
-        if self.startup.ended
-            && !was_ended
-            && !self.base.has_reading()
-            && self.startup.lost_ppm() >= self.base.early_probe_ppm()
-        {
-            self.probe_due = true;
-            self.repeat = true;
-        }
+        self.after_startup_interval(was_ended);
         if self.startup.ended {
             self.slow_start = None;
             let packets = WINDOW_PACKETS * self.mtu;
@@ -508,63 +419,7 @@ impl Bbr {
         } else {
             self.gain = Gain::default();
         }
-        if self.probe.is_none()
-            && let Some(left) = self.confirm
-        {
-            if left <= 1 {
-                self.confirm = None;
-                self.probe_due = true;
-            } else {
-                self.confirm = Some(left - 1);
-            }
-        }
-    }
-
-    /// Closes the base-loss reading when it is due, and moves the probes it
-    /// makes due: the confirming probe and the repeat of the early probe.
-    /// Returns whether a reading closed, which can change the window.
-    fn on_reading(&mut self, now: Instant) -> bool {
-        let least = READING_PACKETS * self.mtu;
-        let was_zero = self.base.ppm() == 0;
-        let closed = self.base.close(now, self.srtt, least);
-        if closed != Closed::No {
-            #[cfg(test)]
-            {
-                self.last_closed = Some((now, closed));
-            }
-            tracing::debug!(
-                outcome = ?closed,
-                base_loss_ppm = self.base.ppm(),
-                "bbr reading"
-            );
-        }
-        match closed {
-            Closed::Kept { .. } if was_zero && self.base.ppm() >= self.base.early_probe_ppm() => {
-                // A reading that takes the base loss up from zero acts at once
-                // and is confirmed by one more probe.
-                self.confirm = Some(CONFIRM_INTERVALS);
-            }
-            Closed::Unverified { .. } | Closed::Cleared { .. } => {
-                // What arrived did not fall with what was sent: the startup's
-                // loss was a limit's, and probing again soon tells nothing more.
-                self.repeat = false;
-            }
-            Closed::Short { own, lost_ppm, .. } if self.repeat => {
-                // At least a quarter of a reading, so that four such probes
-                // complete one, and a loss that a reading is needed for. Under
-                // either, the regular probes take the carry further.
-                if own.saturating_mul(4) >= least && lost_ppm >= self.base.early_probe_ppm() {
-                    self.probe_due = true;
-                } else {
-                    self.repeat = false;
-                }
-            }
-            _ => {}
-        }
-        if self.base.has_reading() {
-            self.repeat = false;
-        }
-        closed != Closed::No
+        self.count_confirm();
     }
 
     /// The window limit, once there is a delivery-rate sample to compute it
