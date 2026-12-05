@@ -499,6 +499,24 @@ fn script_verdict(events: &[ControlEvent], end: ControlEnd) -> u64 {
     }
 }
 
+/// What the server's reason phrase says when the sentinel draws the close.
+///
+/// The sentinel's code, H3_ID_ERROR, is also the code of a GOAWAY that grew or
+/// a MAX_PUSH_ID that shrank, so a server that wrongly refused one of the legal
+/// events before it would close with the same code. The reason names the frame
+/// and the push ID, which tells the two apart.
+const SENTINEL_REASON: &str = "CANCEL_PUSH for push ID 7";
+
+/// Whether the sentinel is the frame that decides the close of `events` ended
+/// by `end`: the script has no offence of its own, it ends on the sentinel, and
+/// SETTINGS has been seen, so the sentinel draws H3_ID_ERROR rather than
+/// H3_MISSING_SETTINGS.
+fn the_sentinel_decides(events: &[ControlEvent], end: ControlEnd) -> bool {
+    matches!(end, ControlEnd::Sentinel)
+        && control_verdict(events).is_none()
+        && script_verdict(events, end) == H3_ID_ERROR
+}
+
 /// Drives one control-stream script and returns the close code and reason the
 /// server answered with.
 ///
@@ -627,6 +645,13 @@ proptest! {
                 "events {events:?} ending {end:?}: the reason was {reason:?}"
             );
             assert!(!reason.is_empty(), "the peer must be told what it did");
+            if the_sentinel_decides(&events, end) {
+                assert!(
+                    reason.contains(SENTINEL_REASON),
+                    "events {events:?} ending {end:?}: the close came from an earlier frame, \
+                     not the sentinel; the reason was {reason:?}"
+                );
+            }
         });
     }
 }
@@ -715,6 +740,13 @@ fn every_control_offence_draws_its_modelled_code() {
         run_case(async {
             let (code, reason) = drive_control_script(&legal_prefix, end).await;
             assert_eq!(code, expected, "{end:?}: the reason was {reason:?}");
+            if the_sentinel_decides(&legal_prefix, end) {
+                assert!(
+                    reason.contains(SENTINEL_REASON),
+                    "{end:?}: the close came from the legal prefix, not the sentinel; the \
+                     reason was {reason:?}"
+                );
+            }
         });
     }
 
@@ -734,6 +766,11 @@ fn every_control_offence_draws_its_modelled_code() {
             assert_eq!(
                 code, H3_ID_ERROR,
                 "{first:?} must satisfy the first-frame rule; the reason was {reason:?}"
+            );
+            assert!(
+                reason.contains(SENTINEL_REASON),
+                "{first:?}: the close came from an earlier frame, not the sentinel; the reason \
+                 was {reason:?}"
             );
         });
     }
