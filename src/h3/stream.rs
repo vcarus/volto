@@ -33,13 +33,13 @@
 //! this way: the TCP relay and the UDP capsule path.
 
 use super::answers::Answering;
-use super::connection::DatagramReceiver;
 use super::error::{Code, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
 use super::handle::Handle;
 use super::message::{Fields, Request, Status};
 use super::qpack;
 use super::request::build_request;
+use super::router::DatagramReceiver;
 use super::{MAX_FIELD_SECTION_SIZE, varint};
 use crate::quicapi;
 
