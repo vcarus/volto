@@ -10,16 +10,23 @@ import sys
 from aioquic.asyncio.client import connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.buffer import Buffer, encode_uint_var
-from aioquic.h3.connection import H3_ALPN, ErrorCode, H3Connection
+from aioquic.h3.connection import (
+    H3_ALPN,
+    ErrorCode,
+    FrameType,
+    H3Connection,
+    encode_frame,
+)
 from aioquic.h3.events import (
     DataReceived,
     DatagramReceived,
+    GoAwayReceived,
     HeadersReceived,
     ResetReceived,
     StopReceived,
 )
 from aioquic.quic.configuration import QuicConfiguration
-from aioquic.quic.events import ConnectionTerminated
+from aioquic.quic.events import ConnectionTerminated, StopSendingReceived, StreamReset
 
 # Bound on any single exchange. Everything is loopback; this fires only when
 # something is actually broken.
@@ -118,11 +125,27 @@ class ProxyClient(QuicConnectionProtocol):
         self._settings_received = asyncio.Event()
         # The connection's close, once it has happened.
         self._terminated = asyncio.get_running_loop().create_future()
+        # The identifier of the first GOAWAY the server sends.
+        self._goaway = asyncio.get_running_loop().create_future()
+        # Request streams written past aioquic's HTTP/3 layer, which reports
+        # nothing for a stream it did not open.
+        self._raw_streams = set()
 
     def quic_event_received(self, event):
         if isinstance(event, ConnectionTerminated) and not self._terminated.done():
             self._terminated.set_result(event)
+        if isinstance(event, (StreamReset, StopSendingReceived)) and event.stream_id in self._raw_streams:
+            kind = ResetReceived if isinstance(event, StreamReset) else StopReceived
+            self._queue(event.stream_id).put_nowait(
+                kind(error_code=event.error_code, stream_id=event.stream_id)
+            )
         for h3_event in self._h3.handle_event(event):
+            # A GOAWAY's stream_id is the identifier it carries, not a stream
+            # it arrived on, so it is not filed under that stream.
+            if isinstance(h3_event, GoAwayReceived):
+                if not self._goaway.done():
+                    self._goaway.set_result(h3_event.stream_id)
+                continue
             stream_id = getattr(h3_event, "stream_id", None)
             if stream_id is not None:
                 self._queue(stream_id).put_nowait(h3_event)
@@ -152,6 +175,26 @@ class ProxyClient(QuicConnectionProtocol):
         return await asyncio.wait_for(
             asyncio.shield(self._terminated), timeout=EXCHANGE_TIMEOUT
         )
+
+    async def goaway(self):
+        """Waits for the server's GOAWAY; returns the identifier it carries."""
+        return await asyncio.wait_for(asyncio.shield(self._goaway), timeout=EXCHANGE_TIMEOUT)
+
+    def send_request_past_goaway(self, headers):
+        """Sends request headers on the next request stream after a GOAWAY.
+
+        aioquic refuses to start a request once it has read a GOAWAY, so the
+        HEADERS frame is written on the QUIC stream directly, and the reset
+        and stop the server answers with are queued as aioquic's own events.
+        For a test of how the server answers a request it said it would not
+        serve.
+        """
+        stream_id = self._quic.get_next_available_stream_id()
+        self._raw_streams.add(stream_id)
+        frame = encode_frame(FrameType.HEADERS, self._h3._encode_headers(stream_id, headers))
+        self._quic.send_stream_data(stream_id, frame)
+        self.transmit()
+        return stream_id
 
     def send_request(self, headers):
         """Sends request headers on the next request stream; returns its id."""
@@ -282,13 +325,18 @@ class ProxyClient(QuicConnectionProtocol):
         return datagrams
 
 
-def proxy_connection(datagrams=True):
+def proxy_connection(datagrams=True, addr=None):
     """An async context manager holding one connection to the server under test.
 
     With datagrams False the client offers no QUIC DATAGRAM support, and so
-    no HTTP/3 datagrams either.
+    no HTTP/3 datagrams either. addr, as host:port, names another server than
+    the one VOLTO_ADDR names.
     """
-    host, port = env_addr()
+    if addr:
+        host, _, port = addr.rpartition(":")
+        port = int(port)
+    else:
+        host, port = env_addr()
     cert = os.environ.get("VOLTO_CERT")
     if not cert:
         sys.exit("VOLTO_CERT is not set: the certificate has to be trusted explicitly")

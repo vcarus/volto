@@ -20,13 +20,15 @@ Like the Go suite, this one is driven by the `interop` job of ci.yml, and
 also by the `installed` job of cross.yml against the release binary that
 `script/install-selfsigned.sh` installed under systemd. In both a real volto
 process is started outside this suite, and its address, SNI, certificate and
-credentials arrive in the environment. Nothing here starts a server.
+credentials arrive in the environment. One test starts a server of its own,
+from VOLTO_BINARY, to stop it, and skips where that variable is not set.
 """
 
 import asyncio
 import base64
 import inspect
 import os
+import signal
 import sys
 
 from aioquic.buffer import encode_uint_var
@@ -700,6 +702,90 @@ async def test_an_oversized_field_section_costs_only_its_request():
         transport.close()
 
 
+async def tcp_round_trip(client, stream_id, tag, payload):
+    """Writes payload on a TCP tunnel and asserts its tagged echo comes back."""
+    client.send_stream(stream_id, payload)
+    got = b""
+    want = bytes([tag]) + payload
+    while len(got) < len(want):
+        data, ended = await client.recv_stream(stream_id)
+        assert not ended, f"the tunnel ended after {got!r}"
+        got += data
+    assert got == want, f"{got!r} != {want!r}"
+
+
+async def test_goaway_at_shutdown_keeps_the_tunnel_and_rejects_later_requests():
+    """On SIGTERM the server sends GOAWAY with the stream after the last
+    request it accepted, the tunnel open on that request keeps working, and a
+    request at the identifier is rejected. RFC 9114 §5.2: "Requests or pushes
+    with the indicated identifier or greater are rejected (Section 4.1.1) by
+    the sender of the GOAWAY." tests/it_shutdown.rs pins the same facts with
+    the in-tree client.
+
+    The server is a process of this test's own, started from VOLTO_BINARY
+    with the configuration VOLTO_SHUTDOWN_CONFIG names, which `serve.sh
+    prepare-shutdown` writes. Its log goes to server-shutdown.log beside that
+    file, for `serve.sh check`."""
+    names = ("VOLTO_BINARY", "VOLTO_SHUTDOWN_CONFIG", "VOLTO_SHUTDOWN_ADDR")
+    binary, config, addr = (os.environ.get(name) for name in names)
+    if not (binary or config or addr):
+        raise Skipped(f"none of {', '.join(names)} is set: no server to stop")
+    assert binary and config and addr, f"{', '.join(names)} are set together or not at all"
+
+    log_path = os.path.join(os.path.dirname(config), "server-shutdown.log")
+    server, host, port = await start_tagged_tcp_echo(0xD6)
+    with open(log_path, "wb") as log:
+        process = await asyncio.create_subprocess_exec(
+            binary, "--config", config, stdout=log, stderr=log
+        )
+    try:
+        for _ in range(60):
+            with open(log_path, "rb") as text:
+                if b"accepting QUIC connections" in text.read():
+                    break
+            assert process.returncode is None, f"the server exited; see {log_path}"
+            await asyncio.sleep(0.5)
+        else:
+            raise AssertionError(f"the server did not become ready; see {log_path}")
+
+        async with proxy_connection(addr=addr) as client:
+            held = await client.connect_tcp(f"{host}:{port}")
+            await tcp_round_trip(client, held, 0xD6, b"before")
+
+            process.send_signal(signal.SIGTERM)
+            identifier = await client.goaway()
+            assert identifier == held + 4, (
+                f"GOAWAY names {identifier}, want {held + 4}, the stream after "
+                f"the last request the server accepted ({held})"
+            )
+            await tcp_round_trip(client, held, 0xD6, b"after-the-goaway")
+
+            late = client.send_request_past_goaway(tcp_request(f"{host}:{port}"))
+            assert late >= identifier, f"stream {late} is below the identifier {identifier}"
+            code = await client.reset_code(late)
+            assert code == ErrorCode.H3_REQUEST_REJECTED, f"reset with {code:#x}"
+            await tcp_round_trip(client, held, 0xD6, b"after-the-rejection")
+
+            # The end of the tunnel ends the drain, well inside the grace.
+            client.send_stream(held, b"", end_stream=True)
+            ended = False
+            while not ended:
+                _, ended = await client.recv_stream(held)
+        assert await asyncio.wait_for(process.wait(), timeout=15) == 0, (
+            f"the server exited with {process.returncode}; see {log_path}"
+        )
+    except BaseException:
+        # The CI job prints the logs of the servers it started, not this one.
+        with open(log_path, "rb") as text:
+            print(text.read().decode(errors="replace"))
+        raise
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+        server.close()
+
+
 # Written out rather than derived, because the order is the reading order: the
 # two tunnel kinds and their isolation checks first, then the edge cases.
 # `check_tests_are_accounted_for` is what makes the hand-written list safe.
@@ -728,6 +814,7 @@ TESTS = [
     test_unknown_stream_and_frame_types_are_ignored,
     test_settings_carry_what_a_masque_client_needs,
     test_an_oversized_field_section_costs_only_its_request,
+    test_goaway_at_shutdown_keeps_the_tunnel_and_rejects_later_requests,
 ]
 
 

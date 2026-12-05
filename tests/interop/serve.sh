@@ -15,12 +15,14 @@
 # an EXIT trap. Six lines apiece, and no shared shape worth naming.
 #
 # Usage, with VOLTO_ADDR / VOLTO_SNI / VOLTO_USER / VOLTO_PASSWORD in the
-# environment, and VOLTO_ECH_ADDR for prepare-ech:
+# environment, VOLTO_ECH_ADDR for prepare-ech, and VOLTO_SHUTDOWN_ADDR for
+# prepare-shutdown:
 #
-#   serve.sh prepare     <workdir>          # cert.pem, key.pem, config.toml
-#   serve.sh prepare-ech <workdir> <volto>  # ech.pem, ech.list, ech-other.list, config-ech.toml
-#   serve.sh wait        <logfile> <pid>    # block until the server is accepting
-#   serve.sh check       <logfile> [pid]    # judge the log the run left behind
+#   serve.sh prepare          <workdir>          # cert.pem, key.pem, config.toml
+#   serve.sh prepare-ech      <workdir> <volto>  # ech.pem, ech.list, ech-other.list, config-ech.toml
+#   serve.sh prepare-shutdown <workdir>          # config-shutdown.toml
+#   serve.sh wait             <logfile> <pid>    # block until the server is accepting
+#   serve.sh check            <logfile> [pid]    # judge the log the run left behind
 #
 # `prepare` leaves the certificate at <workdir>/cert.pem, the key beside it,
 # and the configuration at <workdir>/config.toml. `prepare-ech` runs after it:
@@ -28,6 +30,9 @@
 # the same certificate, an ECH key and `require_ech = true`, and the two
 # ECHConfigLists the masque-go ECH case reads, one for that key and one for a
 # key the server does not hold, generated with the volto binary given.
+# `prepare-shutdown` runs after `prepare` and writes a third configuration,
+# for a server on VOLTO_SHUTDOWN_ADDR that the aioquic suite starts and stops
+# itself to see the GOAWAY a SIGTERM sends.
 set -euo pipefail
 
 # The certificate: regenerated only when absent or within an hour of expiring,
@@ -124,6 +129,18 @@ max_targets_per_conn = 64
 level = "debug"
 EOF
     chmod 600 "$work/config-ech.toml"
+}
+
+# The shutdown server: the first server's configuration on VOLTO_SHUTDOWN_ADDR,
+# with a grace long enough that its drain ends when the test's tunnel ends. The
+# aioquic suite starts it from VOLTO_BINARY, sends it SIGTERM, and writes its
+# log to server-shutdown.log beside this file.
+write_shutdown_config() {
+    local work="$1"
+    awk -v addr="$VOLTO_SHUTDOWN_ADDR" '
+        /^listen = / { print "listen = \"" addr "\""; print "shutdown_grace = 300"; next }
+        { print }' "$work/config.toml" > "$work/config-shutdown.toml"
+    chmod 600 "$work/config-shutdown.toml"
 }
 
 # Poll for the line the accept loop logs once it is bound, rather than sleeping:
@@ -259,6 +276,9 @@ case "${1:-}" in
         work="${2:?usage: serve.sh prepare-ech <workdir> <volto>}"
         write_ech_config "$work" "${3:?usage: serve.sh prepare-ech <workdir> <volto>}"
         ;;
+    prepare-shutdown)
+        write_shutdown_config "${2:?usage: serve.sh prepare-shutdown <workdir>}"
+        ;;
     wait)
         wait_until_ready "${2:?usage: serve.sh wait <logfile> <pid>}" \
             "${3:?usage: serve.sh wait <logfile> <pid>}"
@@ -267,7 +287,7 @@ case "${1:-}" in
         check_log "${2:?usage: serve.sh check <logfile> [pid]}" "${3:-}"
         ;;
     *)
-        echo "usage: serve.sh {prepare <workdir>|prepare-ech <workdir> <volto>|wait <logfile> <pid>|check <logfile> [pid]}" >&2
+        echo "usage: serve.sh {prepare <workdir>|prepare-ech <workdir> <volto>|prepare-shutdown <workdir>|wait <logfile> <pid>|check <logfile> [pid]}" >&2
         exit 2
         ;;
 esac

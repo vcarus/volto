@@ -323,6 +323,12 @@ jobs:
       # The second server, which holds an ECH key and runs with require_ech,
       # for the masque-go ECH case (tests/interop/ech_test.go).
       VOLTO_ECH_ADDR: 127.0.0.1:14444
+      # The third server, which the aioquic suite starts from this binary and
+      # stops with SIGTERM to see its GOAWAY, with the configuration
+      # `serve.sh prepare-shutdown` writes.
+      VOLTO_SHUTDOWN_ADDR: 127.0.0.1:14445
+      VOLTO_SHUTDOWN_CONFIG: ${{ github.workspace }}/interop/config-shutdown.toml
+      VOLTO_BINARY: ${{ github.workspace }}/target/debug/volto
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
@@ -380,6 +386,11 @@ jobs:
             > interop/server-ech.log 2>&1 &
           echo $! > interop/server-ech.pid
           tests/interop/serve.sh wait interop/server-ech.log "$(cat interop/server-ech.pid)"
+
+      # The shutdown server's configuration. The aioquic suite starts and stops
+      # the server itself, so nothing here does.
+      - name: Prepare the shutdown server's configuration
+        run: tests/interop/serve.sh prepare-shutdown "$PWD/interop"
 
       - name: Drive it with masque-go
         working-directory: tests/interop
@@ -492,6 +503,7 @@ jobs:
         run: |
           tests/interop/serve.sh check interop/server.log "$(cat interop/server.pid)"
           tests/interop/serve.sh check interop/server-ech.log "$(cat interop/server-ech.pid)"
+          tests/interop/serve.sh check interop/server-shutdown.log
 
       # Runs even when an earlier step failed, including before the server was
       # started, so neither file is assumed to exist. The log is the half of a

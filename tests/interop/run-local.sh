@@ -48,19 +48,19 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$ROOT/target/interop-local"
 mkdir -p "$WORK"
 
-# Two free UDP ports on loopback, chosen by binding port 0, so a process that
+# Three free UDP ports on loopback, chosen by binding port 0, so a process that
 # already holds a fixed port cannot fail the run. CI sets fixed ones. The
 # sockets close before volto binds, so another process could take a port in
 # between; `serve.sh wait` then reports the server dead, as it did for a
 # fixed port in use.
 PORTS="$(python3 -c '
 import socket
-sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(3)]
 for s in sockets:
     s.bind(("127.0.0.1", 0))
 print(*(s.getsockname()[1] for s in sockets))
 ')"
-read -r PORT ECH_PORT <<< "$PORTS"
+read -r PORT ECH_PORT SHUTDOWN_PORT <<< "$PORTS"
 export VOLTO_ADDR="127.0.0.1:$PORT"
 export VOLTO_SNI="localhost"
 export VOLTO_USER="interop"
@@ -71,6 +71,11 @@ export VOLTO_CERT="$WORK/cert.pem"
 export VOLTO_LOG="$WORK/server.log"
 # The second server, which holds an ECH key and requires ECH (serve.sh prepare-ech).
 export VOLTO_ECH_ADDR="127.0.0.1:$ECH_PORT"
+# The third server, which the aioquic suite starts and stops itself to see its
+# GOAWAY (serve.sh prepare-shutdown).
+export VOLTO_SHUTDOWN_ADDR="127.0.0.1:$SHUTDOWN_PORT"
+export VOLTO_SHUTDOWN_CONFIG="$WORK/config-shutdown.toml"
+export VOLTO_BINARY="$ROOT/target/debug/volto"
 
 # The certificate and the configuration, from the fixture CI uses.
 "$ROOT/tests/interop/serve.sh" prepare "$WORK"
@@ -78,6 +83,7 @@ export VOLTO_ECH_ADDR="127.0.0.1:$ECH_PORT"
 cargo build --locked --manifest-path "$ROOT/Cargo.toml"
 
 "$ROOT/tests/interop/serve.sh" prepare-ech "$WORK" "$ROOT/target/debug/volto"
+"$ROOT/tests/interop/serve.sh" prepare-shutdown "$WORK"
 
 "$ROOT/target/debug/volto" --config "$WORK/config.toml" \
     > "$WORK/server.log" 2>&1 &
@@ -151,5 +157,7 @@ VOLTO_CURL="$WORK/curl/bin/curl" python3 "$ROOT/tests/interop/curl/interop_test.
 # too.
 "$ROOT/tests/interop/serve.sh" check "$WORK/server.log" "$SERVER_PID"
 "$ROOT/tests/interop/serve.sh" check "$WORK/server-ech.log" "$ECH_PID"
+# The aioquic suite stopped this one itself, so there is no pid to give.
+"$ROOT/tests/interop/serve.sh" check "$WORK/server-shutdown.log"
 
 echo "interop: all five suites green"
