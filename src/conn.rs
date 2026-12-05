@@ -241,7 +241,11 @@ pub async fn handle(
             // ends the last tunnel makes both ready in one pass, and then the
             // close is what ended the connection, not the drain.
             () = context.quota.wait_until_idle(), if going_away => {
-                info!(log_id = "2l3q6ors", "every tunnel finished after GOAWAY");
+                info!(
+                    log_id = "2l3q6ors",
+                    remote = %context.remote,
+                    "every tunnel finished after GOAWAY"
+                );
                 break Ok(());
             }
 
@@ -321,6 +325,7 @@ async fn announce_goaway(
     if sent {
         info!(
             log_id = "2rquy1sk",
+            remote = %context.remote,
             live_tunnels = live,
             "sent GOAWAY, draining tunnels"
         );
@@ -620,12 +625,18 @@ async fn take_slot(context: &Context, stream: &mut h3api::Stream) -> Option<tunn
             Some(refusals) => warn!(
                 log_id = "6qq80h9t",
                 stream_id,
+                remote = %context.remote,
                 live,
                 refusals,
                 "connection is at its tunnel limit; further refusals on this connection are \
                  logged at debug level until the count doubles"
             ),
-            None => debug!(stream_id, live, "connection is at its tunnel limit"),
+            None => debug!(
+                stream_id,
+                remote = %context.remote,
+                live,
+                "connection is at its tunnel limit"
+            ),
         }
         tunnel::refuse_because(stream, ProxyError::ConnectionLimitReached).await;
         return None;

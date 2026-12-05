@@ -681,3 +681,34 @@ async fn a_violation_during_the_drain_is_not_reported_as_a_drain() {
         server.wait_until_stopped(PROMPT_STOP).await;
     }
 }
+
+/// D127: the two lines a draining connection writes carry its `remote`, the
+/// GOAWAY going out and the last tunnel ending.
+#[tokio::test]
+async fn the_drain_lines_carry_the_remote() {
+    let buffer = common::SharedBuffer::shared(FILTER);
+    let mut server =
+        TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+    let needle = format!("remote={remote}");
+    let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+
+    let mark = buffer.mark();
+    server.shutdown();
+    let sent = buffer
+        .wait_for_line(mark, &[" INFO ", "sent GOAWAY, draining tunnels", &needle])
+        .await;
+    assert_eq!(common::field_text(&sent, "remote"), remote, "{sent}");
+
+    close_and_drain(&mut stream).await;
+    let finished = buffer
+        .wait_for_line(
+            mark,
+            &[" INFO ", "every tunnel finished after GOAWAY", &needle],
+        )
+        .await;
+    assert_eq!(common::field_text(&finished, "remote"), remote, "{finished}");
+    server.wait_until_stopped(PROMPT_STOP).await;
+}

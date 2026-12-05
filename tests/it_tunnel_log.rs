@@ -787,3 +787,33 @@ async fn a_request_for_no_tunnel_is_not_counted_on_the_closing_line() {
         .await;
     assert_eq!(numeric_field(&closed, "tunnels"), 0, "{closed}");
 }
+
+/// D127: the warning that a connection is at its tunnel limit carries the
+/// `remote` of that connection, which is what an operator acts on.
+#[tokio::test]
+async fn the_tunnel_limit_warning_carries_the_remote() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(&format!(
+        "[limits]\nmax_targets_per_conn = 1\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let target = spawn_echo_target().await;
+    let mark = buffer.mark();
+    let mut client = H3Client::connect(&server).await;
+    let remote = client.local_addr().to_string();
+
+    let _held = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    let refused = respond_to(&mut client, connect_request(&target.to_string())).await;
+    assert_eq!(refused.status, Status::SERVICE_UNAVAILABLE);
+
+    buffer
+        .wait_for_line(
+            mark,
+            &[
+                " WARN ",
+                "connection is at its tunnel limit",
+                &format!("remote={remote} "),
+            ],
+        )
+        .await;
+}
