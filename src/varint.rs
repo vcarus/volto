@@ -14,7 +14,7 @@ pub const VARINT_MAX: u64 = (1 << 62) - 1;
 
 /// Longest a QUIC varint can be, in bytes (RFC 9000 §16), for sizing scratch
 /// buffers. This is a length; the largest value is [`VARINT_MAX`].
-pub const VARINT_MAX_LEN: usize = 8;
+pub(crate) const VARINT_MAX_LEN: usize = 8;
 
 /// A byte count as the `u64` a varint carries.
 ///
@@ -23,7 +23,7 @@ pub const VARINT_MAX_LEN: usize = 8;
 /// which the assertion below checks, and std has no `From<usize> for u64` to
 /// say so.
 #[allow(clippy::as_conversions)]
-pub const fn len_u64(len: usize) -> u64 {
+pub(crate) const fn len_u64(len: usize) -> u64 {
     len as u64
 }
 
@@ -36,14 +36,14 @@ const _: () = assert!(usize::BITS <= u64::BITS);
 /// skipped capsules each run a declared length down chunk by chunk, and none
 /// may read past its end. A `remaining` too large for a `usize` is larger than
 /// any chunk, so the whole chunk is taken.
-pub fn take_from(remaining: u64, chunk_len: usize) -> (usize, u64) {
+pub(crate) fn take_from(remaining: u64, chunk_len: usize) -> (usize, u64) {
     let take = usize::try_from(remaining).map_or(chunk_len, |remaining| remaining.min(chunk_len));
     (take, remaining - len_u64(take))
 }
 
 /// The length of the varint whose first byte is `first`: RFC 9000 §16 puts it
 /// in the two most significant bits, as a power of two.
-pub fn varint_len_of_first(first: u8) -> usize {
+pub(crate) fn varint_len_of_first(first: u8) -> usize {
     1 << (first >> 6)
 }
 

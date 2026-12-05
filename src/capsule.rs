@@ -41,7 +41,7 @@ pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 /// stream." That MUST is about Context ID zero, and the Context ID is the first
 /// varint *inside* the value, so it is not known yet: this bound is read off
 /// the declared capsule length, before any of the value.
-/// [`CapsuleDecoder::next_udp_capsule`] is where §5's own rule is applied, on
+/// `CapsuleDecoder::next_udp_capsule` is where §5's own rule is applied, on
 /// a payload whose Context ID has been read. Aborting here anyway is the memory
 /// bound below: learning the Context ID would mean buffering the whole value
 /// first, and a non-zero one names an extension this crate has not negotiated.
@@ -54,7 +54,7 @@ pub const MAX_DATAGRAM_CAPSULE_VALUE: u64 = 8 + varint::len_u64(MAX_UDP_PAYLOAD)
 /// Why a capsule sequence could not be decoded.
 ///
 /// Both ends of a CONNECT-UDP tunnel answer each of these by resetting the
-/// stream, and the variant decides the code ([`Error::code`]).
+/// stream, and the variant decides the code (`Error::code`).
 /// [`Error::MalformedDatagram`] draws
 /// `H3_MESSAGE_ERROR`: RFC 9297 §3.3 says "a Capsule payload that terminates
 /// before the end of the identified fields MUST be treated as it if were a
@@ -62,7 +62,7 @@ pub const MAX_DATAGRAM_CAPSULE_VALUE: u64 = 8 + varint::len_u64(MAX_UDP_PAYLOAD)
 /// code. [`Error::DatagramTooLarge`] is this crate's own bound and draws
 /// `H3_DATAGRAM_ERROR` (0x33), which RFC 9297 §5.2 registers for a "Datagram or
 /// Capsule Protocol parse error". [`Error::PayloadTooLarge`] is RFC 9298 §5's
-/// rule, which [`CapsuleDecoder::next_udp_capsule`] applies, and draws the
+/// rule, which `CapsuleDecoder::next_udp_capsule` applies, and draws the
 /// same code. A stream that ends part-way through a capsule is not one of
 /// these: the tunnel learns of it from [`CapsuleDecoder::at_capsule_boundary`]
 /// and answers with `H3_MESSAGE_ERROR`.
@@ -85,7 +85,7 @@ pub enum Error {
 
 impl Error {
     /// The code the stream is reset with for this error.
-    pub fn code(self) -> Code {
+    pub(crate) fn code(self) -> Code {
         match self {
             Self::MalformedDatagram => Code::H3_MESSAGE_ERROR,
             Self::DatagramTooLarge { .. } | Self::PayloadTooLarge { .. } => Code::H3_DATAGRAM_ERROR,
@@ -127,7 +127,7 @@ pub enum Capsule {
 /// A DATAGRAM capsule as the request stream of a CONNECT-UDP tunnel carries
 /// it ([`CapsuleDecoder::next_udp_capsule`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UdpCapsule {
+pub(crate) enum UdpCapsule {
     /// A UDP payload: Context ID 0, and at most [`MAX_UDP_PAYLOAD`] bytes.
     Payload(Bytes),
     /// A capsule with another Context ID, which the tunnel drops. The id is
@@ -269,7 +269,7 @@ impl CapsuleDecoder {
     /// SHALL either drop that datagram silently or buffer it temporarily (on
     /// the order of a round trip) while awaiting the registration of the
     /// corresponding Context ID."
-    pub fn next_udp_capsule(&mut self) -> Result<Option<UdpCapsule>, Error> {
+    pub(crate) fn next_udp_capsule(&mut self) -> Result<Option<UdpCapsule>, Error> {
         match self.next_capsule()? {
             None => Ok(None),
             Some(Capsule::Datagram {
@@ -370,7 +370,7 @@ impl CapsuleDecoder {
 /// The length of the header of a DATAGRAM capsule (RFC 9297 §3.5) that
 /// carries `payload_len` bytes under `context_id`: the type, the length and
 /// the Context ID, each a varint.
-pub fn datagram_header_len(context_id: u64, payload_len: usize) -> usize {
+pub(crate) fn datagram_header_len(context_id: u64, payload_len: usize) -> usize {
     varint::varint_len(CAPSULE_TYPE_DATAGRAM)
         + varint::varint_len(datagram_value_len(context_id, payload_len))
         + varint::varint_len(context_id)
@@ -380,7 +380,7 @@ pub fn datagram_header_len(context_id: u64, payload_len: usize) -> usize {
 /// Context ID 0: one byte of type, four of length and one of Context ID. The
 /// length is four bytes because a value of up to 65528 bytes is past the
 /// two-byte varint's 16383.
-pub const UDP_DATAGRAM_HEADER_MAX: usize = 6;
+pub(crate) const UDP_DATAGRAM_HEADER_MAX: usize = 6;
 
 /// Writes the header of a DATAGRAM capsule into `header`, which is exactly
 /// [`datagram_header_len`] bytes long. The payload is not touched: a caller
@@ -390,7 +390,7 @@ pub const UDP_DATAGRAM_HEADER_MAX: usize = 6;
 /// # Panics
 ///
 /// If `header` is shorter than [`datagram_header_len`].
-pub fn put_datagram_header(mut header: &mut [u8], context_id: u64, payload_len: usize) {
+pub(crate) fn put_datagram_header(mut header: &mut [u8], context_id: u64, payload_len: usize) {
     varint::put_varint(&mut header, CAPSULE_TYPE_DATAGRAM);
     varint::put_varint(&mut header, datagram_value_len(context_id, payload_len));
     varint::put_varint(&mut header, context_id);
@@ -408,7 +408,7 @@ fn datagram_value_len(context_id: u64, payload_len: usize) -> u64 {
 /// For a payload with no room for the headers in front of it. A server
 /// session writes the headers in front of its packet instead, when its block
 /// left room for them.
-pub fn udp_payload_block(payload: &[u8]) -> BytesMut {
+pub(crate) fn udp_payload_block(payload: &[u8]) -> BytesMut {
     let header = datagram_header_len(CONTEXT_ID_UDP_PAYLOAD, payload.len());
     let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + header + payload.len());
     block.resize(DATA_HEADER_ROOM + header, 0);
@@ -424,7 +424,7 @@ pub fn udp_payload_block(payload: &[u8]) -> BytesMut {
 /// Encodes a DATAGRAM capsule (RFC 9297 §3.5) into a buffer of its own.
 ///
 /// The server does not use this: `tunnel::udp` writes the header in front of a
-/// packet it already holds, with [`put_datagram_header`]. This form is for the
+/// packet it already holds, with `put_datagram_header`. This form is for the
 /// tests and the fuzz targets, which build the capsules a client sends.
 pub fn encode_datagram(context_id: u64, payload: &[u8]) -> Bytes {
     let header = datagram_header_len(context_id, payload.len());

@@ -112,7 +112,7 @@ pub fn quarter_stream_id(stream_id: u64) -> u64 {
 ///
 /// Constant for a session, because both values are. [`put_udp_payload_prefix`]
 /// writes exactly this many bytes.
-pub fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
+pub(crate) fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
     varint_len(quarter_stream_id) + varint_len(CONTEXT_ID_UDP_PAYLOAD)
 }
 
@@ -125,7 +125,7 @@ pub fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
 /// # Panics
 ///
 /// As [`put_varint`] does, if `buf` cannot hold the prefix.
-pub fn put_udp_payload_prefix(buf: &mut impl BufMut, quarter_stream_id: u64) {
+pub(crate) fn put_udp_payload_prefix(buf: &mut impl BufMut, quarter_stream_id: u64) {
     put_varint(buf, quarter_stream_id);
     put_varint(buf, CONTEXT_ID_UDP_PAYLOAD);
 }
