@@ -1240,15 +1240,32 @@ pub async fn udp_session(
     )
     .await;
 
+    assert_session_accepted(&response, &host, port, caller);
+
+    let quarter_stream_id = datagram::quarter_stream_id(stream.id());
+    (quarter_stream_id, stream)
+}
+
+/// Asserts that `response` opens the session to `host` and `port` requested
+/// at `caller`: a 200 that announces the capsule protocol and frames no
+/// content.
+///
+/// [`udp_session`]'s judgement, for a test that reads the response itself.
+pub fn assert_session_accepted(
+    response: &Response,
+    host: &str,
+    port: u16,
+    caller: &'static Location<'static>,
+) {
     assert_eq!(
         response.status,
         Status::OK,
         "the session to {host}:{port} opened at {caller} was refused: proxy-status={:?}",
-        proxy_status(&response)
+        proxy_status(response)
     );
     // RFC 9297 §3.4: the response should announce the capsule protocol, and §3.2
     // forbids Content-Length, Content-Type and Transfer-Encoding on it. Protocol requirements rather than
-    // scaffolding, so they belong to every session this helper opens.
+    // scaffolding, so they belong to every session the suite opens.
     assert_eq!(
         response
             .fields
@@ -1269,9 +1286,6 @@ pub async fn udp_session(
         !response.fields.contains("transfer-encoding"),
         "a CONNECT-UDP response frames no content; session opened at {caller}"
     );
-
-    let quarter_stream_id = datagram::quarter_stream_id(stream.id());
-    (quarter_stream_id, stream)
 }
 
 /// Queues one UDP payload for `quarter_stream_id` as an HTTP/3 datagram.

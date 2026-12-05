@@ -192,6 +192,62 @@ async fn concurrent_sessions_do_not_cross_talk() {
     no_cross_talk_in_rounds(&client.quic, &tagged).await;
 }
 
+/// [`concurrent_sessions_do_not_cross_talk`] with every request sent before
+/// any response is read.
+///
+/// The baseline opens each session and waits for its 200 before it sends the
+/// next request, so the server claims the Quarter Stream IDs in ascending
+/// order. Here the twenty request tasks run at once, so the claims arrive in
+/// whatever order the tasks reach them.
+///
+/// It cannot wait forever on itself. The requests past the sixteenth wait in
+/// `open_bi` for stream credit, and the server grants it when it authenticates
+/// the first request (`Context::mark_authenticated`), which needs nothing from
+/// this client but the request. The sixteen responses already sent wait on
+/// their streams until they are read.
+#[tokio::test]
+async fn sessions_requested_together_do_not_cross_talk() {
+    /// Past the pre-authentication allowance, as in the baseline.
+    const SESSIONS: u8 = 20;
+
+    let server = TestServer::start().await;
+    let mut client = H3Client::connect(&server).await;
+
+    let mut requested = Vec::new();
+    for tag in 1..=SESSIONS {
+        let target = spawn_tagged_udp_target(tag).await;
+        let request = connect_udp_request(server.addr, "127.0.0.1", target.port());
+        let stream = tokio::time::timeout(TIMEOUT, client.send.send_request(request))
+            .await
+            .unwrap_or_else(|_| panic!("request {tag} was not sent within {TIMEOUT:?}"))
+            .unwrap_or_else(|error| panic!("request {tag} failed: {error:?}"));
+        requested.push((tag, target, stream));
+    }
+
+    let mut sessions = Vec::new();
+    for (tag, target, mut stream) in requested {
+        let response = tokio::time::timeout(TIMEOUT, stream.recv_response())
+            .await
+            .unwrap_or_else(|_| panic!("no response to request {tag} within {TIMEOUT:?}"))
+            .unwrap_or_else(|error| panic!("the response to request {tag} failed: {error:?}"));
+        common::assert_session_accepted(&response, "127.0.0.1", target.port(), Location::caller());
+        sessions.push((tag, datagram::quarter_stream_id(stream.id()), stream));
+    }
+
+    let ids: std::collections::HashSet<u64> = sessions.iter().map(|(_, qsid, _)| *qsid).collect();
+    assert_eq!(
+        ids.len(),
+        sessions.len(),
+        "sessions must have distinct QSIDs"
+    );
+
+    let tagged: Vec<(u8, u64)> = sessions
+        .iter()
+        .map(|(tag, qsid, _)| (*tag, *qsid))
+        .collect();
+    no_cross_talk_in_rounds(&client.quic, &tagged).await;
+}
+
 /// A session must survive a datagram carrying an unknown context id.
 ///
 /// RFC 9298 §5 says the receiver "SHALL either drop that datagram silently or
