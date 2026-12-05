@@ -400,10 +400,12 @@ async fn a_session_waits_for_the_peer_settings_until_the_bound() {
          SETTINGS read and the bound of {PEER_SETTINGS_WAIT:?} not yet passed"
     );
     // And not long after it: the bound ends the wait, so a session is not left
-    // waiting for SETTINGS that never come. Two seconds is room for a loaded
-    // machine and far less than the read timeout of ten.
+    // waiting for SETTINGS that never come. Twice the bound and half a second
+    // fails a wait of four times the bound, not of two. Twenty runs on the dev
+    // host, with the load average between 20 and 55, answered 10 to 32 ms after
+    // the bound, handshake included.
     assert!(
-        answered < PEER_SETTINGS_WAIT + Duration::from_secs(2),
+        answered < PEER_SETTINGS_WAIT * 2 + Duration::from_millis(500),
         "the session was set up only {answered:?} after the client began to connect, \
          long past the bound of {PEER_SETTINGS_WAIT:?}"
     );
