@@ -11,14 +11,14 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use common::rawstream::{
     DENIED_TARGET, FRAME_HEADERS, FULL_SIZED_FRAMES_THAT_FIT, H3_EXCESSIVE_LOAD,
     H3_REQUEST_CANCELLED, H3_STREAM_CREATION_ERROR, announce_full_sized_headers, authenticate,
     close_reason, collect_refusals, connect_headers_frame, read_frame, status_of,
-    status_of_response, stays_open, stopped_code,
+    status_of_response, stays_open, still_serving, stopped_code,
 };
 use common::{
     ALLOW_PRIVATE, DELIBERATE, H3Client, TIMEOUT, TestServer, auth_section, authorized_connect,
@@ -37,6 +37,41 @@ async fn server_with_budget(users: &[(&str, &str)], failures: u32) -> TestServer
         auth_section(users)
     ))
     .await
+}
+
+/// [`DELIBERATE`]'s idle timeout, which is also each per-stream deadline it
+/// sets (D76): the read of a stream type and the write of a refusal.
+const DELIBERATE_IDLE: Duration = Duration::from_secs(2);
+
+/// Asserts that a per-stream deadline under [`DELIBERATE`] ended `elapsed`
+/// after the write that started it, which is one idle timeout.
+///
+/// The window is 250 ms under the timeout to half a timeout over it. The lower
+/// edge allows for the client's clock starting after the server's, which reads
+/// the request a moment after the client wrote it, and fails a deadline that
+/// fires early. The upper edge fails one of one and a half timeouts or more.
+/// Twenty runs of each of the three tests on the dev host, with the load
+/// average between 20 and 55, ended 2 to 17 ms after the timeout.
+#[track_caller]
+fn assert_one_deadline(elapsed: Duration, what: &str) {
+    let window = DELIBERATE_IDLE - Duration::from_millis(250)..DELIBERATE_IDLE * 3 / 2;
+    assert!(
+        window.contains(&elapsed),
+        "{what} {elapsed:?} after the write that started its deadline, outside {window:?}: \
+         the deadline is one {DELIBERATE_IDLE:?} idle timeout"
+    );
+}
+
+/// Lets a [`windowless_transport`] peer read again, and asserts that its
+/// connection still answers a request.
+///
+/// The connection-level allowance is raised from the 24 bytes the transport
+/// granted, so the answer to [`still_serving`]'s request can arrive. A peer
+/// that opens its window is an ordinary one, so this is the positive half of
+/// a test whose subject is a peer that did not.
+async fn opens_its_window_and_is_served(connection: &quicapi::Connection) {
+    connection.set_receive_window(quicapi::VarInt::from_u32(1024 * 1024));
+    still_serving(connection).await;
 }
 
 /// A CONNECT attempt as `user1` with the given password, returning the status.
@@ -438,6 +473,7 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
     send.write_all(&connect_headers_frame(DENIED_TARGET))
         .await
         .expect("send a request that will be refused");
+    let written = Instant::now();
 
     // Waited for rather than slept past. The answer is parked on a window that
     // is not coming, and `respond_within`'s deadline is this connection's idle
@@ -447,6 +483,7 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
         .await
         .expect("the server must not wait for a window that is not coming")
         .expect("an answer the peer would not take must end in a reset");
+    assert_one_deadline(written.elapsed(), "the refusal was reset");
     assert_eq!(
         reset.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
@@ -462,6 +499,7 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
         "the connection must survive a stream it could not answer",
     )
     .await;
+    opens_its_window_and_is_served(&connection).await;
 }
 
 /// The 431 the codec answers with is bounded like every other refusal.
@@ -490,6 +528,7 @@ async fn a_431_the_peer_will_not_take_is_reset() {
     send.write_all(&frame)
         .await
         .expect("announce an oversized field section");
+    let written = Instant::now();
 
     // The receiving side is stopped before the answer is attempted, and the
     // order is the assertion. The write is bounded by one idle timeout and this
@@ -524,6 +563,7 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         .await
         .expect("the server must not wait for a window that is not coming")
         .expect("an answer the peer would not take must end in a reset");
+    assert_one_deadline(written.elapsed(), "the 431 was reset");
     assert_eq!(
         reset.map(quicapi::VarInt::into_inner),
         Some(H3_REQUEST_CANCELLED),
@@ -539,6 +579,7 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         "the connection must survive a stream it could not answer",
     )
     .await;
+    opens_its_window_and_is_served(&connection).await;
 }
 
 /// Transport parameters for a peer that takes an answer and then stops reading.
@@ -876,11 +917,13 @@ async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
         .write_all(&[0x40])
         .await
         .expect("send half a stream type");
+    let written = Instant::now();
 
     let stopped = tokio::time::timeout(TIMEOUT, stalled.stopped())
         .await
         .expect("the server must not read for a stream type indefinitely")
         .expect("the stalled stream must be stopped, not broken");
+    assert_one_deadline(written.elapsed(), "the stalled stream was stopped");
     assert_eq!(
         stopped,
         Some(quicapi::VarInt::from_u32(H3_STREAM_CREATION_ERROR as u32)),
