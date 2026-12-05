@@ -643,14 +643,9 @@ impl Server {
                     %remote,
                     "evicted before its QUIC handshake completed: the server is full"
                 ),
-                Some((remote, rtt_probe)) => log_connection_closed(
-                    remote,
-                    &rtt_probe,
-                    closed,
-                    counts.tunnels.load(Ordering::Relaxed),
-                    counts.failed_setups.read(),
-                    counts.dropped_datagrams.load(Ordering::Relaxed),
-                ),
+                Some((remote, rtt_probe)) => {
+                    log_connection_closed(remote, &rtt_probe, closed, &counts)
+                }
             }
         }
     }
@@ -1241,10 +1236,12 @@ fn log_connection_closed(
     remote: SocketAddr,
     quic: &quicapi::Connection,
     closed: Result<CloseReason, h3api::ConnectionError>,
-    tunnels: u64,
-    (failed_resolves, failed_connects, failed_setup_ms): (u64, u64, u64),
-    dropped_datagrams: u64,
+    counts: &conn::Counts,
 ) {
+    let tunnels = counts.tunnels.load(Ordering::Relaxed);
+    let (failed_resolves, failed_connects, failed_setup_ms) = counts.failed_setups.read();
+    let dropped_datagrams = counts.dropped_datagrams.load(Ordering::Relaxed);
+
     // One snapshot for every transport field below, so they all describe the
     // same instant. It is also the only read of them, so the counters cost
     // nothing while the connection runs.
