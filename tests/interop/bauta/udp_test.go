@@ -3,10 +3,12 @@ package bauta
 import (
 	"bytes"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -209,7 +211,19 @@ func TestUDPAssociationEndsWithItsTCPConnection(t *testing.T) {
 // reads every capsule a client sends and discards it. So the payload draws no
 // reply, and the request goes on: a small datagram to the same target then
 // comes back.
+//
+// masque-go v0.6.0 writes "skipping capsule of type %d" to the standard logger
+// for each capsule it discards, and that line is what shows the payload
+// reached the judge as a capsule. The capsule travels on the stream and the
+// small payload in a datagram, so their order is not fixed and the log is
+// polled. The logger is the package's, which is safe to redirect because the
+// tests here do not run in parallel.
 func TestUDPPayloadInACapsuleIsDiscardedAndTheFlowGoesOn(t *testing.T) {
+	logged := &lockedBuffer{}
+	previous := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
 	j := startJudge(t)
 	target := echoUDP(t)
 	a := associate(t, startBauta(t, j.config()))
@@ -221,4 +235,28 @@ func TestUDPPayloadInACapsuleIsDiscardedAndTheFlowGoesOn(t *testing.T) {
 	if n := j.udpRequests.Load(); n != 1 {
 		t.Fatalf("the judge served %d CONNECT-UDP requests, want 1", n)
 	}
+	for end := time.Now().Add(timeout); !strings.Contains(logged.String(), "skipping capsule of type 0"); {
+		if time.Now().After(end) {
+			t.Fatalf("the judge never read a DATAGRAM capsule from bauta; masque-go logged:\n%s", logged.String())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// lockedBuffer is a bytes.Buffer that a logger and a test can share.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
