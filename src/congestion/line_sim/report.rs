@@ -1,11 +1,12 @@
 //! What a run measured, and how it is printed.
 
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use super::path::Scenario;
 use super::sim::{Second, Sim};
 use crate::congestion::Record;
-use crate::congestion::base_loss::Closed;
+use crate::congestion::base_loss::{Closed, READINGS};
 
 /// What a run measured. Rates are megabits per second of packet bytes.
 #[derive(Debug, Clone)]
@@ -197,11 +198,12 @@ pub(super) fn seconds_of(ns: u64) -> f64 {
 impl Sim {
     pub(super) fn report(&self) -> Report {
         let filled = self
+            .obs
             .seconds
             .iter()
             .rposition(|s| s.nanos > 0.0)
             .map_or(0, |i| i + 1);
-        let seconds = &self.seconds[..filled];
+        let seconds = &self.obs.seconds[..filled];
         let span = &seconds[usize::try_from(self.sc.warmup).unwrap_or(0).min(filled)..];
         let n = to_f64(u64::try_from(span.len()).unwrap_or(0)).max(1.0);
         let mbps = |bytes: u64| to_f64(bytes) * 8.0 / 1e6;
@@ -217,7 +219,7 @@ impl Sim {
             part.iter().map(|s| mbps(s.delivered)).sum::<f64>()
                 / to_f64(u64::try_from(part.len()).unwrap_or(0)).max(1.0)
         };
-        let used: Vec<&(u32, u32)> = self.spans.iter().filter(|s| s.0 > 0).collect();
+        let used: Vec<&(u32, u32)> = self.obs.spans.iter().filter(|s| s.0 > 0).collect();
         let clean = used.iter().filter(|s| s.1 == 0).count();
         Report {
             send: mbps(sent) / n,
@@ -234,37 +236,40 @@ impl Sim {
             probe_share: sum(&|s| s.probe) / time,
             delivered_end: mean_of(&seconds[filled.saturating_sub(10)..]),
             delivered_first: mean_of(&seconds[..filled.min(5)]),
-            startup_lost: self.startup_lost,
-            startup_end: self.startup_end.map(seconds_of),
-            startup_end_estimate: to_f64(self.startup_end_estimate) * 8.0 / 1e6,
+            startup_lost: self.obs.startup_lost,
+            startup_end: self.obs.startup_end.map(seconds_of),
+            startup_end_estimate: to_f64(self.obs.startup_end_estimate) * 8.0 / 1e6,
             readings: self
+                .obs
                 .readings
                 .iter()
                 .map(|&(at, ppm)| (seconds_of(at), to_f64(ppm) / 1e6))
                 .collect(),
-            probes: self.probes.iter().copied().map(seconds_of).collect(),
-            probe_packets: self.probe_packets.clone(),
-            probe_starts: self.probe_starts.clone(),
+            probes: self.obs.probes.iter().copied().map(seconds_of).collect(),
+            probe_packets: self.obs.probe_packets.clone(),
+            probe_starts: self.obs.probe_starts.clone(),
             closes: self
+                .obs
                 .closes
                 .iter()
                 .map(|(at, what)| (seconds_of(*at), what.clone()))
                 .collect(),
             min_rtt_changes: self
+                .obs
                 .min_rtt_changes
                 .iter()
                 .map(|&(at, value, lower)| (seconds_of(at), value.as_secs_f64() * 1e3, lower))
                 .collect(),
             span_empty: span.is_empty(),
-            stopped: self.stopped.map(seconds_of),
-            transferred: self.transferred.map(seconds_of),
-            resumed: self.resumed.map(|bytes| to_f64(bytes) / 1e6),
-            resumed_transfer: self.resumed_transferred.map(seconds_of),
-            timeouts: self.timeouts,
+            stopped: self.obs.stopped.map(seconds_of),
+            transferred: self.obs.transferred.map(seconds_of),
+            resumed: self.obs.resumed.map(|bytes| to_f64(bytes) / 1e6),
+            resumed_transfer: self.obs.resumed_transferred.map(seconds_of),
+            timeouts: self.obs.timeouts,
             clean_spans: to_f64(u64::try_from(clean).unwrap_or(0))
                 / to_f64(u64::try_from(used.len()).unwrap_or(0)).max(1.0),
-            per_episode: to_f64(self.episode_drops) / to_f64(self.episodes.max(1)),
-            spans: self.spans.clone(),
+            per_episode: to_f64(self.path.episode_drops) / to_f64(self.path.episodes.max(1)),
+            spans: self.obs.spans.clone(),
             seconds: seconds.to_vec(),
             record: self.c.record(),
         }
@@ -407,4 +412,58 @@ pub(super) fn both(name: &str, sc: Scenario, series: bool) -> (Report, Report) {
 /// Whether the series is printed: set `LINE_SIM_SERIES=1` with `--nocapture`.
 pub(super) fn series() -> bool {
     std::env::var_os("LINE_SIM_SERIES").is_some()
+}
+
+/// What a run observes of the controller and the path, for its report.
+pub(super) struct Observations {
+    pub(super) timeouts: u32,
+    pub(super) startup_end: Option<u64>,
+    pub(super) startup_end_estimate: u64,
+    pub(super) startup_lost: u64,
+    /// The base-loss ring as last seen, to find each new reading.
+    pub(super) seen: (usize, usize, [u64; READINGS]),
+    pub(super) readings: Vec<(u64, u64)>,
+    /// When each probe started.
+    pub(super) probes: Vec<u64>,
+    /// The packets sent while each probe held its window.
+    pub(super) probe_packets: Vec<u64>,
+    pub(super) probe_starts: Vec<(f64, f64)>,
+    /// The share missed at the latest probe entry, until `observe` takes it.
+    pub(super) entry_missed: Option<f64>,
+    /// The send times of the packets acknowledged in the last two seconds.
+    pub(super) recent_acks: VecDeque<u64>,
+    /// The latest reading's close as last seen, and the closes.
+    pub(super) closed_seen: Option<(Instant, Closed)>,
+    pub(super) closes: Vec<(u64, String)>,
+    /// The minimum RTT as last seen, and its changes.
+    pub(super) min_rtt_seen: Option<(Duration, Instant)>,
+    pub(super) min_rtt_changes: Vec<(u64, Duration, bool)>,
+    /// The latest time no probe was in progress.
+    pub(super) probe_seen: u64,
+    pub(super) stopped: Option<u64>,
+    /// Bytes that have arrived at the receiver, and when they first reached
+    /// `Scenario::transfer`.
+    pub(super) arrived: u64,
+    pub(super) transferred: Option<u64>,
+    /// Bytes that have arrived after the idle span, in all and in its first
+    /// 1, 2 and 5 s, and when they first reached `Scenario::resumed_transfer`.
+    pub(super) resumed_arrived: u64,
+    pub(super) resumed: [u64; 3],
+    pub(super) resumed_transferred: Option<u64>,
+    /// Packets sent and packets the drop stages dropped, per 100 ms.
+    pub(super) spans: Vec<(u32, u32)>,
+    pub(super) clock: u64,
+    pub(super) seconds: Vec<Second>,
+}
+
+impl Observations {
+    pub(super) fn second(&mut self, ns: u64) -> Option<&mut Second> {
+        self.seconds
+            .get_mut(usize::try_from(ns / 1_000_000_000).unwrap_or(usize::MAX))
+    }
+
+    pub(super) fn span(&mut self, ns: u64) -> Option<&mut (u32, u32)> {
+        self.spans
+            .get_mut(usize::try_from(ns / 100_000_000).unwrap_or(usize::MAX))
+    }
 }

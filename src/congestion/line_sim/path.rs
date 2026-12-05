@@ -216,6 +216,26 @@ impl Scenario {
         self.before = true;
         self
     }
+
+    /// The random drop share at `now`.
+    pub(super) fn drop_share(&self, now: u64) -> f64 {
+        self.drop_steps
+            .iter()
+            .rev()
+            .find(|&&(from, _)| now >= from * 1_000_000_000)
+            .map_or(self.drop_share, |&(_, share)| share)
+    }
+
+    /// The path's round-trip time without a queue for a packet sent at `now`.
+    pub(super) fn path_rtt(&self, now: u64) -> u64 {
+        let rtt = self
+            .rtt_steps
+            .iter()
+            .rev()
+            .find(|&&(from, _)| now >= from * 1_000_000_000)
+            .map_or(self.rtt, |&(_, rtt)| rtt);
+        nanos(rtt)
+    }
 }
 
 /// xorshift64*, seeded.
@@ -249,4 +269,106 @@ pub(super) fn mix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+/// What the path did with a packet.
+pub(super) enum Fate {
+    /// It reaches the receiver at this time.
+    Arrives(u64),
+    /// The policer or the queue dropped it.
+    Limited,
+    /// A drop stage dropped it: the random share, a listed packet, the
+    /// recorded sequence, an episode or the outage.
+    Dropped,
+}
+
+/// The path's state: its random generators, the policer, the queue, the
+/// episodes, the recorded sequence and the outage.
+pub(super) struct Path {
+    pub(super) rng: Rng,
+    pub(super) episode_rng: Rng,
+    /// The policer's tokens and when they were last added.
+    pub(super) policer_tokens: f64,
+    pub(super) policer_at: u64,
+    /// When the queue has sent everything it holds.
+    pub(super) queue_free_at: u64,
+    /// Whether the path is in a lossy episode, and until when the state
+    /// lasts.
+    pub(super) lossy: bool,
+    pub(super) state_until: u64,
+    pub(super) episodes: u64,
+    pub(super) episode_drops: u64,
+    /// How many packets have met the recorded sequence.
+    pub(super) trace_at: usize,
+    pub(super) outage_from: Option<u64>,
+}
+
+impl Path {
+    pub(super) fn new(sc: &Scenario) -> Self {
+        let mut episode_rng = Rng::new(sc.seed ^ 0x5EED_E915_0DE5);
+        let state_until = sc
+            .episodes
+            .map_or(u64::MAX, |e| episode_rng.exponential(e.quiet));
+        Self {
+            rng: Rng::new(sc.seed),
+            episode_rng,
+            policer_tokens: sc.policer.map_or(0.0, |p| p.depth),
+            policer_at: 0,
+            queue_free_at: 0,
+            lossy: false,
+            state_until,
+            episodes: 0,
+            episode_drops: 0,
+            trace_at: 0,
+            outage_from: None,
+        }
+    }
+
+    /// Passes one packet sent at `now` through the policer, the queue, the
+    /// random drop, the episodes, the outage and the delay. Returns when it
+    /// reaches the receiver, or which stage dropped it.
+    pub(super) fn carry(&mut self, sc: &Scenario, now: u64, size: u64, number: u64) -> Fate {
+        let dropped = self.rng.unit() < sc.drop_share(now) || sc.drop_packets.contains(&number);
+        let mut in_episode = false;
+        if let Some(e) = sc.episodes {
+            while now >= self.state_until {
+                self.lossy = !self.lossy;
+                let mean = if self.lossy { e.lossy } else { e.quiet };
+                self.episodes += u64::from(self.lossy);
+                self.state_until += self.episode_rng.exponential(mean);
+            }
+            in_episode = self.lossy && self.episode_rng.unit() < e.share;
+        }
+        if let Some(p) = sc.policer {
+            let elapsed = to_f64(now - self.policer_at) / 1e9;
+            self.policer_tokens = (self.policer_tokens + elapsed * p.rate).min(p.depth);
+            self.policer_at = now;
+            if self.policer_tokens < to_f64(size) {
+                return Fate::Limited;
+            }
+            self.policer_tokens -= to_f64(size);
+        }
+        let mut left = now;
+        if let Some(q) = sc.queue {
+            let backlog = to_f64(self.queue_free_at.saturating_sub(now)) / 1e9 * q.rate;
+            if backlog + to_f64(size) > q.limit {
+                return Fate::Limited;
+            }
+            left = self.queue_free_at.max(now) + to_u64(to_f64(size) / q.rate * 1e9);
+            self.queue_free_at = left;
+        }
+        let outage = match (sc.outage, self.outage_from) {
+            (Some(o), Some(from)) => now >= from && now < from + nanos(o.length),
+            _ => false,
+        };
+        let traced = sc.traced_drop(self.trace_at);
+        if sc.trace.is_some() {
+            self.trace_at += 1;
+        }
+        if dropped || traced || in_episode || outage {
+            self.episode_drops += u64::from(in_episode);
+            return Fate::Dropped;
+        }
+        Fate::Arrives(left + sc.path_rtt(now) / 2)
+    }
 }
