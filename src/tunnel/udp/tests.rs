@@ -162,6 +162,126 @@ async fn a_silent_session_ends_at_its_deadline_and_not_before() {
     );
 }
 
+/// A loopback connection whose client side gives each stream a receive
+/// window of `window` bytes, returned as the client's side and the server's.
+async fn loopback_pair_with_client_window(
+    window: u32,
+) -> (crate::quicapi::Connection, crate::quicapi::Connection) {
+    use crate::quicapi;
+
+    let (server_config, mut client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let mut transport = quicapi::TransportConfig::default();
+    transport.stream_receive_window(quicapi::VarInt::from_u32(window));
+    client_config.transport_config(std::sync::Arc::new(transport));
+
+    let bind = "127.0.0.1:0".parse().expect("bind address");
+    let server = quicapi::Endpoint::server(server_config, bind).expect("server endpoint");
+    let addr = server.local_addr().expect("local address");
+    let mut client = quicapi::Endpoint::client(bind).expect("client endpoint");
+    client.set_default_client_config(client_config);
+    let (connection, accepted) = tokio::join!(
+        client.connect(addr, "localhost").expect("start connecting"),
+        async {
+            server
+                .accept()
+                .await
+                .expect("an incoming connection")
+                .await
+                .expect("the server side of the handshake")
+        }
+    );
+    (
+        connection.expect("the client side of the handshake"),
+        accepted,
+    )
+}
+
+/// On the capsule path the idle timeout counts from the end of the write
+/// that carried the last packet to the client, not from the packet's
+/// arrival: the timeout covers the wait for work and not the work.
+///
+/// The client's stream window is smaller than the one capsule, so the
+/// write lasts until the client reads, `WRITE` after the packet arrived.
+/// The session must then live one whole `BUDGET` past the write. Counted
+/// from the arrival, it ends `BUDGET` after the packet, which is before
+/// the check below. Real time, because the write waits on the loopback.
+#[tokio::test]
+async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
+    const BUDGET: Duration = Duration::from_secs(1);
+    const WRITE: Duration = Duration::from_millis(600);
+    let packet = [7; 1200];
+
+    let (client, server) = loopback_pair_with_client_window(1000).await;
+    let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
+    // An empty DATA frame, which makes the stream known to the server and
+    // which a tunnel's reader skips.
+    send.write_all(&[0, 0])
+        .await
+        .expect("write the client's bytes");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
+    let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+    let inbound = stream.datagrams().expect("the stream's datagrams");
+
+    let config: crate::config::Config = toml::from_str(
+        r#"
+            [server]
+            listen = "127.0.0.1:0"
+            cert = "unused.pem"
+            key = "unused.pem"
+        "#,
+    )
+    .expect("the test configuration must parse");
+    let mut ctx = Context::new(
+        std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
+        server,
+        // No SETTINGS_H3_DATAGRAM, so every packet goes out as a capsule.
+        crate::h3api::PeerSettings::for_tests(false),
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        std::sync::Arc::default(),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
+        crate::quic::AuthGate::closed(),
+    );
+    ctx.stall_budget = BUDGET;
+
+    let (socket, target) = block::socket_pair().await;
+    let mut session = Session::new(stream, socket, inbound, &ctx);
+
+    // A DATA frame header of three bytes, type 0 and a two-byte length, in
+    // front of the capsule.
+    let frame_len =
+        3 + crate::capsule::encode_datagram(datagram::CONTEXT_ID_UDP_PAYLOAD, &packet).len();
+    target.send(&packet).await.expect("the target sends");
+    let arrived = tokio::time::Instant::now();
+    let reader = tokio::spawn(async move {
+        tokio::time::sleep(WRITE).await;
+        let mut frame = vec![0; frame_len];
+        recv.read_exact(&mut frame)
+            .await
+            .expect("the client reads the capsule");
+        recv
+    });
+
+    {
+        let mut run = std::pin::pin!(session.run());
+        let early = tokio::time::timeout_at(arrived + BUDGET + WRITE / 2, &mut run).await;
+        assert!(
+            early.is_err(),
+            "the session ended {:?} after the packet arrived, within one idle timeout of the \
+             end of the capsule write",
+            arrived.elapsed()
+        );
+        tokio::time::timeout(Duration::from_secs(10), &mut run)
+            .await
+            .expect("the session ends at its idle timeout");
+    }
+    assert_eq!(session.record.ended, Some(Ended::IdleTimeout));
+    assert_eq!(session.record.to_client.packets, 1);
+    let _recv = reader.await.expect("the client's reader");
+    drop((send, client));
+}
+
 /// A burst takes at most `BURST` events, and ends at the first step that
 /// ends the session.
 ///

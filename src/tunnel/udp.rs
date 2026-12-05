@@ -64,43 +64,7 @@ pub async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
         return;
     };
 
-    let stream_id = stream.id();
-    let quarter_stream_id = datagram::quarter_stream_id(stream_id);
-    let (writer, reader) = stream.split();
-    let mut session = Session {
-        stream_id,
-        quarter_stream_id,
-        socket,
-        inbound,
-        reader,
-        writer,
-        decoder: CapsuleDecoder::new(),
-        // Zero is the operator's way of switching the mitigation off, so it means
-        // "uncapped" rather than "nothing may be sent".
-        amplification: match ctx.unanswered.per_session() {
-            0 => Amplification::Uncounted,
-            budget => Amplification::Unanswered {
-                remaining: budget,
-                charged: 0,
-            },
-        },
-        datagrams: ctx
-            .quic
-            .max_datagram_size()
-            .map(|limit| DatagramPath::new(stream_id, quarter_stream_id, limit)),
-        deadline: tokio::time::Instant::now() + ctx.stall_budget,
-        record: Record {
-            remote: ctx.remote,
-            stream_id,
-            quarter_stream_id,
-            started: tokio::time::Instant::now(),
-            to_target: Count::default(),
-            to_client: Count::default(),
-            ended: None,
-        },
-        ctx,
-    };
-
+    let mut session = Session::new(stream, socket, inbound, ctx);
     session.run().await;
 
     // The drop of `session` writes the close line.
@@ -544,7 +508,48 @@ async fn before_deadline<T>(
     tokio::time::timeout_at(deadline, work).await.ok()
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    /// The session over an answered request `stream`, its target `socket` and
+    /// the datagrams it claimed, `inbound`. Its idle deadline starts now.
+    fn new(stream: Stream, socket: UdpSocket, inbound: DatagramReceiver, ctx: &'a Context) -> Self {
+        let stream_id = stream.id();
+        let quarter_stream_id = datagram::quarter_stream_id(stream_id);
+        let (writer, reader) = stream.split();
+        Session {
+            stream_id,
+            quarter_stream_id,
+            socket,
+            inbound,
+            reader,
+            writer,
+            decoder: CapsuleDecoder::new(),
+            // Zero is the operator's way of switching the mitigation off, so it means
+            // "uncapped" rather than "nothing may be sent".
+            amplification: match ctx.unanswered.per_session() {
+                0 => Amplification::Uncounted,
+                budget => Amplification::Unanswered {
+                    remaining: budget,
+                    charged: 0,
+                },
+            },
+            datagrams: ctx
+                .quic
+                .max_datagram_size()
+                .map(|limit| DatagramPath::new(stream_id, quarter_stream_id, limit)),
+            deadline: tokio::time::Instant::now() + ctx.stall_budget,
+            record: Record {
+                remote: ctx.remote,
+                stream_id,
+                quarter_stream_id,
+                started: tokio::time::Instant::now(),
+                to_target: Count::default(),
+                to_client: Count::default(),
+                ended: None,
+            },
+            ctx,
+        }
+    }
+
     /// Pumps the session until it closes, one direction at a time.
     async fn run(&mut self) {
         let stream_id = self.stream_id;
@@ -579,7 +584,8 @@ impl Session<'_> {
             // A deadline rather than a per-wait timeout, because "idle" has to
             // mean "no packet crossed the proxy", not "no bytes arrived":
             // [`Self::touch`] pushes it out when a payload reaches the target
-            // or the target answers, and nothing else does. A wait re-armed by
+            // or the target answers, and again when a capsule carrying the
+            // answer has been written, and nothing else does. A wait re-armed by
             // arrival alone would let a peer hold this session's socket,
             // buffers and tunnel slot for ever by sending bytes that complete
             // nothing, such as one byte a second into a capsule that never
@@ -728,8 +734,10 @@ impl Session<'_> {
 
     /// Pushes the idle deadline out by one timeout from now.
     ///
-    /// Called from exactly two places: when a payload reaches the target, and
-    /// when the target answers. Bytes that produce neither (a capsule still
+    /// Called when a payload reaches the target, when the target answers, and
+    /// on the capsule path once the write that carries the answer to the
+    /// client has completed, so that the write's own time is not taken from
+    /// the next wait. Bytes that produce none of these (a capsule still
     /// being assembled or skipped, a packet dropped by a budget or a full
     /// queue) leave the deadline where it is. So the timeout measures the
     /// session moving packets, not the peer sending bytes.
@@ -862,6 +870,10 @@ impl Session<'_> {
         match tokio::time::timeout(self.ctx.stall_budget, sent).await {
             Ok(Ok(())) => {
                 self.record.to_client.add(len);
+                // The packet has crossed now. The `touch` above counted its
+                // arrival; this one keeps the write's own time out of the next
+                // wait's budget.
+                self.touch();
                 Step::Continue
             }
             Ok(Err(error)) => {
