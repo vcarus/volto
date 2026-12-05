@@ -1,11 +1,14 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use proptest::prelude::*;
 use serde::Deserialize as _;
 
+use super::first::*;
 use super::*;
 // The key every test masks under: the bytes 0 to 31.
 use crate::config::tests::OBFUSCATION_KEY as KEY;
+use crate::quicapi::ConnectionId;
 
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 
