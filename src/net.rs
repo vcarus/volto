@@ -315,7 +315,7 @@ pub const BURST_LOOKUPS: usize = 32;
 /// lookup slot is taken, and one reload at a time needs one thread of it. The
 /// rest is for the day another user appears, and so that the arithmetic below
 /// never has to be exact. D90 says to recompute this when one does.
-pub const LOOKUP_FREE_THREADS: usize = 64;
+const LOOKUP_FREE_THREADS: usize = 64;
 
 /// Connections the blocking pool is sized to reserve a lookup slot for.
 ///
@@ -325,7 +325,7 @@ pub const LOOKUP_FREE_THREADS: usize = 64;
 /// have their slot, but the server-wide reserved allowance
 /// ([`reserved_lookups`]) has fewer permits than there are connections, so a
 /// reserved lookup may wait for another connection's to finish.
-pub const RESERVED_LOOKUP_CEILING: usize = 1024;
+const RESERVED_LOOKUP_CEILING: usize = 1024;
 
 /// Reserved-slot lookups the whole server may have in flight at once:
 /// `min(max_connections, 1024)`, and the ceiling when `max_connections` is `0`.
@@ -337,7 +337,7 @@ pub const RESERVED_LOOKUP_CEILING: usize = 1024;
 // A `u32` is always a `usize` on both supported targets, and a `const fn` may
 // not call `TryFrom` to say so.
 #[allow(clippy::as_conversions)]
-pub const fn reserved_lookups(max_connections: u32) -> usize {
+const fn reserved_lookups(max_connections: u32) -> usize {
     // `0` is "uncapped", so the ceiling is the answer.
     if max_connections == 0 || max_connections as usize > RESERVED_LOOKUP_CEILING {
         RESERVED_LOOKUP_CEILING
@@ -351,14 +351,14 @@ pub const fn reserved_lookups(max_connections: u32) -> usize {
 /// Sized from the configuration rather than left at tokio's 512 so that the two
 /// numbers that matter are related on purpose: every connection's reserved
 /// lookup slot has a thread to run on, the shared allowance has its own, and
-/// [`LOOKUP_FREE_THREADS`] are left over. Threads are created on demand and
+/// `LOOKUP_FREE_THREADS` are left over. Threads are created on demand and
 /// reaped when idle, so this is a ceiling and not an allocation: a server with
 /// three clients holds three of them.
 ///
 /// Startup-only: a `SIGHUP` that raises `max_connections` does not resize the
-/// pool, and does not grow [`reserved_lookups`] either, so the reservation for
+/// pool, and does not grow `reserved_lookups` either, so the reservation for
 /// the connections it adds is best-effort in the same way
-/// [`RESERVED_LOOKUP_CEILING`] describes.
+/// `RESERVED_LOOKUP_CEILING` describes.
 pub const fn blocking_pool_size(max_connections: u32) -> usize {
     reserved_lookups(max_connections) + SHARED_LOOKUPS + LOOKUP_FREE_THREADS
 }
@@ -428,7 +428,7 @@ impl ResolverBudget {
 /// each preferred lookup as it would without this rule, and starts few of the
 /// second lookups beside them. A second lookup that is not started at once is
 /// asked for later, if it is needed at all ([`OtherFamily`]).
-pub const SPARE_BURST_IN_USE: usize = BURST_LOOKUPS / 2;
+const SPARE_BURST_IN_USE: usize = BURST_LOOKUPS / 2;
 
 /// What one connection may ask the resolver to do at once.
 ///
@@ -440,7 +440,7 @@ pub const SPARE_BURST_IN_USE: usize = BURST_LOOKUPS / 2;
 ///   outright: at worst its lookups run one at a time. This is the guarantee,
 ///   with the one limit the next sentence states; the shared allowance is only
 ///   ever an optimisation on top of it. After heavy connection turnover a
-///   reserved lookup may wait for a permit of [`reserved_lookups`] that a
+///   reserved lookup may wait for a permit of `reserved_lookups` that a
 ///   closed connection's lookup still holds, which is bounded by the host
 ///   resolver's timeout.
 /// * **[`BURST_LOOKUPS`] from the shared allowance**, so ordinary use (a
@@ -491,7 +491,7 @@ impl ConnectionResolver {
     ///
     /// This lookup takes its slot exactly as [`lookup`](Self::lookup) does.
     /// Once it holds one, `other` is started at once if a slot of the shared
-    /// allowance is spare ([`SPARE_BURST_IN_USE`]), and is left unstarted
+    /// allowance is spare (`SPARE_BURST_IN_USE`), and is left unstarted
     /// otherwise. Either way the answer
     /// returned is this family's alone, and it does not wait for `other`.
     ///
