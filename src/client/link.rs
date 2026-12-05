@@ -25,7 +25,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use super::as_client::AsClient;
 use super::config::Address;
@@ -178,10 +178,22 @@ impl Link {
     fn release_after_goaway(&self, connection: &ClientConnection) {
         let mut goaway = connection.goaway();
         let state = Arc::downgrade(&self.state);
+        let server = self.server.to_string();
         tokio::spawn(async move {
             // An identifier, or the sender gone: either way the connection
             // takes no new request.
-            let _ = goaway.wait_for(Option::is_some).await;
+            let identifier = goaway
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|seen| *seen);
+            if let Some(identifier) = identifier {
+                debug!(
+                    %server,
+                    identifier,
+                    "the server sent GOAWAY; new requests go to a new connection"
+                );
+            }
             let Some(state) = state.upgrade() else {
                 return;
             };

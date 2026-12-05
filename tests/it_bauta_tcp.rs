@@ -400,6 +400,7 @@ async fn a_restarted_server_is_reached_on_a_new_connection() {
 /// one has drained. Its SOCKS5 answer arrives then, and its tunnel works.
 #[tokio::test]
 async fn after_goaway_a_new_request_goes_to_a_new_connection() {
+    let log = common::SharedBuffer::shared("volto=debug");
     let mut server = TestServer::start().await;
     let target = spawn_echo_target().await;
     let bauta = start_bauta(&server, "unused").await;
@@ -408,17 +409,26 @@ async fn after_goaway_a_new_request_goes_to_a_new_connection() {
     assert_eq!(reply, SUCCEEDED);
     assert_eq!(echo(&mut old, b"one").await, b"one");
 
+    let mark = log.mark();
     server.shutdown();
-    // The GOAWAY leaves on the control stream when the shutdown fires. A
-    // round trip on the old tunnel, and a moment more, let it arrive.
     assert_eq!(
         echo(&mut old, b"two").await,
         b"two",
         "the old tunnel goes on"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The client's line says the connection takes no new request, so the
+    // request below cannot be sent on it.
+    log.wait_for_line(
+        mark,
+        &[
+            "the server sent GOAWAY",
+            &format!("server={} ", server.addr),
+        ],
+    )
+    .await;
 
     let new = tokio::spawn(connect_to(bauta.addr, target));
+    // A negative window: the request must still be waiting after it.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
         !new.is_finished(),
