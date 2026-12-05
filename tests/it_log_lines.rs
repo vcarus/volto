@@ -45,10 +45,13 @@
 //! rather than an accident.
 //!
 //! Comments are excluded, so the prose explaining a line does not count as the
-//! line. `#[cfg(test)]` items are excluded, and so is a file its parent
-//! declares under `#[cfg(test)]`, so the syslog-formatter test in
-//! `subscriber/tests.rs` — which writes one event per level on
-//! purpose — is not mistaken for something a peer can reach.
+//! line. Test-only items are excluded, and so is a file its parent declares
+//! test-only, so the syslog-formatter test in `subscriber/tests.rs` — which
+//! writes one event per level on purpose — is not mistaken for something a
+//! peer can reach. An item is test-only when its `#[cfg]` can hold only under
+//! `test`: `#[cfg(test)]`, and a compound such as `#[cfg(all(test, unix))]`.
+//! `#[cfg(any(test, feature = "x"))]` is production code, because a build
+//! with the feature compiles it.
 //!
 //! # What this gate does *not* claim
 //!
@@ -1015,14 +1018,14 @@ fn well_formed(id: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
 }
 
-/// `text` with the comments and the `#[cfg(test)]` items blanked out, line for
-/// line.
+/// `text` with the comments and the test-only items blanked out, line for
+/// line; see [`test_only_attribute`] for what marks one.
 ///
 /// Line for line matters: the result is joined back together with newlines and
 /// keeps the same line count as the file, so an offset into it still names a
 /// line an operator can open.
 ///
-/// A `#[cfg(test)]` item is skipped to its own end rather than to the end of
+/// A test-only item is skipped to its own end rather than to the end of
 /// the file, because several of them in this crate are a single function, a
 /// single `impl` or a single `const` with production code after them
 /// (`logfmt::Sampler::seen`, `h3::frame`'s test-only accessor,
@@ -1038,8 +1041,8 @@ fn production_code(text: &str) -> String {
     let mut at = 0;
     while at < code.len() {
         let rest = &code[at..];
-        if rest.starts_with(TEST_ONLY) {
-            let len = test_item_len(&code, at);
+        if let Some(attribute) = test_only_attribute(rest) {
+            let len = test_item_len(&code, at, attribute);
             out.extend(rest[..len].chars().filter(|ch| *ch == '\n'));
             at += len;
             continue;
@@ -1053,11 +1056,50 @@ fn production_code(text: &str) -> String {
     out
 }
 
-/// The attribute that marks an item as test code.
-const TEST_ONLY: &str = "#[cfg(test)]";
+/// The length in bytes of the `#[cfg(...)]` attribute at the start of `rest`
+/// when it marks its item as test code, and `None` otherwise.
+///
+/// It does when its predicate can hold only under `test`; see
+/// [`requires_test`]. So `#[cfg(test)]` and `#[cfg(all(test, unix))]` mark
+/// test code, and `#[cfg(any(test, feature = "x"))]` and `#[cfg(not(test))]`
+/// mark code that a production build can compile.
+fn test_only_attribute(rest: &str) -> Option<usize> {
+    if !rest.starts_with("#[cfg(") {
+        return None;
+    }
+    let len = balanced_len(rest);
+    let predicate = rest[..len].strip_prefix("#[cfg(")?.strip_suffix(")]")?;
+    requires_test(predicate).then_some(len)
+}
 
-/// The length in bytes of the `#[cfg(test)]` item that starts at byte `at` of
-/// `code`, the attribute included.
+/// Whether a `cfg` predicate can hold only when `test` does: `test` itself, an
+/// `all(...)` with such a predicate among its arguments, or an `any(...)` whose
+/// every argument is one. `not(...)` and every other predicate can hold in a
+/// production build.
+fn requires_test(predicate: &str) -> bool {
+    let predicate = predicate.trim();
+    let inner = |name: &str| {
+        predicate
+            .strip_prefix(name)
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.strip_suffix(')'))
+    };
+    if predicate == "test" {
+        return true;
+    }
+    if let Some(all) = inner("all") {
+        return arguments(all).into_iter().any(requires_test);
+    }
+    if let Some(any) = inner("any") {
+        let options = arguments(any);
+        return !options.is_empty() && options.into_iter().all(requires_test);
+    }
+    false
+}
+
+/// The length in bytes of the test-only item that starts at byte `at` of
+/// `code`, its attribute included, the attribute being `attribute` bytes long.
 ///
 /// The item ends at the brace that closes its body, at a `;` or a `,` outside
 /// any bracket, or just before a bracket that closes one it is inside. Literals
@@ -1070,9 +1112,9 @@ const TEST_ONLY: &str = "#[cfg(test)]";
 /// production code and hide a statement nobody has accounted for. No rule here
 /// can produce it as long as the brackets in the item balance, which the Rust
 /// compiler already requires.
-fn test_item_len(code: &str, at: usize) -> usize {
+fn test_item_len(code: &str, at: usize, attribute: usize) -> usize {
     let mut depth = 0isize;
-    let mut index = at + TEST_ONLY.len();
+    let mut index = at + attribute;
 
     while index < code.len() {
         if let Some(len) = literal_len(code, index) {
@@ -1100,8 +1142,9 @@ fn test_item_len(code: &str, at: usize) -> usize {
     code.len() - at
 }
 
-/// The names of the modules `text` declares under `#[cfg(test)]` with their
-/// body in a file of their own, such as `tests` for `#[cfg(test)] mod tests;`.
+/// The names of the modules `text` declares test-only with their body in a
+/// file of their own, such as `tests` for `#[cfg(test)] mod tests;` and for
+/// `#[cfg(all(test, unix))] mod tests;`.
 ///
 /// [`production_code`] cannot blank such a module, because the attribute is in
 /// the parent's text and the body in another file. [`is_test_file`] uses this
@@ -1116,9 +1159,9 @@ fn test_module_files(text: &str) -> BTreeSet<String> {
     let mut at = 0;
     while at < code.len() {
         let rest = &code[at..];
-        if rest.starts_with(TEST_ONLY) {
-            let len = test_item_len(&code, at);
-            if let Some(name) = file_module_name(&rest[TEST_ONLY.len()..len]) {
+        if let Some(attribute) = test_only_attribute(rest) {
+            let len = test_item_len(&code, at, attribute);
+            if let Some(name) = file_module_name(&rest[attribute..len]) {
                 names.insert(name.to_string());
             }
             at += len;
@@ -1152,8 +1195,8 @@ fn file_module_name(item: &str) -> Option<&str> {
 }
 
 /// Whether the file at `relative`, a path under `src/`, is test code as a
-/// whole: the module file that declares it does so under `#[cfg(test)]`, or is
-/// such a file itself.
+/// whole: the module file that declares it does so test-only, or is such a
+/// file itself.
 ///
 /// This is how D133 lays out a test module of 300 lines or more: a sibling
 /// `tests.rs`, declared with `#[cfg(test)] mod tests;`. Nothing in that file's
@@ -2446,6 +2489,37 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     ] {
         assert_eq!(is_test_file(Path::new(file), &read), test, "{file}");
     }
+
+    // A compound `cfg` that can hold only under `test` marks test code, as
+    // `#[cfg(test)]` does, for an item and for a module in a file of its own.
+    // One that a production build can satisfy does not: `any(test, ..)` holds
+    // under the feature alone, and `not(test)` holds outside tests.
+    let compound = production_code(
+        "#[cfg(all(test, unix))]\n\
+         fn t() { warn!(\"test-only\"); }\n\
+         #[cfg(any(test, feature = \"x\"))]\n\
+         fn f() { warn!(log_id = \"aa00bb11\", \"under a feature too\"); }\n\
+         #[cfg(not(test))]\n\
+         fn g() { warn!(log_id = \"cc22dd33\", \"outside tests\"); }\n",
+    );
+    assert_eq!(
+        log_statements("x.rs", &compound)
+            .iter()
+            .map(|s| (s.line, s.message.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(4, "under a feature too"), (6, "outside tests")]
+    );
+    let compound_tree = std::collections::BTreeMap::from([(
+        "lib.rs",
+        "#[cfg(all(test, unix))]\nmod tests;\n#[cfg(any(test, feature = \"x\"))]\nmod helpers;\n",
+    )]);
+    let read = |path: &Path| {
+        compound_tree
+            .get(path.to_str()?)
+            .map(|text| text.to_string())
+    };
+    assert!(is_test_file(Path::new("tests.rs"), &read));
+    assert!(!is_test_file(Path::new("helpers.rs"), &read));
 
     // A test-only item with no braces ends at its `;`, and the production
     // code after it is still read.
