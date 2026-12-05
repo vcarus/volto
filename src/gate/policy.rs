@@ -74,9 +74,9 @@ pub(super) fn follow(memory: &mut Memory, new: Arc<Policy>) {
 /// without being rebuilt, since rebuilding it would mean rebinding the port.
 ///
 /// The policy sits under one lock with the hold and the replay record, which
-/// live here rather than in [`Gate`](super::Gate) because a reload has to reach the hold: a
-/// policy without a key clears it. A receive batch takes the lock once and
-/// reads the policy under it.
+/// live here rather than in [`Gate`](super::Gate) because a reload has to
+/// reach the hold: a policy without a key clears it. A receive batch takes the
+/// lock once and reads the policy under it.
 ///
 /// The flag beside it answers "is the gate on at all" without taking the lock,
 /// because a gate that is off is the shipped default. A gate that is off then
@@ -154,9 +154,9 @@ impl Expected {
     }
 
     /// Stops every new handshake at the socket, for the rest of the process:
-    /// from the next receive call on, [`Gate`](super::Gate) drops every datagram that
-    /// starts with an Initial packet, whatever the policy says and whether it
-    /// is on or off, and delivers nothing more out of the hold.
+    /// from the next receive call on, [`Gate`](super::Gate) drops every
+    /// datagram that starts with an Initial packet, whatever the policy says
+    /// and whether it is on or off, and delivers nothing more out of the hold.
     ///
     /// `Server::drain` calls this just before it removes the endpoint's server
     /// configuration. Without it the shutdown grace is the one time the

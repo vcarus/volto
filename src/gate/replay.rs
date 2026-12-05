@@ -81,3 +81,40 @@ impl Replay {
         self.order.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, 1], port))
+    }
+
+    /// The same `enc` is admitted again from its own address and refused from
+    /// any other.
+    #[test]
+    fn a_replay_is_an_enc_seen_from_another_address() {
+        let mut replay = Replay::new();
+        assert!(replay.admit(b"enc-one", addr(1)));
+        assert!(replay.admit(b"enc-one", addr(1)));
+        assert!(!replay.admit(b"enc-one", addr(2)));
+        assert!(replay.admit(b"enc-two", addr(2)));
+        assert_eq!(replay.len(), 2);
+    }
+
+    /// At the limit the oldest entry goes and the newest stays.
+    #[test]
+    fn a_full_replay_record_forgets_its_oldest_entry() {
+        let mut replay = Replay::new();
+        for i in 0..REPLAY_ENTRIES {
+            assert!(replay.admit(&i.to_be_bytes(), addr(1)));
+        }
+        assert_eq!(replay.len(), REPLAY_ENTRIES);
+        assert!(replay.admit(b"one more", addr(1)));
+        assert_eq!(replay.len(), REPLAY_ENTRIES);
+        // The first entry is gone, so its copy from elsewhere is not caught;
+        // the second is still there.
+        assert!(replay.admit(&0usize.to_be_bytes(), addr(2)));
+        assert!(!replay.admit(&2usize.to_be_bytes(), addr(2)));
+    }
+}

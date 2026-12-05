@@ -58,9 +58,10 @@ pub(super) enum Classified {
 /// What should happen to one datagram, as far as it can be said without
 /// reading its ClientHello: passed, refused, or opened as a first Initial.
 ///
-/// A function of the datagram's bytes alone, with no socket: the [`judgement`](super::judgement)
-/// and [`Screening`](super::Screening) seams reach it without a bound port, and the receive path
-/// is the only code that knows about batches, strides and blinding.
+/// A function of the datagram's bytes alone, with no socket: the
+/// [`judgement`](super::judgement) and [`Screening`](super::Screening) seams
+/// reach it without a bound port, and the receive path is the only code that
+/// knows about batches, strides and blinding.
 ///
 /// `coalesced` asks for the Initial packets behind the first as well
 /// ([`coalesced_frames`]), which only the hold reads.

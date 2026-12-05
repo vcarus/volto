@@ -1,6 +1,7 @@
 //! The state the gate keeps while an ECH key is configured: first flights held
-//! until their ClientHello is whole, and the record of every ECH flight a key
-//! opened.
+//! until their ClientHello is whole. The record of every ECH flight a key
+//! opened is in `replay`, and the rule table a whole flight is judged by in
+//! `judge`.
 //!
 //! Everything here is fed by datagrams nobody has authenticated, so every part
 //! of it is bounded by a constant below, and each constant says why it has the
@@ -529,39 +530,10 @@ impl Memory {
 
 #[cfg(test)]
 mod tests {
-    use super::super::replay::REPLAY_ENTRIES;
     use super::*;
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([192, 0, 2, 1], port))
-    }
-
-    /// The same `enc` is admitted again from its own address and refused from
-    /// any other.
-    #[test]
-    fn a_replay_is_an_enc_seen_from_another_address() {
-        let mut replay = Replay::new();
-        assert!(replay.admit(b"enc-one", addr(1)));
-        assert!(replay.admit(b"enc-one", addr(1)));
-        assert!(!replay.admit(b"enc-one", addr(2)));
-        assert!(replay.admit(b"enc-two", addr(2)));
-        assert_eq!(replay.len(), 2);
-    }
-
-    /// At the limit the oldest entry goes and the newest stays.
-    #[test]
-    fn a_full_replay_record_forgets_its_oldest_entry() {
-        let mut replay = Replay::new();
-        for i in 0..REPLAY_ENTRIES {
-            assert!(replay.admit(&i.to_be_bytes(), addr(1)));
-        }
-        assert_eq!(replay.len(), REPLAY_ENTRIES);
-        assert!(replay.admit(b"one more", addr(1)));
-        assert_eq!(replay.len(), REPLAY_ENTRIES);
-        // The first entry is gone, so its copy from elsewhere is not caught;
-        // the second is still there.
-        assert!(replay.admit(&0usize.to_be_bytes(), addr(2)));
-        assert!(!replay.admit(&2usize.to_be_bytes(), addr(2)));
     }
 
     /// Hands `memory` one datagram from `from`, addressed to `dcid`, and says
