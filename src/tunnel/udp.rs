@@ -52,7 +52,7 @@ mod block;
 mod path;
 
 use block::PacketBlock;
-pub use block::{RECV_BLOCK_SIZE, RECV_WINDOW};
+pub use block::RECV_BLOCK_SIZE;
 use path::DatagramPath;
 
 /// Path prefix of the RFC 9298 §2 default URI template.

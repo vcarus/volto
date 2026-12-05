@@ -21,7 +21,7 @@ use crate::h3api;
 /// into the receiving thread's overflow buffer and is copied out of it, which
 /// costs one copy on a packet the datagram path drops anyway. On the capsule
 /// path that copy is the only one the packet costs.
-pub const RECV_WINDOW: usize = 2 * 1024;
+const RECV_WINDOW: usize = 2 * 1024;
 
 /// The block a session receives its target's packets into.
 ///
@@ -38,7 +38,7 @@ pub const RECV_WINDOW: usize = 2 * 1024;
 ///
 /// # The arithmetic
 ///
-/// A block is replaced only once fewer than the room plus [`RECV_WINDOW`]
+/// A block is replaced only once fewer than the room plus `RECV_WINDOW`
 /// bytes are left in it, at most 11 + 2048 = 2059, so at least 14325 bytes of
 /// it have been used by then. A packet that is sent uses the room plus its
 /// length; one that is dropped uses none, because the next packet is received
