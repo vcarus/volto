@@ -385,6 +385,16 @@ func TestConcurrentSessionsDoNotCrossTalk(t *testing.T) {
 		sessions[i] = session
 	}
 
+	assertSessionsDoNotCrossTalk(t, sessions, tags)
+}
+
+// assertSessionsDoNotCrossTalk runs four rounds on sessions, each opened to an
+// echo target that tags its replies with the byte of the same index in tags.
+// Every session is written to before any is read, so the packets are in flight
+// together, and each reply has to carry its own session's tag and payload.
+func assertSessionsDoNotCrossTalk(t *testing.T, sessions []*masque.Conn, tags []byte) {
+	t.Helper()
+
 	for round := 0; round < 4; round++ {
 		payloads := make([][]byte, len(sessions))
 		for i, session := range sessions {
@@ -459,31 +469,7 @@ func TestSessionsPastQuarterStreamID64DoNotCrossTalk(t *testing.T) {
 		sessions[i] = session
 	}
 
-	for round := 0; round < 4; round++ {
-		payloads := make([][]byte, len(sessions))
-		for i, session := range sessions {
-			payloads[i] = []byte(fmt.Sprintf("session-%d-round-%d", i, round))
-			if err := session.SetReadDeadline(time.Now().Add(exchangeTimeout)); err != nil {
-				t.Fatalf("session %d: setting a read deadline: %v", i, err)
-			}
-			if _, err := session.WriteTo(payloads[i], nil); err != nil {
-				t.Fatalf("session %d: sending: %v", i, err)
-			}
-		}
-
-		for i, session := range sessions {
-			buf := make([]byte, 65535)
-			n, _, err := session.ReadFrom(buf)
-			if err != nil {
-				t.Fatalf("session %d round %d: reading the reply: %v", i, round, err)
-			}
-			want := append([]byte{tags[i]}, payloads[i]...)
-			if string(buf[:n]) != string(want) {
-				t.Fatalf("session %d round %d: reply = %q, want %q (a reply tagged for another session means datagrams are misrouted)",
-					i, round, buf[:n], want)
-			}
-		}
-	}
+	assertSessionsDoNotCrossTalk(t, sessions, tags)
 
 	// masque-go keeps a session's stream to itself, so the server's log is
 	// where the two-byte Quarter Stream IDs are seen.

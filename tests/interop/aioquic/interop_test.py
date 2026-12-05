@@ -450,6 +450,30 @@ async def test_udp_session_round_trips():
         transport.close()
 
 
+async def udp_sessions_do_not_cross_talk(client, streams, tags):
+    """Four rounds on the sessions on streams, each opened to an echo target
+    that tags its replies with the byte of the same index in tags.
+
+    Every session is written to before any is read, so the datagrams are in
+    flight together, and each reply has to carry its own session's tag and
+    payload.
+    """
+    for round_number in range(4):
+        payloads = []
+        for stream_id in streams:
+            payload = f"session-{stream_id}-round-{round_number}".encode()
+            payloads.append(payload)
+            client.send_udp(stream_id, payload)
+
+        for stream_id, payload, tag in zip(streams, payloads, tags):
+            reply = await client.recv_udp(stream_id)
+            want = bytes([tag]) + payload
+            assert reply == want, (
+                f"{reply!r} != {want!r} (a reply tagged for another "
+                "session means datagrams are misrouted)"
+            )
+
+
 async def test_udp_sessions_do_not_cross_talk():
     """Three sessions on one connection: the Quarter-Stream-ID baseline."""
     tags = [0xB1, 0xB2, 0xB3]
@@ -462,20 +486,7 @@ async def test_udp_sessions_do_not_cross_talk():
                 transports.append(transport)
                 streams.append(await client.connect_udp(host, port))
 
-            for round_number in range(4):
-                payloads = []
-                for stream_id in streams:
-                    payload = f"session-{stream_id}-round-{round_number}".encode()
-                    payloads.append(payload)
-                    client.send_udp(stream_id, payload)
-
-                for stream_id, payload, tag in zip(streams, payloads, tags):
-                    reply = await client.recv_udp(stream_id)
-                    want = bytes([tag]) + payload
-                    assert reply == want, (
-                        f"{reply!r} != {want!r} (a reply tagged for another "
-                        "session means datagrams are misrouted)"
-                    )
+            await udp_sessions_do_not_cross_talk(client, streams, tags)
     finally:
         for transport in transports:
             transport.close()
@@ -510,20 +521,7 @@ async def test_udp_sessions_past_quarter_stream_id_64_do_not_cross_talk():
                 assert stream_id // 4 >= 64, f"stream {stream_id} has a one-byte quarter"
                 streams.append(stream_id)
 
-            for round_number in range(4):
-                payloads = []
-                for stream_id in streams:
-                    payload = f"session-{stream_id}-round-{round_number}".encode()
-                    payloads.append(payload)
-                    client.send_udp(stream_id, payload)
-
-                for stream_id, payload, tag in zip(streams, payloads, tags):
-                    reply = await client.recv_udp(stream_id)
-                    want = bytes([tag]) + payload
-                    assert reply == want, (
-                        f"{reply!r} != {want!r} (a reply tagged for another "
-                        "session means datagrams are misrouted)"
-                    )
+            await udp_sessions_do_not_cross_talk(client, streams, tags)
     finally:
         for transport in transports:
             transport.close()
