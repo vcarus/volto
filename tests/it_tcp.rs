@@ -122,8 +122,8 @@ async fn spawn_slow_counting_target() -> SocketAddr {
 /// FIN arriving with the last of them rather than after a pause.
 ///
 /// It pins the watcher on the zero-length read rather than `received_reset`;
-/// `Reader::reset_by_peer` in `src/h3/stream.rs` says why. It also pins that a
-/// FIN queued behind a parked write is not read as a reset. Multi-threaded, so
+/// `Reader::reset_by_peer` in `src/h3/stream/reader.rs` says why. It also pins
+/// that a FIN queued behind a parked write is not read as a reset. Multi-threaded, so
 /// the server's tasks and the client's run on separate workers.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_burst_upload_that_outruns_the_target_still_half_closes_cleanly() {
@@ -875,7 +875,7 @@ async fn spawn_mute_target() -> SocketAddr {
 /// real client: with room for one tunnel, the next CONNECT is refused until the
 /// abandoned one is closed. The RST the same paragraph asks for is deliberately
 /// *not* asserted — the socket is in FIN_WAIT_2 by then, where Linux sends none;
-/// `tcp::abort_target` has the platform note.
+/// `tcp::relay::abort_target` has the platform note.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tunnel_abandoned_after_its_own_fin_frees_its_slot() {
     let server = TestServer::start_with(&format!(
@@ -2071,8 +2071,9 @@ async fn a_trailer_section_on_a_live_tunnel_ends_the_connection() {
 /// the stream or the QUIC connection, it MUST close the TCP connection", on the
 /// one path where the tunnel is torn down before it ever carried a byte.
 ///
-/// Two guards answer this, `frame::misplaced` and the `Item::Frame` arm of
-/// `body_piece` in `src/h3/stream.rs`. With the first made to allow HEADERS on
+/// Two guards answer this, `frame::misplaced` in `src/h3/frame/placement.rs`
+/// and the `Item::Frame` arm of `body_piece` in `src/h3/stream/reader.rs`. With
+/// the first made to allow HEADERS on
 /// a tunnel, the second still gives the same verdict, so the test must not be
 /// narrowed to the first.
 ///

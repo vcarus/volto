@@ -332,6 +332,12 @@ async fn unknown_context_ids_are_dropped_without_ending_the_session() {
 
 /// A datagram for a Quarter Stream ID with no session must be dropped, not
 /// treated as a connection error.
+///
+/// `qsid + 4242` is above every ID claimed so far, so the router holds the
+/// datagram for `EARLY_DATAGRAM_HOLD` before it discards it: the path reached
+/// here is the hold. The plain drop, for an ID below the highest claim, is
+/// reached by `closing_the_request_stream_ends_the_session` and
+/// `a_reset_request_stream_ends_its_session`.
 #[tokio::test]
 async fn datagrams_for_unknown_sessions_are_dropped() {
     let server = TestServer::start().await;
@@ -1494,8 +1500,10 @@ async fn a_session_200_the_peer_will_not_take_is_reset() {
 ///
 /// The control at the end is what makes "nothing arrived" a measurement rather
 /// than a broken target: a second, ordinary connection opens a session to the
-/// same target and one payload must be counted. The four above were sent, and
-/// processed, before that connection's handshake began.
+/// same target and one payload must be counted. The four above have left the
+/// client before that connection's handshake begins, which the test checks by
+/// the client's count of datagram frames sent. That the server has processed
+/// them by then is not checked; on loopback they lead by several round trips.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_200_never_landed_forwards_nothing() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
@@ -1526,6 +1534,16 @@ async fn a_session_whose_200_never_landed_forwards_nothing() {
     for round in 0u8..4 {
         send_udp_payload(&connection, quarter_stream_id, &[b'x', round]);
     }
+    // Queued is not sent: wait until all four have left in packets, so the
+    // control below starts after them. They are the only datagrams this
+    // connection sends.
+    tokio::time::timeout(TIMEOUT, async {
+        while connection.stats().frame_tx.datagram < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the four datagrams must leave the client");
 
     let mut client = H3Client::connect(&server).await;
     let (control, _stream) = open_udp_session(&mut client, &server, target).await;

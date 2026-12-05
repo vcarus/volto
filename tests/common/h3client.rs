@@ -9,9 +9,10 @@
 //! # What sharing the codec costs
 //!
 //! A mistake in framing or QPACK is made by both ends and is invisible here.
-//! The `interop` job is the independent judge: masque-go for CONNECT-UDP,
-//! aioquic for CONNECT-UDP and classic CONNECT. What this suite asserts in full
-//! is the behaviour above the codec. `it_settings` decodes the server's
+//! The `interop` job is the independent judge: masque-go for CONNECT-UDP, and
+//! aioquic, sing-box and curl for CONNECT-UDP and classic CONNECT
+//! (`docs/architecture.md` lists what each asserts). What this suite asserts
+//! in full is the behaviour above the codec. `it_settings` decodes the server's
 //! SETTINGS from raw bytes with its own reader.
 //!
 //! # What an abandoned stream puts on the wire
