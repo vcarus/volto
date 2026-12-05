@@ -26,7 +26,6 @@ use aws_lc_sys as sys;
 use zeroize::Zeroizing;
 
 use super::ffi::{self, EchKeys, HpkeCtx, HpkeKey, OpensslBytes};
-use crate::base64::base64;
 use crate::hello::EchOuter;
 
 /// The ECHConfig version this server writes and reads. RFC 9849 §4:
@@ -156,7 +155,7 @@ impl EchKey {
     /// [`Self::config_list`] in standard base64 with padding (RFC 4648 §4),
     /// the form Surge's `ech-config` takes.
     pub fn config_list_base64(&self) -> String {
-        base64(&self.config_list())
+        crate::base64::encode(&self.config_list())
     }
 
     /// The one serialized ECHConfig.

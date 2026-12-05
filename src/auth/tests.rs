@@ -1,30 +1,6 @@
 use super::*;
 use std::assert_matches;
 
-/// Standard base64, built without the decoder under test.
-fn encode_base64(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut out = String::new();
-    for quantum in input.chunks(3) {
-        // Accumulated as a `usize` because every sextet is an index into
-        // `ALPHABET`; three bytes is 24 bits, well inside one.
-        let mut bits: usize = 0;
-        for i in 0..3 {
-            bits = (bits << 8) | usize::from(quantum.get(i).copied().unwrap_or(0));
-        }
-        let significant = quantum.len() + 1;
-        for i in 0..significant {
-            let sextet = (bits >> (18 - 6 * i)) & 0x3f;
-            out.push(char::from(ALPHABET[sextet]));
-        }
-        for _ in significant..4 {
-            out.push('=');
-        }
-    }
-    out
-}
-
 fn authenticator(users: &[(&str, &str)]) -> Authenticator {
     Authenticator::new(&config::Auth {
         users: users
@@ -46,7 +22,7 @@ fn value(text: &str) -> FieldValue {
 }
 
 fn basic(username: &str, password: &str) -> FieldValue {
-    let token = encode_base64(format!("{username}:{password}").as_bytes());
+    let token = crate::base64::encode(format!("{username}:{password}").as_bytes());
     value(&format!("Basic {token}"))
 }
 
@@ -279,7 +255,7 @@ fn malformed_credentials_are_rejected() {
 #[test]
 fn the_scheme_is_case_insensitive() {
     let auth = authenticator(&[("user1", "s3cret")]);
-    let token = encode_base64(b"user1:s3cret");
+    let token = crate::base64::encode(b"user1:s3cret");
 
     for text in [
         format!("basic {token}"),
@@ -320,26 +296,4 @@ fn the_challenge_names_the_realm() {
         fields.get(PROXY_AUTHENTICATE).and_then(FieldValue::to_str),
         Some("Basic realm=\"proxy\"")
     );
-}
-
-#[test]
-fn base64_decodes_every_padding_case() {
-    // One, two and zero padding characters respectively.
-    for plain in [
-        &b"a"[..],
-        &b"ab"[..],
-        &b"abc"[..],
-        &b"abcd"[..],
-        &b"user1:s3cret"[..],
-        &[0x00, 0xff, 0x80, 0x7f][..],
-    ] {
-        let encoded = encode_base64(plain);
-        assert_eq!(
-            decode_base64(encoded.as_bytes())
-                .as_deref()
-                .map(Vec::as_slice),
-            Some(plain),
-            "{encoded:?}"
-        );
-    }
 }

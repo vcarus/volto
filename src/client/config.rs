@@ -238,7 +238,7 @@ impl Config {
         )?;
         let mut settings = ClientSettings::new(fingerprint);
         if let Some(text) = &server.ech_config {
-            let list = crate::base64::decode_base64(text.as_bytes())
+            let list = crate::base64::decode(text.as_bytes())
                 .context("server.ech_config is not base64")?;
             settings.ech_config_list = Some(list.to_vec());
         }
@@ -339,7 +339,7 @@ fn basic_credentials(auth: &Auth) -> Result<Fields> {
         !auth.username.contains(':'),
         "auth.username contains a colon, which HTTP Basic does not allow in a user-id"
     );
-    let token = crate::base64::base64(format!("{}:{}", auth.username, auth.password).as_bytes());
+    let token = crate::base64::encode(format!("{}:{}", auth.username, auth.password).as_bytes());
     let value = FieldValue::from_vec(format!("Basic {token}").into_bytes())
         .context("the credentials do not form a field value")?;
     Ok(Fields::from_iter([("proxy-authorization", value)]))

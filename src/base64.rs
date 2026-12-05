@@ -19,11 +19,12 @@ use zeroize::Zeroizing;
 /// final size, so no reallocation leaves an uncleared copy behind.
 ///
 /// That clears this one copy and no other. The configured password is a plain
-/// `String` in `config::User`, which every `Config` holds; [`crate::auth::Authenticator`]
-/// keeps a clone of it; and the base64 text this decodes stays in the
-/// request's `Fields`, which `conn::handle_request` holds until the tunnel the
-/// request opened has ended. None of those is cleared when dropped.
-pub(crate) fn decode_base64(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+/// `String` in `config::User`, which every `Config` holds;
+/// [`crate::auth::Authenticator`] keeps a clone of it; and the base64 text
+/// this decodes stays in the request's `Fields`, which `conn::handle_request`
+/// holds until the tunnel the request opened has ended. None of those is
+/// cleared when dropped.
+pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;
     }
@@ -74,7 +75,7 @@ fn sextet(byte: u8) -> Option<u8> {
 }
 
 /// Standard base64 with padding (RFC 4648 §4).
-pub(crate) fn base64(bytes: &[u8]) -> String {
+pub(crate) fn encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

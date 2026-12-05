@@ -13,7 +13,6 @@ use super::{
     ECH_VERSION, EchKey, INFO_LABEL, KEM_X25519_HKDF_SHA256, X25519_KEY_LEN, X25519_PKCS8_PREFIX,
     hpke_key,
 };
-use crate::base64::base64;
 use crate::hello::Reader;
 
 impl EchKey {
@@ -289,7 +288,7 @@ fn pem_block_len(label: &str, der_len: usize) -> usize {
 
 /// Appends one PEM block, 64 base64 characters to a line.
 pub(in super::super) fn pem_block(out: &mut String, label: &str, der: &[u8]) {
-    let text = Zeroizing::new(base64(der));
+    let text = Zeroizing::new(crate::base64::encode(der));
     out.push_str("-----BEGIN ");
     out.push_str(label);
     out.push_str("-----\n");

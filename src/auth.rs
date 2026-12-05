@@ -25,7 +25,6 @@
 
 use subtle::ConstantTimeEq;
 
-use crate::base64::decode_base64;
 use crate::config;
 use crate::h3api::{FieldValue, Fields};
 
@@ -214,7 +213,7 @@ impl Authenticator {
             .ok_or(Denied::Malformed("credentials are not valid UTF-8"))?;
 
         let token = basic_token(value)?;
-        let decoded = decode_base64(token.as_bytes())
+        let decoded = crate::base64::decode(token.as_bytes())
             .ok_or(Denied::Malformed("credentials are not valid base64"))?;
 
         // RFC 7617 §2: `user-id ":" password`, split at the *first* colon since

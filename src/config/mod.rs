@@ -668,7 +668,7 @@ impl<'de> Deserialize<'de> for ObfuscationKey {
         use zeroize::Zeroize as _;
 
         let mut text = String::deserialize(deserializer)?;
-        let decoded = crate::base64::decode_base64(text.as_bytes());
+        let decoded = crate::base64::decode(text.as_bytes());
         text.zeroize();
         // The message has no quote character in it, because `parse_error`
         // redacts every quoted segment of a parser message.
