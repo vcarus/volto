@@ -41,26 +41,95 @@ fn recv_payload_for<'a>(
     quarter_stream_id: u64,
     pending: &'a mut HashMap<u64, Vec<Bytes>>,
 ) -> impl Future<Output = Bytes> + 'a {
+    recv_payload_for_at(quic, quarter_stream_id, pending, Location::caller())
+}
+
+/// The body behind [`recv_payload_for`], with `caller` already captured.
+async fn recv_payload_for_at(
+    quic: &quicapi::Connection,
+    quarter_stream_id: u64,
+    pending: &mut HashMap<u64, Vec<Bytes>>,
+    caller: &'static Location<'static>,
+) -> Bytes {
+    if let Some(queued) = pending.get_mut(&quarter_stream_id)
+        && !queued.is_empty()
+    {
+        return queued.remove(0);
+    }
+
+    loop {
+        let decoded = common::read_datagram(quic, caller).await;
+
+        if decoded.quarter_stream_id == quarter_stream_id {
+            return decoded.payload;
+        }
+
+        pending
+            .entry(decoded.quarter_stream_id)
+            .or_default()
+            .push(decoded.payload);
+    }
+}
+
+/// How many rounds [`no_cross_talk_in_rounds`] sends, as the interop
+/// baselines do: a routing fault that shows only on a session's second or later
+/// packet needs more than one.
+const ROUNDS: u8 = 4;
+
+/// Sends [`ROUNDS`] rounds of one payload per session and asserts that each
+/// came back from that session's own target, under its own Quarter Stream ID,
+/// and once.
+///
+/// `sessions` pairs the tag each session's target puts in front of its reply
+/// (`spawn_tagged_udp_target`) with the session's Quarter Stream ID. Each round
+/// sends on every session before it reads any, so the replies are in flight
+/// together and a routing mistake cannot be masked by serialisation. The round
+/// number travels in the payload, so a reply left over from an earlier round,
+/// or copied into another session, does not match the reply the session waits
+/// for. After the last round no reply may be left over or arrive late.
+#[track_caller]
+fn no_cross_talk_in_rounds<'a>(
+    quic: &'a quicapi::Connection,
+    sessions: &'a [(u8, u64)],
+) -> impl Future<Output = ()> + 'a {
     let caller = Location::caller();
     async move {
-        if let Some(queued) = pending.get_mut(&quarter_stream_id)
-            && !queued.is_empty()
-        {
-            return queued.remove(0);
-        }
-
-        loop {
-            let decoded = common::read_datagram(quic, caller).await;
-
-            if decoded.quarter_stream_id == quarter_stream_id {
-                return decoded.payload;
+        let mut pending = HashMap::new();
+        for round in 0..ROUNDS {
+            for (tag, qsid) in sessions {
+                quic.send_datagram(datagram::encode_udp_payload(*qsid, &[*tag, round, 0xaa]))
+                    .unwrap_or_else(|error| {
+                        panic!("at {caller}: round {round}: the datagram was not queued: {error}")
+                    });
             }
 
-            pending
-                .entry(decoded.quarter_stream_id)
-                .or_default()
-                .push(decoded.payload);
+            for (tag, qsid) in sessions {
+                let payload = recv_payload_for_at(quic, *qsid, &mut pending, caller).await;
+                assert_eq!(
+                    &payload[..],
+                    &[*tag, *tag, round, 0xaa],
+                    "at {caller}: round {round}: session {qsid} received another session's data"
+                );
+            }
         }
+
+        // The replies above must be the only ones. A routing mistake that
+        // copies a datagram into a second session, rather than moving it there,
+        // leaves the copy put aside in `pending` or still in flight once that
+        // session's own reply has been read.
+        let strays: Vec<_> = pending
+            .iter()
+            .filter(|(_, queued)| !queued.is_empty())
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "at {caller}: datagrams arrived beyond each session's one reply a round: {strays:?}"
+        );
+        let late = tokio::time::timeout(Duration::from_millis(300), quic.read_datagram()).await;
+        assert!(
+            late.is_err(),
+            "at {caller}: a datagram arrived after every session had its last reply: {late:?}"
+        );
     }
 }
 
@@ -114,39 +183,13 @@ async fn concurrent_sessions_do_not_cross_talk() {
         "sessions must have distinct QSIDs"
     );
 
-    // Send on every session before reading anything, so replies are in flight
-    // together and a routing mistake cannot be masked by serialisation.
-    for (tag, qsid, _) in &sessions {
-        send_udp_payload(&client.quic, *qsid, &[*tag, 0xaa]);
-    }
-
-    let mut pending = HashMap::new();
-    for (tag, qsid, _) in &sessions {
-        let payload = recv_payload_for(&client.quic, *qsid, &mut pending).await;
-        assert_eq!(
-            &payload[..],
-            &[*tag, *tag, 0xaa],
-            "session {qsid} received another session's data"
-        );
-    }
-
-    // The twenty replies above must be the only ones. A routing mistake that
-    // copies a datagram into a second session, rather than moving it there,
-    // leaves the copy put aside in `pending` or still in flight once that
-    // session's own reply has been read.
-    let strays: Vec<_> = pending
+    // Four rounds, each sending on every session before reading anything, and
+    // no reply left over or late after the last (`no_cross_talk_in_rounds`).
+    let tagged: Vec<(u8, u64)> = sessions
         .iter()
-        .filter(|(_, queued)| !queued.is_empty())
+        .map(|(tag, qsid, _)| (*tag, *qsid))
         .collect();
-    assert!(
-        strays.is_empty(),
-        "datagrams arrived beyond each session's one reply: {strays:?}"
-    );
-    let late = tokio::time::timeout(Duration::from_millis(300), client.quic.read_datagram()).await;
-    assert!(
-        late.is_err(),
-        "a datagram arrived after every session had its one reply: {late:?}"
-    );
+    no_cross_talk_in_rounds(&client.quic, &tagged).await;
 }
 
 /// A session must survive a datagram carrying an unknown context id.
