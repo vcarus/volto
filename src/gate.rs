@@ -800,6 +800,25 @@ mod tests {
         );
     }
 
+    /// A flight dropped as `Unmatched` is reported at DEBUG with the reason
+    /// an operator reads, the peer's address beside it.
+    #[test]
+    fn an_unmatched_flight_is_logged_with_its_reason() {
+        let remote = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let logged = crate::logfmt::captured("volto=debug", || {
+            log_drop(remote, Dropped::Unmatched);
+        });
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 1, "{logged}");
+        assert!(
+            lines[0].contains(
+                " DEBUG volto::gate: dropping a first flight: one of its packets is one \
+                 quinn would not read as the gate reads it remote=127.0.0.1:4433"
+            ),
+            "{logged}"
+        );
+    }
+
     /// Total on any input, including one with no room for the byte it writes.
     #[test]
     fn blinding_a_datagram_too_short_to_carry_a_header_changes_nothing() {
