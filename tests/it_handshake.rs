@@ -29,7 +29,7 @@ use std::time::Duration;
 use common::rawstream::{
     FRAME_HEADERS, H3_NO_ERROR, H3_REQUEST_CANCELLED, H3_REQUEST_INCOMPLETE,
     H3_STREAM_CREATION_ERROR, authenticate, authenticated_connect_headers_frame, close_reason,
-    expect_reset, read_frame, server_control_stream, status_of, still_serving,
+    expect_reset, read_frame, server_control_stream, status_of, stays_open, still_serving,
 };
 use common::{
     ALLOW_PRIVATE, H3Client, IMPATIENT, Leg, Offer, Relayed, TIMEOUT, TestServer, auth_section,
@@ -608,12 +608,12 @@ async fn the_oldest_unauthenticated_connection_is_the_one_evicted() {
     echoes(&mut tunnel, b"payload").await;
 
     close_reason(&older.quic, H3_NO_ERROR, TIMEOUT).await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), younger.quic.closed())
-            .await
-            .is_err(),
-        "only one slot was needed, so the younger parked connection must keep its own"
-    );
+    stays_open(
+        &younger.quic,
+        Duration::from_millis(200),
+        "only one slot was needed, so the younger parked connection must keep its own",
+    )
+    .await;
 }
 
 /// Lowering `max_connections` under a running roster evicts down to the new
@@ -651,13 +651,15 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
     // promised their configuration, and the squaring below happens at the
     // next arrival.
     for (index, client) in parked.iter().enumerate() {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), client.quic.closed())
-                .await
-                .is_err(),
-            "connection {index}: a reload is applied at arrivals, not to the connections \
-             already accepted"
-        );
+        stays_open(
+            &client.quic,
+            Duration::from_millis(200),
+            format!(
+                "connection {index}: a reload is applied at arrivals, not to the connections \
+                 already accepted"
+            ),
+        )
+        .await;
     }
 
     // The arrival. It is over the cap the moment it knocks, so it pays the
@@ -671,13 +673,13 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
     for victim in &parked[..3] {
         close_reason(&victim.quic, H3_NO_ERROR, TIMEOUT).await;
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), parked[3].quic.closed())
-            .await
-            .is_err(),
+    stays_open(
+        &parked[3].quic,
+        Duration::from_millis(200),
         "the newcomer and the youngest parked connection fit the new cap of two, \
-         so the fourth eviction must not happen"
-    );
+         so the fourth eviction must not happen",
+    )
+    .await;
 }
 
 /// A newcomer may only evict once it has proved it can receive at the address
@@ -754,12 +756,12 @@ async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
         0,
         "a server with a free slot must not make a client pay a round trip for it"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), parked.quic.closed())
-            .await
-            .is_err(),
-        "with room to spare nobody's slot is taken"
-    );
+    stays_open(
+        &parked.quic,
+        Duration::from_millis(200),
+        "with room to spare nobody's slot is taken",
+    )
+    .await;
 }
 
 /// A client that has been here before evicts without paying the round trip.

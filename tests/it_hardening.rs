@@ -18,7 +18,7 @@ use common::rawstream::{
     DENIED_TARGET, FRAME_HEADERS, FULL_SIZED_FRAMES_THAT_FIT, H3_EXCESSIVE_LOAD,
     H3_REQUEST_CANCELLED, H3_STREAM_CREATION_ERROR, announce_full_sized_headers, authenticate,
     close_reason, collect_refusals, connect_headers_frame, read_frame, status_of,
-    status_of_response, stopped_code,
+    status_of_response, stays_open, stopped_code,
 };
 use common::{
     ALLOW_PRIVATE, DELIBERATE, H3Client, TIMEOUT, TestServer, auth_section, authorized_connect,
@@ -196,12 +196,12 @@ async fn a_zero_connection_cap_admits_everyone_and_evicts_nobody() {
     // None of the earlier ones lost its place to a later one. At any cap of one
     // or two, the oldest of these would have been evicted by now.
     for (name, client) in [("first", &first), ("second", &second)] {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(200), client.quic.closed())
-                .await
-                .is_err(),
-            "the {name} connection must not have been evicted"
-        );
+        stays_open(
+            &client.quic,
+            Duration::from_millis(200),
+            format!("the {name} connection must not have been evicted"),
+        )
+        .await;
     }
 
     // And the newest is a working connection rather than a refused one.
@@ -338,12 +338,12 @@ async fn a_third_credential_value_is_refused_before_any_is_tried() {
 
     // Nothing was tried, so nothing was charged: twice the budget in refused
     // requests and the connection is still serving.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), client.quic.closed())
-            .await
-            .is_err(),
-        "a request refused before any credential is tried must not spend the budget"
-    );
+    stays_open(
+        &client.quic,
+        Duration::from_millis(200),
+        "a request refused before any credential is tried must not spend the budget",
+    )
+    .await;
     assert_eq!(
         attempt(&mut client, &target.to_string(), "s3cret").await,
         Some(Status::OK),
@@ -456,11 +456,12 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
     // One abandoned answer is not a reason to drop everything else.
     // Waited for rather than read once: a close sent a moment after the reset
     // would still be in flight when the reset arrived.
-    let closed = tokio::time::timeout(Duration::from_millis(300), connection.closed()).await;
-    assert!(
-        closed.is_err(),
-        "the connection must survive a stream it could not answer: {closed:?}"
-    );
+    stays_open(
+        &connection,
+        Duration::from_millis(300),
+        "the connection must survive a stream it could not answer",
+    )
+    .await;
 }
 
 /// The 431 the codec answers with is bounded like every other refusal.
@@ -532,11 +533,12 @@ async fn a_431_the_peer_will_not_take_is_reset() {
     // One abandoned answer is not a reason to drop everything else.
     // Waited for rather than read once: a close sent a moment after the reset
     // would still be in flight when the reset arrived.
-    let closed = tokio::time::timeout(Duration::from_millis(300), connection.closed()).await;
-    assert!(
-        closed.is_err(),
-        "the connection must survive a stream it could not answer: {closed:?}"
-    );
+    stays_open(
+        &connection,
+        Duration::from_millis(300),
+        "the connection must survive a stream it could not answer",
+    )
+    .await;
 }
 
 /// Transport parameters for a peer that takes an answer and then stops reading.
@@ -570,12 +572,12 @@ async fn successful_authentication_does_not_consume_the_budget() {
     }
 
     // Still up after six successes, with a budget of two failures.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), client.quic.closed())
-            .await
-            .is_err(),
-        "a working client must not be disconnected"
-    );
+    stays_open(
+        &client.quic,
+        Duration::from_millis(200),
+        "a working client must not be disconnected",
+    )
+    .await;
 }
 
 /// A success clears the failures behind it, so they cannot add up over hours.
@@ -608,12 +610,12 @@ async fn a_success_clears_the_failures_before_it() {
     );
 
     // The connection is still there, and still serving.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), client.quic.closed())
-            .await
-            .is_err(),
-        "two failures with a success between them must not spend the budget"
-    );
+    stays_open(
+        &client.quic,
+        Duration::from_millis(200),
+        "two failures with a success between them must not spend the budget",
+    )
+    .await;
     assert_eq!(
         attempt(&mut client, &target.to_string(), "s3cret").await,
         Some(Status::OK),
@@ -830,12 +832,12 @@ async fn a_zero_budget_disables_the_cap() {
         );
     }
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), client.quic.closed())
-            .await
-            .is_err(),
-        "with the cap disabled the connection must stay up"
-    );
+    stays_open(
+        &client.quic,
+        Duration::from_millis(200),
+        "with the cap disabled the connection must stay up",
+    )
+    .await;
 }
 
 /// A unidirectional stream that never says what it is costs one stream, not the
@@ -951,12 +953,12 @@ async fn headers_buffered_across_a_connection_are_bounded() {
             .is_err(),
         "only the streams the budget could not hold may be refused"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), connection.closed())
-            .await
-            .is_err(),
-        "a request the connection cannot hold must not cost it the connection"
-    );
+    stays_open(
+        &connection,
+        Duration::from_millis(200),
+        "a request the connection cannot hold must not cost it the connection",
+    )
+    .await;
 }
 
 /// The other half of the bound: a client that finishes what it starts, one
@@ -995,12 +997,12 @@ async fn a_connection_of_complete_requests_never_reaches_the_budget() {
         tunnels.push((send, recv));
     }
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), connection.closed())
-            .await
-            .is_err(),
-        "a client whose requests all arrived in full must not be disconnected"
-    );
+    stays_open(
+        &connection,
+        Duration::from_millis(200),
+        "a client whose requests all arrived in full must not be disconnected",
+    )
+    .await;
 }
 
 /// A CONNECT request padded to the largest field section this server advertises.
@@ -1123,12 +1125,12 @@ async fn a_request_past_the_buffering_budget_costs_only_that_request() {
             .is_err(),
         "only the one request the budget could not hold may be refused"
     );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), connection.closed())
-            .await
-            .is_err(),
-        "a request the connection cannot hold must not cost it the connection"
-    );
+    stays_open(
+        &connection,
+        Duration::from_millis(200),
+        "a request the connection cannot hold must not cost it the connection",
+    )
+    .await;
 }
 
 /// The name of the cheapest field that still costs a whole field's worth of the

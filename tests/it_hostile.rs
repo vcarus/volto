@@ -83,7 +83,6 @@
 
 mod common;
 
-use std::panic::Location;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -96,7 +95,7 @@ use common::rawstream::{
     STREAM_QPACK_ENCODER, announce_full_sized_headers, application_close, authenticate,
     authenticated_connect_headers_frame, close_reason, collect_refusals, connect_headers_frame,
     frame, grease_type, headers_frame, open_uni_stream, read_frame, settings_frame, status_of,
-    status_of_response, still_serving, varint_frame,
+    status_of_response, stays_open, still_serving, varint_frame,
 };
 use common::{
     ALLOW_PRIVATE, DELIBERATE, H3Client, IMPATIENT, TIMEOUT, TestServer, auth_section,
@@ -174,20 +173,6 @@ async fn announce_frame(
     let _ = send.write_all(&announcement).await;
 
     (send, recv)
-}
-
-/// Asserts that `connection` is still open after `within`.
-///
-/// The negative half of most of these cases: what the peer observes is that
-/// nothing happened to it.
-#[track_caller]
-fn stays_open(connection: &quicapi::Connection, within: Duration) -> impl Future<Output = ()> + '_ {
-    let caller = Location::caller();
-    async move {
-        if let Ok(error) = tokio::time::timeout(within, connection.closed()).await {
-            panic!("the connection at {caller} was closed within {within:?}: {error}");
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -829,7 +814,12 @@ async fn the_control_stream_does_not_share_the_request_buffering_budget() {
     control.extend_from_slice(&varint_frame(FRAME_MAX_PUSH_ID, 8));
     let _control = open_uni_stream(&connection, STREAM_CONTROL, &control).await;
 
-    stays_open(&connection, Duration::from_millis(500)).await;
+    stays_open(
+        &connection,
+        Duration::from_millis(500),
+        "well-formed control frames must not be refused while the request budget is full",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,7 +993,12 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
     const ATTEMPTS: u32 = 3;
     let mut settle = Duration::from_millis(200);
     for attempt in 1..=ATTEMPTS {
-        stays_open(&connection, settle).await;
+        stays_open(
+            &connection,
+            settle,
+            "a storm of reset requests must not end the connection",
+        )
+        .await;
 
         let mut streams = Vec::new();
         for _ in 0..FULL_SIZED_FRAMES_THAT_FIT {
@@ -1016,7 +1011,12 @@ async fn a_storm_of_reset_requests_leaves_the_budget_where_it_was() {
         else {
             // Checked while `batch` still holds the sending halves: a dropped
             // one would end its stream mid-frame, which is a verdict of its own.
-            stays_open(&connection, Duration::from_millis(200)).await;
+            stays_open(
+                &connection,
+                Duration::from_millis(200),
+                "a budget that survived the storm must not cost the connection",
+            )
+            .await;
             return;
         };
         assert!(
@@ -1234,7 +1234,12 @@ async fn a_goaway_from_the_peer_does_not_end_the_connection() {
     let mut stream = open_uni_stream(&connection, STREAM_CONTROL, &control).await;
 
     still_serving(&connection).await;
-    stays_open(&connection, Duration::from_millis(300)).await;
+    stays_open(
+        &connection,
+        Duration::from_millis(300),
+        "a GOAWAY whose identifier did not grow must not end the connection",
+    )
+    .await;
 
     stream
         .write_all(&varint_frame(FRAME_GOAWAY, 12))
@@ -1578,5 +1583,10 @@ async fn the_shipped_write_deadline_ends_an_unread_refusal() {
         elapsed > Duration::from_secs(45) && elapsed < Duration::from_secs(90),
         "the shipped write deadline is one 60s idle timeout, and this took {elapsed:?}"
     );
-    stays_open(&connection, Duration::from_millis(300)).await;
+    stays_open(
+        &connection,
+        Duration::from_millis(300),
+        "the connection must survive a stream it could not answer",
+    )
+    .await;
 }

@@ -17,7 +17,7 @@ mod common;
 use std::assert_matches;
 use std::time::{Duration, Instant};
 
-use common::rawstream::H3_REQUEST_CANCELLED;
+use common::rawstream::{H3_REQUEST_CANCELLED, stays_open};
 use common::{
     ALLOW_PRIVATE, H3Client, IMPATIENT, TIMEOUT, TestServer, auth_section,
     client_endpoint_with_transport, connect_quic, finish_connect, open_tcp_tunnel, read_at_least,
@@ -97,12 +97,12 @@ async fn reloading_changes_the_transport_parameters_for_new_connections() {
 
     // The connection that predates the reload kept the 60s timeout it negotiated,
     // so it is still up even though the impatient one has already gone.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), patient.quic.closed())
-            .await
-            .is_err(),
-        "an established connection must keep the transport parameters it negotiated"
-    );
+    stays_open(
+        &patient.quic,
+        Duration::from_millis(200),
+        "an established connection must keep the transport parameters it negotiated",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
