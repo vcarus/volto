@@ -266,10 +266,18 @@ unsafe fn handler<'a, H: Handler>(ctx: *mut c_void) -> &'a H {
 }
 
 extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: usize) {
-    // SAFETY: the shim passes its `ctx` before `release`, and `data` points at
-    // `len` bytes that live for the call.
-    let (handler, datagram) = unsafe { (handler::<H>(ctx), std::slice::from_raw_parts(data, len)) };
-    handler.received(datagram);
+    let datagram: &[u8] = if data.is_null() || len == 0 {
+        // An empty datagram may come with a null `data`: libdispatch maps an
+        // empty object to no buffer. `from_raw_parts` needs a non-null
+        // pointer even for no bytes, so no pointer is read here.
+        &[]
+    } else {
+        // SAFETY: `data` is not null and points at `len` bytes that live for
+        // the call.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    // SAFETY: the shim passes its `ctx` before `release`.
+    unsafe { handler::<H>(ctx) }.received(datagram);
 }
 
 extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
@@ -326,6 +334,42 @@ extern "C" fn release<H: Handler>(ctx: *mut c_void) {
     // SAFETY: the shim calls this once, after its last callback, with the
     // `ctx` that `Flow::open` made from `Arc::into_raw`.
     drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Records the datagrams it receives.
+    #[derive(Default)]
+    struct Received(Mutex<Vec<Vec<u8>>>);
+
+    impl Handler for Received {
+        fn received(&self, datagram: &[u8]) {
+            self.0.lock().unwrap().push(datagram.to_vec());
+        }
+        fn received_all(&self) {}
+        fn event(&self, _event: Event) -> bool {
+            false
+        }
+        fn drain(&self, _out: &mut Sender<'_>) {}
+        fn sent(&self, _count: usize, _error: Option<Error>) -> bool {
+            false
+        }
+    }
+
+    /// An empty datagram may come with no buffer: libdispatch's map of an
+    /// empty object gives a null pointer. The handler gets an empty slice.
+    #[test]
+    fn an_empty_datagram_with_a_null_pointer_is_an_empty_slice() {
+        let handler = Arc::new(Received::default());
+        let ctx = Arc::into_raw(handler.clone()).cast_mut().cast();
+        recv::<Received>(ctx, std::ptr::null(), 0);
+        release::<Received>(ctx);
+        assert_eq!(*handler.0.lock().unwrap(), [Vec::<u8>::new()]);
+    }
 }
 
 fn path_from(raw: &ffi::Path) -> Path {
