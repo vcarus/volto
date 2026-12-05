@@ -87,40 +87,17 @@ fn run_in(args: &[&str], env: &[(&str, &str)]) -> Output {
 /// the file: the process is killed, and the test fails, if it is still running
 /// after `limit`. `JOURNAL_STREAM` and `RUST_LOG` are removed from the
 /// environment, then `env` set, so the result depends on neither variable of
-/// the test runner's own.
-#[track_caller]
+/// the test runner's own. Both output pipes are read while it runs, so a run
+/// that writes more than a pipe holds is not taken for one that does not stop.
 fn run_expecting_exit_in(args: &[&str], env: &[(&str, &str)], limit: Duration) -> Output {
     let mut command = Command::new(real_binary());
-    command.env_remove("JOURNAL_STREAM").env_remove("RUST_LOG");
-    command.envs(env.iter().copied());
-    let mut child = command
+    command
+        .env_remove("JOURNAL_STREAM")
+        .env_remove("RUST_LOG")
+        .envs(env.iter().copied())
         .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the volto binary must be runnable");
-    let started = Instant::now();
-    while child
-        .try_wait()
-        .expect("the child must be waitable")
-        .is_none()
-    {
-        if started.elapsed() > limit {
-            let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .expect("the killed child must be reaped");
-            panic!(
-                "volto {args:?} was still running after {limit:?}, so it did not stop \
-                 on its own: {}",
-                stderr_of(&output)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child
-        .wait_with_output()
-        .expect("the child's output must be readable")
+        .stdin(Stdio::null());
+    scripts::run_within(&mut command, limit)
 }
 
 /// The capability probe `script/deploy.sh` uses to tell a binary that can check
