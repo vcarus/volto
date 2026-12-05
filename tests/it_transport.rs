@@ -26,9 +26,16 @@ use common::{
 use volto::quicapi;
 
 /// The longest a connection idle under the configured one second may take to
-/// close: the timeout and two seconds of slack for a loaded machine. quinn
-/// waits at least three probe timeouts, which on loopback are milliseconds.
-const IDLE_CLOSE_WITHIN: Duration = Duration::from_secs(3);
+/// close: the timeout and 750 ms of slack. quinn waits at least three probe
+/// timeouts, which on loopback are milliseconds. Twenty runs of each test below
+/// on the dev host, with the load average between 20 and 55, closed 9 to 30 ms
+/// after the second, so the slack is over twenty times the largest margin seen.
+///
+/// Under 2 s on purpose: the server's own deadline closes a connection that
+/// sends no request two idle timeouts after its handshake, so an idle timeout
+/// of twice the configured one is already caught by the kind of the close. An
+/// idle timeout between the two is caught only here.
+const IDLE_CLOSE_WITHIN: Duration = Duration::from_millis(1_750);
 
 /// The configured idle timeout is the one that applies.
 ///
@@ -37,7 +44,7 @@ const IDLE_CLOSE_WITHIN: Duration = Duration::from_secs(3);
 /// second proves it closed on the timeout rather than failing outright. The
 /// kind of the close tells the transport's timer from the server's own
 /// deadline on a connection that sends no request, which is two idle
-/// timeouts and so falls inside the bound.
+/// timeouts.
 #[tokio::test]
 async fn an_idle_connection_is_closed_after_the_configured_timeout() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
