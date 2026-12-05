@@ -287,7 +287,7 @@ initial_rtt_ms = 150
 [security]
 # Allow tunnels to the address space RFC 6890 marks special-purpose.
 #
-# That is "this host on this network" (0.0.0.0/8), loopback (127.0.0.0/8 and
+# That is "this network" (0.0.0.0/8), loopback (127.0.0.0/8 and
 # ::1), RFC 1918 (10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16) and ULA
 # (fc00::/7), link-local (169.254.0.0/16 and fe80::/10), the deprecated
 # site-local fec0::/10, shared address space (100.64.0.0/10, the inside of a
