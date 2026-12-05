@@ -35,7 +35,7 @@
 //!
 //! # Where the code is
 //!
-//! [`run`] is the two steps in order, and the files under `udp/` hold them:
+//! `run` is the two steps in order, and the files under `udp/` hold them:
 //!
 //! * `setup.rs`: the request's checks, the URI template, the target's
 //!   admission and address walk, and the 200. It ends in a connected socket
@@ -63,7 +63,7 @@ use setup::establish;
 pub use setup::{WELL_KNOWN_PREFIX, parse_target, validate};
 
 /// Establishes a UDP tunnel for a `connect-udp` request and runs it.
-pub async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
+pub(crate) async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
     let Some((socket, inbound)) = establish(req, &mut stream, ctx).await else {
         return;
     };

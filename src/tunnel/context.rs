@@ -30,7 +30,7 @@ use super::udp::budget;
 /// the life of the connection.
 ///
 /// [`udp::run`]: super::udp::run
-pub struct Context {
+pub(crate) struct Context {
     /// The QUIC connection this request arrived on.
     ///
     /// Most uses are a datagram being sent, and only the sending half: an
@@ -40,7 +40,7 @@ pub struct Context {
     /// use is a connection-wide decision a request can reach: raising the
     /// stream allowance once a request authenticates
     /// (`Context::mark_authenticated`).
-    pub quic: quicapi::Connection,
+    pub(crate) quic: quicapi::Connection,
     /// What the peer's SETTINGS say about HTTP Datagrams, and whether they
     /// have been read.
     ///
@@ -49,11 +49,11 @@ pub struct Context {
     /// to DATAGRAM capsules on the request stream. A view of the HTTP/3
     /// connection's own state rather than a copy of it, for the reason
     /// [`crate::h3api::Connection::peer_settings`] gives.
-    pub peer_settings: crate::h3api::PeerSettings,
+    pub(crate) peer_settings: crate::h3api::PeerSettings,
     /// The configuration generation this connection was accepted under, for
     /// the credentials every request is checked against and the destinations
     /// this proxy may reach.
-    pub generation: Arc<Generation>,
+    pub(crate) generation: Arc<Generation>,
     /// Authentication failures seen on this connection so far, bucketed by who
     /// they were aimed at.
     ///
@@ -62,9 +62,9 @@ pub struct Context {
     /// `std::sync::Mutex`, held for a bucket lookup and a sum and never across
     /// an await; it is here rather than an atomic because the buckets and the
     /// total taken from them have to move together.
-    pub auth_failures: Mutex<AuthFailures>,
+    pub(crate) auth_failures: Mutex<AuthFailures>,
     /// Failures tolerated before the connection is closed. Zero disables it.
-    pub max_auth_failures: u32,
+    pub(crate) max_auth_failures: u32,
     /// Whether any request on this connection has passed the credentials check.
     ///
     /// One cell with three states, and never cleared. It is what lifts D76's
@@ -86,11 +86,11 @@ pub struct Context {
     /// of its connections has never passed the credentials check, so that a
     /// full server can take that slot back rather than refuse a client that has
     /// credentials.
-    pub authenticated: AuthGate,
+    pub(crate) authenticated: AuthGate,
     /// The peer's address, for logs that a fail2ban rule can act on.
-    pub remote: std::net::SocketAddr,
+    pub(crate) remote: std::net::SocketAddr,
     /// How many tunnels this connection may hold open at once.
-    pub quota: Quota,
+    pub(crate) quota: Quota,
     /// The bidirectional stream allowance this connection is granted once it
     /// has authenticated: `[limits] max_streams_bidi`, in full.
     ///
@@ -100,7 +100,7 @@ pub struct Context {
     /// one moment it is needed. It is snapshotted with the rest of this
     /// connection's `[limits]`, so a reload changes what connections accepted
     /// from then on are worth and leaves a running one alone.
-    pub max_streams_bidi: u32,
+    pub(crate) max_streams_bidi: u32,
     /// How many tunnels this connection has been granted a slot for so far.
     ///
     /// Counted once per request that gets past [`Quota::acquire`], TCP and
@@ -116,10 +116,10 @@ pub struct Context {
     /// and a target that cannot be reached are both counted here. Owned by
     /// [`crate::quic`], which reads it once when the connection ends to report
     /// it on the closing line (D72); nothing here ever reads it back.
-    pub tunnels: Arc<AtomicU64>,
+    pub(crate) tunnels: Arc<AtomicU64>,
     /// The setups on this connection that failed at the lookup or at the
     /// target; see [`FailedSetups`]. Owned by [`crate::quic`] as `tunnels` is.
-    pub failed_setups: Arc<FailedSetups>,
+    pub(crate) failed_setups: Arc<FailedSetups>,
     /// The longest one tunnel may make no progress before it is given up on.
     ///
     /// Both tunnel kinds spend it, which is why it is not named for either: a
@@ -129,7 +129,7 @@ pub struct Context {
     /// (`tcp::relay` module docs). Both come from `[limits] udp_session_timeout`,
     /// whose name covers only the CONNECT-UDP half for compatibility. This
     /// field documents the other half.
-    pub stall_budget: Duration,
+    pub(crate) stall_budget: Duration,
     /// Budget for reaching a target, or `None` when it is disabled.
     ///
     /// Spent twice per request and separately: once on name resolution, once on
@@ -139,7 +139,7 @@ pub struct Context {
     /// under [`crate::h3api::Stream::respond_within`]'s bound of one
     /// connection idle timeout. So the worst case a tunnel slot is held before
     /// any byte flows is twice this plus one idle timeout.
-    pub connect_timeout: Option<Duration>,
+    pub(crate) connect_timeout: Option<Duration>,
     /// This connection's share of the blocking pool, spent on name resolution.
     ///
     /// Per connection rather than per request, because what it bounds is a
@@ -147,26 +147,26 @@ pub struct Context {
     /// draw on the server-wide allowance, so a client whose targets never
     /// resolve can neither park the whole pool nor stop anyone else's names
     /// from resolving (D90).
-    pub resolver: crate::net::ConnectionResolver,
+    pub(crate) resolver: crate::net::ConnectionResolver,
     /// The target addresses that recently did not answer a connect attempt,
     /// which a TCP tunnel tries after a target's other addresses (D134).
     ///
     /// One table for the server rather than one per connection, because what
     /// it records is this host's route to an address. Owned by
     /// [`crate::quic`], which hands the same table to every connection.
-    pub slow_addresses: Arc<SlowAddresses>,
+    pub(crate) slow_addresses: Arc<SlowAddresses>,
     /// Which address family a resolved target is tried on first.
     ///
     /// Snapshotted with the rest of the connection's `[limits]`, so a reload
     /// changes what connections accepted from then on do and leaves a running
     /// one alone.
-    pub ip_family_preference: IpFamilyPreference,
+    pub(crate) ip_family_preference: IpFamilyPreference,
     /// Whether a TCP tunnel answers its 200 before its target connects
     /// (`[limits] answer_before_connect`, D135).
     ///
     /// Snapshotted with the rest of the connection's `[limits]`, as
     /// `ip_family_preference` is.
-    pub answer_before_connect: bool,
+    pub(crate) answer_before_connect: bool,
     /// Packets this connection's UDP sessions may send towards targets that
     /// have never answered, per session and in total (RFC 9298 §7, D84).
     pub(crate) unanswered: budget::Unanswered,
@@ -175,7 +175,7 @@ pub struct Context {
     ///
     /// One line per closed session would be one line per stream a peer opens,
     /// which is the flood [`crate::logfmt::Sampler`] exists to stop.
-    pub unanswered_closures: crate::logfmt::Sampler,
+    pub(crate) unanswered_closures: crate::logfmt::Sampler,
     /// How many destinations this connection's policy has refused, and when
     /// that is worth saying out loud again.
     ///
@@ -189,14 +189,14 @@ pub struct Context {
     /// decide how much of this host's journal is left for anybody else. See
     /// [`crate::logfmt::Sampler`] for the schedule and for why silencing the
     /// repeats was not the answer.
-    pub policy_refusals: crate::logfmt::Sampler,
+    pub(crate) policy_refusals: crate::logfmt::Sampler,
     /// The same, for requests refused because this connection is already
     /// holding every tunnel it may.
     ///
     /// Reaching the limit costs a peer `max_targets_per_conn` live tunnels.
     /// Staying there costs it nothing, and without sampling every further
     /// request would be a warning for as long as it kept asking.
-    pub limit_refusals: crate::logfmt::Sampler,
+    pub(crate) limit_refusals: crate::logfmt::Sampler,
     /// A lower bound of the room left in quinn's outgoing datagram queue,
     /// shared by the connection's sessions because they share the queue.
     pub(super) datagram_room: budget::DatagramRoom,
@@ -208,18 +208,18 @@ pub struct Context {
 /// Built once per generation by [`crate::quic`] and shared by every connection
 /// accepted under it, so a server with many connections holds one copy of each
 /// configured password and of the denied-port list, not one per connection.
-pub struct Generation {
+pub(crate) struct Generation {
     /// The configuration.
-    pub config: Arc<Config>,
+    pub(crate) config: Arc<Config>,
     /// The credentials every request is checked against.
-    pub auth: Authenticator,
+    pub(crate) auth: Authenticator,
     /// Which destinations this proxy may reach.
-    pub policy: Policy,
+    pub(crate) policy: Policy,
 }
 
 impl Generation {
     /// The generation of `config`.
-    pub fn new(config: Arc<Config>) -> Self {
+    pub(crate) fn new(config: Arc<Config>) -> Self {
         Self {
             auth: Authenticator::new(&config.auth),
             policy: Policy::new(&config.security),
@@ -239,7 +239,7 @@ impl Context {
         clippy::too_many_arguments,
         reason = "each argument is a distinct value its owner built outside the connection"
     )]
-    pub fn new(
+    pub(crate) fn new(
         generation: Arc<Generation>,
         quic: quicapi::Connection,
         peer_settings: crate::h3api::PeerSettings,
@@ -363,7 +363,7 @@ impl Context {
 /// prints them once. A setup the policy refused, or one refused at the tunnel
 /// limit, is not counted here.
 #[derive(Debug, Default)]
-pub struct FailedSetups {
+pub(crate) struct FailedSetups {
     resolves: AtomicU64,
     connects: AtomicU64,
     millis: AtomicU64,
@@ -390,7 +390,7 @@ impl FailedSetups {
 
     /// How many lookups failed, how many targets could not be reached, and
     /// how long those setups took in sum, in milliseconds.
-    pub fn read(&self) -> (u64, u64, u64) {
+    pub(crate) fn read(&self) -> (u64, u64, u64) {
         (
             self.resolves.load(Ordering::Relaxed),
             self.connects.load(Ordering::Relaxed),
@@ -422,7 +422,7 @@ impl FailedSetups {
 /// is a copy of a name from the configuration file, so a peer cannot grow this
 /// by inventing user-ids however many it invents.
 #[derive(Default)]
-pub struct AuthFailures {
+pub(crate) struct AuthFailures {
     /// One counter per configured user-id a failure has named, created when
     /// that name is first guessed at.
     ///

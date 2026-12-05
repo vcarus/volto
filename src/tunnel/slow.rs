@@ -55,7 +55,7 @@ pub struct SlowAddresses {
 impl SlowAddresses {
     /// An empty table.
     #[cfg(test)]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 

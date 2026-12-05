@@ -278,7 +278,7 @@ pub fn validate(req: &Request) -> Result<(), &'static str> {
 /// escaped) and bracketed. The host is judged by `tunnel::parse_host`, the
 /// rule `tcp::split_authority` uses too, so the two routes give one host one
 /// answer. What comes out is a host, with the brackets of the second form
-/// already off: [`crate::net::ConnectionResolver::lookup`] resolves names and
+/// already off: `crate::net::ConnectionResolver::lookup` resolves names and
 /// literals, not URI components.
 pub fn parse_target(path: &str, query: Option<&str>) -> Result<(String, u16), &'static str> {
     // A query string would make the URI something other than the template.

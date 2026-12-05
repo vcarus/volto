@@ -34,7 +34,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 /// `503 connection_limit_reached` to requests below the GOAWAY identifier, which
 /// the peer was told "might have been processed" (RFC 9114 §5.2) and which this
 /// server means to serve.
-pub struct Quota {
+pub(crate) struct Quota {
     permits: Arc<Semaphore>,
     limit: u32,
     /// Accepted requests that have not finished, whether or not they ever take
@@ -61,7 +61,7 @@ pub struct Quota {
 /// (response failure, idle timeout, reset, panic) leak-free by construction, as
 /// with the [`crate::h3api::DatagramReceiver`] a UDP session holds for as long
 /// as its Quarter Stream ID routes.
-pub struct Slot {
+pub(crate) struct Slot {
     /// `None` only inside [`Drop::drop`], which is how the permit is given back
     /// before the announcement that it was; see there.
     permit: Option<OwnedSemaphorePermit>,
@@ -88,7 +88,7 @@ impl Drop for Slot {
 /// drain sees a request that holds no slot yet (see `Quota`'s `pending` field).
 ///
 /// Dropping is the only way it is given back, for the reason [`Slot`] gives.
-pub struct Pending {
+pub(crate) struct Pending {
     pending: Arc<AtomicU32>,
     idle: Arc<Notify>,
 }
@@ -110,7 +110,7 @@ impl Drop for Pending {
 
 impl Quota {
     /// Creates a quota allowing `limit` concurrent tunnels.
-    pub fn new(limit: u32) -> Self {
+    pub(crate) fn new(limit: u32) -> Self {
         Self {
             // Saturating rather than truncating, though neither is reachable:
             // a `u32` is always a `usize` on both supported targets.
@@ -122,7 +122,7 @@ impl Quota {
     }
 
     /// Takes a slot, or `None` when the connection is at its limit.
-    pub fn acquire(&self) -> Option<Slot> {
+    pub(crate) fn acquire(&self) -> Option<Slot> {
         let permit = Arc::clone(&self.permits).try_acquire_owned().ok()?;
         Some(Slot {
             permit: Some(permit),
@@ -133,7 +133,7 @@ impl Quota {
     /// Records that a request has been accepted and is being served.
     ///
     /// Held from the moment the request stream is accepted until its task ends.
-    pub fn enter(&self) -> Pending {
+    pub(crate) fn enter(&self) -> Pending {
         self.pending.fetch_add(1, Ordering::Relaxed);
         Pending {
             pending: self.pending.clone(),
@@ -142,7 +142,7 @@ impl Quota {
     }
 
     /// How many tunnels are open right now.
-    pub fn live(&self) -> u32 {
+    pub(crate) fn live(&self) -> u32 {
         // The semaphore was built with `limit` permits and never gains any, so
         // the count is at most `limit`; a count past a `u32` would mean no
         // tunnel is live, which is what the fallback reads as.
@@ -153,7 +153,7 @@ impl Quota {
     ///
     /// A request accepted before the GOAWAY may hold no slot yet, so both
     /// counts are read.
-    pub fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         self.live() > 0 || self.pending.load(Ordering::Relaxed) > 0
     }
 
@@ -168,7 +168,7 @@ impl Quota {
     /// a permit behind when nobody is waiting and hands an unclaimed
     /// notification on when a waiter is dropped, so neither a slot released
     /// between the check and the park nor a lost race can wedge the drain.
-    pub async fn wait_until_idle(&self) {
+    pub(crate) async fn wait_until_idle(&self) {
         while self.is_busy() {
             self.idle.notified().await;
         }

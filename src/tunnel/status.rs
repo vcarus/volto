@@ -26,7 +26,7 @@ use crate::h3api::{self, FieldValue, Fields, RespondError, Status, Stream};
 /// rather than stretching `destination_ip_prohibited` to cover something that is
 /// not about the address at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyError {
+pub(crate) enum ProxyError {
     /// The target name could not be resolved.
     DnsError,
     /// The resolver did not answer inside the `[limits] connect_timeout` budget.
@@ -139,7 +139,7 @@ impl ProxyError {
     }
 
     /// This error as the field lines of a response.
-    pub fn fields(self) -> Fields {
+    pub(crate) fn fields(self) -> Fields {
         let mut fields = Fields::new();
         fields.append(PROXY_STATUS, FieldValue::from_static(self.field_value()));
         fields
@@ -176,7 +176,7 @@ impl ProxyError {
     ///
     /// The address is dropped unless `Self::discloses_next_hop` allows it, so a
     /// caller cannot leak one by passing it to the wrong error type.
-    pub fn fields_with_next_hop(self, next_hop: Option<std::net::SocketAddr>) -> Fields {
+    pub(crate) fn fields_with_next_hop(self, next_hop: Option<std::net::SocketAddr>) -> Fields {
         let Some(address) = next_hop.filter(|_| self.discloses_next_hop()) else {
             return self.fields();
         };
@@ -207,7 +207,7 @@ impl ProxyError {
     /// The local failures are separated out first, because everything below
     /// them is a statement *about the target* and they are not one: see
     /// `is_local_exhaustion`.
-    pub fn from_connect_error(error: &std::io::Error) -> Self {
+    pub(crate) fn from_connect_error(error: &std::io::Error) -> Self {
         if is_local_exhaustion(error) {
             return Self::ProxyInternalError;
         }
@@ -234,7 +234,7 @@ impl ProxyError {
     ///
     /// The DNS blackhole of D49 is not a refusal and never reaches this table
     /// ([`accept_then_close`]).
-    pub fn recommended_status(self) -> Status {
+    pub(crate) fn recommended_status(self) -> Status {
         match self {
             Self::DnsError | Self::ConnectionRefused => Status::BAD_GATEWAY,
             Self::DnsTimeout | Self::ConnectionTimeout => Status::GATEWAY_TIMEOUT,
