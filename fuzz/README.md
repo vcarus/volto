@@ -8,7 +8,7 @@ Each target does more than "does not crash": where an encoder exists, odd-number
 
 | Target | Parser | Where the bytes come from |
 | --- | --- | --- |
-| `frame` | `h3::frame` — the RFC 9114 §7 frame state machine, including the SETTINGS payload on a control stream | any QUIC stream |
+| `frame` | `h3::frame` — the RFC 9114 §7 frame state machine, including the SETTINGS payload on a control stream, under each of the six `StreamKind`s | any QUIC stream: the server's reading of a client's, and `bauta`'s reading of the server's control and response streams |
 | `qpack` | `h3::qpack` — field sections against the static table, and the RFC 7541 prefixed integers and string literals under them | a HEADERS frame |
 | `huffman` | `h3::huffman` — RFC 7541 Appendix B decoding | a Huffman-coded QPACK string literal |
 | `capsule` | `capsule` — the RFC 9297 §3 incremental capsule stream | the body of a CONNECT-UDP stream |

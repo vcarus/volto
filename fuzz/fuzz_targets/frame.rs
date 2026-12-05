@@ -1,6 +1,8 @@
 //! Coverage-guided companion to the proptest suite in `tests/it_fuzz.rs`: the
 //! same [`FrameDecoder`] state machine, fed arbitrary bytes at arbitrary chunk
-//! boundaries on a fuzzer-chosen [`StreamKind`].
+//! boundaries on any of the six [`StreamKind`]s, chosen by the fuzzer: the
+//! server's reading of a peer's streams and the client half's reading of the
+//! server's.
 //!
 //! The harness respects the decoder's contract (`push` only once `next_item`
 //! has returned `Ok(None)`, nothing after an error), so the `debug_assert!` in
@@ -19,17 +21,23 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     // `ServerControl` is the kind an unauthenticated peer's control stream gets;
-    // the decoder records its own SETTINGS, so no harness state is needed.
-    let kind = match control % 4 {
+    // `ClientControl` and `Response` are how the client half (`h3::client`)
+    // reads the server it connected to. The decoder records its own SETTINGS,
+    // so no harness state is needed.
+    let kind = match control % 6 {
         0 => StreamKind::Control,
         1 => StreamKind::Request,
         2 => StreamKind::Tunnel,
-        _ => StreamKind::ServerControl,
+        3 => StreamKind::ServerControl,
+        4 => StreamKind::ClientControl,
+        _ => StreamKind::Response,
     };
     // On a request stream, optionally narrow to tunnel rules after the first
     // HEADERS, the way `h3::stream::Stream::split` does once a CONNECT is
-    // answered.
-    let promote = kind == StreamKind::Request && control & 0x80 != 0;
+    // answered. On a response stream the same call is the client half's once
+    // it has read a 2xx; without the promotion, every HEADERS stays in
+    // `Response`, as interim responses do before the final one.
+    let promote = matches!(kind, StreamKind::Request | StreamKind::Response) && control & 0x80 != 0;
 
     let budget = Arc::new(BufferBudget::default());
     let mut decoder = FrameDecoder::new(kind, budget);
