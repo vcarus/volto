@@ -314,7 +314,10 @@ impl Server {
             // says which build produced the lines that follow without having
             // to be matched against the deploy log or a checksum.
             version = env!("CARGO_PKG_VERSION"),
-            listen = %config.server.listen,
+            // The address the socket was bound with. A reload before this line
+            // may have put another `listen` in the live configuration, which
+            // the socket does not follow.
+            listen = %self.listen,
             alpn = ?config.server.alpn,
             // Empty when the SNI gate is off, which is the shipped default
             // (D106).
