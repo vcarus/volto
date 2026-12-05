@@ -27,13 +27,18 @@ on:
     # 19:17 UTC, a quiet minute. GitHub delays scheduled runs that start on
     # the hour.
     - cron: "17 19 * * *"
-  # A change to a target or to this file runs every target for one minute, so
-  # a target that no longer starts, or a step here that no longer works, is
-  # seen on the pull request that broke it.
+  # A change to a target or to this file runs every target for one minute in
+  # the `fuzz` job, so a target that no longer starts, or a step here that no
+  # longer works, is seen on the pull request that broke it. A change to the
+  # code the targets call or to the dependencies runs the `smoke` job instead,
+  # unless `fuzz/` changed too. The `changes` job makes that choice.
   pull_request:
     paths:
       - fuzz/**
       - .github/workflows/fuzz.yml
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
   workflow_dispatch:
     inputs:
       seconds:
@@ -68,8 +73,43 @@ env:
   FUZZ_LIMITS: -rss_limit_mb=4096 -timeout=60
 
 jobs:
+  changes:
+    # Which of the two jobs below a pull request runs. `on.pull_request.paths`
+    # starts the workflow and cannot choose a job, so the choice is made here
+    # from the files the pull request changes: the merge commit against its
+    # first parent, the base it was merged into. On any other event this job
+    # writes no output and the `fuzz` job runs.
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.diff.outputs.targets }}
+      workflow: ${{ steps.diff.outputs.workflow }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          # The merge commit and its parents.
+          fetch-depth: 2
+      - id: diff
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only HEAD^1 HEAD)"
+          printf '%s\n' "$changed"
+          targets=false
+          workflow=false
+          # Here-strings, not pipes: `grep -q` can end a pipe's writer early,
+          # which `pipefail` would report as a failure.
+          if grep -q '^fuzz/' <<<"$changed"; then targets=true; fi
+          if grep -qx '\.github/workflows/fuzz\.yml' <<<"$changed"; then workflow=true; fi
+          echo "targets=${targets}" >> "$GITHUB_OUTPUT"
+          echo "workflow=${workflow}" >> "$GITHUB_OUTPUT"
+
   fuzz:
     name: fuzz (${{ matrix.target }})
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.targets == 'true' || needs.changes.outputs.workflow == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -202,3 +242,82 @@ jobs:
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
           retention-days: 30
+
+  smoke:
+    # For a pull request that changes `src/`, Cargo.toml or Cargo.lock and not
+    # `fuzz/`. The `fuzz` job does not run on it, and ci.yml only type-checks
+    # the targets, so a change that makes a target panic before it reads any
+    # input passed every check of its pull request. That happened on
+    # 2026-12-03: a change under `src/tls/` broke the fixture of the `tls`
+    # target, and only the scheduled run of that evening saw it. This job
+    # builds every target in one cargo invocation and runs each for 256
+    # inputs under the run's limits, so the pull request that breaks a target
+    # sees it.
+    #
+    # A pull request that changes `fuzz/` runs the `fuzz` job instead, which
+    # runs every target for a minute, so no target runs twice. One that
+    # changes this file runs both, so a step of either job that no longer
+    # works is seen. Not a required check, for the reason at the top of this
+    # file. No seed corpus: each target starts from an empty one, which runs
+    # its fixture and its first inputs, and the tests that write the `gate`
+    # and `hold` seeds run in ci.yml's `test` job on every pull request. No
+    # corpus is restored or saved and no input is uploaded.
+    name: fuzz smoke (every target)
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.targets != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Every file in fuzz/fuzz_targets/, as the matrix of the `fuzz` job
+      # lists them. `tests/it_release_assets.rs` holds the three equal.
+      TARGETS: auth authority capsule datagram frame gate hold huffman qpack request socks5 tls
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.NIGHTLY }}
+      # The `fuzz` job's entry, read and never written: the settings that
+      # make up its key are the same as there.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: fuzz
+          save-if: false
+          cache-bin: true
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      - name: Build every target
+        run: cargo fuzz build
+
+      # Every target runs even after one has failed, and the step fails at
+      # the end naming each target that did.
+      - name: Run every target on 256 inputs
+        run: |
+          set -euo pipefail
+          # The withheld targets keep only the trace, so there must be one.
+          export RUST_BACKTRACE=1
+          run() {
+            mkdir -p "fuzz/corpus/$1"
+            # shellcheck disable=SC2086
+            cargo fuzz run "$1" -- -runs=256 $FUZZ_LIMITS
+          }
+          failed=""
+          for target in $TARGETS; do
+            echo "::group::${target}"
+            status=0
+            case " $WITHHELD " in
+              # `pipefail` keeps the run's own exit status.
+              *" $target "*) run "$target" 2>&1 | awk -f fuzz/withhold-input.awk || status=$? ;;
+              *) run "$target" || status=$? ;;
+            esac
+            echo "::endgroup::"
+            [ "$status" -eq 0 ] || failed="${failed} ${target}"
+          done
+          [ -z "$failed" ] ||
+            { echo "::error::these targets failed on 256 inputs:${failed}" >&2; exit 1; }

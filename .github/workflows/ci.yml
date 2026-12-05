@@ -156,9 +156,10 @@ jobs:
     # `h3::request::build_request`, `tunnel::tcp::split_authority`,
     # `tunnel::udp::parse_target` -- and a rename or a signature change to any
     # of them compiles green everywhere here while leaving the fuzzers broken.
-    # fuzz.yml runs the targets once a day and on a pull request that changes
-    # `fuzz/`, so without this job a pull request that changes only `src`
-    # would break them and stay green.
+    # fuzz.yml runs the targets once a day, for a minute on a pull request that
+    # changes `fuzz/`, and for 256 inputs on one that changes `src/` or the
+    # manifests. That workflow is not a required check, so without this job a
+    # pull request that changes only `src` could break them and still merge.
     #
     # `cargo check` rather than a build or a run: this job answers "do the
     # targets still compile against today's `src`", not "is there a crash".

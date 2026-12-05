@@ -1464,17 +1464,7 @@ fn the_fuzz_workflow_runs_every_target() {
 
     let listed: BTreeSet<String> = matrix_targets("fuzz.yml").into_iter().collect();
 
-    let files: BTreeSet<String> = fs::read_dir(root.join("fuzz/fuzz_targets"))
-        .expect("fuzz/fuzz_targets is a directory")
-        .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .map(|path| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .expect("a UTF-8 file name")
-                .to_owned()
-        })
-        .collect();
+    let files = fuzz_target_files();
 
     let manifest: toml::Table = read_text(&root.join("fuzz/Cargo.toml"))
         .parse()
@@ -1498,6 +1488,109 @@ fn the_fuzz_workflow_runs_every_target() {
         bins, files,
         "the `[[bin]]` names in fuzz/Cargo.toml and the files in fuzz/fuzz_targets differ"
     );
+}
+
+/// The names of the files in `fuzz/fuzz_targets/`, without `.rs`.
+fn fuzz_target_files() -> BTreeSet<String> {
+    fs::read_dir(repo_root().join("fuzz/fuzz_targets"))
+        .expect("fuzz/fuzz_targets is a directory")
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .expect("a UTF-8 file name")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// A pull request that changes the code the fuzz targets call runs every
+/// target.
+///
+/// fuzz.yml's `fuzz` job runs on a pull request only when `fuzz/` or the
+/// workflow changes, and ci.yml only type-checks the targets. The `smoke` job
+/// runs on a pull request that changes `src/`, `Cargo.toml` or `Cargo.lock`
+/// and not `fuzz/`: it builds every target once and runs each for a fixed
+/// number of inputs under the run's limits, the withheld targets through the
+/// filter. Its list is held equal to the matrix, which
+/// [`the_fuzz_workflow_runs_every_target`] holds equal to the files, and the
+/// files are compared here too. It uses the toolchain and the cargo-fuzz
+/// install of the `fuzz` job. The two `if:` lines decide which of the two
+/// jobs a pull request runs, so they are pinned whole.
+#[test]
+fn the_fuzz_smoke_job_runs_every_target() {
+    let workflow = read_text(&repo_root().join(".github/workflows/fuzz.yml"));
+    let (_, pull_request) = workflow
+        .split_once("\n  pull_request:")
+        .expect("fuzz.yml carries no `pull_request:` trigger");
+    let (pull_request, _) = pull_request
+        .split_once("\n  workflow_dispatch:")
+        .expect("fuzz.yml's `pull_request:` trigger is no longer followed by `workflow_dispatch:`");
+    for path in [
+        "- fuzz/**",
+        "- .github/workflows/fuzz.yml",
+        "- src/**",
+        "- Cargo.toml",
+        "- Cargo.lock",
+    ] {
+        assert!(
+            pull_request.lines().any(|line| line.trim() == path),
+            "fuzz.yml's `pull_request` paths no longer list `{path}`"
+        );
+    }
+
+    let smoke = job_code("fuzz.yml", "smoke");
+    let listed: Vec<String> = smoke
+        .iter()
+        .find_map(|line| line.strip_prefix("TARGETS: "))
+        .expect("the `smoke` job of fuzz.yml sets no `TARGETS:`")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        listed,
+        matrix_targets("fuzz.yml"),
+        "the `smoke` job of fuzz.yml and its matrix list different targets"
+    );
+    assert_eq!(
+        listed.iter().cloned().collect::<BTreeSet<_>>(),
+        fuzz_target_files(),
+        "the `smoke` job of fuzz.yml and the files in fuzz/fuzz_targets differ"
+    );
+
+    for needle in [
+        "if: github.event_name == 'pull_request' && needs.changes.outputs.targets != 'true'",
+        "run: cargo fuzz build",
+        "cargo fuzz run \"$1\" -- -runs=256 $FUZZ_LIMITS",
+        "case \" $WITHHELD \" in",
+        "*\" $target \"*) run \"$target\" 2>&1 | awk -f fuzz/withhold-input.awk || status=$? ;;",
+        "export RUST_BACKTRACE=1",
+    ] {
+        assert!(
+            smoke.iter().any(|line| line == needle),
+            "the `smoke` job of fuzz.yml no longer carries `{needle}`"
+        );
+    }
+
+    let fuzz = job_code("fuzz.yml", "fuzz");
+    assert!(
+        fuzz.iter().any(|line| line
+            == "if: github.event_name != 'pull_request' || needs.changes.outputs.targets == 'true' || needs.changes.outputs.workflow == 'true'"),
+        "the `fuzz` job of fuzz.yml no longer runs on the schedule and on a pull \
+         request that changes `fuzz/` or the workflow"
+    );
+    for needle in [
+        "toolchain: ${{ env.NIGHTLY }}",
+        "run: cargo install cargo-fuzz --locked --version \"$CARGO_FUZZ_VERSION\"",
+    ] {
+        for (job, code) in [("fuzz", &fuzz), ("smoke", &smoke)] {
+            assert!(
+                code.iter().any(|line| line == needle),
+                "the `{job}` job of fuzz.yml no longer carries `{needle}`"
+            );
+        }
+    }
 }
 
 /// `fuzz/withhold-input.awk` is what keeps a failing input of the
