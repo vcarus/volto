@@ -221,6 +221,30 @@ fn bracket_depth(text: &str) -> i32 {
     })
 }
 
+/// A line of the example as code: `#key = value` is a commented key and is
+/// read without its `#`, and `# sentence` is prose and is left as it is.
+fn example_code(line: &str) -> &str {
+    match line.strip_prefix('#') {
+        Some(rest) if rest.starts_with(' ') || rest.is_empty() => line,
+        Some(rest) => rest,
+        None => line,
+    }
+}
+
+/// What a `## ` heading of `docs/configuration.md` says about the table in
+/// force: `None` for a line that is not such a heading, and for one that is,
+/// the table it names when it is written `` ## `[table]` ``, or `None`.
+fn heading_table(line: &str) -> Option<Option<String>> {
+    let heading = line.strip_prefix("## ")?;
+    Some(
+        heading
+            .trim()
+            .strip_prefix("`[")
+            .and_then(|rest| rest.strip_suffix("]`"))
+            .map(str::to_owned),
+    )
+}
+
 /// Every key `script/config.example.toml` assigns, with the text of its value.
 ///
 /// Commented keys are included: the file writes an optional key as
@@ -239,13 +263,7 @@ fn example_keys() -> BTreeMap<(String, String), String> {
     let mut index = 0;
 
     while index < lines.len() {
-        let raw = lines[index];
-        // `#key = value` is a commented key; `# sentence` is prose.
-        let code = match raw.strip_prefix('#') {
-            Some(rest) if rest.starts_with(' ') || rest.is_empty() => raw,
-            Some(rest) => rest,
-            None => raw,
-        };
+        let code = example_code(lines[index]);
 
         if let Some(name) = code
             .strip_prefix('[')
@@ -296,12 +314,8 @@ fn documented_keys() -> BTreeSet<(String, String)> {
     let mut table: Option<String> = None;
 
     for (_, line) in prose_lines(&text) {
-        if let Some(heading) = line.strip_prefix("## ") {
-            table = heading
-                .trim()
-                .strip_prefix("`[")
-                .and_then(|rest| rest.strip_suffix("]`"))
-                .map(str::to_owned);
+        if let Some(heading) = heading_table(line) {
+            table = heading;
             continue;
         }
 
@@ -1438,13 +1452,7 @@ fn example_defaults() -> BTreeMap<(String, String), String> {
     let mut previous = "";
 
     for line in text.lines() {
-        // The same reading `example_keys` uses: `#key = value` is a commented
-        // key, `# sentence` is prose.
-        let code = match line.strip_prefix('#') {
-            Some(rest) if rest.starts_with(' ') || rest.is_empty() => line,
-            Some(rest) => rest,
-            None => line,
-        };
+        let code = example_code(line);
 
         if let Some(name) = code
             .strip_prefix('[')
@@ -1474,12 +1482,8 @@ fn documented_defaults() -> BTreeMap<(String, String), Option<String>> {
     let mut table: Option<String> = None;
 
     for (_, line) in prose_lines(&text) {
-        if let Some(heading) = line.strip_prefix("## ") {
-            table = heading
-                .trim()
-                .strip_prefix("`[")
-                .and_then(|rest| rest.strip_suffix("]`"))
-                .map(str::to_owned);
+        if let Some(heading) = heading_table(line) {
+            table = heading;
             continue;
         }
 
