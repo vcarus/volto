@@ -98,6 +98,13 @@ FIELD_KEY = re.compile(r"(?:^|\s)([a-z_][a-z0-9_]*)=")
 # dropped, until the count of unparsed lines was looked at rather than trusted.
 COLOUR = re.compile(r"(?:\x1b|#033)\[[0-9;]*[A-Za-z]")
 
+# The levels below INFO, whose lines are left out. The server writes a sampled
+# event (`sampled_count`) once: at INFO when its count reaches a power of two,
+# and at DEBUG otherwise. The INFO line's count includes the DEBUG events
+# before it, so reading a DEBUG line as well would count its event twice. Left
+# out, a capture taken at debug level reads as the INFO capture inside it.
+BELOW_INFO = ("DEBUG", "TRACE")
+
 
 def parse_timestamp(text: str) -> int:
     """`2026-08-27T07:35:54.176862Z` to microseconds since the epoch.
@@ -313,7 +320,8 @@ def sampled_count(fields: dict[str, str], name: str) -> int:
     The policy refusal, the oversize drop and the eviction are written at INFO
     only when the count on their connection or session reaches a power of two
     (`logfmt::Sampler`), and the line carries that count as `name`. The others
-    are DEBUG and absent from an INFO capture. A line with count N follows the
+    are DEBUG, absent from an INFO capture and left out of a debug one
+    (`BELOW_INFO`). A line with count N follows the
     one with N // 2, so it stands for the N - N // 2 events since then, and the
     lines of one connection add up to its count at its last INFO line. What
     came after that line, fewer than its N, is not seen. A line from a release
@@ -431,6 +439,9 @@ def read_events(paths: list[str], unit: str | None) -> tuple[list[tuple], dict[s
                     continue
                 if unit is not None and match.group("unit") not in (None, unit):
                     counts["lines_other_unit"] += 1
+                    continue
+                if match.group("level") in BELOW_INFO:
+                    counts["lines_below_info"] += 1
                     continue
 
                 stamp = match.group("ts")
@@ -1029,6 +1040,7 @@ def build_profile(name: str, world: dict, counts: dict, sources: list[str]) -> d
             "lines_kept": counts.get("lines_kept", 0),
             "lines_duplicate": counts.get("lines_duplicate", 0),
             "lines_other_unit": counts.get("lines_other_unit", 0),
+            "lines_below_info": counts.get("lines_below_info", 0),
             "lines_decoloured": counts.get("lines_decoloured", 0),
             "lines_not_tracing": counts.get("lines_unparsed", 0),
             "window_seconds": round(span_s, 1),

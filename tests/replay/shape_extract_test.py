@@ -100,6 +100,34 @@ BEFORE_REMOTE = """\
 2026-11-20T10:00:04.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.50:40000 remote_now=192.0.2.50:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=2 dropped_datagrams=0
 """
 
+# A capture at debug level. The server writes each sampled event once: at INFO
+# with the count when the count reaches a power of two, and at DEBUG otherwise,
+# without a `log_id` or the count. Here one connection has had 8 refusals
+# (INFO at 1, 2, 4 and 8, DEBUG at 3, 5, 6 and 7), 4 oversize drops (INFO at
+# 1, 2 and 4, DEBUG at 3) and 3 evictions (INFO at 1 and 2, DEBUG at 3, after
+# the last INFO line). Not in `FIXTURES`: a DEBUG line has no `log_id` to find
+# its statement by.
+DEBUG_CAPTURE = """\
+2026-12-05T13:00:00.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.60:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
+2026-12-05T13:00:01.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.60:40000 stream_id=0 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=1
+2026-12-05T13:00:02.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.60:40000 stream_id=4 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=2
+2026-12-05T13:00:03.000000Z DEBUG volto::tunnel::admit: every address of the target is prohibited by policy remote=192.0.2.60:40000 stream_id=8 host="mail.example" port=25 addresses=[198.51.100.9:25]
+2026-12-05T13:00:04.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.60:40000 stream_id=12 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=4
+2026-12-05T13:00:05.000000Z DEBUG volto::tunnel::admit: every address of the target is prohibited by policy remote=192.0.2.60:40000 stream_id=16 host="mail.example" port=25 addresses=[198.51.100.9:25]
+2026-12-05T13:00:06.000000Z DEBUG volto::tunnel::admit: every address of the target is prohibited by policy remote=192.0.2.60:40000 stream_id=20 host="mail.example" port=25 addresses=[198.51.100.9:25]
+2026-12-05T13:00:07.000000Z DEBUG volto::tunnel::admit: every address of the target is prohibited by policy remote=192.0.2.60:40000 stream_id=24 host="mail.example" port=25 addresses=[198.51.100.9:25]
+2026-12-05T13:00:08.000000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.60:40000 stream_id=28 host="mail.example" port=25 addresses=[198.51.100.9:25] refusals=8
+2026-12-05T13:00:09.000000Z  INFO volto::tunnel::udp::setup: udp session established log_id="uemzs420" remote=192.0.2.60:40000 stream_id=32 quarter_stream_id=8 host="dns.example" port=853 target=198.51.100.8:853 datagrams_at_setup=true resolve_ms=2 setup_ms=3
+2026-12-05T13:00:10.000000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" remote=192.0.2.60:40000 quarter_stream_id=8 encoded_len=1400 limit=1180 mtu=1252 drops=1
+2026-12-05T13:00:11.000000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" remote=192.0.2.60:40000 quarter_stream_id=8 encoded_len=1400 limit=1180 mtu=1252 drops=2
+2026-12-05T13:00:12.000000Z DEBUG volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping remote=192.0.2.60:40000 quarter_stream_id=8 encoded_len=1400 limit=1180
+2026-12-05T13:00:13.000000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" remote=192.0.2.60:40000 quarter_stream_id=8 encoded_len=1400 limit=1180 mtu=1252 drops=4
+2026-12-05T13:00:14.000000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" remote=192.0.2.60:40000 stream_id=32 quarter_stream_id=8 space=100 len=1200 evictions=1
+2026-12-05T13:00:15.000000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" remote=192.0.2.60:40000 stream_id=32 quarter_stream_id=8 space=100 len=1200 evictions=2
+2026-12-05T13:00:16.000000Z DEBUG volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted remote=192.0.2.60:40000 stream_id=32 quarter_stream_id=8 space=100 len=1200
+2026-12-05T13:00:17.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.60:40000 remote_now=192.0.2.60:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=9 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+"""
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 
@@ -290,6 +318,20 @@ class CurrentLogShape(unittest.TestCase):
         self.assertEqual(profile["tunnels"]["attempts_logged"], 4)
         self.assertEqual(profile["tunnels"]["policy_denied_share_of_attempts"], 0.8)
         # The mirror on the UDP path: `drops=` and `evictions=` likewise.
+        self.assertEqual(profile["datagrams"]["oversize_drops"], 4)
+        self.assertEqual(profile["datagrams"]["oversize_drops_logged"], 3)
+        self.assertEqual(profile["datagrams"]["send_buffer_evictions"], 2)
+        self.assertEqual(profile["datagrams"]["send_buffer_evictions_logged"], 2)
+
+    def test_a_debug_capture_counts_a_sampled_event_once(self):
+        # The INFO line with count N stands for every event since the one
+        # before it, the DEBUG ones between them included, so the DEBUG lines
+        # add nothing: 8 refusals, 4 drops, and the 2 evictions the last INFO
+        # line counts.
+        profile = shape_extract.build_profile("fixture", reconstructed(DEBUG_CAPTURE), {}, [])
+        self.assertEqual(profile["tunnels"]["kind"], {"policy_denied": 8, "udp": 1})
+        self.assertEqual(profile["tunnels"]["attempts"], 9)
+        self.assertEqual(profile["tunnels"]["attempts_logged"], 5)
         self.assertEqual(profile["datagrams"]["oversize_drops"], 4)
         self.assertEqual(profile["datagrams"]["oversize_drops_logged"], 3)
         self.assertEqual(profile["datagrams"]["send_buffer_evictions"], 2)
