@@ -199,36 +199,6 @@ fn a_lower_gain_is_kept_when_four_windows_lose_less_than_any_before_and_no_more_
     assert_eq!((g.trial, g.permille), (None, 1050));
 }
 
-/// The step a loss window took is handed out once, for the connection's
-/// record, and a window that changes nothing hands out none.
-#[test]
-fn a_step_of_the_rule_is_handed_out_once() {
-    let mut g = settled();
-    windows(&mut g, 3, 20_000);
-    assert_eq!(g.take_change(), None, "three windows start no trial");
-    windows(&mut g, 1, 20_000);
-    assert_eq!(g.take_change(), Some(Change::LowerTried));
-    assert_eq!(g.take_change(), None, "handed out once");
-    windows(&mut g, 2, 0);
-    assert_eq!(
-        g.take_change(),
-        None,
-        "the two windows left out judge nothing"
-    );
-    windows(&mut g, 1, 20_000);
-    assert_eq!(
-        g.take_change(),
-        Some(Change::LowerRefused),
-        "as much as the lowest before"
-    );
-
-    let mut g = lowered(1100);
-    g.on_window(0, ESTIMATE, false);
-    assert_eq!(g.take_change(), None);
-    g.on_window(0, ESTIMATE / 2, false);
-    assert_eq!(g.take_change(), Some(Change::EstimateFell));
-}
-
 #[test]
 fn a_lower_gain_is_refused_by_the_first_judged_window_that_does_not_lose_less() {
     let before = [50_000, 110_000, 80_000, 80_000];

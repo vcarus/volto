@@ -307,7 +307,7 @@ level = "info,volto::congestion::record=debug"
 
 Turn it off the same way: set the level back and reload. Neither reload closes a connection. A `RUST_LOG` in the service environment overrides the file, so under one these lines are turned on and off only by a restart. The lines describe the server's internals as they are built today. Unlike the lines above, their text and fields may change, or the lines may go, in any release.
 
-**`volto::congestion::record`** writes one line per connection, `controller record at close`, as the connection ends and just before its close line, and only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no line. It carries `remote=`, the same value as the close line's, which is what joins the two, and fourteen readings from the controller, read once as the connection ends. They are reports, not knobs.
+**`volto::congestion::record`** writes one line per connection, `controller record at close`, as the connection ends and just before its close line, and only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no line. It carries `remote=`, the same value as the close line's, which is what joins the two, and nine readings from the controller, read once as the connection ends. They are reports, not knobs.
 
 - `window_limited_ms=` is the time, after the connection's startup, in which the congestion window and nothing before it held the sender.
 - `window_floor_ms=` is the part of that time with the window at its floor of 240 kB, and `window_floor_lossless_ms=` the part of the floor time in which nothing was lost.
@@ -316,9 +316,6 @@ Turn it off the same way: set the level back and reload. Neither reload closes a
 - `flight_over_min_rtt_permille=` is how long the acknowledged bytes had been in flight, in minimum RTTs, which is the part of the turnover that is delay.
 - `base_loss_mean_ppm=` and `base_loss_peak_ppm=` are the mean and the highest base loss the window was widened for.
 - `gain_mean_permille=` is the steady gain, 1250 unless the path's loss lowered it.
-- `gain_lower_tried=`, `gain_lower_kept=` and `gain_lower_refused=` count the trials of a lower steady gain: how many started, how many kept the lower gain, and how many went back because the loss did not fall.
-- `gain_given_up=` counts the times a lowered gain went back to 1250 because the delivery rate fell by a quarter.
-- `gain_first_lower=` is how the first of those trials ended: `kept`, `refused`, `given_up`, `dropped` for a trial that ended unjudged, `open` for one still running as the connection ended, and `-` when none started.
 
 The five from `window_turnover_permille=` to `gain_mean_permille=` are read over the window-limited time and print `-` when there was none. A sender at the floor sends 240 kB per round trip, whatever the path carries, and on a slow path that is all there is to send. A connection that spent seconds at the floor without loss, after a peak several times what the floor carries, is one the controller may have held below what the path carried: it sizes the window by the lowest round trip it has seen, and a path whose round trip has risen, or whose acknowledgements arrive in clumps, keeps packets in the window for longer than that. `volto::congestion=debug` turns this line on too, and with it one line per delivery-rate sample, which is far too many for a production host.
 

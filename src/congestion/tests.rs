@@ -1424,11 +1424,11 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
         records[0]
     );
     assert!(
-        records[0].ends_with(
-            " gain_lower_tried=0 gain_lower_kept=0 gain_lower_refused=0 \
-                 gain_given_up=0 gain_first_lower=-"
-        ),
-        "the line ends with the counts of the gain's trials: {}",
+        records[0]
+            .rsplit(' ')
+            .next()
+            .is_some_and(|field| field.starts_with("gain_mean_permille=")),
+        "the line ends with the steady gain's mean: {}",
         records[0]
     );
     assert!(

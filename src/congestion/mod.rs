@@ -492,12 +492,8 @@ impl Bbr {
                 packets,
                 self.base.ppm(),
             );
-            if let Some(change) = self.gain.take_change() {
-                self.record.count_gain(change);
-            }
         } else {
             self.gain = Gain::default();
-            self.record.gain_restarted();
         }
         if self.probe.is_none()
             && let Some(left) = self.confirm

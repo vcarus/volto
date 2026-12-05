@@ -151,8 +151,8 @@ const MAX_WAIT: u16 = 256;
 /// percent of the highest one since the gain was last 1.25.
 const GUARD_PERCENT: u128 = 75;
 
-/// One step of the rule: what [`Gain::set`] was called for. The connection's
-/// record counts the steps that start and end a trial of a lower gain.
+/// One step of the rule: what [`Gain::set`] was called for, which its debug
+/// line names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Change {
     /// A lower gain went on trial.
@@ -230,9 +230,6 @@ pub(super) struct Gain {
     recent: [u64; TRIAL_WINDOWS],
     /// How many of them there are.
     pub(super) recent_len: usize,
-    /// The step the latest sample interval took, until [`Gain::take_change`]
-    /// hands it to the connection's record. One interval takes at most one.
-    change: Option<Change>,
 }
 
 /// A gain on trial.
@@ -271,7 +268,6 @@ impl Default for Gain {
             floor_wait: 0,
             recent: [0; TRIAL_WINDOWS],
             recent_len: 0,
-            change: None,
         }
     }
 }
@@ -369,17 +365,11 @@ impl Gain {
             why = change.why(),
             "bbr gain"
         );
-        self.change = Some(change);
         if permille != self.permille {
             self.permille = permille;
             self.settle = SETTLE_INTERVALS;
             self.recent_len = 0;
         }
-    }
-
-    /// The step the latest call of [`Gain::on_interval`] took, once.
-    pub(super) fn take_change(&mut self) -> Option<Change> {
-        self.change.take()
     }
 
     /// Judges the loss window that has just closed, with its loss share, the
