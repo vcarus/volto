@@ -45,8 +45,8 @@ use crate::quicapi;
 use crate::varint::{TypeLength, peek_varint, put_varint, take_from};
 
 use super::MAX_FIELD_SECTION_SIZE;
-use super::connection::Role;
 use super::error::{Code, StreamError, Violation};
+use super::handle::Role;
 use super::settings::{Settings, parse_settings};
 
 mod budget;

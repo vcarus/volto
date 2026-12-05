@@ -30,7 +30,7 @@
 
 use tokio::sync::watch;
 
-use super::connection::Handle;
+use super::handle::Handle;
 
 /// Bytes added to the connection's send window while an answer is being
 /// written.

@@ -108,7 +108,7 @@ impl Router {
     /// The clock is passed in, so a test can step it. `now` is read only if
     /// something is held.
     ///
-    /// [`Handle::register_datagrams`]: super::connection::Handle::register_datagrams
+    /// [`Handle::register_datagrams`]: super::handle::Handle::register_datagrams
     pub(super) fn claim(
         self: &Arc<Self>,
         quarter_stream_id: u64,

@@ -4,9 +4,9 @@
 use bytes::Bytes;
 
 use super::answer;
-use crate::h3::connection::Handle;
 use crate::h3::error::{Code, StreamError, Violation};
 use crate::h3::frame::{self, FrameReader, Item};
+use crate::h3::handle::Handle;
 use crate::quicapi;
 
 /// The receiving half of a split request stream.

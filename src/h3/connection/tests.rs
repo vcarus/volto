@@ -2,7 +2,7 @@ use super::*;
 use bytes::BytesMut;
 
 use crate::h3::error::Violation;
-use crate::h3::handle::{Established, Shared};
+use crate::h3::handle::{Established, Handle, Shared};
 
 /// The stream ids of client-initiated bidirectional streams are multiples
 /// of four, so "the next one" is four past the last (RFC 9000 §2.1).

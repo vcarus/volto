@@ -4,8 +4,8 @@
 use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
 
-use crate::h3::connection::Handle;
 use crate::h3::error::{Code, StreamError, Violation};
+use crate::h3::handle::Handle;
 use crate::h3::{frame, qpack, varint};
 use crate::quicapi;
 

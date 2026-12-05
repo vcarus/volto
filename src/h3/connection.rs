@@ -70,12 +70,8 @@ use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
 
 use super::error::{Code, ConnectionError};
 use super::frame;
-use super::handle::Established;
-// `answers`, `frame`, `settings` and `stream` name `Handle` and `Role`
-// through this module.
-pub(crate) use super::handle::Handle;
 pub use super::handle::PeerSettings;
-pub(super) use super::handle::Role;
+use super::handle::{Established, Role};
 pub use super::router::{
     DatagramReceiver, EARLY_DATAGRAM_HOLD, EARLY_DATAGRAMS, INBOUND_QUEUE_DEPTH,
 };

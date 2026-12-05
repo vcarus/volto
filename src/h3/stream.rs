@@ -33,9 +33,10 @@
 //! this way: the TCP relay and the UDP capsule path.
 
 use super::answers::Answering;
-use super::connection::{DatagramReceiver, Handle};
+use super::connection::DatagramReceiver;
 use super::error::{Code, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
+use super::handle::Handle;
 use super::message::{Fields, Request, Status};
 use super::qpack;
 use super::request::build_request;
@@ -84,7 +85,7 @@ impl Resolver {
     /// Without a deadline each such stream holds a task until the connection
     /// ends: `max_streams_bidi` of them per connection, at a byte apiece, from
     /// a peer that has not authenticated (D76). The bound is the connection's
-    /// own idle timeout, for the reason `connection::Handle::idle` gives.
+    /// own idle timeout, for the reason `handle::Handle::idle` gives.
     ///
     /// The stream is the only thing a lapsed deadline ends: it is reset and
     /// stopped, and the connection carries on serving everything else on it.
@@ -375,7 +376,7 @@ impl Stream {
     /// these calls.
     ///
     /// The bound is the connection's own idle timeout, read from the
-    /// connection rather than passed in (see `connection::Handle::idle`).
+    /// connection rather than passed in (see `handle::Handle::idle`).
     ///
     /// The lapsed answer is abandoned with a reset rather than left to a FIN
     /// that cannot be sent either: the request will not be answered, which is

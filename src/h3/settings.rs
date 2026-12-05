@@ -9,8 +9,8 @@ use bytes::BytesMut;
 use crate::varint::{peek_two, put_varint};
 
 use super::MAX_FIELD_SECTION_SIZE;
-use super::connection::Role;
 use super::error::{Code, Violation};
+use super::handle::Role;
 
 /// `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (RFC 9204 §5).
 pub const SETTING_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
