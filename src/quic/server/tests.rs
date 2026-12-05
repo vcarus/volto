@@ -1,0 +1,386 @@
+use super::*;
+use std::sync::atomic::AtomicU64;
+
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::Poll;
+
+/// How long a thread blocked on the swap is given to prove it is blocked.
+///
+/// Nothing in the green direction depends on it: a reload waiting for the
+/// lock waits for as long as the test holds it. It is there for the red
+/// direction, where a reload that does not take the lock has to have
+/// finished before the assertions run, and parsing a configuration file and
+/// a certificate is milliseconds.
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// A bound server, and the files it was built from so a reload has
+/// something new to read.
+struct Bound {
+    server: Server,
+    config_path: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+    /// Removes the files above when the test ends.
+    _dir: ScratchDir,
+}
+
+/// A directory that is removed with everything in it when dropped.
+///
+/// A field of its own rather than `Drop for Bound`, so a test may still
+/// move the server out of a [`Bound`].
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // A failure leaves a directory behind and nothing else, so it is
+        // not worth failing a test over.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes a configuration file naming `cert` and `key`, with `extra` after
+/// the `[server]` keys.
+fn write_config(path: &Path, cert: &Path, key: &Path, extra: &str) {
+    std::fs::write(
+        path,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ncert = {:?}\nkey = {:?}\n{extra}",
+            cert.display().to_string(),
+            key.display().to_string(),
+        ),
+    )
+    .expect("write the configuration file");
+}
+
+/// Binds a real endpoint on an ephemeral loopback port.
+///
+/// The reload race is between [`Server::drain`] and
+/// [`ReloadHandle::reload`], and both of those are methods on the real
+/// thing, so the test drives the real thing: a certificate on disk, a
+/// configuration file `reload` can re-read, and an endpoint whose server
+/// configuration those two write.
+fn bound_server(extra: &str) -> Bound {
+    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .expect("a self-signed certificate");
+
+    // Distinct per call, not per instant: two tests minting in the same
+    // microsecond would otherwise share a directory.
+    static MINTED: AtomicU64 = AtomicU64::new(0);
+    let serial = MINTED.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("volto-quic-test-{}-{serial}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let dir = ScratchDir(dir);
+
+    let cert = dir.0.join("cert.pem");
+    let key = dir.0.join("key.pem");
+    std::fs::write(&cert, issued.cert.pem()).expect("write the certificate");
+    std::fs::write(&key, issued.signing_key.serialize_pem()).expect("write the key");
+
+    let config_path = dir.0.join("config.toml");
+    write_config(&config_path, &cert, &key, extra);
+    let config = Config::load(&config_path).expect("the test configuration loads");
+
+    Bound {
+        server: Server::bind(Arc::new(config)).expect("bind the test endpoint"),
+        config_path,
+        cert,
+        key,
+        _dir: dir,
+    }
+}
+
+/// A test server leaves no files behind once it is dropped.
+#[tokio::test]
+async fn a_bound_server_removes_its_files_when_dropped() {
+    let bound = bound_server("");
+    let dir = bound
+        .config_path
+        .parent()
+        .expect("the configuration file has a directory")
+        .to_owned();
+    assert!(dir.exists(), "{} holds the test files", dir.display());
+    drop(bound);
+    assert!(
+        !dir.exists(),
+        "{} is left behind after the test",
+        dir.display()
+    );
+}
+
+/// Starts a reload on its own thread, and answers when it has begun.
+fn reload_on_another_thread(
+    handle: ReloadHandle,
+    path: PathBuf,
+) -> std::thread::JoinHandle<Result<Arc<Config>>> {
+    let (started, has_started) = std::sync::mpsc::channel();
+    let reloading = std::thread::spawn(move || {
+        started.send(()).expect("announce the reload");
+        handle.reload(&path)
+    });
+    has_started.recv().expect("the reload thread started");
+    std::thread::sleep(SETTLE);
+    reloading
+}
+
+/// Connections accepted under one configuration generation share its
+/// credentials and destination rules, and a reload's generation gets its
+/// own.
+#[tokio::test]
+async fn a_generation_is_built_once_and_a_reload_builds_the_next() {
+    let bound = bound_server("");
+    let first = bound.server.live().generation.clone();
+    let again = bound.server.live().generation.clone();
+    assert!(Arc::ptr_eq(&first, &again), "one generation, one value");
+
+    bound
+        .server
+        .reload_handle()
+        .reload(&bound.config_path)
+        .expect("the reload succeeds");
+    let next = bound.server.live().generation.clone();
+    assert!(!Arc::ptr_eq(&first, &next), "a reload builds the next one");
+}
+
+/// The grace a reload raises is the grace the exit bound gets.
+///
+/// `Server::drain` asks for it, so a `SIGHUP` raising the key raises the
+/// drain, and with it the exit bound, only while the read is of the live
+/// configuration.
+#[tokio::test]
+async fn a_reload_moves_the_grace_the_exit_is_bounded_by() {
+    let bound = bound_server("");
+    assert_eq!(
+        bound.server.shutdown_grace(),
+        Duration::from_secs(crate::config::DEFAULT_SHUTDOWN_GRACE),
+        "the grace the process started on"
+    );
+
+    write_config(
+        &bound.config_path,
+        &bound.cert,
+        &bound.key,
+        "shutdown_grace = 300\n",
+    );
+    bound
+        .server
+        .reload_handle()
+        .reload(&bound.config_path)
+        .expect("the raised grace reloads");
+
+    assert_eq!(
+        bound.server.shutdown_grace(),
+        Duration::from_secs(300),
+        "the grace in force after the reload"
+    );
+}
+
+/// A reload that has not got the swap yet has applied none of its writes.
+///
+/// The three are the SNI gate's list, the [`Live`] slot an accept reads and
+/// the endpoint's own copy. Under the swap they are one step against the
+/// drain, and the slot is one value, which is what D22 means by no
+/// half-applied state. The endpoint's copy has no getter, so the test reads
+/// the other two.
+#[tokio::test]
+async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
+    let bound = bound_server(
+        "[limits]\nmax_streams_bidi = 64\n\
+             [security]\nexpected_sni = [\"localhost\"]\n",
+    );
+    write_config(
+        &bound.config_path,
+        &bound.cert,
+        &bound.key,
+        "[limits]\nmax_streams_bidi = 32\n\
+             [security]\nexpected_sni = [\"other.example\"]\n",
+    );
+    let before = bound.server.live();
+
+    let swapping = bound.server.swap.hold();
+    let reloading =
+        reload_on_another_thread(bound.server.reload_handle(), bound.config_path.clone());
+
+    assert_eq!(
+        bound.server.config().limits.max_streams_bidi,
+        64,
+        "a reload waiting for the swap must not have replaced the live configuration"
+    );
+    assert!(
+        Arc::ptr_eq(&bound.server.live(), &before),
+        "nor the generation an accept reads"
+    );
+    assert!(
+        bound.server.expected.current().names().accepts("localhost"),
+        "nor the gate's list"
+    );
+    assert!(
+        !bound
+            .server
+            .expected
+            .current()
+            .names()
+            .accepts("other.example"),
+        "nor the gate's list"
+    );
+
+    drop(swapping);
+    reloading
+        .join()
+        .expect("the reload thread")
+        .expect("the reload applies once the swap is free");
+
+    assert_eq!(bound.server.config().limits.max_streams_bidi, 32);
+    assert!(
+        bound
+            .server
+            .expected
+            .current()
+            .names()
+            .accepts("other.example")
+    );
+    assert!(
+        !Arc::ptr_eq(&bound.server.live().quic, &before.quic),
+        "the reload replaces the server configuration an accept reads"
+    );
+}
+
+/// A reload cannot re-open the listener the drain has just closed.
+///
+/// D22: "a listener that `drain` has just closed must not be reopened".
+/// `reload` reads the shutdown latch and then writes, so before the swap a
+/// `SIGTERM` landing between the two put the endpoint back to accepting
+/// handshakes for the whole grace period, with quinn's unaccepted
+/// `Incoming` queue growing behind it. The sequential case is
+/// `it_reload::a_reload_during_the_shutdown_drain_is_refused`; this is the
+/// racing one, made deterministic by holding the swap the drain holds.
+#[tokio::test]
+async fn a_reload_racing_the_drain_cannot_reopen_the_listener() {
+    let bound = bound_server("[limits]\nmax_streams_bidi = 64\n");
+    write_config(
+        &bound.config_path,
+        &bound.cert,
+        &bound.key,
+        "[limits]\nmax_streams_bidi = 32\n",
+    );
+    let before = bound.server.live();
+
+    let swapping = bound.server.swap.hold();
+    let reloading =
+        reload_on_another_thread(bound.server.reload_handle(), bound.config_path.clone());
+
+    // What `Server::drain` does under this same guard, in its order.
+    bound.server.endpoint.set_server_config(None);
+    bound.server.trigger.fire();
+    drop(swapping);
+
+    let error = reloading
+        .join()
+        .expect("the reload thread")
+        .expect_err("a reload that resumes after the drain must be refused");
+    assert!(
+        format!("{error:#}").contains("shutting down"),
+        "the refusal must say why: {error:#}"
+    );
+    assert_eq!(
+        bound.server.config().limits.max_streams_bidi,
+        64,
+        "a refused reload changes nothing"
+    );
+    assert!(
+        Arc::ptr_eq(&bound.server.live(), &before),
+        "nor the generation an accept reads"
+    );
+}
+
+/// A socket whose every receive fails with an error other than
+/// `ConnectionReset`, the one error quinn's endpoint driver does not end on.
+#[derive(Debug)]
+struct FailingSocket(SocketAddr);
+
+/// The poller [`FailingSocket`] hands out: the socket is always writable.
+#[derive(Debug)]
+struct AlwaysWritable;
+
+impl quicapi::UdpPoller for AlwaysWritable {
+    fn poll_writable(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl quicapi::AsyncUdpSocket for FailingSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quicapi::UdpPoller>> {
+        Box::pin(AlwaysWritable)
+    }
+
+    fn try_send(&self, _transmit: &quicapi::udp::Transmit) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _cx: &mut std::task::Context<'_>,
+        _bufs: &mut [std::io::IoSliceMut<'_>],
+        _meta: &mut [quicapi::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::Error::other("an injected receive failure")))
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        Ok(self.0)
+    }
+}
+
+/// An endpoint whose driver ends on a receive error stops the accept loop,
+/// and `run` says so rather than reporting a shutdown.
+///
+/// The receive error is the real one: the endpoint is moved onto a socket
+/// whose receive fails, so quinn's driver returns the error, its `Drop`
+/// marks the driver lost and `accept` returns `None`. The trigger is never
+/// fired. Before D124 `run` returned the same `()` for this as for a
+/// shutdown, and the process exited with status 0.
+#[tokio::test]
+async fn a_lost_endpoint_ends_the_accept_loop_as_a_failure() {
+    let bound = bound_server("");
+    let server = Arc::new(bound.server);
+    let addr = server.local_addr().expect("the bound address");
+
+    let running = tokio::spawn({
+        let server = server.clone();
+        async move { server.run().await }
+    });
+    server
+        .endpoint
+        .rebind_abstract(Arc::new(FailingSocket(addr)))
+        .expect("the endpoint takes the failing socket");
+
+    let stopped = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("the accept loop must end once the driver is lost")
+        .expect("the accept loop task");
+    assert_eq!(stopped, Stopped::EndpointLost);
+    assert!(
+        !server.shutdown.is_fired(),
+        "nothing fired the trigger, so this was not a shutdown"
+    );
+}
+
+/// A fired trigger still ends the loop as a shutdown.
+#[tokio::test]
+async fn a_fired_trigger_ends_the_accept_loop_as_a_shutdown() {
+    let bound = bound_server("shutdown_grace = 0\n");
+    let server = Arc::new(bound.server);
+    let running = tokio::spawn({
+        let server = server.clone();
+        async move { server.run().await }
+    });
+    server.trigger.fire();
+    let stopped = tokio::time::timeout(Duration::from_secs(10), running)
+        .await
+        .expect("the drain must end")
+        .expect("the accept loop task");
+    assert_eq!(stopped, Stopped::Shutdown);
+}

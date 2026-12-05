@@ -222,7 +222,7 @@ pub async fn handle(
                 // Nothing wrong happened here: a peer that has not
                 // authenticated is simply not owed a connection slot it is not
                 // using. So this is a close with no error to signal rather than
-                // a violation, and `quic/mod.rs` logs it as the idle ending it
+                // a violation, and `quic/close.rs` logs it as the idle ending it
                 // is (D76).
                 NextRequest::Silent => {
                     debug!(

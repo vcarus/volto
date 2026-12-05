@@ -303,14 +303,14 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "77jqt7xj",
-        file: "quic/mod.rs",
+        file: "quic/server.rs",
         message: "accepting QUIC connections",
         bound: Bound::Lifecycle,
         reason: "Once, when the endpoint starts its accept loop.",
     },
     Accounted {
         id: "7l4svyo3",
-        file: "quic/mod.rs",
+        file: "quic/server.rs",
         message: "connection established",
         bound: Bound::PerConnection,
         reason: "One per completed QUIC handshake, which is the price D76 makes \
@@ -318,7 +318,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "8ro19wv6",
-        file: "quic/mod.rs",
+        file: "quic/close.rs",
         message: "connection closed",
         bound: Bound::PerConnection,
         reason: "The other end of the same pair: one per connection, carrying the \
@@ -326,7 +326,7 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "9pds6tk6",
-        file: "quic/mod.rs",
+        file: "quic/close.rs",
         message: "connection closed with error",
         bound: Bound::PerConnection,
         reason: "The same line for a connection that ended badly -- one per \
@@ -335,21 +335,21 @@ const ACCOUNTED: &[Accounted] = &[
     },
     Accounted {
         id: "7x7xt92f",
-        file: "quic/mod.rs",
+        file: "quic/server.rs",
         message: "shutting down: no new connections, letting existing tunnels finish",
         bound: Bound::Lifecycle,
         reason: "Once, when `drain` closes the door.",
     },
     Accounted {
         id: "85kda9tt",
-        file: "quic/mod.rs",
+        file: "quic/server.rs",
         message: "every connection finished within the grace period",
         bound: Bound::Lifecycle,
         reason: "One of the two outcomes of the single drain, written once.",
     },
     Accounted {
         id: "89143be4",
-        file: "quic/mod.rs",
+        file: "quic/server.rs",
         message: "grace period expired, closing the remaining connections",
         bound: Bound::Lifecycle,
         reason: "The other outcome of the same single drain.",

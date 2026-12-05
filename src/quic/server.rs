@@ -1,0 +1,850 @@
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use tokio::task::JoinSet;
+use tracing::{debug, info, warn};
+
+use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
+use super::reload::{ConfigSwap, Live, LiveSlot, server_config};
+use super::roster::Roster;
+use super::socket::{RequestedBuffers, SocketBuffers, warn_if_fd_budget_is_tight};
+use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation};
+use crate::config::Config;
+use crate::gate::{Expected, Gate};
+use crate::quicapi::{self, VarInt};
+use crate::shutdown::{self, Shutdown, Trigger};
+use crate::tls::HandshakeData;
+use crate::{conn, tunnel};
+
+/// A bound QUIC endpoint ready to accept connections.
+pub struct Server {
+    endpoint: quicapi::Endpoint,
+    /// What the kernel granted for the endpoint socket's buffers, for the
+    /// startup line. Fixed at bind time: nothing reloadable can change it.
+    socket_buffers: SocketBuffers,
+    /// The socket buffer sizes `[limits]` asked for at bind, for the one thing
+    /// a reload has to say about them; see [`RequestedBuffers`].
+    requested_buffers: RequestedBuffers,
+    /// The configuration generation an accept runs a connection on, both
+    /// halves in one value; see [`Live`].
+    live: LiveSlot,
+    /// The connections being served, in accept order, and what the accept loop
+    /// decides `max_connections` against; see [`Roster`].
+    roster: Roster,
+    /// The blocking-pool allowance every connection's name lookups draw on.
+    ///
+    /// Server-wide because the pool is: what one connection may hold at once is
+    /// bounded here so that a client whose targets never resolve cannot park
+    /// every thread the process has and starve the rest (D90). Built at bind
+    /// time and never reloaded, because it is sized against the runtime the
+    /// process was started with, which a `SIGHUP` cannot resize.
+    resolver: crate::net::ResolverBudget,
+    /// The target addresses that recently did not answer a connect attempt,
+    /// which every connection's TCP tunnels try after a target's others.
+    ///
+    /// Server-wide because what it records is this host's route to an
+    /// address, and a client spreads its requests over many connections
+    /// (D134). Built at bind time and never reloaded: no configuration key
+    /// shapes it.
+    slow_addresses: Arc<crate::tunnel::SlowAddresses>,
+    /// The host names the SNI gate admits, shared with the socket wrapper.
+    ///
+    /// Held here so [`Server::reload_handle`] can hand it on: the gate lives
+    /// under the endpoint, on a socket that a reload cannot rebind, so the list
+    /// is the only part of it a `SIGHUP` can move (D106).
+    expected: Expected,
+    /// Orders a reload against the drain; see [`ConfigSwap`].
+    swap: ConfigSwap,
+    /// Fires the graceful shutdown. Handed to whoever watches for signals.
+    trigger: Trigger,
+    /// The other end of the same latch, cloned into every connection.
+    shutdown: Shutdown,
+    /// Set by [`Self::drain`] when the grace period ends with connections
+    /// still open, just before it closes them, and read by each connection's
+    /// task to grade its ending ([`cut_by_the_grace`]).
+    grace_expired: Arc<AtomicBool>,
+    /// The `[server] listen` this endpoint was bound with.
+    ///
+    /// Kept beside the endpoint rather than read back off it, because the two
+    /// are not the same answer: `local_addr()` reports the port the kernel
+    /// chose, so a configured `:0` would never compare equal to itself. It is
+    /// the *configured* address a reload has to be judged against, and it
+    /// cannot come from the live configuration either. A reload swaps that
+    /// whole value in, so the second reload naming a new address would find
+    /// the first one's already there and say nothing.
+    listen: SocketAddr,
+    /// The ECH keys the server was bound with, for the startup line. A reload
+    /// reports its own in the reload line.
+    ech: Option<Arc<crate::tls::EchKeySet>>,
+    /// The `[server] obfuscation_key` the socket was built with, for the
+    /// startup line and for the reload, which cannot change it.
+    obfuscation: Option<crate::config::ObfuscationKey>,
+    /// What that key expands into, shared with the socket's layer, for
+    /// [`Server::admitted_by_obfuscation`].
+    obfuscation_keys: Option<Arc<obfuscation::Keys>>,
+}
+
+impl Server {
+    /// Binds the UDP socket and prepares the QUIC server configuration.
+    ///
+    /// `quinn::Endpoint::server` is expanded by hand here, because the socket has
+    /// to be reachable between the bind and the endpoint: quinn's own helper is a
+    /// bare `std::net::UdpSocket::bind` and never touches `SO_RCVBUF`/`SO_SNDBUF`,
+    /// so the socket would keep the kernel's default (D56; see
+    /// [`crate::config::DEFAULT_SOCKET_RECV_BUFFER`]). Everything passed to
+    /// [`quinn::Endpoint::new_with_abstract_socket`] below is what the helper
+    /// passes internally, and none of it may be dropped. The one difference is
+    /// the endpoint configuration, which is quinn's default with the connection
+    /// ID generator of `cid`, so that the endpoint never sends a Stateless
+    /// Reset.
+    ///
+    /// The second reason for expanding it is [`Gate`], which wraps the socket
+    /// the runtime hands back so that a datagram quinn would *answer* can be
+    /// refused before quinn sees it (D106). The wrapper is installed whether or
+    /// not `[security] expected_sni` is set, because the list is reloadable and
+    /// the socket is not: with an empty list every datagram passes through
+    /// untouched, and a `SIGHUP` can then turn the gate on without a restart.
+    ///
+    /// With `[server] obfuscation_key`, the layer of `obfuscation` sits
+    /// between the runtime's socket and the gate, and the endpoint's
+    /// connection ID generator is keyed with the value that layer tells the
+    /// server's own connection IDs by. Without the key neither is built.
+    pub fn bind(config: Arc<Config>) -> Result<Self> {
+        let (quic_config, ech, policy) = server_config(&config)?;
+        // The other copy, the one every accept runs a connection on. Taken here
+        // so the slot and the endpoint start on the same generation, which is
+        // the invariant `reload` then maintains. `quinn::ServerConfig` is a set
+        // of `Arc`s, so this is a few reference counts and the two copies share
+        // the transport parameters, the certificate and the token key.
+        let live = Arc::new(Live {
+            generation: Arc::new(tunnel::Generation::new(config.clone())),
+            quic: Arc::new(quic_config.clone()),
+        });
+
+        let socket = std::net::UdpSocket::bind(config.server.listen)
+            .with_context(|| format!("failed to bind UDP socket {}", config.server.listen))?;
+
+        let socket_buffers = SocketBuffers::request(&socket, &config.limits);
+
+        let runtime = quicapi::default_runtime()
+            .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
+        let socket = runtime
+            .wrap_udp_socket(socket)
+            .context("failed to hand the UDP socket to the async runtime")?;
+
+        // The mask sits under the gate, so the gate judges unmasked
+        // datagrams. Without the key there is no layer.
+        let obfuscation = config.server.obfuscation_key.clone();
+        let obfuscation_keys = obfuscation
+            .as_ref()
+            .map(|key| Arc::new(obfuscation::Keys::new(key)));
+        let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation_keys {
+            None => (socket, None),
+            Some(keys) => {
+                let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone())?;
+                (Arc::new(masked), Some(own_cids))
+            }
+        };
+
+        let expected = Expected::new(policy);
+        let socket = Arc::new(Gate::new(socket, expected.clone()));
+
+        // quinn's default endpoint configuration, with the one change that
+        // the endpoint never sends a Stateless Reset; `cid` says why and how.
+        let endpoint = quicapi::Endpoint::new_with_abstract_socket(
+            cid::endpoint_config(own_cids),
+            Some(quic_config),
+            socket,
+            runtime,
+        )
+        .context("failed to build the QUIC endpoint over the gated socket")?;
+
+        warn_if_fd_budget_is_tight(&config.limits);
+
+        let (trigger, shutdown) = shutdown::channel();
+
+        // Sized from the same number `main` sized the blocking pool from,
+        // before the configuration moves into its lock.
+        let resolver = crate::net::ResolverBudget::new(config.limits.max_connections);
+
+        Ok(Self {
+            endpoint,
+            socket_buffers,
+            requested_buffers: RequestedBuffers {
+                recv: config.limits.socket_recv_buffer,
+                send: config.limits.socket_send_buffer,
+            },
+            listen: config.server.listen,
+            ech,
+            obfuscation,
+            obfuscation_keys,
+            live: Arc::new(RwLock::new(live)),
+            roster: Roster::new(),
+            resolver,
+            slow_addresses: Arc::default(),
+            expected,
+            swap: ConfigSwap::new(),
+            trigger,
+            shutdown,
+            grace_expired: Arc::default(),
+        })
+    }
+
+    /// A handle that starts the graceful shutdown.
+    ///
+    /// The binary hands this to its signal handler; tests fire it directly.
+    pub fn shutdown_trigger(&self) -> Trigger {
+        self.trigger.clone()
+    }
+
+    /// The `server.shutdown_grace` in force now, which a reload may have moved.
+    ///
+    /// Read from the live configuration rather than from a copy taken at bind,
+    /// because `server.shutdown_grace` is a reloadable key: `Server::drain`
+    /// bounds the drain with the value in force when the drain starts.
+    pub fn shutdown_grace(&self) -> Duration {
+        self.config().server.shutdown_grace()
+    }
+
+    /// A handle that replaces the running configuration.
+    ///
+    /// The binary hands this to its `SIGHUP` handler; tests call it directly.
+    pub fn reload_handle(&self) -> ReloadHandle {
+        ReloadHandle {
+            endpoint: self.endpoint.clone(),
+            live: self.live.clone(),
+            shutdown: self.shutdown.clone(),
+            expected: self.expected.clone(),
+            swap: self.swap.clone(),
+            requested_buffers: self.requested_buffers,
+            listen: self.listen,
+            obfuscation: self.obfuscation.clone(),
+        }
+    }
+
+    /// A snapshot of the generation currently in force.
+    fn live(&self) -> Arc<Live> {
+        // Poisoning would mean a panic while swapping the generation; the value
+        // itself is an immutable `Arc`, so it cannot be observed half-written.
+        self.live
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A snapshot of the configuration currently in force.
+    fn config(&self) -> Arc<Config> {
+        self.live().generation.config.clone()
+    }
+
+    /// The address the endpoint is actually bound to.
+    ///
+    /// Useful when the configured port is 0.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        self.endpoint
+            .local_addr()
+            .context("failed to read the local address of the QUIC endpoint")
+    }
+
+    /// A reader of how many connections the endpoint still holds, for the
+    /// tests.
+    ///
+    /// This is quinn's `Endpoint::open_connections`: a connection counts from
+    /// its first packet until quinn has drained it and removed its connection
+    /// IDs from the endpoint's index. So a count of zero says that a packet of
+    /// a finished connection no longer reaches it. The reader holds a clone of
+    /// the endpoint, so it can be taken before the server moves into its task.
+    /// Nothing in the crate calls it.
+    #[doc(hidden)]
+    pub fn open_connections(&self) -> impl Fn() -> usize + Send + Sync + 'static {
+        let endpoint = self.endpoint.clone();
+        move || endpoint.open_connections()
+    }
+
+    /// Accepts connections until the endpoint closes or shutdown is triggered,
+    /// and says which of the two ended it.
+    ///
+    /// Each connection is handled in its own task, so a failure only ever affects
+    /// that connection. The tasks are tracked in a `JoinSet` rather than detached,
+    /// because the shutdown path needs to know when they are finished, and
+    /// because dropping the set is what cuts off anything still running once
+    /// the grace period is over.
+    pub async fn run(&self) -> Stopped {
+        let config = self.config();
+        info!(
+            log_id = "77jqt7xj",
+            // The binary's own version, so a journal read after an upgrade
+            // says which build produced the lines that follow without having
+            // to be matched against the deploy log or a checksum.
+            version = env!("CARGO_PKG_VERSION"),
+            // The address the socket was bound with. A reload before this line
+            // may have put another `listen` in the live configuration, which
+            // the socket does not follow.
+            listen = %self.listen,
+            alpn = ?config.server.alpn,
+            // Empty when the SNI gate is off, which is the shipped default
+            // (D106).
+            expected_sni = ?config.security.expected_sni,
+            grace_secs = config.server.shutdown_grace,
+            // The kernel's numbers, not the configured ones: these are what
+            // `ss -uanpm` prints as `rb` and `tb`, so a log line and an `ss`
+            // reading can be put side by side. Absent when the kernel would not
+            // say, which is why they are `Option`s rather than a sentinel.
+            so_rcvbuf = self.socket_buffers.recv,
+            so_sndbuf = self.socket_buffers.send,
+            // Whether ECH is on, under which config_id and public name, and
+            // the config_id of the previous key a rotation still accepts.
+            // Nothing secret: each is in the ECHConfigList a client holds and
+            // in every ClientHello it sends. The public name passed the key
+            // file's LDH check, so `Display` is safe.
+            ech = self.ech.is_some(),
+            ech_config_id = %crate::logfmt::or_dash(self.ech.as_ref().map(|e| e.current().config_id())),
+            ech_previous_config_id = %crate::logfmt::or_dash(
+                self.ech.as_ref().and_then(|e| e.previous()).map(|e| e.config_id())
+            ),
+            ech_public_name = %crate::logfmt::or_dash(self.ech.as_ref().map(|e| e.current().public_name())),
+            // Whether the gate drops every handshake without ECH (D115).
+            require_ech = config.security.require_ech,
+            // Whether the datagrams of `bauta` are masked (`obfuscation`).
+            obfuscation = self.obfuscation.is_some(),
+            "accepting QUIC connections"
+        );
+
+        let mut shutdown = self.shutdown.clone();
+        let mut connections = JoinSet::new();
+
+        loop {
+            // Reap eagerly rather than only in the select below: with `biased`
+            // ordering a steady stream of new connections would starve that
+            // branch, and finished tasks would pile up in the set for as long as
+            // the stream lasted. The cap does not depend on this (it is decided
+            // against the roster, in [`Self::admit`]), so what is at stake is
+            // the memory of the join handles and the length of the walk `drain`
+            // does at shutdown.
+            while connections.try_join_next().is_some() {}
+
+            tokio::select! {
+                // Shutdown wins any tie: no point starting work that is about to
+                // be torn down.
+                biased;
+
+                () = shutdown.fired() => break,
+
+                incoming = self.endpoint.accept() => {
+                    let Some(incoming) = incoming else {
+                        // The endpoint stopped without the trigger; see
+                        // `Stopped::EndpointLost` for how.
+                        break;
+                    };
+
+                    let Some(incoming) = self.admit(incoming) else {
+                        continue;
+                    };
+
+                    connections.spawn(self.serve(incoming));
+                }
+
+                // Cancel-safe, so losing this race costs nothing; the eager drain
+                // above is what actually keeps the set trimmed.
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            }
+        }
+
+        if shutdown.is_fired() {
+            self.drain(&mut connections).await;
+            Stopped::Shutdown
+        } else {
+            Stopped::EndpointLost
+        }
+    }
+
+    /// Decides whether an arriving connection may have a slot, and answers
+    /// it itself when it may not.
+    ///
+    /// `Some` is a connection the accept loop should go on and serve. `None`
+    /// means this arrival has already been dealt with (asked for a Retry, or
+    /// refused), and there is nothing left for the caller to do with it.
+    ///
+    /// Below the cap this is a configuration read and a length read and
+    /// nothing else: every branch past the first belongs to a full server.
+    fn admit(&self, incoming: quicapi::Incoming) -> Option<quicapi::Incoming> {
+        // Read per accepted connection rather than snapshotted before the
+        // loop: `docs/deployment.md#reloading` promises a reload applies to
+        // connections accepted from then on, and lowering this cap during an
+        // incident is exactly the sort of thing that promise is for. Read
+        // under the slot's read lock, which clones nothing, because a flood
+        // takes this path once per arrival.
+        let max_connections = self
+            .live
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
+            .config
+            .limits
+            .max_connections;
+
+        // Zero is no cap at all, so nothing below is measured and the roster is
+        // not even asked for its length.
+        if max_connections == 0 {
+            return Some(incoming);
+        }
+        // The roster counts in `usize`. A `u32` always fits on the supported
+        // targets, so the saturation is never reached.
+        let ceiling = usize::try_from(max_connections).unwrap_or(usize::MAX);
+
+        // The roster rather than the `JoinSet`: a slot is entered before the
+        // QUIC handshake starts and given up by a guard, so the roster counts
+        // exactly the connections that hold one. The set is kept for draining,
+        // and its length *leads* the roster rather than trailing it. A task
+        // that has finished but not been reaped has already dropped its
+        // registration, and an evicted one leaves the roster before its task
+        // ends, so the set holds everything the roster does and sometimes
+        // more.
+        let live = self.roster.len();
+        if live < ceiling {
+            return Some(incoming);
+        }
+
+        // Taking somebody else's slot is a privilege, and a source address
+        // that has proved nothing does not have it; [`retry_or_refuse`] says
+        // why. A first datagram the obfuscation layer admitted has proved what
+        // a Retry would; [`Self::admitted_by_obfuscation`] says why.
+        if !incoming.remote_address_validated() && !self.admitted_by_obfuscation(&incoming) {
+            retry_or_refuse(incoming, live, max_connections);
+            return None;
+        }
+
+        // Read before `refuse()` consumes the `Incoming`, so the lines below
+        // can still name the peer.
+        let remote = incoming.remote_address();
+
+        // Evict the oldest connections that have never authenticated;
+        // [`Roster::evict_until_below`] says why it loops.
+        let (victims, remaining) = self.roster.evict_until_below(ceiling);
+        for victim in victims {
+            // DEBUG: once per arrival during a flood. The victim's own closing
+            // line is INFO.
+            debug!(
+                evicted = %victim,
+                %remote,
+                max_connections,
+                "the server is full: evicting the oldest connection that has \
+                 not authenticated"
+            );
+        }
+
+        // Still full, so every live connection has authenticated and there is
+        // nothing to take a slot from. Refused at the QUIC layer: the peer is
+        // told immediately instead of timing out, and nothing per-connection
+        // is built on our side. Logged at DEBUG because a flood is exactly
+        // when this fires.
+        if remaining >= ceiling {
+            debug!(
+                %remote,
+                live = remaining,
+                max_connections,
+                "refusing a connection: the server is at its connection limit"
+            );
+            incoming.refuse();
+            return None;
+        }
+        Some(incoming)
+    }
+
+    /// Whether `incoming` starts with a first datagram of `bauta`, which a
+    /// full server treats as coming from a validated address.
+    ///
+    /// The obfuscation layer admitted that datagram as fresh, from a holder
+    /// of the key, and once (`obfuscation`), which is what a Retry would
+    /// establish. A Retry would also add a packet the layer cannot judge:
+    /// `bauta`'s next Initial would be addressed to a connection ID the server
+    /// made, which the layer does not judge, so a replay of it would draw an
+    /// answer. The original Destination Connection ID tells such an arrival,
+    /// because only a holder of the key can write one whose tag verifies.
+    /// Without `[server] obfuscation_key` this is always false.
+    fn admitted_by_obfuscation(&self, incoming: &quicapi::Incoming) -> bool {
+        self.obfuscation_keys
+            .as_ref()
+            .is_some_and(|keys| keys.is_first_id(&incoming.orig_dst_cid()))
+    }
+
+    /// Runs one accepted connection to completion.
+    ///
+    /// Split out of the accept loop so it can be a `'static` future for the
+    /// `JoinSet`: everything it needs is cloned up front.
+    ///
+    /// # The handshake deadline
+    ///
+    /// The `max_connections` slot is taken by the roster registration below,
+    /// before the QUIC and TLS handshake this starts with has happened. So the
+    /// cap counts handshakes in progress as well as connections, and something
+    /// has to bound the first of those. quinn has no handshake-specific timer: its idle
+    /// timeout is reset by any authenticated packet in any packet number space,
+    /// so a peer that sends an Initial-space PING every `max_idle_timeout` and
+    /// never completes the handshake holds a slot for as long as it likes, and
+    /// makes this endpoint retransmit its handshake flight on every PTO
+    /// meanwhile. `Connection::handshake`'s deadline does not help either: it
+    /// starts one layer later, once there is a connection at all.
+    ///
+    /// One idle timeout bounds it, for the same reason it bounds the HTTP/3
+    /// handshake: a peer that cannot finish a handshake in the time it is
+    /// allowed to say nothing at all is not going to finish it. Dropping the
+    /// future ends the connection and frees the slot with it.
+    ///
+    /// The drop is not a refusal: by then quinn has answered the Initial (the
+    /// accept below is eager), so dropping the `Connecting` sends
+    /// CONNECTION_CLOSE with APPLICATION_ERROR and an empty reason (RFC 9000
+    /// §10.2.3), not CONNECTION_REFUSED.
+    ///
+    /// # Eviction
+    ///
+    /// The same drop is what an eviction uses. A connection that has never
+    /// authenticated may have its slot taken by a newcomer once the server is
+    /// full ([`Roster`]), and the signal reaches it here: whichever stage it is
+    /// in, its work is dropped. Before the handshake completes that is the
+    /// `Connecting` close described above; after it, dropping `conn::handle`'s
+    /// future drops the HTTP/3 connection, whose own `Drop` closes the QUIC
+    /// connection with H3_NO_ERROR. Nothing went wrong; the slot was owed to
+    /// somebody else.
+    fn serve(&self, incoming: quicapi::Incoming) -> impl std::future::Future<Output = ()> + use<> {
+        let remote = incoming.remote_address();
+
+        // Snapshotted per connection, not read live: a reload changes what new
+        // connections get, while a connection already running keeps the
+        // credentials and policy it started with for its whole life. Anything else
+        // would mean a tunnel's rules changing under it mid-transfer.
+        //
+        // The generation and the handshake's configuration come from one read
+        // of `Live`, so the pair cannot straddle a `SIGHUP` (D22). The quinn
+        // half is handed to `Incoming::accept_with` rather than left to quinn,
+        // because quinn would otherwise use the copy quinn-proto 0.11.x took
+        // from the endpoint when this connection's first Initial arrived, which
+        // a `SIGHUP` in between makes a generation old: `Incoming::accept()`
+        // passes no configuration, and `proto::Endpoint::accept` then falls back
+        // to `incoming_buffer.server_config` (`src/endpoint.rs`,
+        // `Endpoint::accept`, `server_config.unwrap_or_else(..)`).
+        //
+        // Called here, before the task exists, and lock-free apart from the
+        // slot's read lock: `Incoming::accept_with` answers the client's Initial
+        // before it returns, which the handshake deadline in this function's
+        // doc depends on.
+        let live = self.live();
+        let generation = live.generation.clone();
+        let accepted = incoming.accept_with(live.quic.clone());
+
+        let shutdown = self.shutdown.clone();
+        let grace_expired = self.grace_expired.clone();
+        let resolver = self.resolver.per_connection();
+        let slow_addresses = self.slow_addresses.clone();
+
+        let handshake_deadline = generation.config.limits.max_idle_timeout();
+
+        // Entered here rather than inside the future: the accept loop decides
+        // on the roster's length, and a slot that only appeared when the task
+        // was first polled would let a burst of accepts all pass the same
+        // check and overshoot the cap.
+        let authenticated = AuthGate::closed();
+        let (evicted, registration) = self.roster.register(remote, authenticated.clone());
+
+        async move {
+            // Held for the whole connection: dropping it takes the slot off the
+            // roster, however this task ends.
+            let _registration = registration;
+
+            // Created here rather than inside the connection so they survive
+            // it: `conn::handle` hands them to the requests and to the HTTP/3
+            // datagram router, and they are read below, once, after the
+            // connection is over.
+            let counts = conn::Counts::default();
+
+            // Set once the handshake completes: the closing line reads the path
+            // from it, and its absence marks an eviction during the handshake.
+            // `remote_now` differing from `remote` is the only trace of a
+            // migration.
+            let mut established: Option<(SocketAddr, quicapi::Connection)> = None;
+
+            // One wait on the eviction for the whole connection, handshake and
+            // all. `select!` drops the connection's future before it runs the
+            // eviction arm, so the borrow of `established` has ended there.
+            let closed = tokio::select! {
+                // The newcomer that took this slot is already being served; all
+                // that is left here is to stop. Before the handshake completes,
+                // dropping the half-built connection ends it with the
+                // `CONNECTION_CLOSE(APPLICATION_ERROR)` this function's
+                // documentation describes. After it, the close is graded with
+                // the idle endings rather than as an error, because nothing
+                // about this connection failed.
+                () = evicted.notified() => Some(Ok(CloseReason::Evicted)),
+
+                closed = async {
+                    let (peer, quic) = establish(accepted, handshake_deadline, remote).await?;
+                    established = Some((peer, quic.clone()));
+
+                    let handled = conn::handle(
+                        quic,
+                        generation,
+                        shutdown,
+                        resolver,
+                        slow_addresses,
+                        counts.clone(),
+                        authenticated,
+                    )
+                    .await;
+                    let closed = match handled {
+                        // The accept loop ended on its own terms: the GOAWAY
+                        // drain completed.
+                        Ok(()) => Ok(CloseReason::Drained),
+                        Err(error) => graded(error),
+                    };
+                    // Read once the connection has ended, so a connection
+                    // that ended after the drain closed it is graded as cut.
+                    Some(if grace_expired.load(Ordering::Acquire) {
+                        cut_by_the_grace(closed)
+                    } else {
+                        closed
+                    })
+                } => closed,
+            };
+
+            // `None` is a handshake that failed or lapsed, already logged where
+            // it was decided.
+            let Some(closed) = closed else { return };
+            match established {
+                // Only an eviction ends a connection before its handshake has
+                // completed. DEBUG rather than the INFO the established case
+                // gets: there is no connection yet, so there is nothing to
+                // report about one.
+                None => debug!(
+                    %remote,
+                    "evicted before its QUIC handshake completed: the server is full"
+                ),
+                Some((remote, rtt_probe)) => {
+                    log_connection_closed(remote, &rtt_probe, closed, &counts)
+                }
+            }
+        }
+    }
+
+    /// Winds the endpoint down: no new connections, then a bounded wait, then
+    /// close regardless.
+    ///
+    /// The GOAWAY frames are not sent from here. Every connection watches the
+    /// same signal and sends its own, so a connection starts draining the
+    /// instant the signal fires rather than waiting to be told.
+    ///
+    /// A connection still open when the grace period ends is closed with the
+    /// endpoint, and its task is then given the flush bound to write its
+    /// closing line, which names the cut ([`CloseReason::GraceExpired`]).
+    async fn drain(&self, connections: &mut JoinSet<()>) {
+        // Stop new handshakes at the source. Packets for existing connections are
+        // unaffected. A client that arrives now hears nothing and gives up at
+        // its own handshake timeout: the gate is closed first, so the Stateless
+        // Reset quinn would send an Initial once the server configuration is
+        // gone is never drawn (D106). The order of the two calls is
+        // load-bearing and `Expected::close` says why.
+        //
+        // Under the swap, because the latch this drain runs on is read by
+        // `ReloadHandle::reload` as a plain predicate: without it a reload that
+        // had already passed that read would install a server configuration
+        // after this line and re-open the listener for the whole grace period.
+        // Dropped explicitly and at once: it is a `std::sync::Mutex` guard and
+        // the wait below is an await, so it must not still be alive there.
+        let swapping = self.swap.hold();
+        self.expected.close();
+        self.endpoint.set_server_config(None);
+        drop(swapping);
+
+        let grace = self.shutdown_grace();
+        info!(
+            log_id = "7x7xt92f",
+            open_connections = self.endpoint.open_connections(),
+            grace_secs = grace.as_secs(),
+            "shutting down: no new connections, letting existing tunnels finish"
+        );
+
+        let drained = tokio::time::timeout(grace, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_ok();
+
+        if drained {
+            info!(
+                log_id = "85kda9tt",
+                "every connection finished within the grace period"
+            );
+        } else {
+            warn!(
+                log_id = "89143be4",
+                open_connections = self.endpoint.open_connections(),
+                grace_secs = grace.as_secs(),
+                "grace period expired, closing the remaining connections"
+            );
+            // Before the close, so that every connection the close ends finds
+            // it set when its task grades the ending.
+            self.grace_expired.store(true, Ordering::Release);
+        }
+
+        // Unconditional: a tunnel that never ends must not keep the process alive.
+        // `Endpoint::close` tells every peer why, rather than going silent and
+        // leaving them to time out.
+        self.endpoint
+            .close(VarInt::from_u32(0), b"server shutting down");
+
+        // Give the CONNECTION_CLOSE frames a moment to leave the socket, and
+        // the tasks of the connections just closed the same moment to write
+        // their closing lines: a task dropped unpolled writes none. Bounded,
+        // because this is the last thing standing between us and exiting.
+        let _ = tokio::time::timeout(shutdown::CLOSE_FLUSH_TIMEOUT, async {
+            while connections.join_next().await.is_some() {}
+            self.endpoint.wait_idle().await;
+        })
+        .await;
+    }
+}
+
+/// Completes one connection's QUIC handshake within `deadline`, and says so
+/// in the line that opens the connection.
+///
+/// Returns the peer's address with the connection, or `None` for a handshake
+/// that failed or lapsed, which is logged here. [`Server::serve`] says why the
+/// deadline is one idle timeout.
+async fn establish(
+    accepted: Result<quicapi::Connecting, quicapi::ConnectionError>,
+    deadline: Duration,
+    remote: SocketAddr,
+) -> Option<(SocketAddr, quicapi::Connection)> {
+    let quic = match tokio::time::timeout(deadline, async { accepted?.await }).await {
+        Ok(Ok(quic)) => quic,
+        Ok(Err(error)) => {
+            // A failed handshake is routine on a public port: scanners,
+            // version negotiation, stale retries.
+            //
+            // Through `peer_error` because a peer that closes during the
+            // handshake writes the reason phrase inside this error, and
+            // `Display` escapes nothing.
+            debug!(
+                %remote,
+                error = %crate::logfmt::peer_error(error),
+                "QUIC handshake failed"
+            );
+            return None;
+        }
+        // Equally routine, and logged at the same level for the same reason:
+        // a flood is exactly when this fires.
+        Err(_elapsed) => {
+            debug!(
+                %remote,
+                timeout_secs = deadline.as_secs(),
+                "QUIC handshake did not complete in time"
+            );
+            return None;
+        }
+    };
+
+    // Behind a UDP relay this is the relay's address.
+    let peer = quic.remote_address();
+    let handshake = quic
+        .handshake_data()
+        .and_then(|data| data.downcast::<HandshakeData>().ok());
+    let handshake = handshake.as_deref();
+    let alpn = handshake
+        .and_then(|data| data.protocol.as_deref())
+        .map(String::from_utf8_lossy);
+    // The inner name when ECH was accepted.
+    let server_name = handshake.and_then(|data| data.server_name.as_deref());
+    info!(
+        log_id = "7l4svyo3",
+        remote = %peer,
+        alpn = %crate::logfmt::or_dash(alpn),
+        server_name = %crate::logfmt::or_dash(server_name),
+        // Whether this handshake used ECH. The startup line's `ech=` says
+        // whether a key is loaded.
+        ech = handshake.is_some_and(|data| data.ech_accepted),
+        // Every group the server accepts is post-quantum (D137), so this
+        // says which one a client chose.
+        group = %crate::logfmt::or_dash(handshake.and_then(|data| data.group)),
+        // At this point the estimate comes from the handshake samples alone;
+        // the close logs carry the lifetime smoothed value.
+        rtt_ms = quic.rtt().as_millis(),
+        "connection established"
+    );
+    Some((peer, quic))
+}
+
+/// Answers an unvalidated arrival at a full server: a Retry, or a refusal
+/// when quinn cannot send one.
+///
+/// An unvalidated address may not evict. Otherwise one spoofed Initial per
+/// datagram, from addresses that never have to receive anything, could evict
+/// every connection on the roster, and every one of those datagrams would
+/// start a TLS server flight, since [`Server::serve`] accepts the connection
+/// eagerly. So the newcomer is asked to come back with a token instead, which
+/// costs this server no crypto and no slot, and is what QUIC provides for the
+/// purpose.
+///
+/// `live` and `max_connections` are for the log lines.
+fn retry_or_refuse(incoming: quicapi::Incoming, live: usize, max_connections: u32) {
+    //= https://www.rfc-editor.org/rfc/rfc9000#section-8.1
+    //# A server might wish to validate the client address
+    //# before starting the cryptographic handshake.  QUIC
+    //# uses a token in the Initial packet to provide
+    //# address validation prior to completing the
+    //# handshake.  This token is delivered to the client
+    //# during connection establishment with a Retry packet
+    //# (see Section 8.1.2) or in a previous connection
+    //# using the NEW_TOKEN frame (see Section 8.1.3).
+    //
+    // With quinn's `bloom` feature (on, see `Cargo.toml`) the server sends
+    // two NEW_TOKEN frames per validated connection, so a returning client
+    // arrives validated and evicts without a Retry. The round trip falls on
+    // first contacts and on expired or foreign tokens, and only while the
+    // server is full. A Retry that crosses a `SIGHUP` fails to decode,
+    // because `with_crypto` draws a fresh token key per configuration (D31).
+
+    // Read before `retry()` or `refuse()` consumes the `Incoming`, so either
+    // branch can still name the peer.
+    let remote = incoming.remote_address();
+
+    let incoming = match incoming.retry() {
+        Ok(()) => {
+            // DEBUG for the same reason the refusal below is: a flood is
+            // exactly when this fires.
+            debug!(
+                %remote,
+                live,
+                max_connections,
+                "the server is full: asking an unvalidated address \
+                 to prove itself before it may take a slot"
+            );
+            return;
+        }
+        // Unreachable as quinn stands: `retry` fails only when `may_retry()`
+        // is false, and quinn documents `may_retry()` as true whenever the
+        // address is unvalidated. Handled rather than unwrapped because the
+        // fallback is the safe one either way.
+        //
+        //= https://www.rfc-editor.org/rfc/rfc9000#section-8.1.2
+        //# In response to processing an Initial packet
+        //# containing a token that was provided in a Retry
+        //# packet, a server cannot send another Retry
+        //# packet; it can only refuse the connection or
+        //# permit it to proceed.
+        Err(error) => error.into_incoming(),
+    };
+
+    debug!(
+        %remote,
+        live,
+        max_connections,
+        "refusing a connection: the server is full and this address \
+         cannot be asked to validate itself"
+    );
+    incoming.refuse();
+}
+
+#[cfg(test)]
+mod tests;
