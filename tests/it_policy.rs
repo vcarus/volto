@@ -16,10 +16,10 @@ use common::{
     ALLOW_PRIVATE, H3Client, TIMEOUT, TestServer, assert_peer_reset, auth_section, authorize,
     authorized_connect, basic_credentials, close_and_drain, connect_request, connect_udp_request,
     connect_until_accepted, counted_at_least, echoes, open_tcp_tunnel, open_udp_session,
-    proxy_status, respond_to, send_and_respond, send_udp_payload, spawn_echo_target,
-    spawn_silent_udp_target, spawn_udp_echo_target, udp_round_trip,
+    proxy_status, requests_for_no_tunnel, respond_to, send_and_respond, send_udp_payload,
+    spawn_echo_target, spawn_silent_udp_target, spawn_udp_echo_target, udp_round_trip,
 };
-use volto::h3api::{FieldValue, Method, Request, Status};
+use volto::h3api::{FieldValue, Request, Status};
 use volto::quicapi;
 
 /// The credentials the test servers below are configured with.
@@ -837,23 +837,6 @@ async fn a_finished_tunnel_returns_its_slot() {
     // The slot is released when the server-side task ends, a moment after the
     // stream closes, so the request is repeated rather than raced.
     connect_until_accepted(&mut client, &target.to_string(), TIMEOUT).await;
-}
-
-/// Two requests that name no tunnel this server serves: a method other than
-/// CONNECT, and a CONNECT whose `:protocol` is one it does not implement.
-fn requests_for_no_tunnel(server: &TestServer) -> [Request; 2] {
-    let mut get = Request::new(Method::Other("GET".into()));
-    get.scheme = Some("https".into());
-    get.authority = Some(server.addr.to_string().into());
-    get.path = Some("/".into());
-
-    let mut connect_ip = Request::new(Method::Connect);
-    connect_ip.scheme = Some("https".into());
-    connect_ip.authority = Some(server.addr.to_string().into());
-    connect_ip.path = Some("/.well-known/masque/ip/*/*/".into());
-    connect_ip.protocol = Some("connect-ip".into());
-
-    [get, connect_ip]
 }
 
 /// A request that names no tunnel needs no slot, so a connection at its

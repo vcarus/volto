@@ -28,11 +28,11 @@ use common::rawstream::{connect_headers_frame, connect_udp_headers_frame, withhe
 use common::{
     ALLOW_PRIVATE, DELIBERATE, H3Client, RFC_ORDER, SharedBuffer, TestServer, close_and_drain,
     closed_address, connect_request, echoes, field_text, numeric_field, open_tcp_tunnel,
-    open_udp_session, respond_to, send_udp_payload, spawn_drain_then_reply_target,
-    spawn_echo_target, spawn_reset_after_read_target, spawn_udp_target, udp_round_trip,
-    unresolvable_host,
+    open_udp_session, requests_for_no_tunnel, respond_to, send_udp_payload,
+    spawn_drain_then_reply_target, spawn_echo_target, spawn_reset_after_read_target,
+    spawn_udp_target, udp_round_trip, unresolvable_host,
 };
-use volto::h3api::{Code, Method, Request, Status};
+use volto::h3api::{Code, Status};
 use volto::quicapi;
 
 /// A name whose every address is the unspecified one: the shape a filtering
@@ -772,16 +772,7 @@ async fn a_request_for_no_tunnel_is_not_counted_on_the_closing_line() {
     let mut client = H3Client::connect(&server).await;
     let remote = client.local_addr().to_string();
 
-    let mut get = Request::new(Method::Other("GET".into()));
-    get.scheme = Some("https".into());
-    get.authority = Some(server.addr.to_string().into());
-    get.path = Some("/".into());
-    let mut connect_ip = Request::new(Method::Connect);
-    connect_ip.scheme = Some("https".into());
-    connect_ip.authority = Some(server.addr.to_string().into());
-    connect_ip.path = Some("/.well-known/masque/ip/*/*/".into());
-    connect_ip.protocol = Some("connect-ip".into());
-    for request in [get, connect_ip] {
+    for request in requests_for_no_tunnel(&server) {
         let response = respond_to(&mut client, request).await;
         assert_eq!(response.status, Status::NOT_IMPLEMENTED);
     }

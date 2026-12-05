@@ -419,3 +419,20 @@ impl TestServer {
         server_table::server_section(&self.cert, &self.key, "127.0.0.1:0")
     }
 }
+
+/// Two requests that name no tunnel `server` serves: a method other than
+/// CONNECT, and a CONNECT whose `:protocol` is one it does not implement.
+pub fn requests_for_no_tunnel(server: &TestServer) -> [Request; 2] {
+    let mut get = Request::new(Method::Other("GET".into()));
+    get.scheme = Some("https".into());
+    get.authority = Some(server.addr.to_string().into());
+    get.path = Some("/".into());
+
+    let mut connect_ip = Request::new(Method::Connect);
+    connect_ip.scheme = Some("https".into());
+    connect_ip.authority = Some(server.addr.to_string().into());
+    connect_ip.path = Some("/.well-known/masque/ip/*/*/".into());
+    connect_ip.protocol = Some("connect-ip".into());
+
+    [get, connect_ip]
+}
