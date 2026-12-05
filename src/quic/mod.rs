@@ -20,10 +20,10 @@ pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;
+pub(crate) use transport::{AuthGate, MarkOutcome};
 pub use transport::{
-    AuthGate, BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
-    INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, MarkOutcome, SEND_WINDOW,
-    STREAM_RECEIVE_WINDOW,
+    BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
+    INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, SEND_WINDOW, STREAM_RECEIVE_WINDOW,
 };
 pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams};
 

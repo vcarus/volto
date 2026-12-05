@@ -229,7 +229,7 @@ pub(crate) fn admit_configured_streams(quic: &quicapi::Connection, max_streams_b
 /// `store` written anywhere in them compiles and silently skips the raise or
 /// reopens an evicted connection.
 #[derive(Clone, Debug, Default)]
-pub struct AuthGate(Arc<AtomicU8>);
+pub(crate) struct AuthGate(Arc<AtomicU8>);
 
 /// Nothing has passed through this gate yet.
 const UNKNOWN: u8 = 0;
@@ -241,7 +241,7 @@ const EVICTED: u8 = 2;
 
 /// What one pass through an [`AuthGate`] found or did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MarkOutcome {
+pub(crate) enum MarkOutcome {
     /// This call won the transition from unknown to authenticated, so it must
     /// raise the connection's stream allowance.
     First,
@@ -253,7 +253,7 @@ pub enum MarkOutcome {
 
 impl AuthGate {
     /// A gate nothing has passed yet.
-    pub fn closed() -> Self {
+    pub(crate) fn closed() -> Self {
         Self::default()
     }
 
@@ -264,7 +264,7 @@ impl AuthGate {
     /// already taken the slot. `Relaxed` for the same reason the reads are: what
     /// is ordered against is the cell itself, and a compare-and-swap names
     /// exactly one winner however many race.
-    pub fn mark(&self) -> MarkOutcome {
+    pub(crate) fn mark(&self) -> MarkOutcome {
         match self
             .0
             .compare_exchange(UNKNOWN, AUTHENTICATED, Ordering::Relaxed, Ordering::Relaxed)
@@ -295,7 +295,7 @@ impl AuthGate {
     /// True only for the authenticated state: a gate an eviction took answers
     /// false, so the connection stays under every pre-authentication bound for
     /// the moment it has left.
-    pub fn is_open(&self) -> bool {
+    pub(crate) fn is_open(&self) -> bool {
         self.0.load(Ordering::Relaxed) == AUTHENTICATED
     }
 }

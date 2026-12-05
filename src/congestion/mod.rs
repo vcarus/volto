@@ -81,7 +81,7 @@ use gain::{Gain, WINDOW_PACKETS};
 use min_rtt::{LowSamples, Probe};
 use rate::{DeliveryRate, Sample};
 use record::Counted;
-pub use record::Record;
+pub(crate) use record::Record;
 use recovery::Recovery;
 use startup::Startup;
 
@@ -150,7 +150,7 @@ const _: () = assert!(
 
 /// Builds [`Bbr`] controllers.
 #[derive(Debug, Clone, Default)]
-pub struct BbrConfig;
+pub(crate) struct BbrConfig;
 
 impl ControllerFactory for BbrConfig {
     fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
@@ -189,7 +189,7 @@ impl ControllerFactory for BbrConfig {
 /// bandwidth-delay product, plus what the path's own loss takes out of it.
 /// See the [module documentation](self).
 #[derive(Debug, Clone)]
-pub struct Bbr {
+pub(crate) struct Bbr {
     rate: DeliveryRate,
     startup: Startup,
     /// The minimum RTT and when it was taken or last renewed; `None` before
@@ -270,7 +270,7 @@ pub struct Bbr {
 impl Bbr {
     /// What the controller has counted for the record line its connection
     /// ends with.
-    pub fn record(&self) -> Record {
+    pub(crate) fn record(&self) -> Record {
         self.record
     }
 

@@ -45,17 +45,17 @@ use std::time::Duration;
 /// peer's address changes, and the counts start again with it; after a change
 /// of IPv4 port alone it keeps a copy of this one, and the counts go on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Record {
+pub(crate) struct Record {
     /// The time in counted intervals: the window, and nothing before it, held
     /// the sender.
-    pub window_limited: Duration,
+    pub(crate) window_limited: Duration,
     /// The part of `window_limited` in intervals that closed with the window's
     /// limit at its floor.
-    pub floor: Duration,
+    pub(crate) floor: Duration,
     /// The part of `floor` in intervals that lost nothing.
-    pub floor_lossless: Duration,
+    pub(crate) floor_lossless: Duration,
     /// The highest delivery rate of a counted interval, in bytes per second.
-    pub peak: u64,
+    pub(crate) peak: u64,
     /// The highest base loss in force when a counted interval closed, in
     /// parts per million.
     pub(super) base_loss_peak: u64,
@@ -108,7 +108,7 @@ impl Record {
     /// print `-` when no interval was counted. The macro asks the filter
     /// before it evaluates a field, so under a filter that hides the line
     /// nothing here is computed or formatted.
-    pub fn log_at_close(&self, remote: SocketAddr) {
+    pub(crate) fn log_at_close(&self, remote: SocketAddr) {
         use crate::logfmt::or_dash;
 
         tracing::debug!(
@@ -159,7 +159,7 @@ impl Record {
 
     /// The mean time in flight of the bytes acknowledged in counted intervals,
     /// in per mille of the minimum RTT; `None` when none was acknowledged.
-    pub fn flight_permille(&self) -> Option<u64> {
+    pub(crate) fn flight_permille(&self) -> Option<u64> {
         let (bytes, sum) = self.flight;
         u64::try_from(sum.checked_div(u128::from(bytes))?).ok()
     }
@@ -167,13 +167,13 @@ impl Record {
     /// How many minimum RTTs the window took to deliver its own size over the
     /// counted intervals, in per mille: the window times the time, over the
     /// bytes acknowledged. `None` when none was acknowledged.
-    pub fn turnover_permille(&self) -> Option<u64> {
+    pub(crate) fn turnover_permille(&self) -> Option<u64> {
         u64::try_from(self.window_time.checked_div(u128::from(self.flight.0))?).ok()
     }
 
     /// The mean base loss in force over the counted time, in parts per
     /// million; `None` when no interval was counted.
-    pub fn base_loss_mean(&self) -> Option<u64> {
+    pub(crate) fn base_loss_mean(&self) -> Option<u64> {
         u64::try_from(
             self.base_loss
                 .checked_div(self.window_limited.as_micros())?,
@@ -183,13 +183,13 @@ impl Record {
 
     /// The highest base loss in force in a counted interval, in parts per
     /// million; `None` when no interval was counted.
-    pub fn base_loss_highest(&self) -> Option<u64> {
+    pub(crate) fn base_loss_highest(&self) -> Option<u64> {
         (!self.window_limited.is_zero()).then_some(self.base_loss_peak)
     }
 
     /// The mean steady gain over the counted time, in per mille; `None` when
     /// no interval was counted.
-    pub fn gain_mean(&self) -> Option<u64> {
+    pub(crate) fn gain_mean(&self) -> Option<u64> {
         u64::try_from(self.gain.checked_div(self.window_limited.as_micros())?).ok()
     }
 }

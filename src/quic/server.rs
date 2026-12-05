@@ -104,7 +104,7 @@ impl Server {
     /// ID generator of `cid`, so that the endpoint never sends a Stateless
     /// Reset.
     ///
-    /// The second reason for expanding it is [`Gate`], which wraps the socket
+    /// The second reason for expanding it is `Gate`, which wraps the socket
     /// the runtime hands back so that a datagram quinn would *answer* can be
     /// refused before quinn sees it (D106). The wrapper is installed whether or
     /// not `[security] expected_sni` is set, because the list is reloadable and
@@ -208,7 +208,7 @@ impl Server {
     /// Read from the live configuration rather than from a copy taken at bind,
     /// because `server.shutdown_grace` is a reloadable key: `Server::drain`
     /// bounds the drain with the value in force when the drain starts.
-    pub fn shutdown_grace(&self) -> Duration {
+    pub(crate) fn shutdown_grace(&self) -> Duration {
         self.config().server.shutdown_grace()
     }
 
