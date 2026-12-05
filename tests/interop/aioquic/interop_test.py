@@ -257,7 +257,7 @@ async def test_udp_sessions_past_quarter_stream_id_64_do_not_cross_talk():
 
 async def test_unknown_context_id_is_dropped_silently():
     """RFC 9298 §5: an unknown Context ID is dropped, never answered and
-    never fatal — the session must keep working afterwards."""
+    never fatal: the session must keep working afterwards."""
     transport, host, port = await start_tagged_udp_echo(0xC5)
     try:
         async with proxy_connection() as client:

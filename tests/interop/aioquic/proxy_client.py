@@ -309,8 +309,8 @@ async def start_tagged_udp_echo(tag):
     """A UDP target echoing each packet back with tag prepended.
 
     The tag turns "a packet came back" into "the packet came back from the
-    target this session was opened for" — the Quarter-Stream-ID regression
-    shape, same as the Go suite.
+    target this session was opened for", which is the Quarter-Stream-ID
+    regression shape, the same as in the Go suite.
     """
     loop = asyncio.get_running_loop()
 

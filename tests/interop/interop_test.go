@@ -62,7 +62,7 @@ const deniedPort = 25
 // dialProxy opens one QUIC connection to the server under test.
 //
 // The connection is returned as a masque.ClientConn, on which any number of
-// CONNECT-UDP sessions can be opened — that multiplexing is the whole point of
+// CONNECT-UDP sessions can be opened. That multiplexing is the whole point of
 // MASQUE, and the case this suite cares most about.
 func dialProxy(t *testing.T, ctx context.Context) *masque.ClientConn {
 	t.Helper()
@@ -369,7 +369,7 @@ func TestClassicalKeyExchangeIsRefused(t *testing.T) {
 //
 // This is the regression baseline for the Quarter-Stream-ID class of bug: with
 // every session multiplexed onto the same connection, misrouting a datagram
-// does not lose it, it delivers it to the wrong session — which the per-target
+// does not lose it, it delivers it to the wrong session, which the per-target
 // tag makes visible. All three sessions are written to before any of them is
 // read, so the packets really are in flight at the same time.
 func TestConcurrentSessionsDoNotCrossTalk(t *testing.T) {
