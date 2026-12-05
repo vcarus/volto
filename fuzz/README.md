@@ -34,7 +34,7 @@ Two parsers on attacker bytes are deliberately not here, because neither can be 
 
 ## What this workspace does not inherit
 
-Being its own cargo workspace is what cargo-fuzz wants, and it also means nothing from the root manifest reaches here on its own. `edition`, `rust-version` and `[lints.rust] unsafe_code = "deny"` are restated in `Cargo.toml` beside this file, with the reason for each written next to it, and have to move when the root's move. Only `rust-version` is asserted: `tests/it_release_assets.rs` holds it equal to the root's.
+Being its own cargo workspace is what cargo-fuzz wants, and it also means nothing from the root manifest reaches here on its own. `edition`, `rust-version` and `[lints.rust] unsafe_code = "deny"` are restated in `Cargo.toml` beside this file, with the reason for each written next to it, and have to move when the root's move. Only `rust-version` is asserted: `tests/it_release_assets/manifests.rs` holds it equal to the root's.
 
 `fuzz/Cargo.lock` is committed, and the `fuzz` job in `.github/workflows/ci.yml` type-checks the targets on stable with `--locked`. Refresh it with `cargo generate-lockfile --manifest-path fuzz/Cargo.toml`, which rewrites this workspace's lockfile and not the root's; a `cargo update` at the root leaves this file exactly where it was, so a refresh before a release runs in both directories.
 

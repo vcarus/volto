@@ -38,7 +38,7 @@ publish = false
 # the reset-token HMAC key of the default `EndpointConfig` and the token key of
 # `ServerConfig::with_crypto` are aws-lc-rs's, and the TLS is volto's own
 # provider (D115). No rustls feature is named here, so a release build
-# compiles no rustls; `tests/it_release_assets.rs` holds that. The tests turn
+# compiles no rustls; `tests/it_release_assets/manifests.rs` holds that. The tests turn
 # on `rustls-aws-lc-rs` through quinn's entry in `[dev-dependencies]`.
 quinn = { version = "0.11", default-features = false, features = [
     "runtime-tokio",

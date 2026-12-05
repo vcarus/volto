@@ -209,7 +209,7 @@ One gotcha it cannot hide: `h3api::Connection::handshake` consumes the `quinn::C
 
 ## The quicapi facade
 
-`src/quicapi.rs` is the same rule for quinn. It is the only file in `src/` that names `quinn`, `quinn_proto` or `quinn_udp`, and every other module takes quinn's types from it as `quicapi::Connection`, `quicapi::VarInt` and so on. The integration tests take them from `volto::quicapi`. Only `tests/common/` names quinn directly, for quinn's rustls provider, which the test clients and the raw test servers run on. A test in `tests/it_release_assets.rs` fails on any other file that names quinn.
+`src/quicapi.rs` is the same rule for quinn. It is the only file in `src/` that names `quinn`, `quinn_proto` or `quinn_udp`, and every other module takes quinn's types from it as `quicapi::Connection`, `quicapi::VarInt` and so on. The integration tests take them from `volto::quicapi`. Only `tests/common/` names quinn directly, for quinn's rustls provider, which the test clients and the raw test servers run on. A test in `tests/it_release_assets/source.rs` fails on any other file that names quinn.
 
 The facade re-exports and does not wrap, so the types and their behaviour are quinn's. What the file gives is the inventory: it lists every item the crate takes from quinn, grouped by purpose. That list is the checklist for a quinn upgrade, and a renamed item changes one line there. The provider seams are the part of the list where an upgrade is felt: the socket traits `gate.rs`, `quic/obfuscation.rs` and the client's `quic/nw.rs` implement, the congestion `Controller` that `congestion/` implements, the crypto traits `tls/awslc/` implements, and the connection ID generator `quic/cid.rs` wraps. A change to one of those traits breaks its implementor.
 

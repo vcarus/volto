@@ -1,0 +1,573 @@
+//! Rules on the source: no citation of quinn-proto by line number, only the facade
+//! names quinn, and `unsafe` only in the libssl binding.
+
+use super::*;
+
+/// The quinn-proto source paths this crate's comments cite.
+///
+/// A path alone marks a line as a citation, because a citation often names the
+/// crate on the line before. A path can also carry its line number after a
+/// colon, as in `src/connection/mod.rs:42`, so the colon form is checked
+/// against these paths rather than against the crate name.
+const QUINN_PROTO_SOURCE_PATHS: [&str; 4] = [
+    "src/congestion/",
+    "src/connection/",
+    "src/config/mod.rs",
+    "src/endpoint.rs",
+];
+
+/// Paths and names that mark a line of `src/` as a citation of quinn-proto.
+///
+/// The crate name, then every source path above. A marker is matched against
+/// the text of a line, not against the path of the file being scanned, so
+/// `src/config/mod.rs` above is quinn-proto's file. This crate's own
+/// `src/config/` files are not marked by their path, and their comments speak of
+/// "line 7" in a TOML document.
+const QUINN_PROTO_MARKERS: [&str; 5] = [
+    "quinn-proto",
+    QUINN_PROTO_SOURCE_PATHS[0],
+    QUINN_PROTO_SOURCE_PATHS[1],
+    QUINN_PROTO_SOURCE_PATHS[2],
+    QUINN_PROTO_SOURCE_PATHS[3],
+];
+
+/// Whether `line` carries a line number.
+///
+/// Three spellings: `line N` or `lines N to M`, where the word starts at a word
+/// boundary and is followed by a digit; a source path followed by a colon and
+/// digits, as in `src/connection/mod.rs:42`, where for a directory prefix the
+/// text before the colon is the file name and must contain no whitespace and a
+/// full file path may be followed by the colon directly; and a permalink's
+/// `#L` anchor followed by a digit.
+fn carries_a_line_number(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let word_form = line.match_indices("line").any(|(at, _)| {
+        let starts_a_word = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let rest = &line[at + "line".len()..];
+        let rest = rest.trim_prefix('s');
+        starts_a_word
+            && rest
+                .strip_prefix(' ')
+                .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_digit()))
+    });
+
+    let colon_form = QUINN_PROTO_SOURCE_PATHS.iter().any(|path| {
+        line.match_indices(path).any(|(at, _)| {
+            let rest = &line[at + path.len()..];
+            rest.find(':').is_some_and(|colon| {
+                let file_name = &rest[..colon];
+                !file_name.chars().any(|c: char| c.is_whitespace())
+                    && rest[colon + 1..]
+                        .trim_start()
+                        .starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+    });
+
+    let anchor_form = line
+        .match_indices("#L")
+        .any(|(at, _)| line[at + "#L".len()..].starts_with(|c: char| c.is_ascii_digit()));
+
+    word_form || colon_form || anchor_form
+}
+
+#[test]
+fn carries_a_line_number_recognizes_each_spelling() {
+    // The word form.
+    assert!(carries_a_line_number("see line 42"));
+    assert!(carries_a_line_number("see lines 42 to 44"));
+
+    // The colon form, with a file name after a directory prefix and with a
+    // full file path.
+    assert!(carries_a_line_number(
+        "quinn-proto src/connection/mod.rs:42"
+    ));
+    assert!(carries_a_line_number(
+        "quinn-proto src/congestion/bbr.rs:42"
+    ));
+    assert!(carries_a_line_number("quinn-proto src/config/mod.rs:42"));
+    assert!(carries_a_line_number("quinn-proto src/endpoint.rs:42"));
+    assert!(carries_a_line_number(
+        "quinn-proto src/connection/mod.rs: 42"
+    ));
+
+    // The anchor form of a permalink.
+    assert!(carries_a_line_number(
+        "https://github.com/quinn-rs/quinn/blob/main/quinn-proto/src/connection/mod.rs#L42"
+    ));
+
+    // Not a line-number citation.
+    assert!(!carries_a_line_number("quinn-proto src/connection/mod.rs"));
+    assert!(!carries_a_line_number(
+        "quinn-proto src/connection/mod.rs: see the function"
+    ));
+    assert!(!carries_a_line_number(
+        "quinn-proto src/connection/ has no file name"
+    ));
+    assert!(!carries_a_line_number(
+        "quinn-proto src/connection/mod.rs#Lost"
+    ));
+}
+
+/// No comment in `src/` cites quinn-proto by line number.
+///
+/// Asserted: no line of any `.rs` file under `src/` both names quinn-proto or
+/// one of the source paths in [`QUINN_PROTO_MARKERS`] and carries a line number,
+/// in any of the spellings [`carries_a_line_number`] recognizes. A citation
+/// names the file and the symbol instead: the function, method, constant or
+/// field.
+///
+/// The check scans a three-line window, because a citation may be split over
+/// two comment lines: for every line that carries a marker it looks ahead for a
+/// line number, and for every line that carries a line number it looks back for
+/// a marker. The window is deliberately small so an unrelated comment within a
+/// few lines does not trip it; if a real source file has such an adjacent pair,
+/// name the symbol instead and do not weaken the lint.
+///
+/// A line number goes stale on every quinn-proto bump and a symbol does not.
+#[test]
+fn no_source_comment_cites_quinn_proto_by_line_number() {
+    let root = source_root();
+    let mut offenders = Vec::new();
+
+    for path in rust_files(&root) {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under src/")
+            .display()
+            .to_string();
+        let text = read_text(&path);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut reported = BTreeSet::new();
+
+        for (index, line) in lines.iter().enumerate() {
+            let cites_quinn_proto = QUINN_PROTO_MARKERS
+                .iter()
+                .any(|marker| line.contains(marker));
+            let carries_number = carries_a_line_number(line);
+
+            // The fast path: both on the same line. The insert guards against a
+            // pair already reported as a split from an earlier marker line.
+            if cites_quinn_proto && carries_number {
+                if reported.insert(index) {
+                    offenders.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
+                }
+                continue;
+            }
+
+            // A split citation: the marker here, the number within three lines.
+            if cites_quinn_proto {
+                let end = (index + 4).min(lines.len());
+                if let Some(number) = (index + 1..end).find(|at| carries_a_line_number(lines[*at]))
+                {
+                    if reported.insert(number) {
+                        offenders.push(format!(
+                            "src/{relative}:{}: {} (the line number is on line {}: {})",
+                            index + 1,
+                            line.trim(),
+                            number + 1,
+                            lines[number].trim()
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            // The same split seen from the other end: the number here, the
+            // marker within the previous three lines.
+            if carries_number {
+                let start = index.saturating_sub(3);
+                if let Some(marker) = (start..index)
+                    .rev()
+                    .find(|at| QUINN_PROTO_MARKERS.iter().any(|m| lines[*at].contains(m)))
+                    .filter(|_| reported.insert(index))
+                {
+                    offenders.push(format!(
+                        "src/{relative}:{}: {} (the marker is on line {}: {})",
+                        index + 1,
+                        line.trim(),
+                        marker + 1,
+                        lines[marker].trim()
+                    ));
+                }
+            }
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "these lines cite quinn-proto by line number; name the file and the symbol \
+         instead, because a line number goes stale on every quinn-proto bump:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The crates whose paths only the quinn facade writes.
+const QUINN_CRATES: [&str; 3] = ["quinn", "quinn_proto", "quinn_udp"];
+
+/// Whether a line of code names one of [`QUINN_CRATES`]: as the first segment
+/// of a path (`quinn::X`, `::quinn::X`), after `use` (`use quinn;`,
+/// `use ::quinn as q;`), after `extern crate`, or inside a `use` group
+/// (`use ::{quinn, ...}`).
+///
+/// A name counts only as a whole identifier, so `myquinn::X` and
+/// `"volto=debug,quinn=info"` do not. The needles are built from the bare
+/// crate names when the function runs. This file is in the scan too, and so
+/// it holds none of them as a literal.
+fn names_quinn(code: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    // Whether `text` ends with the word `word`.
+    let ends_with_word = |text: &str, word: &str| {
+        text.strip_suffix(word)
+            .is_some_and(|before| !before.chars().next_back().is_some_and(ident))
+    };
+    QUINN_CRATES.iter().any(|name| {
+        code.match_indices(name).any(|(at, _)| {
+            let before = &code[..at];
+            let after = &code[at + name.len()..];
+            if before.chars().next_back().is_some_and(ident)
+                || after.chars().next().is_some_and(ident)
+            {
+                return false;
+            }
+            let before = before.trim_end();
+            let before = before.strip_suffix("::").unwrap_or(before).trim_end();
+            after.trim_start().starts_with("::")
+                || ends_with_word(before, "use")
+                || ends_with_word(before, "crate")
+                || ((before.ends_with('{') || before.ends_with(',')) && is_use(code))
+        })
+    })
+}
+
+/// Whether `code` is a `use` declaration, `pub` or not.
+fn is_use(code: &str) -> bool {
+    let code = code.trim_start();
+    let code = match code.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(')').map_or("", |(_, rest)| rest),
+        Some(rest) => rest,
+        None => code,
+    };
+    code.trim_start().starts_with("use ")
+}
+
+/// The manifests whose dependencies the code of this checkout can name.
+const MANIFESTS: [&str; 3] = ["Cargo.toml", "fuzz/Cargo.toml", "nwflow/Cargo.toml"];
+
+/// The dependency lines of `manifest` (the TOML text) that take one of
+/// [`QUINN_CRATES`] under another name, with `package = "..."`. Code then
+/// names the crate by that other name, which [`names_quinn`] cannot see.
+fn renamed_quinn(manifest: &str) -> Vec<String> {
+    manifest
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter(|line| {
+            let bare: String = line
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
+                .collect();
+            bare.match_indices("package=").any(|(at, key)| {
+                let value = bare[at + key.len()..]
+                    .split([',', '}'])
+                    .next()
+                    .unwrap_or_default();
+                QUINN_CRATES
+                    .iter()
+                    .any(|name| value == name.replace('_', "-"))
+            })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Every file named `build.rs` under `root`, outside `target/` and `.git/`.
+fn build_scripts(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()));
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if path.is_dir() {
+                if name != "target" && name != ".git" {
+                    pending.push(path);
+                }
+            } else if name == "build.rs" {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn names_quinn_reads_each_spelling() {
+    let q = "quinn";
+    assert!(names_quinn(&format!("let _ = {q}::VarInt::from_u32(0);")));
+    assert!(names_quinn(&format!(
+        "use {q}_proto::crypto::Session as _;"
+    )));
+    assert!(names_quinn(&format!("use {q}::{{Connection, VarInt}};")));
+    assert!(names_quinn(&format!(
+        "fn f(_: Vec<{q}_udp::RecvMeta>) {{}}"
+    )));
+    assert!(names_quinn(&format!("let _ = ::{q}::default_runtime();")));
+    assert!(names_quinn(&format!("use ::{q};")));
+    assert!(names_quinn(&format!("pub use ::{q}_proto as proto;")));
+    assert!(names_quinn(&format!("extern crate {q}_udp;")));
+    assert!(names_quinn(&format!("extern crate {q} as q;")));
+    assert!(names_quinn(&format!("use ::{{{q}, std}};")));
+    assert!(names_quinn(&format!("let _ = {q} :: VarInt::MAX;")));
+    assert!(!names_quinn("let _ = volto::quicapi::VarInt::from_u32(0);"));
+    assert!(!names_quinn(&format!("let _ = my{q}::VarInt::MAX;")));
+    assert!(!names_quinn(&format!(
+        "let filter = \"volto=debug,{q}=info\";"
+    )));
+    assert!(!names_quinn(&format!("let {q}_like = 1;")));
+    assert!(!names_quinn(&format!("let fields = [a, {q}];")));
+    assert!(!names_quinn(&format!("let users = [a, {q}];")));
+    assert!(!names_quinn(&format!(
+        "\"specific use a filter directive such as volto=debug,{q}=info\""
+    )));
+    assert!(names_quinn(&format!("pub(crate) use {{std, {q}}};")));
+}
+
+#[test]
+fn renamed_quinn_reads_each_spelling() {
+    let q = "quinn";
+    for line in [
+        format!("q = {{ package = \"{q}\", version = \"0.11\" }}"),
+        format!("proto = {{ version = \"0.11\", package = \"{q}-proto\" }}"),
+        format!("package='{q}-udp'"),
+    ] {
+        assert_eq!(
+            renamed_quinn(&line),
+            std::slice::from_ref(&line),
+            "missed: {line}"
+        );
+    }
+    for line in [
+        format!("{q} = \"0.11\""),
+        format!("# q = {{ package = \"{q}\" }}"),
+        "x = { package = \"volto-nwflow\" }".to_owned(),
+        format!("x = {{ package = \"{q}-like\" }}"),
+    ] {
+        assert!(renamed_quinn(&line).is_empty(), "not a rename: {line}");
+    }
+}
+
+/// Only `src/quicapi.rs` names quinn in code, and in the tests only
+/// `tests/common/` does (D129).
+///
+/// The facade is the inventory of what the crate takes from quinn. It is only
+/// that if nothing else names quinn, so every `.rs` file under `src/`,
+/// `tests/`, `fuzz/fuzz_targets/` and `nwflow/`, and every `build.rs` in the
+/// checkout, is read here, its comments removed, and any remaining name of
+/// `quinn`, `quinn_proto` or `quinn_udp` in the forms [`names_quinn`] reads
+/// fails the test with its file and line. A `use` whose path starts on the
+/// next line is read as one line with it. No manifest takes one of the crates
+/// under another name, which code would then name unseen. Not held: a path a
+/// macro builds from pieces, such as `concat_idents!` or a `macro_rules!` that
+/// pastes `$krate::`; no reader of text can see that name.
+///
+/// `tests/common/` is exempt because quinn's rustls provider, which the test
+/// clients and the raw test servers run on, is a dev-dependency feature that
+/// the facade cannot re-export outside `cfg(test)`. The other test files take
+/// quinn's types from `volto::quicapi` and the rustls side from helpers in
+/// `tests/common/`.
+#[test]
+fn only_the_facade_names_quinn() {
+    const FACADE: &str = "src/quicapi.rs";
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    let mut facade_lines = 0;
+
+    for manifest in MANIFESTS {
+        for line in renamed_quinn(&read_text(&root.join(manifest))) {
+            offenders.push(format!("{manifest}: {}", line.trim()));
+        }
+    }
+
+    let files: BTreeSet<PathBuf> = ["src", "tests", "fuzz/fuzz_targets", "nwflow"]
+        .into_iter()
+        .flat_map(|tree| rust_files(&root.join(tree)))
+        .chain(build_scripts(&root))
+        .collect();
+    for path in files {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under the checkout")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if relative.split('/').any(|part| part == "target") {
+            continue;
+        }
+        let exempt = relative == FACADE || relative.starts_with("tests/common/");
+        let mut previous = String::new();
+        for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
+            let Some(line) = line.as_deref().filter(|line| !line.trim().is_empty()) else {
+                continue;
+            };
+            // A `use` spread over lines: the line that completes the name is
+            // the one reported.
+            let named = names_quinn(line)
+                || (!names_quinn(&previous) && names_quinn(&format!("{previous} {line}")));
+            previous = line.trim().to_owned();
+            if !named {
+                continue;
+            }
+            if relative == FACADE {
+                facade_lines += 1;
+            }
+            if !exempt {
+                offenders.push(format!("{relative}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+
+    assert!(
+        facade_lines > 0,
+        "{FACADE} names no quinn path, so the scan has stopped reading code"
+    );
+    assert!(
+        offenders.is_empty(),
+        "only {FACADE} and tests/common/ may name quinn; take the item from \
+         `quicapi` (`volto::quicapi` in a test) instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Whether `code` holds the keyword `unsafe` rather than `unsafe_code`.
+fn has_unsafe_keyword(code: &str) -> bool {
+    code.match_indices("unsafe").any(|(at, _)| {
+        let before = code[..at].chars().next_back();
+        let after = code[at + "unsafe".len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
+/// `unsafe` in `src/` is confined to the libssl binding, and each use of it
+/// says why it is sound.
+///
+/// `src/lib.rs` carries `#![deny(unsafe_code)]` rather than `forbid`, because
+/// the server's TLS (D115) is a binding to AWS-LC's libssl that needs `unsafe`,
+/// and `forbid` cannot be lifted for one module. What `forbid` gave by itself is
+/// asserted here instead: `bin/volto/main.rs`, the binary's root, still forbids
+/// it, `lib.rs` denies it, the one `allow(unsafe_code)` in `src/` is the one on
+/// `mod awslc` in `src/tls.rs`, and no file outside `src/tls/awslc/` writes the
+/// keyword. Inside that directory every `unsafe` block and `unsafe impl` has a
+/// `SAFETY:` comment above it, among the lines of the same statement, and every
+/// `unsafe fn` a `# Safety` section in its doc comment.
+#[test]
+fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
+    let root = source_root();
+    let mut allows = Vec::new();
+    let mut outside = Vec::new();
+    let mut unexplained = Vec::new();
+    for path in rust_files(&root) {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let text = read_text(&path);
+        let raw: Vec<&str> = text.lines().collect();
+        let code = scripts::code_lines(&text);
+        let in_binding = relative.starts_with("tls/awslc/");
+        for (index, line) in code.iter().enumerate() {
+            let Some(line) = line else { continue };
+            if line.contains("allow(unsafe_code)") {
+                allows.push(format!("src/{relative}"));
+            }
+            if !has_unsafe_keyword(line) {
+                continue;
+            }
+            if !in_binding {
+                outside.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
+                continue;
+            }
+            let explained = if line.contains("unsafe fn") || line.contains("unsafe extern") {
+                raw[..index]
+                    .iter()
+                    .rev()
+                    .take_while(|l| {
+                        l.trim_start().starts_with("///") || l.trim_start().starts_with("#[")
+                    })
+                    .any(|l| l.contains("# Safety"))
+            } else {
+                // Up through the lines of the same statement to the comment
+                // above it: stop at a line whose code ends one.
+                let mut found = false;
+                for back in (0..index).rev().take(20) {
+                    if raw[back].trim_start().starts_with("//") {
+                        if raw[back].contains("SAFETY") {
+                            found = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    match &code[back] {
+                        Some(previous)
+                            if previous.trim_end().ends_with(';')
+                                || previous.trim_end().ends_with('}') =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                found
+            };
+            if !explained {
+                unexplained.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert_eq!(
+        allows,
+        ["src/tls.rs"],
+        "allow(unsafe_code) outside the one argued place"
+    );
+    assert!(
+        outside.is_empty(),
+        "`unsafe` outside src/tls/awslc/:\n{}",
+        outside.join("\n")
+    );
+    assert!(
+        unexplained.is_empty(),
+        "`unsafe` without a SAFETY comment or a # Safety section:\n{}",
+        unexplained.join("\n")
+    );
+
+    let code_of = |file: &str| {
+        scripts::code_lines(&read_text(&root.join(file)))
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        code_of("bin/volto/main.rs")
+            .iter()
+            .any(|l| l.trim() == "#![forbid(unsafe_code)]")
+    );
+    assert!(
+        code_of("lib.rs")
+            .iter()
+            .any(|l| l.trim() == "#![deny(unsafe_code)]")
+    );
+}
+
+#[test]
+fn has_unsafe_keyword_tells_the_keyword_from_the_lint() {
+    assert!(has_unsafe_keyword("let x = unsafe { f() };"));
+    assert!(has_unsafe_keyword("unsafe impl Send for X {}"));
+    assert!(!has_unsafe_keyword("#![deny(unsafe_code)]"));
+    assert!(!has_unsafe_keyword("not_unsafe()"));
+}

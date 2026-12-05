@@ -1,0 +1,282 @@
+//! The CI workflow: concurrency, the pages group, the shellcheck floor, the
+//! interop log check and the parity of `run-local.sh` with the interop job.
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Concurrency groups: every push to main in ci.yml and cross.yml, and the
+// deployment group of docs.yml
+// ---------------------------------------------------------------------------
+
+/// A push to main keys its concurrency group on the commit, not on the branch.
+///
+/// `release.yml` requires a successful `ci.yml` run for the exact commit a tag
+/// names, and the release checklist waits for a green `cross.yml` run on that
+/// commit as well. With one group for `refs/heads/main` and
+/// `cancel-in-progress: false`, GitHub keeps one pending run per group, so a
+/// newer push cancels the pending one and an earlier commit can end with only a
+/// cancelled run. A pull request keeps one group per ref, because cancelling
+/// its superseded run is the point there.
+#[test]
+fn every_push_to_main_keys_its_concurrency_group_on_the_commit() {
+    for (file, prefix) in [("ci.yml", "group: ci-"), ("cross.yml", "group: cross-")] {
+        let path = repo_root().join(".github/workflows").join(file);
+        let code = workflow_code(file);
+
+        let group = code
+            .iter()
+            .map(|line| line.trim())
+            .find(|line| line.starts_with(prefix))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} carries no `{prefix}` line under `concurrency:`; has the \
+                     block moved or been renamed?",
+                    path.display()
+                )
+            });
+
+        // The whole expression, because which operand follows the
+        // `pull_request` test is the property: swapped, the same two names key
+        // every push on the branch again.
+        let expected = format!(
+            "{prefix}${{{{ github.event_name == 'pull_request' && github.ref || github.sha }}}}"
+        );
+        assert_eq!(
+            group,
+            expected,
+            "{} keys the concurrency group as {group:?}. A pull request must key \
+             on its ref and a push on the commit. A release needs a successful run \
+             of this workflow for the exact tagged commit, and with \
+             `cancel-in-progress: false` a newer push cancels the one pending run \
+             of its group, so a push keyed on the branch can leave a commit with \
+             only a cancelled run",
+            path.display()
+        );
+    }
+}
+
+/// Only runs of `main` share docs.yml's deployment group.
+///
+/// docs.yml deploys from `main` alone, and its group for `main` keeps a running
+/// deployment and one pending run. GitHub cancels the older pending run of a
+/// group when a newer one arrives, so a run from any other ref in that group,
+/// such as a manual run from a branch, would replace a pending run of `main`,
+/// then build without deploying and leave the site on an older commit. Every
+/// other ref keys a group of its own and cancels its own superseded run.
+#[test]
+fn only_runs_of_main_share_the_pages_deployment_group() {
+    let path = repo_root().join(".github/workflows/docs.yml");
+    let code = workflow_code("docs.yml");
+    let line = |key: &str| {
+        code.iter()
+            .map(|line| line.trim())
+            .find(|line| line.starts_with(key))
+            .unwrap_or_else(|| panic!("{} carries no `{key}` line", path.display()))
+            .to_owned()
+    };
+
+    assert_eq!(
+        line("group: "),
+        "group: ${{ github.ref == 'refs/heads/main' && 'pages' || format('docs-{0}', github.ref) }}",
+        "{} must put runs of main, and nothing else, in the `pages` group",
+        path.display()
+    );
+    assert_eq!(
+        line("cancel-in-progress: "),
+        "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}",
+        "{} must never cancel a deployment of main, and must cancel a superseded \
+         run of any other ref",
+        path.display()
+    );
+}
+
+/// The floor of ci.yml's shellcheck step is the number of shell scripts the
+/// tree tracks.
+///
+/// The floor is there so that a `git ls-files` that comes back short fails the
+/// step instead of linting what it found. One below the tree, it let a listing
+/// that lost a script pass. A new script raises the count, and the floor has
+/// to follow. Skipped when git cannot list the tree.
+#[test]
+fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
+    let listed = Command::new("git")
+        .args(["ls-files", "*.sh"])
+        .current_dir(repo_root())
+        .output();
+    let scripts = match listed {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.is_empty())
+            .count(),
+        _ => {
+            eprintln!("skipping: git ls-files did not answer");
+            return;
+        }
+    };
+
+    let floor: usize = workflow_code("ci.yml")
+        .iter()
+        .find_map(|line| line.trim().strip_prefix("[ \"$count\" -ge "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("ci.yml's shellcheck step carries a `[ \"$count\" -ge N ]` floor")
+        .parse()
+        .expect("the floor is a number");
+    assert_eq!(
+        floor, scripts,
+        "ci.yml's shellcheck floor is {floor} and the tree tracks {scripts} scripts: \
+         the floor must be the count, so a listing one short fails"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The interop fixture's log check
+// ---------------------------------------------------------------------------
+
+/// The line the interop configuration always draws, which `serve.sh check`
+/// requires before it judges anything else.
+const INTEROP_FLOOR_LINE: &str = "2026-12-05T00:00:00.000000Z  WARN volto: \
+     security.allow_private_networks is on: clients can reach loopback log_id=\"f9be058r\"";
+
+/// Runs `bash tests/interop/serve.sh check` on a log holding `lines`, with
+/// `pid` as the second argument when it is given.
+fn interop_log_check(name: &str, lines: &[&str], pid: Option<u32>) -> std::process::Output {
+    let dir = scripts::scratch_tree("interop-check", name, &[]);
+    let log = dir.join("server.log");
+    fs::write(&log, lines.join("\n") + "\n").expect("the log must be writable");
+    let mut command = Command::new("bash");
+    command
+        .arg(repo_root().join("tests/interop/serve.sh"))
+        .arg("check")
+        .arg(&log)
+        .stdin(Stdio::null());
+    if let Some(pid) = pid {
+        command.arg(pid.to_string());
+    }
+    scripts::run_within_deadline(&mut command)
+}
+
+/// `serve.sh check` fails on a log in which a task panicked.
+///
+/// A panic in a task the server spawns ends that task and not the process,
+/// and Rust's default hook writes it to stderr with no level token, so the
+/// WARN and ERROR filter alone does not select it. The clean log beside it
+/// shows the failure comes from the panic line and not from the floor.
+#[test]
+fn the_interop_log_check_fails_on_a_panic() {
+    let clean = interop_log_check("clean", &[INTEROP_FLOOR_LINE], None);
+    assert!(
+        clean.status.success(),
+        "a log with the floor line alone must pass: {}",
+        scripts::stderr_of(&clean)
+    );
+
+    let panicked = interop_log_check(
+        "panicked",
+        &[
+            INTEROP_FLOOR_LINE,
+            "thread 'tokio-runtime-worker' panicked at src/x.rs:1:1:",
+        ],
+        None,
+    );
+    let stderr = scripts::stderr_of(&panicked);
+    assert!(
+        !panicked.status.success(),
+        "a log with a panic line must fail the check: {stderr}"
+    );
+    assert!(stderr.contains("panicked"), "{stderr}");
+}
+
+/// `serve.sh check` with a pid fails when no process has that pid, and passes
+/// when one does.
+#[test]
+fn the_interop_log_check_fails_when_the_server_is_gone() {
+    let alive = interop_log_check("alive", &[INTEROP_FLOOR_LINE], Some(std::process::id()));
+    assert!(
+        alive.status.success(),
+        "the check must pass while the process runs: {}",
+        scripts::stderr_of(&alive)
+    );
+
+    let mut exited = Command::new("true").spawn().expect("`true` must run");
+    let pid = exited.id();
+    exited.wait().expect("`true` must exit");
+    let gone = interop_log_check("gone", &[INTEROP_FLOOR_LINE], Some(pid));
+    let stderr = scripts::stderr_of(&gone);
+    assert!(
+        !gone.status.success(),
+        "the check must fail once the server has exited: {stderr}"
+    );
+    assert!(stderr.contains("no longer running"), "{stderr}");
+}
+
+/// The interop suites a list of code lines runs, in order: each `go test` as
+/// `go test <dir> <flags and package>`, and each Python suite as `python
+/// <script>`, both with paths from the repository root.
+///
+/// `dir_of` gives the directory a line runs in. The words of a `go test` end
+/// at the end of its command (`)`, `&&` or `;`).
+fn interop_suite_runs(lines: &[String], dir_of: impl Fn(usize) -> String) -> Vec<String> {
+    let mut runs = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((_, rest)) = line.split_once("go test ") {
+            let words: Vec<&str> = rest
+                .split_whitespace()
+                .take_while(|word| !matches!(*word, ")" | "&&" | ";"))
+                .map(|word| word.trim_end_matches(')'))
+                .collect();
+            runs.push(format!("go test {} {}", dir_of(index), words.join(" ")));
+        }
+        for word in line.split_whitespace() {
+            let word = word.trim_matches('"').trim_start_matches("$ROOT/");
+            if word.starts_with("tests/interop/") && word.ends_with("/interop_test.py") {
+                runs.push(format!("python {word}"));
+            }
+        }
+    }
+    runs
+}
+
+/// `run-local.sh` runs the same suites as the `interop` job of ci.yml, in the
+/// same order, with the same `go test` flags, timeouts and packages.
+///
+/// Its header says a local pass predicts a CI pass. The certificate, the
+/// configuration and the log check are shared through `serve.sh`; this test
+/// holds the suite invocations, which each file writes for itself.
+#[test]
+fn run_local_runs_the_suites_of_the_interop_job() {
+    let ci = job_code("ci.yml", "interop");
+    let ci_runs = interop_suite_runs(&ci, |at| {
+        // The `working-directory` of the step the line is in, or the root.
+        ci[..at]
+            .iter()
+            .rev()
+            .take_while(|line| !line.starts_with("- "))
+            .find_map(|line| line.strip_prefix("working-directory: "))
+            .map_or_else(|| ".".to_owned(), str::to_owned)
+    });
+
+    let script = read_text(&repo_root().join("tests/interop/run-local.sh")).replace("\\\n", " ");
+    let local: Vec<String> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+    let local_runs = interop_suite_runs(&local, |at| {
+        local[at]
+            .split_once("cd \"$ROOT/")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map_or_else(|| ".".to_owned(), |(dir, _)| dir.to_owned())
+    });
+
+    for kind in ["go test ", "python "] {
+        assert!(
+            ci_runs.iter().any(|run| run.starts_with(kind)),
+            "no `{kind}` run found in the interop job: {ci_runs:#?}"
+        );
+    }
+    assert_eq!(
+        local_runs, ci_runs,
+        "run-local.sh and the interop job of ci.yml run different suites"
+    );
+}

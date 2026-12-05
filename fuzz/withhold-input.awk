@@ -14,7 +14,7 @@
 # text form begins with bytes the input chose, so no later line is trusted by
 # its form.
 #
-# tests/it_release_assets.rs runs this file over a transcript with each form.
+# tests/it_release_assets/fuzz.rs runs this file over a transcript with each form.
 
 done { next }
 /^MS: / {
