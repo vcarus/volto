@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use common::bauta::{
-    Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, obfuscation, start_bauta,
-    start_bauta_at, start_bauta_on, start_bauta_with, tcp_connect, unmasked, with_obfuscation,
+    Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, greet, obfuscation,
+    start_bauta, start_bauta_at, start_bauta_on, start_bauta_with, tcp_connect, unmasked,
+    with_obfuscation,
 };
 use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
@@ -36,20 +37,7 @@ const SILENCE: Duration = Duration::from_millis(500);
 /// Opens a UDP association through `bauta`, and returns its TCP connection
 /// and the address the association takes datagrams on.
 async fn associate(bauta: &Bauta) -> (TcpStream, SocketAddr) {
-    let mut control = TcpStream::connect(bauta.addr)
-        .await
-        .expect("reach the listener");
-    control
-        .write_all(&[5, 1, 0])
-        .await
-        .expect("send the greeting");
-    let mut method = [0; 2];
-    control
-        .read_exact(&mut method)
-        .await
-        .expect("read the method");
-    assert_eq!(method, [5, 0], "the method needs no authentication");
-
+    let mut control = greet(bauta.addr).await;
     // UDP ASSOCIATE, with the address 0.0.0.0:0 the client does not know yet.
     control
         .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])

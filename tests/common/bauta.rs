@@ -63,15 +63,10 @@ pub fn with_obfuscation(text: &str, key: &str) -> String {
     text.replacen("[server]\n", &format!("[server]\n{}", obfuscation(key)), 1)
 }
 
-/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and
-/// returns the socket once the answer is success.
-pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
-    let SocketAddr::V4(target) = target else {
-        panic!("an IPv4 target");
-    };
-    let mut socket = TcpStream::connect(bauta.addr)
-        .await
-        .expect("reach the listener");
+/// Connects to the SOCKS5 listener at `addr`, offers only the method that needs
+/// no authentication, and returns the socket once the listener has chosen it.
+pub async fn greet(addr: SocketAddr) -> TcpStream {
+    let mut socket = TcpStream::connect(addr).await.expect("reach the listener");
     socket
         .write_all(&[5, 1, 0])
         .await
@@ -81,6 +76,17 @@ pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
         .read_exact(&mut method)
         .await
         .expect("read the method");
+    assert_eq!(method, [5, 0], "the method needs no authentication");
+    socket
+}
+
+/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and
+/// returns the socket once the answer is success.
+pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
+    let SocketAddr::V4(target) = target else {
+        panic!("an IPv4 target");
+    };
+    let mut socket = greet(bauta.addr).await;
     let mut request = vec![5, 1, 0, 1];
     request.extend_from_slice(&target.ip().octets());
     request.extend_from_slice(&target.port().to_be_bytes());

@@ -14,8 +14,9 @@ use std::process::Command;
 use std::sync::Arc;
 
 use common::bauta::{
-    DATAPATHS, OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, config_text, config_text_on, obfuscation,
-    start_bauta, start_bauta_at, start_bauta_on, start_bauta_with, with_obfuscation, write_config,
+    DATAPATHS, OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, config_text, config_text_on, greet,
+    obfuscation, start_bauta, start_bauta_at, start_bauta_on, start_bauta_with, with_obfuscation,
+    write_config,
 };
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
@@ -33,18 +34,7 @@ const SUCCEEDED: u8 = 0;
 /// Opens a SOCKS5 connection through `proxy` to `host`:`port`, a domain name,
 /// and returns the socket and the reply code.
 async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> (TcpStream, u8) {
-    let mut socket = TcpStream::connect(proxy).await.expect("reach the listener");
-    socket
-        .write_all(&[5, 1, 0])
-        .await
-        .expect("send the greeting");
-    let mut method = [0; 2];
-    socket
-        .read_exact(&mut method)
-        .await
-        .expect("read the method");
-    assert_eq!(method, [5, 0], "the method needs no authentication");
-
+    let mut socket = greet(proxy).await;
     let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).expect("a short name")];
     request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&port.to_be_bytes());
