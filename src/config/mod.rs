@@ -19,6 +19,7 @@
 //! Rejecting unknown keys makes a file forward-only; `docs/configuration.md`
 //! (Version compatibility) gives the rollback rule.
 
+mod filter;
 mod parse_error;
 mod validate;
 mod warnings;
@@ -29,9 +30,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+pub use filter::{FilterRefusal, filter_refusal, normalise_filter};
 pub(crate) use parse_error::parse_error;
 pub(crate) use validate::validate_log_level;
-pub use validate::{FilterRefusal, filter_refusal, normalise_filter};
 pub use warnings::copy_hidden_warnings;
 pub(crate) use warnings::readable_by_others;
 

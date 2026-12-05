@@ -2,6 +2,7 @@ use std::ops::RangeInclusive;
 
 use anyhow::{Context, Result, bail};
 
+use super::filter::{filter_refusal, normalise_filter};
 use super::{
     Auth, Config, INITIAL_RTT_RANGE_MS, Limits, MAX_EXPECTED_SNI, MAX_IDLE_TIMEOUT_CEILING,
     MAX_INITIAL_MTU, MAX_MTU_UPPER_BOUND, MAX_SHUTDOWN_GRACE, MAX_SOCKET_BUFFER,
@@ -357,13 +358,6 @@ fn validate_certificate_paths(server: &Server) -> Result<()> {
     Ok(())
 }
 
-/// Levels accepted as a bare `log.level` or `RUST_LOG`.
-const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
-
-/// The target of this server's own log lines. Every module's target is this
-/// followed by `::`.
-const OWN_TARGET: &str = "volto";
-
 /// Validates `log.level`.
 ///
 /// The value is normalised by [`normalise_filter`], which is also what the
@@ -380,152 +374,6 @@ pub(crate) fn validate_log_level(level: &str) -> Result<()> {
         Some(refusal) => bail!("{}", refusal.message()),
         None => Ok(()),
     }
-}
-
-/// Why [`filter_refusal`] refuses a log filter.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FilterRefusal {
-    /// The filter turns this server's own lines off, and with them every
-    /// configuration warning, the open-proxy warning among them. Refused at
-    /// startup from either source, so the log cannot be switched off without
-    /// an error.
-    Silences(String),
-    /// Empty, or a single word that is not one of the five level names: a
-    /// typo such as `warning` is read by `EnvFilter` as a target name, and the
-    /// digits `1` to `5` are left to the directive form (`volto=3`).
-    /// `log.level` refuses it; a `RUST_LOG` of this kind is ignored with a
-    /// warning and `log.level` applies.
-    NotALevel(String),
-}
-
-impl FilterRefusal {
-    /// The refusal, naming the source, the value and the accepted values.
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Silences(message) | Self::NotALevel(message) => message,
-        }
-    }
-}
-
-/// A log filter as both [`filter_refusal`] and the installed `EnvFilter` see
-/// it: the whole value and each comma-separated directive trimmed, and empty
-/// directives dropped.
-///
-/// `EnvFilter` does not trim (tracing-subscriber 0.3.23, `Directive::parse`
-/// keeps the spaces around a directive in its target), so `" info"` is the
-/// target `" info"` at TRACE, which matches no event. Judging a trimmed copy
-/// while installing the raw text would accept a value that silences the
-/// server. So both callers normalise once, judge the result, and install the
-/// same result. `EnvFilter` splits on every comma and drops empty pieces as
-/// well, so rejoining the trimmed pieces with commas changes nothing else.
-pub fn normalise_filter(filter: &str) -> String {
-    filter
-        .split(',')
-        .map(str::trim)
-        .filter(|directive| !directive.is_empty())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-/// The rule `log.level` and `RUST_LOG` share, or `None` for a filter it
-/// accepts. `source` names the key or the variable in the message.
-///
-/// `filter` is judged as given, so a caller passes what [`normalise_filter`]
-/// returned and installs that same text.
-///
-/// A single word must be one of the five level names, in any letter case.
-/// `off` and `0` are [`FilterRefusal::Silences`]; any other word is
-/// [`FilterRefusal::NotALevel`]. A directive list is refused when it turns this
-/// server's own lines off (`silences_own_lines`). The list's syntax is not
-/// judged here: both callers ask `EnvFilter` first.
-pub fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal> {
-    let bare = !filter.contains([',', '=', '[']);
-    if bare && filter.is_empty() {
-        return Some(FilterRefusal::NotALevel(format!(
-            "{source} is empty, which enables no log line; use one of {LOG_LEVELS:?}"
-        )));
-    }
-    if bare
-        && LOG_LEVELS
-            .iter()
-            .any(|name| filter.eq_ignore_ascii_case(name))
-    {
-        return None;
-    }
-    if silences_own_lines(filter) && (!bare || is_off(filter)) {
-        return Some(FilterRefusal::Silences(format!(
-            "{source} = {filter:?} turns off this server's own log lines, and with them \
-             every configuration warning, the open-proxy warning among them; use one of \
-             {LOG_LEVELS:?}, or a directive list that leaves the {OWN_TARGET} target on, \
-             such as \"info,quinn=off\""
-        )));
-    }
-    if bare {
-        return Some(FilterRefusal::NotALevel(format!(
-            "{source} = {filter:?} is not one of {LOG_LEVELS:?}; for anything more \
-             specific use a filter directive such as \"volto=debug,quinn=info\""
-        )));
-    }
-    None
-}
-
-/// Whether a filter `EnvFilter` accepts disables an ERROR event at
-/// [`OWN_TARGET`] or at one of its modules.
-///
-/// Follows `EnvFilter`'s static directives (tracing-subscriber 0.3.23,
-/// `filter/env/directive.rs` and `filter/directive.rs`): a directive matches an
-/// event whose target starts with the directive's target, the most specific
-/// match decides (a longer target over a shorter one over none, and the later
-/// of two equal ones), and an event that no directive matches is disabled. So
-/// a list that names only other targets, such as a lone `quinn=off`, silences
-/// this server as surely as `volto=off`. A directive with a span or field
-/// filter (`[...]`) is not judged.
-fn silences_own_lines(filter: &str) -> bool {
-    // The specificity and the verdict of the directive that decides for
-    // `OWN_TARGET` itself; `None` when no directive matches it yet.
-    let mut deciding: Option<(Option<usize>, bool)> = None;
-    for directive in filter.split(',').filter(|d| !d.is_empty()) {
-        if directive.contains('[') {
-            continue;
-        }
-        let (target, off) = match directive.split_once('=') {
-            Some((target, level)) => (Some(target), is_off(level)),
-            None if directive
-                .parse::<tracing::level_filters::LevelFilter>()
-                .is_ok() =>
-            {
-                (None, is_off(directive))
-            }
-            // A bare target, at every level.
-            None => (Some(directive), false),
-        };
-        match target {
-            // More specific than any directive that matches `OWN_TARGET`, so it
-            // decides for the modules it matches.
-            Some(target) if target.starts_with("volto:") => {
-                if off {
-                    return true;
-                }
-            }
-            Some(target) if !OWN_TARGET.starts_with(target) => {}
-            _ => {
-                let specificity = target.map(str::len);
-                if deciding.is_none_or(|(current, _)| specificity >= current) {
-                    deciding = Some((specificity, off));
-                }
-            }
-        }
-    }
-    deciding.is_none_or(|(_, off)| off)
-}
-
-/// Whether a level, as written in a filter, is `off`: the word in any letter
-/// case, or a number `LevelFilter` reads as 0. An empty level is `trace`.
-fn is_off(level: &str) -> bool {
-    !level.is_empty()
-        && level
-            .parse::<tracing::level_filters::LevelFilter>()
-            .is_ok_and(|parsed| parsed == tracing::level_filters::LevelFilter::OFF)
 }
 
 /// Validates one `security.expected_sni` entry.
