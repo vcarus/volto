@@ -22,8 +22,13 @@
 //! including one that received GOAWAY and still carries tunnels, and
 //! `State::queue` drops every transmit whose destination is not the flow's
 //! target, so that connection's tunnels stall until its idle timeout ends it.
-//! On the plain datapath the socket is not connected, and such a connection
-//! keeps sending to the old address.
+//! On the plain datapath, and here after the fallback, the socket is not
+//! connected, and such a connection keeps sending to the old address while
+//! the new address has the old one's family. A new address of the other
+//! family puts a socket of that family under the endpoint, an IPv6 one taking
+//! IPv6 only. The system refuses each send to the old address from it, and
+//! quinn-udp logs the failed send and drops the datagram, so that
+//! connection's tunnels stall there too.
 //!
 //! Each socket reports its flow's events to a supervisor task, which makes
 //! every decision about flows ([`decide`]) and acts through the endpoint. A new
