@@ -1,7 +1,10 @@
 //! Copies of quinn-proto 0.11.19 internals that the simulated sender runs:
 //! the pacer, the RTT estimator, the loss rule and their constants. They are
 //! copies and not imports, so an upgrade of quinn must compare each of them
-//! with the new version's code again.
+//! with the new version's code again. Two more copies are methods of `Sim` in
+//! `sim.rs`, because they read the simulated sender's state: `detect_lost`,
+//! quinn's loss detection pass, and `pto_at`, its probe timeout. An upgrade
+//! compares those two as well.
 
 use std::time::{Duration, Instant};
 

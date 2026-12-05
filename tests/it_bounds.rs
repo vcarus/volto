@@ -560,9 +560,13 @@ const HELD_WHILE_SKIPPING_CEILING: i64 = LARGE_GREASE as i64 / 4;
 /// last byte, so the frame is unfinished. Whatever the server had read of it
 /// and kept would still be live; whatever it had not read would be in quinn's
 /// receive buffer, which this process counts too. So the tally is waited on to
-/// fall under the ceiling, which happens only once the server has read the
-/// payload and kept none of it. The last byte and a CONNECT then follow, and
-/// the 200 proves the frame was skipped to its end and no further.
+/// fall under the ceiling, which happens only once the server has read most of
+/// the payload and kept no more than the ceiling allows. The ceiling is a
+/// quarter of the payload, 256 KiB, and the readings below are 30 to 89 KiB,
+/// so about 170 to 230 KiB of the payload may still be unread or kept when the
+/// tally passes. A decoder that keeps every skipped chunk never gets under it.
+/// The last byte and a CONNECT then follow, and the 200 proves the frame was
+/// skipped to its end and no further.
 ///
 /// Before authentication on purpose: that is where the per-frame cap and the
 /// D77 budget matter, and the grease is past both.

@@ -205,7 +205,7 @@ wait_until_ready() {
 # - 3gmzhaq7 with reason "credentials rejected", the wrong password of
 #   test_a_wrong_password_is_challenged_under_either_header. The reason is the
 #   whole key, as for the credential-less 407 above.
-# - 9pds6tk6, the closing line of a connection in src/quic/mod.rs, with the
+# - 9pds6tk6, the closing line of a connection in src/quic/close.rs, with the
 #   Quarter Stream ID 2^60 that
 #   test_a_quarter_stream_id_past_2_60_closes_the_connection sends. The id
 #   covers every connection closed with an error, so the error text is in the

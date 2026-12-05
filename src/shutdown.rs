@@ -35,9 +35,11 @@ pub const EXIT_SLACK: Duration = Duration::from_secs(1);
 // two (D90).
 const _: () = assert!(!EXIT_SLACK.is_zero());
 
-/// How long the endpoint waits for its `CONNECTION_CLOSE` frames to be flushed
-/// at step 4. With the grace period before it and [`EXIT_SLACK`] after it, this
-/// makes the exit bound: `shutdown_grace + CLOSE_FLUSH_TIMEOUT + EXIT_SLACK`.
+/// How long the endpoint waits after it closes every connection at step 4. In
+/// that time the task of each connection the close ended writes its closing
+/// line, and then the endpoint flushes its `CONNECTION_CLOSE` frames. With the
+/// grace period before it and [`EXIT_SLACK`] after it, this makes the exit
+/// bound: `shutdown_grace + CLOSE_FLUSH_TIMEOUT + EXIT_SLACK`.
 pub const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 // Added to a grace period an operator may set to zero, and the drain that

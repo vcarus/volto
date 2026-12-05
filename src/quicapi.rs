@@ -19,8 +19,8 @@
 //! The provider seams are where an upgrade is felt. They are the traits volto
 //! implements and the types their signatures carry: [`AsyncUdpSocket`] in
 //! `crate::gate`, in the obfuscation layer of `crate::quic` and in the
-//! client's Network.framework flows (`quic/nw.rs`), [`UdpPoller`] in those
-//! flows, [`congestion::Controller`] in
+//! client's Network.framework flows (`quic/nw/socket.rs`), [`UdpPoller`] in
+//! those flows, [`congestion::Controller`] in
 //! `crate::congestion`, the [`crypto`] traits in `crate::tls`, and
 //! [`ConnectionIdGenerator`] in `crate::quic`. A change to one of them breaks
 //! its implementor, not this file.

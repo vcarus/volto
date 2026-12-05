@@ -152,7 +152,7 @@ anyhow = "1"
 
 # Safe wrappers around the syscalls that have no portable equivalent in std:
 # getrlimit(RLIMIT_NOFILE) for the startup fd-budget check (POSIX, both hosts)
-# and IP_MTU_DISCOVER for the DF bit (Linux only, behind cfg in net.rs).
+# and IP_MTU_DISCOVER for the DF bit (Linux only, behind cfg in net/host.rs).
 #
 # It is pure Rust with no C to build -- on Linux it issues the syscalls itself
 # rather than linking libc's -- so it adds nothing to the musl cross-build that
@@ -183,7 +183,7 @@ rustix = { version = "1", default-features = false, features = [
 socket2 = { version = "0.6", features = ["all"] }
 
 # `getaddrinfo` with an address family hint, which `std` cannot pass. With
-# `ip_family_preference` at `ipv4` or `ipv6`, `src/net.rs` asks for the
+# `ip_family_preference` at `ipv4` or `ipv6`, `src/net/resolve.rs` asks for the
 # preferred family alone, so a tunnel does not wait for the other family's
 # answer. With a hint, musl and glibc send one query of that family, and
 # without one they send both. The crate is a thin safe wrapper around the

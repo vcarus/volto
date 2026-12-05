@@ -77,8 +77,11 @@ pub struct Counts {
 /// # Request tasks
 ///
 /// Each request runs in a task of its own, held in a `JoinSet` that this
-/// function owns. When this returns, or when its future is dropped by an
-/// eviction or by the end of the shutdown grace, the set is dropped and every
+/// function owns. At the end of the shutdown grace the endpoint closes the
+/// connection and this returns. A connection's task that has not ended within
+/// [`crate::shutdown::CLOSE_FLUSH_TIMEOUT`] after the close is dropped with the
+/// endpoint's set of connection tasks. When this returns, or when its future is
+/// dropped by an eviction or by that bound, the set is dropped and every
 /// request task still running is aborted. That drops its target socket, which
 /// is the close RFC 9114 §4.4 asks for: "if a proxy detects an error with the
 /// stream or the QUIC connection, it MUST close the TCP connection." A request

@@ -1,7 +1,10 @@
 //! Two modes on the RFC 9297 capsule decoder, chosen by the first byte.
 //!
-//! Even inputs: arbitrary bytes pushed in varying chunks; an error ends the
-//! stream, exactly as `tunnel/udp.rs` treats it.
+//! Even inputs: arbitrary bytes pushed in varying chunks and read with
+//! `next_capsule`; an error ends the stream, as `handle_stream_chunk` in
+//! `src/tunnel/udp/session.rs` ends it. The tunnel reads with
+//! `next_udp_capsule`, which is `next_capsule` with RFC 9298 §5's length rule
+//! for a Context ID 0 payload added. That rule is not driven here.
 //!
 //! Odd inputs: a round trip. A context id and payload are cut from the input,
 //! encoded with [`capsule::encode_datagram`], pushed in two arbitrary halves,
