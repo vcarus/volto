@@ -135,7 +135,10 @@ class ProxyClient(QuicConnectionProtocol):
         # treat receipt of a server-initiated bidirectional stream as a
         # connection error of type H3_STREAM_CREATION_ERROR unless such an
         # extension has been negotiated."
-        self._h3 = H3Connection(self._quic, enable_datagrams=True)
+        # A connection opened without QUIC datagrams gets no HTTP/3 datagrams
+        # either.
+        datagrams = bool(self._quic.configuration.max_datagram_frame_size)
+        self._h3 = H3Connection(self._quic, enable_datagrams=datagrams)
         self._events = {}  # stream_id -> asyncio.Queue of H3 events
         # Set once the server's SETTINGS have been read.
         self._settings_received = asyncio.Event()
@@ -305,8 +308,12 @@ class ProxyClient(QuicConnectionProtocol):
         return datagrams
 
 
-def proxy_connection():
-    """An async context manager holding one connection to the server under test."""
+def proxy_connection(datagrams=True):
+    """An async context manager holding one connection to the server under test.
+
+    With datagrams False the client offers no QUIC DATAGRAM support, and so
+    no HTTP/3 datagrams either.
+    """
     host, port = env_addr()
     cert = os.environ.get("VOLTO_CERT")
     if not cert:
@@ -318,7 +325,7 @@ def proxy_connection():
         server_name=env_sni(),
         # QUIC datagram support is a transport parameter; without it the
         # DATAGRAM frames the UDP tests depend on cannot flow at all.
-        max_datagram_frame_size=65536,
+        max_datagram_frame_size=65536 if datagrams else None,
     )
     configuration.load_verify_locations(cafile=cert)
     return connect(host, port, configuration=configuration, create_protocol=ProxyClient)
@@ -783,6 +790,33 @@ async def test_a_payload_over_65527_bytes_aborts_its_session():
         transport.close()
 
 
+async def test_replies_come_as_capsules_to_a_client_without_datagrams():
+    """A client that offers no QUIC datagrams can still use CONNECT-UDP: RFC
+    9297 §3.5 carries an HTTP Datagram in a DATAGRAM capsule on the request
+    stream, and the server answers in the same form. The capsule the client
+    sends reaches the target, and the reply comes back whole as one capsule
+    with Context ID 0."""
+    transport, host, port = await start_tagged_udp_echo(0xD5)
+    try:
+        async with proxy_connection(datagrams=False) as client:
+            stream_id = await client.connect_udp(host, port)
+
+            payload = b"volto-aioquic-capsule"
+            value = encode_uint_var(0) + payload
+            client.send_stream(stream_id, encode_uint_var(0) + encode_uint_var(len(value)) + value)
+
+            reply = encode_uint_var(0) + bytes([0xD5]) + payload
+            want = encode_uint_var(0) + encode_uint_var(len(reply)) + reply
+            got = b""
+            while len(got) < len(want):
+                data, ended = await client.recv_stream(stream_id)
+                assert not ended, f"the session ended after {got!r}"
+                got += data
+            assert got == want, f"{got!r} != {want!r}"
+    finally:
+        transport.close()
+
+
 async def test_a_percent_sign_without_two_hex_digits_is_refused_on_its_stream():
     """RFC 3986 §2.1 writes a percent-encoded octet as "%" HEXDIG HEXDIG. A
     request whose path holds a "%" without two hex digits after it is
@@ -1020,6 +1054,7 @@ TESTS = [
     test_denied_target_is_refused_with_proxy_status,
     test_datagram_capsule_without_a_context_id_is_a_malformed_message,
     test_a_payload_over_65527_bytes_aborts_its_session,
+    test_replies_come_as_capsules_to_a_client_without_datagrams,
     test_a_percent_sign_without_two_hex_digits_is_refused_on_its_stream,
     test_a_request_outside_the_template_is_a_400,
     test_a_blackholed_target_is_accepted_then_closed,
