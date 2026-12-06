@@ -216,7 +216,8 @@ enum Source {
     Socket,
 }
 
-/// Which of a session's three sources produced work, before it is handled.
+/// Which of a session's three sources produced work, or that the response
+/// direction ended, before it is handled.
 ///
 /// Exists so the idle timeout can cover the *waiting* and nothing else; see
 /// [`Session::run`].
@@ -229,6 +230,10 @@ enum Event {
     Socket(std::io::Result<usize>),
     /// A chunk of the request stream's capsule sequence, its end, or its error.
     Stream(Result<Option<Bytes>, h3api::StreamError>),
+    /// What [`Writer::stopped`] resolved to: the client's STOP_SENDING, or the
+    /// end of the connection under the stream. Not a source of work, and it
+    /// comes once.
+    Stopped(h3api::StreamError),
 }
 
 /// Waits for `work`, unless the idle deadline has been reached already.
@@ -325,11 +330,22 @@ impl<'a> Session<'a> {
             PacketBlock::with_capsule_room(self.quarter_stream_id)
         };
 
+        // The client's STOP_SENDING on the request stream. On the datagram path
+        // nothing is written on that stream, so no write meets the stop, and a
+        // target that keeps sending keeps the idle deadline away: without this
+        // watch such a session would hold its socket and its tunnel slot for a
+        // client that has said it reads no more (D87). Built once and kept, as
+        // the TCP relay keeps its own: [`Writer::stopped`] says why that is
+        // sound, and what quinn keeps per stream for it.
+        let stopped = self.writer.stopped();
+        tokio::pin!(stopped);
+
         loop {
-            // The deadline covers *waiting for* one of the three sources and
-            // nothing else: all three awaits below are cancel-safe
-            // (`DatagramReceiver::recv`, the socket's `async_io` and the stream
-            // read all resume where they left off), so an expiry here cannot
+            // The deadline covers *waiting for* one of the three sources, or
+            // for the stop, and nothing else: all four awaits below are
+            // cancel-safe (`DatagramReceiver::recv`, the socket's `async_io`
+            // and the stream read all resume where they left off, and the
+            // kept `stopped` is polled again), so an expiry here cannot
             // lose anything half-done. The socket's receive runs only once the
             // socket is ready, inside one poll, and the same `READABLE |
             // ERROR` interest `UdpSocket::recv` waits on is what wakes the
@@ -356,6 +372,9 @@ impl<'a> Session<'a> {
                         || packets.recv(&self.socket),
                     ) => Event::Socket(received),
                     chunk = self.reader.recv_data() => Event::Stream(chunk),
+                    // Resolves once, and the event it makes ends the session,
+                    // so it is not polled after it has resolved.
+                    error = &mut stopped => Event::Stopped(error),
                 }
             };
 
@@ -418,7 +437,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Handles one event from one of the three sources.
+    /// Handles one event from one of the three sources, or the stop.
     ///
     /// Every rule that applies to a packet is applied here, one packet at a
     /// time, whether the event came from the wait or from a burst.
@@ -451,6 +470,50 @@ impl<'a> Session<'a> {
                 }
             }
             Event::Stream(chunk) => self.handle_stream_chunk(chunk).await,
+            // Our rule: a client that aborts reading the response has
+            // cancelled the request, whatever it does with its own half. RFC
+            // 9114 §4.1.1: "Clients cancel requests if the response is no
+            // longer of interest". The session ends as it does for the
+            // client's reset, and both halves carry the client's code: quinn
+            // answers the STOP_SENDING with a reset of the sending half under
+            // that code, and `abort` stops the receiving half with it.
+            Event::Stopped(h3api::StreamError::RemoteTerminate { code, .. }) => {
+                // A client that lets go of both halves at once, as `bauta`
+                // does at the end of an association, finishes its half and
+                // stops reading in one packet, and which of the two the wait
+                // reports first is chance. That ending is the FIN's. So what
+                // the request stream already holds is handled first, and the
+                // stop is the ending only if the stream has not ended by then.
+                // At most `BURST` chunks, so a client that keeps the stream
+                // ready cannot hold the session here.
+                for _ in 0..BURST {
+                    let ready = tokio::select! {
+                        biased;
+                        chunk = self.reader.recv_data() => Some(chunk),
+                        () = std::future::ready(()) => None,
+                    };
+                    let Some(chunk) = ready else { break };
+                    let step = self.handle_stream_chunk(chunk).await;
+                    if step != Step::Continue {
+                        return step;
+                    }
+                }
+                debug!(
+                    stream_id = self.stream_id,
+                    code = code.value(),
+                    "client stopped reading the connect-udp stream"
+                );
+                self.record.ended = Some(Ended::ClientAbort);
+                self.abort(code)
+            }
+            // The connection ended under the stream. The stream read reports
+            // the same ending; whichever arm the wait takes, the record is
+            // the same.
+            Event::Stopped(error) => {
+                debug!(stream_id = self.stream_id, %error, "connect-udp stream failed");
+                self.record.ended = Some(Ended::ClientAbort);
+                Step::Stop
+            }
         }
     }
 

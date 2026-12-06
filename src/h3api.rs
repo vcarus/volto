@@ -73,8 +73,8 @@ pub const AUTH_FAILURE_LIMIT_CODE: Code = Code::H3_REQUEST_REJECTED;
 /// of the two.
 ///
 /// Both arrive as the same `RemoteTerminate`: a read meets the reset, and a
-/// write or `Writer::stopped` meets the STOP_SENDING. The TCP tunnel relies on
-/// the second when it reports that the client stopped reading.
+/// write or `Writer::stopped` meets the STOP_SENDING. The TCP tunnel and the UDP
+/// session rely on the second when they report that the client stopped reading.
 pub fn peer_reset_code(error: &StreamError) -> Option<u64> {
     match error {
         StreamError::RemoteTerminate { code, .. } => Some(code.value()),

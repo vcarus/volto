@@ -124,6 +124,12 @@ async fn loopback_pair_with_client_window(
 /// The context of a session on `server` whose peer sent no
 /// SETTINGS_H3_DATAGRAM, so every packet goes out as a capsule.
 fn capsule_context(server: crate::quicapi::Connection) -> Context {
+    context(server, false)
+}
+
+/// The context of a session on `server`, whose peer sent
+/// SETTINGS_H3_DATAGRAM or did not.
+fn context(server: crate::quicapi::Connection, h3_datagram: bool) -> Context {
     let config: crate::config::Config = toml::from_str(
         r#"
             [server]
@@ -136,7 +142,7 @@ fn capsule_context(server: crate::quicapi::Connection) -> Context {
     Context::new(
         std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
         server,
-        crate::h3api::PeerSettings::for_tests(false),
+        crate::h3api::PeerSettings::for_tests(h3_datagram),
         crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
         std::sync::Arc::default(),
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -190,6 +196,79 @@ async fn an_oversized_capsule_payload_aborts_the_session() {
         matches!(stopped, Ok(Some(stop)) if stop == code),
         "{stopped:?}"
     );
+}
+
+/// A client that stops reading the request stream ends the session, on the
+/// datagram path too and while the target keeps sending (D87).
+///
+/// There the server writes nothing on the request stream, so no write meets
+/// the STOP_SENDING, and every packet from the target pushes the idle
+/// deadline out. The client neither resets nor finishes its own half. The
+/// session must end as a client abort well before `BUDGET` could, and stop
+/// the client's half with the client's own code.
+#[tokio::test]
+async fn a_stop_sending_ends_a_session_whose_target_keeps_sending() {
+    const BUDGET: Duration = Duration::from_secs(2);
+    let code = crate::h3api::varint(h3api::Code::H3_REQUEST_CANCELLED);
+
+    let (client, server) = loopback_pair_with_client_window(1 << 20).await;
+    let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
+    // An empty DATA frame, which makes the stream known to the server and
+    // which a tunnel's reader skips.
+    send.write_all(&[0, 0])
+        .await
+        .expect("write the client's bytes");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
+    let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+    let inbound = stream.datagrams().expect("the stream's datagrams");
+
+    let mut ctx = context(server, true);
+    ctx.stall_budget = BUDGET;
+
+    let (socket, target) = block::socket_pair().await;
+    let mut session = Session::new(stream, socket, inbound, &ctx);
+    assert!(session.datagrams.is_some(), "the session is on datagrams");
+
+    // A packet every 50 ms, so the session is never idle for `BUDGET`.
+    let sender = tokio::spawn(async move {
+        loop {
+            if target.send(&[7; 100]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+
+    // The client stops reading once a packet of the target has reached it
+    // as a datagram, so the stop finds a session that is carrying.
+    let datagrams = client.clone();
+    let stopper = tokio::spawn(async move {
+        datagrams
+            .read_datagram()
+            .await
+            .expect("a datagram reaches the client");
+        recv.stop(code).expect("stop reading the response");
+        recv
+    });
+    tokio::time::timeout(2 * BUDGET, session.run())
+        .await
+        .expect("the session ends on the STOP_SENDING while the target keeps sending");
+    sender.abort();
+    let _recv = stopper.await.expect("the client's task");
+
+    assert_eq!(session.record.ended, Some(Ended::ClientAbort));
+    assert!(
+        session.record.to_client.datagrams > 0,
+        "the target's packets went out as datagrams"
+    );
+    let stopped = tokio::time::timeout(Duration::from_secs(10), send.stopped())
+        .await
+        .expect("the server stops the client's half");
+    assert!(
+        matches!(stopped, Ok(Some(stop)) if stop == code),
+        "{stopped:?}"
+    );
+    drop(client);
 }
 
 /// On the capsule path the idle timeout counts from the end of the write
