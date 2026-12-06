@@ -258,8 +258,15 @@ fn bench_gate_cost_per_first_flight() {
             let out = session.write();
             *server_time += started.elapsed();
             to_server.clear();
-            for (_, bytes) in out {
-                client.read_hs(&bytes).expect("the client reads the server");
+            for (level, bytes) in out {
+                let space = match level {
+                    0 => rustls::quic::Space::Initial,
+                    2 => rustls::quic::Space::Handshake,
+                    _ => rustls::quic::Space::ApplicationData,
+                };
+                client
+                    .read_hs_in_space(&bytes, space)
+                    .expect("the client reads the server");
                 loop {
                     let mut buf = Vec::new();
                     let change = client.write_hs(&mut buf);

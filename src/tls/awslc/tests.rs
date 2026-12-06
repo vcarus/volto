@@ -357,6 +357,16 @@ struct Ran {
 /// Handshake bytes on their way to one side: (level index, bytes).
 type Queue = std::collections::VecDeque<(usize, Vec<u8>)>;
 
+/// The packet number space rustls reads a level's bytes in: 0 Initial, 2
+/// Handshake, 3 1-RTT.
+fn space_of(level: usize) -> rustls::quic::Space {
+    match level {
+        0 => rustls::quic::Space::Initial,
+        2 => rustls::quic::Space::Handshake,
+        _ => rustls::quic::Space::ApplicationData,
+    }
+}
+
 /// The rustls client of an in-memory handshake, the level it writes at, and
 /// its next 1-RTT secrets once it has them.
 struct Client {
@@ -474,7 +484,7 @@ fn handshake(
             }
         } else if let Some((level, buf)) = to_client.pop_front() {
             out.note_server_flight(level, &buf);
-            if let Err(error) = client.tls.read_hs(&buf) {
+            if let Err(error) = client.tls.read_hs_in_space(&buf, space_of(level)) {
                 out.client_error = Some(error);
                 break;
             }

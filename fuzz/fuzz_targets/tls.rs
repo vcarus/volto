@@ -194,7 +194,7 @@ fn retry_pair(
     for (level, bytes) in session.write() {
         assert_eq!(level, 0, "a HelloRetryRequest is at the Initial level");
         client
-            .read_hs(&bytes)
+            .read_hs_in_space(&bytes, rustls::quic::Space::Initial)
             .expect("the client reads the HelloRetryRequest");
     }
     let mut second = Vec::new();
@@ -323,8 +323,13 @@ fn complete(f: &Fixture) -> (Checked, bool) {
             return (session, false);
         }
         to_server.clear();
-        for (_, bytes) in out {
-            if client.read_hs(&bytes).is_err() {
+        for (level, bytes) in out {
+            let space = match level {
+                0 => rustls::quic::Space::Initial,
+                2 => rustls::quic::Space::Handshake,
+                _ => rustls::quic::Space::ApplicationData,
+            };
+            if client.read_hs_in_space(&bytes, space).is_err() {
                 return (session, false);
             }
             loop {

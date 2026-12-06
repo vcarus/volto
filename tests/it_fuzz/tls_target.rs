@@ -93,7 +93,7 @@ fn the_tls_target_s_ech_client_hello_after_a_retry_is_accepted() {
     for (level, bytes) in session.write() {
         assert_eq!(level, 0, "a HelloRetryRequest is at the Initial level");
         client
-            .read_hs(&bytes)
+            .read_hs_in_space(&bytes, rustls::quic::Space::Initial)
             .expect("the client reads the HelloRetryRequest");
     }
     assert_eq!(session.level(), 0, "a HelloRetryRequest keeps the level");
