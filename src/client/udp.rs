@@ -2,10 +2,10 @@
 //!
 //! The association has a UDP socket on the loopback address its TCP connection arrived on, with a
 //! port the system chooses, and lives as long as that TCP connection. It takes datagrams only from
-//! loopback, and only from the first address that sends one; that address is the SOCKS5 client.
-//! Each datagram names a target in its header. The first datagram for a target opens a flow to it,
-//! and the server's replies come back with a header that names the target as the client's datagrams
-//! did.
+//! loopback, and only from the first address that sends one; that address is the SOCKS5 client, and
+//! the socket is connected to it. Each datagram names a target in its header. The first datagram
+//! for a target opens a flow to it, and the server's replies come back with a header that names the
+//! target as the client's datagrams did.
 //!
 //! * `table`: which targets have a flow, with the bound, the timeout and its timer.
 //! * `flow`: one target's CONNECT-UDP request.
@@ -20,6 +20,7 @@
 mod flow;
 mod table;
 
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,6 +82,7 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
     let mut association = Association {
         socket,
         client: None,
+        connected: false,
         table: Table::default(),
         flows: JoinSet::new(),
         link,
@@ -119,6 +121,8 @@ struct Association {
     socket: UdpSocket,
     /// The first address that sent a datagram.
     client: Option<SocketAddr>,
+    /// Whether `socket` is connected to `client`, so that a reply is written with `send`.
+    connected: bool,
     table: Table,
     /// The flow tasks, each giving back its target, its id and how it ended.
     flows: JoinSet<(Arc<Address>, u64, Outcome)>,
@@ -145,7 +149,9 @@ struct Record {
 /// Datagrams dropped, by reason.
 #[derive(Default)]
 struct Dropped {
-    /// From an address other than the association's client.
+    /// From an address other than the association's client. Once the socket is connected to the
+    /// client, the kernel refuses every other sender and those are not counted; the count holds
+    /// those queued before the connect, and every one if the connect failed.
     foreign: u64,
     /// With a fragment number other than 0.
     fragment: u64,
@@ -176,6 +182,14 @@ impl Association {
                 }
                 received = self.socket.recv_from(&mut datagram) => match received {
                     Ok((length, from)) => self.take(&datagram[..length], from),
+                    // A reply that the client's closed port refused comes back once as this error,
+                    // and the loop goes on. Our rule is that the association ends with its TCP
+                    // connection and with nothing else. RFC 1928 §6 states the first half:
+                    //
+                    //= https://www.rfc-editor.org/rfc/rfc1928#section-6
+                    //# A UDP association terminates when the TCP connection that the UDP
+                    //# ASSOCIATE request arrived on terminates.
+                    Err(error) if error.kind() == ErrorKind::ConnectionRefused => {}
                     Err(error) => {
                         debug!(%error, "the association's UDP socket failed");
                         break;
@@ -200,7 +214,11 @@ impl Association {
 
     /// Takes one datagram from `from`, and hands its payload to the flow for its target.
     fn take(&mut self, datagram: &[u8], from: SocketAddr) {
-        if !from.ip().is_loopback() || *self.client.get_or_insert(from) != from {
+        if self.client.is_none() && from.ip().is_loopback() {
+            self.client = Some(from);
+            self.connect(from);
+        }
+        if self.client != Some(from) {
             self.record.dropped.foreign += 1;
             return;
         }
@@ -237,6 +255,18 @@ impl Association {
             }
         }
         self.record.sent.add(payload.len());
+    }
+
+    /// Connects the socket to `client`. A failure leaves it unconnected, and replies then go out
+    /// with `send_to`.
+    ///
+    /// On macOS, a `send` on a connected socket costs about a third less CPU than a `sendto` on an
+    /// unconnected one. A UDP connect sends nothing and does not block.
+    fn connect(&mut self, client: SocketAddr) {
+        match socket2::SockRef::from(&self.socket).connect(&client.into()) {
+            Ok(()) => self.connected = true,
+            Err(error) => debug!(%error, "the association's UDP socket was not connected"),
+        }
     }
 
     /// Opens a flow to `target` with `first` in its queue, and says whether it opened.
@@ -276,7 +306,14 @@ impl Association {
         self.reply.clear();
         socks5::put_udp_header(&mut self.reply, &reply.target);
         self.reply.extend_from_slice(&reply.payload);
-        match self.socket.send_to(&self.reply, client).await {
+        // On a connected socket, a reply after one the client's port refused may fail with
+        // ECONNREFUSED. It is one reply not written.
+        let sent = if self.connected {
+            self.socket.send(&self.reply).await
+        } else {
+            self.socket.send_to(&self.reply, client).await
+        };
+        match sent {
             Ok(_) => self.record.received.add(reply.payload.len()),
             Err(_) => self.record.dropped.unsent += 1,
         }

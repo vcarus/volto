@@ -749,6 +749,80 @@ async fn a_datagram_from_another_address_is_ignored() {
     );
 }
 
+/// After the client's first datagram, the association's socket is connected to the client, so the
+/// kernel refuses a datagram from any other address. A connected sender sees the refusal as
+/// `ConnectionRefused` on its next receive, on macOS and on Linux. An unconnected relay would take
+/// the datagram and send nothing back.
+#[tokio::test]
+async fn the_associations_socket_is_connected_to_its_client() {
+    let server = TestServer::start().await;
+    let target = spawn_udp_echo_target().await;
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let client = client_socket().await;
+    send(&client, relay, target, b"first").await;
+    assert_eq!(receive(&client, relay).await, (target, b"first".to_vec()));
+
+    let other = client_socket().await;
+    other.connect(relay).await.expect("connect");
+    other
+        .send(&udp_datagram(target, b"other"))
+        .await
+        .expect("send a datagram");
+    let mut datagram = [0; 64];
+    let refused = tokio::time::timeout(TIMEOUT, other.recv(&mut datagram))
+        .await
+        .expect("the refusal must arrive")
+        .expect_err("nothing may come back but the refusal");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+/// A reply that the client's closed port refuses does not end the association. The client sends,
+/// closes its socket, and a reply from the target is refused. A new socket on the same address then
+/// sends again and gets its reply.
+///
+/// The test waits [`SILENCE`] after the refused reply, so that the reply has crossed the server and
+/// `bauta` before the new socket is bound. Otherwise the new socket could take that reply and no
+/// refusal would happen.
+#[tokio::test]
+async fn the_association_outlives_a_refused_reply() {
+    let server = TestServer::start().await;
+    let target = UdpSocket::bind("127.0.0.1:0").await.expect("bind a target");
+    let target_address = target.local_addr().expect("an address");
+    let bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let client = client_socket().await;
+    let address = client.local_addr().expect("an address");
+
+    send(&client, relay, target_address, b"first").await;
+    let mut datagram = [0; 64];
+    let (_, server_side) = tokio::time::timeout(TIMEOUT, target.recv_from(&mut datagram))
+        .await
+        .expect("the first datagram must arrive")
+        .expect("receive a datagram");
+    drop(client);
+    target
+        .send_to(b"refused", server_side)
+        .await
+        .expect("send a reply");
+    tokio::time::sleep(SILENCE).await;
+
+    let client = UdpSocket::bind(address)
+        .await
+        .expect("bind the same address");
+    send(&client, relay, target_address, b"again").await;
+    let (length, from) = tokio::time::timeout(TIMEOUT, target.recv_from(&mut datagram))
+        .await
+        .expect("the second datagram must arrive")
+        .expect("receive a datagram");
+    assert_eq!(&datagram[..length], b"again");
+    target.send_to(b"back", from).await.expect("send a reply");
+    assert_eq!(
+        receive(&client, relay).await,
+        (target_address, b"back".to_vec())
+    );
+}
+
 /// After a GOAWAY, a flow that is already open goes on. Once the association has ended and nothing
 /// else holds the connection, the client closes it.
 ///
