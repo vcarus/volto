@@ -288,6 +288,8 @@ struct Outcome {
     /// The names rustls verified the certificate against, and the certificate.
     verified: Vec<(String, Vec<u8>)>,
     group: u16,
+    /// The IANA number of the cipher suite the server chose.
+    suite: u16,
     /// What `handshake_data` reported, once there was any.
     handshake_data: Option<(Option<Vec<u8>>, Option<String>)>,
 }
@@ -501,6 +503,15 @@ fn handshake(
     out.verified = recorder.seen.lock().expect("recorder lock").clone();
     // SAFETY: the session's SSL is valid; the getter only reads.
     out.group = unsafe { sys::SSL_get_group_id(session.ssl.as_ptr()) };
+    // SAFETY: the session's SSL is valid; the getter only reads.
+    let cipher = unsafe { sys::SSL_get_current_cipher(session.ssl.as_ptr()) };
+    // A handshake that failed before the server chose a suite has no current
+    // cipher, and `SSL_CIPHER_get_protocol_id` reads through its argument.
+    if !cipher.is_null() {
+        // SAFETY: a current cipher that is not null is a static AWS-LC table
+        // entry.
+        out.suite = unsafe { sys::SSL_CIPHER_get_protocol_id(cipher) };
+    }
     Ran {
         outcome: out,
         session,
@@ -1087,17 +1098,28 @@ fn a_client_without_a_common_alpn_protocol_is_refused() {
 }
 
 /// The three TLS 1.3 suites the rustls server offered are the three this one
-/// offers, and each completes with a client that offers only it.
+/// offers, and each is the one the server chooses when the client names it
+/// first.
+///
+/// The client cannot offer a suite alone: since rustls 0.23.48 a QUIC client
+/// is refused unless its provider has TLS13_AES_128_GCM_SHA256, the suite of
+/// the Initial keys. So that suite follows the one under test, and the test
+/// reads which one the server chose.
 #[test]
 fn each_of_the_three_cipher_suites_completes() {
+    let initial = provider::cipher_suite::TLS13_AES_128_GCM_SHA256;
     for suite in [
         provider::cipher_suite::TLS13_AES_128_GCM_SHA256,
         provider::cipher_suite::TLS13_AES_256_GCM_SHA384,
         provider::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
     ] {
+        let mut cipher_suites = vec![suite];
+        if suite != initial {
+            cipher_suites.push(initial);
+        }
         let recorder = Arc::new(Recorder::default());
         let provider = Arc::new(CryptoProvider {
-            cipher_suites: vec![suite],
+            cipher_suites,
             ..provider::default_provider()
         });
         let mut client = rustls::ClientConfig::builder_with_provider(provider)
@@ -1111,6 +1133,11 @@ fn each_of_the_three_cipher_suites_completes() {
         assert!(
             outcome.server_done && outcome.client_done,
             "{suite:?}: {outcome:?}"
+        );
+        assert_eq!(
+            outcome.suite,
+            u16::from(suite.suite()),
+            "the server chose another suite than the client's first"
         );
     }
 }
