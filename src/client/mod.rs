@@ -23,12 +23,13 @@ mod tcp;
 mod udp;
 
 use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
@@ -40,7 +41,7 @@ use link::Link;
 ///
 /// It moves independently of the crate's version, which is the server's. It
 /// is never sent to the server.
-pub const VERSION: &str = "0.2.2";
+pub const VERSION: &str = "0.2.3";
 
 /// The pause after a failed accept, so that a listener out of file
 /// descriptors does not spin.
@@ -132,8 +133,8 @@ impl Client {
         loop {
             tokio::select! {
                 () = &mut stop => break,
-                accepted = self.listener.accept() => match accepted {
-                    Ok((local, _)) => {
+                accepted = accept(&self.listener) => match accepted {
+                    Ok(local) => {
                         let link = self.link.clone();
                         let credentials = self.credentials.clone();
                         tunnels.spawn(handshake::serve(local, link, credentials));
@@ -157,9 +158,46 @@ impl Client {
     }
 }
 
+/// Accepts one SOCKS5 connection, and turns off Nagle's algorithm on it.
+///
+/// A response reaches the client in several pieces of stream data, and each
+/// piece is written to the SOCKS5 client as it arrives. With Nagle's
+/// algorithm on, the kernel holds a piece back until the SOCKS5 client
+/// acknowledges the piece before it. That client has nothing to send, so its
+/// kernel delays the acknowledgement, by 40 ms on Linux.
+///
+/// A failure to set the option is logged and the connection is served, as
+/// the server does for its target sockets. The option decides when bytes
+/// leave, not which bytes leave.
+///
+/// It is cancel safe, as [`TcpListener::accept`] is.
+async fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
+    let (local, _) = listener.accept().await?;
+    if let Err(error) = local.set_nodelay(true) {
+        debug!(%error, "failed to set TCP_NODELAY on a SOCKS5 connection");
+    }
+    Ok(local)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::VERSION;
+    use std::net::Ipv4Addr;
+
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{VERSION, accept};
+
+    #[tokio::test]
+    async fn an_accepted_connection_has_nagle_off() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a listener");
+        let _client = TcpStream::connect(listener.local_addr().expect("an address"))
+            .await
+            .expect("a connection");
+        let local = accept(&listener).await.expect("an accepted connection");
+        assert!(local.nodelay().expect("the option reads back"));
+    }
 
     #[test]
     fn version_is_three_numbers_without_leading_zeros() {
