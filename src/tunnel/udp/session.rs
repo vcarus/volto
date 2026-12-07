@@ -8,6 +8,9 @@
 //! and go to the client through [`DatagramPath`], or as DATAGRAM capsules on
 //! the request stream.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use bytes::Bytes;
 use rustix::io::Errno;
 use tokio::io::Interest;
@@ -255,15 +258,49 @@ enum Event {
 ///
 /// So the clock is read before each wait (D92), at the cost of one
 /// `Instant::now()` per wait.
+///
+/// # Why the timer is the caller's
+///
+/// `timer` is one [`tokio::time::Sleep`] the session keeps for its whole life.
+/// A timer made for each wait, as `timeout_at` makes one, enters tokio's timer
+/// wheel when the wait finds nothing and leaves it when the work arrives,
+/// which is twice per packet for a session that waits for every packet. A kept
+/// timer enters the wheel once and stays.
+///
+/// The deadline moves with every packet and the timer does not follow it.
+/// When the timer fires, the clock decides: at or past `deadline` the session
+/// is idle, and before it the timer is set to `deadline` and the wait goes on.
+/// So the timer is set once per idle timeout of traffic, not once per packet.
+/// A timer found set later than `deadline` is set back before the wait, so the
+/// bound holds for any timer and does not rest on the deadline only moving
+/// forward.
+///
+/// `work` is polled before the timer, as `timeout_at` polls it.
 async fn before_deadline<T>(
     deadline: tokio::time::Instant,
-    work: impl std::future::Future<Output = T>,
+    mut timer: Pin<&mut tokio::time::Sleep>,
+    work: impl Future<Output = T>,
 ) -> Option<T> {
     if tokio::time::Instant::now() >= deadline {
         return None;
     }
+    if timer.deadline() > deadline {
+        timer.as_mut().reset(deadline);
+    }
 
-    tokio::time::timeout_at(deadline, work).await.ok()
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            value = &mut work => return Some(value),
+            () = timer.as_mut() => {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                timer.as_mut().reset(deadline);
+            }
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -340,6 +377,10 @@ impl<'a> Session<'a> {
         let stopped = self.writer.stopped();
         tokio::pin!(stopped);
 
+        // The idle timer, kept across waits: [`before_deadline`] says why.
+        let idle = tokio::time::sleep_until(self.deadline);
+        tokio::pin!(idle);
+
         loop {
             // The deadline covers *waiting for* one of the three sources, or
             // for the stop, and nothing else: all four awaits below are
@@ -378,7 +419,7 @@ impl<'a> Session<'a> {
                 }
             };
 
-            let Some(event) = before_deadline(self.deadline, sources).await else {
+            let Some(event) = before_deadline(self.deadline, idle.as_mut(), sources).await else {
                 debug!(
                     stream_id,
                     timeout_secs = self.ctx.stall_budget.as_secs(),

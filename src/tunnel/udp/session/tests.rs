@@ -7,6 +7,11 @@ use crate::tunnel::udp::block;
 // The idle deadline
 // -----------------------------------------------------------------------
 
+/// A timer set for `deadline`, as a session's is when it starts.
+fn timer_at(deadline: tokio::time::Instant) -> Pin<Box<tokio::time::Sleep>> {
+    Box::pin(tokio::time::sleep_until(deadline))
+}
+
 /// A source the peer keeps ready must not carry a session past its deadline.
 ///
 /// The regression this exists for: `timeout_at` polls the future it wraps
@@ -26,7 +31,12 @@ async fn a_source_that_is_always_ready_does_not_step_over_the_deadline() {
 
     for step in 0..1000 {
         assert_eq!(
-            before_deadline(deadline, std::future::ready(())).await,
+            before_deadline(
+                deadline,
+                timer_at(deadline).as_mut(),
+                std::future::ready(())
+            )
+            .await,
             None,
             "a peer with another packet always ready stepped over the deadline at {step}"
         );
@@ -34,7 +44,12 @@ async fn a_source_that_is_always_ready_does_not_step_over_the_deadline() {
 
     tokio::time::advance(Duration::from_secs(3 * 60 * 60)).await;
     assert_eq!(
-        before_deadline(deadline, std::future::ready(())).await,
+        before_deadline(
+            deadline,
+            timer_at(deadline).as_mut(),
+            std::future::ready(())
+        )
+        .await,
         None
     );
 }
@@ -52,7 +67,7 @@ async fn work_that_beats_the_deadline_is_served() {
     tokio::time::advance(budget - Duration::from_millis(1)).await;
 
     assert_eq!(
-        before_deadline(deadline, std::future::ready(7)).await,
+        before_deadline(deadline, timer_at(deadline).as_mut(), std::future::ready(7)).await,
         Some(7),
         "a session was cut a millisecond early"
     );
@@ -72,7 +87,11 @@ async fn a_silent_session_ends_at_its_deadline_and_not_before() {
     assert!(
         tokio::time::timeout(
             budget - Duration::from_millis(1),
-            before_deadline(deadline, std::future::pending::<()>()),
+            before_deadline(
+                deadline,
+                timer_at(deadline).as_mut(),
+                std::future::pending::<()>()
+            ),
         )
         .await
         .is_err(),
@@ -80,9 +99,81 @@ async fn a_silent_session_ends_at_its_deadline_and_not_before() {
     );
 
     assert_eq!(
-        before_deadline(deadline, std::future::pending::<()>()).await,
+        before_deadline(
+            deadline,
+            timer_at(deadline).as_mut(),
+            std::future::pending::<()>()
+        )
+        .await,
         None,
         "the idle bound did not expire at the deadline"
+    );
+}
+
+/// A session's timer is kept across waits and is not moved when the deadline
+/// moves, so it fires at a deadline the session has since left behind. That
+/// must not end the wait: the wait is unresolved a millisecond short of the
+/// real deadline and over at it, with the one timer serving both waits.
+#[tokio::test(start_paused = true)]
+async fn a_timer_set_for_an_earlier_deadline_does_not_end_the_wait_early() {
+    let budget = Duration::from_secs(180);
+    let now = tokio::time::Instant::now();
+    let mut timer = timer_at(now + Duration::from_secs(60));
+    let deadline = now + budget;
+
+    assert!(
+        tokio::time::timeout(
+            budget - Duration::from_millis(1),
+            before_deadline(deadline, timer.as_mut(), std::future::pending::<()>()),
+        )
+        .await
+        .is_err(),
+        "a timer set for an earlier deadline ended the wait early"
+    );
+
+    assert_eq!(
+        before_deadline(deadline, timer.as_mut(), std::future::pending::<()>()).await,
+        None,
+        "the idle bound did not expire at the deadline"
+    );
+    assert_eq!(tokio::time::Instant::now(), deadline);
+}
+
+/// Work that arrives after the kept timer fired, and before the deadline, is
+/// served.
+#[tokio::test(start_paused = true)]
+async fn work_that_arrives_after_an_early_timer_is_served() {
+    let now = tokio::time::Instant::now();
+    let mut timer = timer_at(now + Duration::from_secs(60));
+    let deadline = now + Duration::from_secs(180);
+
+    let work = async {
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        7
+    };
+    assert_eq!(
+        before_deadline(deadline, timer.as_mut(), work).await,
+        Some(7)
+    );
+}
+
+/// The bound does not rest on the timer being set at or before the deadline:
+/// a timer found set later is set back, and the wait ends at the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_timer_set_later_than_the_deadline_is_set_back() {
+    let budget = Duration::from_secs(180);
+    let now = tokio::time::Instant::now();
+    let mut timer = timer_at(now + Duration::from_secs(60 * 60));
+    let deadline = now + budget;
+
+    assert_eq!(
+        before_deadline(deadline, timer.as_mut(), std::future::pending::<()>()).await,
+        None
+    );
+    assert_eq!(
+        tokio::time::Instant::now(),
+        deadline,
+        "the wait ended at the timer's time and not at the deadline"
     );
 }
 
