@@ -4,12 +4,11 @@
 
 use super::*;
 
-/// A unidirectional stream of a type this server does not know costs that
-/// stream and nothing else.
+/// A unidirectional stream of a type this server does not know costs that stream and nothing else.
 ///
-/// The rule is RFC 9114 §6.2's: unknown stream types are aborted or discarded
-/// and MUST NOT be a connection error of any kind. A greasing client is exactly
-/// the peer testing this, and it is a well-behaved one.
+/// The rule is RFC 9114 §6.2's: unknown stream types are aborted or discarded and MUST NOT be a
+/// connection error of any kind. A greasing client is exactly the peer testing this, and it is a
+/// well-behaved one.
 #[tokio::test]
 async fn a_unidirectional_stream_of_an_unknown_type_costs_one_stream() {
     let server = TestServer::start().await;
@@ -34,15 +33,13 @@ async fn a_unidirectional_stream_of_an_unknown_type_costs_one_stream() {
     still_serving(&connection).await;
 }
 
-/// The three ways a peer can break a critical-stream rule with a stream rather
-/// than a frame.
+/// The three ways a peer can break a critical-stream rule with a stream rather than a frame.
 ///
-/// All three are connection errors, and the code is the assertion: a second
-/// control stream and a client-initiated push stream are both
-/// H3_STREAM_CREATION_ERROR, while a control stream the peer finishes -- however
-/// politely -- is H3_CLOSED_CRITICAL_STREAM. A test client that got these wrong
-/// would take the connection down mid-tunnel, so what each one is answered with
-/// is worth pinning separately.
+/// All three are connection errors, and the code is the assertion: a second control stream and a
+/// client-initiated push stream are both H3_STREAM_CREATION_ERROR, while a control stream the peer
+/// finishes -- however politely -- is H3_CLOSED_CRITICAL_STREAM. A test client that got these wrong
+/// would take the connection down mid-tunnel, so what each one is answered with is worth pinning
+/// separately.
 #[tokio::test]
 async fn unidirectional_streams_that_break_a_critical_stream_rule_end_the_connection() {
     for (name, code, second_stream, finish_control) in [
@@ -68,9 +65,8 @@ async fn unidirectional_streams_that_break_a_critical_stream_rule_end_the_connec
         let server = TestServer::start().await;
         let (_endpoint, connection) = connect_quic(&server).await;
 
-        // The legitimate control stream first, in every case: two of the
-        // offences are about a *second* stream, and the third is about this one
-        // ending.
+        // The legitimate control stream first, in every case: two of the offences are about a
+        // *second* stream, and the third is about this one ending.
         let mut control = open_uni_stream(&connection, STREAM_CONTROL, &harmless_settings()).await;
 
         if let Some(stream_type) = second_stream {
@@ -92,18 +88,17 @@ async fn unidirectional_streams_that_break_a_critical_stream_rule_end_the_connec
     }
 }
 
-/// A peer gets one QPACK encoder stream and one decoder stream; a second of
-/// either kind ends the connection.
+/// A peer gets one QPACK encoder stream and one decoder stream; a second of either kind ends the
+/// connection.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9204#section-4.2
 //# Each endpoint MUST initiate, at most, one encoder stream and, at most,
 //# one decoder stream.  Receipt of a second instance of either stream type
 //# MUST be treated as a connection error of type H3_STREAM_CREATION_ERROR.
 ///
-/// Neither stream carries anything this server acts on -- it advertises a table
-/// capacity of zero -- which is exactly why the count needs a test: a duplicate
-/// that went unnoticed would cost nothing visible until a peer opened them by
-/// the dozen.
+/// Neither stream carries anything this server acts on -- it advertises a table capacity of zero --
+/// which is exactly why the count needs a test: a duplicate that went unnoticed would cost nothing
+/// visible until a peer opened them by the dozen.
 #[tokio::test]
 async fn a_second_qpack_stream_of_either_kind_ends_the_connection() {
     for (name, stream_type) in [
@@ -113,9 +108,8 @@ async fn a_second_qpack_stream_of_either_kind_ends_the_connection() {
         let server = TestServer::start().await;
         let (_endpoint, connection) = connect_quic(&server).await;
 
-        // Both held rather than dropped: dropping a `quinn::SendStream` finishes
-        // it, and the offence is a second stream existing rather than a first
-        // one ending.
+        // Both held rather than dropped: dropping a `quinn::SendStream` finishes it, and the
+        // offence is a second stream existing rather than a first one ending.
         let _first = open_uni_stream(&connection, stream_type, &[]).await;
         let _second = open_uni_stream(&connection, stream_type, &[]).await;
 

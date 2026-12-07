@@ -1,86 +1,78 @@
 //! Loopback performance baseline: throughput, packet rates and churn.
 //!
-//! Every test here is `#[ignore]`d, and the binary itself is behind the
-//! `operator-runs` feature, so `cargo test` neither builds, runs nor is slowed
-//! by them. Naming the target without the feature is an error rather than an
-//! empty pass — see the feature's comment in `Cargo.toml`. Run the set with
+//! Every test here is `#[ignore]`d, and the binary itself is behind the `operator-runs` feature, so
+//! `cargo test` neither builds, runs nor is slowed by them. Naming the target without the feature
+//! is an error rather than an empty pass — see the feature's comment in `Cargo.toml`. Run the set
+//! with
 //!
 //! ```sh
 //! cargo test --release --features operator-runs --test it_bench -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Set `TOKIO_WORKER_THREADS` to half the CPU count for a run whose figures
-//! are to be compared. The proxy runtime and the test runtime each start that
-//! many workers, so the default starts two workers per CPU, which inflates the
-//! per-unit CPU. The `bauta` scenarios start a third runtime of that many.
+//! Set `TOKIO_WORKER_THREADS` to half the CPU count for a run whose figures are to be compared. The
+//! proxy runtime and the test runtime each start that many workers, so the default starts two
+//! workers per CPU, which inflates the per-unit CPU. The `bauta` scenarios start a third runtime of
+//! that many.
 //!
 //! # What the numbers mean, and what they do not
 //!
-//! The test harness runs the client, the proxy and the target **in one
-//! process**, which is what makes these benchmarks dependency-free and hermetic.
-//! Two CPU figures come out of each measured window:
+//! The test harness runs the client, the proxy and the target **in one process**, which is what
+//! makes these benchmarks dependency-free and hermetic. Two CPU figures come out of each measured
+//! window:
 //!
-//! * `cpu`, `cpu-s/GB`, `cpu-us/pkt` and `cpu-us/cycle` are the whole process:
-//!   user plus system time from `getrusage(RUSAGE_SELF)`, so the client, the
-//!   proxy and the targets added together. They count the same thing as the
-//!   fields of the same names in logs without the proxy-only fields, but
-//!   running the proxy on a runtime of its own costs the process more CPU for
-//!   the same transfer than running all three on one runtime. Compare their
-//!   values only with logs that carry the proxy-only fields.
-//! * `proxy cpu`, `proxy-cpu-s/GB`, `proxy-cpu-us/pkt` and `proxy-cpu-us/cycle`
-//!   are the proxy alone. Every benchmark here starts the proxy with
-//!   [`common::TestServer::start_on`] on a runtime of its own, whose threads
-//!   are named [`PROXY_THREAD`]; the test's runtime keeps the client and the
-//!   targets. On Linux the figure is the on-CPU time of those threads, user plus
-//!   system, read from `/proc/self/task/<tid>/schedstat` at the two ends of the
-//!   window. `proxy N% of cpu` is that figure over the whole-process one. On any
-//!   other system the proxy-only fields print `n/a`.
-//! * `bauta cpu`, `bauta-cpu-s/GB`, `bauta-cpu-us/pkt`, `bauta-cpu-us/cycle`
-//!   and `bauta N% of cpu` are the client `bauta` alone, after the proxy-only
-//!   fields, and only on the lines of the scenarios in `bench/bauta.rs`, which
-//!   put a SOCKS5 client and a `bauta` in front of the proxy. `bauta` runs on
-//!   a runtime of its own whose threads are named [`measure::BAUTA_THREAD`],
-//!   and its figures are read as the proxy's are.
+//! * `cpu`, `cpu-s/GB`, `cpu-us/pkt` and `cpu-us/cycle` are the whole process: user plus system
+//!   time from `getrusage(RUSAGE_SELF)`, so the client, the proxy and the targets added together.
+//!   They count the same thing as the fields of the same names in logs without the proxy-only
+//!   fields, but running the proxy on a runtime of its own costs the process more CPU for the same
+//!   transfer than running all three on one runtime. Compare their values only with logs that carry
+//!   the proxy-only fields.
+//! * `proxy cpu`, `proxy-cpu-s/GB`, `proxy-cpu-us/pkt` and `proxy-cpu-us/cycle` are the proxy
+//!   alone. Every benchmark here starts the proxy with [`common::TestServer::start_on`] on a
+//!   runtime of its own, whose threads are named [`PROXY_THREAD`]; the test's runtime keeps the
+//!   client and the targets. On Linux the figure is the on-CPU time of those threads, user plus
+//!   system, read from `/proc/self/task/<tid>/schedstat` at the two ends of the window.
+//!   `proxy N% of cpu` is that figure over the whole-process one. On any other system the
+//!   proxy-only fields print `n/a`.
+//! * `bauta cpu`, `bauta-cpu-s/GB`, `bauta-cpu-us/pkt`, `bauta-cpu-us/cycle` and `bauta N% of cpu`
+//!   are the client `bauta` alone, after the proxy-only fields, and only on the lines of the
+//!   scenarios in `bench/bauta.rs`, which put a SOCKS5 client and a `bauta` in front of the proxy.
+//!   `bauta` runs on a runtime of its own whose threads are named [`measure::BAUTA_THREAD`], and
+//!   its figures are read as the proxy's are.
 //!
-//! The proxy threads are the proxy runtime's workers and its blocking pool. The
-//! workers poll the quinn endpoint driver, every quinn connection driver, the
-//! accept loop and every tunnel and session task, and they also service the
-//! proxy runtime's I/O and timer drivers, so the proxy's sockets are read and
-//! written on them. The blocking pool would run name resolution, but every
-//! target here is an IP literal, which resolves without it. Not counted as the
-//! proxy: the test runtime's workers (the client's quinn endpoint and
-//! connection, the targets) and the test's own thread. Kernel work is charged to
-//! whichever thread is running when it happens, and on loopback the receive
-//! path of a packet usually runs in the sending thread's system call, so part
-//! of what the proxy's receive costs is charged to the client or the target,
-//! and part of what their receive costs is charged to the proxy.
+//! The proxy threads are the proxy runtime's workers and its blocking pool. The workers poll the
+//! quinn endpoint driver, every quinn connection driver, the accept loop and every tunnel and
+//! session task, and they also service the proxy runtime's I/O and timer drivers, so the proxy's
+//! sockets are read and written on them. The blocking pool would run name resolution, but every
+//! target here is an IP literal, which resolves without it. Not counted as the proxy: the test
+//! runtime's workers (the client's quinn endpoint and connection, the targets) and the test's own
+//! thread. Kernel work is charged to whichever thread is running when it happens, and on loopback
+//! the receive path of a packet usually runs in the sending thread's system call, so part of what
+//! the proxy's receive costs is charged to the client or the target, and part of what their receive
+//! costs is charged to the proxy.
 //!
 //! Two more caveats worth carrying into any conclusion:
 //!
-//! * On macOS `quinn-udp` runs with a batch size of one and no GSO/GRO, while
-//!   the Linux deployment has both. Absolute UDP packet rates measured here are
-//!   therefore a floor, not a prediction; what does carry over is the *relative*
-//!   cost of the work inside this crate — encode, route, channel, allocate —
-//!   against the syscall and crypto around it.
-//! * Loopback has no loss, no reordering and a sub-millisecond RTT, so the
-//!   congestion controller and the loss recovery timers barely participate.
+//! * On macOS `quinn-udp` runs with a batch size of one and no GSO/GRO, while the Linux deployment
+//!   has both. Absolute UDP packet rates measured here are therefore a floor, not a prediction;
+//!   what does carry over is the *relative* cost of the work inside this crate — encode, route,
+//!   channel, allocate — against the syscall and crypto around it.
+//! * Loopback has no loss, no reordering and a sub-millisecond RTT, so the congestion controller
+//!   and the loss recovery timers barely participate.
 //!
 //! # Telling a disturbed run
 //!
-//! The benchmarks run one at a time whatever `--test-threads` says: each holds
-//! [`SERIAL`] for its whole length, because the allocation counters, the
-//! process CPU and the proxy runtime are shared by the whole process. Other
-//! work on the host is not excluded, so every run prints what shows it:
+//! The benchmarks run one at a time whatever `--test-threads` says: each holds [`SERIAL`] for its
+//! whole length, because the allocation counters, the process CPU and the proxy runtime are shared
+//! by the whole process. Other work on the host is not excluded, so every run prints what shows it:
 //!
-//! * `invol` on each repetition's line: the involuntary context switches in the
-//!   window, `ru_nivcsw` from the same `getrusage` call as the CPU time. It
-//!   rises when other work takes the CPU from this process.
-//! * `% of wall` on each repetition's line: CPU over wall time. A loopback run
-//!   is CPU-bound, so a share that drops between runs was waiting for a CPU.
-//! * `load average` at the start and the end of each benchmark, from
-//!   `getloadavg`.
-//! * `spread` on the median line: (maximum - minimum) / median of the rate
-//!   across the repetitions, with a warning line above [`SPREAD_WARNING`].
+//! * `invol` on each repetition's line: the involuntary context switches in the window, `ru_nivcsw`
+//!   from the same `getrusage` call as the CPU time. It rises when other work takes the CPU from
+//!   this process.
+//! * `% of wall` on each repetition's line: CPU over wall time. A loopback run is CPU-bound, so a
+//!   share that drops between runs was waiting for a CPU.
+//! * `load average` at the start and the end of each benchmark, from `getloadavg`.
+//! * `spread` on the median line: (maximum - minimum) / median of the rate across the repetitions,
+//!   with a warning line above [`SPREAD_WARNING`].
 //!
 //! # Knobs
 //!
@@ -100,12 +92,12 @@
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 //! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |
 
-// An argued exception to the package's `unsafe_code = "deny"`: `getrusage` and
-// `getloadavg`, called in `bench/measure.rs`, are raw libc FFI because rustix
-// wraps no equivalent, and each only fills memory its one call site reads once.
+// An argued exception to the package's `unsafe_code = "deny"`: `getrusage` and `getloadavg`, called
+// in `bench/measure.rs`, are raw libc FFI because rustix wraps no equivalent, and each only fills
+// memory its one call site reads once.
 #![allow(unsafe_code)]
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: every `as f64` here renders a number this file counted itself.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: every `as f64`
+// here renders a number this file counted itself.
 #![allow(clippy::as_conversions)]
 
 mod common;
@@ -146,11 +138,11 @@ use measure::{Kind, PROXY_THREAD, Rep, Window, load_average, max_rss_bytes, repo
 
 /// A pass-through allocator that counts what goes through it.
 ///
-/// A global counter bounds the allocations per packet of the whole pipeline
-/// from above, wherever they come from.
+/// A global counter bounds the allocations per packet of the whole pipeline from above, wherever
+/// they come from.
 ///
-/// Reallocation counts as one allocation of the growth, which is what makes a
-/// `Vec` that doubles look like the several allocations it really is.
+/// Reallocation counts as one allocation of the growth, which is what makes a `Vec` that doubles
+/// look like the several allocations it really is.
 struct Counting;
 
 static ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -168,9 +160,8 @@ impl alloc::Record for Counting {
     }
 }
 
-// Forwards to `volto::alloc::Global` rather than `System`: on musl that is
-// mimalloc, the allocator the release binary installs, and the CPU numbers this
-// file prints should come from it.
+// Forwards to `volto::alloc::Global` rather than `System`: on musl that is mimalloc, the allocator
+// the release binary installs, and the CPU numbers this file prints should come from it.
 #[global_allocator]
 static GLOBAL: alloc::PassThrough<Counting, volto::alloc::Global> =
     alloc::PassThrough::over(volto::alloc::GLOBAL);
@@ -181,9 +172,8 @@ static GLOBAL: alloc::PassThrough<Counting, volto::alloc::Global> =
 
 /// The variable `name` as a number, or `default` when it is unset.
 ///
-/// A value that is set and does not parse stops the run with the variable's
-/// name, rather than measuring the default under a heading that says
-/// otherwise.
+/// A value that is set and does not parse stops the run with the variable's name, rather than
+/// measuring the default under a heading that says otherwise.
 fn env_u64(name: &str, default: u64) -> u64 {
     match std::env::var(name) {
         Ok(value) => value
@@ -226,8 +216,8 @@ fn reps() -> usize {
 
 /// A wall-clock budget per repetition, replacing the packet count when set.
 ///
-/// The profiling mode: `/usr/bin/sample` needs a steady state to sample, which a
-/// repetition that finishes in two seconds does not provide.
+/// The profiling mode: `/usr/bin/sample` needs a steady state to sample, which a repetition that
+/// finishes in two seconds does not provide.
 fn seconds() -> Option<Duration> {
     match env_u64("VOLTO_BENCH_SECONDS", 0) {
         0 => None,
@@ -237,29 +227,27 @@ fn seconds() -> Option<Duration> {
 
 /// Held by each benchmark for its whole length, so two never run at once.
 ///
-/// The allocation counters, the process CPU and the proxy runtime belong to
-/// the whole process, and [`Window::open`] zeroes the counters, so a second
-/// benchmark running beside the first would reset its counts and add its own
-/// CPU to them. libtest runs tests on parallel threads unless told
+/// The allocation counters, the process CPU and the proxy runtime belong to the whole process, and
+/// [`Window::open`] zeroes the counters, so a second benchmark running beside the first would reset
+/// its counts and add its own CPU to them. libtest runs tests on parallel threads unless told
 /// `--test-threads=1`.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// One benchmark under way: holds [`SERIAL`], and prints the load average at
-/// its start and at its end when it is dropped.
+/// One benchmark under way: holds [`SERIAL`], and prints the load average at its start and at its
+/// end when it is dropped.
 ///
-/// The guard is held across `.await`s. `#[tokio::test]` blocks the test's own
-/// thread on the body, so the guard stays on the thread that took it, and each
-/// benchmark takes it once. A benchmark that panicked leaves the mutex
-/// poisoned, and the next one takes it anyway: the panic is reported on its
-/// own, and the data the mutex guards is `()`.
+/// The guard is held across `.await`s. `#[tokio::test]` blocks the test's own thread on the body,
+/// so the guard stays on the thread that took it, and each benchmark takes it once. A benchmark
+/// that panicked leaves the mutex poisoned, and the next one takes it anyway: the panic is reported
+/// on its own, and the data the mutex guards is `()`.
 struct Bench {
     name: &'static str,
     load: [f64; 3],
     _serial: MutexGuard<'static, ()>,
 }
 
-/// Starts the benchmark `name`: waits for any other to finish, prints the
-/// header once per process, and reads the load average.
+/// Starts the benchmark `name`: waits for any other to finish, prints the header once per process,
+/// and reads the load average.
 fn begin(name: &'static str) -> Bench {
     let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     header();
@@ -303,9 +291,8 @@ fn header() {
                 std::env::consts::OS
             );
         }
-        // The platform caveat is the one line a captured log is read against
-        // later, so it must describe the host it ran on rather than the host
-        // it was written on.
+        // The platform caveat is the one line a captured log is read against later, so it must
+        // describe the host it ran on rather than the host it was written on.
         match std::env::consts::OS {
             "linux" => println!(
                 "bench header: loopback on linux, where quinn-udp batches with GSO/GRO as the \
@@ -352,8 +339,8 @@ async fn spawn_tcp_source(total: usize) -> SocketAddr {
                     }
                     left -= take;
                 }
-                // Dropping the socket is the EOF the proxy turns into a stream
-                // FIN, which is what ends the client's read loop.
+                // Dropping the socket is the EOF the proxy turns into a stream FIN, which is what
+                // ends the client's read loop.
             });
         }
     });
@@ -389,9 +376,9 @@ async fn spawn_tcp_sink() -> (SocketAddr, mpsc::Receiver<usize>) {
 
 /// A UDP target that counts what arrives and answers nothing.
 ///
-/// Each packet returns a permit to `window`, which is what keeps the client from
-/// outrunning the pipeline: the two together bound the packets in flight without
-/// needing a reply path that would make the measurement bidirectional.
+/// Each packet returns a permit to `window`, which is what keeps the client from outrunning the
+/// pipeline: the two together bound the packets in flight without needing a reply path that would
+/// make the measurement bidirectional.
 async fn spawn_udp_sink(window: Arc<Semaphore>) -> (SocketAddr, Arc<AtomicU64>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp sink");
     let addr = socket.local_addr().expect("udp sink address");
@@ -416,9 +403,9 @@ async fn spawn_udp_sink(window: Arc<Semaphore>) -> (SocketAddr, Arc<AtomicU64>) 
 
 /// A UDP target that answers each packet with a burst of `burst` replies.
 ///
-/// The client meters the bursts, so the packets in flight towards it stay
-/// bounded while the target still gets to send back to back — which is the shape
-/// of the download direction the proxy actually has to survive.
+/// The client meters the bursts, so the packets in flight towards it stay bounded while the target
+/// still gets to send back to back — which is the shape of the download direction the proxy
+/// actually has to survive.
 async fn spawn_udp_burst_target(size: usize, burst: usize) -> (SocketAddr, Arc<AtomicU64>) {
     let socket = UdpSocket::bind("127.0.0.1:0")
         .await
@@ -436,9 +423,8 @@ async fn spawn_udp_burst_target(size: usize, burst: usize) -> (SocketAddr, Arc<A
                 Err(_) => return,
             };
             for i in 0..burst {
-                // A loopback socket can refuse a packet under pressure; that is a
-                // drop before the proxy ever sees it, so it must not be counted
-                // as one the proxy lost.
+                // A loopback socket can refuse a packet under pressure; that is a drop before the
+                // proxy ever sees it, so it must not be counted as one the proxy lost.
                 if socket.send_to(&reply, from).await.is_ok() {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
@@ -454,9 +440,9 @@ async fn spawn_udp_burst_target(size: usize, burst: usize) -> (SocketAddr, Arc<A
 
 /// Allows loopback targets and turns the RFC 9298 §7 amplification cap off.
 ///
-/// The cap exists to stop a session whose target never answers; the uplink
-/// benchmark is exactly such a session by construction, so leaving the cap on
-/// would measure the cap rather than the path.
+/// The cap exists to stop a session whose target never answers; the uplink benchmark is exactly
+/// such a session by construction, so leaving the cap on would measure the cap rather than the
+/// path.
 const UNMETERED: &str = "[security]\nallow_private_networks = true\nunanswered_packet_budget = 0\n";
 
 // ---------------------------------------------------------------------------
@@ -469,8 +455,7 @@ async fn tcp_download(total: usize) -> Rep {
     let mut client = H3Client::connect(&server).await;
     let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
 
-    // The clock starts after the 200: setting a tunnel up is scenario 4's
-    // subject, not this one's.
+    // The clock starts after the 200: setting a tunnel up is scenario 4's subject, not this one's.
     let window = Window::open();
     let received = tokio::time::timeout(Duration::from_secs(300), async {
         let mut received = 0usize;
@@ -493,8 +478,8 @@ async fn tcp_upload(total: usize) -> Rep {
     let mut client = H3Client::connect(&server).await;
     let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
 
-    // One buffer, sliced per write: `Bytes::slice` shares it, so the send loop
-    // itself allocates nothing and the allocations counted are the pipeline's.
+    // One buffer, sliced per write: `Bytes::slice` shares it, so the send loop itself allocates
+    // nothing and the allocations counted are the pipeline's.
     let source = Bytes::from(vec![0x5au8; 64 * 1024]);
 
     let window = Window::open();
@@ -509,8 +494,8 @@ async fn tcp_upload(total: usize) -> Rep {
     }
     stream.finish().expect("finish the request stream");
 
-    // The transfer is over when the *target* has it, not when the client handed
-    // it to quinn: everything still in flight is work this process has not done.
+    // The transfer is over when the *target* has it, not when the client handed it to quinn:
+    // everything still in flight is work this process has not done.
     let sunk = tokio::time::timeout(Duration::from_secs(300), done.recv())
         .await
         .expect("the upload finished inside the budget")
@@ -527,18 +512,16 @@ async fn tcp_upload(total: usize) -> Rep {
 
 /// Datagrams in flight from the target towards the client.
 ///
-/// Loopback's RTT is tens of microseconds, so a few hundred packets is already
-/// far more than the pipeline needs to stay busy; the window is here to stop the
-/// queues from being the experiment.
+/// Loopback's RTT is tens of microseconds, so a few hundred packets is already far more than the
+/// pipeline needs to stay busy; the window is here to stop the queues from being the experiment.
 const IN_FLIGHT: usize = 256;
 
 /// Datagrams in flight from the client towards the target.
 ///
-/// Deliberately below `h3::connection::INBOUND_QUEUE_DEPTH` (64), the
-/// per-session channel the connection's datagram router `try_send`s into. That queue is the real
-/// bound on this direction: the router drops rather than blocks, by design, so
-/// letting more than 64 packets pile up in front of one session measures the
-/// drop policy instead of the forwarding cost.
+/// Deliberately below `h3::connection::INBOUND_QUEUE_DEPTH` (64), the per-session channel the
+/// connection's datagram router `try_send`s into. That queue is the real bound on this direction:
+/// the router drops rather than blocks, by design, so letting more than 64 packets pile up in front
+/// of one session measures the drop policy instead of the forwarding cost.
 const UPLINK_IN_FLIGHT: usize = 48;
 
 async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
@@ -548,9 +531,8 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     let mut client = H3Client::connect(&server).await;
     let (qsid, _stream) = open_udp_session(&mut client, &server, target).await;
 
-    // Encoded once and cloned per send: cloning `Bytes` is a refcount bump, so
-    // the client contributes no per-packet allocation and what the counter sees
-    // is the proxy's own.
+    // Encoded once and cloned per send: cloning `Bytes` is a refcount bump, so the client
+    // contributes no per-packet allocation and what the counter sees is the proxy's own.
     let payload = vec![0x5au8; size];
     let encoded = datagram::encode_udp_payload(qsid, &payload);
     assert!(
@@ -563,10 +545,9 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     let window = Window::open();
     let started = window.wall;
 
-    // Each datagram takes a permit that only its arrival at the target gives
-    // back, so every datagram lost on the way keeps one. Once all of them are
-    // kept the loop waits on the semaphore until this timeout, and a window
-    // that includes that wait is not a measurement.
+    // Each datagram takes a permit that only its arrival at the target gives back, so every
+    // datagram lost on the way keeps one. Once all of them are kept the loop waits on the semaphore
+    // until this timeout, and a window that includes that wait is not a measurement.
     let send_budget = budget.unwrap_or(Duration::from_secs(120)) + Duration::from_secs(30);
     let finished = tokio::time::timeout(send_budget, async {
         let mut n = 0u64;
@@ -601,9 +582,9 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
         );
     }
 
-    // Drain: the last `UPLINK_IN_FLIGHT` packets are still in the pipeline. The end
-    // instant is when the target stopped making progress, so a lossy run is not
-    // charged for the time it spent waiting for packets that will never arrive.
+    // Drain: the last `UPLINK_IN_FLIGHT` packets are still in the pipeline. The end instant is when
+    // the target stopped making progress, so a lossy run is not charged for the time it spent
+    // waiting for packets that will never arrive.
     let mut seen = delivered.load(Ordering::Relaxed);
     let mut progressed = Instant::now();
     let end = loop {
@@ -635,23 +616,21 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
 // Scenarios 2 and 3: UDP, target to client
 // ---------------------------------------------------------------------------
 
-/// Replies a single request draws from the burst target in the two bulk
-/// scenarios: the client's direction carries one packet in 64, so the session
-/// seldom has anything to send to the target.
+/// Replies a single request draws from the burst target in the two bulk scenarios: the client's
+/// direction carries one packet in 64, so the session seldom has anything to send to the target.
 const BURST: usize = 64;
 
 /// Replies a single request draws in the flow scenario, and the request's size.
 ///
-/// RFC 9000 §13.2.2: "A receiver SHOULD send an ACK frame after receiving at
-/// least two ack-eliciting packets." A short-header packet that carries one ACK
-/// frame is about 40 bytes. So a download over QUIC inside a UDP session is one
-/// small datagram towards the target for every two large ones towards the
-/// client, and the session serves both directions all the time.
+/// RFC 9000 §13.2.2: "A receiver SHOULD send an ACK frame after receiving at least two
+/// ack-eliciting packets." A short-header packet that carries one ACK frame is about 40 bytes. So a
+/// download over QUIC inside a UDP session is one small datagram towards the target for every two
+/// large ones towards the client, and the session serves both directions all the time.
 const FLOW_BURST: usize = 2;
 const FLOW_ACK: [u8; 40] = [0x5a; 40];
 
-/// `count` datagrams of `size` bytes from the target to the client, `burst` of
-/// them for each `request` the client sends.
+/// `count` datagrams of `size` bytes from the target to the client, `burst` of them for each
+/// `request` the client sends.
 async fn udp_downlink(
     size: usize,
     count: u64,
@@ -677,9 +656,8 @@ async fn udp_downlink(
     let mut received = 0u64;
     let mut payload_bytes = 0u64;
 
-    // A single timer for the whole loop, reset in batches: a per-packet timeout
-    // would allocate once per packet and land in the number this whole harness
-    // exists to measure.
+    // A single timer for the whole loop, reset in batches: a per-packet timeout would allocate once
+    // per packet and land in the number this whole harness exists to measure.
     let idle = tokio::time::sleep(Duration::from_millis(400));
     tokio::pin!(idle);
 
@@ -735,8 +713,8 @@ async fn udp_downlink(
     };
     let totals = window.close_at(end);
 
-    // What the target managed to put on the wire is the honest denominator: a
-    // packet loopback refused at the target was never the proxy's to lose.
+    // What the target managed to put on the wire is the honest denominator: a packet loopback
+    // refused at the target was never the proxy's to lose.
     let offered = target_sent.load(Ordering::Relaxed).max(received);
 
     Rep::new(
@@ -752,15 +730,13 @@ async fn udp_downlink(
 // Scenario 3b: UDP, many sessions with one datagram in flight each
 // ---------------------------------------------------------------------------
 
-/// `sessions` sessions on one connection to one echo target, each with one
-/// datagram in flight: the client sends a session's next datagram when the echo
-/// of its last one arrives.
+/// `sessions` sessions on one connection to one echo target, each with one datagram in flight: the
+/// client sends a session's next datagram when the echo of its last one arrives.
 ///
-/// The two scenarios above keep a single session supplied, so its loop takes
-/// packets in bursts and seldom waits. Here every packet finds its session
-/// waiting, in both directions. That is the shape of request and response
-/// traffic, and the one in which the cost of a session's wait shows. A unit is
-/// one round trip, so two packets through the proxy.
+/// The two scenarios above keep a single session supplied, so its loop takes packets in bursts and
+/// seldom waits. Here every packet finds its session waiting, in both directions. That is the shape
+/// of request and response traffic, and the one in which the cost of a session's wait shows. A unit
+/// is one round trip, so two packets through the proxy.
 async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Duration>) -> Rep {
     udp_echo_over(1, sessions, size, count, budget).await
 }
@@ -768,8 +744,7 @@ async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Durat
 /// One client connection of the echo scenarios, with its sessions open.
 struct EchoConnection {
     client: H3Client,
-    /// Each session's datagram, encoded once and cloned per send, as in the
-    /// uplink scenario.
+    /// Each session's datagram, encoded once and cloned per send, as in the uplink scenario.
     requests: HashMap<u64, Bytes>,
     /// Kept for the run: dropping a request stream would end its session.
     _streams: Vec<common::ClientStream>,
@@ -814,17 +789,17 @@ impl EchoConnection {
         }
     }
 
-    /// Keeps one datagram in flight on each session until `count` were sent or
-    /// `budget` has passed, and returns once every echo has arrived.
+    /// Keeps one datagram in flight on each session until `count` were sent or `budget` has passed,
+    /// and returns once every echo has arrived.
     async fn run(self, count: u64, budget: Option<Duration>) -> EchoRun {
         let mut sent = 0u64;
         let mut received = 0u64;
         let mut payload_bytes = 0u64;
         let mut stopping = false;
 
-        // A single timer for the whole loop, reset in batches, as in the
-        // downlink scenario. It ends a repetition in which every session has
-        // lost its datagram, which nothing else would notice.
+        // A single timer for the whole loop, reset in batches, as in the downlink scenario. It ends
+        // a repetition in which every session has lost its datagram, which nothing else would
+        // notice.
         let idle = tokio::time::sleep(Duration::from_millis(400));
         tokio::pin!(idle);
 
@@ -882,13 +857,12 @@ impl EchoConnection {
     }
 }
 
-/// [`udp_echo`] over `connections` client connections, each with `sessions`
-/// sessions, to one echo target. `count` is the whole run's, shared evenly.
+/// [`udp_echo`] over `connections` client connections, each with `sessions` sessions, to one echo
+/// target. `count` is the whole run's, shared evenly.
 ///
-/// With one connection every session's datagram goes through that
-/// connection's driver and its one lock. With many, the proxy's endpoint
-/// sorts each packet to its connection and each connection has its own
-/// driver, its own tasks and its own lock, which is what several clients are.
+/// With one connection every session's datagram goes through that connection's driver and its one
+/// lock. With many, the proxy's endpoint sorts each packet to its connection and each connection
+/// has its own driver, its own tasks and its own lock, which is what several clients are.
 async fn udp_echo_over(
     connections: usize,
     sessions: usize,
@@ -917,8 +891,8 @@ async fn udp_echo_over(
     echo_rep(window, runs).await
 }
 
-/// The repetition the echo `runs` add up to, with `window` closed when the
-/// last datagram of any of them arrived.
+/// The repetition the echo `runs` add up to, with `window` closed when the last datagram of any of
+/// them arrived.
 async fn echo_rep(window: Window, runs: Vec<tokio::task::JoinHandle<EchoRun>>) -> Rep {
     let mut sent = 0u64;
     let mut received = 0u64;
@@ -946,14 +920,13 @@ async fn echo_rep(window: Window, runs: Vec<tokio::task::JoinHandle<EchoRun>>) -
 // Scenario 3e: connections that carry nothing
 // ---------------------------------------------------------------------------
 
-/// `connections` client connections that stay open and carry nothing for
-/// `length`, while the proxy keeps each alive once a second.
+/// `connections` client connections that stay open and carry nothing for `length`, while the proxy
+/// keeps each alive once a second.
 ///
-/// A client that is not being used holds its connection open, and the proxy's
-/// keep-alive is then the only traffic on it. The proxy's default interval is
-/// 20 seconds. One second here makes a short run hold enough of them to
-/// measure. A unit is one connection for one second, so one keep-alive and its
-/// acknowledgement.
+/// A client that is not being used holds its connection open, and the proxy's keep-alive is then
+/// the only traffic on it. The proxy's default interval is 20 seconds. One second here makes a
+/// short run hold enough of them to measure. A unit is one connection for one second, so one
+/// keep-alive and its acknowledgement.
 async fn idle_connections(connections: usize, length: Duration) -> Rep {
     let server = start_proxy(&format!(
         "[limits]\nmax_connections = {}\nkeep_alive_interval = 1\n{ALLOW_PRIVATE}",
@@ -983,21 +956,20 @@ async fn idle_connections(connections: usize, length: Duration) -> Rep {
 // Scenario 3c: UDP, a session that lives for one exchange
 // ---------------------------------------------------------------------------
 
-/// Sessions open at once in the one-shot scenario: a client resolving the
-/// names of one page asks for a handful together.
+/// Sessions open at once in the one-shot scenario: a client resolving the names of one page asks
+/// for a handful together.
 const ONE_SHOT_AT_ONCE: usize = 16;
 
 /// The size of a query and of its answer in the one-shot scenario.
 const ONE_SHOT_PAYLOAD: usize = 48;
 
-/// `count` sessions that each carry one datagram to the target and one back,
-/// then close, [`ONE_SHOT_AT_ONCE`] of them open together.
+/// `count` sessions that each carry one datagram to the target and one back, then close,
+/// [`ONE_SHOT_AT_ONCE`] of them open together.
 ///
-/// This is a DNS query or a time request through the tunnel: the session's
-/// whole life is its setup, two packets and its end. The churn scenario opens
-/// and closes sessions that carry nothing, and the echo scenario keeps its
-/// sessions for the whole run, so neither pays for a first packet and a last
-/// one on every session. A unit is one session.
+/// This is a DNS query or a time request through the tunnel: the session's whole life is its setup,
+/// two packets and its end. The churn scenario opens and closes sessions that carry nothing, and
+/// the echo scenario keeps its sessions for the whole run, so neither pays for a first packet and a
+/// last one on every session. A unit is one session.
 async fn udp_one_shot(count: u64) -> Rep {
     let server = start_proxy(&format!(
         "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
@@ -1024,9 +996,8 @@ async fn udp_one_shot(count: u64) -> Rep {
         }
         opened += at_once as u64;
 
-        // A datagram loopback dropped has no retransmission, so the wait for a
-        // batch's answers is bounded and what did not arrive is reported as
-        // loss rather than ending the run.
+        // A datagram loopback dropped has no retransmission, so the wait for a batch's answers is
+        // bounded and what did not arrive is reported as loss rather than ending the run.
         for _ in 0..at_once {
             let Ok(Ok(raw)) =
                 tokio::time::timeout(Duration::from_secs(2), client.quic.read_datagram()).await
@@ -1057,13 +1028,12 @@ async fn udp_one_shot(count: u64) -> Rep {
 // Scenario 3d: TCP, a tunnel that lives for one request and one response
 // ---------------------------------------------------------------------------
 
-/// The request and the response of the exchange scenario: a small request for
-/// a small page.
+/// The request and the response of the exchange scenario: a small request for a small page.
 const EXCHANGE_REQUEST: usize = 512;
 const EXCHANGE_RESPONSE: usize = 16 * 1024;
 
-/// A TCP target that reads a request of `request` bytes, answers with
-/// `response` bytes and then waits for the client to close.
+/// A TCP target that reads a request of `request` bytes, answers with `response` bytes and then
+/// waits for the client to close.
 async fn spawn_tcp_responder(request: usize, response: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1080,8 +1050,8 @@ async fn spawn_tcp_responder(request: usize, response: usize) -> SocketAddr {
                 if socket.write_all(&vec![0x5au8; response]).await.is_err() {
                     return;
                 }
-                // The client's FIN arrives as a read of nothing. Dropping the
-                // socket then is the EOF the proxy turns into a stream FIN.
+                // The client's FIN arrives as a read of nothing. Dropping the socket then is the
+                // EOF the proxy turns into a stream FIN.
                 while matches!(socket.read(&mut asked).await, Ok(n) if n > 0) {}
             });
         }
@@ -1090,13 +1060,12 @@ async fn spawn_tcp_responder(request: usize, response: usize) -> SocketAddr {
     addr
 }
 
-/// `count` tunnels, one after the other, that each carry one request to the
-/// target and one response back, then close.
+/// `count` tunnels, one after the other, that each carry one request to the target and one response
+/// back, then close.
 ///
-/// This is most of what a browsing client does. The churn scenario's tunnels
-/// carry nothing and the throughput scenarios' tunnel carries a gigabyte, so
-/// neither shows what a tunnel costs when its setup, its first bytes in each
-/// direction and its end are its whole life. A unit is one tunnel.
+/// This is most of what a browsing client does. The churn scenario's tunnels carry nothing and the
+/// throughput scenarios' tunnel carries a gigabyte, so neither shows what a tunnel costs when its
+/// setup, its first bytes in each direction and its end are its whole life. A unit is one tunnel.
 async fn tcp_exchange(count: u64) -> Rep {
     let server = start_proxy(&format!(
         "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
@@ -1142,9 +1111,8 @@ async fn tcp_churn(count: u64) -> Rep {
     let window = Window::open();
     for _ in 0..count {
         let mut stream = open_tcp_tunnel(&mut client, &authority).await;
-        // Closing without a round trip would measure a tunnel that may never
-        // have reached its target; a FIN answered by the target's EOF proves the
-        // whole path was built and torn down.
+        // Closing without a round trip would measure a tunnel that may never have reached its
+        // target; a FIN answered by the target's EOF proves the whole path was built and torn down.
         close_and_drain(&mut stream).await;
     }
     let totals = window.close();
@@ -1210,8 +1178,8 @@ async fn concurrent_tunnels(count: usize) -> (Rep, Rep) {
 async fn bench_tcp_download() {
     let _bench = begin("tcp_download");
     let total = megabytes();
-    // Warm-up: the first run pays for lazily initialised crypto, thread spawns
-    // and a cold allocator, none of which the steady state pays again.
+    // Warm-up: the first run pays for lazily initialised crypto, thread spawns and a cold
+    // allocator, none of which the steady state pays again.
     tcp_download(total / 8).await;
 
     let mut results = Vec::new();
@@ -1237,10 +1205,9 @@ async fn bench_tcp_upload() {
 
 /// Warms one UDP direction up, then measures it.
 ///
-/// The phase marker is for the profiler rather than the reader: sampling has to
-/// be aimed at a steady state, and a line appearing on stdout is something a
-/// script outside the process can wait for. It is printed only in the timed
-/// mode, which is the only mode long enough to sample.
+/// The phase marker is for the profiler rather than the reader: sampling has to be aimed at a
+/// steady state, and a line appearing on stdout is something a script outside the process can wait
+/// for. It is printed only in the timed mode, which is the only mode long enough to sample.
 async fn udp_direction<F, Fut>(
     name: &str,
     size: usize,
@@ -1251,8 +1218,8 @@ async fn udp_direction<F, Fut>(
     F: Fn(usize, u64, Option<Duration>) -> Fut,
     Fut: std::future::Future<Output = Rep>,
 {
-    // The warm-up pays for lazily initialised crypto, thread spawns and a cold
-    // allocator; a fraction of the budget is enough for that.
+    // The warm-up pays for lazily initialised crypto, thread spawns and a cold allocator; a
+    // fraction of the budget is enough for that.
     direction(size, count / 8, budget.map(|budget| budget / 8)).await;
 
     if budget.is_some() {
@@ -1302,8 +1269,8 @@ async fn bench_udp_small_datagrams() {
     .await;
 }
 
-/// The echo scenario's sessions spread over as many connections: one session
-/// on each, [`connections`] of them.
+/// The echo scenario's sessions spread over as many connections: one session on each,
+/// [`connections`] of them.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_udp_echo_connections() {
@@ -1366,8 +1333,8 @@ async fn bench_udp_echo_sessions() {
     .await;
 }
 
-// The two scenarios whose unit lives for one exchange are tests of their own,
-// so that a profile of one holds nothing of the other.
+// The two scenarios whose unit lives for one exchange are tests of their own, so that a profile of
+// one holds nothing of the other.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_tcp_exchange() {
@@ -1419,21 +1386,19 @@ async fn bench_tunnel_churn() {
 
 /// Separate from the churn benchmark so the resident-set figures mean something.
 ///
-/// `ru_maxrss` is a high-water mark: once another benchmark in the same process
-/// has pushed the peak up, a later delta reads as zero however much memory the
-/// tunnels really take. Run this one on its own —
-/// `--features operator-runs --test it_bench -- --ignored bench_concurrent_tunnels`
-/// — and the peak it reports is its own.
+/// `ru_maxrss` is a high-water mark: once another benchmark in the same process has pushed the peak
+/// up, a later delta reads as zero however much memory the tunnels really take. Run this one on its
+/// own — `--features operator-runs --test it_bench -- --ignored bench_concurrent_tunnels` — and the
+/// peak it reports is its own.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
 async fn bench_concurrent_tunnels() {
     let _bench = begin("concurrent_tunnels");
     let at_once = concurrent();
-    // Before the warm-up, so the peak below counts everything this benchmark
-    // added.
+    // Before the warm-up, so the peak below counts everything this benchmark added.
     let baseline = max_rss_bytes();
-    // Warm-up, as the other benchmarks have: the first repetition would
-    // otherwise pay the cold costs.
+    // Warm-up, as the other benchmarks have: the first repetition would otherwise pay the cold
+    // costs.
     concurrent_tunnels((at_once / 8).max(1)).await;
 
     let mut opens = Vec::new();

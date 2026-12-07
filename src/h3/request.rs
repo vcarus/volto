@@ -1,8 +1,8 @@
-//! Request validation: a decoded field section turned into a [`Request`], or
-//! the reason it is malformed (RFC 9114 §4.1.2).
+//! Request validation: a decoded field section turned into a [`Request`], or the reason it is
+//! malformed (RFC 9114 §4.1.2).
 //!
-//! Pure functions with no QUIC stream, called by `stream::read_request`. The
-//! stream's life is in `super::stream`.
+//! Pure functions with no QUIC stream, called by `stream::read_request`. The stream's life is in
+//! `super::stream`.
 
 use std::borrow::Cow;
 
@@ -12,14 +12,12 @@ use super::qpack::Field;
 
 /// Turns a decoded field section into a request, or says why it cannot.
 ///
-/// Every rejection here is RFC 9114 §4.1.2's "malformed", and the checks are in
-/// the order the RFC states them: field syntax (§4.2, §10.3), pseudo-header
-/// placement and identity (§4.3), then the per-method shape (§4.3.1, §4.4,
-/// RFC 8441 §4).
+/// Every rejection here is RFC 9114 §4.1.2's "malformed", and the checks are in the order the RFC
+/// states them: field syntax (§4.2, §10.3), pseudo-header placement and identity (§4.3), then the
+/// per-method shape (§4.3.1, §4.4, RFC 8441 §4).
 ///
-/// Public for `tests/it_fuzz/`, `tests/it_diff_oracle.rs` and the `request`
-/// fuzz target, which state properties over pseudo-header combinations without
-/// a QUIC connection.
+/// Public for `tests/it_fuzz/`, `tests/it_diff_oracle.rs` and the `request` fuzz target, which
+/// state properties over pseudo-header combinations without a QUIC connection.
 pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {
     let mut method = None;
     let mut scheme = None;
@@ -70,9 +68,8 @@ pub fn build_request(section: Vec<Field>) -> Result<Request, Violation> {
     let method = method.ok_or_else(|| malformed("a request without :method"))?;
     let method = Method::parse(&method).ok_or_else(|| malformed("an invalid :method"))?;
 
-    // RFC 8441 §4 defines :protocol for the extended CONNECT method and for
-    // nothing else, so on any other request it is a pseudo-header used outside
-    // the context it was defined in.
+    // RFC 8441 §4 defines :protocol for the extended CONNECT method and for nothing else, so on any
+    // other request it is a pseudo-header used outside the context it was defined in.
     //
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
     //# Pseudo-header fields are only valid in the context in which they are
@@ -122,18 +119,18 @@ type Target = (
     Option<Box<str>>,
 );
 
-/// The target of an extended CONNECT or an ordinary request, which are built
-/// the same way; only where the authority may come from differs.
+/// The target of an extended CONNECT or an ordinary request, which are built the same way; only
+/// where the authority may come from differs.
 ///
 /// One table serves both request shapes, because RFC 9114 §4.3.1's agreement rule (quoted in the
 /// body) is the same rule either way: an extended CONNECT is still an HTTP/3 request. RFC 8441 §4
 /// does not make :authority mandatory on a request carrying :protocol; it says what :authority
-/// means when it is present: "On requests bearing the :protocol pseudo-header field, the
-/// :authority pseudo-header field is interpreted according to Section 8.1.2.3 of \[RFC7540\]
-/// instead of Section 8.3 of that document."
+/// means when it is present: "On requests bearing the :protocol pseudo-header field, the :authority
+/// pseudo-header field is interpreted according to Section 8.1.2.3 of \[RFC7540\] instead of
+/// Section 8.3 of that document."
 ///
-/// The one requirement is RFC 9298 §3.4's, and it is connect-udp's alone; it is quoted on the
-/// arm that applies it.
+/// The one requirement is RFC 9298 §3.4's, and it is connect-udp's alone; it is quoted on the arm
+/// that applies it.
 fn target_form(
     scheme: Option<Cow<'static, [u8]>>,
     authority: Option<Cow<'static, [u8]>>,
@@ -191,11 +188,10 @@ fn target_form(
 /// that is not a token names nothing that could be in the registry, which makes
 /// it an invalid pseudo-header field and the message malformed.
 ///
-/// `:method`, `:scheme`, `:authority` and `:path` each have a character-set
-/// check, and this is the one for `:protocol`. Without it a value carrying CR
-/// or LF would be answered 501, as a protocol this server has not implemented,
-/// where the RFC verdict is malformed. RFC 9114 §10.3 names carriage return,
-/// line feed and the null character as octets an intermediary might translate
+/// `:method`, `:scheme`, `:authority` and `:path` each have a character-set check, and this is the
+/// one for `:protocol`. Without it a value carrying CR or LF would be answered 501, as a protocol
+/// this server has not implemented, where the RFC verdict is malformed. RFC 9114 §10.3 names
+/// carriage return, line feed and the null character as octets an intermediary might translate
 /// verbatim, so no field on an *accepted* request may carry unvalidated octets.
 fn connect_protocol(protocol: &[u8]) -> Result<&str, Violation> {
     //= https://www.rfc-editor.org/rfc/rfc8441#section-4
@@ -213,9 +209,9 @@ fn connect_protocol(protocol: &[u8]) -> Result<&str, Violation> {
 
 /// Checks a `:scheme` value (RFC 3986 §3.1).
 ///
-/// `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, which is the whole of the rule:
-/// what the scheme *says* decides nothing here, and `tunnel::udp` gives the
-/// reason a CONNECT-UDP request is not required to call itself `https`.
+/// `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, which is the whole of the rule: what the scheme
+/// *says* decides nothing here, and `tunnel::udp` gives the reason a CONNECT-UDP request is not
+/// required to call itself `https`.
 fn uri_scheme(scheme: &[u8]) -> Result<&str, Violation> {
     let invalid = || malformed("a :scheme that is not a URI scheme");
 
@@ -232,22 +228,19 @@ fn uri_scheme(scheme: &[u8]) -> Result<&str, Violation> {
 
 /// Checks an authority (RFC 3986 §3.2).
 ///
-/// The characters an authority is made of and no others: unreserved (§2.3),
-/// percent-encoding, sub-delims (§2.2), and ":", "@", "[", "]": the union of
-/// what a userinfo, a host and a port may contain, which is every `pchar` and
-/// the two brackets of an IP literal. Only the *syntax* is judged
-/// here, not the shape. `tunnel::tcp` splits the host from the port and
-/// refuses a userinfo, an unbracketed IPv6 literal and a port that is not a
-/// port. It answers each of them with a 400 rather than a stream error, which
-/// tells a client more.
+/// The characters an authority is made of and no others: unreserved (§2.3), percent-encoding,
+/// sub-delims (§2.2), and ":", "@", "[", "]": the union of what a userinfo, a host and a port may
+/// contain, which is every `pchar` and the two brackets of an IP literal. Only the *syntax* is
+/// judged here, not the shape. `tunnel::tcp` splits the host from the port and refuses a userinfo,
+/// an unbracketed IPv6 literal and a port that is not a port. It answers each of them with a 400
+/// rather than a stream error, which tells a client more.
 pub(super) fn uri_authority(authority: &[u8]) -> Result<&str, Violation> {
     let invalid = || malformed("an :authority that is not an authority");
 
-    // RFC 9114 §4.3.1 requires a non-empty one, and this is the only pseudo-
-    // header where emptiness has to be said: an empty :scheme is not a scheme
-    // and an empty :path is not an absolute path, so the syntax below refuses
-    // both on its own. Every character an authority may contain is optional, so
-    // nothing here would refuse the empty string.
+    // RFC 9114 §4.3.1 requires a non-empty one, and this is the only pseudo- header where emptiness
+    // has to be said: an empty :scheme is not a scheme and an empty :path is not an absolute path,
+    // so the syntax below refuses both on its own. Every character an authority may contain is
+    // optional, so nothing here would refuse the empty string.
     if authority.is_empty() {
         return Err(malformed("an empty :authority"));
     }
@@ -265,18 +258,16 @@ pub(super) fn uri_authority(authority: &[u8]) -> Result<&str, Violation> {
 
 /// Splits a `:path` into its path and its query, checking both.
 ///
-/// RFC 9114 §4.3.1 makes `:path` an absolute path optionally followed by a "?"
-/// and a query, which are the productions of RFC 3986 §3.3 and §3.4: a leading
-/// "/", then `pchar` and "/", and after the "?" those and "?" again. A "#" is
-/// refused along with everything else outside that set, because a fragment is
-/// not part of a request target (RFC 9110 §7.1) and silently dropping one would
-/// mean acting on a target the client did not send.
+/// RFC 9114 §4.3.1 makes `:path` an absolute path optionally followed by a "?" and a query, which
+/// are the productions of RFC 3986 §3.3 and §3.4: a leading "/", then `pchar` and "/", and after
+/// the "?" those and "?" again. A "#" is refused along with everything else outside that set,
+/// because a fragment is not part of a request target (RFC 9110 §7.1) and silently dropping one
+/// would mean acting on a target the client did not send.
 fn split_target(target: &[u8], extended: bool) -> Result<(&str, Option<&str>), Violation> {
-    // §4.3.1's asterisk form, which belongs to OPTIONS. This server answers such
-    // a request with the 501 every method it does not implement gets, and can
-    // only do so if the request is not malformed first. It is not a path, so it
-    // is refused on an extended CONNECT, where RFC 8441 §4 asks for the :path of
-    // a target URI and the tunnel that follows has to parse one.
+    // §4.3.1's asterisk form, which belongs to OPTIONS. This server answers such a request with the
+    // 501 every method it does not implement gets, and can only do so if the request is not
+    // malformed first. It is not a path, so it is refused on an extended CONNECT, where RFC 8441 §4
+    // asks for the :path of a target URI and the tunnel that follows has to parse one.
     if target == b"*" && !extended {
         return Ok(("*", None));
     }
@@ -313,28 +304,27 @@ fn split_target(target: &[u8], extended: bool) -> Result<(&str, Option<&str>), V
     ))
 }
 
-/// The last step of each of the three target parsers above: bytes an ASCII
-/// check has already accepted, as a `&str`.
+/// The last step of each of the three target parsers above: bytes an ASCII check has already
+/// accepted, as a `&str`.
 ///
-/// None of the four conversions can fail, because every byte was matched
-/// against an ASCII set on the way in. It is written fallibly rather than as an
-/// `expect` because these are a peer's bytes: an `expect` here would panic if
-/// one of the checks above were widened. `invalid` is the error each caller
-/// returns instead.
+/// None of the four conversions can fail, because every byte was matched against an ASCII set on
+/// the way in. It is written fallibly rather than as an `expect` because these are a peer's bytes:
+/// an `expect` here would panic if one of the checks above were widened. `invalid` is the error
+/// each caller returns instead.
 fn ascii(bytes: &[u8], invalid: impl Fn() -> Violation) -> Result<&str, Violation> {
     std::str::from_utf8(bytes).map_err(|_| invalid())
 }
 
 /// Whether `byte` is an RFC 3986 §3.3 `pchar`, or the "%" one begins with.
 ///
-/// `unreserved / pct-encoded / sub-delims / ":" / "@"`. The two hex digits after
-/// a "%" are [`percent_encoding_is_complete`]'s to check.
+/// `unreserved / pct-encoded / sub-delims / ":" / "@"`. The two hex digits after a "%" are
+/// [`percent_encoding_is_complete`]'s to check.
 fn is_pchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=:@".contains(&byte)
 }
 
-/// Whether every "%" in `component` begins a `pct-encoded`, which RFC 3986
-/// §2.1 writes as `"%" HEXDIG HEXDIG`.
+/// Whether every "%" in `component` begins a `pct-encoded`, which RFC 3986 §2.1 writes as
+/// `"%" HEXDIG HEXDIG`.
 fn percent_encoding_is_complete(component: &[u8]) -> bool {
     component.split(|byte| *byte == b'%').skip(1).all(|after| {
         after
@@ -345,20 +335,18 @@ fn percent_encoding_is_complete(component: &[u8]) -> bool {
 
 /// Adds one regular field, applying RFC 9114 §4.2's rules on the way.
 ///
-/// Takes the decoded name and value by value. A literal that `qpack::decode`
-/// allocated becomes the stored name or value without a copy of its own; one
-/// with spare capacity, such as a Huffman decoder's output, is shrunk, which
-/// can reallocate. A static-table entry, a few bytes, is copied.
+/// Takes the decoded name and value by value. A literal that `qpack::decode` allocated becomes the
+/// stored name or value without a copy of its own; one with spare capacity, such as a Huffman
+/// decoder's output, is shrunk, which can reallocate. A static-table entry, a few bytes, is copied.
 ///
 /// # Field value whitespace
 ///
 /// RFC 9110 §5.5, quoted in the body, applies when a version of HTTP allows leading or trailing
-/// whitespace in a message. HTTP/3 is one of the versions that allows it: SP and HTAB are
-/// ordinary field-value octets on the wire (`FieldValue::parse` accepts them). It is excluded
-/// *here* so that every later reading evaluates the value the RFC says was sent. That covers the
-/// agreement between `:authority` and Host, and `crate::auth`, which would otherwise see " Basic
-/// ..." as a credential with no scheme and answer a well-formed request with a 407 that costs the
-/// peer an attempt.
+/// whitespace in a message. HTTP/3 is one of the versions that allows it: SP and HTAB are ordinary
+/// field-value octets on the wire (`FieldValue::parse` accepts them). It is excluded *here* so that
+/// every later reading evaluates the value the RFC says was sent. That covers the agreement between
+/// `:authority` and Host, and `crate::auth`, which would otherwise see " Basic ..." as a credential
+/// with no scheme and answer a well-formed request with a 407 that costs the peer an attempt.
 ///
 /// Only SP and HTAB are stripped, and only from the ends. Trimming the wider ASCII whitespace set
 /// would strip a leading CR or LF as well, and those are the octets RFC 9114 §10.3 refuses.
@@ -392,12 +380,11 @@ fn add_field(
     //# connection-specific fields; any message containing connection-specific
     //# fields MUST be treated as malformed.
     //
-    // Only the Connection field itself is refused here, with the stream reset
-    // a malformed request gets. RFC 9110 §7.6.1's wider list is judged in
-    // `crate::tunnel::connection_specific_field`, which says which fields it
-    // covers and why TE is not among them; the answer there can be a 400
-    // (RFC 9114 §4.1.2 allows a response before the stream is closed), which
-    // tells the client rather more than a bare reset would.
+    // Only the Connection field itself is refused here, with the stream reset a malformed request
+    // gets. RFC 9110 §7.6.1's wider list is judged in `crate::tunnel::connection_specific_field`,
+    // which says which fields it covers and why TE is not among them; the answer there can be a 400
+    // (RFC 9114 §4.1.2 allows a response before the stream is closed), which tells the client
+    // rather more than a bare reset would.
     if &*name == "connection" {
         return Err(malformed(
             "the Connection field, which HTTP/3 has no use for",
@@ -415,13 +402,11 @@ fn add_field(
     //= https://www.rfc-editor.org/rfc/rfc9110#section-7.2
     //# Host = uri-host [ ":" port ] ; Section 4
     //
-    // One host and one optional port: the grammar leaves no room for a list,
-    // and RFC 9110 §7.2 states no rule for a repeated Host field. So this rule
-    // is this server's own, and it is the strict reading. RFC 9114 §4.3.1
-    // requires :authority and Host to "contain the same value", and the
-    // agreement check in `build_request` reads only the first Host. A second
-    // Host that disagrees would then go unchecked, which is a request-smuggling
-    // pattern.
+    // One host and one optional port: the grammar leaves no room for a list, and RFC 9110 §7.2
+    // states no rule for a repeated Host field. So this rule is this server's own, and it is the
+    // strict reading. RFC 9114 §4.3.1 requires :authority and Host to "contain the same value", and
+    // the agreement check in `build_request` reads only the first Host. A second Host that
+    // disagrees would then go unchecked, which is a request-smuggling pattern.
     if &*name == "host" && fields.contains("host") {
         return Err(malformed("more than one Host field"));
     }
@@ -430,11 +415,10 @@ fn add_field(
     Ok(())
 }
 
-/// Drops the leading and trailing SP and HTAB RFC 9110 §5.5 excludes from a
-/// field value.
+/// Drops the leading and trailing SP and HTAB RFC 9110 §5.5 excludes from a field value.
 ///
-/// A value that is nothing but whitespace becomes the empty string, which is a
-/// field value like any other.
+/// A value that is nothing but whitespace becomes the empty string, which is a field value like any
+/// other.
 fn trim_optional_whitespace(mut value: &[u8]) -> &[u8] {
     // Not `trim_ascii`, which would also strip CR, LF and FF (see `add_field`).
     while let [b' ' | b'\t', rest @ ..] = value {
@@ -449,9 +433,9 @@ fn trim_optional_whitespace(mut value: &[u8]) -> &[u8] {
 
 /// [`trim_optional_whitespace`] on an owned buffer, in place.
 ///
-/// The tail is cut with `truncate`, which moves nothing. The remaining bytes
-/// are moved to the front only when a leading SP or HTAB is present, so a value
-/// without padding is left exactly as it arrived.
+/// The tail is cut with `truncate`, which moves nothing. The remaining bytes are moved to the front
+/// only when a leading SP or HTAB is present, so a value without padding is left exactly as it
+/// arrived.
 fn trim_optional_whitespace_in_place(value: &mut Vec<u8>) {
     let kept = trim_optional_whitespace(value).len();
     let leading = value
@@ -459,8 +443,8 @@ fn trim_optional_whitespace_in_place(value: &mut Vec<u8>) {
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count();
 
-    // For a value that is all whitespace, `leading` is its whole length and
-    // `kept` is 0, so the truncate keeps everything and the drain empties it.
+    // For a value that is all whitespace, `leading` is its whole length and `kept` is 0, so the
+    // truncate keeps everything and the drain empties it.
     value.truncate(leading + kept);
     if leading > 0 {
         value.drain(..leading);
@@ -469,27 +453,25 @@ fn trim_optional_whitespace_in_place(value: &mut Vec<u8>) {
 
 /// The name of one decoded field line, if [`message::field_name`] accepts it.
 ///
-/// An owned name becomes the stored name, shrunk to its length, which can
-/// reallocate. A static-table name is copied, which is a few bytes.
+/// An owned name becomes the stored name, shrunk to its length, which can reallocate. A
+/// static-table name is copied, which is a few bytes.
 pub(super) fn owned_field_name(name: Cow<'static, [u8]>) -> Option<Box<str>> {
     match name {
         Cow::Borrowed(name) => message::field_name(name).map(Box::from),
         Cow::Owned(name) => {
             message::field_name(&name)?;
-            // A token is ASCII, so this cannot fail once `field_name` has
-            // accepted the bytes. The error arm is still a refusal rather than
-            // a panic.
+            // A token is ASCII, so this cannot fail once `field_name` has accepted the bytes. The
+            // error arm is still a refusal rather than a panic.
             String::from_utf8(name).ok().map(String::into_boxed_str)
         }
     }
 }
 
-/// The value of one decoded field line with RFC 9110 §5.5's whitespace
-/// excluded, if [`FieldValue::parse`] accepts what is left.
+/// The value of one decoded field line with RFC 9110 §5.5's whitespace excluded, if
+/// [`FieldValue::parse`] accepts what is left.
 ///
 /// An owned value is trimmed in place and becomes the stored value, shrunk as
-/// [`FieldValue::from_vec`] says. A static-table value is copied, which is a
-/// few bytes.
+/// [`FieldValue::from_vec`] says. A static-table value is copied, which is a few bytes.
 pub(super) fn owned_field_value(value: Cow<'static, [u8]>) -> Option<FieldValue> {
     match value {
         Cow::Borrowed(value) => FieldValue::parse(trim_optional_whitespace(value)),

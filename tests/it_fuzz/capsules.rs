@@ -12,30 +12,27 @@ use super::*;
 //   `an_oversized_quarter_stream_id_is_a_connection_error`,
 //   `a_non_minimally_encoded_datagram_decodes_to_the_same_values` and
 //   `decoding_arbitrary_bytes_never_panics` for `datagram`;
-// * `capsule_decoding_does_not_depend_on_chunking` (against a single push, a
-//   byte at a time, and random cuts), `a_truncated_capsule_sequence_waits_for
-//   _the_rest`, `arbitrary_capsule_bytes_decode_the_same_however_they_are
-//   _chunked`, `an_oversized_datagram_capsule_is_refused_from_its_header` and
+// * `capsule_decoding_does_not_depend_on_chunking` (against a single push, a byte at a time, and
+//   random cuts), `a_truncated_capsule_sequence_waits_for _the_rest`,
+//   `arbitrary_capsule_bytes_decode_the_same_however_they_are _chunked`,
+//   `an_oversized_datagram_capsule_is_refused_from_its_header` and
 //   `a_datagram_capsule_within_the_maximum_is_accepted` for `capsule`.
 //
-// The two below are what those leave: which of the two truncation errors a
-// given cut produces, and what an *unknown* capsule type does with a declared
-// length -- the cap `it_props` exercises is the DATAGRAM one, and an unknown
-// type has none.
+// The two below are what those leave: which of the two truncation errors a given cut produces, and
+// what an *unknown* capsule type does with a declared length -- the cap `it_props` exercises is the
+// DATAGRAM one, and an unknown type has none.
 
 proptest! {
     #![proptest_config(config(512))]
 
-    /// Every proper prefix of an encoded datagram is the truncation error that
-    /// belongs to where the cut fell, and the second of them is never a
-    /// connection error.
+    /// Every proper prefix of an encoded datagram is the truncation error that belongs to where the
+    /// cut fell, and the second of them is never a connection error.
     ///
-    /// `it_props` checks that the classification rule holds for whatever error
-    /// comes out; this checks *which* error comes out, which is the part that
-    /// decides whether a two-byte datagram can end every tunnel on a connection.
-    /// A cut inside the Quarter Stream ID is `MissingQuarterStreamId` -- RFC 9297
-    /// §2.1 makes that a connection error, and it is the only one -- and a cut
-    /// after it is `MissingContextId`, which must stay droppable.
+    /// `it_props` checks that the classification rule holds for whatever error comes out; this
+    /// checks *which* error comes out, which is the part that decides whether a two-byte datagram
+    /// can end every tunnel on a connection. A cut inside the Quarter Stream ID is
+    /// `MissingQuarterStreamId` -- RFC 9297 §2.1 makes that a connection error, and it is the only
+    /// one -- and a cut after it is `MissingContextId`, which must stay droppable.
     #[test]
     fn where_a_datagram_is_cut_decides_which_truncation_error_it_is(
         quarter_stream_id in 0u64..=(1 << 60) - 1,
@@ -63,8 +60,8 @@ proptest! {
         }
     }
 
-    /// An unknown capsule type may declare any length at all: it is discarded as
-    /// it arrives, so there is nothing to bound and nothing to refuse.
+    /// An unknown capsule type may declare any length at all: it is discarded as it arrives, so
+    /// there is nothing to bound and nothing to refuse.
     ///
     /// The complement of `it_props`'s
     /// `an_oversized_datagram_capsule_is_refused_from_its_header`: that cap is
@@ -100,16 +97,15 @@ proptest! {
         );
         prop_assert!(!decoder.at_capsule_boundary(), "it is mid-capsule");
 
-        // The bytes below are a proper prefix of the declared value, however
-        // large the declaration is, so the decoder must discard them rather
-        // than hold them waiting for the rest.
+        // The bytes below are a proper prefix of the declared value, however large the declaration
+        // is, so the decoder must discard them rather than hold them waiting for the rest.
         prop_assert!(
             (arriving.len() as u64) < length,
             "the arriving bytes must stay below the declared length"
         );
 
-        // However much of the value arrives, it is consumed and not held: the
-        // decoder still wants more, and still is not at a boundary.
+        // However much of the value arrives, it is consumed and not held: the decoder still wants
+        // more, and still is not at a boundary.
         decoder.push(Bytes::from(arriving));
         prop_assert_eq!(decoder.next_capsule(), Ok(None));
         prop_assert_eq!(

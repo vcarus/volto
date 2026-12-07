@@ -1,5 +1,5 @@
-//! Single functions of the script run on their own: the `RUST_LOG` reader the
-//! two scripts share and the automatic-downgrade rule.
+//! Single functions of the script run on their own: the `RUST_LOG` reader the two scripts share and
+//! the automatic-downgrade rule.
 
 use super::*;
 
@@ -10,8 +10,8 @@ const RUST_LOG_READER_OPEN: &str =
 const RUST_LOG_READER_CLOSE: &str =
     "# <<< mirrored RUST_LOG reader (deploy.sh <-> install-selfsigned.sh) <<<\n";
 
-/// The text between the RUST_LOG reader's markers in `script`, which must open
-/// and close the block once each.
+/// The text between the RUST_LOG reader's markers in `script`, which must open and close the block
+/// once each.
 fn rust_log_reader(script: &str) -> String {
     let text = fs::read_to_string(repo_root().join(script)).expect("the script must be readable");
     for marker in [RUST_LOG_READER_OPEN, RUST_LOG_READER_CLOSE] {
@@ -31,13 +31,12 @@ fn rust_log_reader(script: &str) -> String {
     text[start..end].to_owned()
 }
 
-/// `read_unit_rust_log` and `check_config_as_the_unit` are the same in both
-/// scripts, comments included.
+/// `read_unit_rust_log` and `check_config_as_the_unit` are the same in both scripts, comments
+/// included.
 ///
-/// `deploy.sh` runs piped from curl with no file of its own, so it cannot
-/// source a shared file, and each script's behaviour tests exercise only its own
-/// copy. A change to systemd's quoting rules made in one copy fails here until
-/// the other matches.
+/// `deploy.sh` runs piped from curl with no file of its own, so it cannot source a shared file, and
+/// each script's behaviour tests exercise only its own copy. A change to systemd's quoting rules
+/// made in one copy fails here until the other matches.
 #[test]
 fn both_scripts_carry_the_same_rust_log_reader() {
     let deploy = rust_log_reader("script/deploy.sh");
@@ -54,8 +53,8 @@ fn both_scripts_carry_the_same_rust_log_reader() {
     );
 }
 
-/// Runs the script's `refuse_automatic_downgrade` with its own
-/// `is_older_version`, for a run that did or did not look the release up.
+/// Runs the script's `refuse_automatic_downgrade` with its own `is_older_version`, for a run that
+/// did or did not look the release up.
 fn automatic_downgrade(resolved: bool, release: &str, installed: &str) -> Output {
     let is_older_version = shell_function_body("script/deploy.sh", "is_older_version");
     let prelude = format!(
@@ -70,10 +69,9 @@ fn automatic_downgrade(resolved: bool, release: &str, installed: &str) -> Output
     )
 }
 
-/// The timer installs the release marked latest, and that mark can be moved to
-/// an older release, which still carries a valid signature. A run that was not
-/// told which release to install therefore never goes back; one that was told,
-/// with `--tag`, does.
+/// The timer installs the release marked latest, and that mark can be moved to an older release,
+/// which still carries a valid signature. A run that was not told which release to install
+/// therefore never goes back; one that was told, with `--tag`, does.
 #[test]
 fn a_run_that_looked_up_the_latest_release_never_goes_back() {
     let output = automatic_downgrade(true, "1.4.0", "1.4.1");

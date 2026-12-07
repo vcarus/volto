@@ -1,33 +1,28 @@
 //! Two modes on the request validator, chosen by the first byte.
 //!
-//! [`build_request`] is where RFC 9114 §4.1.2's "malformed" verdict is reached,
-//! and every pseudo-header syntax rule in `h3::message` is reached through it.
-//! It sits one step past [`qpack::decode`], which the `qpack` target already
-//! covers on its own; what is new here is the pass that turns a decoded section
-//! into a [`Request`].
+//! [`build_request`] is where RFC 9114 §4.1.2's "malformed" verdict is reached, and every
+//! pseudo-header syntax rule in `h3::message` is reached through it. It sits one step past
+//! [`qpack::decode`], which the `qpack` target already covers on its own; what is new here is the
+//! pass that turns a decoded section into a [`Request`].
 //!
-//! Even inputs: the whole path a peer's bytes take: a field block through
-//! [`qpack::decode`], then [`build_request`]. This is the reachability check:
-//! only a section some encoding could have produced gets validated.
+//! Even inputs: the whole path a peer's bytes take: a field block through [`qpack::decode`], then
+//! [`build_request`]. This is the reachability check: only a section some encoding could have
+//! produced gets validated.
 //!
-//! Odd inputs: a section cut straight out of the input, so the fuzzer varies
-//! *pseudo-header combinations* rather than QPACK encodings. Names and values
-//! are drawn from dictionaries as well as from raw bytes, because the rules
-//! worth reaching are combinations of plausible fields, which random bytes
-//! practically never spell. Examples are a CONNECT carrying `:scheme`, an
-//! `:authority` disagreeing with Host, and `:protocol` on a request that is
-//! not CONNECT.
+//! Odd inputs: a section cut straight out of the input, so the fuzzer varies *pseudo-header
+//! combinations* rather than QPACK encodings. Names and values are drawn from dictionaries as well
+//! as from raw bytes, because the rules worth reaching are combinations of plausible fields, which
+//! random bytes practically never spell. Examples are a CONNECT carrying `:scheme`, an `:authority`
+//! disagreeing with Host, and `:protocol` on a request that is not CONNECT.
 //!
-//! Both modes check the same invariants on a request that was accepted. They
-//! are what the rest of the crate is entitled to assume of a [`Request`]:
-//! `tunnel::tcp` splits `authority` without re-checking it is not empty, and
-//! `tunnel::udp` reads `path` as a URI path.
+//! Both modes check the same invariants on a request that was accepted. They are what the rest of
+//! the crate is entitled to assume of a [`Request`]: `tunnel::tcp` splits `authority` without
+//! re-checking it is not empty, and `tunnel::udp` reads `path` as a URI path.
 //!
-//! Two of the judgements that read an accepted request are then called for
-//! their own sake. Neither may panic on anything `build_request` let through,
-//! which is the only promise a caller of either makes: both answer with a
-//! reason string rather than by failing, and both are reached on the request
-//! path before any tunnel exists.
+//! Two of the judgements that read an accepted request are then called for their own sake. Neither
+//! may panic on anything `build_request` let through, which is the only promise a caller of either
+//! makes: both answer with a reason string rather than by failing, and both are reached on the
+//! request path before any tunnel exists.
 
 #![no_main]
 
@@ -39,9 +34,8 @@ use volto::h3::message::{FieldValue, Method, Request, field_name, token};
 use volto::h3::qpack::{self, Field};
 use volto::h3::request::build_request;
 
-/// Names worth spelling exactly: the five pseudo-headers of RFC 9114 §4.3, the
-/// Host field §4.3.1 lets stand in for `:authority`, and the fields the tunnels
-/// refuse a request for.
+/// Names worth spelling exactly: the five pseudo-headers of RFC 9114 §4.3, the Host field §4.3.1
+/// lets stand in for `:authority`, and the fields the tunnels refuse a request for.
 const NAMES: [&[u8]; 12] = [
     b":method",
     b":scheme",
@@ -97,8 +91,8 @@ fuzz_target!(|data: &[u8]| {
 
 /// Cuts a field section out of arbitrary bytes.
 ///
-/// Each field is a selector byte, then a name and a value that are either an
-/// index into the dictionaries above or a length-prefixed run of raw bytes.
+/// Each field is a selector byte, then a name and a value that are either an index into the
+/// dictionaries above or a length-prefixed run of raw bytes.
 fn cut_section(mut input: &[u8]) -> Vec<Field> {
     let mut section = Vec::new();
 
@@ -125,9 +119,9 @@ fn cut_section(mut input: &[u8]) -> Vec<Field> {
 
 /// One name or value: a dictionary entry, or a length-prefixed run of bytes.
 ///
-/// `choice` below the dictionary's length picks an entry and costs no input
-/// bytes; anything else takes a length byte and that many bytes of input, so a
-/// value the dictionary does not hold is still reachable.
+/// `choice` below the dictionary's length picks an entry and costs no input bytes; anything else
+/// takes a length byte and that many bytes of input, so a value the dictionary does not hold is
+/// still reachable.
 fn cut_token<'a>(
     input: &'a [u8],
     choice: u8,
@@ -145,15 +139,15 @@ fn cut_token<'a>(
 
 /// What every accepted request promises, whichever shape it has.
 fn check(request: &Request) {
-    // The two judgements a request passes on its way to a tunnel, called here
-    // because neither may panic on anything `build_request` accepted. Both are
-    // `#[doc(hidden)] pub` seams over the functions the request path itself
-    // calls (D83), so a finding is a finding in what the server runs.
+    // The two judgements a request passes on its way to a tunnel, called here because neither may
+    // panic on anything `build_request` accepted. Both are `#[doc(hidden)] pub` seams over the
+    // functions the request path itself calls (D83), so a finding is a finding in what the server
+    // runs.
     let _ = volto::tunnel::connection_specific_field(request);
     let _ = volto::tunnel::udp::validate(request);
 
-    // A method survives a round trip through its own parser: the token is kept
-    // as it arrived, which is what a 501 has to name.
+    // A method survives a round trip through its own parser: the token is kept as it arrived, which
+    // is what a 501 has to name.
     assert_eq!(
         Method::parse(request.method.as_str().as_bytes()).as_ref(),
         Some(&request.method),
@@ -187,9 +181,9 @@ fn check(request: &Request) {
             assert_eq!(value.as_bytes(), b"trailers", "a TE field said something");
         }
 
-        // RFC 9110 §5.5's optional whitespace was excluded before anything
-        // evaluated the value. That is what makes the agreement check below
-        // and `auth` read the value the peer actually sent.
+        // RFC 9110 §5.5's optional whitespace was excluded before anything evaluated the value.
+        // That is what makes the agreement check below and `auth` read the value the peer actually
+        // sent.
         let bytes = value.as_bytes();
         assert!(
             !matches!(bytes.first(), Some(b' ' | b'\t')),
@@ -203,9 +197,8 @@ fn check(request: &Request) {
         hosts += usize::from(name == "host");
     }
 
-    // A second Host field could say anything at all, since the agreement check
-    // reads whichever came first: the request-smuggling shape this proxy least
-    // wants to be the first hop of.
+    // A second Host field could say anything at all, since the agreement check reads whichever came
+    // first: the request-smuggling shape this proxy least wants to be the first hop of.
     assert!(hosts <= 1, "{hosts} Host fields survived");
 
     let classic_connect = request.method == Method::Connect && request.protocol.is_none();
@@ -228,8 +221,8 @@ fn check(request: &Request) {
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
         //# If both fields are present, they MUST contain the same value.
         //
-        // The authority is what gets dialled, so a Host field that outlived a
-        // disagreement is a target the client did not name.
+        // The authority is what gets dialled, so a Host field that outlived a disagreement is a
+        // target the client did not name.
         if let Some(host) = request.fields.get("host") {
             assert_eq!(
                 Some(host.as_bytes()),
@@ -252,11 +245,10 @@ fn check(request: &Request) {
         //# contains a value from the "Hypertext Transfer Protocol (HTTP)
         //# Upgrade Token Registry"
         //
-        // An upgrade token is a `protocol-name` (RFC 9110 §16.7) and
-        // `protocol-name = token` (§7.8), so an accepted `:protocol` carries no
-        // octet outside `tchar`, CR, LF and NUL among them. That is what makes
-        // it safe for the two log lines that record it and for whatever reads
-        // `Request.protocol` next.
+        // An upgrade token is a `protocol-name` (RFC 9110 §16.7) and `protocol-name = token`
+        // (§7.8), so an accepted `:protocol` carries no octet outside `tchar`, CR, LF and NUL among
+        // them. That is what makes it safe for the two log lines that record it and for whatever
+        // reads `Request.protocol` next.
         assert!(
             token(protocol.as_bytes()).is_some(),
             "a :protocol is a token: {protocol:?}"
@@ -264,8 +256,7 @@ fn check(request: &Request) {
     }
 
     if let Some(authority) = request.authority.as_deref() {
-        // `tunnel::tcp` and `ConnectionResolver::lookup` are handed this without
-        // re-checking.
+        // `tunnel::tcp` and `ConnectionResolver::lookup` are handed this without re-checking.
         assert!(!authority.is_empty(), "an authority is never empty");
         assert!(authority.is_ascii(), "an authority is ASCII: {authority:?}");
     }

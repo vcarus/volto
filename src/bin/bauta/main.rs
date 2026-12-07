@@ -1,7 +1,7 @@
 //! `bauta`, the client of a `volto` server: the command line and the assembly.
 
-// As in `bin/volto/main.rs`: the binary is assembly over the library, and
-// nothing here could need `unsafe`.
+// As in `bin/volto/main.rs`: the binary is assembly over the library, and nothing here could need
+// `unsafe`.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -59,13 +59,12 @@ fn main() -> Result<()> {
 
 /// Runs `write` on a locked stdout and drops the error it returns.
 ///
-/// The reader of `--check-config`'s answer can go before the answer is
-/// written, as `bauta --check-config -c FILE | true` does. A Rust binary
-/// ignores `SIGPIPE`, so the write fails with a broken pipe, and `println!`
-/// panics on that: status 101 and a panic message where the check promises its
-/// own status. Here the first failed write ends the text, and the command
-/// keeps the status it has without the output, since nobody reads the rest.
-/// `volto` writes its reports the same way (`bin/volto/diagnostics.rs`).
+/// The reader of `--check-config`'s answer can go before the answer is written, as
+/// `bauta --check-config -c FILE | true` does. A Rust binary ignores `SIGPIPE`, so the write fails
+/// with a broken pipe, and `println!` panics on that: status 101 and a panic message where the
+/// check promises its own status. Here the first failed write ends the text, and the command keeps
+/// the status it has without the output, since nobody reads the rest. `volto` writes its reports
+/// the same way (`bin/volto/diagnostics.rs`).
 fn to_stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
     let _ = write(&mut io::stdout().lock());
 }
@@ -77,8 +76,7 @@ fn to_stderr(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
 
 /// Everything that needs a runtime.
 async fn run(config: Config) -> Result<()> {
-    // First, so that a signal from here on is waiting in a stream rather than
-    // ending the process.
+    // First, so that a signal from here on is waiting in a stream rather than ending the process.
     let terminate = signal(SignalKind::terminate()).context("failed to watch for SIGTERM")?;
     let interrupt = signal(SignalKind::interrupt()).context("failed to watch for SIGINT")?;
 

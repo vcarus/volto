@@ -1,5 +1,5 @@
-//! The destination policy applied to a target, and the answer a request gets
-//! when none of the target's addresses may be dialled.
+//! The destination policy applied to a target, and the answer a request gets when none of the
+//! target's addresses may be dialled.
 
 use std::time::Duration;
 
@@ -15,68 +15,60 @@ use super::{Context, ProxyError, ResolveFailure, accept_then_close, refuse_becau
 /// A target [`admit_target`] let through.
 #[derive(Debug)]
 pub(crate) struct Admitted {
-    /// The addresses the tunnel may dial first, in the order to try them:
-    /// those of the preferred family that passed the destination policy, or,
-    /// when none did, those of the other family that passed it. Never empty.
+    /// The addresses the tunnel may dial first, in the order to try them: those of the preferred
+    /// family that passed the destination policy, or, when none did, those of the other family that
+    /// passed it. Never empty.
     pub(crate) addresses: Vec<std::net::SocketAddr>,
-    /// The other family's lookup, when its answer has not been read yet. A
-    /// tunnel waits for it beside an attempt when it is already running or
-    /// once every address above has been started, and alone only once every
-    /// address above has failed ([`first_reachable_then`]). Its addresses
-    /// still have to pass the destination policy
-    /// ([`later_addresses`]). `None` for `system`, for an IP literal, and
-    /// when `addresses` already are the other family's.
+    /// The other family's lookup, when its answer has not been read yet. A tunnel waits for it
+    /// beside an attempt when it is already running or once every address above has been started,
+    /// and alone only once every address above has failed ([`first_reachable_then`]). Its addresses
+    /// still have to pass the destination policy ([`later_addresses`]). `None` for `system`, for an
+    /// IP literal, and when `addresses` already are the other family's.
     ///
     /// [`first_reachable_then`]: super::first_reachable_then
     /// [`later_addresses`]: super::later_addresses
     pub(crate) later: Option<crate::net::OtherFamily>,
     /// When the resolution budget runs out, or `None` when there is none.
     pub(crate) deadline: Option<tokio::time::Instant>,
-    /// How long the tunnel waited on lookups so far: the wait for a lookup
-    /// slot plus the lookup ([`crate::net::ConnectionResolver::lookup`]), and
-    /// the other family's lookup when the policy left none of the first
-    /// family. An IP literal asks no resolver and reads zero. Each tunnel adds
-    /// any later wait for the other family and prints the sum as
-    /// `resolve_ms` on its established line.
+    /// How long the tunnel waited on lookups so far: the wait for a lookup slot plus the lookup
+    /// ([`crate::net::ConnectionResolver::lookup`]), and the other family's lookup when the policy
+    /// left none of the first family. An IP literal asks no resolver and reads zero. Each tunnel
+    /// adds any later wait for the other family and prints the sum as `resolve_ms` on its
+    /// established line.
     pub(crate) resolve: Duration,
 }
 
 /// Whether a resolved address is one of this proxy's own.
 ///
-/// RFC 9298 §7, on the software that trusts a request for having come from the
-/// host it runs on: "This could lead to unauthorized access by UDP proxying
-/// clients unless the UDP proxy disallows UDP proxying requests to vulnerable
-/// targets, such as the UDP proxy's own addresses and localhost, link-local,
-/// multicast, and broadcast addresses. UDP proxies can use the
-/// destination_ip_prohibited Proxy Error Type from Section 2.3.5 of
-/// [PROXY-STATUS] when rejecting such requests." Four of those five classes are
-/// [`Policy`]'s two buckets. This is the fifth, and it is the one no address
-/// range describes: which addresses are the proxy's own is a fact about the host
-/// rather than about the address, so it is asked of the kernel
+/// RFC 9298 §7, on the software that trusts a request for having come from the host it runs on:
+/// "This could lead to unauthorized access by UDP proxying clients unless the UDP proxy disallows
+/// UDP proxying requests to vulnerable targets, such as the UDP proxy's own addresses and
+/// localhost, link-local, multicast, and broadcast addresses. UDP proxies can use the
+/// destination_ip_prohibited Proxy Error Type from Section 2.3.5 of [PROXY-STATUS] when rejecting
+/// such requests." Four of those five classes are [`Policy`]'s two buckets. This is the fifth, and
+/// it is the one no address range describes: which addresses are the proxy's own is a fact about
+/// the host rather than about the address, so it is asked of the kernel
 /// ([`crate::net::holds_address`]) rather than matched against a list.
 ///
-/// The class is not lifted by `allow_private_networks`, because the reason is a
-/// different one. That switch is the operator saying which *address space* this
-/// proxy may reach; this rule is about the proxy itself, and a target that is
-/// this host is the escalation the section describes whatever the address space
-/// says.
+/// The class is not lifted by `allow_private_networks`, because the reason is a different one. That
+/// switch is the operator saying which *address space* this proxy may reach; this rule is about the
+/// proxy itself, and a target that is this host is the escalation the section describes whatever
+/// the address space says.
 ///
-/// **Loopback is deliberately not here.** The sentence above names "localhost"
-/// as a class beside "the proxy's own addresses", and this crate implements that
-/// class in the private bucket, where `allow_private_networks` decides it: off
-/// by default, and reachable only where an operator has said in the
-/// configuration file that local address space is a legitimate destination.
-/// Folding loopback in here would overrule that decision, and it would do it for
-/// every service on the host rather than for this proxy.
+/// **Loopback is deliberately not here.** The sentence above names "localhost" as a class beside
+/// "the proxy's own addresses", and this crate implements that class in the private bucket, where
+/// `allow_private_networks` decides it: off by default, and reachable only where an operator has
+/// said in the configuration file that local address space is a legitimate destination. Folding
+/// loopback in here would overrule that decision, and it would do it for every service on the host
+/// rather than for this proxy.
 ///
-/// The question is asked of every form in which the host could hold the
-/// target ([`own_address_probes`]), and the `SocketAddr` keeps the scope ID
-/// that selects the interface for a link-local address.
+/// The question is asked of every form in which the host could hold the target
+/// ([`own_address_probes`]), and the `SocketAddr` keeps the scope ID that selects the interface for
+/// a link-local address.
 ///
-/// The cost is one `bind(2)` per form per allowed address per tunnel opened,
-/// and an address has at most two forms. That is per request and never per
-/// packet, and it is paid only by addresses the policy has already let
-/// through.
+/// The cost is one `bind(2)` per form per allowed address per tunnel opened, and an address has at
+/// most two forms. That is per request and never per packet, and it is paid only by addresses the
+/// policy has already let through.
 ///
 /// [`Policy`]: crate::policy::Policy
 fn is_the_proxys_own(address: std::net::SocketAddr) -> bool {
@@ -85,32 +77,30 @@ fn is_the_proxys_own(address: std::net::SocketAddr) -> bool {
         .any(crate::net::holds_address)
 }
 
-/// The addresses [`is_the_proxys_own`] binds to ask whether `address` is this
-/// host's, each at port 0.
+/// The addresses [`is_the_proxys_own`] binds to ask whether `address` is this host's, each at
+/// port 0.
 ///
 /// A target can name this host in two forms, and both are probed:
 ///
-/// * The address as written, in its [`policy::canonical`] form. A host that
-///   runs a transition mechanism holds that IPv6 address on an interface: a
-///   Teredo client on its tunnel interface, or a 6to4 host behind a 1:1 NAT,
-///   which holds `2002:<public>::1` while no interface carries the public IPv4
-///   address.
-/// * The IPv4 address it carries. For NAT64, 6to4 and Teredo that is
-///   [`policy::routed_form`], the address a host routing the prefix reaches.
-///   For an IPv4-compatible `::a.b.c.d` it is the last 32 bits, which
-///   `routed_form` leaves alone. A stack that still honours that deprecated
-///   range reaches `a.b.c.d`, and on one that does not the target reaches
-///   nothing, so refusing it costs no destination.
+/// * The address as written, in its [`policy::canonical`] form. A host that runs a transition
+///   mechanism holds that IPv6 address on an interface: a Teredo client on its tunnel interface, or
+///   a 6to4 host behind a 1:1 NAT, which holds `2002:<public>::1` while no interface carries the
+///   public IPv4 address.
+/// * The IPv4 address it carries. For NAT64, 6to4 and Teredo that is [`policy::routed_form`], the
+///   address a host routing the prefix reaches. For an IPv4-compatible `::a.b.c.d` it is the last
+///   32 bits, which `routed_form` leaves alone. A stack that still honours that deprecated range
+///   reaches `a.b.c.d`, and on one that does not the target reaches nothing, so refusing it costs
+///   no destination.
 ///
-/// The IPv6 form keeps the scope ID, because a link-local address is selected
-/// by it. An IPv4 form has no scope.
+/// The IPv6 form keeps the scope ID, because a link-local address is selected by it. An IPv4 form
+/// has no scope.
 ///
-/// A loopback form is left out, because loopback is the private bucket's class
-/// (see [`is_the_proxys_own`]). An IPv4-mapped address has one form, the IPv4
-/// address it stands for, and the list holds no address twice.
+/// A loopback form is left out, because loopback is the private bucket's class (see
+/// [`is_the_proxys_own`]). An IPv4-mapped address has one form, the IPv4 address it stands for, and
+/// the list holds no address twice.
 ///
-/// Pure, so both forms and the scope are tested without a transition or
-/// link-local address on the test host.
+/// Pure, so both forms and the scope are tested without a transition or link-local address on the
+/// test host.
 fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
     use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
@@ -126,9 +116,8 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 
     let carried = match policy::routed_form(address.ip()) {
         IpAddr::V4(v4) => Some(v4),
-        // `compatible_ipv4` returns `::` and `::1` as 0.0.0.0 and 0.0.0.1,
-        // which are not what those two addresses mean, so neither carries an
-        // IPv4 form here.
+        // `compatible_ipv4` returns `::` and `::1` as 0.0.0.0 and 0.0.0.1, which are not what those
+        // two addresses mean, so neither carries an IPv4 form here.
         IpAddr::V6(v6) if !v6.is_unspecified() && !v6.is_loopback() => policy::compatible_ipv4(v6),
         IpAddr::V6(_) => None,
     };
@@ -148,40 +137,36 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
     probes
 }
 
-/// Turns a request's target into the addresses it may be dialled on, answering
-/// the request itself when there are none it may use.
+/// Turns a request's target into the addresses it may be dialled on, answering the request itself
+/// when there are none it may use.
 ///
-/// `Some` carries a non-empty, policy-filtered, family-ordered list, ready for
-/// the caller to dial, the other family's lookup when it is still to be read,
-/// and the time the resolution took ([`Admitted`]). `None`
-/// means the request has **already been answered** (with a 403, a 502, a 504,
-/// or the 200 that closes on the spot), and the caller has nothing left to do
-/// but return.
+/// `Some` carries a non-empty, policy-filtered, family-ordered list, ready for the caller to dial,
+/// the other family's lookup when it is still to be read, and the time the resolution took
+/// ([`Admitted`]). `None` means the request has **already been answered** (with a 403, a 502, a
+/// 504, or the 200 that closes on the spot), and the caller has nothing left to do but return.
 ///
 /// The order of the three steps is part of the design:
 ///
-/// * The port rule needs no address, so it is applied before the resolver is
-///   asked anything: a denied port cannot be used to make the proxy run lookups.
-/// * Resolution is explicit, rather than left to the connect call, so the
-///   addresses are visible to the policy below. [`resolve_within`] bounds it and
-///   asks for the families in the preferred order. A resolver failure is not the client's fault
-///   (decision D9), so it is a 502 with the RFC 9209 reason rather than a 400,
-///   and a resolver that never answered is a 504 `dns_timeout` instead.
-/// * A name resolving to a mix of public and private addresses keeps only the
-///   public ones, so DNS rebinding onto loopback gains nothing. What survives
-///   that filter is then asked [`is_the_proxys_own`]. When no address of the
-///   preferred family survives, the other family is read and filtered before
-///   anything is decided, so what follows is judged on both families together
-///   ([`judge`]).
+/// * The port rule needs no address, so it is applied before the resolver is asked anything: a
+///   denied port cannot be used to make the proxy run lookups.
+/// * Resolution is explicit, rather than left to the connect call, so the addresses are visible to
+///   the policy below. [`resolve_within`] bounds it and asks for the families in the preferred
+///   order. A resolver failure is not the client's fault (decision D9), so it is a 502 with the RFC
+///   9209 reason rather than a 400, and a resolver that never answered is a 504 `dns_timeout`
+///   instead.
+/// * A name resolving to a mix of public and private addresses keeps only the public ones, so DNS
+///   rebinding onto loopback gains nothing. What survives that filter is then asked
+///   [`is_the_proxys_own`]. When no address of the preferred family survives, the other family is
+///   read and filtered before anything is decided, so what follows is judged on both families
+///   together ([`judge`]).
 ///
-/// A target whose every address is the unspecified one is accepted and closed
-/// on the spot ([`accept_then_close`], decision D49); every other refusal keeps
-/// its 403 with the RFC 9209 reason.
+/// A target whose every address is the unspecified one is accepted and closed on the spot
+/// ([`accept_then_close`], decision D49); every other refusal keeps its 403 with the RFC 9209
+/// reason.
 ///
-/// `accepted_fields` supplies what an accepted response of the caller's tunnel
-/// type has to carry: nothing for a TCP tunnel, the RFC 9297 `Capsule-Protocol`
-/// field for CONNECT-UDP. Deferred, so only the one path that sends a 200 pays
-/// for building it.
+/// `accepted_fields` supplies what an accepted response of the caller's tunnel type has to carry:
+/// nothing for a TCP tunnel, the RFC 9297 `Capsule-Protocol` field for CONNECT-UDP. Deferred, so
+/// only the one path that sends a 200 pays for building it.
 pub(crate) async fn admit_target(
     host: &str,
     port: u16,
@@ -238,8 +223,8 @@ pub(crate) async fn admit_target(
             None
         }
         Judged::Prohibited(addresses) => {
-            // INFO on a doubling schedule rather than every time, for the
-            // reason [`Context::policy_refusals`] gives.
+            // INFO on a doubling schedule rather than every time, for the reason
+            // [`Context::policy_refusals`] gives.
             match ctx.policy_refusals.record() {
                 Some(refusals) => info!(
                     log_id = "ucmaf4w6",
@@ -267,9 +252,8 @@ pub(crate) async fn admit_target(
     }
 }
 
-/// The addresses of `addresses` the destination policy lets a tunnel dial,
-/// in the same order: the ones [`Policy`] allows that are not
-/// [`is_the_proxys_own`].
+/// The addresses of `addresses` the destination policy lets a tunnel dial, in the same order: the
+/// ones [`Policy`] allows that are not [`is_the_proxys_own`].
 ///
 /// [`Policy`]: crate::policy::Policy
 pub(crate) fn usable_addresses(
@@ -307,15 +291,13 @@ pub(super) enum Judged {
     Prohibited(Vec<std::net::SocketAddr>),
 }
 
-/// Resolves a target and applies `usable`, the destination policy, to what
-/// it resolved to.
+/// Resolves a target and applies `usable`, the destination policy, to what it resolved to.
 ///
-/// The preferred family is judged first. When none of its addresses passes,
-/// the other family is read before anything is decided, so the request is
-/// answered as it would be with both families in one list: the other family's
-/// usable addresses if it has any, and otherwise the blackhole or refusal
-/// judged on both families together. The other family's lookup failing here
-/// counts as no address, inside the resolution budget.
+/// The preferred family is judged first. When none of its addresses passes, the other family is
+/// read before anything is decided, so the request is answered as it would be with both families in
+/// one list: the other family's usable addresses if it has any, and otherwise the blackhole or
+/// refusal judged on both families together. The other family's lookup failing here counts as no
+/// address, inside the resolution budget.
 pub(super) async fn judge(
     host: &str,
     port: u16,
@@ -374,12 +356,10 @@ mod tests {
 
     /// The RFC 9298 §7 class, in both directions.
     ///
-    /// Loopback is the case worth pinning: it *is* an address this host holds,
-    /// the kernel binds it happily, and it must still answer `false` here
-    /// because "localhost" is the private bucket's class and
-    /// `allow_private_networks` is what decides it. `::ffff:127.0.0.1` is the
-    /// same address in an IPv6 hat and has to be canonicalised before the
-    /// question is asked at all.
+    /// Loopback is the case worth pinning: it *is* an address this host holds, the kernel binds it
+    /// happily, and it must still answer `false` here because "localhost" is the private bucket's
+    /// class and `allow_private_networks` is what decides it. `::ffff:127.0.0.1` is the same
+    /// address in an IPv6 hat and has to be canonicalised before the question is asked at all.
     #[test]
     fn only_a_non_loopback_address_of_this_host_is_the_proxys_own() {
         for literal in ["127.0.0.1:0", "[::1]:0", "[::ffff:127.0.0.1]:0"] {
@@ -409,11 +389,10 @@ mod tests {
 
     /// The scope ID of a link-local target reaches the bind.
     ///
-    /// Binding `fe80::1` without the scope that selects its interface fails
-    /// even on a host that holds it, so a probe that dropped the scope would
-    /// call an own link-local address someone else's. A test host cannot be
-    /// relied on to carry a link-local address, so the probe addresses are
-    /// asserted instead of the bind.
+    /// Binding `fe80::1` without the scope that selects its interface fails even on a host that
+    /// holds it, so a probe that dropped the scope would call an own link-local address someone
+    /// else's. A test host cannot be relied on to carry a link-local address, so the probe
+    /// addresses are asserted instead of the bind.
     #[test]
     fn a_link_local_target_is_probed_with_its_scope() {
         for (target, scope) in [("[fe80::1%7]:443", 7), ("[fe80::1]:443", 0)] {
@@ -434,18 +413,17 @@ mod tests {
 
     /// An IPv6 address that carries an IPv4 address is probed in both forms.
     ///
-    /// The routed form is what a host that routes the prefix reaches, so a
-    /// form of this host's own IPv4 address is the proxy's own. The address as
-    /// written is what an interface carries on a host that runs the transition
-    /// mechanism itself: a Teredo client holds its Teredo address on its tunnel
-    /// interface, and a 6to4 host behind a 1:1 NAT holds `2002:<public>::1`
-    /// while no interface carries the public IPv4 address. Each of those
-    /// targets reaches this host, so the check asks about both forms.
+    /// The routed form is what a host that routes the prefix reaches, so a form of this host's own
+    /// IPv4 address is the proxy's own. The address as written is what an interface carries on a
+    /// host that runs the transition mechanism itself: a Teredo client holds its Teredo address on
+    /// its tunnel interface, and a 6to4 host behind a 1:1 NAT holds `2002:<public>::1` while no
+    /// interface carries the public IPv4 address. Each of those targets reaches this host, so the
+    /// check asks about both forms.
     ///
-    /// Every vector embeds 192.0.2.45. The Teredo one follows the RFC 4380 §4
-    /// layout, with 192.0.2.1 (`c000:201`) as the server field and a client
-    /// field, `3fff:fdd2`, that is 192.0.2.45 with every bit inverted. The scope ID on the Teredo literal is there to show
-    /// that it is kept on the IPv6 probe, which is the form a scope belongs to.
+    /// Every vector embeds 192.0.2.45. The Teredo one follows the RFC 4380 §4 layout, with
+    /// 192.0.2.1 (`c000:201`) as the server field and a client field, `3fff:fdd2`, that is
+    /// 192.0.2.45 with every bit inverted. The scope ID on the Teredo literal is there to show that
+    /// it is kept on the IPv6 probe, which is the form a scope belongs to.
     #[test]
     fn a_transition_address_is_probed_as_written_and_as_routed() {
         let carried: std::net::SocketAddr = "192.0.2.45:0".parse().unwrap();
@@ -485,14 +463,12 @@ mod tests {
         assert!(probes.contains(&carried), "{probes:?}");
     }
 
-    /// Forms that carry no second address are probed once, and loopback is not
-    /// probed at all.
+    /// Forms that carry no second address are probed once, and loopback is not probed at all.
     ///
-    /// An IPv4-mapped address is the IPv4 address it stands for, so that is
-    /// its one probe. Loopback is the private bucket's class, so neither `::1`
-    /// nor a transition form of 127.0.0.1 is ever asked about as loopback. The
-    /// NAT64 form of 127.0.0.1 is still probed as written, because an interface
-    /// could carry that IPv6 address.
+    /// An IPv4-mapped address is the IPv4 address it stands for, so that is its one probe. Loopback
+    /// is the private bucket's class, so neither `::1` nor a transition form of 127.0.0.1 is ever
+    /// asked about as loopback. The NAT64 form of 127.0.0.1 is still probed as written, because an
+    /// interface could carry that IPv6 address.
     #[test]
     fn single_forms_and_loopback_are_probed_as_they_route() {
         let probes = own_address_probes("[::ffff:192.0.2.45]:22".parse().unwrap());
@@ -515,17 +491,15 @@ mod tests {
 
     /// The same rule against this host's real address, where one can be found.
     ///
-    /// The tests above pin the probe addresses on every host. This one checks
-    /// that [`is_the_proxys_own`] asks the kernel about each of them, using the
-    /// address the kernel picks as the source towards a documentation address.
-    /// The three transition forms of that address are on no interface, so only
-    /// their routed form can make the answer true.
+    /// The tests above pin the probe addresses on every host. This one checks that
+    /// [`is_the_proxys_own`] asks the kernel about each of them, using the address the kernel picks
+    /// as the source towards a documentation address. The three transition forms of that address
+    /// are on no interface, so only their routed form can make the answer true.
     ///
-    /// A host with no route to 192.0.2.1, or no non-loopback IPv4 source
-    /// address, has nothing to build the forms from. Such a host skips with a
-    /// line on stderr. When `CI` is set the skip is a failure instead, because
-    /// every CI runner has an IPv4 route and a skip there means the discovery
-    /// broke.
+    /// A host with no route to 192.0.2.1, or no non-loopback IPv4 source address, has nothing to
+    /// build the forms from. Such a host skips with a line on stderr. When `CI` is set the skip is
+    /// a failure instead, because every CI runner has an IPv4 route and a skip there means the
+    /// discovery broke.
     #[test]
     fn transition_forms_of_this_hosts_own_address_are_refused() {
         let skip = |why: &str| {
@@ -564,8 +538,7 @@ mod tests {
         six_to_four[..2].copy_from_slice(&[0x20, 0x02]);
         six_to_four[2..6].copy_from_slice(&octets);
 
-        // 2001::/32: the client's address is the last 32 bits, every bit
-        // inverted.
+        // 2001::/32: the client's address is the last 32 bits, every bit inverted.
         let mut teredo = [0u8; 16];
         teredo[..4].copy_from_slice(&[0x20, 0x01, 0x00, 0x00]);
         for (byte, own_byte) in teredo[12..].iter_mut().zip(octets) {
@@ -586,9 +559,8 @@ mod tests {
         }
     }
 
-    /// The destination policy sees both families before it refuses: an
-    /// address of the other family that passes is admitted, and the
-    /// blackhole check and the refusal are judged on both families
+    /// The destination policy sees both families before it refuses: an address of the other family
+    /// that passes is admitted, and the blackhole check and the refusal are judged on both families
     /// together, as on one list.
     #[tokio::test(start_paused = true)]
     async fn the_blackhole_and_the_refusal_are_judged_on_both_families() {
@@ -653,17 +625,16 @@ mod tests {
         }
     }
 
-    /// [`judge`] with the real destination policy refuses a never-allowed
-    /// address in every form a target can carry it, with private space open
-    /// and closed: a name that resolves only to multicast addresses, and the
-    /// multicast and broadcast addresses as literals, written plain and in the
-    /// IPv4-mapped, IPv4-compatible and IPv4-translated forms. Each is
-    /// [`Judged::Prohibited`] with the one address it named: refused with the
-    /// 403, never dialled, and not the blackhole of D49.
+    /// [`judge`] with the real destination policy refuses a never-allowed address in every form a
+    /// target can carry it, with private space open and closed: a name that resolves only to
+    /// multicast addresses, and the multicast and broadcast addresses as literals, written plain
+    /// and in the IPv4-mapped, IPv4-compatible and IPv4-translated forms. Each is
+    /// [`Judged::Prohibited`] with the one address it named: refused with the 403, never dialled,
+    /// and not the blackhole of D49.
     ///
-    /// The `usable` judgement is [`usable_addresses`] without the context it
-    /// logs with: [`crate::policy::Policy::allowed_addresses`] built from the
-    /// `[security]` table, then [`is_the_proxys_own`].
+    /// The `usable` judgement is [`usable_addresses`] without the context it logs with:
+    /// [`crate::policy::Policy::allowed_addresses`] built from the `[security]` table, then
+    /// [`is_the_proxys_own`].
     #[tokio::test(start_paused = true)]
     async fn never_allowed_addresses_are_prohibited_in_every_carried_form() {
         let literals = [

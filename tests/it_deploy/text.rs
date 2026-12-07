@@ -1,16 +1,15 @@
-//! Tests that read the script as text: every fetch runs `curl` by name, and every
-//! network call and the timer service are bounded in time.
+//! Tests that read the script as text: every fetch runs `curl` by name, and every network call and
+//! the timer service are bounded in time.
 
 use super::*;
 
 /// Whether the shell line `line` runs `curl` as a command.
 ///
-/// `curl` counts as a command word at the start of the line, after a `$(`, a
-/// `(`, a backtick, a pipe, `&&`, `||`, `;`, `{` or a glued backslash, after a
-/// word that precedes a command (`if`, `then`, `else`, `elif`, `do`, `while`,
-/// `until`, `!`, `exec`, `time`, `command`), and after a variable assignment.
-/// A `curl` in an argument list, such as the preflight's `for tool in curl tar
-/// ...`, is not a call.
+/// `curl` counts as a command word at the start of the line, after a `$(`, a `(`, a backtick, a
+/// pipe, `&&`, `||`, `;`, `{` or a glued backslash, after a word that precedes a command (`if`,
+/// `then`, `else`, `elif`, `do`, `while`, `until`, `!`, `exec`, `time`, `command`), and after a
+/// variable assignment. A `curl` in an argument list, such as the preflight's
+/// `for tool in curl tar ...`, is not a call.
 fn runs_curl(line: &str) -> bool {
     const SEPARATORS: [&str; 8] = ["$(", "(", "`", "|", "&", ";", "{", "\\"];
     const KEYWORDS: [&str; 11] = [
@@ -70,13 +69,11 @@ fn runs_curl_finds_curl_in_every_command_position() {
 /// Every fetch of the script is a `curl` called by name, so
 /// [`every_network_call_and_the_timer_service_are_bounded`] reads its bounds.
 ///
-/// That test reads the lines [`runs_curl`] finds. A fetch through a variable
-/// (`"$CURL"`), an array (`"${fetch[@]}"`) or `wget` carries no bound it can
-/// see. So no code line of the script names `wget`, and no command word is an
-/// expansion other than the volto binaries the script runs by their path. The
-/// end-to-end runs hold the bound on every call they make as well: the
-/// stand-in `curl` of [`Host`] refuses a call without `--connect-timeout` and
-/// `--max-time`.
+/// That test reads the lines [`runs_curl`] finds. A fetch through a variable (`"$CURL"`), an array
+/// (`"${fetch[@]}"`) or `wget` carries no bound it can see. So no code line of the script names
+/// `wget`, and no command word is an expansion other than the volto binaries the script runs by
+/// their path. The end-to-end runs hold the bound on every call they make as well: the stand-in
+/// `curl` of [`Host`] refuses a call without `--connect-timeout` and `--max-time`.
 #[test]
 fn every_fetch_runs_curl_by_name() {
     let text = fs::read_to_string(deploy_script()).expect("the deploy script must be readable");
@@ -95,9 +92,9 @@ fn every_fetch_runs_curl_by_name() {
         }
         let masked = mask_quoted_text(line);
         for word in command_words(&masked) {
-            // A parameter expansion as the command word: `$NAME`, `${...}`,
-            // `"$DIR/tool"`. Not `a=($1)`, an array assignment, or `$((`,
-            // arithmetic, which [`command_words`] also cuts at the `(`.
+            // A parameter expansion as the command word: `$NAME`, `${...}`, `"$DIR/tool"`. Not
+            // `a=($1)`, an array assignment, or `$((`, arithmetic, which [`command_words`] also
+            // cuts at the `(`.
             let unquoted = word.trim_matches(['"', '\'']);
             let expansion = unquoted.strip_prefix('$').is_some_and(|rest| {
                 rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '{')
@@ -122,15 +119,14 @@ fn every_fetch_runs_curl_by_name() {
     );
 }
 
-/// `line` with the text of its quoted strings made inert, so that a `;` or a
-/// `(` inside a message does not start a command for [`command_words`].
+/// `line` with the text of its quoted strings made inert, so that a `;` or a `(` inside a message
+/// does not start a command for [`command_words`].
 ///
-/// Inside single quotes every character becomes `_`. Inside double quotes a
-/// space or a character that separates commands becomes `_`, and the rest is
-/// kept, so a quoted command word such as `"$BIN"` stays as written. A `$(`
-/// inside double quotes opens code again up to its `)`, where the same rules
-/// apply from the start. The inside of an arithmetic `$((...))` is not code
-/// either, and becomes `_` first.
+/// Inside single quotes every character becomes `_`. Inside double quotes a space or a character
+/// that separates commands becomes `_`, and the rest is kept, so a quoted command word such as
+/// `"$BIN"` stays as written. A `$(` inside double quotes opens code again up to its `)`, where the
+/// same rules apply from the start. The inside of an arithmetic `$((...))` is not code either, and
+/// becomes `_` first.
 fn mask_quoted_text(line: &str) -> String {
     #[derive(PartialEq)]
     enum Context {
@@ -253,32 +249,27 @@ fn curl_seconds(call: &str, flag: &str) -> Option<u64> {
     )
 }
 
-/// Every network call is bounded, and together they fit inside the timer
-/// service's start timeout.
+/// Every network call is bounded, and together they fit inside the timer service's start timeout.
 ///
-/// systemd disables the start timeout for `Type=oneshot`, so the timer service
-/// carries its own `TimeoutStartSec`. When that timeout fires, systemd sends
-/// SIGTERM. Inside the binary swap window the script then rolls the update
-/// back (`a_signal_inside_the_swap_window_rolls_the_update_back`), so the
-/// release is not installed, and the rollback has only the service's stop
-/// timeout to finish in. So the worst case of every curl call, added up, must
-/// leave time for the rest of the run.
+/// systemd disables the start timeout for `Type=oneshot`, so the timer service carries its own
+/// `TimeoutStartSec`. When that timeout fires, systemd sends SIGTERM. Inside the binary swap window
+/// the script then rolls the update back (`a_signal_inside_the_swap_window_rolls_the_update_back`),
+/// so the release is not installed, and the rollback has only the service's stop timeout to finish
+/// in. So the worst case of every curl call, added up, must leave time for the rest of the run.
 ///
-/// The rest of the run is read from the unit and the script, so raising
-/// `TimeoutStopSec`, `TimeoutStartSec` or the health wait turns this red: a
-/// restart and a rollback restart, each a stop and a start at the unit's
-/// timeouts, the health wait between them, and a minute for the local steps
-/// (the checksum, the unpack, the config check and the copies).
+/// The rest of the run is read from the unit and the script, so raising `TimeoutStopSec`,
+/// `TimeoutStartSec` or the health wait turns this red: a restart and a rollback restart, each a
+/// stop and a start at the unit's timeouts, the health wait between them, and a minute for the
+/// local steps (the checksum, the unpack, the config check and the copies).
 ///
-/// The worst case of one call is `--max-time` when it does not retry. With
-/// `--retry` it is `--retry-max-time`, after which curl starts no retry, plus
-/// the longest default backoff sleep before the last retry, plus `--max-time`
-/// for that last attempt. A retrying call without `--retry-max-time` has no
-/// bound: a server's Retry-After header could set the sleep.
+/// The worst case of one call is `--max-time` when it does not retry. With `--retry` it is
+/// `--retry-max-time`, after which curl starts no retry, plus the longest default backoff sleep
+/// before the last retry, plus `--max-time` for that last attempt. A retrying call without
+/// `--retry-max-time` has no bound: a server's Retry-After header could set the sleep.
 ///
-/// Every logical line that runs `curl` as a command is read, continuation lines
-/// joined, wherever its options are. [`runs_curl`] says what a command position
-/// is; the one inside `location="$(curl` is one of them.
+/// Every logical line that runs `curl` as a command is read, continuation lines joined, wherever
+/// its options are. [`runs_curl`] says what a command position is; the one inside
+/// `location="$(curl` is one of them.
 #[test]
 fn every_network_call_and_the_timer_service_are_bounded() {
     let text = fs::read_to_string(repo_root().join("script/deploy.sh"))

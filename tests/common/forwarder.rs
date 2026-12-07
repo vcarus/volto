@@ -1,11 +1,10 @@
-//! A UDP forwarder between one client and a server, which records every
-//! datagram it carries in both directions and can lose some of them once.
+//! A UDP forwarder between one client and a server, which records every datagram it carries in both
+//! directions and can lose some of them once.
 //!
-//! A [`super::udp_relay`] with a hook that records and loses. The client sends
-//! to [`Forwarder::addr`]. The relay sends what it gets there to the server
-//! from the same socket, and sends what the server answers to the address the
-//! client last sent from. The server sees that socket as its peer, so a line
-//! the server logs for it names [`Forwarder::server_side`], which is
+//! A [`super::udp_relay`] with a hook that records and loses. The client sends to
+//! [`Forwarder::addr`]. The relay sends what it gets there to the server from the same socket, and
+//! sends what the server answers to the address the client last sent from. The server sees that
+//! socket as its peer, so a line the server logs for it names [`Forwarder::server_side`], which is
 //! [`Forwarder::addr`].
 
 use std::net::SocketAddr;
@@ -30,14 +29,13 @@ pub enum Loss {
     Nothing,
     /// The first datagram from the client.
     FirstToServer,
-    /// Every datagram from the server within [`FLIGHT`] of its first: the
-    /// server's first flight.
+    /// Every datagram from the server within [`FLIGHT`] of its first: the server's first flight.
     FirstFlightToClient,
 }
 
-/// How long after its first datagram an endpoint's first flight has been
-/// sent. quinn sends a flight at once, and sends nothing again before a probe
-/// timeout, which starts at three times its initial RTT estimate of 333 ms.
+/// How long after its first datagram an endpoint's first flight has been sent. quinn sends a flight
+/// at once, and sends nothing again before a probe timeout, which starts at three times its initial
+/// RTT estimate of 333 ms.
 const FLIGHT: Duration = Duration::from_millis(100);
 
 /// Every datagram the forwarder read, with the way it went.
@@ -47,8 +45,8 @@ type Record = Arc<Mutex<Vec<(Direction, Vec<u8>)>>>;
 pub struct Forwarder {
     /// Where the client sends.
     pub addr: SocketAddr,
-    /// The address the server sees the forwarder at: the relay's one socket,
-    /// so the same as [`Self::addr`].
+    /// The address the server sees the forwarder at: the relay's one socket, so the same as
+    /// [`Self::addr`].
     pub server_side: SocketAddr,
     record: Record,
     task: JoinHandle<()>,
@@ -108,8 +106,7 @@ impl Forwarder {
         self.record.lock().expect("the record").clone()
     }
 
-    /// The datagrams the client sent before the server's first: the client's
-    /// first flight.
+    /// The datagrams the client sent before the server's first: the client's first flight.
     pub fn first_flight(&self) -> Vec<Vec<u8>> {
         self.recorded()
             .into_iter()

@@ -14,14 +14,12 @@ fn target(port: u16) -> Arc<Address> {
     })
 }
 
-/// Opens a flow to `port` at `now`, with a permit of its own, and
-/// returns its id and queue.
+/// Opens a flow to `port` at `now`, with a permit of its own, and returns its id and queue.
 fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<Bytes>) {
     open_with(table, &Arc::new(Semaphore::new(1)), port, now)
 }
 
-/// Opens a flow to `port` at `now`, with a permit from `link`, and
-/// returns its id and queue.
+/// Opens a flow to `port` at `now`, with a permit from `link`, and returns its id and queue.
 fn open_with(
     table: &mut Table,
     link: &Arc<Semaphore>,
@@ -33,8 +31,8 @@ fn open_with(
     (table.open(target(port), queue, permit, now), flow)
 }
 
-/// The oldest open flow ends and hands over its permit. A refused target
-/// holds no permit and is passed over.
+/// The oldest open flow ends and hands over its permit. A refused target holds no permit and is
+/// passed over.
 #[tokio::test]
 async fn the_oldest_open_flow_gives_up_its_permit() {
     let start = Instant::now();
@@ -259,8 +257,8 @@ async fn serve_until(table: &mut Table, until: Instant) {
     }
 }
 
-/// The timer does not follow each use. A flow used past the time the timer
-/// was first set for is kept, and it ends one timeout after its last use.
+/// The timer does not follow each use. A flow used past the time the timer was first set for is
+/// kept, and it ends one timeout after its last use.
 #[tokio::test(start_paused = true)]
 async fn a_flow_in_use_outlives_the_first_timer_and_ends_a_timeout_after_its_last_use() {
     let start = Instant::now();
@@ -285,8 +283,8 @@ async fn a_flow_in_use_outlives_the_first_timer_and_ends_a_timeout_after_its_las
     assert!(!is_open(&mut flow), "the idle flow did not end");
 }
 
-/// A failure is held for [`RETRY_AFTER`], though the timer was set for a
-/// later expiry when it was recorded.
+/// A failure is held for [`RETRY_AFTER`], though the timer was set for a later expiry when it was
+/// recorded.
 #[tokio::test(start_paused = true)]
 async fn a_failure_recorded_under_a_later_timer_is_forgotten_after_retry_after() {
     let start = Instant::now();
@@ -324,8 +322,7 @@ async fn a_failure_recorded_under_a_later_timer_is_forgotten_after_retry_after()
     );
 }
 
-/// An empty table's timer does not fire, before its first entry or after its
-/// last one has left.
+/// An empty table's timer does not fire, before its first entry or after its last one has left.
 #[tokio::test(start_paused = true)]
 async fn an_empty_tables_timer_does_not_fire() {
     let mut table = Table::default();

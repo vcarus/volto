@@ -1,227 +1,188 @@
 //! The SNI gate: which handshakes are allowed to reach quinn at all.
 //!
-//! A UDP port that answers anything is a port a scan finds. quinn's endpoint is
-//! conservative but not silent: a long-header packet naming a version it does
-//! not speak draws a Version Negotiation packet, an Initial whose Destination
-//! Connection ID is shorter than the eight bytes RFC 9000 §7.2 requires draws a
-//! CONNECTION_CLOSE, and a short-header packet for no live connection can draw a
-//! Stateless Reset. Each of those is a correct answer to a QUIC peer and an
-//! answer to a scanner as well. The third is not this module's: the endpoint
-//! is built with a connection ID generator that makes quinn drop such a packet
-//! instead (`quic::cid`), with the gate on or off.
+//! A UDP port that answers anything is a port a scan finds. quinn's endpoint is conservative but
+//! not silent: a long-header packet naming a version it does not speak draws a Version Negotiation
+//! packet, an Initial whose Destination Connection ID is shorter than the eight bytes RFC 9000 §7.2
+//! requires draws a CONNECTION_CLOSE, and a short-header packet for no live connection can draw a
+//! Stateless Reset. Each of those is a correct answer to a QUIC peer and an answer to a scanner as
+//! well. The third is not this module's: the endpoint is built with a connection ID generator that
+//! makes quinn drop such a packet instead (`quic::cid`), with the gate on or off.
 //!
-//! This module puts a filter *under* quinn, at the socket, so that a datagram
-//! quinn would answer never reaches it. It is off unless `[security]
-//! expected_sni` names at least one host or `[server] ech_key` names an ECH
-//! key: with neither, which is the shipped default, every datagram passes
-//! through untouched until the drain begins (`Expected::close`). Without a
-//! key the gate keeps no state and judges each
-//! datagram on its own, as the next four sections describe. A key adds the
-//! hold of the section after them.
+//! This module puts a filter *under* quinn, at the socket, so that a datagram quinn would answer
+//! never reaches it. It is off unless `[security] expected_sni` names at least one host or
+//! `[server] ech_key` names an ECH key: with neither, which is the shipped default, every datagram
+//! passes through untouched until the drain begins (`Expected::close`). Without a key the gate
+//! keeps no state and judges each datagram on its own, as the next four sections describe. A key
+//! adds the hold of the section after them.
 //!
 //! # What passes
 //!
-//! With the gate open, a received datagram is judged by its first QUIC packet.
-//! One packet is enough to judge the whole datagram because RFC 9000 §12.2 says
-//! "Receivers MAY route based on the information in the first packet contained
-//! in a UDP datagram" and, in the same paragraph, "Senders MUST NOT coalesce
-//! QUIC packets with different connection IDs into a single UDP datagram":
+//! With the gate open, a received datagram is judged by its first QUIC packet. One packet is enough
+//! to judge the whole datagram because RFC 9000 §12.2 says "Receivers MAY route based on the
+//! information in the first packet contained in a UDP datagram" and, in the same paragraph,
+//! "Senders MUST NOT coalesce QUIC packets with different connection IDs into a single UDP
+//! datagram":
 //!
-//! * **Short header**: passes. It belongs to a connection this endpoint may
-//!   already hold, and the gate keeps no connection state to judge it with; see
-//!   *Short headers* below.
-//! * **Long header, version not 1**: refused, whatever the version is. What
-//!   that removes depends on the version. quinn's default `EndpointConfig`,
-//!   which [`crate::quic::Server::bind`] takes with only its connection ID
-//!   generator replaced (`quic::cid`), supports seven:
-//!   version 1 and the six draft numbers `0xff00001d` to `0xff000022`
-//!   (quinn-proto 0.11.x `src/lib.rs`, `DEFAULT_SUPPORTED_VERSIONS`). For a
-//!   version outside that list quinn would send a Version Negotiation packet
-//!   in reply to a datagram of 1200 bytes or more, and refusing removes the
-//!   reply. For one of the six drafts quinn would
-//!   open a connection, and refusing removes the service. Nothing this server
-//!   interoperates with is affected, because Surge speaks version 1.
-//! * **Long header, not an Initial**: passes. quinn drops a Handshake or 0-RTT
-//!   packet for an unknown connection without a word.
-//! * **An Initial in a datagram below 1200 bytes**: passes, because RFC 9000
-//!   §14.1 has the server discard it and quinn does exactly that, silently.
-//! * **An Initial whose Destination Connection ID is shorter than eight
-//!   bytes**: refused, on the header alone and whether or not the packet
-//!   authenticates. Nothing legitimate is this shape (RFC 9000 §7.2, quoted at
-//!   `MIN_CLIENT_CONNECTION_ID`), and quinn answers it with the
+//! * **Short header**: passes. It belongs to a connection this endpoint may already hold, and the
+//!   gate keeps no connection state to judge it with; see *Short headers* below.
+//! * **Long header, version not 1**: refused, whatever the version is. What that removes depends on
+//!   the version. quinn's default `EndpointConfig`, which [`crate::quic::Server::bind`] takes with
+//!   only its connection ID generator replaced (`quic::cid`), supports seven: version 1 and the six
+//!   draft numbers `0xff00001d` to `0xff000022` (quinn-proto 0.11.x `src/lib.rs`,
+//!   `DEFAULT_SUPPORTED_VERSIONS`). For a version outside that list quinn would send a Version
+//!   Negotiation packet in reply to a datagram of 1200 bytes or more, and refusing removes the
+//!   reply. For one of the six drafts quinn would open a connection, and refusing removes the
+//!   service. Nothing this server interoperates with is affected, because Surge speaks version 1.
+//! * **Long header, not an Initial**: passes. quinn drops a Handshake or 0-RTT packet for an
+//!   unknown connection without a word.
+//! * **An Initial in a datagram below 1200 bytes**: passes, because RFC 9000 §14.1 has the server
+//!   discard it and quinn does exactly that, silently.
+//! * **An Initial whose Destination Connection ID is shorter than eight bytes**: refused, on the
+//!   header alone and whether or not the packet authenticates. Nothing legitimate is this shape
+//!   (RFC 9000 §7.2, quoted at `MIN_CLIENT_CONNECTION_ID`), and quinn answers it with the
 //!   CONNECTION_CLOSE named above before it reads a frame.
-//! * **An Initial this server cannot open**: passes. Only a client's *first*
-//!   Initial packets are keyed by their own Destination Connection ID: once the
-//!   server has answered, the client addresses it by the connection ID the
-//!   server chose (RFC 9000 §7.2) while the Initial keys stay the ones derived
-//!   from the first packet (RFC 9001 §5.2), so the acknowledgements and later
-//!   fragments of a handshake already admitted here cannot be opened without
-//!   its state. They belong to a flight that was judged when it started; a
-//!   forgery that is not one of them fails quinn's own decryption and is
-//!   dropped there without a reply.
-//! * **An Initial whose frames do not parse, or carry a type no Initial
-//!   packet may carry** (RFC 9000 §17.2.2): refused. quinn closes the
-//!   connection over it with a CONNECTION_CLOSE, and no client sends it.
-//! * **An Initial whose CRYPTO frames carry different bytes at one offset, or
-//!   reach past the 16 KiB libssl reads at the Initial level**: refused, as
-//!   the hold refuses them. Its frames are joined by the reassembly the hold
-//!   uses, so the two read one packet alike.
-//! * **An Initial with no CRYPTO frame at offset 0**: passes. It is an
-//!   acknowledgement or a later fragment of a handshake already in progress, and
-//!   the flight it belongs to was judged when it started. Without a key the gate
-//!   reads the first packet of a datagram only (D115), so a first packet of PING
-//!   and PADDING with a whole ClientHello in an Initial coalesced behind it
-//!   passes too, and its name is judged by the second gate.
-//! * **An Initial whose ClientHello is cut short before its extensions**:
-//!   passes. A ClientHello may span several Initial packets, and a gate that
-//!   guessed here would refuse a legitimate client whose first flight is large;
-//!   the ClientHello callback in [`crate::tls`] is the second gate that catches
-//!   what this one lets through.
-//! * **An Initial carrying a complete ClientHello**: refused unless its
-//!   `server_name` extension (RFC 6066 §3) names a host in the configured list.
+//! * **An Initial this server cannot open**: passes. Only a client's *first* Initial packets are
+//!   keyed by their own Destination Connection ID: once the server has answered, the client
+//!   addresses it by the connection ID the server chose (RFC 9000 §7.2) while the Initial keys stay
+//!   the ones derived from the first packet (RFC 9001 §5.2), so the acknowledgements and later
+//!   fragments of a handshake already admitted here cannot be opened without its state. They belong
+//!   to a flight that was judged when it started; a forgery that is not one of them fails quinn's
+//!   own decryption and is dropped there without a reply.
+//! * **An Initial whose frames do not parse, or carry a type no Initial packet may carry** (RFC
+//!   9000 §17.2.2): refused. quinn closes the connection over it with a CONNECTION_CLOSE, and no
+//!   client sends it.
+//! * **An Initial whose CRYPTO frames carry different bytes at one offset, or reach past the 16 KiB
+//!   libssl reads at the Initial level**: refused, as the hold refuses them. Its frames are joined
+//!   by the reassembly the hold uses, so the two read one packet alike.
+//! * **An Initial with no CRYPTO frame at offset 0**: passes. It is an acknowledgement or a later
+//!   fragment of a handshake already in progress, and the flight it belongs to was judged when it
+//!   started. Without a key the gate reads the first packet of a datagram only (D115), so a first
+//!   packet of PING and PADDING with a whole ClientHello in an Initial coalesced behind it passes
+//!   too, and its name is judged by the second gate.
+//! * **An Initial whose ClientHello is cut short before its extensions**: passes. A ClientHello may
+//!   span several Initial packets, and a gate that guessed here would refuse a legitimate client
+//!   whose first flight is large; the ClientHello callback in [`crate::tls`] is the second gate
+//!   that catches what this one lets through.
+//! * **An Initial carrying a complete ClientHello**: refused unless its `server_name` extension
+//!   (RFC 6066 §3) names a host in the configured list.
 //!
 //! # How a datagram is refused
 //!
-//! Not by removing it from the batch. A single `recvmmsg` buffer can hold a
-//! whole GRO run of datagrams described by one stride, and cutting one out of
-//! the middle would mean rewriting the run. Instead the refused datagram is left
-//! in place with its Destination Connection ID *length* byte overwritten by a
-//! value no connection ID may have (RFC 9000 §17.2 caps it at 20 bytes),
+//! Not by removing it from the batch. A single `recvmmsg` buffer can hold a whole GRO run of
+//! datagrams described by one stride, and cutting one out of the middle would mean rewriting the
+//! run. Instead the refused datagram is left in place with its Destination Connection ID *length*
+//! byte overwritten by a value no connection ID may have (RFC 9000 §17.2 caps it at 20 bytes),
 //! which quinn's decoder rejects without a reply (`blind` says why).
 //!
-//! The obvious alternative, clearing the fixed bit, does not work here: quinn
-//! accepts either value for it unless `EndpointConfig::grease_quic_bit` is
-//! turned off, and it defaults to on.
+//! The obvious alternative, clearing the fixed bit, does not work here: quinn accepts either value
+//! for it unless `EndpointConfig::grease_quic_bit` is turned off, and it defaults to on.
 //!
 //! # What is left uncovered
 //!
-//! An Initial the gate passes because it can read no name out of it still
-//! reaches quinn, and quinn acknowledges it if anything in it is ack-eliciting:
-//! a PING and nothing else, a ClientHello cut short before its extensions, a
-//! lone CRYPTO frame at a non-zero offset. Each draws an acknowledgement with
-//! no name anywhere in it. The second and the third are the fail-open branch
-//! above, and refusing them is refusing the large first flight this module
-//! deliberately lets through; the first could be refused on its own, and doing
-//! so would leave the other two answering, so it would change nothing about
-//! what somebody able to build an Initial packet can learn here. All three cost
-//! that somebody a QUIC v1 Initial keyed the way RFC 9001 §5.2 says, which is a
-//! probe aimed at this server rather than the scan of an address the gate is
-//! for.
+//! An Initial the gate passes because it can read no name out of it still reaches quinn, and quinn
+//! acknowledges it if anything in it is ack-eliciting: a PING and nothing else, a ClientHello cut
+//! short before its extensions, a lone CRYPTO frame at a non-zero offset. Each draws an
+//! acknowledgement with no name anywhere in it. The second and the third are the fail-open branch
+//! above, and refusing them is refusing the large first flight this module deliberately lets
+//! through; the first could be refused on its own, and doing so would leave the other two
+//! answering, so it would change nothing about what somebody able to build an Initial packet can
+//! learn here. All three cost that somebody a QUIC v1 Initial keyed the way RFC 9001 §5.2 says,
+//! which is a probe aimed at this server rather than the scan of an address the gate is for.
 //!
-//! A ClientHello that reaches libssl past this gate (cut short and completed in
-//! the next datagram, or in an Initial coalesced behind a first packet without
-//! one) and names a host off the list draws more than an acknowledgement: the
-//! second gate refuses it with an `unrecognized_name(112)` alert in a
-//! CONNECTION_CLOSE (D106).
+//! A ClientHello that reaches libssl past this gate (cut short and completed in the next datagram,
+//! or in an Initial coalesced behind a first packet without one) and names a host off the list
+//! draws more than an acknowledgement: the second gate refuses it with an `unrecognized_name(112)`
+//! alert in a CONNECTION_CLOSE (D106).
 //!
-//! Nor is any of this traffic obfuscation. The gate hides that a *service* is
-//! here from somebody who does not know the name to ask for; it does nothing
-//! about what a connection looks like once one is open.
+//! Nor is any of this traffic obfuscation. The gate hides that a *service* is here from somebody
+//! who does not know the name to ask for; it does nothing about what a connection looks like once
+//! one is open.
 //!
 //! # Short headers
 //!
-//! The gate passes every short-header packet. Telling a live connection's
-//! packets from a stranger's needs the set of live connection IDs, which lives
-//! inside quinn, and filtering on the four-tuple instead would break the
-//! connection migration a mobile client behind a relay's NAT depends on.
+//! The gate passes every short-header packet. Telling a live connection's packets from a stranger's
+//! needs the set of live connection IDs, which lives inside quinn, and filtering on the four-tuple
+//! instead would break the connection migration a mobile client behind a relay's NAT depends on.
 //!
 //! # The hold, with an ECH key
 //!
-//! The server never publishes its ECHConfigList; an operator hands it to each
-//! client. So an ECH extension that opens under the key is a credential, and it
-//! can be checked before the server sends a single packet (D115). It cannot be
-//! checked from one Initial packet: the HPKE associated data is the whole outer
-//! ClientHello (RFC 9849 §5.2, quoted at `EchKey::opens`), and a ClientHello
-//! with a post-quantum key share does not fit one packet. So with a key
-//! configured the gate keeps state.
+//! The server never publishes its ECHConfigList; an operator hands it to each client. So an ECH
+//! extension that opens under the key is a credential, and it can be checked before the server
+//! sends a single packet (D115). It cannot be checked from one Initial packet: the HPKE associated
+//! data is the whole outer ClientHello (RFC 9849 §5.2, quoted at `EchKey::opens`), and a
+//! ClientHello with a post-quantum key share does not fit one packet. So with a key configured the
+//! gate keeps state.
 //!
-//! Every datagram is still judged by its first packet, and every rule of *What
-//! passes* that is decided before the packet is opened stays as it is: a
-//! version other than 1 and a Destination Connection ID under eight bytes are
-//! refused, and a short header, a long header that is not an Initial, an
-//! Initial in a datagram under 1200 bytes and an Initial that does not open
-//! under its own connection ID's keys pass. An Initial that does open is the
-//! first flight of a new handshake, and it is *held*: copied out of the
-//! batch, under the key of its Destination Connection ID and source address,
-//! together with the CRYPTO bytes its frames carry. Those are the bytes of the
-//! first packet and of every Initial packet coalesced behind it that quinn
-//! reads too, because quinn hands libssl the CRYPTO bytes of every Initial in
-//! the datagram (`initial::coalesced_frames` says how far it reads). An Initial
-//! behind the first with another Destination Connection ID, which quinn would
-//! read under the first packet's keys and no sender may build, drops the
-//! datagram and its flight, and so does one that does not open, which quinn
-//! may open under a packet number it expands differently. Every Initial the
-//! hold reads, the first packet of a datagram included, is also held to what
-//! quinn checks before it reads a packet into the connection: the Source
-//! Connection ID and the token of the flight's first packet, Reserved Bits
-//! clear, and a packet number quinn accepts after the ones before it
-//! (`hold::read_alike` says where quinn checks each). A packet that fails one
-//! of these drops the flight, because quinn would skip it or close the
-//! connection over it, and the ClientHello the hold judged would not be the
-//! one libssl is handed. The datagram in the batch is blinded, so quinn never
-//! sees it there. When the CRYPTO stream of a flight holds a whole
-//! ClientHello, the flight is judged, and either every datagram it held is
-//! released to quinn in the order they arrived, or all of them are dropped
-//! and nothing is sent. The judgement is
-//! `judge::judge_flight`, whose rule table admits an ECH extension a configured
-//! key opens unless it is a replay, drops one no configured key opens whatever
-//! `[security] require_ech` says (our own rule, a deviation from RFC 9849
-//! §7.1), and judges a ClientHello without ECH by `require_ech` and by its
-//! name, against the whole ClientHello rather than one packet.
+//! Every datagram is still judged by its first packet, and every rule of *What passes* that is
+//! decided before the packet is opened stays as it is: a version other than 1 and a Destination
+//! Connection ID under eight bytes are refused, and a short header, a long header that is not an
+//! Initial, an Initial in a datagram under 1200 bytes and an Initial that does not open under its
+//! own connection ID's keys pass. An Initial that does open is the first flight of a new handshake,
+//! and it is *held*: copied out of the batch, under the key of its Destination Connection ID and
+//! source address, together with the CRYPTO bytes its frames carry. Those are the bytes of the
+//! first packet and of every Initial packet coalesced behind it that quinn reads too, because quinn
+//! hands libssl the CRYPTO bytes of every Initial in the datagram (`initial::coalesced_frames` says
+//! how far it reads). An Initial behind the first with another Destination Connection ID, which
+//! quinn would read under the first packet's keys and no sender may build, drops the datagram and
+//! its flight, and so does one that does not open, which quinn may open under a packet number it
+//! expands differently. Every Initial the hold reads, the first packet of a datagram included, is
+//! also held to what quinn checks before it reads a packet into the connection: the Source
+//! Connection ID and the token of the flight's first packet, Reserved Bits clear, and a packet
+//! number quinn accepts after the ones before it (`hold::read_alike` says where quinn checks each).
+//! A packet that fails one of these drops the flight, because quinn would skip it or close the
+//! connection over it, and the ClientHello the hold judged would not be the one libssl is handed.
+//! The datagram in the batch is blinded, so quinn never sees it there. When the CRYPTO stream of a
+//! flight holds a whole ClientHello, the flight is judged, and either every datagram it held is
+//! released to quinn in the order they arrived, or all of them are dropped and nothing is sent. The
+//! judgement is `judge::judge_flight`, whose rule table admits an ECH extension a configured key
+//! opens unless it is a replay, drops one no configured key opens whatever `[security] require_ech`
+//! says (our own rule, a deviation from RFC 9849 §7.1), and judges a ClientHello without ECH by
+//! `require_ech` and by its name, against the whole ClientHello rather than one packet.
 //!
-//! During a key rotation the server holds two keys, the current one and the
-//! previous one (`server.ech_previous_key`), with different config_ids. The
-//! key is picked by the config_id the ECH extension names, and only that key
-//! tries to open it, so a flight costs at most one HPKE open with either
-//! number of keys. An extension that names neither config_id is not opened at
-//! all, and one the named key does not open is dropped as before.
+//! During a key rotation the server holds two keys, the current one and the previous one
+//! (`server.ech_previous_key`), with different config_ids. The key is picked by the config_id the
+//! ECH extension names, and only that key tries to open it, so a flight costs at most one HPKE open
+//! with either number of keys. An extension that names neither config_id is not opened at all, and
+//! one the named key does not open is dropped as before.
 //!
-//! An Initial that carries no ClientHello (a PING, a lone CRYPTO frame past
-//! offset 0, a ClientHello cut short) is held like any other and, when nothing
-//! completes it, dropped. So the acknowledgements of *What is left uncovered*
-//! are not sent while a key is configured.
+//! An Initial that carries no ClientHello (a PING, a lone CRYPTO frame past offset 0, a ClientHello
+//! cut short) is held like any other and, when nothing completes it, dropped. So the
+//! acknowledgements of *What is left uncovered* are not sent while a key is configured.
 //!
-//! **Bounds.** Everything held came from a peer that has not authenticated,
-//! so the hold is bounded in time, in number and in bytes at once, each by a
-//! constant in `hold` with its reason (`HOLD_LIFETIME`, `HOLD_FLIGHTS`,
-//! `HOLD_FLIGHT_BYTES`, `HOLD_HELLO_BYTES`, `HOLD_TOTAL_BYTES`). A full table,
-//! or a hold out of bytes, evicts its oldest flight. No timer runs: a flight
-//! past its lifetime is never released, and it is freed by the next first
-//! Initial that reaches the hold, which is when its room could be wanted.
+//! **Bounds.** Everything held came from a peer that has not authenticated, so the hold is bounded
+//! in time, in number and in bytes at once, each by a constant in `hold` with its reason
+//! (`HOLD_LIFETIME`, `HOLD_FLIGHTS`, `HOLD_FLIGHT_BYTES`, `HOLD_HELLO_BYTES`, `HOLD_TOTAL_BYTES`).
+//! A full table, or a hold out of bytes, evicts its oldest flight. No timer runs: a flight past its
+//! lifetime is never released, and it is freed by the next first Initial that reaches the hold,
+//! which is when its room could be wanted.
 //!
-//! **Release.** A released datagram has to come back in a later receive call,
-//! since the batch it arrived in has already been handed over with it blinded.
-//! `poll_recv` therefore hands out released datagrams first, one to a buffer
-//! with a stride of its own length, before it reads the socket again, and
-//! with no waker of its own (`poll_recv` says why).
+//! **Release.** A released datagram has to come back in a later receive call, since the batch it
+//! arrived in has already been handed over with it blinded. `poll_recv` therefore hands out
+//! released datagrams first, one to a buffer with a stride of its own length, before it reads the
+//! socket again, and with no waker of its own (`poll_recv` says why).
 //!
-//! **The replay record** keeps every `enc` a key opened, with its address,
-//! for the life of the process up to `REPLAY_ENTRIES`, and does not expire by
-//! time. Only a flight a key opened adds to it, so a peer without a key cannot
-//! grow it. No reload empties it, whatever it does to the keys
+//! **The replay record** keeps every `enc` a key opened, with its address, for the life of the
+//! process up to `REPLAY_ENTRIES`, and does not expire by time. Only a flight a key opened adds to
+//! it, so a peer without a key cannot grow it. No reload empties it, whatever it does to the keys
 //! (`Expected::set` says why). It is not kept across a restart.
 //!
-//! **Limits.** Three are known and not handled. First, the replay record admits
-//! whichever copy of a flight completes first. A copy that reaches the server
-//! from another address before the client's own last packet is admitted, and
-//! the client's flight is then dropped as the replay. The two cannot be told
-//! apart without a freshness field, which a first flight does not carry, and
-//! the copy has to come from a position on the path that can get ahead of the
-//! original. Second, a flight is keyed by its source address, so a client
-//! whose source port changes between two packets of one first flight leaves
-//! two halves that never complete; the flight completes when the client sends
-//! it again from the new port. A port change between an admitted flight and
-//! its retransmission makes the retransmission look like a replay, and it is
-//! dropped until the client makes a new attempt, which carries a new `enc`.
-//! These two end in silence rather than in an error. Third, the hold forgets a
-//! flight when it releases it, so a later flight to the same connection ID
-//! from the same address is judged on its own, and quinn, which keeps the
-//! CRYPTO bytes it read first and takes only the offsets it lacks, can hand
-//! libssl a ClientHello made of the start of one judged flight and the end of
-//! the other. It is left because the mixture takes two fresh ClientHellos
-//! whose ECH opens under one connection ID, the outer ClientHello it makes is
-//! neither of them, so its ECH does not open and the handshake is refused, and
-//! the TLS layer's ClientHello callback judges it a second time.
+//! **Limits.** Three are known and not handled. First, the replay record admits whichever copy of a
+//! flight completes first. A copy that reaches the server from another address before the client's
+//! own last packet is admitted, and the client's flight is then dropped as the replay. The two
+//! cannot be told apart without a freshness field, which a first flight does not carry, and the
+//! copy has to come from a position on the path that can get ahead of the original. Second, a
+//! flight is keyed by its source address, so a client whose source port changes between two packets
+//! of one first flight leaves two halves that never complete; the flight completes when the client
+//! sends it again from the new port. A port change between an admitted flight and its
+//! retransmission makes the retransmission look like a replay, and it is dropped until the client
+//! makes a new attempt, which carries a new `enc`. These two end in silence rather than in an
+//! error. Third, the hold forgets a flight when it releases it, so a later flight to the same
+//! connection ID from the same address is judged on its own, and quinn, which keeps the CRYPTO
+//! bytes it read first and takes only the offsets it lacks, can hand libssl a ClientHello made of
+//! the start of one judged flight and the end of the other. It is left because the mixture takes
+//! two fresh ClientHellos whose ECH opens under one connection ID, the outer ClientHello it makes
+//! is neither of them, so its ECH does not open and the handshake is refused, and the TLS layer's
+//! ClientHello callback judges it a second time.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -265,9 +226,8 @@ pub use seam::{
 
 /// The longest connection ID QUIC version 1 allows, in bytes.
 ///
-/// The second sentence is what [`blind`] rests on: a length above this is not
-/// merely unusual, it is a packet every version-1 endpoint is required to throw
-/// away.
+/// The second sentence is what [`blind`] rests on: a length above this is not merely unusual, it is
+/// a packet every version-1 endpoint is required to throw away.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9000#section-17.2
 //# In QUIC version 1, this value MUST NOT exceed
@@ -277,9 +237,8 @@ const MAX_CONNECTION_ID: usize = 20;
 
 /// The smallest UDP payload that may carry an Initial packet, in bytes.
 ///
-/// Anything below it is discarded by the server without a reply, so the gate has
-/// nothing to protect there and skips the key derivation such a packet would
-/// otherwise cost it.
+/// Anything below it is discarded by the server without a reply, so the gate has nothing to protect
+/// there and skips the key derivation such a packet would otherwise cost it.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9000#section-14.1
 //# A server MUST discard an Initial packet that is carried in a UDP
@@ -289,8 +248,7 @@ const MIN_INITIAL_DATAGRAM: usize = 1200;
 
 /// The shortest Destination Connection ID a client's first Initial may carry.
 ///
-/// Applied to every Initial the gate parses, ahead of decryption;
-/// [`classify`] says why.
+/// Applied to every Initial the gate parses, ahead of decryption; [`classify`] says why.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9000#section-7.2
 //# When an Initial packet is sent by a client that has not previously
@@ -302,17 +260,17 @@ const MIN_CLIENT_CONNECTION_ID: usize = 8;
 
 /// The value written over a refused datagram's Destination Connection ID length.
 ///
-/// Any number above [`MAX_CONNECTION_ID`] would do; the largest a byte can hold
-/// is chosen so that the intent reads as "not a length any version could accept"
-/// rather than as an off-by-one against one version's ceiling.
+/// Any number above [`MAX_CONNECTION_ID`] would do; the largest a byte can hold is chosen so that
+/// the intent reads as "not a length any version could accept" rather than as an off-by-one against
+/// one version's ceiling.
 const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 
 /// A UDP socket that hands quinn only the datagrams the gate admits.
 ///
-/// Everything except [`AsyncUdpSocket::poll_recv`] is passed straight through,
-/// including the capability answers. `max_receive_segments` controls whether
-/// GRO is used at all and `may_fragment` controls whether MTU discovery runs,
-/// so a wrapper that answered them itself would quietly change the transport.
+/// Everything except [`AsyncUdpSocket::poll_recv`] is passed straight through, including the
+/// capability answers. `max_receive_segments` controls whether GRO is used at all and
+/// `may_fragment` controls whether MTU discovery runs, so a wrapper that answered them itself would
+/// quietly change the transport.
 #[derive(Debug)]
 pub(crate) struct Gate {
     inner: Arc<dyn AsyncUdpSocket>,
@@ -325,18 +283,16 @@ impl Gate {
         Self { inner, expected }
     }
 
-    /// Judges one datagram under the policy in force, with the hold when the
-    /// policy has an ECH key, and blinds it unless it passes.
+    /// Judges one datagram under the policy in force, with the hold when the policy has an ECH key,
+    /// and blinds it unless it passes.
     ///
-    /// `held` is the lock on the policy and the hold, taken at the first
-    /// datagram of a batch and kept for the rest of it, so the batch reads the
-    /// policy only under the lock a reload swaps it under ([`Expected::set`]
-    /// says why). A policy that is off passes the datagram untouched.
+    /// `held` is the lock on the policy and the hold, taken at the first datagram of a batch and
+    /// kept for the rest of it, so the batch reads the policy only under the lock a reload swaps it
+    /// under ([`Expected::set`] says why). A policy that is off passes the datagram untouched.
     ///
-    /// Under a key, a first Initial is copied into the hold before it is
-    /// blinded in the batch, so quinn never sees it there; if its flight is
-    /// admitted, the copy is what quinn receives, from the next receive call.
-    /// The clock is read the first time a batch has a first Initial in it.
+    /// Under a key, a first Initial is copied into the hold before it is blinded in the batch, so
+    /// quinn never sees it there; if its flight is admitted, the copy is what quinn receives, from
+    /// the next receive call. The clock is read the first time a batch has a first Initial in it.
     fn screen_holding<'a>(
         &'a self,
         meta: &RecvMeta,
@@ -362,15 +318,13 @@ impl Gate {
         }
     }
 
-    /// Hands quinn the datagrams of admitted flights, one per buffer, and says
-    /// how many.
+    /// Hands quinn the datagrams of admitted flights, one per buffer, and says how many.
     ///
-    /// Each goes into a buffer of its own with `stride` equal to its length, so
-    /// quinn reads it as one datagram whatever GRO did to the batch it first
-    /// arrived in. quinn's receive buffers each hold the largest datagram it
-    /// accepts (`RecvState::new` sizes them at the maximum UDP payload times
-    /// the GRO segment count), and one that would not fit is dropped rather
-    /// than cut, which a datagram quinn itself received never needs.
+    /// Each goes into a buffer of its own with `stride` equal to its length, so quinn reads it as
+    /// one datagram whatever GRO did to the batch it first arrived in. quinn's receive buffers each
+    /// hold the largest datagram it accepts (`RecvState::new` sizes them at the maximum UDP payload
+    /// times the GRO segment count), and one that would not fit is dropped rather than cut, which a
+    /// datagram quinn itself received never needs.
     fn deliver(&self, bufs: &mut [IoSliceMut<'_>], metas: &mut [RecvMeta]) -> usize {
         let mut memory = self.expected.memory();
         let room = bufs.len().min(metas.len());
@@ -400,8 +354,7 @@ impl Gate {
 
 /// Logs one refused datagram.
 ///
-/// DEBUG: it fires once per refused datagram, which a peer repeats at will
-/// (D97).
+/// DEBUG: it fires once per refused datagram, which a peer repeats at will (D97).
 fn log_refusal(remote: SocketAddr, refusal: &Refusal) {
     match refusal {
         Refusal::Version(version) => debug!(
@@ -446,8 +399,8 @@ fn log_refusal(remote: SocketAddr, refusal: &Refusal) {
 
 /// Logs one first flight the hold dropped.
 ///
-/// One line per flight, however many datagrams it had (D97), at DEBUG for the
-/// reason [`log_refusal`] gives.
+/// One line per flight, however many datagrams it had (D97), at DEBUG for the reason
+/// [`log_refusal`] gives.
 fn log_drop(remote: SocketAddr, dropped: Dropped) {
     let why = match &dropped {
         Dropped::NotClientHello => "its first handshake message is not a ClientHello",
@@ -478,13 +431,12 @@ fn log_drop(remote: SocketAddr, dropped: Dropped) {
     }
 }
 
-/// What the gate makes of one datagram under `memory`'s policy, which is on:
-/// without an ECH key the stateless judgement, with one the hold.
+/// What the gate makes of one datagram under `memory`'s policy, which is on: without an ECH key the
+/// stateless judgement, with one the hold.
 ///
-/// The one screening function, called by the socket path and by
-/// [`Screening`]. `now` is the arrival time, read from the clock the first
-/// time it is needed when it is `None`. Every flight the hold drops is
-/// reported once through `report`.
+/// The one screening function, called by the socket path and by [`Screening`]. `now` is the arrival
+/// time, read from the clock the first time it is needed when it is `None`. Every flight the hold
+/// drops is reported once through `report`.
 fn screen_one(
     memory: &mut Memory,
     meta: &RecvMeta,
@@ -541,8 +493,8 @@ impl AsyncUdpSocket for Gate {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        // A closed gate admits no Initial and delivers nothing from the hold;
-        // `Expected::close` says why.
+        // A closed gate admits no Initial and delivers nothing from the hold; `Expected::close`
+        // says why.
         if self.expected.closed() {
             let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
             for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
@@ -555,13 +507,12 @@ impl AsyncUdpSocket for Gate {
             return Poll::Ready(Ok(count));
         }
 
-        // The datagrams of flights the hold admitted go first, ahead of the
-        // socket. They were released inside an earlier call of this function,
-        // which returned `Ready`, and quinn's endpoint driver calls again after
-        // every `Ready`: `RecvState::poll_socket` loops until the socket is
-        // `Pending`, and when its work limiter stops the loop first it reports
-        // `keep_going` and the driver wakes itself. So a release needs no
-        // waker of its own and waits for no timer.
+        // The datagrams of flights the hold admitted go first, ahead of the socket. They were
+        // released inside an earlier call of this function, which returned `Ready`, and quinn's
+        // endpoint driver calls again after every `Ready`: `RecvState::poll_socket` loops until the
+        // socket is `Pending`, and when its work limiter stops the loop first it reports
+        // `keep_going` and the driver wakes itself. So a release needs no waker of its own and
+        // waits for no timer.
         if self.expected.0.releasing.load(Ordering::Acquire) {
             let delivered = self.deliver(bufs, metas);
             if delivered > 0 {
@@ -606,26 +557,24 @@ impl AsyncUdpSocket for Gate {
 
 /// Calls `screen` on each datagram of one received buffer.
 ///
-/// Exactly how quinn's own receive loop walks a GRO run: `len` bytes of buffer
-/// holding datagrams `stride` bytes apart, the last one possibly shorter. A
-/// datagram the gate holds or refuses is blinded where it lies rather than cut
-/// out, so the strides stay as they were; see the module documentation. The
-/// obfuscation layer under the gate walks a buffer the same way
+/// Exactly how quinn's own receive loop walks a GRO run: `len` bytes of buffer holding datagrams
+/// `stride` bytes apart, the last one possibly shorter. A datagram the gate holds or refuses is
+/// blinded where it lies rather than cut out, so the strides stay as they were; see the module
+/// documentation. The obfuscation layer under the gate walks a buffer the same way
 /// (`crate::quic::obfuscation`).
 pub(crate) fn each_datagram(meta: &RecvMeta, buf: &mut [u8], screen: impl FnMut(&mut [u8])) {
-    // `len` is at most the buffer's length, so the slice is in range, and a
-    // zero stride, which `chunks_mut` would panic on, is read as one.
+    // `len` is at most the buffer's length, so the slice is in range, and a zero stride, which
+    // `chunks_mut` would panic on, is read as one.
     let len = meta.len.min(buf.len());
     buf[..len].chunks_mut(meta.stride.max(1)).for_each(screen);
 }
 
-/// Whether the first packet of `datagram` is an Initial, read off its first
-/// byte alone: the long header form with packet type 0, which is the Initial
-/// type in every version quinn's endpoint accepts (QUIC v1 and the drafts 29
-/// to 34). The version is not read, so a long header of any other version with
-/// these bits counts too, and dropping that one changes nothing a closed
-/// endpoint would have done with it. The obfuscation layer under the gate
-/// reads an Initial the same way (`crate::quic::obfuscation`).
+/// Whether the first packet of `datagram` is an Initial, read off its first byte alone: the long
+/// header form with packet type 0, which is the Initial type in every version quinn's endpoint
+/// accepts (QUIC v1 and the drafts 29 to 34). The version is not read, so a long header of any
+/// other version with these bits counts too, and dropping that one changes nothing a closed
+/// endpoint would have done with it. The obfuscation layer under the gate reads an Initial the same
+/// way (`crate::quic::obfuscation`).
 pub(crate) fn starts_with_an_initial(datagram: &[u8]) -> bool {
     datagram.first().is_some_and(|first| {
         first & LONG_HEADER_FORM != 0 && first & LONG_PACKET_TYPE == INITIAL_PACKET_TYPE
@@ -634,14 +583,13 @@ pub(crate) fn starts_with_an_initial(datagram: &[u8]) -> bool {
 
 /// Makes quinn's packet decoder reject a datagram before it can answer it.
 ///
-/// Overwrites the Destination Connection ID Length field with a value RFC 9000
-/// §17.2 obliges every version-1 endpoint to drop the packet over (quoted at
-/// [`MAX_CONNECTION_ID`]). quinn's decoder reads that field right after the
-/// four version bytes, and rejects it before it acts on the version or reads
-/// the packet type, the token or the payload, so the rejection does not depend
-/// on anything else in the packet being well formed, and the decoder answers
-/// it by returning rather than by replying. A datagram too short to hold that
-/// byte is one quinn already drops without a reply.
+/// Overwrites the Destination Connection ID Length field with a value RFC 9000 §17.2 obliges every
+/// version-1 endpoint to drop the packet over (quoted at [`MAX_CONNECTION_ID`]). quinn's decoder
+/// reads that field right after the four version bytes, and rejects it before it acts on the
+/// version or reads the packet type, the token or the payload, so the rejection does not depend on
+/// anything else in the packet being well formed, and the decoder answers it by returning rather
+/// than by replying. A datagram too short to hold that byte is one quinn already drops without a
+/// reply.
 fn blind(datagram: &mut [u8]) {
     if let Some(length) = datagram.get_mut(DCID_LENGTH_OFFSET) {
         *length = IMPOSSIBLE_CID_LENGTH;
@@ -660,8 +608,8 @@ pub enum Screened {
     Refused(Refusal),
     /// Held: quinn does not see it unless its flight is admitted.
     Held,
-    /// It completed its flight, which was admitted: every datagram of the
-    /// flight is waiting for [`Screening::released`].
+    /// It completed its flight, which was admitted: every datagram of the flight is waiting for
+    /// [`Screening::released`].
     Released,
     /// Its flight was dropped, and with it every datagram the flight held.
     Dropped,
@@ -689,9 +637,8 @@ mod tests {
         assert!(expected.current().names().accepts("new.example"));
     }
 
-    /// The flag is what `poll_recv` reads before it takes the lock, so it has
-    /// to follow `set` in both directions or a reload would either be ignored
-    /// or turn the gate off.
+    /// The flag is what `poll_recv` reads before it takes the lock, so it has to follow `set` in
+    /// both directions or a reload would either be ignored or turn the gate off.
     #[test]
     fn the_flag_beside_the_list_follows_every_replacement() {
         let expected = Expected::new(Names::new(&[]));
@@ -709,8 +656,8 @@ mod tests {
         );
     }
 
-    /// Under an ECH key the header rules still refuse a datagram before the
-    /// hold sees it, as they do without one.
+    /// Under an ECH key the header rules still refuse a datagram before the hold sees it, as they
+    /// do without one.
     #[test]
     fn the_header_rules_refuse_under_a_key_too() {
         let key = Arc::new(EchKey::generate("public.example", 7, 0).expect("a key"));
@@ -723,16 +670,14 @@ mod tests {
         assert!(drops.is_empty() && screening.flights() == 0);
     }
 
-    /// A reload that removes the key leaves no flight held, on the socket
-    /// path: a flight the receive path put in the hold under the key is gone
-    /// once [`Expected::set`] installs a policy without one, and the next
-    /// datagram is judged under the new policy, which with no names either is
-    /// the gate switched off, so quinn gets it untouched.
+    /// A reload that removes the key leaves no flight held, on the socket path: a flight the
+    /// receive path put in the hold under the key is gone once [`Expected::set`] installs a policy
+    /// without one, and the next datagram is judged under the new policy, which with no names
+    /// either is the gate switched off, so quinn gets it untouched.
     ///
-    /// The receive path reads the policy only under the lock `set` swaps it
-    /// under, so no receive call can screen under a key the reload has
-    /// already removed. What can strand a flight is a `set` that swaps the
-    /// policy and leaves the hold as it was, which this drives.
+    /// The receive path reads the policy only under the lock `set` swaps it under, so no receive
+    /// call can screen under a key the reload has already removed. What can strand a flight is a
+    /// `set` that swaps the policy and leaves the hold as it was, which this drives.
     #[tokio::test]
     async fn a_reload_that_removes_the_key_leaves_no_flight_held() {
         let key = Arc::new(EchKey::generate("public.example", 7, 0).expect("a key"));
@@ -749,8 +694,8 @@ mod tests {
             ..RecvMeta::default()
         };
 
-        // The first four bytes of a ClientHello that declares 256: a flight
-        // the hold keeps until the rest arrives.
+        // The first four bytes of a ClientHello that declares 256: a flight the hold keeps until
+        // the rest arrives.
         let first = sealed_initial(&[0x51; 8], 0, &[0x06, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00]);
         let mut datagram = first.clone();
         let (mut held, mut now) = (None, None);
@@ -771,9 +716,9 @@ mod tests {
         assert_eq!(expected.memory().hold.flights(), 0);
     }
 
-    /// The closed gate's rule reads the header form and the packet type and
-    /// nothing else: an Initial with or without the fixed bit, and not a
-    /// 0-RTT, Handshake, Retry or short-header packet, nor an empty datagram.
+    /// The closed gate's rule reads the header form and the packet type and nothing else: an
+    /// Initial with or without the fixed bit, and not a 0-RTT, Handshake, Retry or short-header
+    /// packet, nor an empty datagram.
     #[test]
     fn only_a_long_header_of_type_zero_starts_with_an_initial() {
         for first in [0xc0u8, 0x80, 0xcf, 0x8f] {
@@ -792,16 +737,16 @@ mod tests {
 
         assert_eq!(datagram[DCID_LENGTH_OFFSET], IMPOSSIBLE_CID_LENGTH);
         assert!(usize::from(datagram[DCID_LENGTH_OFFSET]) > MAX_CONNECTION_ID);
-        // Nothing else moved: the datagram keeps its length and its first bytes,
-        // so a GRO run's strides still line up.
+        // Nothing else moved: the datagram keeps its length and its first bytes, so a GRO run's
+        // strides still line up.
         assert_eq!(
             &datagram[..DCID_LENGTH_OFFSET],
             &[0xc0, 0x00, 0x00, 0x00, 0x01]
         );
     }
 
-    /// A flight dropped as `Unmatched` is reported at DEBUG with the reason
-    /// an operator reads, the peer's address beside it.
+    /// A flight dropped as `Unmatched` is reported at DEBUG with the reason an operator reads, the
+    /// peer's address beside it.
     #[test]
     fn an_unmatched_flight_is_logged_with_its_reason() {
         let remote = SocketAddr::from(([127, 0, 0, 1], 4433));

@@ -17,8 +17,8 @@ fn padding_and_ping_do_not_hide_the_crypto_frame() {
 
 #[test]
 fn an_ack_frame_is_skipped_by_its_own_shape() {
-    // ACK: largest 1, delay 0, range count 1, first range 0, then one range
-    // pair (gap 0, length 0); followed by the CRYPTO frame that matters.
+    // ACK: largest 1, delay 0, range count 1, first range 0, then one range pair (gap 0, length 0);
+    // followed by the CRYPTO frame that matters.
     let mut payload = vec![0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00];
     payload.extend_from_slice(&[0x06, 0x00, 0x01, b'x']);
 
@@ -39,8 +39,7 @@ fn a_stream_is_joined_from_fragments_in_any_order() {
     assert_eq!(stream.data.len(), 101);
 }
 
-/// A byte sent twice with two values is refused, and refusing it changes
-/// nothing that was there.
+/// A byte sent twice with two values is refused, and refusing it changes nothing that was there.
 #[test]
 fn a_fragment_that_disagrees_with_the_stream_is_refused_whole() {
     let mut stream = Stream::default();
@@ -68,8 +67,8 @@ fn a_fragment_past_the_hello_limit_is_refused() {
     );
 }
 
-/// The header reader is total: no input makes it panic, and none of the
-/// lengths in it can be trusted into an overflow.
+/// The header reader is total: no input makes it panic, and none of the lengths in it can be
+/// trusted into an overflow.
 #[test]
 fn the_initial_header_reader_is_total() {
     for byte in 0u16..=255 {
@@ -94,9 +93,8 @@ fn a_frame_walk_is_total_over_arbitrary_bytes() {
     }
 }
 
-/// A PADDING type written in more than one byte is read as PADDING, as
-/// `peek_varint` reads any varint, and a zero run after it is still skipped.
-/// One cut short ends the walk with `None`.
+/// A PADDING type written in more than one byte is read as PADDING, as `peek_varint` reads any
+/// varint, and a zero run after it is still skipped. One cut short ends the walk with `None`.
 #[test]
 fn a_non_minimal_padding_type_is_read_as_padding() {
     let mut payload = vec![0x40, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00];
@@ -163,8 +161,8 @@ fn one_differing_byte_inside_a_wholly_present_range_is_a_conflict() {
     assert_eq!(snapshot(&stream), before);
 }
 
-/// The buffer holds a zero in place of a byte that has not arrived, and a
-/// fragment that brings a different value there is not in conflict with it.
+/// The buffer holds a zero in place of a byte that has not arrived, and a fragment that brings a
+/// different value there is not in conflict with it.
 #[test]
 fn the_conflict_check_ignores_bytes_not_yet_arrived() {
     let bytes = filled(201, 11);
@@ -177,8 +175,8 @@ fn the_conflict_check_ignores_bytes_not_yet_arrived() {
     assert_eq!(stream.contiguous(), &bytes[..]);
 }
 
-/// A conflicting fragment that spans arrived bytes, missing ones and bytes
-/// past the end of the buffer grows nothing and sets nothing.
+/// A conflicting fragment that spans arrived bytes, missing ones and bytes past the end of the
+/// buffer grows nothing and sets nothing.
 #[test]
 fn a_refused_conflict_leaves_data_bitmap_and_prefix_unchanged() {
     let bytes = filled(400, 13);
@@ -210,9 +208,8 @@ fn the_prefix_advances_across_whole_words_into_a_partial_one() {
     assert_eq!(stream.contiguous(), &bytes[..]);
 }
 
-/// The frame walk and the reassembly as they were written before they read
-/// whole words, one byte per step, kept as the reference the differential
-/// tests below compare the module's code with.
+/// The frame walk and the reassembly as they were written before they read whole words, one byte
+/// per step, kept as the reference the differential tests below compare the module's code with.
 mod model {
     use crate::hello::MAX_INITIAL_FLIGHT;
     use crate::varint::peek_varint;
@@ -358,8 +355,8 @@ impl Rng {
     }
 }
 
-/// The byte a consistent sender puts at `at`. About one in five is zero, the
-/// value the buffer holds where a byte has not arrived.
+/// The byte a consistent sender puts at `at`. About one in five is zero, the value the buffer holds
+/// where a byte has not arrived.
 fn truth(at: usize, seed: u8) -> u8 {
     let [low, high, ..] = at.to_le_bytes();
     let byte = low.wrapping_mul(0x9d) ^ high.rotate_left(3) ^ seed;
@@ -403,9 +400,9 @@ fn fragment(rng: &mut Rng, base: usize, seed: u8) -> (u64, Vec<u8>) {
     (u64::try_from(start).unwrap(), bytes)
 }
 
-/// The word-wise reassembly ends every insert in the state the per-byte one
-/// ends it in, for overlapping, duplicate, conflicting, empty and oversized
-/// fragments at word edges and at the flight limit.
+/// The word-wise reassembly ends every insert in the state the per-byte one ends it in, for
+/// overlapping, duplicate, conflicting, empty and oversized fragments at word edges and at the
+/// flight limit.
 #[test]
 fn stream_insert_matches_the_per_byte_model() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -479,8 +476,8 @@ fn put_small(rng: &mut Rng, payload: &mut Vec<u8>) {
     put_any_varint(rng, payload, value);
 }
 
-/// One payload for the frame walk differential, built from frames an Initial
-/// may carry and from the bytes that end a walk.
+/// One payload for the frame walk differential, built from frames an Initial may carry and from the
+/// bytes that end a walk.
 fn frames_payload(rng: &mut Rng) -> Vec<u8> {
     let mut payload = Vec::new();
     for _ in 0..=rng.below(8) {
@@ -557,8 +554,8 @@ fn frames_payload(rng: &mut Rng) -> Vec<u8> {
     payload
 }
 
-/// The frame walk that skips zero runs returns, for every payload, what the
-/// walk that read one varint per PADDING byte returned.
+/// The frame walk that skips zero runs returns, for every payload, what the walk that read one
+/// varint per PADDING byte returned.
 #[test]
 fn crypto_frames_matches_the_per_byte_model() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);

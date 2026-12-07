@@ -1,5 +1,5 @@
-//! The fuzz workflows: every target is run, the withheld input stays out of the
-//! log, and the nightly toolchains agree.
+//! The fuzz workflows: every target is run, the withheld input stays out of the log, and the
+//! nightly toolchains agree.
 
 use super::*;
 
@@ -12,10 +12,9 @@ fn workflow_nightly(name: &str) -> String {
         .to_owned()
 }
 
-/// fuzz.yml runs the targets its matrix lists, so a target missing from the
-/// list is compiled by ci.yml and never run. The list is held equal to the
-/// files in `fuzz/fuzz_targets/` and to the `[[bin]]` names in
-/// `fuzz/Cargo.toml`, which is where `cargo fuzz run <name>` looks.
+/// fuzz.yml runs the targets its matrix lists, so a target missing from the list is compiled by
+/// ci.yml and never run. The list is held equal to the files in `fuzz/fuzz_targets/` and to the
+/// `[[bin]]` names in `fuzz/Cargo.toml`, which is where `cargo fuzz run <name>` looks.
 #[test]
 fn the_fuzz_workflow_runs_every_target() {
     let root = repo_root();
@@ -63,19 +62,16 @@ fn fuzz_target_files() -> BTreeSet<String> {
         .collect()
 }
 
-/// A pull request that changes the code the fuzz targets call runs every
-/// target.
+/// A pull request that changes the code the fuzz targets call runs every target.
 ///
-/// fuzz.yml's `fuzz` job runs on a pull request only when `fuzz/` or the
-/// workflow changes, and ci.yml only type-checks the targets. The `smoke` job
-/// runs on a pull request that changes `src/`, `Cargo.toml` or `Cargo.lock`
-/// and not `fuzz/`: it builds every target once and runs each for a fixed
-/// number of inputs under the run's limits, the withheld targets through the
-/// filter. Its list is held equal to the matrix, which
-/// [`the_fuzz_workflow_runs_every_target`] holds equal to the files, and the
-/// files are compared here too. It uses the toolchain and the cargo-fuzz
-/// install of the `fuzz` job. The two `if:` lines decide which of the two
-/// jobs a pull request runs, so they are pinned whole.
+/// fuzz.yml's `fuzz` job runs on a pull request only when `fuzz/` or the workflow changes, and
+/// ci.yml only type-checks the targets. The `smoke` job runs on a pull request that changes `src/`,
+/// `Cargo.toml` or `Cargo.lock` and not `fuzz/`: it builds every target once and runs each for a
+/// fixed number of inputs under the run's limits, the withheld targets through the filter. Its list
+/// is held equal to the matrix, which [`the_fuzz_workflow_runs_every_target`] holds equal to the
+/// files, and the files are compared here too. It uses the toolchain and the cargo-fuzz install of
+/// the `fuzz` job. The two `if:` lines decide which of the two jobs a pull request runs, so they
+/// are pinned whole.
 #[test]
 fn the_fuzz_smoke_job_runs_every_target() {
     let pull_request = trigger_code("fuzz.yml", "pull_request");
@@ -145,20 +141,18 @@ fn the_fuzz_smoke_job_runs_every_target() {
     }
 }
 
-/// `fuzz/withhold-input.awk` is what keeps a failing input of the
-/// pre-authentication targets out of a public log. It is run here over the
-/// output of a failed run, with the input in every form the tools print it:
-/// the oracle's panic message, libFuzzer's hex, text and base64 lines, and
-/// cargo-fuzz's `Debug` line after the `artifact_prefix=` line. The text form
-/// begins with bytes the input chose, here ones that look like a line the
-/// filter prints. The panic location and both stack traces must come through.
+/// `fuzz/withhold-input.awk` is what keeps a failing input of the pre-authentication targets out of
+/// a public log. It is run here over the output of a failed run, with the input in every form the
+/// tools print it: the oracle's panic message, libFuzzer's hex, text and base64 lines, and
+/// cargo-fuzz's `Debug` line after the `artifact_prefix=` line. The text form begins with bytes the
+/// input chose, here ones that look like a line the filter prints. The panic location and both
+/// stack traces must come through.
 #[test]
 fn the_fuzz_filter_withholds_the_failing_input_in_every_form() {
     let root = repo_root();
 
-    // The targets that cover code run before authentication, as
-    // fuzz/README.md names them, are all withheld, and every withheld name is
-    // a target.
+    // The targets that cover code run before authentication, as fuzz/README.md names them, are all
+    // withheld, and every withheld name is a target.
     let withheld: Vec<String> = workflow_code("fuzz.yml")
         .iter()
         .filter_map(|line| line.trim().strip_prefix("WITHHELD: "))
@@ -179,9 +173,8 @@ fn the_fuzz_filter_withholds_the_failing_input_in_every_form() {
         );
     }
 
-    // In the Fuzz step of the `fuzz` job, a withheld target's run goes through
-    // the filter, with a trace to keep, and under `pipefail`, so the run's own
-    // status decides the step.
+    // In the Fuzz step of the `fuzz` job, a withheld target's run goes through the filter, with a
+    // trace to keep, and under `pipefail`, so the run's own status decides the step.
     let steps = job_steps("fuzz.yml", "fuzz");
     let step = steps
         .iter()
@@ -316,14 +309,12 @@ Reproduce with:
 
 /// The ASan job fails when its library filter runs no test.
 ///
-/// `--lib tls::` is a name filter, and a filter that matches no test runs none
-/// and exits 0, so a rename of the `tls` module or of its test module would
-/// leave the job green with nothing run under the sanitizer. The job keeps the
-/// filtered run's output and requires a passing count of one or more, the guard
-/// fuzz.yml's seed step puts on its own filter. `pipefail` keeps cargo's exit
-/// status through the `tee`. The `--test` half needs no guard, because cargo
-/// refuses a test target that does not exist; it is held here so that no
-/// target leaves the list unseen.
+/// `--lib tls::` is a name filter, and a filter that matches no test runs none and exits 0, so a
+/// rename of the `tls` module or of its test module would leave the job green with nothing run
+/// under the sanitizer. The job keeps the filtered run's output and requires a passing count of one
+/// or more, the guard fuzz.yml's seed step puts on its own filter. `pipefail` keeps cargo's exit
+/// status through the `tee`. The `--test` half needs no guard, because cargo refuses a test target
+/// that does not exist; it is held here so that no target leaves the list unseen.
 #[test]
 fn the_asan_job_fails_when_its_library_filter_runs_no_test() {
     let code = job_code("asan.yml", "asan");
@@ -372,14 +363,13 @@ fn the_asan_job_fails_when_its_library_filter_runs_no_test() {
     }
 }
 
-/// The corpus minimisation runs a target under the limits of the run that
-/// grew the corpus, and its output goes through the same filter.
+/// The corpus minimisation runs a target under the limits of the run that grew the corpus, and its
+/// output goes through the same filter.
 ///
-/// `cargo fuzz cmin` runs the target over every input in the corpus. With
-/// libFuzzer's default limits, an input the run admitted under its own limits
-/// could fail there, and for a withheld target its bytes would then reach the
-/// public log unfiltered. The limits are one value in the workflow's `env`, so
-/// the commands cannot drift apart, and both steps choose the filter from the
+/// `cargo fuzz cmin` runs the target over every input in the corpus. With libFuzzer's default
+/// limits, an input the run admitted under its own limits could fail there, and for a withheld
+/// target its bytes would then reach the public log unfiltered. The limits are one value in the
+/// workflow's `env`, so the commands cannot drift apart, and both steps choose the filter from the
 /// same `WITHHELD` list.
 #[test]
 fn the_corpus_minimisation_runs_with_the_runs_limits_and_filter() {

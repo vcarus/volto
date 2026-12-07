@@ -1,9 +1,8 @@
 use super::file::{single_config, x25519_from_pkcs8};
 use super::*;
 
-/// The key file's text is written into a string sized for it before the
-/// first byte, so it is never moved to a larger buffer and no copy of the
-/// private key's base64 is left in a freed one.
+/// The key file's text is written into a string sized for it before the first byte, so it is never
+/// moved to a larger buffer and no copy of the private key's base64 is left in a freed one.
 #[test]
 fn the_key_file_text_is_written_into_a_buffer_of_its_own_size() {
     for public_name in ["public.example", "a.much.longer.public.name.example"] {
@@ -13,8 +12,8 @@ fn the_key_file_text_is_written_into_a_buffer_of_its_own_size() {
     }
 }
 
-/// A generated key written out and read back is the same key: the same
-/// ECHConfigList, config_id and public name, and the same file text.
+/// A generated key written out and read back is the same key: the same ECHConfigList, config_id and
+/// public name, and the same file text.
 #[test]
 fn a_key_file_reads_back_as_the_key_that_wrote_it() {
     let key = EchKey::generate("public.example", 7, 32).expect("generate");
@@ -36,8 +35,8 @@ fn a_key_file_reads_back_as_the_key_that_wrote_it() {
     assert_ne!(other.config_list(), key.config_list());
 }
 
-/// The same private bytes give the same ECHConfigList, which is what lets
-/// the fuzz target and its seeds agree on a key; other bytes do not.
+/// The same private bytes give the same ECHConfigList, which is what lets the fuzz target and its
+/// seeds agree on a key; other bytes do not.
 #[test]
 fn the_same_private_bytes_give_the_same_list() {
     let key =
@@ -49,9 +48,8 @@ fn the_same_private_bytes_give_the_same_list() {
     assert_eq!(back.config_list(), key(0x42).config_list());
 }
 
-/// The list carries what the file fixes: version 0xfe0d, the config_id, the
-/// X25519 KEM, the two suites `SSL_marshal_ech_config` writes, the maximum
-/// name length and the public name.
+/// The list carries what the file fixes: version 0xfe0d, the config_id, the X25519 KEM, the two
+/// suites `SSL_marshal_ech_config` writes, the maximum name length and the public name.
 #[test]
 fn the_list_carries_the_fields_the_key_was_generated_with() {
     let key = EchKey::generate("public.example", 9, 40).expect("generate");
@@ -74,8 +72,8 @@ fn the_list_carries_the_fields_the_key_was_generated_with() {
     assert_eq!(rest[26..], [0x00, 0x00]);
 }
 
-/// The PKCS#8 form written for the private key is one AWS-LC's parser reads
-/// back as the same X25519 key.
+/// The PKCS#8 form written for the private key is one AWS-LC's parser reads back as the same X25519
+/// key.
 #[test]
 fn the_private_key_is_written_as_pkcs8_x25519() {
     let key = EchKey::generate("public.example", 1, 0).expect("generate");
@@ -174,9 +172,9 @@ fn a_bad_key_file_is_refused_with_its_reason() {
     refused(&text, "not an X25519 key");
 }
 
-/// A refused key file reports only its own AWS-LC errors. An error an
-/// earlier call left on the thread's queue is not reported as its cause:
-/// here the one aws-lc-rs leaves when a packet does not open.
+/// A refused key file reports only its own AWS-LC errors. An error an earlier call left on the
+/// thread's queue is not reported as its cause: here the one aws-lc-rs leaves when a packet does
+/// not open.
 #[test]
 fn a_refused_key_file_reports_no_stale_error() {
     let key = EchKey::generate("public.example", 1, 0).expect("generate");
@@ -192,8 +190,7 @@ fn a_refused_key_file_reports_no_stale_error() {
     assert!(!message.contains("BAD_DECRYPT"), "{message}");
 }
 
-/// A set picks its key by config_id and refuses a previous key that shares
-/// the current key's.
+/// A set picks its key by config_id and refuses a previous key that shares the current key's.
 #[test]
 fn a_key_set_picks_by_config_id_and_refuses_one_config_id_twice() {
     let current = Arc::new(EchKey::generate("public.example", 2, 0).expect("a key"));
@@ -224,8 +221,7 @@ fn a_key_set_picks_by_config_id_and_refuses_one_config_id_twice() {
     );
 }
 
-/// A previous key file that does not load is reported under its own
-/// configuration key.
+/// A previous key file that does not load is reported under its own configuration key.
 #[test]
 fn a_bad_previous_key_file_is_named_by_its_own_key() {
     let dir = crate::tls::tests::scratch();
@@ -288,8 +284,8 @@ fn public_names_a_client_would_ignore_are_refused() {
     ] {
         let error = check_public_name(bad).expect_err(bad);
         assert!(format!("{error}").contains(says), "{bad:?}: {error}");
-        // AWS-LC refuses the same names, so the check is no stricter than
-        // what `SSL_marshal_ech_config` does on its own.
+        // AWS-LC refuses the same names, so the check is no stricter than what
+        // `SSL_marshal_ech_config` does on its own.
         assert!(EchKey::generate(bad, 1, 0).is_err(), "{bad:?}");
         assert!(
             marshal_config(&hpke, 1, bad, 0).is_err(),

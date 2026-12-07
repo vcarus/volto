@@ -1,5 +1,5 @@
-//! The target addresses that recently did not answer a connect attempt, which
-//! a TCP tunnel's walk tries after a target's other addresses (D134).
+//! The target addresses that recently did not answer a connect attempt, which a TCP tunnel's walk
+//! tries after a target's other addresses (D134).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,43 +10,37 @@ use tokio::time::Instant;
 
 use super::walk::{Later, Walk, first_reachable_then};
 
-/// How long an address that did not answer is tried after a target's other
-/// addresses, counted from the most recent attempt on it that did not answer
-/// (D134).
+/// How long an address that did not answer is tried after a target's other addresses, counted from
+/// the most recent attempt on it that did not answer (D134).
 ///
-/// Our own rule, not a protocol number. Long enough that an address which
-/// accepts nothing is not tried first again on every request in that time. An
-/// address that was slow once costs at most this long behind the target's
-/// other addresses, and it is still tried in its turn, so it can answer and be
-/// forgotten sooner.
+/// Our own rule, not a protocol number. Long enough that an address which accepts nothing is not
+/// tried first again on every request in that time. An address that was slow once costs at most
+/// this long behind the target's other addresses, and it is still tried in its turn, so it can
+/// answer and be forgotten sooner.
 pub const SLOW_ADDRESS_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 /// The most addresses [`SlowAddresses`] holds at once (D134).
 ///
-/// Our own rule, not a protocol number. An authenticated client can add an
-/// address only by making this host dial it and wait for at least
-/// [`super::CONNECT_ATTEMPT_DELAY`], one tunnel per try. The table never
-/// grows past this bound, and a full table drops its expired entries first
-/// and then the entry that did not answer longest ago.
+/// Our own rule, not a protocol number. An authenticated client can add an address only by making
+/// this host dial it and wait for at least [`super::CONNECT_ATTEMPT_DELAY`], one tunnel per try.
+/// The table never grows past this bound, and a full table drops its expired entries first and then
+/// the entry that did not answer longest ago.
 ///
-/// What a client can do to another client's tunnels through the table is
-/// bounded by what an entry does. It can push an address out, which puts that
-/// address back in resolution order. It can also put an address in: a name it
-/// controls that resolves to an address which needs longer than the delay to
-/// connect, beside an address of its own that answers at once, records the
-/// first one. For [`SLOW_ADDRESS_LIFETIME`] every tunnel then starts that
-/// address after its target's other addresses. No address is skipped, so the
-/// cost to the other tunnel is the place in the order, and a target with one
-/// address is walked as before.
+/// What a client can do to another client's tunnels through the table is bounded by what an entry
+/// does. It can push an address out, which puts that address back in resolution order. It can also
+/// put an address in: a name it controls that resolves to an address which needs longer than the
+/// delay to connect, beside an address of its own that answers at once, records the first one. For
+/// [`SLOW_ADDRESS_LIFETIME`] every tunnel then starts that address after its target's other
+/// addresses. No address is skipped, so the cost to the other tunnel is the place in the order, and
+/// a target with one address is walked as before.
 pub const SLOW_ADDRESS_CAPACITY: usize = 256;
 
-/// The target addresses that recently did not answer a connect attempt, with
-/// when each last did not answer (D134).
+/// The target addresses that recently did not answer a connect attempt, with when each last did not
+/// answer (D134).
 ///
-/// One table for a server, shared by every connection, because what it
-/// records is this host's route to an address, and a client spreads its
-/// requests over many connections. Nothing is persisted. The lock is a
-/// `std::sync::Mutex`, held for one map operation and never across an await.
+/// One table for a server, shared by every connection, because what it records is this host's route
+/// to an address, and a client spreads its requests over many connections. Nothing is persisted.
+/// The lock is a `std::sync::Mutex`, held for one map operation and never across an await.
 #[derive(Debug, Default)]
 pub struct SlowAddresses {
     missed: Mutex<HashMap<SocketAddr, Instant>>,
@@ -59,8 +53,8 @@ impl SlowAddresses {
         Self::default()
     }
 
-    /// How long ago `address` last did not answer, or `None` when it is not
-    /// remembered or that was [`SLOW_ADDRESS_LIFETIME`] or longer ago.
+    /// How long ago `address` last did not answer, or `None` when it is not remembered or that was
+    /// [`SLOW_ADDRESS_LIFETIME`] or longer ago.
     pub(crate) fn since(&self, address: SocketAddr) -> Option<Duration> {
         let mut missed = self.lock();
         let at = *missed.get(&address)?;
@@ -96,12 +90,11 @@ impl SlowAddresses {
         self.lock().remove(&address);
     }
 
-    /// [`first_reachable_then`] with this table: the walk orders the addresses
-    /// by what the table remembers, and the table then learns what the walk
-    /// found.
+    /// [`first_reachable_then`] with this table: the walk orders the addresses by what the table
+    /// remembers, and the table then learns what the walk found.
     ///
-    /// The one place the two are joined, so a TCP tunnel and the tests of the
-    /// walk run the same composition. The other arguments are the walk's own.
+    /// The one place the two are joined, so a TCP tunnel and the tests of the walk run the same
+    /// composition. The other arguments are the walk's own.
     pub(crate) async fn walk<T, D, F, L, S, G>(
         &self,
         first: Vec<SocketAddr>,
@@ -131,8 +124,8 @@ impl SlowAddresses {
         walk
     }
 
-    /// Records what `walk` learned: each address that did not answer is
-    /// remembered, and the address that answered is forgotten.
+    /// Records what `walk` learned: each address that did not answer is remembered, and the address
+    /// that answered is forgotten.
     fn learn<T>(&self, walk: &Walk<T>) {
         for address in &walk.silent {
             self.record(*address);
@@ -148,8 +141,8 @@ impl SlowAddresses {
         self.lock().len()
     }
 
-    /// Poisoning would mean a panic inside one map operation, which leaves
-    /// the map whole. The alternative is a panic on a tunnel's setup path.
+    /// Poisoning would mean a panic inside one map operation, which leaves the map whole. The
+    /// alternative is a panic on a tunnel's setup path.
     fn lock(&self) -> MutexGuard<'_, HashMap<SocketAddr, Instant>> {
         self.missed.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -160,8 +153,8 @@ mod tests {
     use super::*;
     use crate::tunnel::lab::{Dial, at, ms, new_lab, reached};
 
-    /// A remembered address that answers is forgotten, so the walk after
-    /// that tries it in resolution order again (D134).
+    /// A remembered address that answers is forgotten, so the walk after that tries it in
+    /// resolution order again (D134).
     #[tokio::test(start_paused = true)]
     async fn a_remembered_address_that_answers_is_forgotten() {
         let lab = new_lab();
@@ -206,9 +199,8 @@ mod tests {
         );
     }
 
-    /// [`SLOW_ADDRESS_LIFETIME`] after it last did not answer, a remembered
-    /// address is tried in resolution order again, and not a millisecond
-    /// before (D134).
+    /// [`SLOW_ADDRESS_LIFETIME`] after it last did not answer, a remembered address is tried in
+    /// resolution order again, and not a millisecond before (D134).
     ///
     /// [`SLOW_ADDRESS_LIFETIME`]: crate::tunnel::SLOW_ADDRESS_LIFETIME
     #[tokio::test(start_paused = true)]
@@ -243,10 +235,9 @@ mod tests {
         );
     }
 
-    /// The table holds at most [`SLOW_ADDRESS_CAPACITY`] addresses. A new
-    /// address in a full table takes the place of the expired entries
-    /// first, and when none has expired, of the entry that did not answer
-    /// longest ago (D134).
+    /// The table holds at most [`SLOW_ADDRESS_CAPACITY`] addresses. A new address in a full table
+    /// takes the place of the expired entries first, and when none has expired, of the entry that
+    /// did not answer longest ago (D134).
     ///
     /// [`SLOW_ADDRESS_CAPACITY`]: crate::tunnel::SLOW_ADDRESS_CAPACITY
     #[tokio::test(start_paused = true)]
@@ -267,8 +258,8 @@ mod tests {
         }
         assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
 
-        // Entries 0 to 9 have expired, 9 at this very instant, and they stay
-        // until a full table drops them.
+        // Entries 0 to 9 have expired, 9 at this very instant, and they stay until a full table
+        // drops them.
         tokio::time::advance(SLOW_ADDRESS_LIFETIME + ms(9_000) - ms(256_000)).await;
         assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
         let new = numbered(SLOW_ADDRESS_CAPACITY);
@@ -289,8 +280,7 @@ mod tests {
         assert!(table.since(numbered(11)).is_some());
         assert!(table.since(new).is_some());
 
-        // An address already in a full table is refreshed in place, and
-        // nothing is dropped for it.
+        // An address already in a full table is refreshed in place, and nothing is dropped for it.
         table.record(numbered(11));
         assert_eq!(table.len(), SLOW_ADDRESS_CAPACITY);
         assert_eq!(table.since(numbered(11)), Some(ms(0)));

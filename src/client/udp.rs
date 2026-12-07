@@ -1,26 +1,21 @@
-//! One UDP association: a SOCKS5 `UDP ASSOCIATE`, carried as one CONNECT-UDP
-//! request per target.
+//! One UDP association: a SOCKS5 `UDP ASSOCIATE`, carried as one CONNECT-UDP request per target.
 //!
-//! The association has a UDP socket on the loopback address its TCP
-//! connection arrived on, with a port the system chooses, and lives as long
-//! as that TCP connection. It takes datagrams only from loopback, and only
-//! from the first address that sends one; that address is the SOCKS5 client.
-//! Each datagram names a target in its header. The first datagram for a
-//! target opens a flow to it, and the server's replies come back with a
-//! header that names the target as the client's datagrams did.
+//! The association has a UDP socket on the loopback address its TCP connection arrived on, with a
+//! port the system chooses, and lives as long as that TCP connection. It takes datagrams only from
+//! loopback, and only from the first address that sends one; that address is the SOCKS5 client.
+//! Each datagram names a target in its header. The first datagram for a target opens a flow to it,
+//! and the server's replies come back with a header that names the target as the client's datagrams
+//! did.
 //!
-//! * `table`: which targets have a flow, with the bound, the timeout and its
-//!   timer.
+//! * `table`: which targets have a flow, with the bound, the timeout and its timer.
 //! * `flow`: one target's CONNECT-UDP request.
 //!
-//! A flow needs a permit from the link, which allows
-//! [`super::MAX_UDP_FLOWS`] open flows over every association together. When
-//! none is free, the association ends its own flow used longest ago and
-//! gives that flow's permit to the new one. An association with no open
-//! flow drops the datagram.
+//! A flow needs a permit from the link, which allows [`super::MAX_UDP_FLOWS`] open flows over every
+//! association together. When none is free, the association ends its own flow used longest ago and
+//! gives that flow's permit to the new one. An association with no open flow drops the datagram.
 //!
-//! Every datagram dropped is counted by its reason, and the counts are in
-//! the association's one debug line. No drop is logged on its own.
+//! Every datagram dropped is counted by its reason, and the counts are in the association's one
+//! debug line. No drop is logged on its own.
 
 mod flow;
 mod table;
@@ -44,18 +39,17 @@ pub(super) use flow::request_fields;
 use flow::{Outcome, Reply};
 use table::{Delivery, Table};
 
-/// How long a flow may carry nothing in either direction before it ends, and
-/// how long a target the server answered 4xx stays refused: the server's
-/// default `limits.udp_session_timeout`.
+/// How long a flow may carry nothing in either direction before it ends, and how long a target the
+/// server answered 4xx stays refused: the server's default `limits.udp_session_timeout`.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(crate::config::DEFAULT_UDP_SESSION_TIMEOUT);
 
-/// The payloads each queue of an association holds: the queue into each
-/// flow, and the one that carries every flow's replies back.
+/// The payloads each queue of an association holds: the queue into each flow, and the one that
+/// carries every flow's replies back.
 ///
-/// A flow's queue fills while its connection is opened and its request is
-/// sent, and while a capsule waits on the server's flow control. 64 holds the
-/// first flight of many QUIC handshakes at once, and at most about 4 MB of
-/// payloads of the largest size. A full queue drops, and the drop is counted.
+/// A flow's queue fills while its connection is opened and its request is sent, and while a capsule
+/// waits on the server's flow control. 64 holds the first flight of many QUIC handshakes at once,
+/// and at most about 4 MB of payloads of the largest size. A full queue drops, and the drop is
+/// counted.
 const QUEUE: usize = 64;
 
 /// Serves one `UDP ASSOCIATE` on `local`, whose request has been read.
@@ -131,8 +125,7 @@ struct Association {
     link: Arc<Link>,
     /// Cloned into every flow, for its replies.
     replies: mpsc::Sender<Reply>,
-    /// The datagram [`Association::give`] writes, kept so that its
-    /// allocation serves every reply.
+    /// The datagram [`Association::give`] writes, kept so that its allocation serves every reply.
     reply: Vec<u8>,
     record: Record,
 }
@@ -160,11 +153,9 @@ struct Dropped {
     malformed: u64,
     /// For a flow whose queue was full.
     full: u64,
-    /// For a target the server refused, or whose request failed a moment
-    /// ago.
+    /// For a target the server refused, or whose request failed a moment ago.
     refused: u64,
-    /// For a new target, when the link's every flow was open and this
-    /// association had none to end.
+    /// For a new target, when the link's every flow was open and this association had none to end.
     no_slot: u64,
     /// From the server, when the write to the SOCKS5 client failed.
     unsent: u64,
@@ -177,8 +168,7 @@ impl Association {
         let mut ignored = [0; 64];
         loop {
             tokio::select! {
-                // The association ends with its TCP connection. Bytes on it
-                // mean nothing.
+                // The association ends with its TCP connection. Bytes on it mean nothing.
                 read = local.read(&mut ignored) => {
                     if !matches!(read, Ok(read) if read > 0) {
                         break;
@@ -200,16 +190,15 @@ impl Association {
                 () = self.table.due() => self.table.expire(Instant::now()),
             }
         }
-        // Each flow sees its queue close, or its next reply refused, and ends
-        // its request. A flow is not aborted, because one cut off inside a
-        // capsule write would leave a half-written frame on its stream.
+        // Each flow sees its queue close, or its next reply refused, and ends its request. A flow
+        // is not aborted, because one cut off inside a capsule write would leave a half-written
+        // frame on its stream.
         self.table = Table::default();
         drop(returned);
         while self.flows.join_next().await.is_some() {}
     }
 
-    /// Takes one datagram from `from`, and hands its payload to the flow for
-    /// its target.
+    /// Takes one datagram from `from`, and hands its payload to the flow for its target.
     fn take(&mut self, datagram: &[u8], from: SocketAddr) {
         if !from.ip().is_loopback() || *self.client.get_or_insert(from) != from {
             self.record.dropped.foreign += 1;
@@ -250,12 +239,10 @@ impl Association {
         self.record.sent.add(payload.len());
     }
 
-    /// Opens a flow to `target` with `first` in its queue, and says whether
-    /// it opened.
+    /// Opens a flow to `target` with `first` in its queue, and says whether it opened.
     ///
-    /// The flow takes a free permit from the link, or else the permit of this
-    /// association's flow used longest ago, which ends. With neither, no flow
-    /// opens.
+    /// The flow takes a free permit from the link, or else the permit of this association's flow
+    /// used longest ago, which ends. With neither, no flow opens.
     fn open(&mut self, target: Arc<Address>, first: Bytes, now: Instant) -> bool {
         let Some(permit) = self
             .link
@@ -279,8 +266,7 @@ impl Association {
         true
     }
 
-    /// Writes `reply` to the SOCKS5 client, behind a header that names its
-    /// target.
+    /// Writes `reply` to the SOCKS5 client, behind a header that names its target.
     async fn give(&mut self, reply: Reply) {
         // A flow exists only after the client has sent.
         let Some(client) = self.client else {

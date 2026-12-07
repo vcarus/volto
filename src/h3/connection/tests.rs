@@ -4,8 +4,8 @@ use bytes::BytesMut;
 use crate::h3::error::Violation;
 use crate::h3::handle::{Established, Handle, Shared};
 
-/// The stream ids of client-initiated bidirectional streams are multiples
-/// of four, so "the next one" is four past the last (RFC 9000 §2.1).
+/// The stream ids of client-initiated bidirectional streams are multiples of four, so "the next
+/// one" is four past the last (RFC 9000 §2.1).
 #[test]
 fn the_goaway_identifier_is_the_first_request_not_served() {
     assert_eq!(REQUEST_STREAM_STEP, 4);
@@ -14,9 +14,9 @@ fn the_goaway_identifier_is_the_first_request_not_served() {
     assert_eq!(next_request_id(Some(16)), 20);
 }
 
-/// The identifier is written as a QUIC varint, so the arithmetic must stay
-/// inside one however absurd the stream id it starts from. A saturating
-/// `u64::MAX` would reach `put_varint`'s assertion instead of the wire.
+/// The identifier is written as a QUIC varint, so the arithmetic must stay inside one however
+/// absurd the stream id it starts from. A saturating `u64::MAX` would reach `put_varint`'s
+/// assertion instead of the wire.
 #[test]
 fn the_goaway_identifier_stays_inside_a_varint() {
     let max = crate::varint::VARINT_MAX;
@@ -27,8 +27,7 @@ fn the_goaway_identifier_stays_inside_a_varint() {
             identifier <= max,
             "{last_accepted} produced {identifier}, past the varint maximum"
         );
-        // Encodable is the property that matters: this is the call
-        // `shutdown` makes.
+        // Encodable is the property that matters: this is the call `shutdown` makes.
         let mut buf = BytesMut::new();
         put_varint(&mut buf, identifier);
     }
@@ -36,8 +35,7 @@ fn the_goaway_identifier_stays_inside_a_varint() {
     assert_eq!(next_request_id(Some(max - REQUEST_STREAM_STEP)), max);
 }
 
-/// The usual case, and the one that must cost nothing: the frame was read
-/// before the request asked.
+/// The usual case, and the one that must cost nothing: the frame was read before the request asked.
 #[tokio::test(start_paused = true)]
 async fn settings_that_were_read_are_not_waited_for() {
     let shared = Shared::default();
@@ -51,9 +49,8 @@ async fn settings_that_were_read_are_not_waited_for() {
     assert!(settings.datagrams());
 }
 
-/// The case the wait exists for: the request is here first, and the frame
-/// is read a moment later. The wait ends then and not at the bound, and
-/// the flag already says what the frame said.
+/// The case the wait exists for: the request is here first, and the frame is read a moment later.
+/// The wait ends then and not at the bound, and the flag already says what the frame said.
 #[tokio::test(start_paused = true)]
 async fn the_wait_ends_when_the_settings_are_read() {
     const LATER: Duration = Duration::from_millis(100);
@@ -75,8 +72,8 @@ async fn the_wait_ends_when_the_settings_are_read() {
     }
 }
 
-/// A peer that sends no SETTINGS holds a request until the bound and no
-/// longer, and the request is then served without datagrams.
+/// A peer that sends no SETTINGS holds a request until the bound and no longer, and the request is
+/// then served without datagrams.
 #[tokio::test(start_paused = true)]
 async fn the_wait_ends_at_the_bound() {
     let shared = Shared::default();
@@ -89,9 +86,8 @@ async fn the_wait_ends_at_the_bound() {
     assert!(!settings.datagrams());
 }
 
-/// The bound runs from the handshake, so a request that arrives after it
-/// does not wait: a peer that never sends SETTINGS pays once per
-/// connection and not once per session.
+/// The bound runs from the handshake, so a request that arrives after it does not wait: a peer that
+/// never sends SETTINGS pays once per connection and not once per session.
 #[tokio::test(start_paused = true)]
 async fn a_request_after_the_bound_does_not_wait() {
     let shared = Shared::default();
@@ -117,11 +113,11 @@ async fn the_wait_ends_with_the_connection() {
     assert_eq!(start.elapsed(), Duration::ZERO);
 }
 
-/// A quiet close after a violation reports the violation, as every other
-/// close for a reason of this endpoint's own does.
+/// A quiet close after a violation reports the violation, as every other close for a reason of this
+/// endpoint's own does.
 ///
-/// The violation closed the connection first, and the quiet close graded
-/// as routine would otherwise hide it from the closing log line.
+/// The violation closed the connection first, and the quiet close graded as routine would otherwise
+/// hide it from the closing log line.
 #[tokio::test]
 async fn a_quiet_close_does_not_hide_an_earlier_violation() {
     let (_client, server) = crate::quic::tests::default_loopback_pair().await;
@@ -143,8 +139,8 @@ async fn a_quiet_close_does_not_hide_an_earlier_violation() {
     assert_eq!(reported.code(), Code::H3_FRAME_UNEXPECTED, "{reported}");
 }
 
-/// A GOAWAY write that fails because a violation already closed the
-/// connection reports that violation, and not quinn's "closed".
+/// A GOAWAY write that fails because a violation already closed the connection reports that
+/// violation, and not quinn's "closed".
 #[tokio::test]
 async fn a_goaway_after_a_violation_reports_the_violation() {
     let (_client, server) = crate::quic::tests::default_loopback_pair().await;

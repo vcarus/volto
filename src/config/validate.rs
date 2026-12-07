@@ -12,11 +12,10 @@ use super::{
 impl Config {
     /// Checks everything that TOML deserialization cannot express.
     ///
-    /// Every error names the offending field so the operator does not have to
-    /// guess which key is wrong. Startup, `--check-config` and a reload all
-    /// call this, so each of them refuses what it refuses.
-    /// Checks are ordered cheapest first, so a syntactic mistake is reported
-    /// without touching the filesystem.
+    /// Every error names the offending field so the operator does not have to guess which key is
+    /// wrong. Startup, `--check-config` and a reload all call this, so each of them refuses what it
+    /// refuses. Checks are ordered cheapest first, so a syntactic mistake is reported without
+    /// touching the filesystem.
     pub fn validate(&self) -> Result<()> {
         validate_log_level(&self.log.level)?;
         validate_server(&self.server)?;
@@ -33,9 +32,8 @@ impl Config {
 
 /// `security.require_ech` needs `server.ech_key`.
 ///
-/// Without a key no ClientHello can open, so the gate would drop every client
-/// without a word, which is the silent misconfiguration D106's validation
-/// exists to refuse.
+/// Without a key no ClientHello can open, so the gate would drop every client without a word, which
+/// is the silent misconfiguration D106's validation exists to refuse.
 fn validate_require_ech(security: &Security, server: &Server) -> Result<()> {
     if security.require_ech && server.ech_key.is_none() {
         bail!(
@@ -48,11 +46,10 @@ fn validate_require_ech(security: &Security, server: &Server) -> Result<()> {
 
 /// `server.ech_previous_key` needs `server.ech_key`.
 ///
-/// The previous key is the one a rotation still accepts beside the current
-/// one, so without a current key there is nothing for the clients to move to
-/// and no ECHConfigList to send as retry configs. That the two keys differ in
-/// config_id needs both files, and [`validate_certificate_paths`]
-/// checks it with them (`EchKeySet::load`).
+/// The previous key is the one a rotation still accepts beside the current one, so without a
+/// current key there is nothing for the clients to move to and no ECHConfigList to send as retry
+/// configs. That the two keys differ in config_id needs both files, and
+/// [`validate_certificate_paths`] checks it with them (`EchKeySet::load`).
 fn validate_ech_previous_key(server: &Server) -> Result<()> {
     if server.ech_previous_key.is_some() && server.ech_key.is_none() {
         bail!(
@@ -73,8 +70,8 @@ fn validate_server(server: &Server) -> Result<()> {
         if id.is_empty() {
             bail!("server.alpn[{i}] is empty");
         }
-        // An ALPN identifier is length-prefixed with a single byte on the
-        // wire, so it cannot exceed 255 bytes.
+        // An ALPN identifier is length-prefixed with a single byte on the wire, so it cannot exceed
+        // 255 bytes.
         if id.len() > 255 {
             bail!(
                 "server.alpn[{i}] is {} bytes, the wire format allows at most 255",
@@ -96,8 +93,8 @@ fn validate_server(server: &Server) -> Result<()> {
     Ok(())
 }
 
-/// An integer key, the inclusive range its value must fall in, and why the
-/// range ends where it does.
+/// An integer key, the inclusive range its value must fall in, and why the range ends where it
+/// does.
 struct Bound {
     key: &'static str,
     value: u64,
@@ -125,21 +122,19 @@ impl Bound {
     }
 }
 
-/// A socket buffer size as a [`Bound`] value. `usize` is never wider than 64
-/// bits on a target this builds for, and a value that did not fit would still
-/// be refused as past the ceiling.
+/// A socket buffer size as a [`Bound`] value. `usize` is never wider than 64 bits on a target this
+/// builds for, and a value that did not fit would still be refused as past the ceiling.
 fn wide(bytes: usize) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 /// Validates `[limits]`.
 ///
-/// Every numeric key is a [`Bound`] except two. `max_connections` has no
-/// range, since `0` removes the cap and every other value is a count.
-/// `keep_alive_interval` is judged against `max_idle_timeout` by
-/// [`validate_keep_alive`]. The enum and boolean keys are not checked here,
-/// because parsing admits only their valid values. The keys are checked in the
-/// order listed, the keep-alive after the idle timeout it depends on.
+/// Every numeric key is a [`Bound`] except two. `max_connections` has no range, since `0` removes
+/// the cap and every other value is a count. `keep_alive_interval` is judged against
+/// `max_idle_timeout` by [`validate_keep_alive`]. The enum and boolean keys are not checked here,
+/// because parsing admits only their valid values. The keys are checked in the order listed, the
+/// keep-alive after the idle timeout it depends on.
 fn validate_limits(limits: &Limits) -> Result<()> {
     let timers_and_counts = [
         Bound {
@@ -192,9 +187,9 @@ fn validate_limits(limits: &Limits) -> Result<()> {
                   over IPv6, so a larger handshake packet is dropped by the path with \
                   nothing to fall back to",
         },
-        // The ceiling in effect. An absent key resolves to a value in this range
-        // by construction (`Limits::mtu_upper_bound`), once `initial_mtu` is in
-        // its own, so only a ceiling the file writes can be refused.
+        // The ceiling in effect. An absent key resolves to a value in this range by construction
+        // (`Limits::mtu_upper_bound`), once `initial_mtu` is in its own, so only a ceiling the file
+        // writes can be refused.
         Bound {
             key: "limits.mtu_upper_bound",
             value: limits.mtu_upper_bound().into(),
@@ -212,8 +207,7 @@ fn validate_limits(limits: &Limits) -> Result<()> {
             why: "it seeds the handshake retransmission timers, and a value below the real \
                   path RTT retransmits packets that were never lost",
         },
-        // Refused rather than truncated on the way to the kernel; see
-        // `MAX_SOCKET_BUFFER`.
+        // Refused rather than truncated on the way to the kernel; see `MAX_SOCKET_BUFFER`.
         Bound {
             key: "limits.socket_recv_buffer",
             value: wide(limits.socket_recv_buffer),
@@ -240,8 +234,8 @@ const SOCKET_BUFFER_WHY: &str = "the value is passed to setsockopt as a signed 3
                                  integer, so a larger one is truncated before the kernel \
                                  sees it, and 0 keeps the operating system default";
 
-/// `limits.keep_alive_interval` against `limits.max_idle_timeout`, the one
-/// `[limits]` rule that is not a fixed range.
+/// `limits.keep_alive_interval` against `limits.max_idle_timeout`, the one `[limits]` rule that is
+/// not a fixed range.
 fn validate_keep_alive(limits: &Limits) -> Result<()> {
     // Strictly below half; see `DEFAULT_KEEP_ALIVE_INTERVAL`.
     //
@@ -253,8 +247,8 @@ fn validate_keep_alive(limits: &Limits) -> Result<()> {
     if limits.keep_alive_interval > 0
         && limits.keep_alive_interval >= limits.max_idle_timeout.div_ceil(2)
     {
-        // The ceiling on this field is 3600 seconds, so the halving is
-        // always exact in an `f64`; `From` has no `u64` impl to say so.
+        // The ceiling on this field is 3600 seconds, so the halving is always exact in an `f64`;
+        // `From` has no `u64` impl to say so.
         #[allow(clippy::as_conversions)]
         let half = limits.max_idle_timeout as f64 / 2.0;
         bail!(
@@ -277,17 +271,16 @@ fn validate_auth(auth: &Auth) -> Result<()> {
             bail!("auth.users[{i}].username is empty");
         }
         if user.username.contains(':') {
-            // RFC 7617 §2: the colon separates user-id from password inside
-            // the credentials, so a user-id containing one is unusable.
+            // RFC 7617 §2: the colon separates user-id from password inside the credentials, so a
+            // user-id containing one is unusable.
             bail!(
                 "auth.users[{i}].username contains a colon, which RFC 7617 §2 does not allow \
                  in HTTP Basic credentials"
             );
         }
         if user.username.len() > crate::logfmt::MAX_TOKEN {
-            // Over `logfmt::MAX_TOKEN` a name could never clear its own
-            // failures (see `MAX_TOKEN`). The name is not echoed: nothing out
-            // of `[auth]` goes to stderr.
+            // Over `logfmt::MAX_TOKEN` a name could never clear its own failures (see `MAX_TOKEN`).
+            // The name is not echoed: nothing out of `[auth]` goes to stderr.
             bail!(
                 "auth.users[{i}].username is {} bytes, over the {}-byte limit a user-id has \
                  to stay within to be told apart in the logs and in the authentication \
@@ -303,9 +296,8 @@ fn validate_auth(auth: &Auth) -> Result<()> {
             .iter()
             .position(|other| other.username == user.username)
         {
-            // Not echoed either, for the reason given above: the two
-            // indices name both entries, which is what it takes to find
-            // and fix them.
+            // Not echoed either, for the reason given above: the two indices name both entries,
+            // which is what it takes to find and fix them.
             bail!("auth.users[{i}].username duplicates auth.users[{first}].username");
         }
     }
@@ -326,10 +318,9 @@ fn validate_security(security: &Security) -> Result<()> {
     Ok(())
 }
 
-/// Checks that `server.cert` and `server.key` name files, that the leaf
-/// certificate is one the server's TLS takes, and that `server.ech_key` and
-/// `server.ech_previous_key`, when set, are usable ECH key files with
-/// different config_ids. The only check that touches the filesystem, so
+/// Checks that `server.cert` and `server.key` name files, that the leaf certificate is one the
+/// server's TLS takes, and that `server.ech_key` and `server.ech_previous_key`, when set, are
+/// usable ECH key files with different config_ids. The only check that touches the filesystem, so
 /// [`Config::validate`] runs it last.
 fn validate_certificate_paths(server: &Server) -> Result<()> {
     if !server.cert.is_file() {
@@ -338,18 +329,17 @@ fn validate_certificate_paths(server: &Server) -> Result<()> {
     if !server.key.is_file() {
         bail!("server.key = {} is not a file", server.key.display());
     }
-    // A leaf the server's TLS would refuse at startup is refused here too, in
-    // the same words (`tls::check_leaf`). A file that does not read as a
-    // certificate chain at all is left to startup, which reports it.
+    // A leaf the server's TLS would refuse at startup is refused here too, in the same words
+    // (`tls::check_leaf`). A file that does not read as a certificate chain at all is left to
+    // startup, which reports it.
     if let Ok(certs) = crate::tls::load_certs(&server.cert)
         && let Some(leaf) = certs.first()
     {
         crate::tls::check_leaf(leaf)?;
     }
-    // Read and checked whole, not only found: the private key, the ECHConfig,
-    // the public name and that the two halves belong together. A client holds
-    // this ECHConfigList as typed in, so a file the server would refuse at
-    // startup is refused here too, which is what `--check-config` and a
+    // Read and checked whole, not only found: the private key, the ECHConfig, the public name and
+    // that the two halves belong together. A client holds this ECHConfigList as typed in, so a file
+    // the server would refuse at startup is refused here too, which is what `--check-config` and a
     // reload promise.
     if let Some(path) = &server.ech_key {
         crate::tls::EchKeySet::load(path, server.ech_previous_key.as_deref())?;
@@ -360,11 +350,10 @@ fn validate_certificate_paths(server: &Server) -> Result<()> {
 
 /// Validates `log.level`.
 ///
-/// The value is normalised by [`normalise_filter`], which is also what the
-/// server installs. A directive list's syntax is judged first, by building
-/// the filter the server would install ([`level_filter`]); a bare word needs
-/// no build, since [`filter_refusal`] judges it whole. Then the normalised
-/// value is held to [`filter_refusal`], the rule `RUST_LOG` is held to as well.
+/// The value is normalised by [`normalise_filter`], which is also what the server installs. A
+/// directive list's syntax is judged first, by building the filter the server would install
+/// ([`level_filter`]); a bare word needs no build, since [`filter_refusal`] judges it whole. Then
+/// the normalised value is held to [`filter_refusal`], the rule `RUST_LOG` is held to as well.
 pub(crate) fn validate_log_level(level: &str) -> Result<()> {
     let level = normalise_filter(level);
     if level.contains([',', '=', '[']) {
@@ -378,11 +367,10 @@ pub(crate) fn validate_log_level(level: &str) -> Result<()> {
 
 /// Validates one `security.expected_sni` entry.
 ///
-/// Rejected rather than normalised away, because every one of these is a name an
-/// operator meant to type and none of them can ever match: a name that cannot
-/// appear in a ClientHello turns the gate into a server nobody can reach. That
-/// failure is silent by construction: the gate gives a refused handshake no
-/// answer, so the operator would see a working service that no client can open.
+/// Rejected rather than normalised away, because every one of these is a name an operator meant to
+/// type and none of them can ever match: a name that cannot appear in a ClientHello turns the gate
+/// into a server nobody can reach. That failure is silent by construction: the gate gives a refused
+/// handshake no answer, so the operator would see a working service that no client can open.
 ///
 //= https://www.rfc-editor.org/rfc/rfc6066#section-3
 //# The hostname is represented as a byte
@@ -394,9 +382,9 @@ fn validate_expected_sni(index: usize, name: &str) -> Result<()> {
         bail!("security.expected_sni[{index}] is empty, which is not a host name");
     }
 
-    // One trailing dot spells the root and is stripped above; any other empty
-    // label is refused here, because no ClientHello carries that form and
-    // `ServerName::try_from` would catch it only in a warning.
+    // One trailing dot spells the root and is stripped above; any other empty label is refused
+    // here, because no ClientHello carries that form and `ServerName::try_from` would catch it only
+    // in a warning.
     if bare.split('.').any(str::is_empty) {
         bail!(
             "security.expected_sni[{index}] = {name:?} has an empty label; a host name \
@@ -444,13 +432,11 @@ fn validate_expected_sni(index: usize, name: &str) -> Result<()> {
         );
     }
 
-    // The second SNI gate reads the client's name through `names::host_name`
-    // and treats a name it refuses as no name, so an entry that judge refuses
-    // admits no client. The checks above refuse a subset of what it refuses and
-    // keep their own messages; this is the judge itself, so the two cannot
-    // disagree. What it adds: a label is at most 63 bytes, no label starts or
-    // ends with `-`, and the last label is not a number (all digits, or `0x`
-    // and hex digits).
+    // The second SNI gate reads the client's name through `names::host_name` and treats a name it
+    // refuses as no name, so an entry that judge refuses admits no client. The checks above refuse
+    // a subset of what it refuses and keep their own messages; this is the judge itself, so the two
+    // cannot disagree. What it adds: a label is at most 63 bytes, no label starts or ends with `-`,
+    // and the last label is not a number (all digits, or `0x` and hex digits).
     if crate::names::host_name(bare).is_none() {
         bail!(
             "security.expected_sni[{index}] = {name:?} is not a DNS host name the server's \

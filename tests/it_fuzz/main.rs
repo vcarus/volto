@@ -1,42 +1,34 @@
 //! Property-based fuzzing of the protocol codec: frames, QPACK, Huffman.
 //!
-//! `it_props` already fuzzes the three parsers that were hand-rolled before the
-//! HTTP/3 layer moved in-tree -- `datagram`, `capsule` and the CONNECT-UDP path
-//! template. This file is the other half, aimed at what D75 brought with it:
-//! `h3::frame`, `h3::qpack`, `h3::huffman` and `h3::message`. Nothing here
-//! repeats a property `it_props` states; where the two touch the same module the
-//! comment says which property over there already covers it and what this one
-//! adds.
+//! `it_props` already fuzzes the three parsers that were hand-rolled before the HTTP/3 layer moved
+//! in-tree -- `datagram`, `capsule` and the CONNECT-UDP path template. This file is the other half,
+//! aimed at what D75 brought with it: `h3::frame`, `h3::qpack`, `h3::huffman` and `h3::message`.
+//! Nothing here repeats a property `it_props` states; where the two touch the same module the
+//! comment says which property over there already covers it and what this one adds.
 //!
 //! Three things shape it.
 //!
-//! * **Both kinds of input.** Every property is driven by a structured
-//!   generator -- something a real encoder could have produced -- *and* by
-//!   arbitrary bytes, usually through a `prop_oneof!` that mixes well-formed
-//!   sequences, mutated well-formed sequences, and pure noise. A generator that
-//!   only builds valid input never reaches an error path; one that only emits
-//!   noise practically never reaches a success path.
-//! * **Chunk boundaries where the API is incremental.** The frame layer is fed
-//!   by a QUIC stream, and a frame does not align with a stream read in either
-//!   direction, so the answer must not depend on where the reads fall. The
-//!   frame properties below therefore write the same bytes twice -- once whole,
-//!   once split at generated points -- and compare.
-//! * **The pure functions, called directly.** `frame::FrameDecoder` and
-//!   `request::build_request` are `pub` so that the properties can feed the
-//!   decoder a chosen chunk sequence on a chosen `StreamKind`, and hand the
-//!   request validator a field section built pseudo-header by pseudo-header.
-//!   Reaching either through a live connection costs exactly what a property
-//!   wants to vary: quinn decides where the chunk boundaries fall, and a QUIC
-//!   stream per pseudo-header combination is not a thing to generate thousands
-//!   of. The properties that do put bytes on a real stream stay alongside them,
-//!   because that is where a peer meets this code.
+//! * **Both kinds of input.** Every property is driven by a structured generator -- something a
+//!   real encoder could have produced -- *and* by arbitrary bytes, usually through a `prop_oneof!`
+//!   that mixes well-formed sequences, mutated well-formed sequences, and pure noise. A generator
+//!   that only builds valid input never reaches an error path; one that only emits noise
+//!   practically never reaches a success path.
+//! * **Chunk boundaries where the API is incremental.** The frame layer is fed by a QUIC stream,
+//!   and a frame does not align with a stream read in either direction, so the answer must not
+//!   depend on where the reads fall. The frame properties below therefore write the same bytes
+//!   twice -- once whole, once split at generated points -- and compare.
+//! * **The pure functions, called directly.** `frame::FrameDecoder` and `request::build_request`
+//!   are `pub` so that the properties can feed the decoder a chosen chunk sequence on a chosen
+//!   `StreamKind`, and hand the request validator a field section built pseudo-header by
+//!   pseudo-header. Reaching either through a live connection costs exactly what a property wants
+//!   to vary: quinn decides where the chunk boundaries fall, and a QUIC stream per pseudo-header
+//!   combination is not a thing to generate thousands of. The properties that do put bytes on a
+//!   real stream stay alongside them, because that is where a peer meets this code.
 //!
-//! The last two sections are of another kind. One holds the premise of the
-//! `tls` fuzz target's ECH modes, that the fixture's ECH ClientHello is
-//! accepted. The other runs the body of the fuzz target `obfuscation`, which
-//! `fuzz/fuzz_targets/obfuscation/body.rs` holds apart from the target so that
-//! this binary can compile it, on stable, and writes that target's seed
-//! corpus.
+//! The last two sections are of another kind. One holds the premise of the `tls` fuzz target's ECH
+//! modes, that the fixture's ECH ClientHello is accepted. The other runs the body of the fuzz
+//! target `obfuscation`, which `fuzz/fuzz_targets/obfuscation/body.rs` holds apart from the target
+//! so that this binary can compile it, on stable, and writes that target's seed corpus.
 //!
 //! Run it as a fuzzer with:
 //!
@@ -44,16 +36,15 @@
 //! PROPTEST_CASES=300000 cargo test --release --test it_fuzz
 //! ```
 //!
-//! `PROPTEST_CASES` is honoured by every property here; the per-property counts
-//! below are CI defaults, applied only when the variable is unset. With the
-//! variable set, every property runs the same count, and almost all of the run
-//! is spent in the five properties that put bytes on a QUIC stream, since each
-//! of their cases is a round trip. That is why their defaults are the low ones.
-//! At the defaults those five take under a second, and the whole binary takes
-//! between ten and fifteen seconds in a debug build on the dev host.
+//! `PROPTEST_CASES` is honoured by every property here; the per-property counts below are CI
+//! defaults, applied only when the variable is unset. With the variable set, every property runs
+//! the same count, and almost all of the run is spent in the five properties that put bytes on a
+//! QUIC stream, since each of their cases is a round trip. That is why their defaults are the low
+//! ones. At the defaults those five take under a second, and the whole binary takes between ten and
+//! fifteen seconds in a debug build on the dev host.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the generated inputs have the lengths this file chose for them.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the generated
+// inputs have the lengths this file chose for them.
 #![allow(clippy::as_conversions)]
 
 #[path = "../common/mod.rs"]
@@ -94,9 +85,9 @@ use volto::varint::{self, VARINT_MAX};
 
 /// The per-field overhead in RFC 9114 §4.2.2's field-section size formula.
 ///
-/// Written out here rather than reached for in `qpack`, where it is private
-/// anyway: a test that computed the limit with the same constant the code
-/// enforces it with would agree with the code whatever the constant held.
+/// Written out here rather than reached for in `qpack`, where it is private anyway: a test that
+/// computed the limit with the same constant the code enforces it with would agree with the code
+/// whatever the constant held.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
 //# The size of a field list is calculated based on the uncompressed size
@@ -126,8 +117,7 @@ fn split_at(bytes: &[u8], cuts: &[u16]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Field names and values from every corner: valid, one octet outside the set,
-/// empty, and noise.
+/// Field names and values from every corner: valid, one octet outside the set, empty, and noise.
 fn any_name_bytes() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => "[a-z0-9!#$%&'*+.^_`|~-]{0,24}".prop_map(String::into_bytes),

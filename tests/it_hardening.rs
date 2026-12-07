@@ -1,12 +1,12 @@
-//! Hardening: connection cap, authentication-failure cap, and what an
-//! unauthenticated peer may make one connection hold.
+//! Hardening: connection cap, authentication-failure cap, and what an unauthenticated peer may make
+//! one connection hold.
 //!
-//! All three are cheap defences against a peer that has proved nothing, and all
-//! three are asserted the way the rest of this suite asserts things — by watching
-//! what happens on the wire, not by reading counters out of the server.
+//! All three are cheap defences against a peer that has proved nothing, and all three are asserted
+//! the way the rest of this suite asserts things — by watching what happens on the wire, not by
+//! reading counters out of the server.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the attack sizes are ones this file writes out itself.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the attack
+// sizes are ones this file writes out itself.
 #![allow(clippy::as_conversions)]
 
 mod common;
@@ -29,8 +29,7 @@ use volto::h3api::{Request, Status};
 use volto::quicapi;
 use volto::varint;
 
-/// A server with `users` configured, private targets allowed and a failure
-/// budget of `failures`.
+/// A server with `users` configured, private targets allowed and a failure budget of `failures`.
 async fn server_with_budget(users: &[(&str, &str)], failures: u32) -> TestServer {
     TestServer::start_with(&format!(
         "{}[security]\nallow_private_networks = true\nmax_auth_failures = {failures}\n",
@@ -39,19 +38,18 @@ async fn server_with_budget(users: &[(&str, &str)], failures: u32) -> TestServer
     .await
 }
 
-/// [`DELIBERATE`]'s idle timeout, which is also each per-stream deadline it
-/// sets (D76): the read of a stream type and the write of a refusal.
+/// [`DELIBERATE`]'s idle timeout, which is also each per-stream deadline it sets (D76): the read of
+/// a stream type and the write of a refusal.
 const DELIBERATE_IDLE: Duration = Duration::from_secs(2);
 
-/// Asserts that a per-stream deadline under [`DELIBERATE`] ended `elapsed`
-/// after the write that started it, which is one idle timeout.
+/// Asserts that a per-stream deadline under [`DELIBERATE`] ended `elapsed` after the write that
+/// started it, which is one idle timeout.
 ///
-/// The window is 250 ms under the timeout to half a timeout over it. The lower
-/// edge allows for the client's clock starting after the server's, which reads
-/// the request a moment after the client wrote it, and fails a deadline that
-/// fires early. The upper edge fails one of one and a half timeouts or more.
-/// Twenty runs of each of the three tests on the dev host, with the load
-/// average between 20 and 55, ended 2 to 17 ms after the timeout.
+/// The window is 250 ms under the timeout to half a timeout over it. The lower edge allows for the
+/// client's clock starting after the server's, which reads the request a moment after the client
+/// wrote it, and fails a deadline that fires early. The upper edge fails one of one and a half
+/// timeouts or more. Twenty runs of each of the three tests on the dev host, with the load average
+/// between 20 and 55, ended 2 to 17 ms after the timeout.
 #[track_caller]
 fn assert_one_deadline(elapsed: Duration, what: &str) {
     let window = DELIBERATE_IDLE - Duration::from_millis(250)..DELIBERATE_IDLE * 3 / 2;
@@ -62,13 +60,12 @@ fn assert_one_deadline(elapsed: Duration, what: &str) {
     );
 }
 
-/// Lets a [`windowless_transport`] peer read again, and asserts that its
-/// connection still answers a request.
+/// Lets a [`windowless_transport`] peer read again, and asserts that its connection still answers a
+/// request.
 ///
-/// The connection-level allowance is raised from the 24 bytes the transport
-/// granted, so the answer to [`still_serving`]'s request can arrive. A peer
-/// that opens its window is an ordinary one, so this is the positive half of
-/// a test whose subject is a peer that did not.
+/// The connection-level allowance is raised from the 24 bytes the transport granted, so the answer
+/// to [`still_serving`]'s request can arrive. A peer that opens its window is an ordinary one, so
+/// this is the positive half of a test whose subject is a peer that did not.
 async fn opens_its_window_and_is_served(connection: &quicapi::Connection) {
     connection.set_receive_window(quicapi::VarInt::from_u32(1024 * 1024));
     still_serving(connection).await;
@@ -81,8 +78,8 @@ async fn attempt(client: &mut H3Client, authority: &str, password: &str) -> Opti
 
 /// [`attempt`] under a user-id of the caller's choosing.
 ///
-/// Which user a failure names is what the budget is charged against, so a test
-/// about that has to be able to name a second one.
+/// Which user a failure names is what the budget is charged against, so a test about that has to be
+/// able to name a second one.
 async fn attempt_as(
     client: &mut H3Client,
     authority: &str,
@@ -94,9 +91,8 @@ async fn attempt_as(
 
 /// [`attempt`] with no credentials field at all.
 ///
-/// The request that forgot its header rather than the one that guessed: it fails
-/// authentication like the others, but names nobody for the failure to be
-/// charged to.
+/// The request that forgot its header rather than the one that guessed: it fails authentication
+/// like the others, but names nobody for the failure to be charged to.
 async fn attempt_anonymously(client: &mut H3Client, authority: &str) -> Option<Status> {
     attempt_with(client, connect_request(authority)).await
 }
@@ -111,12 +107,11 @@ async fn attempt_with(client: &mut H3Client, request: Request) -> Option<Status>
     Some(response.status)
 }
 
-/// Sends the request that spends the failure budget, and asserts what the
-/// server does with it.
+/// Sends the request that spends the failure budget, and asserts what the server does with it.
 ///
-/// `src/conn.rs` closes the connection with `AUTH_FAILURE_LIMIT_CODE` before
-/// the 407 would be written, so that request is never answered and the
-/// connection ends with that code. `what` names the case in a failure.
+/// `src/conn.rs` closes the connection with `AUTH_FAILURE_LIMIT_CODE` before the 407 would be
+/// written, so that request is never answered and the connection ends with that code. `what` names
+/// the case in a failure.
 async fn spends_the_budget(client: &mut H3Client, request: Request, what: &str) {
     let mut stream = client
         .send
@@ -139,29 +134,28 @@ async fn spends_the_budget(client: &mut H3Client, request: Request, what: &str) 
     .await;
 }
 
-/// At the cap, with every connection authenticated, a new connection is
-/// refused at the QUIC layer rather than accepted and served.
+/// At the cap, with every connection authenticated, a new connection is refused at the QUIC layer
+/// rather than accepted and served.
 ///
-/// A full roster evicts its oldest unauthenticated connection to make room, so
-/// refusal is the answer only when there is nothing to evict.
+/// A full roster evicts its oldest unauthenticated connection to make room, so refusal is the
+/// answer only when there is nothing to evict.
 #[tokio::test]
 async fn a_full_roster_of_authenticated_connections_refuses_the_next() {
     let server =
         TestServer::start_with(&format!("[limits]\nmax_connections = 2\n{ALLOW_PRIVATE}")).await;
     let target = spawn_echo_target().await;
 
-    // Two connections, each authenticated by the tunnel it opens, which is
-    // what leaves nothing to evict.
+    // Two connections, each authenticated by the tunnel it opens, which is what leaves nothing to
+    // evict.
     let mut first = H3Client::connect(&server).await;
     let mut second = H3Client::connect(&server).await;
     for client in [&mut first, &mut second] {
         let _stream = open_tcp_tunnel(client, &target.to_string()).await;
     }
 
-    // The third is refused during the handshake, with the QUIC transport error
-    // the server's `Incoming::refuse` sends. Asserting the kind matters: a TLS
-    // failure, an idle timeout or any other handshake error would otherwise
-    // satisfy a bare `is_err()`.
+    // The third is refused during the handshake, with the QUIC transport error the server's
+    // `Incoming::refuse` sends. Asserting the kind matters: a TLS failure, an idle timeout or any
+    // other handshake error would otherwise satisfy a bare `is_err()`.
     let endpoint = common::client_endpoint(&server.ca, &["h3"]);
     let result = common::finish_connect(&endpoint, server.addr).await;
 
@@ -193,8 +187,8 @@ async fn a_closed_connection_frees_its_slot() {
     drop(stream);
     drop(client);
 
-    // The server reaps the finished connection task, so a new connection fits.
-    // Retried because the reap happens a moment after the peer goes away.
+    // The server reaps the finished connection task, so a new connection fits. Retried because the
+    // reap happens a moment after the peer goes away.
     for attempt in 0..40 {
         let endpoint = common::client_endpoint(&server.ca, &["h3"]);
         let result = common::finish_connect(&endpoint, server.addr).await;
@@ -207,17 +201,15 @@ async fn a_closed_connection_frees_its_slot() {
     }
 }
 
-/// `max_connections = 0` means no cap: everybody is admitted and nobody is
-/// evicted.
+/// `max_connections = 0` means no cap: everybody is admitted and nobody is evicted.
 ///
-/// The accept loop guards the whole roster comparison with `max_connections > 0`
-/// for this, and the guard had nothing holding it: without it, zero would be the
-/// tightest cap there is rather than no cap at all -- every roster is at or above
-/// zero -- and an operator who asked for no limit would get a server that refuses
-/// every connection it is offered.
+/// The accept loop guards the whole roster comparison with `max_connections > 0` for this, and the
+/// guard had nothing holding it: without it, zero would be the tightest cap there is rather than no
+/// cap at all -- every roster is at or above zero -- and an operator who asked for no limit would
+/// get a server that refuses every connection it is offered.
 ///
-/// Three unauthenticated peers, one more than the largest cap (2) that would
-/// evict one of them, and none of them is disturbed by the next.
+/// Three unauthenticated peers, one more than the largest cap (2) that would evict one of them, and
+/// none of them is disturbed by the next.
 #[tokio::test]
 async fn a_zero_connection_cap_admits_everyone_and_evicts_nobody() {
     let server =
@@ -228,8 +220,8 @@ async fn a_zero_connection_cap_admits_everyone_and_evicts_nobody() {
     let second = H3Client::connect(&server).await;
     let mut third = H3Client::connect(&server).await;
 
-    // None of the earlier ones lost its place to a later one. At any cap of one
-    // or two, the oldest of these would have been evicted by now.
+    // None of the earlier ones lost its place to a later one. At any cap of one or two, the oldest
+    // of these would have been evicted by now.
     for (name, client) in [("first", &first), ("second", &second)] {
         stays_open(
             &client.quic,
@@ -243,8 +235,8 @@ async fn a_zero_connection_cap_admits_everyone_and_evicts_nobody() {
     let _stream = open_tcp_tunnel(&mut third, &target.to_string()).await;
 }
 
-/// Repeated bad credentials cost a handshake: the connection is closed once the
-/// budget is spent, instead of allowing unlimited guesses down one connection.
+/// Repeated bad credentials cost a handshake: the connection is closed once the budget is spent,
+/// instead of allowing unlimited guesses down one connection.
 #[tokio::test]
 async fn repeated_authentication_failures_close_the_connection() {
     let server = server_with_budget(&[("user1", "s3cret")], 3).await;
@@ -271,21 +263,19 @@ async fn repeated_authentication_failures_close_the_connection() {
 
 /// Failures that name nobody spend the budget too, on their own.
 ///
-/// The three buckets are summed for the cap, and only this one is reachable
-/// without ever naming a user-id: a peer that sends no credentials field at all
-/// costs the server a decoded request and a 407 apiece, exactly as a guess does,
-/// so a bucket left out of that sum would be free guessing down one connection.
-/// The tests around this one always reach the cap through a *named* failure, so
-/// the credential-less bucket could be dropped from the total with the whole
-/// suite still green.
+/// The three buckets are summed for the cap, and only this one is reachable without ever naming a
+/// user-id: a peer that sends no credentials field at all costs the server a decoded request and a
+/// 407 apiece, exactly as a guess does, so a bucket left out of that sum would be free guessing
+/// down one connection. The tests around this one always reach the cap through a *named* failure,
+/// so the credential-less bucket could be dropped from the total with the whole suite still green.
 #[tokio::test]
 async fn credential_less_failures_alone_close_the_connection() {
     let server = server_with_budget(&[("user1", "s3cret")], 3).await;
     let target = spawn_echo_target().await;
     let mut client = H3Client::connect(&server).await;
 
-    // The first two are answered normally: no credentials is an authentication
-    // failure like any other, and the 407 says so.
+    // The first two are answered normally: no credentials is an authentication failure like any
+    // other, and the 407 says so.
     for i in 0..2 {
         assert_eq!(
             attempt_anonymously(&mut client, &target.to_string()).await,
@@ -305,10 +295,9 @@ async fn credential_less_failures_alone_close_the_connection() {
 
 /// A CONNECT carrying one wrong credential per password named.
 ///
-/// The first goes under the field decision D3 treats as primary and the rest
-/// under the other one, which is the order the server tries them in. Two is
-/// every value the accept-both-names rule asks for; more than two is a request
-/// this server refuses without trying any of them.
+/// The first goes under the field decision D3 treats as primary and the rest under the other one,
+/// which is the order the server tries them in. Two is every value the accept-both-names rule asks
+/// for; more than two is a request this server refuses without trying any of them.
 fn guesses(authority: &str, passwords: &[&str]) -> Request {
     let mut request = connect_request(authority);
     for (index, password) in passwords.iter().enumerate() {
@@ -326,12 +315,12 @@ fn guesses(authority: &str, passwords: &[&str]) -> Request {
 
 /// A request carrying two guesses pays for both of them.
 ///
-/// The budget counts guesses, and one request may carry a guess under each of
-/// the two field names D3 accepts.
+/// The budget counts guesses, and one request may carry a guess under each of the two field names
+/// D3 accepts.
 ///
-/// Two failures at `max_auth_failures = 2` is the whole budget in one request,
-/// so the connection goes after a single one. Charged per request, this same
-/// request is one failure and the connection lives.
+/// Two failures at `max_auth_failures = 2` is the whole budget in one request, so the connection
+/// goes after a single one. Charged per request, this same request is one failure and the
+/// connection lives.
 #[tokio::test]
 async fn a_request_of_two_guesses_spends_two_failures() {
     let server = server_with_budget(&[("user1", "s3cret")], 2).await;
@@ -348,11 +337,11 @@ async fn a_request_of_two_guesses_spends_two_failures() {
 
 /// A third credential value is a 400, and no guess in it is charged.
 ///
-/// Two values is what the accept-both-names rule needs and nothing else does, so
-/// a request carrying more is malformed rather than a batch of attempts to try.
-/// It is refused before any value is tried, which is what makes it cost the peer
-/// nothing and the server nothing: four such requests at `max_auth_failures = 2`
-/// leave the connection where it was, and the credentials that work still work.
+/// Two values is what the accept-both-names rule needs and nothing else does, so a request carrying
+/// more is malformed rather than a batch of attempts to try. It is refused before any value is
+/// tried, which is what makes it cost the peer nothing and the server nothing: four such requests
+/// at `max_auth_failures = 2` leave the connection where it was, and the credentials that work
+/// still work.
 #[tokio::test]
 async fn a_third_credential_value_is_refused_before_any_is_tried() {
     let server = server_with_budget(&[("user1", "s3cret")], 2).await;
@@ -371,8 +360,8 @@ async fn a_third_credential_value_is_refused_before_any_is_tried() {
         );
     }
 
-    // Nothing was tried, so nothing was charged: twice the budget in refused
-    // requests and the connection is still serving.
+    // Nothing was tried, so nothing was charged: twice the budget in refused requests and the
+    // connection is still serving.
     stays_open(
         &client.quic,
         Duration::from_millis(200),
@@ -388,14 +377,14 @@ async fn a_third_credential_value_is_refused_before_any_is_tried() {
 
 /// A five-second idle timeout, for the one test that measures against it.
 ///
-/// Five seconds, so the 2 s bound in the test below is far from the idle
-/// timeout a close waiting behind the 407 would cost.
+/// Five seconds, so the 2 s bound in the test below is far from the idle timeout a close waiting
+/// behind the 407 would cost.
 const UNHURRIED: &str = "[limits]\nmax_idle_timeout = 5\nkeep_alive_interval = 0\n";
 
 /// A peer that will not read its 407 must still spend the budget.
 ///
-/// The failure is counted, and the close decided, before the 407 is written, so
-/// a peer that never reads it still reaches the cap.
+/// The failure is counted, and the close decided, before the 407 is written, so a peer that never
+/// reads it still reaches the cap.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_never_reads_its_407_still_spends_its_budget() {
     let server = TestServer::start_with(&format!(
@@ -405,11 +394,10 @@ async fn a_peer_that_never_reads_its_407_still_spends_its_budget() {
     .await;
     let mut client = H3Client::connect_with_transport(&server, deaf_transport()).await;
 
-    // Eight guesses, none of them read: `send_request` returns the stream and
-    // nothing here ever asks it for the response, so every 407 is stuck on the
-    // window the client refused to grow. The third guess is the one that ends
-    // the connection, and it does so at once, so a later `send_request` may
-    // already find it closed -- that is the behaviour under test, not a failure.
+    // Eight guesses, none of them read: `send_request` returns the stream and nothing here ever
+    // asks it for the response, so every 407 is stuck on the window the client refused to grow. The
+    // third guess is the one that ends the connection, and it does so at once, so a later
+    // `send_request` may already find it closed -- that is the behaviour under test, not a failure.
     let mut unread = Vec::new();
     for attempt in 0..8 {
         let request = authorized_connect("192.0.2.1:443", "user1", "wrong");
@@ -423,8 +411,8 @@ async fn a_peer_that_never_reads_its_407_still_spends_its_budget() {
     }
 
     let started = std::time::Instant::now();
-    // The code is the assertion: what ends this connection has to be the failure
-    // budget rather than the D76 bound, and the two close with different codes.
+    // The code is the assertion: what ends this connection has to be the failure budget rather than
+    // the D76 bound, and the two close with different codes.
     close_reason(
         &client.quic,
         volto::h3api::AUTH_FAILURE_LIMIT_CODE.value(),
@@ -432,9 +420,9 @@ async fn a_peer_that_never_reads_its_407_still_spends_its_budget() {
     )
     .await;
 
-    // The close is decided before the 407 is written, so it does not wait on
-    // the bounded write: the last guess ends the connection at once, not one
-    // idle timeout ([`UNHURRIED`]'s five seconds here) later.
+    // The close is decided before the 407 is written, so it does not wait on the bounded write: the
+    // last guess ends the connection at once, not one idle timeout ([`UNHURRIED`]'s five seconds
+    // here) later.
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "the close must not wait behind the unanswerable 407; took {:?}",
@@ -444,21 +432,19 @@ async fn a_peer_that_never_reads_its_407_still_spends_its_budget() {
 
 /// A refusal the peer will not take is abandoned, and only that stream suffers.
 ///
-/// The request task ends either way; what is asserted here is the signal it
-/// leaves, because that is what returns the stream. RFC 9114 §8.1's
-/// H3_REQUEST_CANCELLED covers "The request or its response (including pushed
-/// response) is cancelled", and a reset is the only end that reaches a peer
-/// granting no window at all: a FIN would wait behind bytes that cannot be sent.
+/// The request task ends either way; what is asserted here is the signal it leaves, because that is
+/// what returns the stream. RFC 9114 §8.1's H3_REQUEST_CANCELLED covers "The request or its
+/// response (including pushed response) is cancelled", and a reset is the only end that reaches a
+/// peer granting no window at all: a FIN would wait behind bytes that cannot be sent.
 ///
-/// Raw quinn streams, because `received_reset` observes the reset without
-/// granting the credit an ordinary read would. The shared HTTP/3 client cannot
-/// offer it, because its receiving half lives inside `FrameReader`
-/// (`tests/common/h3client.rs`) and D78 is what keeps `src/h3` from growing a
+/// Raw quinn streams, because `received_reset` observes the reset without granting the credit an
+/// ordinary read would. The shared HTTP/3 client cannot offer it, because its receiving half lives
+/// inside `FrameReader` (`tests/common/h3client.rs`) and D78 is what keeps `src/h3` from growing a
 /// public accessor for a test.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refusal_the_peer_will_not_take_is_reset() {
-    // No `[auth]` section, so the first request authenticates and the D76 bound
-    // on the connection is out of the way: what is under test is the stream.
+    // No `[auth]` section, so the first request authenticates and the D76 bound on the connection
+    // is out of the way: what is under test is the stream.
     let server = TestServer::start_with(DELIBERATE).await;
     let endpoint =
         common::client_endpoint_with_transport(&server.ca, &["h3"], windowless_transport());
@@ -466,19 +452,18 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
         .await
         .expect("handshake");
 
-    // Port 25 is on the default deny list and is checked before the resolver
-    // runs, so the 403 arrives without touching the network, and it carries an
-    // RFC 9209 `Proxy-Status` field, which puts it well past the window.
+    // Port 25 is on the default deny list and is checked before the resolver runs, so the 403
+    // arrives without touching the network, and it carries an RFC 9209 `Proxy-Status` field, which
+    // puts it well past the window.
     let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
     send.write_all(&connect_headers_frame(DENIED_TARGET))
         .await
         .expect("send a request that will be refused");
     let written = Instant::now();
 
-    // Waited for rather than slept past. The answer is parked on a window that
-    // is not coming, and `respond_within`'s deadline is this connection's idle
-    // timeout ([`DELIBERATE`]'s two seconds), so the reset is the first thing
-    // that can arrive.
+    // Waited for rather than slept past. The answer is parked on a window that is not coming, and
+    // `respond_within`'s deadline is this connection's idle timeout ([`DELIBERATE`]'s two seconds),
+    // so the reset is the first thing that can arrive.
     let reset = tokio::time::timeout(TIMEOUT, recv.received_reset())
         .await
         .expect("the server must not wait for a window that is not coming")
@@ -490,9 +475,8 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
         "an abandoned answer is a cancelled request"
     );
 
-    // One abandoned answer is not a reason to drop everything else.
-    // Waited for rather than read once: a close sent a moment after the reset
-    // would still be in flight when the reset arrived.
+    // One abandoned answer is not a reason to drop everything else. Waited for rather than read
+    // once: a close sent a moment after the reset would still be in flight when the reset arrived.
     stays_open(
         &connection,
         Duration::from_millis(300),
@@ -505,9 +489,9 @@ async fn a_refusal_the_peer_will_not_take_is_reset() {
 /// The 431 the codec answers with is bounded like every other refusal.
 ///
 /// It is written before any tunnel exists and by a different piece of code than
-/// `tunnel::refuse_with`, so it needs the deadline said separately: a peer that
-/// grants no room for the answer would otherwise park a server task on a window
-/// that is not coming, holding the request it is refusing.
+/// `tunnel::refuse_with`, so it needs the deadline said separately: a peer that grants no room for
+/// the answer would otherwise park a server task on a window that is not coming, holding the
+/// request it is refusing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_431_the_peer_will_not_take_is_reset() {
     let server = TestServer::start_with(DELIBERATE).await;
@@ -517,9 +501,8 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         .await
         .expect("handshake");
 
-    // Twice the advertised limit, declared in the frame header: the server
-    // refuses it from the length alone, so this is the 431 arm of the codec
-    // rather than anything a tunnel decides.
+    // Twice the advertised limit, declared in the frame header: the server refuses it from the
+    // length alone, so this is the 431 arm of the codec rather than anything a tunnel decides.
     let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
     let mut frame = BytesMut::new();
     varint::put_varint(&mut frame, FRAME_HEADERS);
@@ -530,14 +513,12 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         .expect("announce an oversized field section");
     let written = Instant::now();
 
-    // The receiving side is stopped before the answer is attempted, and the
-    // order is the assertion. The write is bounded by one idle timeout and this
-    // peer grants no window for it, so a stop issued after the write could not
-    // reach the peer until that timeout had lapsed -- and until it does, quinn
-    // holds everything this peer sent on the stream, up to
-    // `STREAM_RECEIVE_WINDOW` per stream and `CONNECTION_RECEIVE_WINDOW` in
-    // aggregate, on demand and for a whole idle timeout (audit L2). It is the
-    // order the other refusal writers keep, `tunnel::status::refuse_with` and
+    // The receiving side is stopped before the answer is attempted, and the order is the assertion.
+    // The write is bounded by one idle timeout and this peer grants no window for it, so a stop
+    // issued after the write could not reach the peer until that timeout had lapsed -- and until it
+    // does, quinn holds everything this peer sent on the stream, up to `STREAM_RECEIVE_WINDOW` per
+    // stream and `CONNECTION_RECEIVE_WINDOW` in aggregate, on demand and for a whole idle timeout
+    // (audit L2). It is the order the other refusal writers keep, `tunnel::status::refuse_with` and
     // `accept_then_close`.
     let stopped = tokio::time::timeout(TIMEOUT, send.stopped())
         .await
@@ -549,9 +530,8 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         "a field section past what the server will buffer is refused as excessive load"
     );
 
-    // And the reset is still to come when the stop arrives: the answer is parked
-    // on a window that is not coming and has a whole idle timeout left to lapse
-    // in.
+    // And the reset is still to come when the stop arrives: the answer is parked on a window that
+    // is not coming and has a whole idle timeout left to lapse in.
     assert!(
         tokio::time::timeout(Duration::ZERO, recv.received_reset())
             .await
@@ -570,9 +550,8 @@ async fn a_431_the_peer_will_not_take_is_reset() {
         "an abandoned answer is a cancelled request"
     );
 
-    // One abandoned answer is not a reason to drop everything else.
-    // Waited for rather than read once: a close sent a moment after the reset
-    // would still be in flight when the reset arrived.
+    // One abandoned answer is not a reason to drop everything else. Waited for rather than read
+    // once: a close sent a moment after the reset would still be in flight when the reset arrived.
     stays_open(
         &connection,
         Duration::from_millis(300),
@@ -584,11 +563,10 @@ async fn a_431_the_peer_will_not_take_is_reset() {
 
 /// Transport parameters for a peer that takes an answer and then stops reading.
 ///
-/// 24 bytes is under every response this server sends and over the 19-byte
-/// SETTINGS frame the handshake needs, so the connection is built normally and
-/// only the answers are stuck. The keep-alive is what makes the test about the
-/// application's deadlines: with it, the transport's own idle timeout can never
-/// be the thing that ends anything.
+/// 24 bytes is under every response this server sends and over the 19-byte SETTINGS frame the
+/// handshake needs, so the connection is built normally and only the answers are stuck. The
+/// keep-alive is what makes the test about the application's deadlines: with it, the transport's
+/// own idle timeout can never be the thing that ends anything.
 fn deaf_transport() -> quicapi::TransportConfig {
     let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(24u32.into());
@@ -596,8 +574,8 @@ fn deaf_transport() -> quicapi::TransportConfig {
     transport
 }
 
-/// Correct credentials are unaffected by the cap, however many times they are
-/// used — the counter must only move on failure.
+/// Correct credentials are unaffected by the cap, however many times they are used — the counter
+/// must only move on failure.
 #[tokio::test]
 async fn successful_authentication_does_not_consume_the_budget() {
     let server = server_with_budget(&[("user1", "s3cret")], 2).await;
@@ -623,11 +601,11 @@ async fn successful_authentication_does_not_consume_the_budget() {
 
 /// A success clears the failures behind it, so they cannot add up over hours.
 ///
-/// The cap is meant to price guessing, and a guesser never gets a success in
-/// between. A long-lived client does: a password rotated at one end, an app that
-/// omits the header on some request, and the count creeps to the cap over hours
-/// — at which point the connection goes, every live tunnel with it. Two failures
-/// with a success between them are exactly that shape at `max_auth_failures = 2`.
+/// The cap is meant to price guessing, and a guesser never gets a success in between. A long-lived
+/// client does: a password rotated at one end, an app that omits the header on some request, and
+/// the count creeps to the cap over hours — at which point the connection goes, every live tunnel
+/// with it. Two failures with a success between them are exactly that shape at
+/// `max_auth_failures = 2`.
 #[tokio::test]
 async fn a_success_clears_the_failures_before_it() {
     let server = server_with_budget(&[("user1", "s3cret")], 2).await;
@@ -666,12 +644,11 @@ async fn a_success_clears_the_failures_before_it() {
 
 /// A success clears only the failures charged to the user it succeeded as.
 ///
-/// `auth.users` is a list, so "a success clears the failures behind it" hands a
-/// peer holding one valid credential a way out of the cap: guess at user2, spend
-/// a good request as user1, guess again, and the count never reaches the limit
-/// however long it goes on. The same three requests as
-/// `a_success_clears_the_failures_before_it`, with the failures aimed at a user
-/// the success is not for — and the opposite outcome.
+/// `auth.users` is a list, so "a success clears the failures behind it" hands a peer holding one
+/// valid credential a way out of the cap: guess at user2, spend a good request as user1, guess
+/// again, and the count never reaches the limit however long it goes on. The same three requests as
+/// `a_success_clears_the_failures_before_it`, with the failures aimed at a user the success is not
+/// for — and the opposite outcome.
 #[tokio::test]
 async fn a_success_does_not_clear_another_users_failures() {
     let server = server_with_budget(&[("user1", "s3cret"), ("user2", "hunter2")], 2).await;
@@ -683,16 +660,14 @@ async fn a_success_does_not_clear_another_users_failures() {
         Some(Status::PROXY_AUTHENTICATION_REQUIRED),
         "the first guess at the second user must be answered"
     );
-    // The credential the peer actually holds, used exactly as a working client
-    // would use it.
+    // The credential the peer actually holds, used exactly as a working client would use it.
     assert_eq!(
         attempt_as(&mut client, &target.to_string(), "user1", "s3cret").await,
         Some(Status::OK),
         "the peer's own credentials still work"
     );
 
-    // The second guess at user2 is the second failure charged to user2, so it
-    // spends the budget.
+    // The second guess at user2 is the second failure charged to user2, so it spends the budget.
     spends_the_budget(
         &mut client,
         authorized_connect(&target.to_string(), "user2", "wrong-again"),
@@ -703,14 +678,13 @@ async fn a_success_does_not_clear_another_users_failures() {
 
 /// The interleave that a single run of failures could not stop.
 ///
-/// A peer holding one valid credential opens every cycle with a deliberate
-/// failure as *itself*. With one run charged to the first failure that named
-/// somebody, that claimed the run for a name the peer can clear at will, so the
-/// success at the end of the cycle wiped the guesses at the second user out with
-/// it.
+/// A peer holding one valid credential opens every cycle with a deliberate failure as *itself*.
+/// With one run charged to the first failure that named somebody, that claimed the run for a name
+/// the peer can clear at will, so the success at the end of the cycle wiped the guesses at the
+/// second user out with it.
 ///
-/// With a bucket per user-id the success clears the peer's own and nothing else,
-/// so the guesses stand and the *total* reaches the cap in the second round.
+/// With a bucket per user-id the success clears the peer's own and nothing else, so the guesses
+/// stand and the *total* reaches the cap in the second round.
 #[tokio::test]
 async fn an_interleaved_cycle_of_guesses_still_reaches_the_cap() {
     let server = server_with_budget(&[("user1", "s3cret"), ("user2", "hunter2")], 5).await;
@@ -718,9 +692,9 @@ async fn an_interleaved_cycle_of_guesses_still_reaches_the_cap() {
     let authority = target.to_string();
     let mut client = H3Client::connect(&server).await;
 
-    // Round one, exactly as the attack runs it: the failure that used to claim
-    // the run, three guesses at the other user, then the good request. Totals of
-    // 1, 2, 3, 4 -- and 3 once the success has cleared user1's bucket.
+    // Round one, exactly as the attack runs it: the failure that used to claim the run, three
+    // guesses at the other user, then the good request. Totals of 1, 2, 3, 4 -- and 3 once the
+    // success has cleared user1's bucket.
     assert_eq!(
         attempt_as(&mut client, &authority, "user1", "wrong").await,
         Some(Status::PROXY_AUTHENTICATION_REQUIRED),
@@ -739,8 +713,8 @@ async fn an_interleaved_cycle_of_guesses_still_reaches_the_cap() {
         "the peer's own credentials still work"
     );
 
-    // Round two. The total is at three, so the fourth failure is still answered
-    // and the fifth is the whole budget.
+    // Round two. The total is at three, so the fourth failure is still answered and the fifth is
+    // the whole budget.
     assert_eq!(
         attempt_as(&mut client, &authority, "user1", "wrong").await,
         Some(Status::PROXY_AUTHENTICATION_REQUIRED),
@@ -758,13 +732,12 @@ async fn an_interleaved_cycle_of_guesses_still_reaches_the_cap() {
 
 /// A guess at a user-id nobody has is never cleared by anything.
 ///
-/// Succeeding as a user that does not exist is not a thing that can happen, so a
-/// success says nothing about such a guess and clears none of them. That bucket
-/// is where a scan for user-ids lands, and it is the one a peer with a valid
-/// credential cannot drain.
+/// Succeeding as a user that does not exist is not a thing that can happen, so a success says
+/// nothing about such a guess and clears none of them. That bucket is where a scan for user-ids
+/// lands, and it is the one a peer with a valid credential cannot drain.
 ///
-/// Two invented names either side of a success, at `max_auth_failures = 5`: the
-/// fifth guess is the fifth failure whatever the success did.
+/// Two invented names either side of a success, at `max_auth_failures = 5`: the fifth guess is the
+/// fifth failure whatever the success did.
 #[tokio::test]
 async fn a_success_never_clears_a_guess_at_a_user_that_does_not_exist() {
     let server = server_with_budget(&[("user1", "s3cret")], 5).await;
@@ -791,8 +764,8 @@ async fn a_success_never_clears_a_guess_at_a_user_that_does_not_exist() {
         "the peer's own credentials still work"
     );
 
-    // A second invented name, sharing the one bucket the success did not reach:
-    // the totals are three and four.
+    // A second invented name, sharing the one bucket the success did not reach: the totals are
+    // three and four.
     for guess in 0..2 {
         assert_eq!(
             attempt_as(&mut client, &authority, "eve", &format!("guess-{guess}")).await,
@@ -811,16 +784,15 @@ async fn a_success_never_clears_a_guess_at_a_user_that_does_not_exist() {
 
 /// A success clears the failures that named nobody, and only those.
 ///
-/// The credential-less request is the benign case the clearing exists for -- the
-/// app that dropped its header -- and any success answers for it. What must not
-/// travel with it is a guess: that names somebody, so it is charged to that
-/// name's bucket and stays there however many credential-less requests are sent
-/// around it.
+/// The credential-less request is the benign case the clearing exists for -- the app that dropped
+/// its header -- and any success answers for it. What must not travel with it is a guess: that
+/// names somebody, so it is charged to that name's bucket and stays there however many
+/// credential-less requests are sent around it.
 ///
-/// Five requests at `max_auth_failures = 3` pin both halves. If the success left
-/// the credential-less failure standing, the fourth request would be the third
-/// failure and the connection would go one request early; if it cleared the
-/// guesses too, the fifth would be the second and it would never go at all.
+/// Five requests at `max_auth_failures = 3` pin both halves. If the success left the
+/// credential-less failure standing, the fourth request would be the third failure and the
+/// connection would go one request early; if it cleared the guesses too, the fifth would be the
+/// second and it would never go at all.
 #[tokio::test]
 async fn a_success_clears_credential_less_failures_and_nothing_else() {
     let server = server_with_budget(&[("user1", "s3cret"), ("user2", "hunter2")], 3).await;
@@ -881,28 +853,25 @@ async fn a_zero_budget_disables_the_cap() {
     .await;
 }
 
-/// A unidirectional stream that never says what it is costs one stream, not the
-/// connection.
+/// A unidirectional stream that never says what it is costs one stream, not the connection.
 ///
-/// Reading the stream type is the one wait in the HTTP/3 layer with no protocol
-/// answer behind it: until the varint arrives there is nothing to say about the
-/// stream at all. Without a bound, a peer that writes half a varint on each
-/// stream would park a task apiece for the life of the connection, and the
-/// transport could not end it either, since the keep-alive here is answered by
+/// Reading the stream type is the one wait in the HTTP/3 layer with no protocol answer behind it:
+/// until the varint arrives there is nothing to say about the stream at all. Without a bound, a
+/// peer that writes half a varint on each stream would park a task apiece for the life of the
+/// connection, and the transport could not end it either, since the keep-alive here is answered by
 /// the client's own stack.
 ///
-/// The bound is per stream and so is the answer. The 2s deadline is
-/// `DELIBERATE`'s idle timeout, and the connection is still serving requests
-/// afterwards.
+/// The bound is per stream and so is the answer. The 2s deadline is `DELIBERATE`'s idle timeout,
+/// and the connection is still serving requests afterwards.
 #[tokio::test]
 async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
     let server = TestServer::start_with(&format!("{DELIBERATE}{ALLOW_PRIVATE}")).await;
     let target = spawn_echo_target().await;
 
     let mut transport = quicapi::TransportConfig::default();
-    // `DELIBERATE` switches the server's keep-alive off, so the client supplies
-    // one: without it the transport would close the connection at about the
-    // moment the deadline fires and this would prove nothing.
+    // `DELIBERATE` switches the server's keep-alive off, so the client supplies one: without it the
+    // transport would close the connection at about the moment the deadline fires and this would
+    // prove nothing.
     transport.keep_alive_interval(Some(Duration::from_millis(200)));
     let mut client = H3Client::connect_with_transport(&server, transport).await;
 
@@ -911,8 +880,8 @@ async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
         .open_uni()
         .await
         .expect("open a unidirectional stream");
-    // 0x40 opens a two-byte varint (RFC 9000 §16), so the type is one byte short
-    // of complete and the server is left reading for the rest of it.
+    // 0x40 opens a two-byte varint (RFC 9000 §16), so the type is one byte short of complete and
+    // the server is left reading for the rest of it.
     stalled
         .write_all(&[0x40])
         .await
@@ -940,38 +909,33 @@ async fn a_unidirectional_stream_that_never_names_its_type_is_abandoned() {
 
 /// Request streams enough to run one connection past its buffering budget (D77).
 ///
-/// Each of them announces the largest field section the server advertises, which
-/// is also the most it will buffer for a single frame, so the budget divides into
-/// exactly [`FULL_SIZED_FRAMES_THAT_FIT`] of them and the next one is the one
-/// that cannot fit. The spare few are what makes the count of refusals exact
-/// without the test of the bound having to know which stream the server's tasks
-/// reach first: not one of its frames is ever completed, so every one past the
-/// budget is refused whatever order they arrive in.
+/// Each of them announces the largest field section the server advertises, which is also the most
+/// it will buffer for a single frame, so the budget divides into exactly
+/// [`FULL_SIZED_FRAMES_THAT_FIT`] of them and the next one is the one that cannot fit. The spare
+/// few are what makes the count of refusals exact without the test of the bound having to know
+/// which stream the server's tasks reach first: not one of its frames is ever completed, so every
+/// one past the budget is refused whatever order they arrive in.
 const STREAMS_PAST_THE_BUDGET: usize = FULL_SIZED_FRAMES_THAT_FIT + 4;
 
-/// Every frame here is within what the server will buffer for one frame, and no
-/// stream breaks a rule of its own — so the bound that has to catch this is the
-/// one on their sum, and what it catches is the request rather than the
-/// connection carrying it (D77).
+/// Every frame here is within what the server will buffer for one frame, and no stream breaks a
+/// rule of its own — so the bound that has to catch this is the one on their sum, and what it
+/// catches is the request rather than the connection carrying it (D77).
 ///
-/// Authenticated first: an unauthenticated connection is held to
-/// `quic::INITIAL_BIDI_STREAMS` = 16 streams, which is exactly the budget, so
-/// twenty announcements need the configured allowance.
+/// Authenticated first: an unauthenticated connection is held to `quic::INITIAL_BIDI_STREAMS` = 16
+/// streams, which is exactly the budget, so twenty announcements need the configured allowance.
 #[tokio::test(flavor = "multi_thread")]
 async fn headers_buffered_across_a_connection_are_bounded() {
     let server = TestServer::start().await;
     let (_endpoint, connection) = connect_quic(&server).await;
 
-    // No `[auth]` users on this server, so any completed request opens the
-    // door. It costs the budget nothing: the frame it charges is complete
-    // before the announcements below start.
+    // No `[auth]` users on this server, so any completed request opens the door. It costs the
+    // budget nothing: the frame it charges is complete before the announcements below start.
     authenticate(&connection, None).await;
 
-    // Every stream is held for the life of the test: a finished or reset one
-    // would give its share of the budget back, which is precisely what this must
-    // not rely on. Which of them is refused is up to the order the server's
-    // tasks reach them in, so all of them are read at once and only the count is
-    // asserted.
+    // Every stream is held for the life of the test: a finished or reset one would give its share
+    // of the budget back, which is precisely what this must not rely on. Which of them is refused
+    // is up to the order the server's tasks reach them in, so all of them are read at once and only
+    // the count is asserted.
     let mut streams = Vec::new();
     for _ in 0..STREAMS_PAST_THE_BUDGET {
         streams.push(announce_full_sized_headers(&connection).await);
@@ -1004,15 +968,14 @@ async fn headers_buffered_across_a_connection_are_bounded() {
     .await;
 }
 
-/// The other half of the bound: a client that finishes what it starts, one
-/// request at a time, is never anywhere near it.
+/// The other half of the bound: a client that finishes what it starts, one request at a time, is
+/// never anywhere near it.
 ///
-/// Same number of streams as the test above, each a full-sized field section,
-/// so the two differ in exactly one thing: whether the HEADERS frames are
-/// complete. Every tunnel is held open, so a completed frame whose charge was
-/// not given back would stay charged, and the seventeenth request would be
-/// refused. What a client with many full-sized requests genuinely in flight
-/// meets is the test below this one.
+/// Same number of streams as the test above, each a full-sized field section, so the two differ in
+/// exactly one thing: whether the HEADERS frames are complete. Every tunnel is held open, so a
+/// completed frame whose charge was not given back would stay charged, and the seventeenth request
+/// would be refused. What a client with many full-sized requests genuinely in flight meets is the
+/// test below this one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_of_complete_requests_never_reaches_the_budget() {
     let server = TestServer::start().await;
@@ -1050,12 +1013,11 @@ async fn a_connection_of_complete_requests_never_reaches_the_budget() {
 
 /// A CONNECT request padded to the largest field section this server advertises.
 ///
-/// Legal on both of the counts that bound one, which is what makes it the shape
-/// this bound has to be judged on: the RFC 9114 §4.2.2 size — name plus value
-/// plus 32 bytes a field — is exactly `SETTINGS_MAX_FIELD_SECTION_SIZE`, and the
-/// encoded frame is smaller still, since the formula charges 32 bytes a field
-/// that no encoding of it pays. A peer sending sixteen of these at once has
-/// broken no rule about any one of them.
+/// Legal on both of the counts that bound one, which is what makes it the shape this bound has to
+/// be judged on: the RFC 9114 §4.2.2 size — name plus value plus 32 bytes a field — is exactly
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE`, and the encoded frame is smaller still, since the formula
+/// charges 32 bytes a field that no encoding of it pays. A peer sending sixteen of these at once
+/// has broken no rule about any one of them.
 fn full_sized_connect_section(authority: &str) -> BytesMut {
     /// A field name a proxy has no opinion about, so only its size matters.
     const PADDING: &[u8] = b"x-padding";
@@ -1077,12 +1039,12 @@ fn full_sized_connect_section(authority: &str) -> BytesMut {
     block
 }
 
-/// The bound is on what one connection holds at one moment, and a peer that
-/// reaches it pays for it with one request (D77).
+/// The bound is on what one connection holds at one moment, and a peer that reaches it pays for it
+/// with one request (D77).
 ///
-/// Sixteen full-sized field sections may be in flight at once and every one of
-/// them is served; a seventeenth is answered with 431 and stopped, and the
-/// connection — sixteen requests and sixteen tunnels still on it — carries on.
+/// Sixteen full-sized field sections may be in flight at once and every one of them is served; a
+/// seventeenth is answered with 431 and stopped, and the connection — sixteen requests and sixteen
+/// tunnels still on it — carries on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_past_the_buffering_budget_costs_only_that_request() {
     let server = TestServer::start().await;
@@ -1101,15 +1063,14 @@ async fn a_request_past_the_buffering_budget_costs_only_that_request() {
          budget of {budget} holds, and one more is what it does not"
     );
 
-    // What a frame is charged is the length it announces rather than how much of
-    // it has arrived, so the whole of the budget is committed by the frame
-    // headers alone -- which is what lets these sixteen be genuinely at once,
-    // without a megabyte of padding having to cross the wire first.
+    // What a frame is charged is the length it announces rather than how much of it has arrived, so
+    // the whole of the budget is committed by the frame headers alone -- which is what lets these
+    // sixteen be genuinely at once, without a megabyte of padding having to cross the wire first.
     let announced = frame.len() - section + 1;
 
-    // Sixteen requests, every one of them announced before any is completed, so
-    // the budget is fully committed at one moment. All sixteen are served: this
-    // is the number the constant was chosen to allow.
+    // Sixteen requests, every one of them announced before any is completed, so the budget is fully
+    // committed at one moment. All sixteen are served: this is the number the constant was chosen
+    // to allow.
     let mut streams = Vec::new();
     for _ in 0..FULL_SIZED_FRAMES_THAT_FIT {
         let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
@@ -1133,10 +1094,9 @@ async fn a_request_past_the_buffering_budget_costs_only_that_request() {
         );
     }
 
-    // Seventeen, none of them ever completed, so nothing is given back and
-    // exactly one charge has to fail -- whichever stream the server reaches
-    // last, which is why the refusal is looked for rather than expected on a
-    // particular one.
+    // Seventeen, none of them ever completed, so nothing is given back and exactly one charge has
+    // to fail -- whichever stream the server reaches last, which is why the refusal is looked for
+    // rather than expected on a particular one.
     let mut announced_streams = Vec::new();
     for _ in 0..=FULL_SIZED_FRAMES_THAT_FIT {
         let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
@@ -1176,43 +1136,41 @@ async fn a_request_past_the_buffering_budget_costs_only_that_request() {
     .await;
 }
 
-/// The name of the cheapest field that still costs a whole field's worth of the
-/// advertised section size.
+/// The name of the cheapest field that still costs a whole field's worth of the advertised section
+/// size.
 const TINY_NAME: &[u8] = b"a";
 
 /// Its value, one byte for the same reason.
 const TINY_VALUE: &[u8] = b"v";
 
-/// Tiny fields enough for the *decoded* section to overshoot
-/// `MAX_FIELD_SECTION_SIZE` while the encoded block stays a few kilobytes.
+/// Tiny fields enough for the *decoded* section to overshoot `MAX_FIELD_SECTION_SIZE` while the
+/// encoded block stays a few kilobytes.
 ///
-/// At 34 bytes apiece — see [`a_field_section_decoding_past_the_advertised_size_costs_only_that_request`]
-/// for where the number comes from — this is roughly 68000 against an advertised
-/// 65536, and the test asserts both halves of that rather than trusting the
-/// arithmetic here.
+/// At 34 bytes apiece — see
+/// [`a_field_section_decoding_past_the_advertised_size_costs_only_that_request`] for where the
+/// number comes from — this is roughly 68000 against an advertised 65536, and the test asserts both
+/// halves of that rather than trusting the arithmetic here.
 const TINY_FIELDS_PAST_THE_SECTION_SIZE: usize = 2000;
 
-/// A field section that is small on the wire and past the advertised size once
-/// decoded costs the request that sent it and nothing else.
+/// A field section that is small on the wire and past the advertised size once decoded costs the
+/// request that sent it and nothing else.
 ///
-/// The third source of a 431 (`Violation::field_section_too_large`, `src/h3/error.rs`),
-/// and the one neither of the others can stand in for: the per-frame buffering
-/// limit and D77's connection-wide budget both judge a frame by the length it
-/// announces, while this one is knowable only once the block has been decoded.
+/// The third source of a 431 (`Violation::field_section_too_large`, `src/h3/error.rs`), and the one
+/// neither of the others can stand in for: the per-frame buffering limit and D77's connection-wide
+/// budget both judge a frame by the length it announces, while this one is knowable only once the
+/// block has been decoded.
 ///
-/// RFC 9114 §4.2.2 is why the two numbers can differ so far: "The size of a
-/// field list is calculated based on the uncompressed size of fields, including
-/// the length of the name and value in bytes plus an overhead of 32 bytes for
-/// each field." A one-byte name and a one-byte value therefore cost 34 bytes of
-/// the bound and four bytes of the wire, so a few kilobytes of them decode past
-/// a 64 KiB section — and the test asserts the encoded frame stays under both of
-/// the other two limits, so the answer here can only have come from the decoder.
+/// RFC 9114 §4.2.2 is why the two numbers can differ so far: "The size of a field list is
+/// calculated based on the uncompressed size of fields, including the length of the name and value
+/// in bytes plus an overhead of 32 bytes for each field." A one-byte name and a one-byte value
+/// therefore cost 34 bytes of the bound and four bytes of the wire, so a few kilobytes of them
+/// decode past a 64 KiB section — and the test asserts the encoded frame stays under both of the
+/// other two limits, so the answer here can only have come from the decoder.
 ///
-/// What that answer has to be is the shape D77's budget uses: 431, the receiving
-/// side stopped with H3_EXCESSIVE_LOAD, and a connection that carries on serving
-/// requests. A verdict that were merely a stream error would reset the stream
-/// with no 431 to say which part of the request to shrink; a connection error
-/// would cost the peer every tunnel on it.
+/// What that answer has to be is the shape D77's budget uses: 431, the receiving side stopped with
+/// H3_EXCESSIVE_LOAD, and a connection that carries on serving requests. A verdict that were merely
+/// a stream error would reset the stream with no 431 to say which part of the request to shrink; a
+/// connection error would cost the peer every tunnel on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_field_section_decoding_past_the_advertised_size_costs_only_that_request() {
     let server = TestServer::start().await;
@@ -1239,11 +1197,10 @@ async fn a_field_section_decoding_past_the_advertised_size_costs_only_that_reque
         volto::h3::HEADERS_BUFFER_BUDGET
     );
 
-    // Raw rather than through `client.send`: this client holds itself to RFC
-    // 9114 §7.2.4.2 and refuses to send a section past what the server
-    // advertised, which is the very request this test has to make. The
-    // connection is still the client's, so the last assertion can ask it for a
-    // working tunnel afterwards.
+    // Raw rather than through `client.send`: this client holds itself to RFC 9114 §7.2.4.2 and
+    // refuses to send a section past what the server advertised, which is the very request this
+    // test has to make. The connection is still the client's, so the last assertion can ask it for
+    // a working tunnel afterwards.
     let (mut send, mut recv) = client.quic.open_bi().await.expect("open a request stream");
     send.write_all(&frame)
         .await

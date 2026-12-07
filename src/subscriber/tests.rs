@@ -8,8 +8,7 @@ use tracing_subscriber::fmt::format::{DefaultFields, Format};
 
 use super::*;
 
-/// Collects everything a subscriber writes, so the formatted bytes can be
-/// asserted on directly.
+/// Collects everything a subscriber writes, so the formatted bytes can be asserted on directly.
 #[derive(Clone, Default)]
 struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -51,8 +50,8 @@ where
         .event_format(format)
         .finish();
 
-    // A scoped subscriber rather than the global one: this binary's tests all
-    // share a process, and a global default can only be installed once.
+    // A scoped subscriber rather than the global one: this binary's tests all share a process, and
+    // a global default can only be installed once.
     tracing::subscriber::with_default(subscriber, || {
         error!("an error");
         warn!("a warning");
@@ -64,8 +63,8 @@ where
     buffer.contents()
 }
 
-/// A `RUST_LOG` that is set but does not parse is not the same as one that
-/// is absent: the first has an error worth reporting, the second does not.
+/// A `RUST_LOG` that is set but does not parse is not the same as one that is absent: the first has
+/// an error worth reporting, the second does not.
 #[test]
 fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
     assert_eq!(filter_source(None), FilterSource::Config);
@@ -84,13 +83,11 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         other => panic!("a set but unparseable RUST_LOG must be invalid: {other:?}"),
     }
 
-    // `EnvFilter` accepts all of these. An empty value is an empty
-    // directive set and enables nothing. A bare word that is not a level is
-    // read as a target name, so `warning` means "the target named warning,
-    // at trace" and enables nothing either. `volto` is a real target, and
-    // is refused because the filter cannot tell it from such a typo. A bare
-    // digit is a level to the filter, and refused because `log.level`
-    // refuses it.
+    // `EnvFilter` accepts all of these. An empty value is an empty directive set and enables
+    // nothing. A bare word that is not a level is read as a target name, so `warning` means "the
+    // target named warning, at trace" and enables nothing either. `volto` is a real target, and is
+    // refused because the filter cannot tell it from such a typo. A bare digit is a level to the
+    // filter, and refused because `log.level` refuses it.
     for value in ["", "  ", "warning", "volto", "3", "5"] {
         match filter_source(Some(OsStr::new(value))) {
             FilterSource::InvalidRustLog(error) => assert!(
@@ -101,12 +98,10 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         }
     }
 
-    // A bare level name is still a level, in any case. A target directive
-    // is still accepted, numeric levels included, which is the reason
-    // RUST_LOG is more than a level, and so is one that turns another
-    // crate off while a default keeps this server on. Spaces around the
-    // value or a directive are removed, and the text without them is the
-    // one that applies.
+    // A bare level name is still a level, in any case. A target directive is still accepted,
+    // numeric levels included, which is the reason RUST_LOG is more than a level, and so is one
+    // that turns another crate off while a default keeps this server on. Spaces around the value or
+    // a directive are removed, and the text without them is the one that applies.
     for (value, applied) in [
         ("warn", "warn"),
         (" INFO ", "INFO"),
@@ -125,10 +120,9 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         );
     }
 
-    // A value that turns this server's own lines off stops the start, in
-    // any letter case and in tracing's numeric form, and so does a list
-    // that turns the `volto` target or one of its modules off, or names
-    // only other targets and so matches none of this server's lines.
+    // A value that turns this server's own lines off stops the start, in any letter case and in
+    // tracing's numeric form, and so does a list that turns the `volto` target or one of its
+    // modules off, or names only other targets and so matches none of this server's lines.
     for value in [
         "off",
         " OFF",
@@ -149,8 +143,8 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
         }
     }
 
-    // Non-UTF-8 is set but unreadable, not unset: the filter parser needs a
-    // string, so there is an error to report and `log.level` to fall back to.
+    // Non-UTF-8 is set but unreadable, not unset: the filter parser needs a string, so there is an
+    // error to report and `log.level` to fall back to.
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -161,13 +155,12 @@ fn an_invalid_rust_log_is_told_apart_from_an_unset_one() {
     }
 }
 
-/// A value the rule accepts is a value whose installed filter lets this
-/// crate's INFO lines through, with spaces around the value or a directive.
+/// A value the rule accepts is a value whose installed filter lets this crate's INFO lines through,
+/// with spaces around the value or a directive.
 ///
-/// `EnvFilter` does not trim: given `" INFO "` itself it reads the target
-/// `" INFO "` at TRACE and enables none of this server's lines. The filter
-/// is asked here, not the rule, for each source: `RUST_LOG`, and
-/// `log.level` when `RUST_LOG` is unset or ignored.
+/// `EnvFilter` does not trim: given `" INFO "` itself it reads the target `" INFO "` at TRACE and
+/// enables none of this server's lines. The filter is asked here, not the rule, for each source:
+/// `RUST_LOG`, and `log.level` when `RUST_LOG` is unset or ignored.
 #[test]
 fn an_accepted_filter_with_spaces_enables_this_servers_lines() {
     use tracing_subscriber::layer::SubscriberExt as _;
@@ -209,14 +202,13 @@ fn an_accepted_filter_with_spaces_enables_this_servers_lines() {
     }
 }
 
-/// A [`LogFilter`] over a reloadable filter that starts on `level`, with
-/// the subscriber it replaces the filter of and the buffer that subscriber
-/// writes to. `rust_log` stands in for a `RUST_LOG` that chose the filter.
+/// A [`LogFilter`] over a reloadable filter that starts on `level`, with the subscriber it replaces
+/// the filter of and the buffer that subscriber writes to. `rust_log` stands in for a `RUST_LOG`
+/// that chose the filter.
 ///
-/// Not the global subscriber: this binary's tests share a process. The
-/// reload layer sits over the registry as `with_filter_reloading` puts it
-/// over the formatter, so the filter judges every line, this test's own
-/// included.
+/// Not the global subscriber: this binary's tests share a process. The reload layer sits over the
+/// registry as `with_filter_reloading` puts it over the formatter, so the filter judges every line,
+/// this test's own included.
 #[cfg(unix)]
 fn reloadable(
     level: &str,
@@ -244,10 +236,9 @@ fn reloadable(
     (log_filter, subscriber, buffer)
 }
 
-/// Whether INFO and WARN lines are enabled at the `volto` target.
-/// `LogFilter::apply` writes from `volto::subscriber`, a module under that
-/// target, and with the bare levels these tests use the answer is the same
-/// for both.
+/// Whether INFO and WARN lines are enabled at the `volto` target. `LogFilter::apply` writes from
+/// `volto::subscriber`, a module under that target, and with the bare levels these tests use the
+/// answer is the same for both.
 #[cfg(unix)]
 fn own_levels() -> (bool, bool) {
     (
@@ -256,9 +247,8 @@ fn own_levels() -> (bool, bool) {
     )
 }
 
-/// When `log.level` chose the filter, a reload with another level
-/// replaces it and says so once, after the replacement; the same level
-/// again changes and writes nothing.
+/// When `log.level` chose the filter, a reload with another level replaces it and says so once,
+/// after the replacement; the same level again changes and writes nothing.
 #[cfg(unix)]
 #[test]
 fn a_reloaded_level_replaces_the_filter_log_level_chose() {
@@ -278,8 +268,8 @@ fn a_reloaded_level_replaces_the_filter_log_level_chose() {
             "the line names both levels: {line}"
         );
 
-        // Spaces are removed before the comparison, so this is the level
-        // in force and nothing is written.
+        // Spaces are removed before the comparison, so this is the level in force and nothing is
+        // written.
         let before = buffer.contents();
         log_filter.apply(" info ");
         assert_eq!(
@@ -289,8 +279,8 @@ fn a_reloaded_level_replaces_the_filter_log_level_chose() {
         );
         assert_eq!(own_levels(), (true, true));
 
-        // The line is judged by the new filter, so going down to error
-        // is not reported, and the filter is what shows it.
+        // The line is judged by the new filter, so going down to error is not reported, and the
+        // filter is what shows it.
         log_filter.apply("error");
         assert_eq!(own_levels(), (false, false), "the filter is now error");
         assert_eq!(
@@ -301,8 +291,8 @@ fn a_reloaded_level_replaces_the_filter_log_level_chose() {
     });
 }
 
-/// When `RUST_LOG` chose the filter, a changed level leaves the filter
-/// alone and is reported once per change, not once per reload.
+/// When `RUST_LOG` chose the filter, a changed level leaves the filter alone and is reported once
+/// per change, not once per reload.
 #[cfg(unix)]
 #[test]
 fn a_reloaded_level_leaves_the_filter_rust_log_chose() {
@@ -346,13 +336,13 @@ fn a_reloaded_level_leaves_the_filter_rust_log_chose() {
     });
 }
 
-/// A filter that cannot be built or replaced leaves the one in force, says
-/// so at ERROR, and is tried again at the next reload.
+/// A filter that cannot be built or replaced leaves the one in force, says so at ERROR, and is
+/// tried again at the next reload.
 #[cfg(unix)]
 #[test]
 fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
-    // A value `Config::validate` refuses, so it never reaches a real
-    // reload; here it stands for a filter that does not build.
+    // A value `Config::validate` refuses, so it never reaches a real reload; here it stands for a
+    // filter that does not build.
     let (mut log_filter, subscriber, buffer) = reloadable("info", None);
     let errors = |buffer: &SharedBuffer| {
         buffer
@@ -369,8 +359,8 @@ fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
         assert_eq!(errors(&buffer), 2, "the level kept is still the old one");
     });
 
-    // A subscriber that is gone refuses the replacement. The lines go to
-    // a second subscriber, which is not the one replaced.
+    // A subscriber that is gone refuses the replacement. The lines go to a second subscriber, which
+    // is not the one replaced.
     let (mut orphan, subscriber, _) = reloadable("info", None);
     drop(subscriber);
     let (_, witness, buffer) = reloadable("info", None);
@@ -383,15 +373,15 @@ fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
     );
 }
 
-/// The prefix has to be the *first* thing on the line, or journald files the
-/// line verbatim at PRIORITY=6 and prints the `<N>` to the operator.
+/// The prefix has to be the *first* thing on the line, or journald files the line verbatim at
+/// PRIORITY=6 and prints the `<N>` to the operator.
 #[test]
 fn each_line_starts_with_its_priority() {
     let logged = capture(JournalPriority(Format::default()));
     let lines: Vec<&str> = logged.lines().collect();
 
-    // `with_ansi(false)` on the builder must reach the wrapped formatter:
-    // these bytes end up inside journald and the forwarded syslog otherwise.
+    // `with_ansi(false)` on the builder must reach the wrapped formatter: these bytes end up inside
+    // journald and the forwarded syslog otherwise.
     assert!(
         !logged.contains('\u{1b}'),
         "no ANSI escapes may reach the journal; log was:\n{logged}"
@@ -408,8 +398,8 @@ fn each_line_starts_with_its_priority() {
             line.starts_with(prefix),
             "{line:?} must start with {prefix}"
         );
-        // Everything after the prefix is still the default rendering: the
-        // prefix is added to the format, it does not replace it.
+        // Everything after the prefix is still the default rendering: the prefix is added to the
+        // format, it does not replace it.
         assert!(line.contains(message), "{line:?} must carry its message");
     }
     assert!(lines[0].contains("ERROR"), "log was:\n{logged}");
@@ -430,9 +420,8 @@ fn without_the_wrapper_no_prefix_is_written() {
     assert!(logged.contains("a warning"), "log was:\n{logged}");
 }
 
-/// Colour is used only on a terminal, and only while `NO_COLOR` is unset or
-/// empty. Surge sends an `external` process's output to a file, where the
-/// escapes are noise.
+/// Colour is used only on a terminal, and only while `NO_COLOR` is unset or empty. Surge sends an
+/// `external` process's output to a file, where the escapes are noise.
 #[test]
 fn colour_needs_a_terminal_and_no_no_color() {
     assert!(use_colour(true, None));

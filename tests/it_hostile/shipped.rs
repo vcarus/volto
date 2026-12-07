@@ -6,9 +6,9 @@ use super::*;
 
 /// The shipped bound on a silent, unauthenticated peer: two 60s idle timeouts.
 ///
-/// Both edges are asserted. That it fires at all is what row (b) is about; that
-/// it does not fire *early* is what keeps a client which merely took its time
-/// over the first request from being hung up on.
+/// Both edges are asserted. That it fires at all is what row (b) is about; that it does not fire
+/// *early* is what keeps a client which merely took its time over the first request from being hung
+/// up on.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "shipped config: waits out 2 x 60s"]
 async fn the_shipped_bound_closes_a_silent_peer() {
@@ -27,9 +27,8 @@ async fn the_shipped_bound_closes_a_silent_peer() {
 
 /// The shipped bound is absolute: streams opened while it runs do not move it.
 ///
-/// Half an idle timeout apart, which is well inside the window a rearmed timer
-/// would keep resetting. The connection still goes at two idle timeouts from the
-/// handshake.
+/// Half an idle timeout apart, which is well inside the window a rearmed timer would keep
+/// resetting. The connection still goes at two idle timeouts from the handshake.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "shipped config: waits out 2 x 60s"]
 async fn the_shipped_bound_is_not_extended_by_new_streams() {
@@ -39,8 +38,8 @@ async fn the_shipped_bound_is_not_extended_by_new_streams() {
     let poking = tokio::spawn({
         let connection = connection.clone();
         async move {
-            // Held open on purpose: a finished stream is a request that ended,
-            // and what is under test is one that merely started.
+            // Held open on purpose: a finished stream is a request that ended, and what is under
+            // test is one that merely started.
             let mut open = Vec::new();
             while let Ok((mut send, recv)) = connection.open_bi().await {
                 if send.write_all(&[0x01]).await.is_err() {
@@ -63,18 +62,17 @@ async fn the_shipped_bound_is_not_extended_by_new_streams() {
     );
 }
 
-/// The shipped deadline on a refusal the peer will not read: one 60s idle
-/// timeout, then the request stream is reset.
+/// The shipped deadline on a refusal the peer will not read: one 60s idle timeout, then the request
+/// stream is reset.
 ///
-/// No `[auth]` section, so the first request authenticates and the connection
-/// bound is out of the way: what is measured is the write deadline alone.
+/// No `[auth]` section, so the first request authenticates and the connection bound is out of the
+/// way: what is measured is the write deadline alone.
 ///
-/// Not a byte is read, and the reset is watched for with `received_reset`
-/// rather than by trying to read the answer: reading is what would grow the
-/// window and let the answer through, which is the whole condition being
-/// reproduced. Both edges are asserted -- a deadline that fired at once would
-/// cut off a client that was merely slow, and one that never fired is the
-/// finding this row exists for.
+/// Not a byte is read, and the reset is watched for with `received_reset` rather than by trying to
+/// read the answer: reading is what would grow the window and let the answer through, which is the
+/// whole condition being reproduced. Both edges are asserted -- a deadline that fired at once would
+/// cut off a client that was merely slow, and one that never fired is the finding this row exists
+/// for.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "shipped config: waits out 60s"]
 async fn the_shipped_write_deadline_ends_an_unread_refusal() {

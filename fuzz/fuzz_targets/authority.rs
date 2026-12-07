@@ -1,22 +1,20 @@
-//! The two parsers that turn a client-named target into a host and a port,
-//! chosen by the first byte.
+//! The two parsers that turn a client-named target into a host and a port, chosen by the first
+//! byte.
 //!
-//! They are one decision reached along two routes: `tcp::split_authority` reads
-//! the `:authority` of a classic CONNECT (RFC 9114 §4.4), `udp::parse_target`
-//! reads the RFC 9298 §2 URI template of a CONNECT-UDP. What comes out of
-//! either is what gets dialled and what gets logged, so they are fuzzed
-//! together and held to the same invariants.
+//! They are one decision reached along two routes: `tcp::split_authority` reads the `:authority` of
+//! a classic CONNECT (RFC 9114 §4.4), `udp::parse_target` reads the RFC 9298 §2 URI template of a
+//! CONNECT-UDP. What comes out of either is what gets dialled and what gets logged, so they are
+//! fuzzed together and held to the same invariants.
 //!
-//! Even inputs: the template, with the well-known prefix optionally prepended
-//! so the fuzzer reaches the segment rules without having to spell it, and the
-//! query split off at the first "?" exactly as `request::split_target` does
-//! before handing the two halves over.
+//! Even inputs: the template, with the well-known prefix optionally prepended so the fuzzer reaches
+//! the segment rules without having to spell it, and the query split off at the first "?" exactly
+//! as `request::split_target` does before handing the two halves over.
 //!
 //! Odd inputs: the authority form.
 //!
-//! Both parsers take a `&str`, because a peer's bytes have already been through
-//! RFC 3986's character rules by the time either is called; an input that is
-//! not UTF-8 is one no route can produce, so it is dropped rather than coerced.
+//! Both parsers take a `&str`, because a peer's bytes have already been through RFC 3986's
+//! character rules by the time either is called; an input that is not UTF-8 is one no route can
+//! produce, so it is dropped rather than coerced.
 
 #![no_main]
 
@@ -35,9 +33,8 @@ fuzz_target!(|data: &[u8]| {
     if mode & 1 == 1 {
         if let Ok((host, port)) = split_authority(rest) {
             check(&host, port);
-            // The host is a slice of what the client sent, never something
-            // assembled here: `example.com]:443` must not be dialled as
-            // `example.com`.
+            // The host is a slice of what the client sent, never something assembled here:
+            // `example.com]:443` must not be dialled as `example.com`.
             assert!(
                 rest.contains(&host),
                 "the dialled host {host:?} is not part of {rest:?}"
@@ -46,9 +43,8 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // `:path` is split at the first "?" before either half reaches the
-    // template parser; an absent "?" is an absent query, and a trailing one is
-    // a query that is present and empty.
+    // `:path` is split at the first "?" before either half reaches the template parser; an absent
+    // "?" is an absent query, and a trailing one is a query that is present and empty.
     let (path, query) = match rest.find('?') {
         Some(mark) => (&rest[..mark], Some(&rest[mark + 1..])),
         None => (rest, None),
@@ -71,10 +67,9 @@ fuzz_target!(|data: &[u8]| {
 fn check(host: &str, port: u16) {
     assert!(!host.is_empty(), "an accepted target names a host");
     assert_ne!(port, 0, "port zero is not a port");
-    // `tunnel::parse_host`, the rule both parsers share: an IPv6 address, or
-    // a reg-name or IPv4 address made of RFC 3986's `unreserved` and
-    // `sub-delims`. Brackets belong to the URI syntax the host was cut out of,
-    // so neither form leaves one in the host.
+    // `tunnel::parse_host`, the rule both parsers share: an IPv6 address, or a reg-name or IPv4
+    // address made of RFC 3986's `unreserved` and `sub-delims`. Brackets belong to the URI syntax
+    // the host was cut out of, so neither form leaves one in the host.
     assert!(
         host.parse::<std::net::Ipv6Addr>().is_ok()
             || host

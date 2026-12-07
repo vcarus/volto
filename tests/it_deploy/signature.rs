@@ -1,10 +1,9 @@
-//! The release signature: the embedded key, `--verify-signature`, and
-//! `verify_release` over a download.
+//! The release signature: the embedded key, `--verify-signature`, and `verify_release` over a
+//! download.
 
 use super::*;
 
-/// Runs `--verify-signature` on `root`, with the trusted key replaced when one
-/// is given.
+/// Runs `--verify-signature` on `root`, with the trusted key replaced when one is given.
 fn verify_signature(root: &Path, signer: Option<&str>, sums: &Path, signature: &Path) -> Output {
     let mut command = deploy(root, &root.join("stubs"));
     command.arg("--verify-signature").arg(sums).arg(signature);
@@ -16,10 +15,10 @@ fn verify_signature(root: &Path, signer: Option<&str>, sums: &Path, signature: &
 
 /// The key the script carries is the key that signs releases.
 ///
-/// The fixture is a file signed with the real release key, the ECDSA P-384 key
-/// that has signed releases since 2.1.0, whose private half no test can reach.
-/// Changing `RELEASE_SIGNER` to any other key turns this red, which is the
-/// point: an edit to that line decides what every host will install.
+/// The fixture is a file signed with the real release key, the ECDSA P-384 key that has signed
+/// releases since 2.1.0, whose private half no test can reach. Changing `RELEASE_SIGNER` to any
+/// other key turns this red, which is the point: an edit to that line decides what every host will
+/// install.
 #[test]
 fn the_embedded_key_accepts_a_signature_made_with_the_release_key() {
     let fixture = repo_root().join("tests/fixtures/release-signature");
@@ -41,10 +40,9 @@ fn the_embedded_key_accepts_a_signature_made_with_the_release_key() {
 
 /// The key that signed releases 1.4.0 to 2.0.1 is trusted no more.
 ///
-/// The fixture is the same list signed with that retired Ed25519 key. Release
-/// 2.1.0 is the second step of the change to the P-384 key, and this refusal is
-/// what that step exists for: a script that still accepted this signature would
-/// trust a key that has left use.
+/// The fixture is the same list signed with that retired Ed25519 key. Release 2.1.0 is the second
+/// step of the change to the P-384 key, and this refusal is what that step exists for: a script
+/// that still accepted this signature would trust a key that has left use.
 #[test]
 fn the_embedded_key_refuses_a_signature_made_with_the_retired_release_key() {
     let fixture = repo_root().join("tests/fixtures/release-signature");
@@ -67,9 +65,8 @@ fn the_embedded_key_refuses_a_signature_made_with_the_retired_release_key() {
     );
 }
 
-/// `VOLTO_DEPLOY_SIGNER` replaces the embedded keys in `--verify-signature`:
-/// with another key named there, the release key's own signature does not
-/// count.
+/// `VOLTO_DEPLOY_SIGNER` replaces the embedded keys in `--verify-signature`: with another key named
+/// there, the release key's own signature does not count.
 #[test]
 fn a_signer_named_in_the_environment_replaces_the_embedded_key() {
     let fixture = repo_root().join("tests/fixtures/release-signature");
@@ -88,9 +85,8 @@ fn a_signer_named_in_the_environment_replaces_the_embedded_key() {
     );
 }
 
-/// The four ways a signature can be wrong, each refused, beside the one way it
-/// is right. Run through `--verify-signature`, which calls the function the
-/// install path calls.
+/// The four ways a signature can be wrong, each refused, beside the one way it is right. Run
+/// through `--verify-signature`, which calls the function the install path calls.
 #[test]
 fn a_signature_is_accepted_only_from_the_trusted_key_over_the_same_bytes() {
     let dir = scratch_tree("deploy", "signature", &[]);
@@ -154,8 +150,8 @@ fn a_signature_is_accepted_only_from_the_trusted_key_over_the_same_bytes() {
         "a missing signature must be refused"
     );
 
-    // And the key the script carries does not accept the test key's signature,
-    // so the override above is what made the first case pass.
+    // And the key the script carries does not accept the test key's signature, so the override
+    // above is what made the first case pass.
     let output = verify_signature(&dir, None, &sums, &signature);
     assert!(
         !output.status.success(),
@@ -163,8 +159,8 @@ fn a_signature_is_accepted_only_from_the_trusted_key_over_the_same_bytes() {
     );
 }
 
-/// A release directory as the download step leaves it, with the key that signs
-/// it, for [`verify_release`].
+/// A release directory as the download step leaves it, with the key that signs it, for
+/// [`verify_release`].
 struct Download {
     dir: Scratch,
     /// The public key the function under test is told to trust.
@@ -173,9 +169,9 @@ struct Download {
 
 const ARCHIVE: &str = "volto-9.9.9-x86_64-unknown-linux-musl";
 
-/// Lays out an archive and a key pair. `sums` receives the archive's real
-/// digest and returns the text of `SHA256SUMS`; `signer` names the key that
-/// signs it, or `None` for a release without a signature.
+/// Lays out an archive and a key pair. `sums` receives the archive's real digest and returns the
+/// text of `SHA256SUMS`; `signer` names the key that signs it, or `None` for a release without a
+/// signature.
 fn download(name: &str, sums: impl Fn(&str) -> String, signer: Option<&str>) -> Download {
     let dir = scratch_tree("deploy", name, &["stubs"]);
     let trusted = generate_key(&dir, "trusted");
@@ -197,15 +193,15 @@ fn download(name: &str, sums: impl Fn(&str) -> String, signer: Option<&str>) -> 
     Download { dir, trusted }
 }
 
-/// Runs the script's own `verify_release` over a [`Download`], with the
-/// script's own `signature_is_valid` beside it. The last line of standard
-/// output reports whether the function recorded a verified signature.
+/// Runs the script's own `verify_release` over a [`Download`], with the script's own
+/// `signature_is_valid` beside it. The last line of standard output reports whether the function
+/// recorded a verified signature.
 fn verify_release(download: &Download, allow_unsigned: bool) -> Output {
     verify_release_naming_next(download, "", allow_unsigned)
 }
 
-/// [`verify_release`] with `next` as `RELEASE_SIGNER_NEXT`, the key that is
-/// replacing the trusted one; empty is no change of key under way.
+/// [`verify_release`] with `next` as `RELEASE_SIGNER_NEXT`, the key that is replacing the trusted
+/// one; empty is no change of key under way.
 fn verify_release_naming_next(download: &Download, next: &str, allow_unsigned: bool) -> Output {
     let signature_is_valid = shell_function_body("script/deploy.sh", "signature_is_valid");
     let release_signature_is_valid =
@@ -228,8 +224,8 @@ fn verify_release_naming_next(download: &Download, next: &str, allow_unsigned: b
     )
 }
 
-/// The install path's verification, run as the script runs it: a signed list
-/// that names the archive once, with the archive's digest, is accepted.
+/// The install path's verification, run as the script runs it: a signed list that names the archive
+/// once, with the archive's digest, is accepted.
 #[test]
 fn a_signed_release_whose_archive_matches_its_list_is_accepted() {
     let download = download(
@@ -258,13 +254,12 @@ fn a_signed_release_whose_archive_matches_its_list_is_accepted() {
     );
 }
 
-/// While a change of key is under way the script names a second key, and a
-/// release signed with either is installed.
+/// While a change of key is under way the script names a second key, and a release signed with
+/// either is installed.
 ///
-/// The release here is signed by `stranger`. Named as `RELEASE_SIGNER_NEXT` it
-/// is accepted, and the run says which key signed. Not named, the same release
-/// is refused, and so is a release signed by a third key while `stranger` is
-/// named: the second line adds one key and nothing else.
+/// The release here is signed by `stranger`. Named as `RELEASE_SIGNER_NEXT` it is accepted, and the
+/// run says which key signed. Not named, the same release is refused, and so is a release signed by
+/// a third key while `stranger` is named: the second line adds one key and nothing else.
 #[test]
 fn a_release_signed_with_the_next_key_is_accepted_only_while_that_key_is_named() {
     let honest = |digest: &str| format!("{digest}  {ARCHIVE}.tar.gz\n");
@@ -313,10 +308,9 @@ fn a_release_signed_with_the_next_key_is_accepted_only_while_that_key_is_named()
     );
 }
 
-/// A list signed by somebody else is refused, and so is a list with no
-/// signature. With `--allow-unsigned` the unsigned one passes on its checksum
-/// and is recorded as unsigned, which is what keeps the script from replacing
-/// itself out of such a release.
+/// A list signed by somebody else is refused, and so is a list with no signature. With
+/// `--allow-unsigned` the unsigned one passes on its checksum and is recorded as unsigned, which is
+/// what keeps the script from replacing itself out of such a release.
 #[test]
 fn a_release_is_refused_without_the_release_keys_signature() {
     let honest = |digest: &str| format!("{digest}  {ARCHIVE}.tar.gz\n");
@@ -364,15 +358,13 @@ fn a_release_is_refused_without_the_release_keys_signature() {
     );
 }
 
-/// The lists a checksum tool can be made to disagree about, each signed by the
-/// release key and each refused.
+/// The lists a checksum tool can be made to disagree about, each signed by the release key and each
+/// refused.
 ///
-/// One `sha256sum` skips a line that starts with
-/// a space or a backslash and reports success, while GNU's accepts it. A list
-/// checked by the first when it was signed and read by the second on a host
-/// could name an archive nobody checked. `verify_release` therefore reads the
-/// list itself and refuses any line that is not exactly a digest, two spaces
-/// and an archive name.
+/// One `sha256sum` skips a line that starts with a space or a backslash and reports success, while
+/// GNU's accepts it. A list checked by the first when it was signed and read by the second on a
+/// host could name an archive nobody checked. `verify_release` therefore reads the list itself and
+/// refuses any line that is not exactly a digest, two spaces and an archive name.
 #[test]
 fn a_signed_list_with_a_line_that_tools_read_differently_is_refused() {
     // `{D}` stands for the archive's real digest and `{A}` for its name.
@@ -437,13 +429,12 @@ fn an_archive_that_does_not_match_its_signed_digest_is_refused() {
     );
 }
 
-/// The script sets the trusted key once, to a literal, and takes its own
-/// replacement from a release only under a verified signature.
+/// The script sets the trusted key once, to a literal, and takes its own replacement from a release
+/// only under a verified signature.
 ///
-/// These are text checks because no run can reach them: a literal key is
-/// tested only by a signature that the release key made, which a test cannot
-/// make, and the replacement is taken only from a release signed by that key.
-/// What a run can show is in
+/// These are text checks because no run can reach them: a literal key is tested only by a signature
+/// that the release key made, which a test cannot make, and the replacement is taken only from a
+/// release signed by that key. What a run can show is in
 /// `the_install_path_trusts_only_its_own_key_and_verifies_before_it_unpacks`.
 #[test]
 fn the_trusted_key_is_a_literal_and_only_a_signed_release_replaces_the_script() {
@@ -486,9 +477,8 @@ fn the_trusted_key_is_a_literal_and_only_a_signed_release_replaces_the_script() 
         next[0]
     );
 
-    // The installed copy of the script is replaced from the release in one
-    // place, and only under a verified signature. A release from before signing
-    // carries a script that verifies nothing.
+    // The installed copy of the script is replaced from the release in one place, and only under a
+    // verified signature. A release from before signing carries a script that verifies nothing.
     assert_eq!(
         code.iter()
             .filter(|line| line.contains("SELF_SOURCE="))
@@ -519,10 +509,9 @@ fn the_trusted_key_is_a_literal_and_only_a_signed_release_replaces_the_script() 
     );
 }
 
-/// `--allow-unsigned` is for the releases from before signing. Naming it for a
-/// later one is refused before anything is downloaded, so removing a signature
-/// from the release page does not turn a signed release into an installable
-/// unsigned one.
+/// `--allow-unsigned` is for the releases from before signing. Naming it for a later one is refused
+/// before anything is downloaded, so removing a signature from the release page does not turn a
+/// signed release into an installable unsigned one.
 #[test]
 fn allowing_an_unsigned_release_is_refused_from_the_first_signed_version_on() {
     let root = install_root("allow-unsigned-range");
@@ -556,8 +545,8 @@ fn allowing_an_unsigned_release_is_refused_from_the_first_signed_version_on() {
     );
 }
 
-/// `--verify-signature` is a mode of its own. An empty file name must not fall
-/// through to an ordinary run, which would exit 0 having verified nothing.
+/// `--verify-signature` is a mode of its own. An empty file name must not fall through to an
+/// ordinary run, which would exit 0 having verified nothing.
 #[test]
 fn verifying_a_signature_with_an_empty_file_name_fails() {
     let output = run_deploy(
@@ -573,8 +562,8 @@ fn verifying_a_signature_with_an_empty_file_name_fails() {
     assert!(stderr_of(&output).contains("no such file"));
 }
 
-/// The mode deploys nothing, so an option that asks for a deploy beside it is
-/// refused instead of being dropped without a word.
+/// The mode deploys nothing, so an option that asks for a deploy beside it is refused instead of
+/// being dropped without a word.
 #[test]
 fn verifying_a_signature_takes_no_other_option() {
     let fixture = repo_root().join("tests/fixtures/release-signature");

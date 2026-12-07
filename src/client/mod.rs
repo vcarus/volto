@@ -1,7 +1,6 @@
-//! `bauta`, the client (D139): a SOCKS5 listener on loopback that carries
-//! each SOCKS5 `CONNECT` as a CONNECT tunnel, and each SOCKS5 UDP
-//! association as CONNECT-UDP requests, over one QUIC connection to a
-//! `volto` server.
+//! `bauta`, the client (D139): a SOCKS5 listener on loopback that carries each SOCKS5 `CONNECT` as
+//! a CONNECT tunnel, and each SOCKS5 UDP association as CONNECT-UDP requests, over one QUIC
+//! connection to a `volto` server.
 //!
 //! * `as_client`: the HTTP/3 errors as the client's log tells them.
 //! * [`config`]: the configuration file.
@@ -39,28 +38,25 @@ use link::Link;
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///
-/// It moves independently of the crate's version, which is the server's. It
-/// is never sent to the server.
+/// It moves independently of the crate's version, which is the server's. It is never sent to the
+/// server.
 pub const VERSION: &str = "0.2.3";
 
-/// The pause after a failed accept, so that a listener out of file
-/// descriptors does not spin.
+/// The pause after a failed accept, so that a listener out of file descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
-/// The most UDP flows the client keeps open at once, over every association
-/// together.
+/// The most UDP flows the client keeps open at once, over every association together.
 ///
-/// Each flow holds one request stream and one tunnel on the server until it
-/// ends, and the TCP tunnels need both as well. A `volto` server allows 256
-/// tunnels on one connection by default (`limits.max_targets_per_conn`) and
-/// 1024 streams (`limits.max_streams_bidi`). 128 is half of the smaller, so
-/// with the server's defaults the flows leave at least 128 tunnels for
-/// `CONNECT`. It is still far more targets than most programs use at once: a
-/// resolver, a game server or a QUIC server is one each.
+/// Each flow holds one request stream and one tunnel on the server until it ends, and the TCP
+/// tunnels need both as well. A `volto` server allows 256 tunnels on one connection by default
+/// (`limits.max_targets_per_conn`) and 1024 streams (`limits.max_streams_bidi`). 128 is half of the
+/// smaller, so with the server's defaults the flows leave at least 128 tunnels for `CONNECT`. It is
+/// still far more targets than most programs use at once: a resolver, a game server or a QUIC
+/// server is one each.
 ///
-/// A server whose limit is 128 or lower can still be filled by flows. Until
-/// flows end, a new `CONNECT` then waits up to the client's idle timeout of
-/// 30 s for a stream and is reset, or is refused with 503 and reset.
+/// A server whose limit is 128 or lower can still be filled by flows. Until flows end, a new
+/// `CONNECT` then waits up to the client's idle timeout of 30 s for a stream and is reset, or is
+/// refused with 503 and reset.
 pub const MAX_UDP_FLOWS: usize = 128;
 
 /// The SOCKS5 listener and the link behind it.
@@ -71,18 +67,17 @@ pub struct Client {
 }
 
 impl Client {
-    /// Logs the configuration's warnings, then binds the SOCKS5 listener and
-    /// the QUIC endpoint, and logs the listener's address. No connection to
-    /// the server is opened until the first request.
+    /// Logs the configuration's warnings, then binds the SOCKS5 listener and the QUIC endpoint, and
+    /// logs the listener's address. No connection to the server is opened until the first request.
     ///
-    /// The client's own lines are written here, under the `volto` target, so
-    /// that every log filter the configuration accepts keeps them.
+    /// The client's own lines are written here, under the `volto` target, so that every log filter
+    /// the configuration accepts keeps them.
     pub async fn bind(config: Config) -> Result<Self> {
         for warning in &config.warnings {
             warn!(log_id = "9yb31u25", "{warning}");
         }
-        // A name has no address until an attempt asks Surge, and each attempt
-        // then retargets the endpoint to the answer.
+        // A name has no address until an attempt asks Surge, and each attempt then retargets the
+        // endpoint to the answer.
         let server = match config.server {
             config::Address::Ip(address) => Some(address),
             config::Address::Name { .. } => None,
@@ -125,8 +120,8 @@ impl Client {
             .context("failed to read the SOCKS5 listener's address")
     }
 
-    /// Serves SOCKS5 clients until `stop` completes, then closes every
-    /// connection with H3_NO_ERROR and ends every tunnel and association.
+    /// Serves SOCKS5 clients until `stop` completes, then closes every connection with H3_NO_ERROR
+    /// and ends every tunnel and association.
     pub async fn run(self, stop: impl Future<Output = ()>) {
         let mut tunnels = JoinSet::new();
         tokio::pin!(stop);
@@ -147,10 +142,9 @@ impl Client {
                 Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
             }
         }
-        // The connections close before any task is aborted. An aborted task
-        // drops its request stream, and on an open connection that drop
-        // finishes the stream: the server would pass a clean end to the
-        // target, and a UDP flow could leave half a capsule followed by a FIN.
+        // The connections close before any task is aborted. An aborted task drops its request
+        // stream, and on an open connection that drop finishes the stream: the server would pass a
+        // clean end to the target, and a UDP flow could leave half a capsule followed by a FIN.
         self.link.close();
         tunnels.shutdown().await;
         self.link.closed().await;
@@ -160,15 +154,13 @@ impl Client {
 
 /// Accepts one SOCKS5 connection, and turns off Nagle's algorithm on it.
 ///
-/// A response reaches the client in several pieces of stream data, and each
-/// piece is written to the SOCKS5 client as it arrives. With Nagle's
-/// algorithm on, the kernel holds a piece back until the SOCKS5 client
-/// acknowledges the piece before it. That client has nothing to send, so its
-/// kernel delays the acknowledgement, by 40 ms on Linux.
+/// A response reaches the client in several pieces of stream data, and each piece is written to the
+/// SOCKS5 client as it arrives. With Nagle's algorithm on, the kernel holds a piece back until the
+/// SOCKS5 client acknowledges the piece before it. That client has nothing to send, so its kernel
+/// delays the acknowledgement, by 40 ms on Linux.
 ///
-/// A failure to set the option is logged and the connection is served, as
-/// the server does for its target sockets. The option decides when bytes
-/// leave, not which bytes leave.
+/// A failure to set the option is logged and the connection is served, as the server does for its
+/// target sockets. The option decides when bytes leave, not which bytes leave.
 ///
 /// It is cancel safe, as [`TcpListener::accept`] is.
 async fn accept(listener: &TcpListener) -> io::Result<TcpStream> {

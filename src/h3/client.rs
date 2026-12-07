@@ -1,6 +1,6 @@
-//! The client half of HTTP/3: the handshake as a client, classic CONNECT
-//! requests whose tunnel bytes may be written before the response arrives,
-//! and extended CONNECT requests whose HTTP Datagrams may be sent before it.
+//! The client half of HTTP/3: the handshake as a client, classic CONNECT requests whose tunnel
+//! bytes may be written before the response arrives, and extended CONNECT requests whose HTTP
+//! Datagrams may be sent before it.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -23,17 +23,16 @@ use super::{MAX_FIELD_SECTION_SIZE, varint};
 
 /// An HTTP/3 connection on which this endpoint is the client.
 pub struct ClientConnection {
-    /// What both halves hold. A wait for the server's SETTINGS ends one idle
-    /// timeout after the handshake began.
+    /// What both halves hold. A wait for the server's SETTINGS ends one idle timeout after the
+    /// handshake began.
     core: Established,
 }
 
 impl ClientConnection {
-    /// Performs the HTTP/3 handshake as a client on an established QUIC
-    /// connection.
+    /// Performs the HTTP/3 handshake as a client on an established QUIC connection.
     ///
-    /// From then on the connection is closed on the first bidirectional
-    /// stream the server opens (`refuse_server_streams`).
+    /// From then on the connection is closed on the first bidirectional stream the server opens
+    /// (`refuse_server_streams`).
     pub async fn handshake(
         quic: quicapi::Connection,
         within: Duration,
@@ -57,14 +56,14 @@ impl ClientConnection {
 
     /// A live view of the server's SETTINGS.
     ///
-    /// Its [`PeerSettings::read`] waits until one idle timeout after the
-    /// handshake at most. That method says why the bound is this long.
+    /// Its [`PeerSettings::read`] waits until one idle timeout after the handshake at most. That
+    /// method says why the bound is this long.
     pub(crate) fn peer_settings(&self) -> PeerSettings {
         self.core.peer_settings()
     }
 
-    /// Whether a new request may be sent: the connection is open, and the
-    /// server has sent no GOAWAY.
+    /// Whether a new request may be sent: the connection is open, and the server has sent no
+    /// GOAWAY.
     pub(crate) fn takes_requests(&self) -> bool {
         self.core.handle.quic.close_reason().is_none()
             && self.core.handle.shared.goaway_received().is_none()
@@ -75,25 +74,22 @@ impl ClientConnection {
         self.core.handle.shared.goaway()
     }
 
-    /// Sends a classic CONNECT for `authority`, with `fields` after the
-    /// pseudo-header fields.
+    /// Sends a classic CONNECT for `authority`, with `fields` after the pseudo-header fields.
     ///
-    /// Returns once the HEADERS frame is handed to QUIC. The [`Writer`] takes
-    /// tunnel bytes at once, before the response has arrived.
+    /// Returns once the HEADERS frame is handed to QUIC. The [`Writer`] takes tunnel bytes at once,
+    /// before the response has arrived.
     ///
     /// # When the request ends without a tunnel
     ///
-    /// A final status that is not 2xx, a malformed response, no response
-    /// within one idle timeout, or a [`PendingResponse`] dropped unread all
-    /// end the request without a tunnel. The `PendingResponse` then stops the
-    /// receiving side and does nothing to the sending side. The caller holds
-    /// the `Writer` and resets it with [`Writer::reset`].
+    /// A final status that is not 2xx, a malformed response, no response within one idle timeout,
+    /// or a [`PendingResponse`] dropped unread all end the request without a tunnel. The
+    /// `PendingResponse` then stops the receiving side and does nothing to the sending side. The
+    /// caller holds the `Writer` and resets it with [`Writer::reset`].
     ///
-    /// A `Writer` that is only dropped is closed by quinn's own drop: it
-    /// finishes the stream cleanly, or resets it with the server's code if the
-    /// server has already stopped it. A clean finish tells the server that
-    /// the tunnel's bytes are complete, so a caller that means "cancelled"
-    /// resets.
+    /// A `Writer` that is only dropped is closed by quinn's own drop: it finishes the stream
+    /// cleanly, or resets it with the server's code if the server has already stopped it. A clean
+    /// finish tells the server that the tunnel's bytes are complete, so a caller that means
+    /// "cancelled" resets.
     pub async fn connect(
         &self,
         authority: &str,
@@ -124,40 +120,35 @@ impl ClientConnection {
         .await
     }
 
-    /// Sends an extended CONNECT whose `:protocol` is `protocol`, to
-    /// `authority` and `path`, with `fields` after the pseudo-header fields.
-    /// The request carries HTTP Datagrams.
+    /// Sends an extended CONNECT whose `:protocol` is `protocol`, to `authority` and `path`, with
+    /// `fields` after the pseudo-header fields. The request carries HTTP Datagrams.
     ///
-    /// This module gives `protocol` and `path` no meaning. The caller builds
-    /// them, and any field its protocol needs, such as `capsule-protocol`.
+    /// This module gives `protocol` and `path` no meaning. The caller builds them, and any field
+    /// its protocol needs, such as `capsule-protocol`.
     ///
-    /// The request is sent only if the server's SETTINGS allow it. A fresh
-    /// connection may not have read them yet, so this waits for them first,
-    /// within the bound of [`Self::peer_settings`]. If the connection ends
-    /// during the wait, the request fails with the connection's error.
-    /// Without both settings below the request is refused here, and nothing
-    /// is sent:
+    /// The request is sent only if the server's SETTINGS allow it. A fresh connection may not have
+    /// read them yet, so this waits for them first, within the bound of [`Self::peer_settings`]. If
+    /// the connection ends during the wait, the request fails with the connection's error. Without
+    /// both settings below the request is refused here, and nothing is sent:
     ///
     //= https://www.rfc-editor.org/rfc/rfc8441#section-3
     //# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
     //# client MAY use the Extended CONNECT as defined in this document when
     //# creating new streams.
     ///
-    /// RFC 9220 §3 carries that rule over to HTTP/3: "The semantics of the
-    /// pseudo-header fields and setting are identical to those in HTTP/2 as
-    /// defined in \[RFC8441\]."
+    /// RFC 9220 §3 carries that rule over to HTTP/3: "The semantics of the pseudo-header fields and
+    /// setting are identical to those in HTTP/2 as defined in \[RFC8441\]."
     ///
     //= https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1
     //# QUIC DATAGRAM frames MUST NOT be sent until the SETTINGS_H3_DATAGRAM
     //# setting has been both sent and received with a value of 1.
     ///
-    /// The second is required as well, so that every [`DatagramSender`] may
-    /// send at once. This client sends `SETTINGS_H3_DATAGRAM = 1` itself.
+    /// The second is required as well, so that every [`DatagramSender`] may send at once. This
+    /// client sends `SETTINGS_H3_DATAGRAM = 1` itself.
     ///
-    /// The request's datagram route is claimed before its HEADERS frame is
-    /// sent, so a datagram the server sends before its response is kept in
-    /// [`ExtendedConnect::inbound`]. Returns once the HEADERS frame is handed
-    /// to QUIC, as [`Self::connect`] does, and the request ends without a
+    /// The request's datagram route is claimed before its HEADERS frame is sent, so a datagram the
+    /// server sends before its response is kept in [`ExtendedConnect::inbound`]. Returns once the
+    /// HEADERS frame is handed to QUIC, as [`Self::connect`] does, and the request ends without a
     /// tunnel in the same ways.
     pub(crate) async fn extended_connect(
         &self,
@@ -167,9 +158,9 @@ impl ClientConnection {
         fields: &Fields,
     ) -> Result<ExtendedConnect, StreamError> {
         let settings = self.peer_settings();
-        // The wait on `settings` does not end with the connection, because
-        // this connection holds the sender it waits on. So the end of the
-        // connection is waited on beside it, and checked first.
+        // The wait on `settings` does not end with the connection, because this connection holds
+        // the sender it waits on. So the end of the connection is waited on beside it, and checked
+        // first.
         tokio::select! {
             biased;
             error = self.closed() => return Err(StreamError::Connection(error)),
@@ -222,8 +213,7 @@ impl ClientConnection {
         })
     }
 
-    /// Opens a request stream, within one idle timeout, unless the server has
-    /// sent GOAWAY.
+    /// Opens a request stream, within one idle timeout, unless the server has sent GOAWAY.
     async fn open_request(&self) -> Result<(quicapi::SendStream, FrameReader), StreamError> {
         //= https://www.rfc-editor.org/rfc/rfc9114#section-5.2
         //# Endpoints MUST NOT initiate new requests or promise new pushes on the
@@ -245,12 +235,12 @@ impl ClientConnection {
         }
     }
 
-    /// Sends a request's HEADERS frame on a stream [`Self::open_request`]
-    /// opened: `lines`, then the caller's `fields`, within one idle timeout.
+    /// Sends a request's HEADERS frame on a stream [`Self::open_request`] opened: `lines`, then the
+    /// caller's `fields`, within one idle timeout.
     ///
-    /// The caller's fields follow the request's own, which put every
-    /// pseudo-header field first, as RFC 9114 §4.3 requires. Credentials are
-    /// among the caller's fields; this module does not read them.
+    /// The caller's fields follow the request's own, which put every pseudo-header field first, as
+    /// RFC 9114 §4.3 requires. Credentials are among the caller's fields; this module does not read
+    /// them.
     async fn send_request(
         &self,
         mut send: quicapi::SendStream,
@@ -296,8 +286,7 @@ impl ClientConnection {
     }
 }
 
-/// The refusal a request gets, with nothing sent, on a connection that has
-/// received GOAWAY.
+/// The refusal a request gets, with nothing sent, on a connection that has received GOAWAY.
 fn goaway_refusal() -> Violation {
     Violation::stream(
         Code::H3_REQUEST_REJECTED,
@@ -306,14 +295,12 @@ fn goaway_refusal() -> Violation {
 }
 
 /// Whether `error` is the refusal [`ClientConnection::connect`] and
-/// `ClientConnection::extended_connect` give, with nothing sent, on a
-/// connection that has received GOAWAY. Such a request may be sent on another
-/// connection.
+/// `ClientConnection::extended_connect` give, with nothing sent, on a connection that has received
+/// GOAWAY. Such a request may be sent on another connection.
 ///
-/// The error is compared with that refusal whole, code and text. The refusal
-/// of `extended_connect` over the server's SETTINGS has the same code and is
-/// not this one, and a reset by the server is a `RemoteTerminate`, whatever
-/// its code.
+/// The error is compared with that refusal whole, code and text. The refusal of `extended_connect`
+/// over the server's SETTINGS has the same code and is not this one, and a reset by the server is a
+/// `RemoteTerminate`, whatever its code.
 pub fn refused_after_goaway(error: &StreamError) -> bool {
     matches!(error, StreamError::Local(violation) if *violation == goaway_refusal())
 }
@@ -323,8 +310,8 @@ pub struct PendingResponse {
     handle: Handle,
     /// The receiving side of the request stream.
     ///
-    /// `None` once it has become a tunnel's or been stopped. Until then the
-    /// drop stops it with H3_REQUEST_CANCELLED.
+    /// `None` once it has become a tunnel's or been stopped. Until then the drop stops it with
+    /// H3_REQUEST_CANCELLED.
     frames: Option<FrameReader>,
 }
 
@@ -336,9 +323,9 @@ pub struct ConnectResponse {
     pub fields: Fields,
     /// The tunnel's receiving half, for a 2xx and only for a 2xx.
     ///
-    /// `None` means the request has ended without a tunnel. The receiving
-    /// side is already stopped. The sending side is the caller's to reset
-    /// with [`Writer::reset`], as [`ClientConnection::connect`] describes.
+    /// `None` means the request has ended without a tunnel. The receiving side is already stopped.
+    /// The sending side is the caller's to reset with [`Writer::reset`], as
+    /// [`ClientConnection::connect`] describes.
     pub tunnel: Option<Reader>,
 }
 
@@ -355,12 +342,11 @@ pub(crate) struct ExtendedConnect {
     pub(crate) outbound: DatagramSender,
 }
 
-/// Sends the HTTP Datagrams of one extended CONNECT request, in QUIC
-/// DATAGRAM frames (RFC 9297 §2.1).
+/// Sends the HTTP Datagrams of one extended CONNECT request, in QUIC DATAGRAM frames (RFC 9297
+/// §2.1).
 ///
-/// It sends at once, also before the response has arrived. Whether the
-/// protocol allows that is the caller's to know. A request that is then
-/// refused has lost them.
+/// It sends at once, also before the response has arrived. Whether the protocol allows that is the
+/// caller's to know. A request that is then refused has lost them.
 pub(crate) struct DatagramSender {
     quic: quicapi::Connection,
     quarter_stream_id: u64,
@@ -369,10 +355,9 @@ pub(crate) struct DatagramSender {
 impl DatagramSender {
     /// Sends `payload` with Context ID 0 in one QUIC DATAGRAM frame.
     ///
-    /// `false` when it was not sent: it does not fit in one, the server's
-    /// transport parameters allow no QUIC datagrams, or the connection has
-    /// ended. The caller may then send it as a DATAGRAM capsule on the
-    /// request stream.
+    /// `false` when it was not sent: it does not fit in one, the server's transport parameters
+    /// allow no QUIC datagrams, or the connection has ended. The caller may then send it as a
+    /// DATAGRAM capsule on the request stream.
     pub(crate) fn send(&self, payload: &[u8]) -> bool {
         self.quic
             .send_datagram(datagram::encode_udp_payload(
@@ -386,11 +371,10 @@ impl DatagramSender {
 impl PendingResponse {
     /// Reads the response, bounded by one idle timeout.
     ///
-    /// If the future is dropped before it completes, the drop of `self`
-    /// stops the receiving side with H3_REQUEST_CANCELLED.
+    /// If the future is dropped before it completes, the drop of `self` stops the receiving side
+    /// with H3_REQUEST_CANCELLED.
     pub async fn response(mut self) -> Result<ConnectResponse, StreamError> {
-        // `frames` is `Some` until this function or the drop takes it, and
-        // both take `self`.
+        // `frames` is `Some` until this function or the drop takes it, and both take `self`.
         let Some(frames) = self.frames.as_mut() else {
             return Err(StreamError::Local(Violation::stream(
                 Code::H3_INTERNAL_ERROR,
@@ -411,8 +395,7 @@ impl PendingResponse {
                 }
             };
 
-        // Any other final status leaves `frames` for the drop to stop, so
-        // its body is not read.
+        // Any other final status leaves `frames` for the drop to stop, so its body is not read.
         let tunnel = if status.is_successful() {
             self.frames
                 .take()
@@ -430,8 +413,8 @@ impl PendingResponse {
     /// Answers a frame-layer failure on the response stream.
     fn fail(&mut self, error: frame::Error) -> StreamError {
         match error {
-            // A reset by the server, or the connection's end. The drop's stop
-            // after it changes nothing.
+            // A reset by the server, or the connection's end. The drop's stop after it changes
+            // nothing.
             frame::Error::Stream(error) => error,
             frame::Error::Protocol(violation) if violation.is_connection_error() => {
                 StreamError::Connection(self.handle.fail(violation))
@@ -452,9 +435,8 @@ impl PendingResponse {
 }
 
 impl Drop for PendingResponse {
-    /// Cancels a response that was not read to a tunnel: one dropped unread,
-    /// one whose `response()` future was dropped, one that timed out, and a
-    /// final status that is not 2xx.
+    /// Cancels a response that was not read to a tunnel: one dropped unread, one whose `response()`
+    /// future was dropped, one that timed out, and a final status that is not 2xx.
     fn drop(&mut self) {
         self.stop(Code::H3_REQUEST_CANCELLED);
     }
@@ -468,9 +450,8 @@ impl Drop for PendingResponse {
 //# error of type H3_STREAM_CREATION_ERROR unless such an extension has
 //# been negotiated.
 ///
-/// This client negotiates no such extension. Returns once the connection has
-/// ended, for either reason. The client half's peer task runs it beside
-/// `serve_peer` ([`Established::start`]).
+/// This client negotiates no such extension. Returns once the connection has ended, for either
+/// reason. The client half's peer task runs it beside `serve_peer` ([`Established::start`]).
 pub(super) async fn refuse_server_streams(handle: Handle) {
     if handle.quic.accept_bi().await.is_ok() {
         handle.fail(Violation::connection(
@@ -482,18 +463,17 @@ pub(super) async fn refuse_server_streams(handle: Handle) {
 
 /// Reads frames until a final response arrives, and returns it.
 ///
-/// The frame rules of a response stream ([`FrameReader::on_response_stream`])
-/// leave only HEADERS and unknown frame types to reach this loop. An unknown
-/// type is passed over under RFC 9114 §9. An interim response is passed over
-/// too:
+/// The frame rules of a response stream ([`FrameReader::on_response_stream`]) leave only HEADERS
+/// and unknown frame types to reach this loop. An unknown type is passed over under RFC 9114 §9. An
+/// interim response is passed over too:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
 //# A response MAY consist of multiple messages when and only when one or
 //# more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
 //# final response to the same request.
 ///
-/// The loop has no count of its own. The caller bounds the whole read by one
-/// idle timeout, which bounds a server that sends interim responses forever.
+/// The loop has no count of its own. The caller bounds the whole read by one idle timeout, which
+/// bounds a server that sends interim responses forever.
 async fn read_response(frames: &mut FrameReader) -> Result<(Status, Fields), frame::Error> {
     loop {
         match frames.next().await? {

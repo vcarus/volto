@@ -6,20 +6,18 @@ use super::*;
 // Request validation
 // ---------------------------------------------------------------------------
 //
-// `request::build_request` turns a decoded field section into a `Request` or says
-// why it cannot, and it is where RFC 9114 §4.1.2's "malformed" verdict is
-// reached. It takes a `Vec<qpack::Field>` and returns, so a property can put an
-// arbitrary *combination* of pseudo-headers through it -- which is what the
-// rules are about, and what a live request stream cannot supply at proptest's
-// rates. `src/h3/request/tests.rs` is the table of named cases; these are
-// the combinations between them.
+// `request::build_request` turns a decoded field section into a `Request` or says why it cannot,
+// and it is where RFC 9114 §4.1.2's "malformed" verdict is reached. It takes a `Vec<qpack::Field>`
+// and returns, so a property can put an arbitrary *combination* of pseudo-headers through it --
+// which is what the rules are about, and what a live request stream cannot supply at proptest's
+// rates. `src/h3/request/tests.rs` is the table of named cases; these are the combinations between
+// them.
 //
-// The properties state what the function does, which is not always what the RFC
-// alone would suggest. Two places where they differ are worth naming: a classic
-// CONNECT never consults a Host field, because §4.4's branch is reached before
-// §4.3.1's agreement rule and reads only `:authority`; and the agreement itself
-// is judged after RFC 9110 §5.5's optional whitespace has been excluded from the
-// Host value, so " example.com " and "example.com" agree.
+// The properties state what the function does, which is not always what the RFC alone would
+// suggest. Two places where they differ are worth naming: a classic CONNECT never consults a Host
+// field, because §4.4's branch is reached before §4.3.1's agreement rule and reads only
+// `:authority`; and the agreement itself is judged after RFC 9110 §5.5's optional whitespace has
+// been excluded from the Host value, so " example.com " and "example.com" agree.
 
 /// The authority these requests name.
 const AUTHORITY: &str = "example.com:443";
@@ -37,10 +35,9 @@ fn field(name: &[u8], value: &[u8]) -> Field {
 
 /// A well-formed extended CONNECT: all five pseudo-headers, no regular field.
 ///
-/// Every pseudo-header RFC 9114 §4.3 defines is already here, which is what
-/// makes [`any_extra_pseudo_header_field_is_malformed`] a statement about all of
-/// them: an extra one is either undefined or a repeat, and there is no third
-/// case.
+/// Every pseudo-header RFC 9114 §4.3 defines is already here, which is what makes
+/// [`any_extra_pseudo_header_field_is_malformed`] a statement about all of them: an extra one is
+/// either undefined or a repeat, and there is no third case.
 fn connect_udp_section() -> Vec<Field> {
     vec![
         field(b":method", b"CONNECT"),
@@ -51,8 +48,8 @@ fn connect_udp_section() -> Vec<Field> {
     ]
 }
 
-/// Methods worth telling apart: the one RFC 9114 §4.4 gives its own rules, ones
-/// it does not, and a token that differs from CONNECT only in case.
+/// Methods worth telling apart: the one RFC 9114 §4.4 gives its own rules, ones it does not, and a
+/// token that differs from CONNECT only in case.
 fn any_method_bytes() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => prop::sample::select(vec![
@@ -66,14 +63,13 @@ fn any_method_bytes() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
-/// Authorities that pass the RFC 3986 §3.2 syntax check `uri_authority` applies,
-/// so that only the agreement rule can decide the outcome.
+/// Authorities that pass the RFC 3986 §3.2 syntax check `uri_authority` applies, so that only the
+/// agreement rule can decide the outcome.
 fn any_authority() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9.-]{0,10}(:[0-9]{1,5})?"
 }
 
-/// A well-formed classic CONNECT: RFC 9114 §4.4's two pseudo-headers and no
-/// more.
+/// A well-formed classic CONNECT: RFC 9114 §4.4's two pseudo-headers and no more.
 fn classic_connect_section() -> Vec<Field> {
     vec![
         field(b":method", b"CONNECT"),
@@ -90,8 +86,8 @@ fn well_formed_section(extended: bool) -> Vec<Field> {
     }
 }
 
-/// A name that might be a pseudo-header: one of the five, one that only looks
-/// like them, or whatever [`any_name_bytes`] produces.
+/// A name that might be a pseudo-header: one of the five, one that only looks like them, or
+/// whatever [`any_name_bytes`] produces.
 fn any_field_name_bytes() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => prop::sample::select(vec![
@@ -106,8 +102,7 @@ fn any_field_name_bytes() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
-/// A value one of those names might carry: one a client would send, or one no
-/// client would.
+/// A value one of those names might carry: one a client would send, or one no client would.
 fn any_field_value_bytes() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => prop::sample::select(vec![
@@ -126,16 +121,14 @@ fn any_field_value_bytes() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
-/// Field sections aimed at every branch: requests a client could have sent,
-/// those requests with one field rewritten, and names and values related to
-/// nothing.
+/// Field sections aimed at every branch: requests a client could have sent, those requests with one
+/// field rewritten, and names and values related to nothing.
 ///
-/// The middle arm is what most of the rules are actually about. A section built
-/// only out of arbitrary names and values almost never reaches the branch that
-/// *accepts* a request -- five pseudo-headers have to arrive together, each
-/// carrying a value of its own kind -- so the shape invariants this generator
-/// exists for would go unexercised. Starting from a well-formed request and
-/// changing one field lands next to every boundary instead.
+/// The middle arm is what most of the rules are actually about. A section built only out of
+/// arbitrary names and values almost never reaches the branch that *accepts* a request -- five
+/// pseudo-headers have to arrive together, each carrying a value of its own kind -- so the shape
+/// invariants this generator exists for would go unexercised. Starting from a well-formed request
+/// and changing one field lands next to every boundary instead.
 fn any_section() -> impl Strategy<Value = Vec<Field>> {
     prop_oneof![
         3 => (
@@ -175,21 +168,19 @@ fn any_section() -> impl Strategy<Value = Vec<Field>> {
 proptest! {
     #![proptest_config(config(2048))]
 
-    /// Which pseudo-headers a request must carry, and which it must not, is
-    /// decided by its method -- and the answer is recomputed here rather than
-    /// asked of the function under test.
+    /// Which pseudo-headers a request must carry, and which it must not, is decided by its method
+    /// -- and the answer is recomputed here rather than asked of the function under test.
     ///
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.4
     //# A CONNECT request that does not conform to these restrictions is
     //# malformed.
     ///
-    /// The presence pseudo-headers are switched on and off independently, and
-    /// `:protocol` is absent, `connect-udp` or `connect-ip`, with and without a
-    /// Host field. That is the shape of the rule: a classic CONNECT is the one
-    /// request that must *omit* `:scheme` and `:path`, an extended CONNECT is an
-    /// ordinary request whose authority may come from Host unless its protocol
-    /// is `connect-udp` (RFC 9298 §3.4), and `:protocol` anywhere but a CONNECT
-    /// is a pseudo-header outside the context RFC 8441 §4 defined it in.
+    /// The presence pseudo-headers are switched on and off independently, and `:protocol` is
+    /// absent, `connect-udp` or `connect-ip`, with and without a Host field. That is the shape of
+    /// the rule: a classic CONNECT is the one request that must *omit* `:scheme` and `:path`, an
+    /// extended CONNECT is an ordinary request whose authority may come from Host unless its
+    /// protocol is `connect-udp` (RFC 9298 §3.4), and `:protocol` anywhere but a CONNECT is a
+    /// pseudo-header outside the context RFC 8441 §4 defined it in.
     #[test]
     fn which_pseudo_headers_a_request_needs_is_decided_by_its_method(
         method in prop::option::of(any_method_bytes()),
@@ -224,18 +215,16 @@ proptest! {
         let expected = if method.is_none() || (protocol.is_some() && !connect) {
             false
         } else if classic {
-            // §4.4: the authority and nothing else. A Host field is not
-            // consulted on this branch at all, which is why `host` is absent
-            // from this arm.
+            // §4.4: the authority and nothing else. A Host field is not consulted on this branch at
+            // all, which is why `host` is absent from this arm.
             authority && !scheme && !path
         } else {
             scheme && path && match (authority, host) {
                 (true, Some(host)) => host == AUTHORITY,
                 (true, None) => true,
-                // RFC 9298 §3.4 makes :authority mandatory on a connect-udp
-                // request, so Host cannot stand in there. Every other protocol
-                // is an ordinary HTTP/3 request, where RFC 9114 §4.3.1's
-                // either/or applies.
+                // RFC 9298 §3.4 makes :authority mandatory on a connect-udp request, so Host cannot
+                // stand in there. Every other protocol is an ordinary HTTP/3 request, where RFC
+                // 9114 §4.3.1's either/or applies.
                 (false, _) if protocol == Some("connect-udp") => false,
                 (false, Some(_)) => true,
                 (false, None) => false,
@@ -254,8 +243,8 @@ proptest! {
         match built {
             Ok(request) => {
                 prop_assert_eq!(request.protocol.is_some(), protocol.is_some());
-                // Whichever of the two named it: `:authority` when it is there,
-                // and the Host field standing in for it when it is not.
+                // Whichever of the two named it: `:authority` when it is there, and the Host field
+                // standing in for it when it is not.
                 prop_assert_eq!(
                     request.authority.as_deref(),
                     if authority { Some(AUTHORITY) } else { host }
@@ -278,18 +267,16 @@ proptest! {
         }
     }
 
-    /// A pseudo-header field is malformed exactly when a regular field came
-    /// before it.
+    /// A pseudo-header field is malformed exactly when a regular field came before it.
     ///
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
     //# All pseudo-header fields MUST appear in the header section before
     //# regular header fields.
     ///
-    /// The interleavings are generated rather than listed: several regular
-    /// fields are inserted at generated positions into a section that is
-    /// otherwise well-formed, and the verdict is computed from where they landed.
-    /// Their names all begin "x-", so none of them is the Host, TE or Connection
-    /// field that a rule of its own would have decided instead -- what is being
+    /// The interleavings are generated rather than listed: several regular fields are inserted at
+    /// generated positions into a section that is otherwise well-formed, and the verdict is
+    /// computed from where they landed. Their names all begin "x-", so none of them is the Host, TE
+    /// or Connection field that a rule of its own would have decided instead -- what is being
     /// varied here is position, and nothing else.
     #[test]
     fn a_pseudo_header_after_a_regular_field_is_malformed(
@@ -323,8 +310,8 @@ proptest! {
         }
     }
 
-    /// `:authority` and Host must say the same thing, and whichever of them is
-    /// there is the authority the request ends up with.
+    /// `:authority` and Host must say the same thing, and whichever of them is there is the
+    /// authority the request ends up with.
     ///
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
     //# If the :scheme pseudo-header field identifies a scheme that has a
@@ -333,12 +320,11 @@ proptest! {
     //# are present, they MUST NOT be empty.  If both fields are present, they
     //# MUST contain the same value.
     ///
-    /// The Host value is padded with generated leading and trailing whitespace,
-    /// which RFC 9110 §5.5 excludes from a field value before anything evaluates
-    /// it -- so the padding must make no difference to the agreement, and the
-    /// authority the request carries must be the unpadded one. That is the
-    /// reading `add_field` implements, and it is what keeps a client whose
-    /// encoder pads a value from being told its request is malformed.
+    /// The Host value is padded with generated leading and trailing whitespace, which RFC 9110 §5.5
+    /// excludes from a field value before anything evaluates it -- so the padding must make no
+    /// difference to the agreement, and the authority the request carries must be the unpadded one.
+    /// That is the reading `add_field` implements, and it is what keeps a client whose encoder pads
+    /// a value from being told its request is malformed.
     #[test]
     fn authority_and_host_must_say_the_same_thing(
         authority in prop::option::of(any_authority()),
@@ -384,8 +370,8 @@ proptest! {
                     request.authority.as_deref(),
                     authority.as_deref().or(host.as_deref())
                 );
-                // The padding is gone from the field as well, which is what
-                // `crate::auth` and the agreement check above both read.
+                // The padding is gone from the field as well, which is what `crate::auth` and the
+                // agreement check above both read.
                 if let Some(host) = &host {
                     prop_assert_eq!(
                         request.fields.get("host").map(FieldValue::as_bytes),
@@ -400,19 +386,17 @@ proptest! {
         }
     }
 
-    /// Any extra pseudo-header field on a complete request is malformed,
-    /// wherever it sits.
+    /// Any extra pseudo-header field on a complete request is malformed, wherever it sits.
     ///
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
     //# Endpoints MUST treat a request or response that contains undefined or
     //# invalid pseudo-header fields as malformed.
     ///
-    /// The base section already carries all five pseudo-headers RFC 9114 §4.3
-    /// defines, so a sixth is either one of the five again -- which §4.3.1's
-    /// "exactly one value" forbids -- or a name that is not defined for a
-    /// request, `:status` included. There is no third case, which is what lets
-    /// the name be generated rather than chosen: every byte string beginning ":"
-    /// falls into one or the other.
+    /// The base section already carries all five pseudo-headers RFC 9114 §4.3 defines, so a sixth
+    /// is either one of the five again -- which §4.3.1's "exactly one value" forbids -- or a name
+    /// that is not defined for a request, `:status` included. There is no third case, which is what
+    /// lets the name be generated rather than chosen: every byte string beginning ":" falls into
+    /// one or the other.
     #[test]
     fn any_extra_pseudo_header_field_is_malformed(
         name in prop_oneof![
@@ -437,21 +421,20 @@ proptest! {
         prop_assert!(!error.is_connection_error(), "{}", error);
     }
 
-    /// Arbitrary field sections never panic the validator, every refusal costs
-    /// the stream and never the connection, and every acceptance has the shape
-    /// the rest of the server reads without checking.
+    /// Arbitrary field sections never panic the validator, every refusal costs the stream and never
+    /// the connection, and every acceptance has the shape the rest of the server reads without
+    /// checking.
     ///
-    /// The invariants are the point, and each is something a caller downstream
-    /// relies on: `tunnel::tcp` resolves `request.authority` and would have
-    /// nothing to resolve without it; the router reads `request.protocol` and
-    /// answers a CONNECT that has none as a TCP tunnel; `auth` walks the fields;
-    /// and `tunnel::udp` parses the path against RFC 9298 §2's template. A
-    /// request that reached any of them missing what they assume would be a
-    /// panic or a wrong answer, in a task started by an unauthenticated peer.
+    /// The invariants are the point, and each is something a caller downstream relies on:
+    /// `tunnel::tcp` resolves `request.authority` and would have nothing to resolve without it; the
+    /// router reads `request.protocol` and answers a CONNECT that has none as a TCP tunnel; `auth`
+    /// walks the fields; and `tunnel::udp` parses the path against RFC 9298 §2's template. A
+    /// request that reached any of them missing what they assume would be a panic or a wrong
+    /// answer, in a task started by an unauthenticated peer.
     ///
-    /// That every rejection is a *stream* error matters as much: a field section
-    /// is the first thing a peer sends, and a malformed one that ended the
-    /// connection would take every tunnel on it along.
+    /// That every rejection is a *stream* error matters as much: a field section is the first thing
+    /// a peer sends, and a malformed one that ended the connection would take every tunnel on it
+    /// along.
     #[test]
     fn arbitrary_field_sections_are_refused_on_the_stream_or_accepted_whole(
         section in any_section(),
@@ -462,8 +445,7 @@ proptest! {
             Ok(request) => {
                 let classic = request.method == Method::Connect && request.protocol.is_none();
 
-                // RFC 9114 §4.4 for the classic form, §4.3.1 and RFC 8441 §4 for
-                // everything else.
+                // RFC 9114 §4.4 for the classic form, §4.3.1 and RFC 8441 §4 for everything else.
                 if classic {
                     prop_assert!(request.scheme.is_none(), "{:?}", request);
                     prop_assert!(request.path.is_none(), "{:?}", request);
@@ -487,10 +469,9 @@ proptest! {
                     request
                 );
 
-                // The agreement of §4.3.1, from the other end: whatever Host
-                // survived says what the authority says. Except on a classic
-                // CONNECT, where §4.4's branch reads `:authority` alone and a
-                // Host field is an ordinary field like any other.
+                // The agreement of §4.3.1, from the other end: whatever Host survived says what the
+                // authority says. Except on a classic CONNECT, where §4.4's branch reads
+                // `:authority` alone and a Host field is an ordinary field like any other.
                 if !classic
                     && let Some(host) = request.fields.get("host")
                 {

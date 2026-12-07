@@ -1,6 +1,6 @@
-// A test writes the frame lengths and budget arithmetic it is asserting on,
-// and every one of those numbers is a literal or a constant of this module:
-// the package-wide `deny` is for the code that reads a peer's lengths.
+// A test writes the frame lengths and budget arithmetic it is asserting on, and every one of those
+// numbers is a literal or a constant of this module: the package-wide `deny` is for the code that
+// reads a peer's lengths.
 #![allow(clippy::as_conversions)]
 
 use super::*;
@@ -32,17 +32,16 @@ fn budget() -> Arc<BufferBudget> {
     Arc::new(BufferBudget::default())
 }
 
-/// A request stream's decoder with a budget of its own, for the tests that
-/// are not about the budget.
+/// A request stream's decoder with a budget of its own, for the tests that are not about the
+/// budget.
 fn fresh_decoder() -> FrameDecoder {
     FrameDecoder::new(StreamKind::Request, budget())
 }
 
 /// Feeds `wire` to a decoder one byte at a time and collects what comes out.
 ///
-/// A byte at a time on purpose: it is the worst case a real stream can
-/// produce, and the only way to prove a frame header straddling chunks is
-/// reassembled rather than mis-parsed.
+/// A byte at a time on purpose: it is the worst case a real stream can produce, and the only way to
+/// prove a frame header straddling chunks is reassembled rather than mis-parsed.
 fn decode_bytewise(wire: &[u8]) -> Result<Vec<Item>, Error> {
     let mut decoder = fresh_decoder();
     let mut items = Vec::new();
@@ -85,8 +84,7 @@ fn data_payload_is_handed_out_as_it_arrives() {
     assert_eq!(items.len(), 5, "one item per arriving byte");
 }
 
-/// One chunk holding several frames must produce all of them, and a chunk
-/// never spans two frames.
+/// One chunk holding several frames must produce all of them, and a chunk never spans two frames.
 #[test]
 fn several_frames_in_one_chunk_all_come_out() {
     let mut wire = frame(DATA, b"abc");
@@ -107,8 +105,8 @@ fn several_frames_in_one_chunk_all_come_out() {
     assert_eq!(items.len(), 3);
 }
 
-/// RFC 9114 §9: unknown types, grease included, are skipped by their
-/// declared length and never buffered, and their arrival is announced.
+/// RFC 9114 §9: unknown types, grease included, are skipped by their declared length and never
+/// buffered, and their arrival is announced.
 #[test]
 fn unknown_frame_types_are_skipped() {
     for kind in [0x21u64, 0x1f * 7 + 0x21, 0x4242] {
@@ -131,20 +129,18 @@ fn unknown_frame_types_are_skipped() {
     }
 }
 
-/// RFC 9114 §10.5: a request stream may make this server skip only so many
-/// reserved or unknown frames before it is a stream error.
+/// RFC 9114 §10.5: a request stream may make this server skip only so many reserved or unknown
+/// frames before it is a stream error.
 ///
-/// The flood is zero-length grease frames, the input a byte-counting bound
-/// could never stop, since two wire bytes declaring no payload are charged
-/// nothing. So this proves the count is of frames. The first
-/// `MAX_SKIPPED_FRAMES` are skipped and announced; the one past the limit is
-/// the refusal.
+/// The flood is zero-length grease frames, the input a byte-counting bound could never stop, since
+/// two wire bytes declaring no payload are charged nothing. So this proves the count is of frames.
+/// The first `MAX_SKIPPED_FRAMES` are skipped and announced; the one past the limit is the refusal.
 #[test]
 fn a_request_stream_flood_of_skipped_frames_is_refused() {
     let mut wire = BytesMut::new();
     for _ in 0..=MAX_SKIPPED_FRAMES {
-        // 0x21 = 0x1f * 0 + 0x21, a reserved grease type, declaring no
-        // payload: two bytes, and worth nothing to any byte budget.
+        // 0x21 = 0x1f * 0 + 0x21, a reserved grease type, declaring no payload: two bytes, and
+        // worth nothing to any byte budget.
         put_header(&mut wire, 0x21, 0);
     }
 
@@ -178,9 +174,8 @@ fn a_request_stream_flood_of_skipped_frames_is_refused() {
     );
 }
 
-/// The generous limit does not touch a real client: a handful of grease
-/// frames before the HEADERS is exactly what a greasing client sends, and
-/// the request still arrives.
+/// The generous limit does not touch a real client: a handful of grease frames before the HEADERS
+/// is exactly what a greasing client sends, and the request still arrives.
 #[test]
 fn a_few_skipped_frames_before_headers_are_harmless() {
     let mut wire = BytesMut::new();
@@ -197,9 +192,9 @@ fn a_few_skipped_frames_before_headers_are_harmless() {
     assert_eq!(headers, 1, "the HEADERS frame still arrives, got {items:?}");
 }
 
-/// The count is a request stream's alone: a tunnel's grease is DATA's equal
-/// under RFC 9114 §4.4, and the control stream's is bounded elsewhere, so
-/// neither is counted here however much of it there is.
+/// The count is a request stream's alone: a tunnel's grease is DATA's equal under RFC 9114 §4.4,
+/// and the control stream's is bounded elsewhere, so neither is counted here however much of it
+/// there is.
 #[test]
 fn skipped_frames_are_only_counted_on_a_request_stream() {
     for stream in [
@@ -208,8 +203,8 @@ fn skipped_frames_are_only_counted_on_a_request_stream() {
         StreamKind::ServerControl,
     ] {
         let mut wire = BytesMut::new();
-        // The peer's control stream opens with SETTINGS, or its first
-        // grease frame is refused (RFC 9114 §6.2.1).
+        // The peer's control stream opens with SETTINGS, or its first grease frame is refused (RFC
+        // 9114 §6.2.1).
         if stream == StreamKind::ServerControl {
             wire.extend_from_slice(&frame(SETTINGS, &[]));
         }
@@ -239,8 +234,8 @@ fn skipped_frames_are_only_counted_on_a_request_stream() {
     }
 }
 
-/// The skipped frame is announced once it is *spent*, not when it starts:
-/// a reader must not act on a frame whose payload is still arriving.
+/// The skipped frame is announced once it is *spent*, not when it starts: a reader must not act on
+/// a frame whose payload is still arriving.
 #[test]
 fn a_skipped_frame_is_announced_only_once_it_is_complete() {
     // Type, length and all but the last payload byte: still nothing.
@@ -258,9 +253,9 @@ fn a_skipped_frame_is_announced_only_once_it_is_complete() {
     assert!(decoder.at_frame_boundary());
 }
 
-/// An empty frame of either kind must not stall the decoder waiting for a
-/// payload that will never come, and must still be reported, so that a
-/// caller can tell "a DATA frame arrived" from "nothing arrived".
+/// An empty frame of either kind must not stall the decoder waiting for a payload that will never
+/// come, and must still be reported, so that a caller can tell "a DATA frame arrived" from "nothing
+/// arrived".
 #[test]
 fn zero_length_frames_do_not_stall_the_decoder() {
     let mut wire = frame(DATA, b"");
@@ -279,8 +274,8 @@ fn zero_length_frames_do_not_stall_the_decoder() {
             "got {items:?}");
 }
 
-/// RFC 9114 §7.2.8: the types HTTP/2 used and HTTP/3 does not are a
-/// connection error, not something to skip.
+/// RFC 9114 §7.2.8: the types HTTP/2 used and HTTP/3 does not are a connection error, not something
+/// to skip.
 #[test]
 fn reserved_http2_frame_types_end_the_connection() {
     for kind in RESERVED_HTTP2_TYPES {
@@ -333,10 +328,9 @@ fn a_frame_past_the_buffer_limit_is_refused_before_it_is_allocated() {
     );
 }
 
-/// The whole of [`misplaced`], and the ordering it depends on: a frame type
-/// that may not appear on this stream is a connection error at *every*
-/// length, including the lengths the per-frame cap would otherwise refuse
-/// with a stream error.
+/// The whole of [`misplaced`], and the ordering it depends on: a frame type that may not appear on
+/// this stream is a connection error at *every* length, including the lengths the per-frame cap
+/// would otherwise refuse with a stream error.
 #[test]
 fn a_frame_types_verdict_comes_before_its_length() {
     /// Nothing, one byte, the largest buffered frame, and one past it.
@@ -398,9 +392,8 @@ fn a_frame_types_verdict_comes_before_its_length() {
     }
 }
 
-/// The control stream's rules that `misplaced` decides from the header, at
-/// every length, and where the cap takes over. The comments in the body
-/// name each case.
+/// The control stream's rules that `misplaced` decides from the header, at every length, and where
+/// the cap takes over. The comments in the body name each case.
 #[test]
 fn control_stream_type_rules_are_decided_before_the_cap() {
     /// Nothing, one byte, and the largest buffered frame.
@@ -408,8 +401,8 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
     /// One past the largest buffered frame.
     const PAST: u64 = MAX_BUFFERED_FRAME + 1;
 
-    // HEADERS and PUSH_PROMISE before SETTINGS: the first-frame rule, from
-    // the header at every length.
+    // HEADERS and PUSH_PROMISE before SETTINGS: the first-frame rule, from the header at every
+    // length.
     for kind in [HEADERS, PUSH_PROMISE] {
         for length in BUFFERED.iter().copied().chain([PAST]) {
             let Err(Error::Protocol(violation)) =
@@ -435,8 +428,8 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
         }
     }
 
-    // A second SETTINGS is refused from the header at every length: the
-    // type is the offence, so its payload is never parsed.
+    // A second SETTINGS is refused from the header at every length: the type is the offence, so its
+    // payload is never parsed.
     for length in BUFFERED.iter().copied().chain([PAST]) {
         let Err(Error::Protocol(violation)) =
             begin(StreamKind::ServerControl, true, SETTINGS, length, &budget())
@@ -447,9 +440,9 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
         assert!(violation.is_connection_error());
     }
 
-    // A first GOAWAY, CANCEL_PUSH or MAX_PUSH_ID is the first frame too, so
-    // §6.2.1 decides it from the header at every length: its payload is
-    // never parsed, and a malformed one does not get a payload verdict.
+    // A first GOAWAY, CANCEL_PUSH or MAX_PUSH_ID is the first frame too, so §6.2.1 decides it from
+    // the header at every length: its payload is never parsed, and a malformed one does not get a
+    // payload verdict.
     for kind in [GOAWAY, CANCEL_PUSH, MAX_PUSH_ID] {
         for length in BUFFERED.iter().copied().chain([PAST]) {
             let Err(Error::Protocol(violation)) =
@@ -462,10 +455,9 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
         }
     }
 
-    // Once SETTINGS has opened the stream, those three belong there: under
-    // the cap they are buffered and parsed, and past it the cap is their
-    // only bound. A payload error can then come before a state rule,
-    // because RFC 9114 ranks neither (the ordering `it_frameseq` models).
+    // Once SETTINGS has opened the stream, those three belong there: under the cap they are
+    // buffered and parsed, and past it the cap is their only bound. A payload error can then come
+    // before a state rule, because RFC 9114 ranks neither (the ordering `it_frameseq` models).
     for kind in [GOAWAY, CANCEL_PUSH, MAX_PUSH_ID] {
         for length in BUFFERED {
             assert_matches!(
@@ -477,10 +469,9 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
         assert!(misplaced(StreamKind::ServerControl, true, kind).is_none());
     }
 
-    // The first SETTINGS is the one frame this stream is waiting for, so it
-    // is not type-refused: under the cap it is buffered and parsed, and a
-    // malformed one keeps its payload verdict; over the cap it keeps the
-    // load answer.
+    // The first SETTINGS is the one frame this stream is waiting for, so it is not type-refused:
+    // under the cap it is buffered and parsed, and a malformed one keeps its payload verdict; over
+    // the cap it keeps the load answer.
     assert_matches!(
         begin(
             StreamKind::ServerControl,
@@ -503,9 +494,9 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
     assert_eq!(violation.code(), Code::H3_EXCESSIVE_LOAD);
     assert!(!violation.is_connection_error());
 
-    // The permissive kind applies no control-stream rule: a HEADERS frame
-    // past the cap is still the stream error a 431 answers, which is what
-    // the suite's client needs for its own response stream.
+    // The permissive kind applies no control-stream rule: a HEADERS frame past the cap is still the
+    // stream error a 431 answers, which is what the suite's client needs for its own response
+    // stream.
     let Err(Error::Protocol(violation)) = begin(
         StreamKind::Control,
         true,
@@ -519,12 +510,11 @@ fn control_stream_type_rules_are_decided_before_the_cap() {
     assert!(!violation.is_connection_error());
 }
 
-/// RFC 9114 §6.2.1's first-frame rule turns on the type alone, so DATA and
-/// an unknown type sent first are refused from their header like every
-/// other type. An unknown first frame declaring 2^62-1 bytes would
-/// otherwise be skipped for as long as the peer kept sending, and the rule
-/// would never be applied. After SETTINGS, DATA is refused from its header
-/// too (§7.2.1), while an unknown type is still skipped (§9).
+/// RFC 9114 §6.2.1's first-frame rule turns on the type alone, so DATA and an unknown type sent
+/// first are refused from their header like every other type. An unknown first frame declaring
+/// 2^62-1 bytes would otherwise be skipped for as long as the peer kept sending, and the rule would
+/// never be applied. After SETTINGS, DATA is refused from its header too (§7.2.1), while an unknown
+/// type is still skipped (§9).
 #[test]
 fn a_first_frame_that_is_not_settings_is_refused_from_its_header() {
     fn control_decoder() -> FrameDecoder {
@@ -547,8 +537,8 @@ fn a_first_frame_that_is_not_settings_is_refused_from_its_header() {
         }
     }
 
-    // After SETTINGS: DATA is refused with none of its payload sent, and an
-    // unknown type is skipped.
+    // After SETTINGS: DATA is refused with none of its payload sent, and an unknown type is
+    // skipped.
     for (kind, refused) in [(DATA, true), (0x21, false)] {
         let mut decoder = control_decoder();
         let mut wire = BytesMut::from(&frame(SETTINGS, &[])[..]);
@@ -571,8 +561,8 @@ fn a_first_frame_that_is_not_settings_is_refused_from_its_header() {
     }
 }
 
-/// The transition the tunnels make: a stream that accepted a field section
-/// while its request was arriving refuses one afterwards.
+/// The transition the tunnels make: a stream that accepted a field section while its request was
+/// arriving refuses one afterwards.
 #[test]
 fn answering_the_connect_narrows_what_the_stream_may_carry() {
     let mut decoder = fresh_decoder();
@@ -599,12 +589,11 @@ fn answering_the_connect_narrows_what_the_stream_may_carry() {
     );
 }
 
-/// A buffered frame's payload is allocated once, at the length the frame
-/// announced, so the allocation equals what the D77 budget is charged.
+/// A buffered frame's payload is allocated once, at the length the frame announced, so the
+/// allocation equals what the D77 budget is charged.
 ///
-/// Grown by doubling instead, a peer that announces a length just past a
-/// doubling point and withholds the last byte makes each frame's
-/// allocation close to twice its charge.
+/// Grown by doubling instead, a peer that announces a length just past a doubling point and
+/// withholds the last byte makes each frame's allocation close to twice its charge.
 #[test]
 fn a_buffered_frame_is_allocated_at_its_announced_length() {
     let budget = Arc::new(BufferBudget::default());
@@ -637,9 +626,9 @@ fn buffered(decoder: &FrameDecoder) -> &BytesMut {
     payload
 }
 
-/// D77: the connection's budget is charged for what a frame *announces*,
-/// and given back on both of the ways a frame stops being held: it
-/// completes, or the stream carrying it dies half-way through.
+/// D77: the connection's budget is charged for what a frame *announces*, and given back on both of
+/// the ways a frame stops being held: it completes, or the stream carrying it dies half-way
+/// through.
 #[test]
 fn a_buffered_frame_holds_budget_until_it_completes_or_is_dropped() {
     let budget = Arc::new(BufferBudget::default());
@@ -665,9 +654,9 @@ fn a_buffered_frame_holds_budget_until_it_completes_or_is_dropped() {
     );
     assert_eq!(budget.held(), 0);
 
-    // A stream abandoned mid-frame returns its share as well, which is the
-    // only thing standing between a peer that resets streams in a loop and
-    // a connection that has spent its budget on nothing.
+    // A stream abandoned mid-frame returns its share as well, which is the only thing standing
+    // between a peer that resets streams in a loop and a connection that has spent its budget on
+    // nothing.
     let mut wire = BytesMut::new();
     put_header(&mut wire, HEADERS, 1000);
     decoder.push(wire.freeze());
@@ -678,8 +667,8 @@ fn a_buffered_frame_holds_budget_until_it_completes_or_is_dropped() {
     assert_eq!(budget.held(), 0);
 }
 
-/// D77: frames each within [`MAX_BUFFERED_FRAME`] are still refused once
-/// their sum is past what one connection may hold.
+/// D77: frames each within [`MAX_BUFFERED_FRAME`] are still refused once their sum is past what one
+/// connection may hold.
 #[test]
 fn frames_past_the_connection_budget_are_refused_one_at_a_time() {
     /// A decoder that has announced a full-sized frame and sent none of it.
@@ -726,9 +715,8 @@ fn frames_past_the_connection_budget_are_refused_one_at_a_time() {
 
 /// The same bound when every stream announces at the same instant.
 ///
-/// Every stream announces at once from a barrier, four times as many as
-/// fit, so the count must be exact however the threads interleave;
-/// `BufferBudget::charge` says why `try_update`.
+/// Every stream announces at once from a barrier, four times as many as fit, so the count must be
+/// exact however the threads interleave; `BufferBudget::charge` says why `try_update`.
 #[test]
 fn concurrent_charges_hold_the_budget_exactly() {
     let budget = Arc::new(BufferBudget::default());
@@ -742,8 +730,8 @@ fn concurrent_charges_hold_the_budget_exactly() {
     std::thread::scope(|scope| {
         for _ in 0..streams {
             scope.spawn(|| {
-                // Everything but the charge itself happens before the
-                // barrier, so what the threads contend on is the counter.
+                // Everything but the charge itself happens before the barrier, so what the threads
+                // contend on is the counter.
                 let mut decoder = FrameDecoder::new(StreamKind::Request, budget.clone());
                 let mut wire = BytesMut::new();
                 put_header(&mut wire, HEADERS, MAX_BUFFERED_FRAME);
@@ -751,9 +739,8 @@ fn concurrent_charges_hold_the_budget_exactly() {
 
                 start.wait();
                 match decoder.next_item() {
-                    // Charged, and the frame is still being held: the
-                    // decoder goes in the pile rather than being dropped,
-                    // which would give the share straight back.
+                    // Charged, and the frame is still being held: the decoder goes in the pile
+                    // rather than being dropped, which would give the share straight back.
                     Ok(None) => charged.lock().expect("collector").push(decoder),
                     Err(Error::Protocol(violation)) => {
                         assert_eq!(violation.code(), Code::H3_EXCESSIVE_LOAD);
@@ -788,9 +775,9 @@ fn concurrent_charges_hold_the_budget_exactly() {
 
 /// The counter the bound is read off is never seen above the bound.
 ///
-/// A sampler watches the counter while workers announce and drop frames at
-/// the boundary. An add-then-check charge would show a value past the bound
-/// for the instant before its rollback; `try_update` never publishes one.
+/// A sampler watches the counter while workers announce and drop frames at the boundary. An
+/// add-then-check charge would show a value past the bound for the instant before its rollback;
+/// `try_update` never publishes one.
 #[test]
 fn a_refused_charge_is_never_visible_to_another_stream() {
     /// Announces a full-sized frame, then lets the decoder go.
@@ -808,8 +795,8 @@ fn a_refused_charge_is_never_visible_to_another_stream() {
     let budget = Arc::new(BufferBudget::default());
     let fits = HEADERS_BUFFER_BUDGET / MAX_BUFFERED_FRAME as usize;
 
-    // Most of the budget pinned, so the churn below sits on the boundary
-    // rather than well inside it and every round is a real decision.
+    // Most of the budget pinned, so the churn below sits on the boundary rather than well inside it
+    // and every round is a real decision.
     let mut pinned = Vec::new();
     for _ in 0..fits - 1 {
         let mut decoder = FrameDecoder::new(StreamKind::Request, budget.clone());
@@ -860,8 +847,8 @@ fn a_refused_charge_is_never_visible_to_another_stream() {
     assert_eq!(budget.held(), 0, "the churn left bytes behind");
 }
 
-/// RFC 9114 §7.1: a stream that ends inside a frame is an error, and one
-/// that ends between them is the ordinary end of a request body.
+/// RFC 9114 §7.1: a stream that ends inside a frame is an error, and one that ends between them is
+/// the ordinary end of a request body.
 #[test]
 fn a_frame_boundary_is_where_a_stream_may_end() {
     let mut decoder = fresh_decoder();
@@ -883,8 +870,8 @@ fn a_frame_boundary_is_where_a_stream_may_end() {
     assert!(!decoder.at_frame_boundary());
 }
 
-/// The decoder reads bytes from an unauthenticated peer, so it may reject
-/// anything but must never panic.
+/// The decoder reads bytes from an unauthenticated peer, so it may reject anything but must never
+/// panic.
 #[test]
 fn arbitrary_bytes_never_panic_the_frame_decoder() {
     proptest::proptest!(|(wire: Vec<u8>)| {

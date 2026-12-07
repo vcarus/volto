@@ -1,22 +1,18 @@
-//! The HTTP/3 handshake is bounded, because the peer decides whether it can
-//! finish at all.
+//! The HTTP/3 handshake is bounded, because the peer decides whether it can finish at all.
 //!
-//! Why that bound has to exist is on `h3api::Connection::handshake`. What this
-//! file adds is the proof on the wire, and the reason it is a test rather than a
-//! comment: the clients here answer keep-alives, so the QUIC idle timeout never
-//! fires and the handshake's own deadline is the only thing that can end the
-//! connection.
+//! Why that bound has to exist is on `h3api::Connection::handshake`. What this file adds is the
+//! proof on the wire, and the reason it is a test rather than a comment: the clients here answer
+//! keep-alives, so the QUIC idle timeout never fires and the handshake's own deadline is the only
+//! thing that can end the connection.
 //!
-//! The rest of the file is the other half of the same problem (D76): a peer that
-//! completes both handshakes and then says nothing, or sends a request it never
-//! finishes. Both are bounded while the connection has never authenticated, and
-//! both bounds vanish the moment one has.
+//! The rest of the file is the other half of the same problem (D76): a peer that completes both
+//! handshakes and then says nothing, or sends a request it never finishes. Both are bounded while
+//! the connection has never authenticated, and both bounds vanish the moment one has.
 //!
-//! Bounding one connection is not the same as bounding a poolful of them, and
-//! the last group of tests is that difference: at `max_connections` the oldest
-//! connection that has never authenticated loses its slot to the newcomer, so a
-//! peer that keeps handshaking and never sends a credential cannot hold the
-//! server shut against clients that have one.
+//! Bounding one connection is not the same as bounding a poolful of them, and the last group of
+//! tests is that difference: at `max_connections` the oldest connection that has never
+//! authenticated loses its slot to the newcomer, so a peer that keeps handshaking and never sends a
+//! credential cannot hold the server shut against clients that have one.
 
 mod common;
 
@@ -45,46 +41,41 @@ use rustls::client::{
 use rustls::pki_types::{CertificateDer, ServerName};
 use volto::quicapi;
 
-/// APPLICATION_ERROR (RFC 9000 §20.1), the transport code a server sends when it
-/// closes for an application reason before the handshake has completed
-/// (RFC 9000 §10.2.3).
+/// APPLICATION_ERROR (RFC 9000 §20.1), the transport code a server sends when it closes for an
+/// application reason before the handshake has completed (RFC 9000 §10.2.3).
 const APPLICATION_ERROR: u64 = 0x0c;
 
 /// Room for two connections at a time.
 ///
-/// A newcomer at the cap is not refused: it is asked for a Retry and then
-/// evicts the oldest connection that has never authenticated. So a cap this
-/// small makes a held slot visible only as a Retry, or as an eviction, and the
-/// tests that use it say which of the two they read.
+/// A newcomer at the cap is not refused: it is asked for a Retry and then evicts the oldest
+/// connection that has never authenticated. So a cap this small makes a held slot visible only as a
+/// Retry, or as an eviction, and the tests that use it say which of the two they read.
 const TWO_SLOTS: &str = "max_connections = 2\n";
 
 /// Room for one connection at a time.
 ///
-/// As with [`TWO_SLOTS`], a newcomer is never refused at the cap. While the one
-/// slot is held, a newcomer draws a Retry and then evicts the holder if the
-/// holder never authenticated; once the slot is free, the newcomer draws no
-/// Retry.
+/// As with [`TWO_SLOTS`], a newcomer is never refused at the cap. While the one slot is held, a
+/// newcomer draws a Retry and then evicts the holder if the holder never authenticated; once the
+/// slot is free, the newcomer draws no Retry.
 const ONE_SLOT: &str = "max_connections = 1\n";
 
 /// The credentials the tests that configure authentication use.
 const USER: (&str, &str) = ("user1", "s3cret");
 
-/// A client that grants no unidirectional streams must not hold a connection
-/// slot indefinitely.
+/// A client that grants no unidirectional streams must not hold a connection slot indefinitely.
 ///
-/// The keep-alive is the point: without it this would prove nothing, because the
-/// 1s idle timeout would close the connection whatever the server did about the
-/// handshake.
+/// The keep-alive is the point: without it this would prove nothing, because the 1s idle timeout
+/// would close the connection whatever the server did about the handshake.
 #[tokio::test]
 async fn a_peer_that_permits_no_unidirectional_streams_is_hung_up_on() {
     let server = TestServer::start_with(IMPATIENT).await;
 
     let mut transport = quicapi::TransportConfig::default();
-    // A legal QUIC peer that no HTTP/3 server can complete a handshake with:
-    // the control stream can never be opened.
+    // A legal QUIC peer that no HTTP/3 server can complete a handshake with: the control stream can
+    // never be opened.
     transport.max_concurrent_uni_streams(0u32.into());
-    // Far below the server's 1s idle timeout, so the connection is alive and
-    // acknowledged throughout and only the handshake bound can end it.
+    // Far below the server's 1s idle timeout, so the connection is alive and acknowledged
+    // throughout and only the handshake bound can end it.
     transport.keep_alive_interval(Some(Duration::from_millis(100)));
 
     let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
@@ -92,9 +83,8 @@ async fn a_peer_that_permits_no_unidirectional_streams_is_hung_up_on() {
         .await
         .expect("the QUIC handshake itself must succeed");
 
-    // Generous against the server's 1s bound, and far short of forever. The
-    // code is the assertion: the peer has to be told which half of the
-    // handshake it failed, rather than merely dropped.
+    // Generous against the server's 1s bound, and far short of forever. The code is the assertion:
+    // the peer has to be told which half of the handshake it failed, rather than merely dropped.
     close_reason(
         &connection,
         H3_STREAM_CREATION_ERROR,
@@ -105,9 +95,9 @@ async fn a_peer_that_permits_no_unidirectional_streams_is_hung_up_on() {
 
 /// The deadline must not touch a client that behaves, however tight it is.
 ///
-/// Same 1s bound as above: an ordinary handshake on loopback has three orders of
-/// magnitude of room, and a tunnel that carries a payload proves the whole
-/// connection was built rather than merely accepted.
+/// Same 1s bound as above: an ordinary handshake on loopback has three orders of magnitude of room,
+/// and a tunnel that carries a payload proves the whole connection was built rather than merely
+/// accepted.
 #[tokio::test]
 async fn an_ordinary_client_is_untouched_by_the_deadline() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
@@ -123,13 +113,11 @@ async fn an_ordinary_client_is_untouched_by_the_deadline() {
 // D76: an unauthenticated connection may not sit on a slot for ever
 // ---------------------------------------------------------------------------
 
-/// A peer that completes the handshake and then never asks for anything is
-/// closed by the bound.
+/// A peer that completes the handshake and then never asks for anything is closed by the bound.
 ///
-/// Each silent peer is a plain QUIC connection that never opens a request
-/// stream and is kept alive by its own stack. The cap is not probed here,
-/// because at the cap a newcomer takes a slot by eviction; the last group of
-/// tests asserts the cap.
+/// Each silent peer is a plain QUIC connection that never opens a request stream and is kept alive
+/// by its own stack. The cap is not probed here, because at the cap a newcomer takes a slot by
+/// eviction; the last group of tests asserts the cap.
 #[tokio::test]
 async fn a_peer_that_never_sends_a_request_is_closed_by_the_bound() {
     let server = TestServer::start_with(IMPATIENT).await;
@@ -137,23 +125,22 @@ async fn a_peer_that_never_sends_a_request_is_closed_by_the_bound() {
     let first = silent_peer(&server).await;
     let second = silent_peer(&server).await;
 
-    // Two idle timeouts later both are gone, with nothing to report: neither
-    // peer broke a rule, they simply had nothing to say.
+    // Two idle timeouts later both are gone, with nothing to report: neither peer broke a rule,
+    // they simply had nothing to say.
     close_reason(&first.1, H3_NO_ERROR, Duration::from_secs(8)).await;
     close_reason(&second.1, H3_NO_ERROR, Duration::from_secs(8)).await;
 
-    // And the server is serving afterwards rather than merely reporting the two
-    // as closed. This is not a slot check: at the cap a newcomer is admitted by
-    // eviction whether or not a slot is held.
+    // And the server is serving afterwards rather than merely reporting the two as closed. This is
+    // not a slot check: at the cap a newcomer is admitted by eviction whether or not a slot is
+    // held.
     let (_endpoint, admitted) = common::connect_quic(&server).await;
     still_serving(&admitted).await;
 }
 
 /// A peer whose only request failed authentication is no better off.
 ///
-/// 407 is not a slot: the connection has still never had an authenticated
-/// request on it, so the bound still applies. A peer that answers the challenge
-/// by saying nothing at all.
+/// 407 is not a slot: the connection has still never had an authenticated request on it, so the
+/// bound still applies. A peer that answers the challenge by saying nothing at all.
 #[tokio::test]
 async fn a_peer_that_only_fails_authentication_is_closed_by_the_bound() {
     let server = TestServer::start_with(&format!(
@@ -181,15 +168,14 @@ async fn a_peer_that_only_fails_authentication_is_closed_by_the_bound() {
 
 /// A connection that has authenticated once may idle for as long as it likes.
 ///
-/// The invariant that makes the bound safe to ship: Surge keeps a connection
-/// open between requests, and a proxy that hung up on it every couple of idle
-/// timeouts would cost a handshake every time. Here the server's own keep-alive
-/// holds the transport open, so the only thing that could close the connection
-/// during the wait is the bound — and it must not.
+/// The invariant that makes the bound safe to ship: Surge keeps a connection open between requests,
+/// and a proxy that hung up on it every couple of idle timeouts would cost a handshake every time.
+/// Here the server's own keep-alive holds the transport open, so the only thing that could close
+/// the connection during the wait is the bound — and it must not.
 #[tokio::test]
 async fn an_authenticated_connection_is_not_bounded() {
-    // A 3s idle timeout with keep-alives on, so the transport itself keeps the
-    // connection alive while the test waits out more than the 6s bound.
+    // A 3s idle timeout with keep-alives on, so the transport itself keeps the connection alive
+    // while the test waits out more than the 6s bound.
     let server = TestServer::start_with(&format!(
         "[limits]\nmax_idle_timeout = 3\nkeep_alive_interval = 1\n{ALLOW_PRIVATE}{}",
         auth_section(&[USER])
@@ -201,8 +187,7 @@ async fn an_authenticated_connection_is_not_bounded() {
     let mut tunnel = open_tcp_tunnel_as(&mut client, &echo.to_string(), USER.0, USER.1).await;
     echoes(&mut tunnel, b"payload").await;
 
-    // Longer than the bound (two 3s idle timeouts), with not a byte of HTTP/3
-    // traffic in it.
+    // Longer than the bound (two 3s idle timeouts), with not a byte of HTTP/3 traffic in it.
     tokio::time::sleep(Duration::from_millis(6_500)).await;
 
     // Still usable, which it would not be if the bound had applied.
@@ -212,15 +197,14 @@ async fn an_authenticated_connection_is_not_bounded() {
 
 /// Opening request streams must not buy a peer more time to authenticate in.
 ///
-/// The bound is a deadline measured from the handshake, not a timer restarted by
-/// every wait, and this is the difference between the two. `accept()` returns the
-/// moment the peer *opens* a stream, so a peer that opened one every other idle
-/// timeout would rearm a restarted timer before it expired and hold its slot
-/// indefinitely, which D76 exists to end. Each of those streams carries one
-/// byte, never a whole request and never a credential.
+/// The bound is a deadline measured from the handshake, not a timer restarted by every wait, and
+/// this is the difference between the two. `accept()` returns the moment the peer *opens* a stream,
+/// so a peer that opened one every other idle timeout would rearm a restarted timer before it
+/// expired and hold its slot indefinitely, which D76 exists to end. Each of those streams carries
+/// one byte, never a whole request and never a credential.
 ///
-/// Each of those streams is reset on its own after an idle timeout, and the
-/// stream allowance comes back, so the peer can keep this up for nothing.
+/// Each of those streams is reset on its own after an idle timeout, and the stream allowance comes
+/// back, so the peer can keep this up for nothing.
 #[tokio::test]
 async fn opening_request_streams_does_not_extend_the_bound() {
     let server = TestServer::start_with(IMPATIENT).await;
@@ -230,8 +214,8 @@ async fn opening_request_streams_does_not_extend_the_bound() {
     let poking = tokio::spawn({
         let connection = connection.clone();
         async move {
-            // Held open on purpose: a stream that is finished is a request that
-            // ended, and what is under test is a stream that merely started.
+            // Held open on purpose: a stream that is finished is a request that ended, and what is
+            // under test is a stream that merely started.
             let mut open = Vec::new();
             while let Ok((mut send, recv)) = connection.open_bi().await {
                 if send.write_all(&[0x01]).await.is_err() {
@@ -243,10 +227,10 @@ async fn opening_request_streams_does_not_extend_the_bound() {
         }
     });
 
-    // Two idle timeouts after the handshake, and not two after the last stream.
-    // Nobody else connects while this runs: at the cap a newcomer would take
-    // this slot by eviction, which closes the connection with the same code the
-    // bound does and would leave the two indistinguishable.
+    // Two idle timeouts after the handshake, and not two after the last stream. Nobody else
+    // connects while this runs: at the cap a newcomer would take this slot by eviction, which
+    // closes the connection with the same code the bound does and would leave the two
+    // indistinguishable.
     close_reason(&connection, H3_NO_ERROR, Duration::from_secs(8)).await;
     poking.abort();
 
@@ -254,31 +238,27 @@ async fn opening_request_streams_does_not_extend_the_bound() {
     still_serving(&admitted).await;
 }
 
-/// Nor does opening them without pause, which is a different way round the same
-/// deadline.
+/// Nor does opening them without pause, which is a different way round the same deadline.
 ///
-/// `opening_request_streams_does_not_extend_the_bound` above spaces its streams
-/// out, so between two of them the accept loop has nothing to do, parks, and the
-/// deadline is looked at. This one never lets it park.
-/// `tokio::time::timeout_at` polls the future it wraps first and returns its
-/// value without reading the clock, so a lapsed deadline is noticed only on a
-/// poll where nothing was ready, and a peer that always has another stream
-/// queued is never measured against it unless the loop reads the clock itself.
+/// `opening_request_streams_does_not_extend_the_bound` above spaces its streams out, so between two
+/// of them the accept loop has nothing to do, parks, and the deadline is looked at. This one never
+/// lets it park. `tokio::time::timeout_at` polls the future it wraps first and returns its value
+/// without reading the clock, so a lapsed deadline is noticed only on a poll where nothing was
+/// ready, and a peer that always has another stream queued is never measured against it unless the
+/// loop reads the clock itself.
 ///
-/// The streams are opened and finished *empty*, which is what makes the supply
-/// unbounded: an empty request stream is a stream error apiece (RFC 9114 §4.1's
-/// H3_REQUEST_INCOMPLETE, quoted in `h3::stream::read_request`), so the
-/// connection survives every one of them and the allowance comes straight back.
-/// It is the only shape of stream that is both free to make and not in itself a
-/// reason to hang up.
+/// The streams are opened and finished *empty*, which is what makes the supply unbounded: an empty
+/// request stream is a stream error apiece (RFC 9114 §4.1's H3_REQUEST_INCOMPLETE, quoted in
+/// `h3::stream::read_request`), so the connection survives every one of them and the allowance
+/// comes straight back. It is the only shape of stream that is both free to make and not in itself
+/// a reason to hang up.
 ///
-/// Threads enough for the churn, the client's endpoint driver and the server's
-/// accept loop to run at once, since all three have to make progress for the
-/// close to be seen at all.
+/// Threads enough for the churn, the client's endpoint driver and the server's accept loop to run
+/// at once, since all three have to make progress for the close to be seen at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unbroken_churn_of_request_streams_does_not_extend_the_bound() {
-    // The allowance raised to the ceiling, so the churn never waits for stream
-    // credit and the accept loop never parks.
+    // The allowance raised to the ceiling, so the churn never waits for stream credit and the
+    // accept loop never parks.
     let server = TestServer::start_with(&format!("{IMPATIENT}max_streams_bidi = 65536\n")).await;
     let (_endpoint, connection) = silent_peer(&server).await;
 
@@ -293,9 +273,8 @@ async fn an_unbroken_churn_of_request_streams_does_not_extend_the_bound() {
         }
     });
 
-    // Four times the two-second bound: room for a loaded machine, and still
-    // nowhere near the defect this pins, which did not overshoot the bound by a
-    // margin -- it never reached it.
+    // Four times the two-second bound: room for a loaded machine, and still nowhere near the defect
+    // this pins, which did not overshoot the bound by a margin -- it never reached it.
     let ended = tokio::time::timeout(Duration::from_secs(8), connection.closed())
         .await
         .expect("the bound must close a connection that never authenticates");
@@ -307,27 +286,24 @@ async fn an_unbroken_churn_of_request_streams_does_not_extend_the_bound() {
             H3_NO_ERROR,
             "the bound closes with nothing to report"
         ),
-        // Also the server having ended it, and the one ending this test cannot
-        // rule out: the churn fills both sockets' buffers, so the loopback
-        // kernel can drop the CONNECTION_CLOSE itself, after which the client
-        // learns only from the stateless reset the endpoint sends for a
-        // connection it no longer has. Which code the bound closes with is
-        // pinned by `a_peer_that_never_sends_a_request_is_closed_by_the_bound`,
-        // where nothing is flooding; what this test is about is *when*.
+        // Also the server having ended it, and the one ending this test cannot rule out: the churn
+        // fills both sockets' buffers, so the loopback kernel can drop the CONNECTION_CLOSE itself,
+        // after which the client learns only from the stateless reset the endpoint sends for a
+        // connection it no longer has. Which code the bound closes with is pinned by
+        // `a_peer_that_never_sends_a_request_is_closed_by_the_bound`, where nothing is flooding;
+        // what this test is about is *when*.
         quicapi::ConnectionError::Reset => {}
-        // An idle timeout would mean the keep-alive stopped working and this
-        // test stopped testing what it says it does.
+        // An idle timeout would mean the keep-alive stopped working and this test stopped testing
+        // what it says it does.
         other => panic!("expected the server to end the connection, got {other}"),
     }
 }
 
-/// A request stream that stalls before its HEADERS costs one stream, not the
-/// connection.
+/// A request stream that stalls before its HEADERS costs one stream, not the connection.
 ///
-/// `max_streams_bidi` is 1024 by default, and a byte apiece is all it takes to
-/// park that many request tasks. The bound is per stream and so is the answer:
-/// RFC 9114 §8.1's H3_REQUEST_INCOMPLETE, with everything else on the
-/// connection untouched.
+/// `max_streams_bidi` is 1024 by default, and a byte apiece is all it takes to park that many
+/// request tasks. The bound is per stream and so is the answer: RFC 9114 §8.1's
+/// H3_REQUEST_INCOMPLETE, with everything else on the connection untouched.
 #[tokio::test]
 async fn a_request_that_stalls_before_its_headers_is_reset() {
     let server = TestServer::start_with(IMPATIENT).await;
@@ -335,8 +311,8 @@ async fn a_request_that_stalls_before_its_headers_is_reset() {
 
     let (mut stalled_send, mut stalled_recv) =
         connection.open_bi().await.expect("open a request stream");
-    // One byte: enough to open the stream at the server, not enough to be a
-    // frame header, let alone a request.
+    // One byte: enough to open the stream at the server, not enough to be a frame header, let alone
+    // a request.
     stalled_send
         .write_all(&[0x01])
         .await
@@ -353,19 +329,17 @@ async fn a_request_that_stalls_before_its_headers_is_reset() {
     still_serving(&connection).await;
 }
 
-/// A request stream the client resets before its HEADERS is answered with an
-/// abort, not with a clean end.
+/// A request stream the client resets before its HEADERS is answered with an abort, not with a
+/// clean end.
 ///
-/// RFC 9114 §4.1: "If a client-initiated stream terminates without enough of
-/// the HTTP message to provide a complete response, the server SHOULD abort its
-/// response stream with the error code H3_REQUEST_INCOMPLETE." A reset is such
-/// a termination as much as a FIN is, and the FIN case already takes the
-/// SHOULD.
+/// RFC 9114 §4.1: "If a client-initiated stream terminates without enough of the HTTP message to
+/// provide a complete response, the server SHOULD abort its response stream with the error code
+/// H3_REQUEST_INCOMPLETE." A reset is such a termination as much as a FIN is, and the FIN case
+/// already takes the SHOULD.
 ///
-/// The server runs on the default 60 s idle timeout, which is also the stall
-/// deadline of the test above. A stalled stream draws the same code when that
-/// deadline lapses, so the wait here, [`TIMEOUT`], has to end well before it:
-/// only an answer to the reset itself can arrive in time.
+/// The server runs on the default 60 s idle timeout, which is also the stall deadline of the test
+/// above. A stalled stream draws the same code when that deadline lapses, so the wait here,
+/// [`TIMEOUT`], has to end well before it: only an answer to the reset itself can arrive in time.
 #[tokio::test]
 async fn a_request_reset_before_its_headers_draws_an_abort() {
     let server = TestServer::start().await;
@@ -388,50 +362,44 @@ async fn a_request_reset_before_its_headers_draws_an_abort() {
     still_serving(&connection).await;
 }
 
-/// A batch of stalled requests is reset stream by stream, on a connection
-/// nothing else bounds.
+/// A batch of stalled requests is reset stream by stream, on a connection nothing else bounds.
 ///
-/// The single-stream test above runs unauthenticated, where D76's absolute
-/// deadline would have answered the peer anyway. This one authenticates first,
-/// so that deadline is lifted for good and the per-stream bound in
-/// `Resolver::resolve` is the only thing standing between an authenticated
-/// peer and `max_streams_bidi` parked decoder tasks. Per stream is the design
-/// (D76 M2), so the batch is the shape that would catch it quietly becoming
-/// per connection: one deadline tearing the connection down, or one reset
-/// standing in for the lot. Every stream must draw its own
+/// The single-stream test above runs unauthenticated, where D76's absolute deadline would have
+/// answered the peer anyway. This one authenticates first, so that deadline is lifted for good and
+/// the per-stream bound in `Resolver::resolve` is the only thing standing between an authenticated
+/// peer and `max_streams_bidi` parked decoder tasks. Per stream is the design (D76 M2), so the
+/// batch is the shape that would catch it quietly becoming per connection: one deadline tearing the
+/// connection down, or one reset standing in for the lot. Every stream must draw its own
 /// H3_REQUEST_INCOMPLETE, and the connection must come out serving.
 #[tokio::test]
 async fn a_batch_of_stalled_requests_is_reset_stream_by_stream() {
-    /// Enough streams to be a batch rather than a coincidence, well under the
-    /// 1024 the transport would grant: what is measured is one reset apiece,
-    /// not the allowance.
+    /// Enough streams to be a batch rather than a coincidence, well under the 1024 the transport
+    /// would grant: what is measured is one reset apiece, not the allowance.
     const STALLED: usize = 32;
 
     let server = TestServer::start_with(IMPATIENT).await;
     let (_endpoint, connection) = silent_peer(&server).await;
 
-    // Authenticate first -- no `[auth]` section, so any completed request does
-    // it, and it is the acceptance of the request rather than its outcome that
-    // lifts the connection bound.
+    // Authenticate first -- no `[auth]` section, so any completed request does it, and it is the
+    // acceptance of the request rather than its outcome that lifts the connection bound.
     authenticate(&connection, None).await;
 
-    // Every stream gets its byte before any deadline is waited out, so the
-    // batch really is concurrent: all of them are mid-request at once, and
-    // their deadlines run together rather than one at a time.
+    // Every stream gets its byte before any deadline is waited out, so the batch really is
+    // concurrent: all of them are mid-request at once, and their deadlines run together rather than
+    // one at a time.
     let mut stalled = Vec::new();
     for index in 0..STALLED {
         let (mut send, recv) = connection
             .open_bi()
             .await
             .unwrap_or_else(|error| panic!("stream {index} of {STALLED} was not granted: {error}"));
-        // One byte: enough to open the stream at the server, not enough to be
-        // a frame header, let alone a request.
+        // One byte: enough to open the stream at the server, not enough to be a frame header, let
+        // alone a request.
         send.write_all(&[0x01])
             .await
             .expect("send one byte of a request");
-        // The sending half is held: dropping it would finish the stream and
-        // turn a request that stalled into one that ended, which has a
-        // verdict of its own.
+        // The sending half is held: dropping it would finish the stream and turn a request that
+        // stalled into one that ended, which has a verdict of its own.
         stalled.push((send, recv));
     }
 
@@ -450,63 +418,57 @@ async fn a_batch_of_stalled_requests_is_reset_stream_by_stream() {
 
 /// A QUIC handshake that never finishes must not sit on a connection slot.
 ///
-/// One layer below everything else in this file. The slot is taken when the
-/// accept loop spawns the connection task, which is *before* the QUIC and TLS
-/// handshake happens, and quinn has no handshake-specific timer — any
-/// authenticated packet in any packet number space refreshes its idle timer, so
-/// a peer that keeps sending Initials and never completes the handshake keeps
-/// the slot.
+/// One layer below everything else in this file. The slot is taken when the accept loop spawns the
+/// connection task, which is *before* the QUIC and TLS handshake happens, and quinn has no
+/// handshake-specific timer — any authenticated packet in any packet number space refreshes its
+/// idle timer, so a peer that keeps sending Initials and never completes the handshake keeps the
+/// slot.
 ///
-/// The half-finished handshake is produced by relaying the client's packets to
-/// the server and dropping the server's answers, which is the shape without
-/// writing QUIC packets by hand: the server accepts a well-formed Initial and
-/// answers into a void, while the client's retransmissions keep arriving.
+/// The half-finished handshake is produced by relaying the client's packets to the server and
+/// dropping the server's answers, which is the shape without writing QUIC packets by hand: the
+/// server accepts a well-formed Initial and answers into a void, while the client's retransmissions
+/// keep arriving.
 ///
-/// What the second client proves is the whole point, and admission alone does
-/// not prove it: at the cap a newcomer is answered with a Retry and then evicts
-/// the oldest connection that has never authenticated, and a connection still in
-/// its handshake is one of those
-/// (`a_connection_still_handshaking_hears_about_its_eviction`). So the second
-/// client connects through a relay that counts Retries, once the server's
-/// endpoint has forgotten the stalled connection, and must draw none. The server sends a Retry only when it is full, so
-/// zero Retries means the slot was already free when the newcomer arrived.
+/// What the second client proves is the whole point, and admission alone does not prove it: at the
+/// cap a newcomer is answered with a Retry and then evicts the oldest connection that has never
+/// authenticated, and a connection still in its handshake is one of those
+/// (`a_connection_still_handshaking_hears_about_its_eviction`). So the second client connects
+/// through a relay that counts Retries, once the server's endpoint has forgotten the stalled
+/// connection, and must draw none. The server sends a Retry only when it is full, so zero Retries
+/// means the slot was already free when the newcomer arrived.
 #[tokio::test]
 async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ONE_SLOT}")).await;
     let (relay, unanswered) = one_way_relay(server.addr).await;
 
     let mut transport = quicapi::TransportConfig::default();
-    // Retransmit briskly, so the server keeps receiving Initials and its idle
-    // timer keeps being refreshed. Without this the transport's own timeout
-    // would end the connection at about the same moment the deadline does, and
-    // the test would pass whether the deadline existed or not.
+    // Retransmit briskly, so the server keeps receiving Initials and its idle timer keeps being
+    // refreshed. Without this the transport's own timeout would end the connection at about the
+    // same moment the deadline does, and the test would pass whether the deadline existed or not.
     transport.initial_rtt(Duration::from_millis(20));
     let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
 
-    // Started and deliberately not awaited: this handshake cannot complete.
-    // Dropping the `Connecting` would close it, which is exactly what must not
-    // happen while the server is being watched.
+    // Started and deliberately not awaited: this handshake cannot complete. Dropping the
+    // `Connecting` would close it, which is exactly what must not happen while the server is being
+    // watched.
     let begun = tokio::time::Instant::now();
     let mut stalled = endpoint
         .connect(relay, "localhost")
         .expect("start a handshake that cannot finish");
 
-    // The server's endpoint holds the connection, and then forgets it. The
-    // deadline drops the half-built connection at 1 s, which frees the slot
-    // and closes the connection, and quinn forgets a closed connection three
-    // probe timeouts later; with no RTT sample a probe timeout is about 1 s
-    // (`initial_rtt_ms = 333`), so the count reads zero at about 4 s. Without
-    // the deadline the next thing to end the connection is its idle timeout,
-    // which the client's retransmissions push out to about 13 s.
+    // The server's endpoint holds the connection, and then forgets it. The deadline drops the
+    // half-built connection at 1 s, which frees the slot and closes the connection, and quinn
+    // forgets a closed connection three probe timeouts later; with no RTT sample a probe timeout is
+    // about 1 s (`initial_rtt_ms = 333`), so the count reads zero at about 4 s. Without the
+    // deadline the next thing to end the connection is its idle timeout, which the client's
+    // retransmissions push out to about 13 s.
     //
-    // So the 7 s bound tells that a handshake deadline exists, that it frees
-    // the slot, and that it is under about 4 s; it does not tell a 1 s
-    // deadline from a 2 s or 3 s one. The deadline's value, one configured
-    // idle timeout, is held by the unit test
-    // `the_handshake_deadline_is_the_configured_idle_timeout` in
-    // `src/quic/server/tests.rs`. The bound also ends before the client's
-    // retransmission at about 7.6 s, which would open a new connection under
-    // the same connection ID once the first is forgotten.
+    // So the 7 s bound tells that a handshake deadline exists, that it frees the slot, and that it
+    // is under about 4 s; it does not tell a 1 s deadline from a 2 s or 3 s one. The deadline's
+    // value, one configured idle timeout, is held by the unit test
+    // `the_handshake_deadline_is_the_configured_idle_timeout` in `src/quic/server/tests.rs`. The
+    // bound also ends before the client's retransmission at about 7.6 s, which would open a new
+    // connection under the same connection ID once the first is forgotten.
     let forgotten_by = begun + Duration::from_secs(7);
     while server.open_connections() == 0 {
         assert!(
@@ -524,10 +486,9 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    // The relay is one way, or the handshake completes and the slot is freed
-    // by the idle timeout instead: the server answered the client's Initial,
-    // and none of the answer reached the client, whose handshake is still
-    // waiting. A zero timeout polls it once.
+    // The relay is one way, or the handshake completes and the slot is freed by the idle timeout
+    // instead: the server answered the client's Initial, and none of the answer reached the client,
+    // whose handshake is still waiting. A zero timeout polls it once.
     assert!(
         unanswered.load(Ordering::Relaxed) > 0,
         "the server must have answered the stalled client into the relay"
@@ -557,42 +518,39 @@ async fn a_quic_handshake_that_never_completes_gives_its_slot_back() {
 
 /// At the cap, the connection that has never authenticated is the one that goes.
 ///
-/// Each bound above is a bound on a single connection, and none of them bounds
-/// how many slots unauthenticated peers hold between them: a peer that completes
-/// a handshake about once a second and never sends a credential keeps every slot
-/// occupied for ever, legitimately, while every client that has credentials is
-/// refused. Here the parked peer is that peer, at a cap of one.
+/// Each bound above is a bound on a single connection, and none of them bounds how many slots
+/// unauthenticated peers hold between them: a peer that completes a handshake about once a second
+/// and never sends a credential keeps every slot occupied for ever, legitimately, while every
+/// client that has credentials is refused. Here the parked peer is that peer, at a cap of one.
 ///
-/// The idle timeouts are the shipped ones, so nothing in this test is waiting
-/// for a clock: the parked connection is minutes away from any bound of its own,
-/// and the only thing that can close it is the newcomer taking its slot.
+/// The idle timeouts are the shipped ones, so nothing in this test is waiting for a clock: the
+/// parked connection is minutes away from any bound of its own, and the only thing that can close
+/// it is the newcomer taking its slot.
 #[tokio::test]
 async fn a_full_server_evicts_the_connection_that_never_authenticated() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}{ALLOW_PRIVATE}")).await;
     let echo = spawn_echo_target().await;
 
-    // Holds the only slot: both handshakes complete, no request ever sent, so
-    // nothing on it has been past the credentials check.
+    // Holds the only slot: both handshakes complete, no request ever sent, so nothing on it has
+    // been past the credentials check.
     let parked = H3Client::connect(&server).await;
 
-    // The newcomer is admitted, and is a working client rather than merely a
-    // completed handshake.
+    // The newcomer is admitted, and is a working client rather than merely a completed handshake.
     let mut client = H3Client::connect(&server).await;
     let mut tunnel = open_tcp_tunnel(&mut client, &echo.to_string()).await;
     echoes(&mut tunnel, b"payload").await;
 
-    // And the peer whose slot it took was told, with nothing to report: it broke
-    // no rule, it simply had never asked this server for anything.
+    // And the peer whose slot it took was told, with nothing to report: it broke no rule, it simply
+    // had never asked this server for anything.
     close_reason(&parked.quic, H3_NO_ERROR, TIMEOUT).await;
 }
 
-/// A connection that has authenticated keeps its slot, and the newcomer is
-/// refused exactly as it always was.
+/// A connection that has authenticated keeps its slot, and the newcomer is refused exactly as it
+/// always was.
 ///
-/// The other half of the rule, and the one that keeps eviction from being a way
-/// to knock a paying client off: with no users configured the first request past
-/// the door counts as having got past it (D76), so one successful CONNECT is all
-/// it takes to stop being a candidate.
+/// The other half of the rule, and the one that keeps eviction from being a way to knock a paying
+/// client off: with no users configured the first request past the door counts as having got past
+/// it (D76), so one successful CONNECT is all it takes to stop being a candidate.
 #[tokio::test]
 async fn an_authenticated_connection_is_never_the_one_evicted() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}{ALLOW_PRIVATE}")).await;
@@ -611,8 +569,8 @@ async fn an_authenticated_connection_is_never_the_one_evicted() {
         "expected the connection to be refused, got {error}"
     );
 
-    // The connection that kept its slot is untouched: the tunnel it already had
-    // still carries bytes, and it can still open another.
+    // The connection that kept its slot is untouched: the tunnel it already had still carries
+    // bytes, and it can still open another.
     echoes(&mut tunnel, b"payload").await;
 
     let mut second = open_tcp_tunnel(&mut holder, &echo.to_string()).await;
@@ -621,10 +579,9 @@ async fn an_authenticated_connection_is_never_the_one_evicted() {
 
 /// Of two connections that have never authenticated, the older one goes.
 ///
-/// Not a detail: eviction has to walk the pool in accept order, or a peer could
-/// keep handshaking and have its own oldest connection spared while the queue
-/// churns around it. Two parked peers and one arrival say which of the two was
-/// picked, which a single-slot test cannot.
+/// Not a detail: eviction has to walk the pool in accept order, or a peer could keep handshaking
+/// and have its own oldest connection spared while the queue churns around it. Two parked peers and
+/// one arrival say which of the two was picked, which a single-slot test cannot.
 #[tokio::test]
 async fn the_oldest_unauthenticated_connection_is_the_one_evicted() {
     let server = TestServer::start_with(&format!("[limits]\n{TWO_SLOTS}{ALLOW_PRIVATE}")).await;
@@ -646,27 +603,25 @@ async fn the_oldest_unauthenticated_connection_is_the_one_evicted() {
     .await;
 }
 
-/// Lowering `max_connections` under a running roster evicts down to the new
-/// cap in one arrival, oldest first.
+/// Lowering `max_connections` under a running roster evicts down to the new cap in one arrival,
+/// oldest first.
 ///
-/// The eviction in the accept loop is a `while len >= max` rather than a
-/// single step, because the cap it is measured against can move underneath the
-/// roster: the cap is read per accepted connection so that a SIGHUP lowering
-/// it during an incident takes effect at once (`docs/deployment.md`), and the
-/// reload itself touches nobody -- it is applied where arrivals are, so the
-/// roster stays over the new cap until somebody arrives. Four parked peers
-/// over a cap of two mean the newcomer's arrival must take three victims at
-/// once; a single-eviction reading of that loop would admit the newcomer with
-/// the roster still over its cap, which is exactly what the one-at-a-time
-/// tests above cannot notice (D80).
+/// The eviction in the accept loop is a `while len >= max` rather than a single step, because the
+/// cap it is measured against can move underneath the roster: the cap is read per accepted
+/// connection so that a SIGHUP lowering it during an incident takes effect at once
+/// (`docs/deployment.md`), and the reload itself touches nobody -- it is applied where arrivals
+/// are, so the roster stays over the new cap until somebody arrives. Four parked peers over a cap
+/// of two mean the newcomer's arrival must take three victims at once; a single-eviction reading of
+/// that loop would admit the newcomer with the roster still over its cap, which is exactly what the
+/// one-at-a-time tests above cannot notice (D80).
 #[tokio::test]
 async fn lowering_the_connection_cap_evicts_down_to_it() {
     let server =
         TestServer::start_with(&format!("[limits]\nmax_connections = 5\n{ALLOW_PRIVATE}")).await;
     let echo = spawn_echo_target().await;
 
-    // Four connections that never authenticate, registered in this order --
-    // which is the order eviction owes them nothing in.
+    // Four connections that never authenticate, registered in this order -- which is the order
+    // eviction owes them nothing in.
     let parked = [
         H3Client::connect(&server).await,
         H3Client::connect(&server).await,
@@ -677,9 +632,8 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
     server.rewrite_config(&format!("[limits]\nmax_connections = 2\n{ALLOW_PRIVATE}"));
     server.reload().expect("the lowered cap must load");
 
-    // The reload alone evicts nobody: connections already accepted are
-    // promised their configuration, and the squaring below happens at the
-    // next arrival.
+    // The reload alone evicts nobody: connections already accepted are promised their
+    // configuration, and the squaring below happens at the next arrival.
     for (index, client) in parked.iter().enumerate() {
         stays_open(
             &client.quic,
@@ -692,10 +646,10 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
         .await;
     }
 
-    // The arrival. It is over the cap the moment it knocks, so it pays the
-    // validation round trip (quinn answers the Retry without telling anybody)
-    // and then takes its slot from the oldest unauthenticated peers -- three
-    // of them, because that is how far over the new cap the roster is.
+    // The arrival. It is over the cap the moment it knocks, so it pays the validation round trip
+    // (quinn answers the Retry without telling anybody) and then takes its slot from the oldest
+    // unauthenticated peers -- three of them, because that is how far over the new cap the roster
+    // is.
     let mut newcomer = H3Client::connect(&server).await;
     let mut tunnel = open_tcp_tunnel(&mut newcomer, &echo.to_string()).await;
     echoes(&mut tunnel, b"payload").await;
@@ -712,23 +666,21 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
     .await;
 }
 
-/// A newcomer may only evict once it has proved it can receive at the address
-/// it claims.
+/// A newcomer may only evict once it has proved it can receive at the address it claims.
 ///
-/// Eviction turns an unverified source address into a way of closing other
-/// people's connections, and a spoofed Initial costs an attacker one datagram
-/// with no return path. So at the cap the answer to an unvalidated newcomer is a
-/// Retry, which takes no slot and no crypto; the token it comes back with is
-/// what buys it the right to take somebody else's place.
+/// Eviction turns an unverified source address into a way of closing other people's connections,
+/// and a spoofed Initial costs an attacker one datagram with no return path. So at the cap the
+/// answer to an unvalidated newcomer is a Retry, which takes no slot and no crypto; the token it
+/// comes back with is what buys it the right to take somebody else's place.
 ///
-/// Read off the wire rather than out of the server: quinn's client handles a
-/// Retry without telling anybody, so the relay in between is what sees it.
+/// Read off the wire rather than out of the server: quinn's client handles a Retry without telling
+/// anybody, so the relay in between is what sees it.
 #[tokio::test]
 async fn a_full_server_makes_a_newcomer_validate_its_address_before_it_evicts() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}")).await;
 
-    // Holds the only slot and has never authenticated, so it is exactly what
-    // the newcomer below is entitled to displace.
+    // Holds the only slot and has never authenticated, so it is exactly what the newcomer below is
+    // entitled to displace.
     let parked = H3Client::connect(&server).await;
 
     let (relay, retries, unvalidated) = retry_counting_relay(server.addr).await;
@@ -737,16 +689,14 @@ async fn a_full_server_makes_a_newcomer_validate_its_address_before_it_evicts() 
         .await
         .expect("a client that answers the Retry must still be admitted");
 
-    // The client's ClientHello carries an X25519MLKEM768 share and spans two
-    // Initial datagrams, both without a token. quinn holds the second for the
-    // first one's `Incoming` while that is still undecided and drops it with
-    // the Retry; if the second arrives after the decision it is a new
-    // `Incoming` and gets a Retry of its own. So the first flight draws one
-    // Retry or two, by timing: through this relay it drew two in 40 of 40 runs
-    // on macOS, and one on the Linux CI runner. The client acts on the first
-    // (RFC 9000 §17.2.5.2: "A client MUST accept and process at most one Retry
-    // packet for each connection attempt"). What comes back with the token
-    // draws none, which is what the upper bound holds.
+    // The client's ClientHello carries an X25519MLKEM768 share and spans two Initial datagrams,
+    // both without a token. quinn holds the second for the first one's `Incoming` while that is
+    // still undecided and drops it with the Retry; if the second arrives after the decision it is a
+    // new `Incoming` and gets a Retry of its own. So the first flight draws one Retry or two, by
+    // timing: through this relay it drew two in 40 of 40 runs on macOS, and one on the Linux CI
+    // runner. The client acts on the first (RFC 9000 §17.2.5.2: "A client MUST accept and process
+    // at most one Retry packet for each connection attempt"). What comes back with the token draws
+    // none, which is what the upper bound holds.
     let (retries, unvalidated) = (
         retries.load(Ordering::Relaxed),
         unvalidated.load(Ordering::Relaxed),
@@ -760,16 +710,16 @@ async fn a_full_server_makes_a_newcomer_validate_its_address_before_it_evicts() 
         "{retries} Retry packets for {unvalidated} Initial datagrams without a token: \
          a datagram that carries the token must not draw another"
     );
-    // And the Retry really is a step on the way to eviction rather than a
-    // substitute for it: the slot changed hands.
+    // And the Retry really is a step on the way to eviction rather than a substitute for it: the
+    // slot changed hands.
     close_reason(&parked.quic, H3_NO_ERROR, TIMEOUT).await;
 }
 
 /// Below the cap the extra round trip must not be charged to anybody.
 ///
-/// The negation of the test above, on the same observation: one of two slots is
-/// taken, so there is nothing to evict and nothing to prove, and Surge's
-/// handshake has to stay the one round trip it always was.
+/// The negation of the test above, on the same observation: one of two slots is taken, so there is
+/// nothing to evict and nothing to prove, and Surge's handshake has to stay the one round trip it
+/// always was.
 #[tokio::test]
 async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
     let server = TestServer::start_with(&format!("[limits]\n{TWO_SLOTS}")).await;
@@ -797,15 +747,14 @@ async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
 
 /// A client that has been here before evicts without paying the round trip.
 ///
-/// A Retry is not the only way an address gets validated. quinn's `bloom`
-/// feature is on (`Cargo.toml`), so this server sends NEW_TOKEN frames on every
-/// connection whose path it validated — RFC 9000 §8.1 calls that the second way
-/// the token is delivered — and quinn's client keeps them. So the client that
-/// comes back is already validated when its Initial arrives, and the extra round
-/// trip lands only on an address the server holds no token from.
+/// A Retry is not the only way an address gets validated. quinn's `bloom` feature is on
+/// (`Cargo.toml`), so this server sends NEW_TOKEN frames on every connection whose path it
+/// validated — RFC 9000 §8.1 calls that the second way the token is delivered — and quinn's client
+/// keeps them. So the client that comes back is already validated when its Initial arrives, and the
+/// extra round trip lands only on an address the server holds no token from.
 ///
-/// Both connections go through the same relay so the server sees one address:
-/// the token names the IP it was issued for and is refused for any other.
+/// Both connections go through the same relay so the server sees one address: the token names the
+/// IP it was issued for and is refused for any other.
 #[tokio::test]
 async fn a_client_that_has_connected_before_evicts_without_a_retry() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}")).await;
@@ -813,22 +762,21 @@ async fn a_client_that_has_connected_before_evicts_without_a_retry() {
     let (relay, retries, _) = retry_counting_relay(server.addr).await;
     let endpoint = client_endpoint(&server.ca, &["h3"]);
 
-    // First contact, on a server with its slot free: nothing to evict, no Retry,
-    // and the completed handshake is what earns the tokens.
+    // First contact, on a server with its slot free: nothing to evict, no Retry, and the completed
+    // handshake is what earns the tokens.
     let first = finish_connect(&endpoint, relay)
         .await
         .expect("the first connection is simply admitted");
-    // The NEW_TOKEN frames are queued the moment the server processes the
-    // client's Handshake packet, which is before the HTTP/3 layer has opened
-    // anything — so the arrival of the server's control stream is proof that the
-    // packet carrying them has been processed too.
+    // The NEW_TOKEN frames are queued the moment the server processes the client's Handshake
+    // packet, which is before the HTTP/3 layer has opened anything — so the arrival of the server's
+    // control stream is proof that the packet carrying them has been processed too.
     let control = server_control_stream(&first).await;
     first.close(0u32.into(), b"");
     drop(control);
     drop(first);
 
-    // Refill the one slot with a peer that has never authenticated, so there is
-    // something for the returning client to take.
+    // Refill the one slot with a peer that has never authenticated, so there is something for the
+    // returning client to take.
     let parked = H3Client::connect(&server).await;
 
     let _second = finish_connect(&endpoint, relay)
@@ -846,26 +794,22 @@ async fn a_client_that_has_connected_before_evicts_without_a_retry() {
 
 /// The eviction signal reaches a connection still inside its QUIC handshake.
 ///
-/// The slot is taken before the handshake starts, so a peer that never finishes
-/// one is holding a slot that the roster can take back — and the branch that
-/// takes it is a `select!` arm racing the handshake itself, on a connection that
-/// has no `conn::handle` future to drop yet. Without this test, replacing that
-/// arm with `std::future::pending()` leaves every other eviction test green,
+/// The slot is taken before the handshake starts, so a peer that never finishes one is holding a
+/// slot that the roster can take back — and the branch that takes it is a `select!` arm racing the
+/// handshake itself, on a connection that has no `conn::handle` future to drop yet. Without this
+/// test, replacing that arm with `std::future::pending()` leaves every other eviction test green,
 /// because the roster frees the slot whether or not the victim hears about it.
 ///
-/// So this watches the victim rather than the newcomer. The relay carries the
-/// client's first flight and no more, so the server never sees the client's
-/// Finished and stays in `Connecting`, while the client — which completes on the
-/// server's flight — is left with a connection to watch. What arrives on it is
-/// the close the eviction sends, well inside the handshake deadline of one idle
+/// So this watches the victim rather than the newcomer. The relay carries the client's first flight
+/// and no more, so the server never sees the client's Finished and stays in `Connecting`, while the
+/// client — which completes on the server's flight — is left with a connection to watch. What
+/// arrives on it is the close the eviction sends, well inside the handshake deadline of one idle
 /// timeout.
 ///
-/// It also settles what that close *is*. An `Incoming` handed to
-/// `tokio::time::timeout` has already been accepted, so this is not
-/// `Incoming::refuse`'s CONNECTION_REFUSED: it is the application close that
-/// dropping a `Connecting` performs, which RFC 9000 §10.2.3 has a server send
-/// before the handshake completes as a transport close carrying APPLICATION_ERROR
-/// and no reason.
+/// It also settles what that close *is*. An `Incoming` handed to `tokio::time::timeout` has already
+/// been accepted, so this is not `Incoming::refuse`'s CONNECTION_REFUSED: it is the application
+/// close that dropping a `Connecting` performs, which RFC 9000 §10.2.3 has a server send before the
+/// handshake completes as a transport close carrying APPLICATION_ERROR and no reason.
 #[tokio::test]
 async fn a_connection_still_handshaking_hears_about_its_eviction() {
     let server = TestServer::start_with(&format!("[limits]\n{ONE_SLOT}")).await;
@@ -876,8 +820,8 @@ async fn a_connection_still_handshaking_hears_about_its_eviction() {
         .await
         .expect("the client finishes on the server's flight even though the server cannot");
 
-    // The only slot is the stalled peer's, and the newcomer is entitled to it:
-    // quinn answers the Retry for it, so it arrives validated.
+    // The only slot is the stalled peer's, and the newcomer is entitled to it: quinn answers the
+    // Retry for it, so it arrives validated.
     let _newcomer = H3Client::connect(&server).await;
 
     let error = tokio::time::timeout(TIMEOUT, stalled.closed())
@@ -903,31 +847,27 @@ async fn a_connection_still_handshaking_hears_about_its_eviction() {
 // 0-RTT is off, and pinned off rather than inherited
 // ---------------------------------------------------------------------------
 
-/// The server must not let a returning client send early data, and it issues
-/// no session ticket to return with.
+/// The server must not let a returning client send early data, and it issues no session ticket to
+/// return with.
 ///
-/// RFC 9001 §9.2 has the application protocol justify 0-RTT, and this one does
-/// not use it; D115 item 3 turns resumption off as well, because without 0-RTT
-/// it saves no round trip and a ticket links one connection to the next. The
-/// server's TLS (`src/tls/awslc/`) therefore issues no ticket, and a returning
-/// client has nothing to offer early data on.
+/// RFC 9001 §9.2 has the application protocol justify 0-RTT, and this one does not use it; D115
+/// item 3 turns resumption off as well, because without 0-RTT it saves no round trip and a ticket
+/// links one connection to the next. The server's TLS (`src/tls/awslc/`) therefore issues no
+/// ticket, and a returning client has nothing to offer early data on.
 ///
-/// The client is as willing as a client can be: `enable_early_data` and a
-/// session store it keeps. It waits for the server's first stream after the
-/// handshake. A
-/// TLS 1.3 server sends its tickets with the end of its handshake, before any
-/// application data, so a ticket would have reached the store by then. The
-/// assertion that a ticket, if one were forced on, would still carry no
+/// The client is as willing as a client can be: `enable_early_data` and a session store it keeps.
+/// It waits for the server's first stream after the handshake. A TLS 1.3 server sends its tickets
+/// with the end of its handshake, before any application data, so a ticket would have reached the
+/// store by then. The assertion that a ticket, if one were forced on, would still carry no
 /// `early_data` extension is a unit test beside the provider
-/// (`a_ticket_would_not_offer_early_data_either`), because only the in-memory
-/// harness can force tickets on.
+/// (`a_ticket_would_not_offer_early_data_either`), because only the in-memory harness can force
+/// tickets on.
 #[tokio::test]
 async fn the_server_does_not_permit_zero_rtt() {
     let server = TestServer::start().await;
     let (endpoint, tickets) = resuming_client_endpoint(&server.ca);
 
-    // Held open: anything the server sends after its handshake arrives on this
-    // connection.
+    // Held open: anything the server sends after its handshake arrives on this connection.
     let first = finish_connect(&endpoint, server.addr)
         .await
         .expect("the first handshake must succeed");
@@ -945,15 +885,14 @@ async fn the_server_does_not_permit_zero_rtt() {
         panic!("the server offered 0-RTT: RFC 9001 section 9.2 has this proxy disable it");
     };
 
-    // What was refused is the early data and not the connection: the ordinary
-    // handshake still completes.
+    // What was refused is the early data and not the connection: the ordinary handshake still
+    // completes.
     let second = tokio::time::timeout(TIMEOUT, second)
         .await
         .expect("the second handshake must not hang")
         .expect("the second handshake must succeed without 0-RTT");
-    // The same wait as on the first connection, so that a ticket sent with the
-    // end of this handshake would have reached the store before the count is
-    // read.
+    // The same wait as on the first connection, so that a ticket sent with the end of this
+    // handshake would have reached the store before the count is read.
     let _second_control = server_control_stream(&second).await;
     assert_eq!(
         tickets.load(Ordering::Relaxed),
@@ -962,21 +901,19 @@ async fn the_server_does_not_permit_zero_rtt() {
     );
 }
 
-/// A client endpoint that keeps session tickets and is willing to use them for
-/// early data, with a count of the tickets that reach its store.
+/// A client endpoint that keeps session tickets and is willing to use them for early data, with a
+/// count of the tickets that reach its store.
 ///
-/// Not `common::client_endpoint`, because rustls leaves `enable_early_data`
-/// off and quinn sets it only on the client configs it builds itself, so that
-/// client would never offer 0-RTT and would agree with the server for the
-/// wrong reason.
+/// Not `common::client_endpoint`, because rustls leaves `enable_early_data` off and quinn sets it
+/// only on the client configs it builds itself, so that client would never offer 0-RTT and would
+/// agree with the server for the wrong reason.
 fn resuming_client_endpoint(ca: &CertificateDer<'static>) -> (quicapi::Endpoint, Arc<AtomicUsize>) {
     let tickets = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(CountingSessionStore {
-        // rustls' own default size, and not a number to shrink for tidiness:
-        // its cache divides the figure by the tickets it keeps per server and
-        // then evicts when the resulting deque is at capacity, so a small size
-        // drops the very entry it has just stored and no resumption is ever
-        // possible.
+        // rustls' own default size, and not a number to shrink for tidiness: its cache divides the
+        // figure by the tickets it keeps per server and then evicts when the resulting deque is at
+        // capacity, so a small size drops the very entry it has just stored and no resumption is
+        // ever possible.
         inner: ClientSessionMemoryCache::new(256),
         tickets: tickets.clone(),
     });
@@ -988,11 +925,10 @@ fn resuming_client_endpoint(ca: &CertificateDer<'static>) -> (quicapi::Endpoint,
     (endpoint_from(crypto, None), tickets)
 }
 
-/// rustls' own in-memory session cache, with a count of the tickets that reach
-/// it.
+/// rustls' own in-memory session cache, with a count of the tickets that reach it.
 ///
-/// Every method delegates; the count is the only thing added, and it is what
-/// the zero-RTT test reads.
+/// Every method delegates; the count is the only thing added, and it is what the zero-RTT test
+/// reads.
 #[derive(Debug)]
 struct CountingSessionStore {
     inner: ClientSessionMemoryCache,
@@ -1037,17 +973,15 @@ impl ClientSessionStore for CountingSessionStore {
     }
 }
 
-/// Carries packets one way only: client to `server`, and nothing back. Also
-/// returns how many datagrams the server sent that were not carried.
+/// Carries packets one way only: client to `server`, and nothing back. Also returns how many
+/// datagrams the server sent that were not carried.
 ///
-/// The socket hears both ends — the client sends to it, and the server answers
-/// to it, since that is the address its packets came from — so the direction is
-/// decided by who a packet came from.
+/// The socket hears both ends — the client sends to it, and the server answers to it, since that is
+/// the address its packets came from — so the direction is decided by who a packet came from.
 async fn one_way_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     let dropped = Arc::new(AtomicUsize::new(0));
     let count = dropped.clone();
-    // The server's half of the handshake goes nowhere, which is what leaves it
-    // half-finished.
+    // The server's half of the handshake goes nowhere, which is what leaves it half-finished.
     let relay = udp_relay(server, move |leg, _| match leg {
         Leg::FromClient => Relayed::Forward,
         Leg::FromServer => {
@@ -1059,18 +993,17 @@ async fn one_way_relay(server: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     (relay.addr, dropped)
 }
 
-/// Carries the client's first flight to `server` and nothing after it, while
-/// carrying everything the server sends back.
+/// Carries the client's first flight to `server` and nothing after it, while carrying everything
+/// the server sends back.
 ///
-/// The first flight is two datagrams: the test client's ClientHello carries an
-/// X25519MLKEM768 share, which does not fit one Initial packet, and the server
-/// accepts no client whose ClientHello is smaller (D137).
+/// The first flight is two datagrams: the test client's ClientHello carries an X25519MLKEM768
+/// share, which does not fit one Initial packet, and the server accepts no client whose ClientHello
+/// is smaller (D137).
 ///
-/// The asymmetry is the point. The client's Initial gets through, so the server
-/// builds a connection and takes a slot for it; the client's Finished does not,
-/// so the server's handshake never completes and the slot stays held. The other
-/// direction is left open because the client is the observer here — a peer that
-/// cannot hear the server cannot report what the server did.
+/// The asymmetry is the point. The client's Initial gets through, so the server builds a connection
+/// and takes a slot for it; the client's Finished does not, so the server's handshake never
+/// completes and the slot stays held. The other direction is left open because the client is the
+/// observer here — a peer that cannot hear the server cannot report what the server did.
 async fn deaf_after_the_first_flight(server: SocketAddr) -> SocketAddr {
     let mut forwarded = 0;
     udp_relay(server, move |leg, _| match leg {
@@ -1085,14 +1018,13 @@ async fn deaf_after_the_first_flight(server: SocketAddr) -> SocketAddr {
     .addr
 }
 
-/// Carries packets both ways between one client and `server`, counting the
-/// Retry packets the server sends and the Initial datagrams the client sends
-/// without a token.
+/// Carries packets both ways between one client and `server`, counting the Retry packets the server
+/// sends and the Initial datagrams the client sends without a token.
 ///
-/// A Retry is the one server packet a test can recognise without any keys,
-/// which is what makes this an on-wire observation rather than a reading of the
-/// server's own state — and it has to be observed here, because quinn's client
-/// answers a Retry without telling the application anything at all.
+/// A Retry is the one server packet a test can recognise without any keys, which is what makes this
+/// an on-wire observation rather than a reading of the server's own state — and it has to be
+/// observed here, because quinn's client answers a Retry without telling the application anything
+/// at all.
 async fn retry_counting_relay(
     server: SocketAddr,
 ) -> (SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
@@ -1112,13 +1044,12 @@ async fn retry_counting_relay(
     (relay.addr, retries, unvalidated)
 }
 
-/// The Token Length of the QUIC version 1 Initial packet `datagram` starts
-/// with, or `None` when it starts with anything else.
+/// The Token Length of the QUIC version 1 Initial packet `datagram` starts with, or `None` when it
+/// starts with anything else.
 ///
-/// RFC 9000 §17.2.2 lays an Initial out as the first byte (`0b1100xxxx`: long
-/// header, fixed bit, type 0), the version, the two connection IDs each behind
-/// a length byte, and then "Token Length (i)", a variable-length integer whose
-/// two top bits give its size (§16).
+/// RFC 9000 §17.2.2 lays an Initial out as the first byte (`0b1100xxxx`: long header, fixed bit,
+/// type 0), the version, the two connection IDs each behind a length byte, and then "Token Length
+/// (i)", a variable-length integer whose two top bits give its size (§16).
 fn initial_token_length(datagram: &[u8]) -> Option<u64> {
     if datagram.first()? & 0xf0 != 0xc0 || datagram.get(1..5)? != [0x00, 0x00, 0x00, 0x01] {
         return None;
@@ -1137,11 +1068,10 @@ fn initial_token_length(datagram: &[u8]) -> Option<u64> {
 
 /// Whether `datagram` starts with a QUIC version 1 Retry packet.
 ///
-/// RFC 9000 §17.2.5 gives a Retry a long header — "Header Form (1) = 1, Fixed
-/// Bit (1) = 1, Long Packet Type (2) = 3" — with four Unused bits below them, so
-/// the first byte is `0b1111xxxx`; the version follows, and the type bits only
-/// mean what §17.2's Table 5 says they mean in version 1. RFC 9000 §12.2 puts a
-/// Retry last in its datagram, and this server sends it alone, so the first
+/// RFC 9000 §17.2.5 gives a Retry a long header — "Header Form (1) = 1, Fixed Bit (1) = 1, Long
+/// Packet Type (2) = 3" — with four Unused bits below them, so the first byte is `0b1111xxxx`; the
+/// version follows, and the type bits only mean what §17.2's Table 5 says they mean in version 1.
+/// RFC 9000 §12.2 puts a Retry last in its datagram, and this server sends it alone, so the first
 /// packet is the only one worth looking at.
 fn is_retry(datagram: &[u8]) -> bool {
     matches!(datagram.first(), Some(first) if first & 0xf0 == 0xf0)

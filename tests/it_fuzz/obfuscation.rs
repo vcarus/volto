@@ -4,11 +4,10 @@
 // The fuzz target `obfuscation`
 // ---------------------------------------------------------------------------
 //
-// The body of `fuzz/fuzz_targets/obfuscation.rs` is a file of its own, which
-// this binary compiles as a module, so the target's reader and oracles run
-// here on stable: on the seeds written below, on short inputs, and on inputs
-// drawn from a fixed seed. An oracle that is wrong for an
-// ordinary input fails here rather than in the scheduled fuzz run.
+// The body of `fuzz/fuzz_targets/obfuscation.rs` is a file of its own, which this binary compiles
+// as a module, so the target's reader and oracles run here on stable: on the seeds written below,
+// on short inputs, and on inputs drawn from a fixed seed. An oracle that is wrong for an ordinary
+// input fails here rather than in the scheduled fuzz run.
 
 #[path = "../../fuzz/fuzz_targets/obfuscation/body.rs"]
 mod obfuscation_target;
@@ -16,10 +15,9 @@ mod obfuscation_target;
 use obfuscation_target::Outcomes;
 use volto::quic::Unmasking;
 
-/// The record kinds of an `obfuscation` input, in the low two bits of a
-/// record's header byte. Written out here rather than taken from the body,
-/// so that the seeds are written by a second implementation of the format and
-/// read by the one the target uses.
+/// The record kinds of an `obfuscation` input, in the low two bits of a record's header byte.
+/// Written out here rather than taken from the body, so that the seeds are written by a second
+/// implementation of the format and read by the one the target uses.
 const OBFUSCATION_RAW: u8 = 0;
 const OBFUSCATION_BUILT: u8 = 1;
 const OBFUSCATION_BURST: u8 = 2;
@@ -45,10 +43,9 @@ const ODD_SECOND: u8 = 0x80;
 enum Masked {
     /// A datagram as it arrived.
     Raw(Vec<u8>),
-    /// A datagram the target builds, masks and damages: `selector` picks the
-    /// first packet, the server's connection ID and the damage, `offset` is
-    /// the time from the clock in steps of 2 seconds, `position` and `xor`
-    /// say where and how the damage lands.
+    /// A datagram the target builds, masks and damages: `selector` picks the first packet, the
+    /// server's connection ID and the damage, `offset` is the time from the clock in steps of 2
+    /// seconds, `position` and `xor` say where and how the damage lands.
     Built {
         selector: u8,
         offset: i8,
@@ -57,8 +54,8 @@ enum Masked {
         xor: u8,
         payload: usize,
     },
-    /// First Initials under one first connection ID, 17 for each byte of
-    /// `body`, whose tails carry that byte.
+    /// First Initials under one first connection ID, 17 for each byte of `body`, whose tails carry
+    /// that byte.
     Burst {
         offset: i8,
         nonce: u8,
@@ -68,9 +65,8 @@ enum Masked {
     Batch { stride: u16, buffer: Vec<u8> },
 }
 
-/// A built record with no damage. The payload is shorter by `nonce` bytes,
-/// so that records with other nonces end in other tails, and records with
-/// the same arguments build the same datagram.
+/// A built record with no damage. The payload is shorter by `nonce` bytes, so that records with
+/// other nonces end in other tails, and records with the same arguments build the same datagram.
 fn built(selector: u8, offset: i8, nonce: u8) -> Masked {
     Masked::Built {
         selector,
@@ -82,9 +78,8 @@ fn built(selector: u8, offset: i8, nonce: u8) -> Masked {
     }
 }
 
-/// Encodes `records` in the target's format with the clock byte `clock`.
-/// Each record comes with how the clock moves before it: `forward` steps of
-/// 8 seconds, or `back` steps of 16.
+/// Encodes `records` in the target's format with the clock byte `clock`. Each record comes with how
+/// the clock moves before it: `forward` steps of 8 seconds, or `back` steps of 16.
 fn obfuscation_input(clock: u8, records: &[(Clock, Masked)]) -> Vec<u8> {
     let mut input = vec![clock];
     for (moves, record) in records {
@@ -159,8 +154,8 @@ const PAST_THE_WINDOW: Clock = Clock::Forward(31);
 /// A clock in 2027.
 const IN_2027: u8 = 0x6b;
 
-/// `length` bytes whose first packet is a version 1 long header with the
-/// first byte `first`, addressed to `id`.
+/// `length` bytes whose first packet is a version 1 long header with the first byte `first`,
+/// addressed to `id`.
 fn long_packet(first: u8, id: &[u8], length: usize) -> Vec<u8> {
     let mut datagram = vec![first, 0, 0, 0, 1, u8::try_from(id.len()).unwrap()];
     datagram.extend_from_slice(id);
@@ -183,8 +178,7 @@ fn masked(datagram: Vec<u8>) -> Vec<u8> {
     datagram
 }
 
-/// The seeds of the `obfuscation` target, each with the outcomes its input
-/// was built for.
+/// The seeds of the `obfuscation` target, each with the outcomes its input was built for.
 fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
     let server = Unmasking::SERVER_IDS;
     let noise = {
@@ -397,8 +391,8 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
             },
         ),
         (
-            // The second burst ends in the same tails as the first, which
-            // have left the set by then.
+            // The second burst ends in the same tails as the first, which have left the set by
+            // then.
             "the-set-of-tails-let-go-past-the-window",
             obfuscation_input(
                 IN_2027,
@@ -428,8 +422,8 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
             },
         ),
         (
-            // The time of a short header's connection ID is its bytes 1 to
-            // 4, in a datagram of 9 bytes when the payload is empty.
+            // The time of a short header's connection ID is its bytes 1 to 4, in a datagram of 9
+            // bytes when the payload is empty.
             "a-short-header-whose-connection-id-changed",
             obfuscation_input(
                 IN_2027,
@@ -471,8 +465,8 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
             },
         ),
         (
-            // After the clock moves back, the first datagram is admitted a
-            // second time, which D142 accepts.
+            // After the clock moves back, the first datagram is admitted a second time, which D142
+            // accepts.
             "a-first-initial-again-after-the-clock-moved-back",
             obfuscation_input(
                 IN_2027,
@@ -531,15 +525,14 @@ fn obfuscation_seeds() -> Vec<(&'static str, Vec<u8>, Outcomes)> {
     ]
 }
 
-/// Writes the seed corpus of `fuzz/fuzz_targets/obfuscation.rs`, and pins
-/// what each seed was built to reach.
+/// Writes the seed corpus of `fuzz/fuzz_targets/obfuscation.rs`, and pins what each seed was built
+/// to reach.
 ///
-/// The target builds valid masked datagrams from its own input, so a run
-/// reaches the layer's paths without seeds; these give a local run a corpus
-/// that covers each path from the start. Each seed is run through the
-/// target's body, oracles included, and its outcomes asserted. `fuzz/corpus/`
-/// is gitignored, so this runs with every `cargo test`, as the seeds of the
-/// `gate` and `hold` targets do.
+/// The target builds valid masked datagrams from its own input, so a run reaches the layer's paths
+/// without seeds; these give a local run a corpus that covers each path from the start. Each seed
+/// is run through the target's body, oracles included, and its outcomes asserted. `fuzz/corpus/` is
+/// gitignored, so this runs with every `cargo test`, as the seeds of the `gate` and `hold` targets
+/// do.
 #[test]
 fn the_obfuscation_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let directory =
@@ -551,9 +544,8 @@ fn the_obfuscation_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_fo
     }
 }
 
-/// A record of an `obfuscation` input with every field drawn by `draw`, and
-/// the clock move before it. A burst is drawn short, as the random bytes
-/// below draw it.
+/// A record of an `obfuscation` input with every field drawn by `draw`, and the clock move before
+/// it. A burst is drawn short, as the random bytes below draw it.
 fn drawn_record(draw: &mut impl FnMut() -> u64) -> (Clock, Masked) {
     let steps = (draw() % 32) as u8;
     let moves = if draw().is_multiple_of(4) {
@@ -594,10 +586,9 @@ fn drawn_record(draw: &mut impl FnMut() -> u64) -> (Clock, Masked) {
     (moves, record)
 }
 
-/// The target's body holds on the empty input, on every input of one byte
-/// and every second byte after three clock bytes, and on inputs drawn from a
-/// fixed seed: random bytes, records with random fields, and the seeds with
-/// bytes changed, which is how a fuzzer starts from them.
+/// The target's body holds on the empty input, on every input of one byte and every second byte
+/// after three clock bytes, and on inputs drawn from a fixed seed: random bytes, records with
+/// random fields, and the seeds with bytes changed, which is how a fuzzer starts from them.
 #[test]
 fn the_obfuscation_fuzz_target_holds_on_short_and_drawn_inputs() {
     assert_eq!(obfuscation_target::run(&[]), Outcomes::default());
@@ -636,8 +627,7 @@ fn the_obfuscation_fuzz_target_holds_on_short_and_drawn_inputs() {
         reached.refused_replay += outcomes.refused_replay;
         reached.evicted += outcomes.evicted;
     }
-    // The drawn records reach every outcome but a full set, which the seed
-    // that fills it reaches.
+    // The drawn records reach every outcome but a full set, which the seed that fills it reaches.
     for (outcome, count) in [
         ("plain", reached.plain),
         ("unidentified", reached.unidentified),
@@ -651,8 +641,8 @@ fn the_obfuscation_fuzz_target_holds_on_short_and_drawn_inputs() {
     ] {
         assert!(count > 0, "no drawn datagram was {outcome}: {reached:?}");
     }
-    // Not the seed that fills the set: each of its runs is four thousand
-    // datagrams, and the seed test runs it once.
+    // Not the seed that fills the set: each of its runs is four thousand datagrams, and the seed
+    // test runs it once.
     let seeds: Vec<Vec<u8>> = obfuscation_seeds()
         .into_iter()
         .filter(|(name, _, _)| !name.contains("filled"))

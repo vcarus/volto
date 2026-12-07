@@ -1,38 +1,36 @@
 //! The volto half of the QPACK/Huffman differential oracle.
 //!
-//! A filter, not a test: it reads one request per line from standard input and
-//! writes one verdict per line to standard output, so that a driver can put the
-//! same bytes through this server's decoder and through an independent one and
-//! compare the two answers. The driver is `difforacle.py` next door, which
-//! judges with `pylsqpack` (the C library ls-qpack); see the README for why
-//! that pairing and how to run it.
+//! A filter, not a test: it reads one request per line from standard input and writes one verdict
+//! per line to standard output, so that a driver can put the same bytes through this server's
+//! decoder and through an independent one and compare the two answers. The driver is
+//! `difforacle.py` next door, which judges with `pylsqpack` (the C library ls-qpack); see the
+//! README for why that pairing and how to run it.
 //!
-//! Keeping the two halves in separate processes is what makes the comparison
-//! worth anything: nothing here is shared with the judge, not the table
-//! transcription, not the integer decoder, not the reading of the RFC.
+//! Keeping the two halves in separate processes is what makes the comparison worth anything:
+//! nothing here is shared with the judge, not the table transcription, not the integer decoder, not
+//! the reading of the RFC.
 //!
 //! # The line protocol
 //!
 //! Requests, one per line, blank lines and `#` comments ignored:
 //!
-//! * `section <hex>` — decode `<hex>` as a QPACK encoded field section
-//!   (RFC 9204 §4.5), prefix included.
-//! * `encode <namehex>=<valuehex>[,<namehex>=<valuehex>]...` — encode those
-//!   fields as a field section. `encode` alone is the empty section.
+//! * `section <hex>` — decode `<hex>` as a QPACK encoded field section (RFC 9204 §4.5), prefix
+//!   included.
+//! * `encode <namehex>=<valuehex>[,<namehex>=<valuehex>]...` — encode those fields as a field
+//!   section. `encode` alone is the empty section.
 //!
 //! Verdicts, one per line:
 //!
-//! * `ok <namehex>=<valuehex> ...` for an accepted field section (an empty
-//!   section is a bare `ok`), `ok <hex>` for `encode`.
-//! * `err <connection|stream> <CODE> <detail>` for a rejected input, where
-//!   `CODE` is the RFC 9114 §8.1 name this server answers with.
-//! * `bad <detail>` for a malformed request line, which is the driver's fault
-//!   rather than a verdict about the input.
+//! * `ok <namehex>=<valuehex> ...` for an accepted field section (an empty section is a bare `ok`),
+//!   `ok <hex>` for `encode`.
+//! * `err <connection|stream> <CODE> <detail>` for a rejected input, where `CODE` is the RFC 9114
+//!   §8.1 name this server answers with.
+//! * `bad <detail>` for a malformed request line, which is the driver's fault rather than a verdict
+//!   about the input.
 //!
-//! A section is decoded with no `SETTINGS_MAX_FIELD_SECTION_SIZE`, not against
-//! this server's advertised limit, because that limit is a local policy rather
-//! than a rule of RFC 9204: leaving it out of the way keeps every disagreement
-//! the driver sees a disagreement about the encoding.
+//! A section is decoded with no `SETTINGS_MAX_FIELD_SECTION_SIZE`, not against this server's
+//! advertised limit, because that limit is a local policy rather than a rule of RFC 9204: leaving
+//! it out of the way keeps every disagreement the driver sees a disagreement about the encoding.
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufWriter, Write as _};

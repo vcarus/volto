@@ -1,20 +1,17 @@
 //! A lossy path under the replay, injected with `tc`/netem.
 //!
-//! Puts a real qdisc on the QUIC four-tuple, so loss and delay are applied by
-//! the kernel.
+//! Puts a real qdisc on the QUIC four-tuple, so loss and delay are applied by the kernel.
 //!
 //! # What it shapes, and what it deliberately does not
 //!
-//! Everything in the replay is on `lo`: the client, the server, and the echo
-//! targets the server dials on the client's behalf. Shaping `lo` wholesale would
-//! therefore put 90 ms and 13% loss on the *server-to-target* hop as well, which
-//! production does not have in anything like that shape -- and would slow the
-//! target side so much that the replay could no longer execute its plan.
+//! Everything in the replay is on `lo`: the client, the server, and the echo targets the server
+//! dials on the client's behalf. Shaping `lo` wholesale would therefore put 90 ms and 13% loss on
+//! the *server-to-target* hop as well, which production does not have in anything like that shape
+//! -- and would slow the target side so much that the replay could no longer execute its plan.
 //!
-//! So the shaping is aimed at the QUIC four-tuple only. A `prio` qdisc with an
-//! all-zero priomap sends every unmatched packet to band 1, which is a plain
-//! pfifo; two `u32` filters pick out UDP carrying the lab server's port and send
-//! it to bands 3 and 4, one netem each:
+//! So the shaping is aimed at the QUIC four-tuple only. A `prio` qdisc with an all-zero priomap
+//! sends every unmatched packet to band 1, which is a plain pfifo; two `u32` filters pick out UDP
+//! carrying the lab server's port and send it to bands 3 and 4, one netem each:
 //!
 //! ```text
 //!                        ┌─ 1:1  pfifo   ← everything else, untouched
@@ -22,42 +19,38 @@
 //!                        └─ 1:4  netem   ← udp sport = server  (server → client)
 //! ```
 //!
-//! Two netems rather than one because the two directions are not the same
-//! measurement. The `loss_permille` a closing line reports is computed from
-//! `lost_packets / sent_packets` -- packets *this server sent* and later judged
-//! lost -- so it is the server-to-client direction alone, and being able to set
-//! that direction on its own is what makes the server's own number a check on
-//! the injection rather than a coincidence.
+//! Two netems rather than one because the two directions are not the same measurement. The
+//! `loss_permille` a closing line reports is computed from `lost_packets / sent_packets` -- packets
+//! *this server sent* and later judged lost -- so it is the server-to-client direction alone, and
+//! being able to set that direction on its own is what makes the server's own number a check on the
+//! injection rather than a coincidence.
 //!
 //! Three further details matter enough to be defaults rather than options:
 //!
-//! * **Segmentation offload is turned off** so the device behaves like a NIC;
-//!   it does not make loss per-datagram, see [`Counters`].
-//! * **`lo` is given a 1500-byte MTU.** At its default 65536 every DPLPMTUD
-//!   probe succeeds by construction and path MTU discovery is not under test at
-//!   all. At 1500 the probes are real, the configured `mtu_upper_bound` of 1464
-//!   is reachable, and `mtu_black_holes` on the closing line becomes a genuine
-//!   answer to the D81 question of whether loss makes the black-hole detector
+//! * **Segmentation offload is turned off** so the device behaves like a NIC; it does not make loss
+//!   per-datagram, see [`Counters`].
+//! * **`lo` is given a 1500-byte MTU.** At its default 65536 every DPLPMTUD probe succeeds by
+//!   construction and path MTU discovery is not under test at all. At 1500 the probes are real, the
+//!   configured `mtu_upper_bound` of 1464 is reachable, and `mtu_black_holes` on the closing line
+//!   becomes a genuine answer to the D81 question of whether loss makes the black-hole detector
 //!   fire on a path that has no black hole.
-//! * **There is a rate.** Loopback has no bottleneck, so without one the
-//!   congestion controller's bandwidth estimate climbs until the netem backlog
-//!   overflows and the overflow drops -- congestion loss -- contaminate the
-//!   erasure model the run is trying to hold. A finite rate keeps the
-//!   bandwidth-delay product finite and the backlog inside `limit`.
+//! * **There is a rate.** Loopback has no bottleneck, so without one the congestion controller's
+//!   bandwidth estimate climbs until the netem backlog overflows and the overflow drops --
+//!   congestion loss -- contaminate the erasure model the run is trying to hold. A finite rate
+//!   keeps the bandwidth-delay product finite and the backlog inside `limit`.
 //!
 //! # Reading the result
 //!
-//! [`Shaper::counters`] reads back what each netem actually did, in the two
-//! different units [`Counters`] documents. Neither is the loss the connections
-//! saw. That number is the server's own: `lost_packets` over `sent_packets` on
-//! every closing line, which is per QUIC packet and directional -- and the
-//! stronger check is the two put together, `sent_packets` minus the datagrams
-//! the downlink netem delivered, since one comes from the server's accounting
-//! and the other from the kernel's with nothing in common between them.
+//! [`Shaper::counters`] reads back what each netem actually did, in the two different units
+//! [`Counters`] documents. Neither is the loss the connections saw. That number is the server's
+//! own: `lost_packets` over `sent_packets` on every closing line, which is per QUIC packet and
+//! directional -- and the stronger check is the two put together, `sent_packets` minus the
+//! datagrams the downlink netem delivered, since one comes from the server's accounting and the
+//! other from the kernel's with nothing in common between them.
 //!
-//! A loss draw count far above the configured share of the traffic means the
-//! backlog overflowed rather than the model firing, and `limit` or `rate` needs
-//! raising: the run would be measuring congestion it did not intend to create.
+//! A loss draw count far above the configured share of the traffic means the backlog overflowed
+//! rather than the model firing, and `limit` or `rate` needs raising: the run would be measuring
+//! congestion it did not intend to create.
 //!
 //! # Requirements
 //!
@@ -67,17 +60,17 @@
 //! docker run --rm --cap-add=NET_ADMIN ... rust:1 ...
 //! ```
 //!
-//! [`Shaper::install`] panics rather than degrading if any of that is missing. A
-//! replay that believes it is lossy and is not would report the loopback result
-//! under a lossy heading, which is worse than not running at all.
+//! [`Shaper::install`] panics rather than degrading if any of that is missing. A replay that
+//! believes it is lossy and is not would report the loopback result under a lossy heading, which is
+//! worse than not running at all.
 //!
-//! Run it only in a network namespace you can throw away, such as the
-//! container above. It changes the namespace's `lo`: its root qdisc, its MTU
-//! and its segmentation offloads. Dropping the [`Shaper`] puts the three back,
-//! but a run killed without unwinding (SIGKILL, an abort) leaves them changed.
+//! Run it only in a network namespace you can throw away, such as the container above. It changes
+//! the namespace's `lo`: its root qdisc, its MTU and its segmentation offloads. Dropping the
+//! [`Shaper`] puts the three back, but a run killed without unwinding (SIGKILL, an abort) leaves
+//! them changed.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the link parameters are ones this module writes out itself.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the link
+// parameters are ones this module writes out itself.
 #![allow(clippy::as_conversions)]
 
 use std::process::Command;
@@ -119,10 +112,9 @@ impl Spec {
 
     /// Parses `VOLTO_REPLAY_NETEM`.
     ///
-    /// The value is a comma-separated list. A bare word is a preset and seeds
-    /// everything; a `key=value` overrides one field, and later tokens win, so
-    /// `spike,rate=50mbit` is the spike preset on a slower link. `off`, or an
-    /// empty value, is no shaping at all and yields `None`.
+    /// The value is a comma-separated list. A bare word is a preset and seeds everything; a
+    /// `key=value` overrides one field, and later tokens win, so `spike,rate=50mbit` is the spike
+    /// preset on a slower link. `off`, or an empty value, is no shaping at all and yields `None`.
     ///
     /// | key | meaning |
     /// |---|---|
@@ -135,8 +127,8 @@ impl Spec {
     /// | `mtu` | what `lo` is set to for the run |
     /// | `limit` | packets one netem may hold |
     ///
-    /// The presets are the two intensities the captured host actually shows,
-    /// plus the far end of the same phenomenon:
+    /// The presets are the two intensities the captured host actually shows, plus the far end of
+    /// the same phenomenon:
     ///
     /// | preset | loss | where the number comes from |
     /// |---|---|---|
@@ -168,8 +160,8 @@ impl Spec {
             name: text.to_owned(),
         };
 
-        // Absent a preset the defaults are the path without its loss, so a bare
-        // `rtt=90` is a clean 90 ms link rather than an error.
+        // Absent a preset the defaults are the path without its loss, so a bare `rtt=90` is a clean
+        // 90 ms link rather than an error.
         let mut spec = preset(0.0);
 
         for token in text.split(',') {
@@ -235,20 +227,18 @@ impl Spec {
 
 /// What one netem did, read back off its own counters.
 ///
-/// The two fields are **not in the same unit**, which is measured rather than
-/// assumed -- a probe that sent 16 000 datagrams as 2 000 `UDP_SEGMENT` batches
-/// through a netem asked for 13% loss reported `Sent 13888 pkt (dropped 264)`,
-/// and 13 888 is exactly the datagram count that arrived while 264 is the number
-/// of *batches* the loss model deleted (264 x 8 = 2 112 = 16 000 - 13 888). So
-/// `delivered` counts datagrams after segmentation and `loss_draws` counts the
-/// sender's batches, and dividing one by the other understates the loss by
-/// whatever the average batch size is.
+/// The two fields are **not in the same unit**, which is measured rather than assumed -- a probe
+/// that sent 16 000 datagrams as 2 000 `UDP_SEGMENT` batches through a netem asked for 13% loss
+/// reported `Sent 13888 pkt (dropped 264)`, and 13 888 is exactly the datagram count that arrived
+/// while 264 is the number of *batches* the loss model deleted (264 x 8 = 2 112 = 16 000 - 13 888).
+/// So `delivered` counts datagrams after segmentation and `loss_draws` counts the sender's batches,
+/// and dividing one by the other understates the loss by whatever the average batch size is.
 ///
-/// That is also why turning segmentation offload off does not make the loss
-/// per-datagram: segmentation happens in `validate_xmit_skb`, downstream of the
-/// qdisc, so netem draws on the batch however the device is configured. The
-/// residual burstiness is the batch size, which a congestion controller under
-/// loss keeps small -- around 1.5 datagrams in the runs this was built for.
+/// That is also why turning segmentation offload off does not make the loss per-datagram:
+/// segmentation happens in `validate_xmit_skb`, downstream of the qdisc, so netem draws on the
+/// batch however the device is configured. The residual burstiness is the batch size, which a
+/// congestion controller under loss keeps small -- around 1.5 datagrams in the runs this was built
+/// for.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counters {
     /// Datagrams that came out the far side, counted after segmentation.
@@ -262,13 +252,13 @@ pub struct Shaper {
     spec: Spec,
     /// `lo`'s MTU before the run, to be put back.
     previous_mtu: Option<u32>,
-    /// Each offload turned off, by its `ethtool -K` name, with whether it was
-    /// on before, to be put back.
+    /// Each offload turned off, by its `ethtool -K` name, with whether it was on before, to be put
+    /// back.
     previous_offloads: Vec<(&'static str, bool)>,
 }
 
-/// The offloads the shaper turns off: each one's `ethtool -K` name, and the
-/// name `ethtool -k` prints it under.
+/// The offloads the shaper turns off: each one's `ethtool -K` name, and the name `ethtool -k`
+/// prints it under.
 const OFFLOADS: [(&str, &str); 3] = [
     ("gso", "generic-segmentation-offload"),
     ("tso", "tcp-segmentation-offload"),
@@ -278,14 +268,13 @@ const OFFLOADS: [(&str, &str); 3] = [
 impl Shaper {
     /// Installs `spec` around the lab server's UDP `port`.
     ///
-    /// Panics on anything missing or refused. See the module documentation for
-    /// why this is not allowed to degrade to a no-op.
+    /// Panics on anything missing or refused. See the module documentation for why this is not
+    /// allowed to degrade to a no-op.
     pub fn install(spec: Spec, port: u16) -> Self {
         require_tc();
 
-        // Any tree left behind by a run that died without unwinding would
-        // silently take precedence over this one; `del` on an empty device is an
-        // error, so its failure is not one.
+        // Any tree left behind by a run that died without unwinding would silently take precedence
+        // over this one; `del` on an empty device is an error, so its failure is not one.
         let _ = run(&["qdisc", "del", "dev", DEVICE, "root"]);
 
         let mut shaper = Self {
@@ -294,11 +283,10 @@ impl Shaper {
             previous_offloads: Vec::new(),
         };
 
-        // The device behaves like a NIC rather than a loopback shortcut; netem
-        // still draws its loss on the sender's batch (see [`Counters`]). Best
-        // effort: a kernel without one of these features refuses the flag, and
-        // the run is still worth having -- but it is worth knowing about, so it
-        // is said out loud rather than swallowed.
+        // The device behaves like a NIC rather than a loopback shortcut; netem still draws its loss
+        // on the sender's batch (see [`Counters`]). Best effort: a kernel without one of these
+        // features refuses the flag, and the run is still worth having -- but it is worth knowing
+        // about, so it is said out loud rather than swallowed.
         let before = Command::new("ethtool")
             .args(["-k", DEVICE])
             .output()
@@ -323,20 +311,19 @@ impl Shaper {
         shaper.previous_mtu = read_mtu();
         set_mtu(shaper.spec.mtu);
 
-        // Band 1 is a plain pfifo and the priomap sends everything there, so
-        // nothing reaches a netem except by way of a filter below.
+        // Band 1 is a plain pfifo and the priomap sends everything there, so nothing reaches a
+        // netem except by way of a filter below.
         run_or_panic(&[
             "qdisc", "add", "dev", DEVICE, "root", "handle", "1:", "prio", "bands", "4", "priomap",
             "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0",
         ]);
 
-        // Installing any root qdisc on `lo` replaces `noqueue`, so the traffic
-        // this module is *not* shaping -- the server's TCP to the echo targets --
-        // acquires a queue it did not have, and the default one is `lo`'s
-        // 1000-packet transmit queue. A loopback sender outruns that in a burst,
-        // and the resulting drops would be an artefact of the shaping showing up
-        // on the hop the shaping deliberately leaves alone. A generous pfifo on
-        // band 1 keeps that hop behaving as it did with no qdisc at all.
+        // Installing any root qdisc on `lo` replaces `noqueue`, so the traffic this module is *not*
+        // shaping -- the server's TCP to the echo targets -- acquires a queue it did not have, and
+        // the default one is `lo`'s 1000-packet transmit queue. A loopback sender outruns that in a
+        // burst, and the resulting drops would be an artefact of the shaping showing up on the hop
+        // the shaping deliberately leaves alone. A generous pfifo on band 1 keeps that hop behaving
+        // as it did with no qdisc at all.
         run_or_panic(&[
             "qdisc", "add", "dev", DEVICE, "parent", "1:1", "handle", "10:", "pfifo", "limit",
             "100000",
@@ -345,9 +332,9 @@ impl Shaper {
         add_netem(&shaper.spec.up, "1:3", "30:", shaper.spec.limit);
         add_netem(&shaper.spec.down, "1:4", "40:", shaper.spec.limit);
 
-        // `dport` is the client talking to the server, `sport` the server
-        // answering. Nothing else on the device carries this port, so the pair
-        // is exactly the QUIC connection and nothing besides.
+        // `dport` is the client talking to the server, `sport` the server answering. Nothing else
+        // on the device carries this port, so the pair is exactly the QUIC connection and nothing
+        // besides.
         add_filter("dport", port, "1:3");
         add_filter("sport", port, "1:4");
 
@@ -445,8 +432,8 @@ fn add_netem(direction: &Direction, parent: &str, handle: &str, limit: u32) {
         args.push("normal".to_owned());
     }
 
-    // `loss 0%` is accepted but says nothing; leaving it out keeps the qdisc
-    // dump readable, which is what a run's own report quotes.
+    // `loss 0%` is accepted but says nothing; leaving it out keeps the qdisc dump readable, which
+    // is what a run's own report quotes.
     if direction.loss_percent > 0.0 {
         args.push("loss".to_owned());
         args.push(format!("{}%", direction.loss_percent));
@@ -493,9 +480,9 @@ fn set_mtu(mtu: u32) {
     );
 }
 
-/// Reads the state of each of [`OFFLOADS`] out of an `ethtool -k` listing, by
-/// its `ethtool -K` name. One the listing does not name is left out, and so
-/// is not touched when the shaper is dropped.
+/// Reads the state of each of [`OFFLOADS`] out of an `ethtool -k` listing, by its `ethtool -K`
+/// name. One the listing does not name is left out, and so is not touched when the shaper is
+/// dropped.
 fn parse_offloads(listing: &str) -> Vec<(&'static str, bool)> {
     OFFLOADS
         .iter()

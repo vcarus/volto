@@ -1,8 +1,7 @@
 //! The client side on real loopback connections.
 //!
-//! Most servers here run quinn's rustls provider, so the two ends of a
-//! handshake run different TLS code (D139). The ECH rows run this crate's own
-//! server, because rustls has no server-side ECH.
+//! Most servers here run quinn's rustls provider, so the two ends of a handshake run different TLS
+//! code (D139). The ECH rows run this crate's own server, because rustls has no server-side ECH.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,8 +18,8 @@ use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
 
-/// The ceiling on any one exchange in these tests. Loopback handshakes take
-/// milliseconds; this only fails a test that hangs.
+/// The ceiling on any one exchange in these tests. Loopback handshakes take milliseconds; this only
+/// fails a test that hangs.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A certificate for `localhost` and its key, as DER.
@@ -44,8 +43,7 @@ fn fingerprint(der: &[u8]) -> [u8; 32] {
     digest.as_ref().try_into().expect("32 bytes")
 }
 
-/// A quinn server on rustls for `id`, offering ALPN `h3` and the key exchange
-/// groups `groups`.
+/// A quinn server on rustls for `id`, offering ALPN `h3` and the key exchange groups `groups`.
 fn rustls_server(
     id: &Identity,
     groups: Vec<&'static dyn SupportedKxGroup>,
@@ -72,8 +70,7 @@ fn default_rustls_server(id: &Identity) -> quicapi::ServerConfig {
     rustls_server(id, provider::default_provider().kx_groups)
 }
 
-/// This crate's server for `id`, with the ECH keys `ech` and the second ECH
-/// line on or off.
+/// This crate's server for `id`, with the ECH keys `ech` and the second ECH line on or off.
 fn our_server(
     id: &Identity,
     ech: Option<&Arc<EchKey>>,
@@ -93,8 +90,7 @@ fn ech_key(config_id: u8) -> Arc<EchKey> {
     Arc::new(EchKey::generate("public.example", config_id, 32).expect("an ECH key"))
 }
 
-/// A client configuration pinned to `id`'s certificate, with `ech` as its
-/// ECHConfigList.
+/// A client configuration pinned to `id`'s certificate, with `ech` as its ECHConfigList.
 fn client(id: &Identity, ech: Option<Vec<u8>>) -> quicapi::ClientConfig {
     client_config(ClientSettings {
         ech_config_list: ech,
@@ -111,9 +107,8 @@ struct Ends {
     _endpoints: (quicapi::Endpoint, quicapi::Endpoint),
 }
 
-/// Runs one handshake from `client` to a fresh endpoint on `server`. With
-/// `retry`, the server answers a first Initial whose address it has not
-/// validated with a Retry.
+/// Runs one handshake from `client` to a fresh endpoint on `server`. With `retry`, the server
+/// answers a first Initial whose address it has not validated with a Retry.
 async fn handshake(
     server: quicapi::ServerConfig,
     client: quicapi::ClientConfig,
@@ -144,8 +139,8 @@ async fn handshake(
     )
     .await
     .expect("the client's handshake ended in time");
-    // A server whose handshake failed has nothing more to accept, so the
-    // accept loop is not awaited past the ceiling.
+    // A server whose handshake failed has nothing more to accept, so the accept loop is not awaited
+    // past the ceiling.
     let server_side = tokio::time::timeout(Duration::from_secs(2), accepting)
         .await
         .ok()
@@ -175,8 +170,8 @@ fn refusal(ends: &Ends) -> String {
     }
 }
 
-/// Opens a stream from the client and sends `ask`; the server reads it and
-/// answers `answer`. Each end checks what it got.
+/// Opens a stream from the client and sends `ask`; the server reads it and answers `answer`. Each
+/// end checks what it got.
 async fn round_trip(
     client: &quicapi::Connection,
     server: &quicapi::Connection,
@@ -207,8 +202,8 @@ async fn round_trip(
     assert_eq!(got, answer);
 }
 
-/// The client completes against a rustls server: `h3` is negotiated, the
-/// handshake data says so, and a stream carries bytes both ways.
+/// The client completes against a rustls server: `h3` is negotiated, the handshake data says so,
+/// and a stream carries bytes both ways.
 #[tokio::test]
 async fn the_client_completes_a_handshake_with_a_rustls_server() {
     let id = identity();
@@ -224,8 +219,8 @@ async fn the_client_completes_a_handshake_with_a_rustls_server() {
     round_trip(connection, server, b"ping", b"pong").await;
 }
 
-/// A certificate whose fingerprint is not the pinned one fails the handshake
-/// with `bad_certificate(42)`, and the failure says it was not the pinned one.
+/// A certificate whose fingerprint is not the pinned one fails the handshake with
+/// `bad_certificate(42)`, and the failure says it was not the pinned one.
 #[tokio::test]
 async fn a_certificate_that_is_not_the_pinned_one_is_refused() {
     let id = identity();
@@ -261,10 +256,9 @@ async fn ech_is_accepted_on_both_ends_against_our_server() {
     round_trip(connection, server, b"inner", b"accepted").await;
 }
 
-/// With the list of another key, the handshake fails. Our server with its
-/// second ECH line on refuses before it answers; with the line off it answers
-/// on the outer ClientHello with retry configurations, and the client fails
-/// and says they were offered.
+/// With the list of another key, the handshake fails. Our server with its second ECH line on
+/// refuses before it answers; with the line off it answers on the outer ClientHello with retry
+/// configurations, and the client fails and says they were offered.
 #[tokio::test]
 async fn ech_under_another_key_fails() {
     let id = identity();
@@ -292,9 +286,8 @@ async fn ech_under_another_key_fails() {
     assert!(text.contains("error 121"), "ech_required: {text}");
 }
 
-/// rustls has no server-side ECH, so it ignores the extension. The client
-/// fails rather than going on without ECH, and says no retry configurations
-/// were offered.
+/// rustls has no server-side ECH, so it ignores the extension. The client fails rather than going
+/// on without ECH, and says no retry configurations were offered.
 #[tokio::test]
 async fn a_client_with_ech_fails_against_a_server_without_ech() {
     let id = identity();
@@ -310,8 +303,8 @@ async fn a_client_with_ech_fails_against_a_server_without_ech() {
     assert!(text.contains("no retry configurations"), "{text}");
 }
 
-/// A server that answers the first Initial with a Retry: the client checks
-/// the Retry's tag and completes.
+/// A server that answers the first Initial with a Retry: the client checks the Retry's tag and
+/// completes.
 #[tokio::test]
 async fn the_client_completes_after_a_retry() {
     let id = identity();
@@ -321,9 +314,9 @@ async fn the_client_completes_after_a_retry() {
     round_trip(connection, server, b"after", b"retry").await;
 }
 
-/// RFC 9001 Appendix A.4, the Retry packet, whose last 16 bytes are the tag,
-/// sent in answer to an Initial to `8394c8f03e515708`. It is accepted as it
-/// is and refused with any one of its bits changed.
+/// RFC 9001 Appendix A.4, the Retry packet, whose last 16 bytes are the tag, sent in answer to an
+/// Initial to `8394c8f03e515708`. It is accepted as it is and refused with any one of its bits
+/// changed.
 #[test]
 fn is_valid_retry_accepts_appendix_a4_and_refuses_any_bit_changed() {
     let id = identity();
@@ -332,8 +325,8 @@ fn is_valid_retry_accepts_appendix_a4_and_refuses_any_bit_changed() {
         .expect("a client session");
     let odcid = quicapi::ConnectionId::new(&hex("8394c8f03e515708"));
     let retry = hex("ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba");
-    // The header up to the Source Connection ID: first byte, version, the two
-    // connection IDs with their lengths. The token and the tag follow it.
+    // The header up to the Source Connection ID: first byte, version, the two connection IDs with
+    // their lengths. The token and the tag follow it.
     let header_len = 1 + 4 + 1 + 1 + 8;
     let (header, payload) = retry.split_at(header_len);
     assert!(session.is_valid_retry(&odcid, header, payload));
@@ -351,8 +344,8 @@ fn is_valid_retry_accepts_appendix_a4_and_refuses_any_bit_changed() {
     assert!(!session.is_valid_retry(&odcid, header, &payload[..15]));
 }
 
-/// A server that offers only X25519, a classical group, cannot complete with
-/// this client, which offers post-quantum groups only.
+/// A server that offers only X25519, a classical group, cannot complete with this client, which
+/// offers post-quantum groups only.
 #[tokio::test]
 async fn a_server_with_only_a_classical_group_cannot_complete() {
     let id = identity();
@@ -366,9 +359,9 @@ async fn a_server_with_only_a_classical_group_cannot_complete() {
     assert!(ends.server.is_none(), "{text}");
 }
 
-/// A key update after the handshake: both ends move to the next 1-RTT keys
-/// and a stream still carries bytes both ways, three generations in a row,
-/// started by the client and then by the server.
+/// A key update after the handshake: both ends move to the next 1-RTT keys and a stream still
+/// carries bytes both ways, three generations in a row, started by the client and then by the
+/// server.
 #[tokio::test]
 async fn a_key_update_carries_data_both_ways() {
     let id = identity();
@@ -389,9 +382,8 @@ async fn a_key_update_carries_data_both_ways() {
     );
 }
 
-/// A configuration that cannot work is refused when it is built: an
-/// ECHConfigList libssl cannot read, and one with no ECHConfig this client
-/// can use.
+/// A configuration that cannot work is refused when it is built: an ECHConfigList libssl cannot
+/// read, and one with no ECHConfig this client can use.
 #[test]
 fn a_configuration_that_cannot_work_is_refused_when_built() {
     let pin = [0u8; 32];
@@ -405,8 +397,8 @@ fn a_configuration_that_cannot_work_is_refused_when_built() {
     });
     assert!(text.contains("SSL_set1_ech_config_list"), "{text}");
 
-    // One ECHConfig of a version this client does not speak: libssl reads the
-    // list and skips the config, so it would send no ECH.
+    // One ECHConfig of a version this client does not speak: libssl reads the list and skips the
+    // config, so it would send no ECH.
     let mut list = ech_key(1).config_list();
     // The version follows the list's two length bytes.
     list[2..4].copy_from_slice(&0xfe0cu16.to_be_bytes());
@@ -417,8 +409,8 @@ fn a_configuration_that_cannot_work_is_refused_when_built() {
     assert!(text.contains("would not offer ECH"), "{text}");
 }
 
-/// An IP address is not sent as SNI; a name that is not a DNS name is refused
-/// before any packet is sent.
+/// An IP address is not sent as SNI; a name that is not a DNS name is refused before any packet is
+/// sent.
 #[test]
 fn the_server_name_becomes_sni_only_when_it_is_a_dns_name() {
     assert_eq!(super::sni("127.0.0.1").ok(), Some(None));

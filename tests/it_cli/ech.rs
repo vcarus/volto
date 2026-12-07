@@ -1,11 +1,10 @@
-//! `ech-keygen` and `ech-config`, and the checks `--check-config` makes of
-//! the ECH key files and the certificate.
+//! `ech-keygen` and `ech-config`, and the checks `--check-config` makes of the ECH key files and
+//! the certificate.
 
 use super::*;
 
-/// The text of a key file `ech-keygen` wrote, generated once per run for the
-/// tests that need a good key and no particular one. Each writes it into a
-/// directory of its own.
+/// The text of a key file `ech-keygen` wrote, generated once per run for the tests that need a good
+/// key and no particular one. Each writes it into a directory of its own.
 fn ech_key_text() -> &'static str {
     static KEY: OnceLock<String> = OnceLock::new();
     KEY.get_or_init(|| {
@@ -17,8 +16,7 @@ fn ech_key_text() -> &'static str {
     })
 }
 
-/// Adds `server.ech_key = key` to the configuration file at `config`, which
-/// [`write_config`] wrote.
+/// Adds `server.ech_key = key` to the configuration file at `config`, which [`write_config`] wrote.
 fn add_ech_key(config: &Path, key: &Path) {
     let text = fs::read_to_string(config).expect("the config");
     let text = text.replacen(
@@ -34,8 +32,8 @@ fn add_ech_key(config: &Path, key: &Path) {
     fs::write(config, text).expect("rewrite the config");
 }
 
-/// Standard padded base64 (RFC 4648 §4), decoded by hand rather than by
-/// volto's decoder, so the two cannot agree by sharing a defect.
+/// Standard padded base64 (RFC 4648 §4), decoded by hand rather than by volto's decoder, so the two
+/// cannot agree by sharing a defect.
 fn base64_decode(text: &str) -> Vec<u8> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut bytes = Vec::new();
@@ -56,13 +54,12 @@ fn base64_decode(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Asserts that `list` is an ECHConfigList holding one ECHConfig of version
-/// 0xfe0d with `config_id` and `public_name`, read field by field from the
-/// structures of RFC 9849 §4: `ECHConfig ECHConfigList<4..2^16-1>`, then
-/// `uint16 version; uint16 length;` and the contents, whose `HpkeKeyConfig`
-/// is `uint8 config_id; HpkeKemId kem_id; HpkePublicKey public_key;
-/// HpkeSymmetricCipherSuite cipher_suites<4..2^16-4>;`, followed by
-/// `uint8 maximum_name_length; opaque public_name<1..255>;`. Returns the
+/// Asserts that `list` is an ECHConfigList holding one ECHConfig of version 0xfe0d with `config_id`
+/// and `public_name`, read field by field from the structures of RFC 9849 §4:
+/// `ECHConfig ECHConfigList<4..2^16-1>`, then `uint16 version; uint16 length;` and the contents,
+/// whose `HpkeKeyConfig` is
+/// `uint8 config_id; HpkeKemId kem_id; HpkePublicKey public_key; HpkeSymmetricCipherSuite cipher_suites<4..2^16-4>;`,
+/// followed by `uint8 maximum_name_length; opaque public_name<1..255>;`. Returns the
 /// `maximum_name_length`.
 #[track_caller]
 fn assert_echconfig_list(list: &[u8], config_id: u8, public_name: &str) -> u8 {
@@ -83,8 +80,8 @@ fn assert_echconfig_list(list: &[u8], config_id: u8, public_name: &str) -> u8 {
     list[name - 1]
 }
 
-/// `ech-keygen` writes a key file and prints its ECHConfigList, `ech-config`
-/// prints the same list from the file, and an existing file is not replaced.
+/// `ech-keygen` writes a key file and prints its ECHConfigList, `ech-config` prints the same list
+/// from the file, and an existing file is not replaced.
 #[test]
 fn the_ech_subcommands_write_a_key_and_print_its_list_again() {
     let dir = config_dir("ech-keygen");
@@ -155,8 +152,8 @@ fn the_ech_subcommands_write_a_key_and_print_its_list_again() {
     );
 }
 
-/// Adds `server.ech_previous_key = key` to a configuration file that
-/// [`add_ech_key`] already gave an `ech_key`.
+/// Adds `server.ech_previous_key = key` to a configuration file that [`add_ech_key`] already gave
+/// an `ech_key`.
 fn add_ech_previous_key(config: &Path, key: &Path) {
     let text = fs::read_to_string(config).expect("the config");
     let with = text.replacen(
@@ -171,15 +168,13 @@ fn add_ech_previous_key(config: &Path, key: &Path) {
     fs::write(config, with).expect("rewrite the config");
 }
 
-/// `ech-keygen --replaces` gives the new key a config_id other than the
-/// replaced key's and, without `--public-name` and `--max-name-length`, that
-/// key's public name and `maximum_name_length`. An
-/// explicit `--config-id` equal to the replaced key's is refused and writes
-/// nothing.
+/// `ech-keygen --replaces` gives the new key a config_id other than the replaced key's and, without
+/// `--public-name` and `--max-name-length`, that key's public name and `maximum_name_length`. An
+/// explicit `--config-id` equal to the replaced key's is refused and writes nothing.
 ///
-/// A random config_id equals the replaced key's once in 256 runs without the
-/// rule, so the inherited case below cannot be relied on to fail when the rule
-/// is removed. The explicit `--config-id` case fails every time.
+/// A random config_id equals the replaced key's once in 256 runs without the rule, so the inherited
+/// case below cannot be relied on to fail when the rule is removed. The explicit `--config-id` case
+/// fails every time.
 #[test]
 fn a_replacing_ech_key_takes_another_config_id_and_the_same_public_name() {
     let dir = config_dir("ech-replaces");
@@ -287,10 +282,10 @@ fn a_replacing_ech_key_takes_another_config_id_and_the_same_public_name() {
     );
 }
 
-/// `--check-config` reads `server.ech_previous_key` and holds it to the rules
-/// startup holds it to: a second key with another config_id passes, one with
-/// the current key's config_id is refused by both keys' names, a file that is
-/// not there is refused by its path, and so is the key without `ech_key`.
+/// `--check-config` reads `server.ech_previous_key` and holds it to the rules startup holds it to:
+/// a second key with another config_id passes, one with the current key's config_id is refused by
+/// both keys' names, a file that is not there is refused by its path, and so is the key without
+/// `ech_key`.
 #[test]
 fn the_check_holds_the_previous_ech_key_to_the_rules_of_startup() {
     let dir = config_dir("ech-previous-check");
@@ -369,8 +364,8 @@ fn the_check_holds_the_previous_ech_key_to_the_rules_of_startup() {
     );
 }
 
-/// `--check-config` reads the ECH key file whole, and refuses one the server
-/// would refuse at startup, by the key's name.
+/// `--check-config` reads the ECH key file whole, and refuses one the server would refuse at
+/// startup, by the key's name.
 #[test]
 fn the_check_refuses_a_bad_ech_key_file_by_the_name_of_its_key() {
     let dir = config_dir("ech-check");
@@ -411,9 +406,9 @@ fn the_check_refuses_a_bad_ech_key_file_by_the_name_of_its_key() {
     assert!(stderr.contains("do not form a usable ECH key"), "{stderr}");
 }
 
-/// An X.509 version 1 certificate for `localhost` and its key, the same pair
-/// as `V1_CERT` and `V1_KEY` in `src/tls/awslc/tests.rs`, where the comment
-/// says how it was made. webpki refuses a version 1 certificate.
+/// An X.509 version 1 certificate for `localhost` and its key, the same pair as `V1_CERT` and
+/// `V1_KEY` in `src/tls/awslc/tests.rs`, where the comment says how it was made. webpki refuses a
+/// version 1 certificate.
 const V1_CERT: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBGjCBwAIJALKFNYcyBwe7MAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCWxvY2Fs
@@ -432,9 +427,9 @@ l4C//p2WUXZZI6DSPHdrnjW3fT0qvLxAMccbKOs8PmtgAwjPb0pVq9Fo
 -----END PRIVATE KEY-----
 ";
 
-/// `--check-config` refuses a leaf certificate webpki cannot parse, in the
-/// words the server refuses it with at startup, because the server's TLS
-/// would bind it and the `expected_sni` coverage warning cannot read it.
+/// `--check-config` refuses a leaf certificate webpki cannot parse, in the words the server refuses
+/// it with at startup, because the server's TLS would bind it and the `expected_sni` coverage
+/// warning cannot read it.
 #[test]
 fn the_check_refuses_a_leaf_webpki_cannot_parse() {
     let dir = config_dir("v1-leaf");
@@ -450,9 +445,8 @@ fn the_check_refuses_a_leaf_webpki_cannot_parse() {
     );
 }
 
-/// `--check-config` refuses `security.require_ech` without `server.ech_key`,
-/// naming both keys, because no client could reach such a server; with a key
-/// it accepts it.
+/// `--check-config` refuses `security.require_ech` without `server.ech_key`, naming both keys,
+/// because no client could reach such a server; with a key it accepts it.
 #[test]
 fn the_check_refuses_require_ech_without_an_ech_key() {
     let dir = config_dir("require-ech-check");

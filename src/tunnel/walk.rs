@@ -1,6 +1,5 @@
-//! The walk over a target's addresses: which address is dialled when, and which
-//! attempt wins (D128), with the addresses that recently did not answer tried
-//! after the others (D134).
+//! The walk over a target's addresses: which address is dialled when, and which attempt wins
+//! (D128), with the addresses that recently did not answer tried after the others (D134).
 
 use std::time::Duration;
 
@@ -8,43 +7,38 @@ use tracing::debug;
 
 use super::{Unreachable, timed};
 
-/// How long the walk waits after it starts an attempt before it starts the
-/// next address beside it (D128).
+/// How long the walk waits after it starts an attempt before it starts the next address beside it
+/// (D128).
 ///
-/// RFC 8305 §5: "A simple implementation can have a fixed delay for how long
-/// to wait before starting the next connection attempt. This delay is referred
-/// to as the "Connection Attempt Delay". One recommended value for a default
-/// delay is 250 milliseconds." The same section bounds the delay from below:
-/// "a subsequent connection MUST NOT be started within 10 milliseconds of the
-/// previous attempt. The recommended minimum value is 100 milliseconds". This
-/// is the recommended default, and it is fixed: the walk keeps no round-trip
-/// history to compute one from.
+/// RFC 8305 §5: "A simple implementation can have a fixed delay for how long to wait before
+/// starting the next connection attempt. This delay is referred to as the "Connection Attempt
+/// Delay". One recommended value for a default delay is 250 milliseconds." The same section bounds
+/// the delay from below: "a subsequent connection MUST NOT be started within 10 milliseconds of the
+/// previous attempt. The recommended minimum value is 100 milliseconds". This is the recommended
+/// default, and it is fixed: the walk keeps no round-trip history to compute one from.
 pub const CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
-/// How long the walk waits after it starts an attempt on an address that
-/// recently did not answer before it starts the next address beside it (D134).
+/// How long the walk waits after it starts an attempt on an address that recently did not answer
+/// before it starts the next address beside it (D134).
 ///
-/// An attempt that is expected not to answer is no reason to hold the next
-/// address back for the whole [`CONNECT_ATTEMPT_DELAY`]. RFC 8305 §5 allows
-/// history to shape the delay: "If the client has historical RTT data gathered
-/// from other connections to the same host or prefix, it can use this
-/// information to influence its delay." What is remembered here is that an
-/// address did not answer, not a round-trip time, so the use of it is our own
-/// rule. The value is the section's own floor for any such delay: "The
-/// recommended minimum value is 100 milliseconds, which is referred to as the
-/// "Minimum Connection Attempt Delay"."
+/// An attempt that is expected not to answer is no reason to hold the next address back for the
+/// whole [`CONNECT_ATTEMPT_DELAY`]. RFC 8305 §5 allows history to shape the delay: "If the client
+/// has historical RTT data gathered from other connections to the same host or prefix, it can use
+/// this information to influence its delay." What is remembered here is that an address did not
+/// answer, not a round-trip time, so the use of it is our own rule. The value is the section's own
+/// floor for any such delay: "The recommended minimum value is 100 milliseconds, which is referred
+/// to as the "Minimum Connection Attempt Delay"."
 pub const REMEMBERED_ATTEMPT_DELAY: Duration = Duration::from_millis(100);
 
 /// The most connect attempts one tunnel has in flight at once (D128).
 ///
-/// Our own rule, not a protocol number. The walk this replaced gave each
-/// attempt at least three seconds of the budget, so at the `connect_timeout`
-/// of ten seconds that was then the default it reached at most four addresses.
-/// Four in flight at once reach no fewer.
+/// Our own rule, not a protocol number. The walk this replaced gave each attempt at least three
+/// seconds of the budget, so at the `connect_timeout` of ten seconds that was then the default it
+/// reached at most four addresses. Four in flight at once reach no fewer.
 pub const MAX_ATTEMPTS_IN_FLIGHT: usize = 4;
 
-/// [`first_reachable_then`] with no other family behind `addresses`, and a
-/// spare slot for every attempt beside another.
+/// [`first_reachable_then`] with no other family behind `addresses`, and a spare slot for every
+/// attempt beside another.
 #[cfg(test)]
 pub(crate) async fn first_reachable<T, D, F>(
     addresses: &[std::net::SocketAddr],
@@ -69,14 +63,13 @@ where
     .result
 }
 
-/// The other family's addresses, for a walk to add to its list when they
-/// arrive ([`first_reachable_then`] says when it waits for them).
+/// The other family's addresses, for a walk to add to its list when they arrive
+/// ([`first_reachable_then`] says when it waits for them).
 pub(crate) struct Later<L> {
-    /// Whether the lookup behind `addresses` is already running, so that
-    /// waiting for it beside an attempt starts nothing.
+    /// Whether the lookup behind `addresses` is already running, so that waiting for it beside an
+    /// attempt starts nothing.
     pub(crate) started: bool,
-    /// The addresses that passed the destination policy. Empty when the
-    /// lookup failed.
+    /// The addresses that passed the destination policy. Empty when the lookup failed.
     pub(crate) addresses: L,
 }
 
@@ -84,25 +77,22 @@ pub(crate) struct Later<L> {
 pub(crate) struct Walk<T> {
     /// The first address that answered, or the last failure.
     pub(crate) result: Result<T, Unreachable>,
-    /// How long the walk waited for the other family's addresses with no
-    /// attempt in flight. This is lookup time, which a tunnel reports as
-    /// `resolve_ms` rather than as `connect_ms`.
+    /// How long the walk waited for the other family's addresses with no attempt in flight. This is
+    /// lookup time, which a tunnel reports as `resolve_ms` rather than as `connect_ms`.
     pub(crate) waited: Duration,
     /// Every address the walk knew of by the end, in the order it tries them.
     pub(crate) addresses: Vec<std::net::SocketAddr>,
-    /// How many addresses the walk started an attempt on. The TCP tunnel
-    /// prints it as `attempts` on its established line.
+    /// How many addresses the walk started an attempt on. The TCP tunnel prints it as `attempts` on
+    /// its established line.
     pub(crate) attempts: usize,
     /// The address of the attempt that answered, when one did.
     pub(crate) reached: Option<std::net::SocketAddr>,
-    /// The addresses whose attempt did not answer, for the TCP tunnel to
-    /// remember (D134): each was in flight for at least
-    /// [`CONNECT_ATTEMPT_DELAY`] when another attempt answered or when the
-    /// budget ended. An attempt the walk saw fail is not here, and neither is
-    /// one that had been in flight for less than the delay, which had not had
-    /// the time to answer. The walk stops polling at the first answer, so an
-    /// attempt whose own answer or failure was ready at that same instant
-    /// counts as one that had not answered.
+    /// The addresses whose attempt did not answer, for the TCP tunnel to remember (D134): each was
+    /// in flight for at least [`CONNECT_ATTEMPT_DELAY`] when another attempt answered or when the
+    /// budget ended. An attempt the walk saw fail is not here, and neither is one that had been in
+    /// flight for less than the delay, which had not had the time to answer. The walk stops polling
+    /// at the first answer, so an attempt whose own answer or failure was ready at that same
+    /// instant counts as one that had not answered.
     pub(crate) silent: Vec<std::net::SocketAddr>,
 }
 
@@ -114,11 +104,11 @@ struct Attempt<F> {
     dial: std::pin::Pin<Box<F>>,
 }
 
-/// The first attempt of `in_flight` that has finished, taken in the order
-/// they started, with its index and what it gave.
+/// The first attempt of `in_flight` that has finished, taken in the order they started, with its
+/// index and what it gave.
 ///
-/// The order is what makes two attempts that answer at one instant go to the
-/// one that started first, which is the one resolution put first.
+/// The order is what makes two attempts that answer at one instant go to the one that started
+/// first, which is the one resolution put first.
 fn answered<F, T>(
     in_flight: &mut [Attempt<F>],
     cx: &mut std::task::Context<'_>,
@@ -134,90 +124,71 @@ where
     std::task::Poll::Pending
 }
 
-/// Dials `first` in order, then the other family's addresses that `later`
-/// gives, starting each address beside the attempts still in flight, and
-/// returns the first that answers or the last failure, with the address it
-/// happened on (D128).
+/// Dials `first` in order, then the other family's addresses that `later` gives, starting each
+/// address beside the attempts still in flight, and returns the first that answers or the last
+/// failure, with the address it happened on (D128).
 ///
-/// Both tunnel types walk their resolved list this way, so the address an
-/// RFC 9209 `next-hop` parameter names is chosen by one rule. `failed` is the
-/// caller's debug line for an attempt that failed, or that was still in flight
-/// when the budget ended. `remembered` says how long ago an address last did
-/// not answer, or `None` when it is not remembered (D134).
+/// Both tunnel types walk their resolved list this way, so the address an RFC 9209 `next-hop`
+/// parameter names is chosen by one rule. `failed` is the caller's debug line for an attempt that
+/// failed, or that was still in flight when the budget ended. `remembered` says how long ago an
+/// address last did not answer, or `None` when it is not remembered (D134).
 ///
-/// **Order.** Addresses start in the order resolution gave: the preferred
-/// family's in the resolver's order, then the other family's (D58). That is
-/// our own rule. It is not the interleaving of the two families that RFC 8305
-/// §4 describes.
+/// **Order.** Addresses start in the order resolution gave: the preferred family's in the
+/// resolver's order, then the other family's (D58). That is our own rule. It is not the
+/// interleaving of the two families that RFC 8305 §4 describes.
 ///
-/// **Addresses that did not answer.** Before the walk starts, the addresses
-/// that `remembered` names move behind the others, and each group keeps the
-/// order resolution gave it (D134). No address is skipped. With one address,
-/// or with every address remembered, nothing moves. When
-/// the other family's addresses join the list, the same rule orders every
-/// address not started yet, those already in the list and those that joined,
-/// so the addresses not started are in the order that one list of both
-/// families would have had from the start. An address already started does
-/// not move. Each address moved behind one it was ahead of writes one debug
-/// line per walk, with how long ago it did not answer. RFC 8305 §4 says: "If
-/// the client is stateful and has a history of expected round-trip times
-/// (RTTs) for the routes to access each address, it SHOULD add a Destination
-/// Address Selection rule between rules 8 and 9 that prefers addresses with
-/// lower RTTs." The walk keeps no round-trip times. Remembering an address
-/// that did not answer, and trying it last, is our own rule, not that
-/// sentence's. It changes one more thing below: the wait behind an attempt on
-/// a remembered address.
+/// **Addresses that did not answer.** Before the walk starts, the addresses that `remembered` names
+/// move behind the others, and each group keeps the order resolution gave it (D134). No address is
+/// skipped. With one address, or with every address remembered, nothing moves. When the other
+/// family's addresses join the list, the same rule orders every address not started yet, those
+/// already in the list and those that joined, so the addresses not started are in the order that
+/// one list of both families would have had from the start. An address already started does not
+/// move. Each address moved behind one it was ahead of writes one debug line per walk, with how
+/// long ago it did not answer. RFC 8305 §4 says: "If the client is stateful and has a history of
+/// expected round-trip times (RTTs) for the routes to access each address, it SHOULD add a
+/// Destination Address Selection rule between rules 8 and 9 that prefers addresses with lower
+/// RTTs." The walk keeps no round-trip times. Remembering an address that did not answer, and
+/// trying it last, is our own rule, not that sentence's. It changes one more thing below: the wait
+/// behind an attempt on a remembered address.
 ///
-/// **When an address starts.** The first starts at once. Each next one starts
-/// at the earlier of two moments: [`CONNECT_ATTEMPT_DELAY`] after the most
-/// recent start, or the failure of an attempt in flight. When the most recent
-/// start was on an address that `remembered` names, the wait is
-/// [`REMEMBERED_ATTEMPT_DELAY`]. That covers the remembered address that
-/// could not be moved: one that was the only address known when the walk
-/// started, with the other family's addresses still to come. RFC 8305 §5:
-/// "Starting a new connection attempt does not affect previous attempts, as
-/// multiple connection attempts may occur in parallel." So an attempt is not
-/// ended when a later one starts. It runs until it answers, fails, or the
-/// budget ends. The section's lower bound on the delay is read as a bound
-/// between attempts that are in flight together. An address that starts on a
-/// failure is not beside the attempt that failed, so it starts at once. That
-/// reading is ours.
+/// **When an address starts.** The first starts at once. Each next one starts at the earlier of two
+/// moments: [`CONNECT_ATTEMPT_DELAY`] after the most recent start, or the failure of an attempt in
+/// flight. When the most recent start was on an address that `remembered` names, the wait is
+/// [`REMEMBERED_ATTEMPT_DELAY`]. That covers the remembered address that could not be moved: one
+/// that was the only address known when the walk started, with the other family's addresses still
+/// to come. RFC 8305 §5: "Starting a new connection attempt does not affect previous attempts, as
+/// multiple connection attempts may occur in parallel." So an attempt is not ended when a later one
+/// starts. It runs until it answers, fails, or the budget ends. The section's lower bound on the
+/// delay is read as a bound between attempts that are in flight together. An address that starts on
+/// a failure is not beside the attempt that failed, so it starts at once. That reading is ours.
 ///
-/// **Which attempt wins.** The first to answer, and of two that answer at one
-/// instant, the one that started first. Every other attempt is dropped at that
-/// moment, which closes its socket. RFC 8305 §5: "Once one of the connection
-/// attempts succeeds (generally when the TCP handshake completes), all other
-/// connections attempts that have not yet succeeded SHOULD be canceled." The
-/// walk only connects, so nothing is ever written on an attempt that did not
-/// win.
+/// **Which attempt wins.** The first to answer, and of two that answer at one instant, the one that
+/// started first. Every other attempt is dropped at that moment, which closes its socket. RFC 8305
+/// §5: "Once one of the connection attempts succeeds (generally when the TCP handshake completes),
+/// all other connections attempts that have not yet succeeded SHOULD be canceled." The walk only
+/// connects, so nothing is ever written on an attempt that did not win.
 ///
-/// **Bounds.** At most [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in flight, and
-/// with that many the next address starts when one of them fails. Each attempt
-/// in flight beyond the first holds one slot that `spare` grants. It is taken
-/// without waiting, and given back as soon as the attempts in flight no longer
-/// need it, so a tunnel's connect holds no more descriptors than tunnel slots
-/// (the TCP caller draws on the connection's [`Quota`]). When `spare` grants
-/// none, no attempt starts beside another: the next address starts when the
-/// attempt in flight fails, and the walk asks again at each further delay.
-/// The slots are values of the walk, so none outlives it on any ending,
-/// including the walk's future being dropped.
+/// **Bounds.** At most [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in flight, and with that many the
+/// next address starts when one of them fails. Each attempt in flight beyond the first holds one
+/// slot that `spare` grants. It is taken without waiting, and given back as soon as the attempts in
+/// flight no longer need it, so a tunnel's connect holds no more descriptors than tunnel slots (the
+/// TCP caller draws on the connection's [`Quota`]). When `spare` grants none, no attempt starts
+/// beside another: the next address starts when the attempt in flight fails, and the walk asks
+/// again at each further delay. The slots are values of the walk, so none outlives it on any
+/// ending, including the walk's future being dropped.
 ///
-/// **Budget.** `budget` bounds the whole walk rather than each address, so a
-/// name with several unreachable addresses cannot multiply the wait by their
-/// number. The deadline is taken once, before the first attempt, and no
-/// address starts once it has passed. When it passes with attempts in flight,
-/// the failure is a timeout that names the most recently started of them,
-/// which is an address the client is still waiting on. `None` keeps every
-/// other rule and has no deadline.
+/// **Budget.** `budget` bounds the whole walk rather than each address, so a name with several
+/// unreachable addresses cannot multiply the wait by their number. The deadline is taken once,
+/// before the first attempt, and no address starts once it has passed. When it passes with attempts
+/// in flight, the failure is a timeout that names the most recently started of them, which is an
+/// address the client is still waiting on. `None` keeps every other rule and has no deadline.
 ///
-/// **The other family.** Beside an attempt in flight, its lookup is waited for
-/// if it is already running, or once every known address has been started. A
-/// lookup that never started, because the connection had no slot to spare,
-/// starts then. Its addresses join the list when they arrive and start by the
-/// rules above. Once every known address has failed and nothing is in flight,
-/// the walk waits for the lookup alone, inside the same budget, and that wait
-/// is [`Walk::waited`]. A lookup that fails or runs out of time adds no
-/// address, and the walk reports its last connect failure.
+/// **The other family.** Beside an attempt in flight, its lookup is waited for if it is already
+/// running, or once every known address has been started. A lookup that never started, because the
+/// connection had no slot to spare, starts then. Its addresses join the list when they arrive and
+/// start by the rules above. Once every known address has failed and nothing is in flight, the walk
+/// waits for the lookup alone, inside the same budget, and that wait is [`Walk::waited`]. A lookup
+/// that fails or runs out of time adds no address, and the walk reports its last connect failure.
 ///
 /// [`Quota`]: super::Quota
 pub(crate) async fn first_reachable_then<T, D, F, L, S, G, R>(
@@ -238,8 +209,7 @@ where
 {
     use tokio::time::Instant;
 
-    // Taken once, before the first attempt: every address draws on the same
-    // budget.
+    // Taken once, before the first attempt: every address draws on the same budget.
     let deadline = budget.map(|budget| Instant::now() + budget);
     let mut addresses = first;
     // The remembered addresses this walk has moved and reported.
@@ -251,8 +221,8 @@ where
     };
     let mut waited = Duration::ZERO;
     let mut last = None;
-    // The first address not started yet. Each address is started once, so
-    // this is also the number of attempts.
+    // The first address not started yet. Each address is started once, so this is also the number
+    // of attempts.
     let mut next = 0;
     // In the order they started.
     let mut in_flight: Vec<Attempt<F>> = Vec::with_capacity(MAX_ATTEMPTS_IN_FLIGHT);
@@ -263,8 +233,8 @@ where
 
     loop {
         let now = Instant::now();
-        // Checked before anything starts, so no address is dialled on a budget
-        // that is already spent, however far the clock moved past it at once.
+        // Checked before anything starts, so no address is dialled on a budget that is already
+        // spent, however far the clock moved past it at once.
         if deadline.is_some_and(|deadline| now >= deadline) {
             break;
         }
@@ -273,9 +243,8 @@ where
             && in_flight.len() < MAX_ATTEMPTS_IN_FLIGHT
             && (in_flight.is_empty() || now >= due)
         {
-            // An attempt alone needs no spare slot, because the tunnel's own
-            // slot covers it. One beside others needs one, which may be the
-            // slot of an attempt that has just failed.
+            // An attempt alone needs no spare slot, because the tunnel's own slot covers it. One
+            // beside others needs one, which may be the slot of an attempt that has just failed.
             let room = in_flight.is_empty()
                 || spares.len() >= in_flight.len()
                 || spare().map(|slot| spares.push(slot)).is_some();
@@ -283,8 +252,8 @@ where
             if room {
                 let address = addresses[next];
                 next += 1;
-                // An attempt on an address that recently did not answer holds
-                // the next address back for the shorter delay only (D134).
+                // An attempt on an address that recently did not answer holds the next address back
+                // for the shorter delay only (D134).
                 if remembered(address).is_some() {
                     due = now + REMEMBERED_ATTEMPT_DELAY;
                 }
@@ -300,8 +269,8 @@ where
         spares.truncate(in_flight.len().saturating_sub(1));
 
         if in_flight.is_empty() {
-            // Every known address has failed. What is left is the other
-            // family, and nothing else is in flight while the walk waits.
+            // Every known address has failed. What is left is the other family, and nothing else is
+            // in flight while the walk waits.
             let Some(mut pending) = lookup.take() else {
                 break;
             };
@@ -377,10 +346,10 @@ where
         }
     }
 
-    // The deadline passed with these in flight. Each fails with a timeout, in
-    // the order they started, so the failure kept is the most recent start's.
-    // One started less than the delay before the deadline had no more time to
-    // answer than one overtaken that soon, so it is not remembered either.
+    // The deadline passed with these in flight. Each fails with a timeout, in the order they
+    // started, so the failure kept is the most recent start's. One started less than the delay
+    // before the deadline had no more time to answer than one overtaken that soon, so it is not
+    // remembered either.
     let mut silent = Vec::new();
     for attempt in in_flight.drain(..) {
         if attempt.began.elapsed() >= CONNECT_ATTEMPT_DELAY {
@@ -407,13 +376,12 @@ where
     }
 }
 
-/// Moves the addresses of `tail` that `remembered` names behind the others,
-/// each group in the order it had, and writes a debug line for each one moved
-/// behind an address it was ahead of that is not in `moved` yet (D134).
+/// Moves the addresses of `tail` that `remembered` names behind the others, each group in the order
+/// it had, and writes a debug line for each one moved behind an address it was ahead of that is not
+/// in `moved` yet (D134).
 ///
-/// `moved` is the walk's record of the addresses it has reported, so an
-/// address is reported once per walk although the list is ordered again when
-/// the other family's addresses join it.
+/// `moved` is the walk's record of the addresses it has reported, so an address is reported once
+/// per walk although the list is ordered again when the other family's addresses join it.
 fn hold_back<R>(
     tail: &mut [std::net::SocketAddr],
     remembered: &R,
@@ -422,13 +390,13 @@ fn hold_back<R>(
     R: Fn(std::net::SocketAddr) -> Option<Duration>,
 {
     let ago: Vec<Option<Duration>> = tail.iter().map(|address| remembered(*address)).collect();
-    // Nothing remembered, the common case and every CONNECT-UDP walk: nothing
-    // moves, so the list is not rebuilt.
+    // Nothing remembered, the common case and every CONNECT-UDP walk: nothing moves, so the list is
+    // not rebuilt.
     if ago.iter().all(Option::is_none) {
         return;
     }
-    // A remembered address moves only if an address that is not remembered
-    // follows it, so the last such address bounds what moves.
+    // A remembered address moves only if an address that is not remembered follows it, so the last
+    // such address bounds what moves.
     let Some(last_other) = ago.iter().rposition(Option::is_none) else {
         return;
     };
@@ -453,22 +421,20 @@ fn hold_back<R>(
     tail.copy_from_slice(&ahead);
 }
 
-/// The source of spare slots for a walk that never starts an attempt beside
-/// another: it never grants one.
+/// The source of spare slots for a walk that never starts an attempt beside another: it never
+/// grants one.
 ///
-/// CONNECT-UDP passes this. Its dial completes when it is first polled, so no
-/// attempt of its walk is ever in flight beside another, and this makes that a
-/// rule rather than a consequence.
+/// CONNECT-UDP passes this. Its dial completes when it is first polled, so no attempt of its walk
+/// is ever in flight beside another, and this makes that a rule rather than a consequence.
 pub(crate) fn no_spare_slot() -> Option<std::convert::Infallible> {
     None
 }
 
 /// The memory of a walk that remembers no address (D134).
 ///
-/// CONNECT-UDP passes this. Its dial completes when it is first polled, so no
-/// attempt of its walk is ever overtaken or left in flight, and it has nothing
-/// to remember. What a TCP tunnel remembers about an address says nothing
-/// about UDP to it, so a session keeps resolution order.
+/// CONNECT-UDP passes this. Its dial completes when it is first polled, so no attempt of its walk
+/// is ever overtaken or left in flight, and it has nothing to remember. What a TCP tunnel remembers
+/// about an address says nothing about UDP to it, so a session keeps resolution order.
 pub(crate) fn nothing_remembered(_: std::net::SocketAddr) -> Option<Duration> {
     None
 }
@@ -481,12 +447,11 @@ async fn expiry(at: Option<tokio::time::Instant>) {
     }
 }
 
-/// The other family's addresses that pass the destination policy, for a
-/// tunnel's walk to add to its first addresses.
+/// The other family's addresses that pass the destination policy, for a tunnel's walk to add to its
+/// first addresses.
 ///
-/// The lookup was started at resolution, or is started when the walk first
-/// waits for it if the connection had no slot to spare then. A lookup that
-/// fails gives no address.
+/// The lookup was started at resolution, or is started when the walk first waits for it if the
+/// connection had no slot to spare then. A lookup that fails gives no address.
 pub(crate) fn later_addresses<'a>(
     other: &'a mut crate::net::OtherFamily,
     resolver: &'a crate::net::ConnectionResolver,
@@ -503,14 +468,12 @@ pub(crate) fn later_addresses<'a>(
     }
 }
 
-/// The walk over a target's addresses (D128): when each address starts, which
-/// attempt wins, what happens to the others, and what the spare slots cost.
+/// The walk over a target's addresses (D128): when each address starts, which attempt wins, what
+/// happens to the others, and what the spare slots cost.
 ///
-/// The tests that go through `Lab::tcp` run the walk behind the tunnels' own
-/// resolution and judgement, so they also assert which lookups ran and when
-/// (D123).
+/// The tests that go through `Lab::tcp` run the walk behind the tunnels' own resolution and
+/// judgement, so they also assert which lookups ran and when (D123).
 ///
-/// On tokio's paused clock with the lab's dialler, so every time is asserted
-/// exactly.
+/// On tokio's paused clock with the lab's dialler, so every time is asserted exactly.
 #[cfg(test)]
 mod tests;

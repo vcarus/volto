@@ -1,27 +1,24 @@
-//! The server's TLS (`tls::awslc`, D115): CRYPTO bytes a peer chose, at each
-//! encryption level, into a server session on AWS-LC's libssl.
+//! The server's TLS (`tls::awslc`, D115): CRYPTO bytes a peer chose, at each encryption level, into
+//! a server session on AWS-LC's libssl.
 //!
-//! The provider runs on every unauthenticated Initial, so the bytes here are
-//! what a stranger can send. The first input byte picks a mode:
+//! The provider runs on every unauthenticated Initial, so the bytes here are what a stranger can
+//! send. The first input byte picks a mode:
 //!
-//! * 0 and 1: arbitrary bytes at the Initial level, cut into fuzzer-chosen
-//!   chunks, against a server without and with an ECH key.
-//! * 2 and 3: a real ClientHello from a rustls client (plain, and ECH for the
-//!   server's own key) with fuzzer-chosen bytes flipped, so the mutations land
-//!   deep in a ClientHello and in the ECH decryption rather than at its first
-//!   length field.
-//! * 4: a real ClientHello, then arbitrary bytes at the Handshake level, where
-//!   the client's Finished belongs.
-//! * 5: a whole handshake with a rustls client, then arbitrary bytes at the
-//!   1-RTT level, where post-handshake messages belong.
-//! * 6 and 7: a real ClientHello that draws a HelloRetryRequest, then the
-//!   client's real second ClientHello with fuzzer-chosen bytes flipped (plain,
-//!   and ECH for the server's own key), so the mutations reach libssl's reader
-//!   of a second ClientHello and, with ECH, its second decryption.
+//! * 0 and 1: arbitrary bytes at the Initial level, cut into fuzzer-chosen chunks, against a server
+//!   without and with an ECH key.
+//! * 2 and 3: a real ClientHello from a rustls client (plain, and ECH for the server's own key)
+//!   with fuzzer-chosen bytes flipped, so the mutations land deep in a ClientHello and in the ECH
+//!   decryption rather than at its first length field.
+//! * 4: a real ClientHello, then arbitrary bytes at the Handshake level, where the client's
+//!   Finished belongs.
+//! * 5: a whole handshake with a rustls client, then arbitrary bytes at the 1-RTT level, where
+//!   post-handshake messages belong.
+//! * 6 and 7: a real ClientHello that draws a HelloRetryRequest, then the client's real second
+//!   ClientHello with fuzzer-chosen bytes flipped (plain, and ECH for the server's own key), so the
+//!   mutations reach libssl's reader of a second ClientHello and, with ECH, its second decryption.
 //!
-//! The oracles besides "no panic and no abort": after every read the provider
-//! holds at most `PROBE_HELD_LIMIT` bytes of its own, and a session never moves
-//! back a level.
+//! The oracles besides "no panic and no abort": after every read the provider holds at most
+//! `PROBE_HELD_LIMIT` bytes of its own, and a session never moves back a level.
 
 #![no_main]
 
@@ -40,11 +37,10 @@ use rustls::quic::{ClientConnection, Version};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use volto::tls::{EchKey, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, probe_server_config};
 
-/// A self-signed ECDSA P-256 certificate for `localhost` and its key, made with
-/// openssl for this target alone. The key protects nothing: it exists so the
-/// server has something to sign with, and the client here accepts any
-/// certificate. Fixed rather than generated, so the fuzz workspace needs no
-/// certificate generator of its own.
+/// A self-signed ECDSA P-256 certificate for `localhost` and its key, made with openssl for this
+/// target alone. The key protects nothing: it exists so the server has something to sign with, and
+/// the client here accepts any certificate. Fixed rather than generated, so the fuzz workspace
+/// needs no certificate generator of its own.
 const CERT: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBljCCATugAwIBAgIUaVW8ZEODp7XiqsYkchOYekhFE6gwCgYIKoZIzj0EAwIw
@@ -75,8 +71,8 @@ struct Fixture {
     plain_client: Arc<rustls::ClientConfig>,
     plain_hello: Vec<u8>,
     ech_hello: Vec<u8>,
-    /// A first ClientHello that draws a HelloRetryRequest, and the second
-    /// ClientHello the same client sent after it.
+    /// A first ClientHello that draws a HelloRetryRequest, and the second ClientHello the same
+    /// client sent after it.
     plain_retry: (Vec<u8>, Vec<u8>),
     ech_retry: (Vec<u8>, Vec<u8>),
 }
@@ -122,8 +118,8 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
-/// Groups that draw a HelloRetryRequest from the server: X25519, which it does
-/// not accept alone, with the only key share, then X25519MLKEM768.
+/// Groups that draw a HelloRetryRequest from the server: X25519, which it does not accept alone,
+/// with the only key share, then X25519MLKEM768.
 fn retry_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![kx_group::X25519, kx_group::X25519MLKEM768]
 }
@@ -177,8 +173,8 @@ fn first_flight(config: &Arc<rustls::ClientConfig>) -> Vec<u8> {
     buf
 }
 
-/// A first ClientHello that `server` answers with a HelloRetryRequest, and the
-/// client's second ClientHello after reading it.
+/// A first ClientHello that `server` answers with a HelloRetryRequest, and the client's second
+/// ClientHello after reading it.
 fn retry_pair(
     server: &Arc<ServerConfig>,
     config: &Arc<rustls::ClientConfig>,
@@ -247,9 +243,9 @@ impl Checked {
 
     /// Reads, writes, checks. `false` once the session refused the bytes.
     ///
-    /// What the session holds is checked between the read and the write,
-    /// while the handshake bytes libssl queued are still in the session, and
-    /// again after the write, which leaves only the outer ClientHello copy.
+    /// What the session holds is checked between the read and the write, while the handshake bytes
+    /// libssl queued are still in the session, and again after the write, which leaves only the
+    /// outer ClientHello copy.
     fn step(&mut self, bytes: &[u8]) -> (bool, Vec<(u8, Vec<u8>)>) {
         let ok = self.session.read(bytes);
         self.check_held();
@@ -293,8 +289,7 @@ fn split(rest: &[u8]) -> (&[u8], &[u8]) {
     rest.split_at(n.min(rest.len()))
 }
 
-/// A real ClientHello with bytes flipped: `rest` is (offset hi, offset lo,
-/// xor) triples.
+/// A real ClientHello with bytes flipped: `rest` is (offset hi, offset lo, xor) triples.
 fn mutated(hello: &[u8], rest: &[u8]) -> Vec<u8> {
     let mut hello = hello.to_vec();
     for flip in rest.as_chunks::<3>().0.iter().take(16) {
@@ -307,8 +302,8 @@ fn mutated(hello: &[u8], rest: &[u8]) -> Vec<u8> {
     hello
 }
 
-/// Runs a client and the session against each other until both stop, and
-/// returns the session and whether the handshake completed.
+/// Runs a client and the session against each other until both stop, and returns the session and
+/// whether the handshake completed.
 fn complete(f: &Fixture) -> (Checked, bool) {
     let mut session = Checked::new(&f.plain);
     let mut client = client(&f.plain_client);
@@ -347,10 +342,9 @@ fn complete(f: &Fixture) -> (Checked, bool) {
     (session, done)
 }
 
-/// Feeds the real first ClientHello of `pair`, which draws a HelloRetryRequest,
-/// and then its second ClientHello with the flips in `rest`. An unchanged second
-/// ClientHello moves the session to Handshake, which shows that the mode reaches
-/// the reader it is for.
+/// Feeds the real first ClientHello of `pair`, which draws a HelloRetryRequest, and then its second
+/// ClientHello with the flips in `rest`. An unchanged second ClientHello moves the session to
+/// Handshake, which shows that the mode reaches the reader it is for.
 fn after_retry(config: &Arc<ServerConfig>, pair: &(Vec<u8>, Vec<u8>), rest: &[u8]) {
     let mut session = Checked::new(config);
     let (ok, out) = session.step(&pair.0);

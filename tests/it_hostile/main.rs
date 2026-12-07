@@ -1,14 +1,13 @@
-//! The hostile-peer matrix: what a peer that has proved nothing can make this
-//! server do, and which bound answers each attempt.
+//! The hostile-peer matrix: what a peer that has proved nothing can make this server do, and which
+//! bound answers each attempt.
 //!
-//! Most rows below are pinned elsewhere and only cited; the tests in this file
-//! are the rows that had no pin.
+//! Most rows below are pinned elsewhere and only cited; the tests in this file are the rows that
+//! had no pin.
 //!
 //! # The matrix
 //!
-//! "Bound" names the constant or configuration key that answers the attempt and
-//! the source it lives in; "on the wire" is what the peer actually observes,
-//! since that is all these tests may assert.
+//! "Bound" names the constant or configuration key that answers the attempt and the source it lives
+//! in; "on the wire" is what the peer actually observes, since that is all these tests may assert.
 //!
 //! | # | What the peer does | Bound | On the wire | Pinned by |
 //! |---|---|---|---|---|
@@ -63,22 +62,20 @@
 //!
 //! # Reading the tests
 //!
-//! Every test here drives raw QUIC streams or the shared client and asserts what
-//! the peer observes -- a status, a reset code, a close code, or nothing at all.
-//! None of them reads a counter out of the server, and none asserts that a
-//! stream allowance came back: a peer cannot see that, and the reset code is
-//! what it can.
+//! Every test here drives raw QUIC streams or the shared client and asserts what the peer observes
+//! -- a status, a reset code, a close code, or nothing at all. None of them reads a counter out of
+//! the server, and none asserts that a stream allowance came back: a peer cannot see that, and the
+//! reset code is what it can.
 //!
-//! The three `#[ignore]`d tests are the same rows with the shipped defaults
-//! (`max_idle_timeout` = 60s) instead of a tightened configuration, so an
-//! operator can prove the production numbers once:
+//! The three `#[ignore]`d tests are the same rows with the shipped defaults (`max_idle_timeout` =
+//! 60s) instead of a tightened configuration, so an operator can prove the production numbers once:
 //!
 //! ```text
 //! cargo test --test it_hostile -- --ignored
 //! ```
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the attack sizes are ones this file writes out itself.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the attack
+// sizes are ones this file writes out itself.
 #![allow(clippy::as_conversions)]
 
 #[path = "../common/mod.rs"]
@@ -112,16 +109,16 @@ use volto::varint;
 // The numbers this file spells out for itself
 // ---------------------------------------------------------------------------
 //
-// The frame types, stream types and error codes are `common::rawstream`'s,
-// transcribed from the RFCs there for the reason the bounds below are written
-// out here: what a test asks the server to parse, holds it to answering with,
-// or drives it one past must not be read from the server's own constants.
+// The frame types, stream types and error codes are `common::rawstream`'s, transcribed from the
+// RFCs there for the reason the bounds below are written out here: what a test asks the server to
+// parse, holds it to answering with, or drives it one past must not be read from the server's own
+// constants.
 
 /// A reserved stream or frame type of the form 0x1f * N + 0x21 (RFC 9114 §9).
 ///
-/// N is arbitrary: every value of it names something an endpoint must ignore or
-/// abort rather than fault on. This file's N differs from the server's and the
-/// test client's only so the greases can be told apart in a packet capture.
+/// N is arbitrary: every value of it names something an endpoint must ignore or abort rather than
+/// fault on. This file's N differs from the server's and the test client's only so the greases can
+/// be told apart in a packet capture.
 const GREASE: u64 = grease_type(7);
 
 /// The most unidirectional streams this server lets a peer have at once.
@@ -129,8 +126,8 @@ const GREASE: u64 = grease_type(7);
 /// `MAX_PEER_UNI_STREAMS` in `src/quic/transport.rs`.
 const PEER_UNI_STREAMS: usize = 16;
 
-/// The most reserved or unknown frames one request stream may make the server
-/// skip before its HEADERS (`frame::MAX_SKIPPED_FRAMES` in `src/h3/frame.rs`).
+/// The most reserved or unknown frames one request stream may make the server skip before its
+/// HEADERS (`frame::MAX_SKIPPED_FRAMES` in `src/h3/frame.rs`).
 const SKIPPED_FRAME_LIMIT: u32 = 4096;
 
 /// The credentials the tests that configure authentication use.
@@ -142,10 +139,9 @@ const USER: (&str, &str) = ("user1", "s3cret");
 
 /// A SETTINGS frame carrying one harmless setting.
 ///
-/// Non-empty on purpose: a zero-length frame is charged nothing, and one of the
-/// tests below is about what a control frame is charged. The setting is
-/// SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 §7.2.4.1), which is what a client
-/// tells a server about its own willingness to receive.
+/// Non-empty on purpose: a zero-length frame is charged nothing, and one of the tests below is
+/// about what a control frame is charged. The setting is SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114
+/// §7.2.4.1), which is what a client tells a server about its own willingness to receive.
 fn harmless_settings() -> Vec<u8> {
     settings_frame(&[(
         SETTINGS_MAX_FIELD_SECTION_SIZE,
@@ -153,12 +149,12 @@ fn harmless_settings() -> Vec<u8> {
     )])
 }
 
-/// Opens a request stream and writes a frame header for `kind` declaring
-/// `length` bytes, without a byte of the payload behind it.
+/// Opens a request stream and writes a frame header for `kind` declaring `length` bytes, without a
+/// byte of the payload behind it.
 ///
-/// The header alone is the whole of the case for the tests below: a verdict that
-/// waited for the payload would never be reached, so one that arrives proves the
-/// frame was judged from its type and its declared length alone.
+/// The header alone is the whole of the case for the tests below: a verdict that waited for the
+/// payload would never be reached, so one that arrives proves the frame was judged from its type
+/// and its declared length alone.
 async fn announce_frame(
     connection: &quicapi::Connection,
     kind: u64,
@@ -169,8 +165,8 @@ async fn announce_frame(
     let mut announcement = BytesMut::new();
     varint::put_varint(&mut announcement, kind);
     varint::put_varint(&mut announcement, length);
-    // A write that fails is the connection already gone, which is one of the
-    // answers these tests wait for rather than a failure of the test.
+    // A write that fails is the connection already gone, which is one of the answers these tests
+    // wait for rather than a failure of the test.
     let _ = send.write_all(&announcement).await;
 
     (send, recv)

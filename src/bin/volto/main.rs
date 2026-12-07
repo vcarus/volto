@@ -1,7 +1,7 @@
 //! `volto`, the MASQUE proxy server binary: the command line and the assembly.
 
-// As in `lib.rs`: the binary crate is assembly over the library, and there is
-// nothing here that could need `unsafe` either.
+// As in `lib.rs`: the binary crate is assembly over the library, and there is nothing here that
+// could need `unsafe` either.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -29,9 +29,9 @@ use crate::signals::{Signals, watch_for_reload};
 #[global_allocator]
 static GLOBAL: volto::alloc::Global = volto::alloc::GLOBAL;
 
-// Serving takes `--config`; the two ECH subcommands take none, because they
-// read or write one key file and touch nothing else. `subcommand_negates_reqs`
-// is what lets `--config` be required everywhere except there.
+// Serving takes `--config`; the two ECH subcommands take none, because they read or write one key
+// file and touch nothing else. `subcommand_negates_reqs` is what lets `--config` be required
+// everywhere except there.
 /// Command line arguments.
 #[derive(Debug, Parser)]
 #[command(
@@ -48,14 +48,14 @@ struct Cli {
 
     /// Load and validate the configuration, then exit without serving.
     ///
-    /// Answers whether this binary can read that file, which is the question a
-    /// rollback turns on: nothing is bound, started or written.
+    /// Answers whether this binary can read that file, which is the question a rollback turns on:
+    /// nothing is bound, started or written.
     #[arg(long)]
     check_config: bool,
 
     /// Print a support bundle to stdout, then exit without serving.
-    // conflicts_with: the two flags answer different questions, so naming both
-    // is refused rather than one ignored.
+    // conflicts_with: the two flags answer different questions, so naming both is refused rather
+    // than one ignored.
     #[arg(long, conflicts_with = "check_config")]
     diagnostics: bool,
 
@@ -68,37 +68,32 @@ struct Cli {
 enum Command {
     /// Generate a new ECH key file and print its ECHConfigList.
     ///
-    /// The file holds the X25519 private key and the one ECHConfig made from
-    /// it, which fixes the config_id, the public name and the HPKE suites. Point
-    /// `server.ech_key` at it. The ECHConfigList printed on stdout, in base64,
-    /// is the value a client's `ech-config` takes. An existing file is never
-    /// overwritten.
+    /// The file holds the X25519 private key and the one ECHConfig made from it, which fixes the
+    /// config_id, the public name and the HPKE suites. Point `server.ech_key` at it. The
+    /// ECHConfigList printed on stdout, in base64, is the value a client's `ech-config` takes. An
+    /// existing file is never overwritten.
     EchKeygen {
-        /// The ECHConfig's public name: the name an ECH client sends in the
-        /// clear, and checks the certificate against when ECH is rejected.
-        /// With `--replaces` it may be left out, and is then that key's.
+        /// The ECHConfig's public name: the name an ECH client sends in the clear, and checks the
+        /// certificate against when ECH is rejected. With `--replaces` it may be left out, and is
+        /// then that key's.
         #[arg(long, value_name = "NAME", required_unless_present = "replaces")]
         public_name: Option<String>,
-        /// Where to write the key file. Created with mode 0600, or 0640 with
-        /// the directory's group when root writes it into a directory closed
-        /// to other users, such as /etc/volto.
+        /// Where to write the key file. Created with mode 0600, or 0640 with the directory's group
+        /// when root writes it into a directory closed to other users, such as /etc/volto.
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
         /// The ECHConfig's config_id. Random when left out.
         #[arg(long, value_name = "ID")]
         config_id: Option<u8>,
-        /// The key file this key replaces in a rotation, the one
-        /// `server.ech_key` names now. The new key gets a config_id other
-        /// than that key's, which the server needs to hold the two side by
-        /// side, and that key's public name and maximum_name_length unless
-        /// `--public-name` and `--max-name-length` give others.
-        /// The file is only read.
+        /// The key file this key replaces in a rotation, the one `server.ech_key` names now. The
+        /// new key gets a config_id other than that key's, which the server needs to hold the two
+        /// side by side, and that key's public name and maximum_name_length unless `--public-name`
+        /// and `--max-name-length` give others. The file is only read.
         #[arg(long, value_name = "FILE")]
         replaces: Option<PathBuf>,
-        /// The ECHConfig's maximum_name_length, which only steers how much a
-        /// client pads its encrypted ClientHello. When left out it is 0, or
-        /// with `--replaces` that key's value, so that a rotation does not
-        /// change the length of what a client sends.
+        /// The ECHConfig's maximum_name_length, which only steers how much a client pads its
+        /// encrypted ClientHello. When left out it is 0, or with `--replaces` that key's value, so
+        /// that a rotation does not change the length of what a client sends.
         #[arg(long, value_name = "N")]
         max_name_length: Option<u8>,
     },
@@ -112,23 +107,21 @@ enum Command {
     },
 }
 
-/// Runs [`start`] and reports its error the way the standard library would,
-/// with a priority prefix on every line when journald reads stderr.
+/// Runs [`start`] and reports its error the way the standard library would, with a priority prefix
+/// on every line when journald reads stderr.
 ///
-/// The standard library prints an error returned from `main` as `Error: {:?}`
-/// and exits 1. Under the shipped unit that line goes to the journal, which
-/// files a line without a prefix at `SyslogLevel=`, whose default is info, so
-/// `journalctl -p warning` would not show why a start failed. The subscriber's
-/// priority prefix (`volto::subscriber`) cannot help here: a configuration
-/// error happens before the subscriber exists, and nothing else on this path
-/// goes through it.
+/// The standard library prints an error returned from `main` as `Error: {:?}` and exits 1. Under
+/// the shipped unit that line goes to the journal, which files a line without a prefix at
+/// `SyslogLevel=`, whose default is info, so `journalctl -p warning` would not show why a start
+/// failed. The subscriber's priority prefix (`volto::subscriber`) cannot help here: a configuration
+/// error happens before the subscriber exists, and nothing else on this path goes through it.
 fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let journal = logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref());
-            // Not `eprint!`, which panics when stderr cannot be written and
-            // would turn this exit status into 101.
+            // Not `eprint!`, which panics when stderr cannot be written and would turn this exit
+            // status into 101.
             let _ = std::io::Write::write_all(
                 &mut std::io::stderr(),
                 failure_report(&error, journal).as_bytes(),
@@ -140,10 +133,9 @@ fn main() -> ExitCode {
 
 /// The text `main` writes to stderr for an error, newline included.
 ///
-/// The same text the standard library writes for an error returned from `main`.
-/// When `journal` is true each line starts with `<3>`, priority err, because
-/// journald reads the prefix per line and the `{:?}` of an `anyhow::Error`
-/// spans several lines when the error has causes.
+/// The same text the standard library writes for an error returned from `main`. When `journal` is
+/// true each line starts with `<3>`, priority err, because journald reads the prefix per line and
+/// the `{:?}` of an `anyhow::Error` spans several lines when the error has causes.
 fn failure_report(error: &anyhow::Error, journal: bool) -> String {
     let text = format!("Error: {error:?}");
     if !journal {
@@ -167,28 +159,26 @@ fn start() -> Result<()> {
     // clap requires `--config` whenever no subcommand is given.
     let path = cli.config.clone().context("--config is required")?;
 
-    // Loaded and validated before logging exists, so configuration errors are
-    // reported by returning them to `main`. It is also before the runtime
-    // exists, which the hand-built runtime below needs: the blocking pool is
-    // sized from `max_connections` rather than left at tokio's 512, so that
-    // every connection's reserved name-lookup slot has a thread to run on
-    // (D90). `#[tokio::main]` cannot express that.
+    // Loaded and validated before logging exists, so configuration errors are reported by returning
+    // them to `main`. It is also before the runtime exists, which the hand-built runtime below
+    // needs: the blocking pool is sized from `max_connections` rather than left at tokio's 512, so
+    // that every connection's reserved name-lookup slot has a thread to run on (D90).
+    // `#[tokio::main]` cannot express that.
     let config = Config::load(&path)?;
 
-    // Deliberately the very next thing, and before the runtime is built: what
-    // the flag promises is that nothing happens except reading the file.
+    // Deliberately the very next thing, and before the runtime is built: what the flag promises is
+    // that nothing happens except reading the file.
     if cli.check_config {
-        // `RUST_LOG` belongs to the environment, not the file, but a value
-        // that stops the start is a start failure all the same. It is judged
-        // by the function startup installs the filter with, so the refusal is
-        // the one startup prints.
+        // `RUST_LOG` belongs to the environment, not the file, but a value that stops the start is
+        // a start failure all the same. It is judged by the function startup installs the filter
+        // with, so the refusal is the one startup prints.
         let chosen = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), &config.log.level)?;
         report_config_check(&path, &config, chosen.ignored.as_deref());
         return Ok(());
     }
 
-    // The same place and the same promise. The two cannot both be set (clap
-    // refuses that command line), so the order between them does not matter.
+    // The same place and the same promise. The two cannot both be set (clap refuses that command
+    // line), so the order between them does not matter.
     if cli.diagnostics {
         report_diagnostics(&path, &config);
         return Ok(());
@@ -199,9 +189,9 @@ fn start() -> Result<()> {
 
     let served = runtime.block_on(run(path, config));
 
-    // Deliberately not an implicit drop: tokio's `Runtime::drop` waits without
-    // limit for blocking tasks that have started, and a name lookup is one of
-    // those (D90). `volto::shutdown::stop_runtime` gives the bound and why.
+    // Deliberately not an implicit drop: tokio's `Runtime::drop` waits without limit for blocking
+    // tasks that have started, and a name lookup is one of those (D90).
+    // `volto::shutdown::stop_runtime` gives the bound and why.
     volto::shutdown::stop_runtime(runtime);
 
     served
@@ -209,9 +199,9 @@ fn start() -> Result<()> {
 
 /// Runs one of the ECH subcommands.
 ///
-/// Like `--check-config`, these come before any runtime or subscriber exists
-/// and print to stdout, so nothing goes through `tracing`. The key file's
-/// private half is written once, to the file, and never printed.
+/// Like `--check-config`, these come before any runtime or subscriber exists and print to stdout,
+/// so nothing goes through `tracing`. The key file's private half is written once, to the file, and
+/// never printed.
 fn run_command(command: &Command) -> Result<()> {
     match command {
         Command::EchKeygen {
@@ -274,14 +264,12 @@ fn run_command(command: &Command) -> Result<()> {
 
 /// Everything that needs a runtime, which is everything after the configuration.
 ///
-/// Returns an error when the endpoint stopped without a shutdown; see
-/// [`served`].
+/// Returns an error when the endpoint stopped without a shutdown; see [`served`].
 async fn run(path: PathBuf, config: Config) -> Result<()> {
-    // First, and synchronously: a signal stream records a signal from the
-    // moment it is created, and until then `SIGHUP` and `SIGTERM` keep their
-    // default action, which ends the process. A stream created inside a spawned
-    // task would exist only from that task's first poll, after `Server::bind`
-    // has read and parsed the certificate.
+    // First, and synchronously: a signal stream records a signal from the moment it is created, and
+    // until then `SIGHUP` and `SIGTERM` keep their default action, which ends the process. A stream
+    // created inside a spawned task would exist only from that task's first poll, after
+    // `Server::bind` has read and parsed the certificate.
     #[cfg(unix)]
     let signals = Signals::create();
 
@@ -290,9 +278,8 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
     #[cfg(not(unix))]
     init_tracing(&config.log.level)?;
 
-    // Only now that a subscriber exists: settings that are legal but risky
-    // ("authentication is off" above all) are useless if they are logged into a
-    // subscriber that has not been installed yet.
+    // Only now that a subscriber exists: settings that are legal but risky ("authentication is off"
+    // above all) are useless if they are logged into a subscriber that has not been installed yet.
     let warnings = config.warnings();
     for warning in &warnings {
         tracing::warn!(log_id = "f9be058r", "{warning}");
@@ -303,10 +290,10 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
 
     let server = Server::bind(Arc::new(config))?;
 
-    // The streams were created at the top, so a signal that arrived since then
-    // is waiting in them. A `SIGTERM` that arrived during startup fires the
-    // trigger as soon as its watcher task first runs, which may be shortly
-    // after the accept loop has started: the stop is graceful either way.
+    // The streams were created at the top, so a signal that arrived since then is waiting in them.
+    // A `SIGTERM` that arrived during startup fires the trigger as soon as its watcher task first
+    // runs, which may be shortly after the accept loop has started: the stop is graceful either
+    // way.
     #[cfg(unix)]
     {
         tokio::spawn(watch_for_signals(
@@ -324,10 +311,10 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
     #[cfg(not(unix))]
     tokio::spawn(watch_for_signals(server.shutdown_trigger()));
 
-    // `Server::bind` has bound the UDP socket, so the start is done: under
-    // `Type=notify` systemd reports it as finished from this message on, and a
-    // start that never reaches it fails at `TimeoutStartSec=` (D124). The
-    // variables are read here and nowhere else; `volto::systemd` takes values.
+    // `Server::bind` has bound the UDP socket, so the start is done: under `Type=notify` systemd
+    // reports it as finished from this message on, and a start that never reaches it fails at
+    // `TimeoutStartSec=` (D124). The variables are read here and nowhere else; `volto::systemd`
+    // takes values.
     let notifier = volto::systemd::Notifier::connect(&volto::systemd::Environment {
         notify_socket: std::env::var_os("NOTIFY_SOCKET"),
         watchdog_usec: std::env::var_os("WATCHDOG_USEC"),
@@ -337,8 +324,8 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
         notifier.ready();
     }
 
-    // The keep-alive is polled in this future, beside the accept loop, and not
-    // in a task of its own: `with_keep_alive` says why that is the design.
+    // The keep-alive is polled in this future, beside the accept loop, and not in a task of its
+    // own: `with_keep_alive` says why that is the design.
     let stopped = volto::systemd::with_keep_alive(notifier.as_ref(), server.run()).await;
 
     served(stopped)
@@ -346,10 +333,9 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
 
 /// What [`run`] returns for the way the accept loop ended.
 ///
-/// A shutdown is the clean stop. A lost endpoint is an error, which [`main`]
-/// turns into the non-zero exit status a failed start already has, so that
-/// `Restart=on-failure` starts the service again. With status 0 systemd would
-/// count it as a clean exit and leave the service down (D124).
+/// A shutdown is the clean stop. A lost endpoint is an error, which [`main`] turns into the
+/// non-zero exit status a failed start already has, so that `Restart=on-failure` starts the service
+/// again. With status 0 systemd would count it as a clean exit and leave the service down (D124).
 fn served(stopped: Stopped) -> Result<()> {
     match stopped {
         Stopped::Shutdown => {
@@ -371,15 +357,13 @@ fn served(stopped: Stopped) -> Result<()> {
 #[cfg(debug_assertions)]
 const PAUSE_AFTER_THE_WARNINGS: &str = "VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS";
 
-/// In a debug build, with [`PAUSE_AFTER_THE_WARNINGS`] set, waits for one line
-/// on stdin (or its end) after the startup warnings and before
-/// `Server::bind`.
+/// In a debug build, with [`PAUSE_AFTER_THE_WARNINGS`] set, waits for one line on stdin (or its
+/// end) after the startup warnings and before `Server::bind`.
 ///
-/// For `tests/it_cli/`, which sends `SIGHUP` inside that wait to show that
-/// the signal streams exist by the time the warnings are written. Without the
-/// wait that window lasts microseconds, and a signal sent when the test reads
-/// the warning line arrives after it. A release build compiles neither the
-/// variable nor the wait, so the binary that is deployed has no such input.
+/// For `tests/it_cli/`, which sends `SIGHUP` inside that wait to show that the signal streams exist
+/// by the time the warnings are written. Without the wait that window lasts microseconds, and a
+/// signal sent when the test reads the warning line arrives after it. A release build compiles
+/// neither the variable nor the wait, so the binary that is deployed has no such input.
 #[cfg(debug_assertions)]
 fn pause_after_the_warnings() {
     if std::env::var_os(PAUSE_AFTER_THE_WARNINGS).is_some() {
@@ -393,10 +377,9 @@ mod tests {
 
     /// A lost endpoint is an error and a shutdown is not.
     ///
-    /// The error is what takes the process to a non-zero exit: `start` returns
-    /// it, and `main` maps every error `start` returns to
-    /// `ExitCode::FAILURE`, the path `tests/it_cli/` already holds to exit
-    /// status 1 for a failed start.
+    /// The error is what takes the process to a non-zero exit: `start` returns it, and `main` maps
+    /// every error `start` returns to `ExitCode::FAILURE`, the path `tests/it_cli/` already holds
+    /// to exit status 1 for a failed start.
     #[test]
     fn a_lost_endpoint_is_an_error_and_a_shutdown_is_not() {
         served(Stopped::Shutdown).expect("a shutdown is a clean stop");
@@ -408,9 +391,8 @@ mod tests {
         );
     }
 
-    /// An error with a cause spans several lines, and journald reads the
-    /// priority per line, so each one carries it. Off the journal the text is
-    /// the standard library's own `Error: {:?}`.
+    /// An error with a cause spans several lines, and journald reads the priority per line, so each
+    /// one carries it. Off the journal the text is the standard library's own `Error: {:?}`.
     #[test]
     fn a_start_failure_is_prefixed_on_every_line_in_the_journal() {
         let error = anyhow::anyhow!("the root cause").context("failed to start");

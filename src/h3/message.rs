@@ -1,30 +1,28 @@
 //! What a request and a response are made of: a status, a method, field lines.
 //!
-//! These types are used instead of the `http` crate. A proxy needs five
-//! pseudo-headers, the fields that followed them, and a status line, so a field
-//! section is decoded once, validated once, and carried in one type. There is
-//! no second validation and copy into `HeaderName` and `HeaderValue`, and no
-//! URI for [`crate::tunnel`] to take apart again.
+//! These types are used instead of the `http` crate. A proxy needs five pseudo-headers, the fields
+//! that followed them, and a status line, so a field section is decoded once, validated once, and
+//! carried in one type. There is no second validation and copy into `HeaderName` and `HeaderValue`,
+//! and no URI for [`crate::tunnel`] to take apart again.
 //!
 //! # What belongs here
 //!
-//! Syntax: which octets a name, a value or a status may be made of. The rules
-//! about a *message* belong to [`super::request`]: which pseudo-headers a CONNECT
-//! request carries and what makes one malformed. That is where a decoded field
-//! section becomes a [`Request`] and where RFC 9114 §4.1.2 is applied.
+//! Syntax: which octets a name, a value or a status may be made of. The rules about a *message*
+//! belong to [`super::request`]: which pseudo-headers a CONNECT request carries and what makes one
+//! malformed. That is where a decoded field section becomes a [`Request`] and where RFC 9114 §4.1.2
+//! is applied.
 
 use std::fmt;
 
 /// A response status code (RFC 9110 §15).
 ///
-/// Three decimal digits and nothing more: `:status` carries the code alone
-/// (RFC 9114 §4.3.2), and the reason phrase that followed it in HTTP/1.1 has no
-/// HTTP/3 representation at all. The digits are what is stored, because they are
-/// what goes on the wire.
+/// Three decimal digits and nothing more: `:status` carries the code alone (RFC 9114 §4.3.2), and
+/// the reason phrase that followed it in HTTP/1.1 has no HTTP/3 representation at all. The digits
+/// are what is stored, because they are what goes on the wire.
 ///
-/// Only the codes this server sends have names. A code with no constant here is
-/// one no path reaches, and adding one is how a new answer gets named rather
-/// than spelled as a literal at the place it is sent from.
+/// Only the codes this server sends have names. A code with no constant here is one no path
+/// reaches, and adding one is how a new answer gets named rather than spelled as a literal at the
+/// place it is sent from.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Status([u8; 3]);
 
@@ -43,27 +41,25 @@ impl Status {
     pub const INTERNAL_SERVER_ERROR: Self = Self(*b"500");
     /// 501 Not Implemented: a method or `:protocol` this proxy does not serve.
     pub const NOT_IMPLEMENTED: Self = Self(*b"501");
-    /// 502 Bad Gateway: the target could not be looked up or refused the
-    /// connection (RFC 9209 §2.3.2 and §2.3.7).
+    /// 502 Bad Gateway: the target could not be looked up or refused the connection (RFC 9209
+    /// §2.3.2 and §2.3.7).
     pub const BAD_GATEWAY: Self = Self(*b"502");
-    /// 503 Service Unavailable: the target could not be reached at all, or this
-    /// proxy is at a limit (RFC 9209 §2.3.4 and §2.3.12).
+    /// 503 Service Unavailable: the target could not be reached at all, or this proxy is at a limit
+    /// (RFC 9209 §2.3.4 and §2.3.12).
     pub const SERVICE_UNAVAILABLE: Self = Self(*b"503");
-    /// 504 Gateway Timeout: the lookup or the connection to the target timed out
-    /// (RFC 9209 §2.3.1 and §2.3.9).
+    /// 504 Gateway Timeout: the lookup or the connection to the target timed out (RFC 9209 §2.3.1
+    /// and §2.3.9).
     pub const GATEWAY_TIMEOUT: Self = Self(*b"504");
 
     /// Reads a `:status` value.
     ///
-    /// `None` for anything that is not three digits with a non-zero first one.
-    /// So it takes 100 to 999. RFC 9110 §15 calls a value outside 100 to 599
-    /// invalid, and this still takes 600 to 999: that section asks a client to
-    /// treat such a response as a 5xx, which needs the status to be read.
-    /// [`super::response::build_response`] quotes the sentence.
+    /// `None` for anything that is not three digits with a non-zero first one. So it takes 100
+    /// to 999. RFC 9110 §15 calls a value outside 100 to 599 invalid, and this still takes 600 to
+    /// 999: that section asks a client to treat such a response as a 5xx, which needs the status to
+    /// be read. [`super::response::build_response`] quotes the sentence.
     ///
-    /// A server reads no responses, so this exists for the client half
-    /// ([`super::response`]) and the suite's client. A status is a status at
-    /// both ends of the wire.
+    /// A server reads no responses, so this exists for the client half ([`super::response`]) and
+    /// the suite's client. A status is a status at both ends of the wire.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         let digits: [u8; 3] = bytes.try_into().ok()?;
         if digits[0] == b'0' || !digits.iter().all(u8::is_ascii_digit) {
@@ -77,8 +73,7 @@ impl Status {
         self.0[0] == b'1'
     }
 
-    /// Whether this is a 2xx, the class that opens a CONNECT tunnel (RFC 9114
-    /// §4.4).
+    /// Whether this is a 2xx, the class that opens a CONNECT tunnel (RFC 9114 §4.4).
     pub(crate) fn is_successful(&self) -> bool {
         self.0[0] == b'2'
     }
@@ -87,8 +82,7 @@ impl Status {
     ///
     /// # Panics
     ///
-    /// Never: every constant here is an ASCII literal and [`Self::parse`]
-    /// accepts nothing else.
+    /// Never: every constant here is an ASCII literal and [`Self::parse`] accepts nothing else.
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).expect("a status is three ASCII digits")
     }
@@ -108,11 +102,10 @@ impl fmt::Debug for Status {
 
 /// A request method (RFC 9110 §9).
 ///
-/// CONNECT is the only method this proxy serves, and it is a variant of its own
-/// so that asking whether a request is one is a tag comparison rather than a
-/// string compare. Every other method still has to be representable: a method
-/// this server does not implement is answered with 501 (RFC 9110 §15.6.2),
-/// which it cannot be if the token never survived parsing.
+/// CONNECT is the only method this proxy serves, and it is a variant of its own so that asking
+/// whether a request is one is a tag comparison rather than a string compare. Every other method
+/// still has to be representable: a method this server does not implement is answered with 501 (RFC
+/// 9110 §15.6.2), which it cannot be if the token never survived parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Method {
     /// CONNECT (RFC 9110 §9.3.6), which for this server means a tunnel.
@@ -124,10 +117,9 @@ pub enum Method {
 impl Method {
     /// Reads a `:method` value, or `None` if it is not a token.
     ///
-    /// RFC 9110 §5.6.2's `token`: one or more `tchar`. A method name is
-    /// case-sensitive (RFC 9110 §9.1), so nothing here folds case. `connect` is
-    /// not CONNECT and is answered with a 501 like any other method this server
-    /// does not implement.
+    /// RFC 9110 §5.6.2's `token`: one or more `tchar`. A method name is case-sensitive (RFC 9110
+    /// §9.1), so nothing here folds case. `connect` is not CONNECT and is answered with a 501 like
+    /// any other method this server does not implement.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         Some(match token(bytes)? {
             "CONNECT" => Self::Connect,
@@ -152,10 +144,9 @@ impl fmt::Display for Method {
 
 /// The value of one field line.
 ///
-/// Bytes rather than a `str`: RFC 9110 §5.5 admits `obs-text` (%x80-FF) into a
-/// field value, so one is not necessarily UTF-8. The single place this server
-/// reads a value as text is credentials, which uses [`Self::to_str`] and
-/// handles a value that is not UTF-8.
+/// Bytes rather than a `str`: RFC 9110 §5.5 admits `obs-text` (%x80-FF) into a field value, so one
+/// is not necessarily UTF-8. The single place this server reads a value as text is credentials,
+/// which uses [`Self::to_str`] and handles a value that is not UTF-8.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FieldValue(Box<[u8]>);
 
@@ -164,10 +155,9 @@ impl FieldValue {
     ///
     /// # Panics
     ///
-    /// On an octet no field value may carry. The `'static` bound makes that
-    /// acceptable: the argument is a literal in this tree, so a panic here is a
-    /// bug found by the first test that sends the field, never something a peer
-    /// can provoke.
+    /// On an octet no field value may carry. The `'static` bound makes that acceptable: the
+    /// argument is a literal in this tree, so a panic here is a bug found by the first test that
+    /// sends the field, never something a peer can provoke.
     pub fn from_static(value: &'static str) -> Self {
         assert!(
             is_field_value(value.as_bytes()),
@@ -178,27 +168,24 @@ impl FieldValue {
 
     /// Reads a value that arrived from a peer, or one built at runtime.
     ///
-    /// `None` for an octet that may not appear in a field value; RFC 9114 §10.3
-    /// makes that a malformed message, and [`super::request`] is where it becomes
-    /// one.
+    /// `None` for an octet that may not appear in a field value; RFC 9114 §10.3 makes that a
+    /// malformed message, and [`super::request`] is where it becomes one.
     ///
-    /// The accepted set is `VCHAR` (%x21-7E), `obs-text` (%x80-FF), SP and
-    /// HTAB. CR, LF, NUL, every other control character and DEL are refused.
-    /// RFC 9110 §5.5's `field-content` additionally forbids a leading or
-    /// trailing SP or HTAB, and that placement rule is deliberately not enforced
-    /// here. §10.3's concern is the three characters an intermediary translating
-    /// the message could exploit, and all three are refused. Refusing a value
-    /// with a stray leading space would turn a request that every other HTTP/3
-    /// implementation accepts into a stream error.
+    /// The accepted set is `VCHAR` (%x21-7E), `obs-text` (%x80-FF), SP and HTAB. CR, LF, NUL, every
+    /// other control character and DEL are refused. RFC 9110 §5.5's `field-content` additionally
+    /// forbids a leading or trailing SP or HTAB, and that placement rule is deliberately not
+    /// enforced here. §10.3's concern is the three characters an intermediary translating the
+    /// message could exploit, and all three are refused. Refusing a value with a stray leading
+    /// space would turn a request that every other HTTP/3 implementation accepts into a stream
+    /// error.
     pub fn parse(value: &[u8]) -> Option<Self> {
         is_field_value(value).then(|| Self(value.into()))
     }
 
     /// [`Self::parse`] for a value that is already an owned buffer.
     ///
-    /// The same octets are accepted and refused. The buffer becomes the value.
-    /// One with spare capacity, such as a Huffman decoder's output, is shrunk to
-    /// its length, which can reallocate.
+    /// The same octets are accepted and refused. The buffer becomes the value. One with spare
+    /// capacity, such as a Huffman decoder's output, is shrunk to its length, which can reallocate.
     pub(crate) fn from_vec(value: Vec<u8>) -> Option<Self> {
         is_field_value(&value).then(|| Self(value.into_boxed_slice()))
     }
@@ -236,15 +223,13 @@ impl fmt::Debug for FieldValue {
 
 /// The field lines of a request or a response, in the order they arrived.
 ///
-/// A list rather than a map, because a field section is a list: RFC 9110 §5.3
-/// lets a name repeat, and the order of the values under one name is part of
-/// what they mean. Lookups walk it, which is fast for the two or three fields a
-/// CONNECT request carries.
+/// A list rather than a map, because a field section is a list: RFC 9110 §5.3 lets a name repeat,
+/// and the order of the values under one name is part of what they mean. Lookups walk it, which is
+/// fast for the two or three fields a CONNECT request carries.
 ///
-/// Names are compared without regard to case. On the wire they are lowercase
-/// already, because RFC 9114 §4.2 makes an uppercase one malformed and
-/// [`super::request`] enforces it. The case folding keeps a lookup correct
-/// without depending on that rule being enforced elsewhere.
+/// Names are compared without regard to case. On the wire they are lowercase already, because RFC
+/// 9114 §4.2 makes an uppercase one malformed and [`super::request`] enforces it. The case folding
+/// keeps a lookup correct without depending on that rule being enforced elsewhere.
 #[derive(Debug, Clone, Default)]
 pub struct Fields(Vec<(Box<str>, FieldValue)>);
 
@@ -256,12 +241,11 @@ impl Fields {
 
     /// Adds a field, keeping every value a repeated name already had.
     ///
-    /// The name must be a lowercase token, since it goes on the wire as it is
-    /// given and RFC 9114 §4.2 makes an uppercase one malformed. Asserted in
-    /// debug builds, and for the reason [`FieldValue::from_static`] gives: every
-    /// name this server appends is a literal in this tree or one
-    /// [`field_name`] has already accepted, so a violation is a bug rather than
-    /// something a peer can provoke. A release build does not panic over it.
+    /// The name must be a lowercase token, since it goes on the wire as it is given and RFC 9114
+    /// §4.2 makes an uppercase one malformed. Asserted in debug builds, and for the reason
+    /// [`FieldValue::from_static`] gives: every name this server appends is a literal in this tree
+    /// or one [`field_name`] has already accepted, so a violation is a bug rather than something a
+    /// peer can provoke. A release build does not panic over it.
     pub fn append(&mut self, name: impl Into<Box<str>>, value: FieldValue) {
         let name = name.into();
         debug_assert!(
@@ -319,44 +303,40 @@ impl<N: Into<Box<str>>> FromIterator<(N, FieldValue)> for Fields {
     }
 }
 
-/// A request: the pseudo-headers of RFC 9114 §4.3, then the fields that followed
-/// them.
+/// A request: the pseudo-headers of RFC 9114 §4.3, then the fields that followed them.
 ///
-/// [`super::request`] builds one out of a decoded field section, which is where
-/// every rule that makes a request malformed is applied: by the time one of
-/// these exists, all of them have been passed. The suite's client builds them
-/// too, with [`Request::new`], because the pseudo-headers a client sends are the
-/// pseudo-headers a server reads.
+/// [`super::request`] builds one out of a decoded field section, which is where every rule that
+/// makes a request malformed is applied: by the time one of these exists, all of them have been
+/// passed. The suite's client builds them too, with [`Request::new`], because the pseudo-headers a
+/// client sends are the pseudo-headers a server reads.
 #[derive(Debug, Clone)]
 pub struct Request {
     /// The `:method` pseudo-header.
     pub method: Method,
-    /// The `:scheme` pseudo-header, which a classic CONNECT omits
-    /// (RFC 9114 §4.4).
+    /// The `:scheme` pseudo-header, which a classic CONNECT omits (RFC 9114 §4.4).
     pub scheme: Option<Box<str>>,
     /// The authority this request names.
     ///
-    /// Its `:authority` pseudo-header, or the Host field where RFC 9114 §4.3.1
-    /// lets that stand in for one. The two are required to agree, so which of
-    /// them it came from changes nothing downstream.
+    /// Its `:authority` pseudo-header, or the Host field where RFC 9114 §4.3.1 lets that stand in
+    /// for one. The two are required to agree, so which of them it came from changes nothing
+    /// downstream.
     pub authority: Option<Box<str>>,
     /// The path part of `:path`: everything before the first "?".
     ///
-    /// RFC 9114 §4.3.1 makes `:path` "the path and query parts of the target
-    /// URI", and the two are kept apart here because the RFC 9298 template is
-    /// one rule about the path and another about the query.
+    /// RFC 9114 §4.3.1 makes `:path` "the path and query parts of the target URI", and the two are
+    /// kept apart here because the RFC 9298 template is one rule about the path and another about
+    /// the query.
     pub path: Option<Box<str>>,
     /// The query part of `:path`: whatever followed the first "?".
     ///
-    /// `Some("")` for a `:path` ending in "?", which is a query that is present
-    /// and empty rather than one that is absent.
+    /// `Some("")` for a `:path` ending in "?", which is a query that is present and empty rather
+    /// than one that is absent.
     pub query: Option<Box<str>>,
     /// The `:protocol` pseudo-header of an extended CONNECT (RFC 8441 §4).
     ///
-    /// Kept as the token that arrived rather than mapped onto a fixed set, so a
-    /// protocol this server does not implement can be answered with the 501
-    /// RFC 9220 §3 calls for instead of being rejected as malformed before
-    /// anything has looked at it.
+    /// Kept as the token that arrived rather than mapped onto a fixed set, so a protocol this
+    /// server does not implement can be answered with the 501 RFC 9220 §3 calls for instead of
+    /// being rejected as malformed before anything has looked at it.
     pub protocol: Option<Box<str>>,
     /// The regular field lines, in the order they arrived.
     pub fields: Fields,
@@ -365,8 +345,8 @@ pub struct Request {
 impl Request {
     /// A request carrying `method` and nothing else.
     ///
-    /// The parser fills every field at once and has no use for this; it is here
-    /// for the suite's client, which sets one pseudo-header at a time.
+    /// The parser fills every field at once and has no use for this; it is here for the suite's
+    /// client, which sets one pseudo-header at a time.
     pub fn new(method: Method) -> Self {
         Self {
             method,
@@ -382,8 +362,8 @@ impl Request {
 
 /// One RFC 9110 §5.6.2 `token`, if `bytes` are one.
 ///
-/// One or more `tchar` and nothing else. Case is kept, since a token is
-/// case-sensitive unless the rule that uses it says otherwise.
+/// One or more `tchar` and nothing else. Case is kept, since a token is case-sensitive unless the
+/// rule that uses it says otherwise.
 pub fn token(bytes: &[u8]) -> Option<&str> {
     if bytes.is_empty() || !bytes.iter().all(|byte| is_tchar(*byte)) {
         return None;
@@ -395,26 +375,24 @@ pub fn token(bytes: &[u8]) -> Option<&str> {
 
 /// The name of one field line, if it is one this server will accept.
 ///
-/// Lowercase `tchar` and at least one of them: [`token`] restricted by RFC 9114
-/// §4.2's rule that a field name arriving with an uppercase character makes the
-/// message malformed. Written as that restriction rather than as its own loop,
-/// so the two cannot come to disagree about what a `tchar` is. Shared with the
-/// suite's client, which holds the server to the same rule in the other
+/// Lowercase `tchar` and at least one of them: [`token`] restricted by RFC 9114 §4.2's rule that a
+/// field name arriving with an uppercase character makes the message malformed. Written as that
+/// restriction rather than as its own loop, so the two cannot come to disagree about what a `tchar`
+/// is. Shared with the suite's client, which holds the server to the same rule in the other
 /// direction.
 pub fn field_name(bytes: &[u8]) -> Option<&str> {
     token(bytes).filter(|name| !name.bytes().any(|byte| byte.is_ascii_uppercase()))
 }
 
-/// The fields RFC 9110 §7.6.1 names as connection-specific, and `connection`
-/// itself, as HTTP/3 spells field names.
+/// The fields RFC 9110 §7.6.1 names as connection-specific, and `connection` itself, as HTTP/3
+/// spells field names.
 ///
-/// The list after `connection` is RFC 9110 §7.6.1's: "Proxy-Connection",
-/// "Keep-Alive", "TE", "Transfer-Encoding" and "Upgrade". RFC 9114 §4.2 makes
-/// a message that carries any of them malformed, except TE in a request. Each
-/// user says which of them it judges: the client half all six in a response
-/// ([`super::response::build_response`]), the server's request decoder
-/// `connection` and the value of `te` ([`super::request`]), and
-/// `crate::tunnel` the other four in a request.
+/// The list after `connection` is RFC 9110 §7.6.1's: "Proxy-Connection", "Keep-Alive", "TE",
+/// "Transfer-Encoding" and "Upgrade". RFC 9114 §4.2 makes a message that carries any of them
+/// malformed, except TE in a request. Each user says which of them it judges: the client half all
+/// six in a response ([`super::response::build_response`]), the server's request decoder
+/// `connection` and the value of `te` ([`super::request`]), and `crate::tunnel` the other four in a
+/// request.
 pub(crate) const CONNECTION_SPECIFIC_FIELDS: [&str; 6] = [
     "connection",
     "proxy-connection",
@@ -455,8 +433,8 @@ mod tests {
             .collect()
     }
 
-    /// A lookup folds case, so nothing depends on RFC 9114 §4.2's lowercase rule
-    /// having been enforced somewhere else.
+    /// A lookup folds case, so nothing depends on RFC 9114 §4.2's lowercase rule having been
+    /// enforced somewhere else.
     #[test]
     fn a_lookup_ignores_the_case_of_the_name() {
         let fields = fields(&[("proxy-authorization", "Basic dXNlcjE6czNjcmV0")]);
@@ -479,8 +457,8 @@ mod tests {
         assert!(!fields.contains("authorization"));
     }
 
-    /// A repeated name keeps every value, in the order they arrived: this is
-    /// what lets `auth` try each credential the client sent.
+    /// A repeated name keeps every value, in the order they arrived: this is what lets `auth` try
+    /// each credential the client sent.
     #[test]
     fn a_repeated_name_keeps_every_value_in_order() {
         let fields = fields(&[
@@ -548,8 +526,7 @@ mod tests {
         }
     }
 
-    /// RFC 9114 §10.3's rule, whose point is that CR, LF and NUL never reach a
-    /// downstream parser.
+    /// RFC 9114 §10.3's rule, whose point is that CR, LF and NUL never reach a downstream parser.
     #[test]
     fn a_field_value_admits_obs_text_but_no_control_characters() {
         for value in [
@@ -618,8 +595,8 @@ mod tests {
         }
     }
 
-    /// The method this server serves is a variant; every other token survives so
-    /// it can be answered with a 501.
+    /// The method this server serves is a variant; every other token survives so it can be answered
+    /// with a 501.
     #[test]
     fn a_method_is_a_token_and_connect_is_the_one_that_matters() {
         assert_eq!(Method::parse(b"CONNECT"), Some(Method::Connect));

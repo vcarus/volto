@@ -1,9 +1,8 @@
 //! `bauta`'s UDP path, against the real server.
 //!
-//! Each test opens a SOCKS5 UDP association through a `bauta` in front of a
-//! [`TestServer`], and sends datagrams to UDP targets on loopback through it.
-//! The server is volto's own, so these tests check that the two ends agree;
-//! they do not check the client against an independent server.
+//! Each test opens a SOCKS5 UDP association through a `bauta` in front of a [`TestServer`], and
+//! sends datagrams to UDP targets on loopback through it. The server is volto's own, so these tests
+//! check that the two ends agree; they do not check the client against an independent server.
 
 mod common;
 
@@ -34,8 +33,7 @@ use volto::{capsule, datagram};
 /// How long a test waits for a datagram that must not come.
 const SILENCE: Duration = Duration::from_millis(500);
 
-/// Sends `payload` to `target`, an IPv4 address, through the association at
-/// `relay`.
+/// Sends `payload` to `target`, an IPv4 address, through the association at `relay`.
 async fn send(socket: &UdpSocket, relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
     socket
         .send_to(&udp_datagram(target, payload), relay)
@@ -43,12 +41,10 @@ async fn send(socket: &UdpSocket, relay: SocketAddr, target: SocketAddr, payload
         .expect("send a datagram");
 }
 
-/// The next datagram on `socket` from `relay`, as the target its header names
-/// and its payload.
+/// The next datagram on `socket` from `relay`, as the target its header names and its payload.
 ///
-/// A datagram from any other sender is skipped: the socket's ephemeral port
-/// may have been another test's a moment ago, and that test's server or
-/// forwarder can still be sending to it.
+/// A datagram from any other sender is skipped: the socket's ephemeral port may have been another
+/// test's a moment ago, and that test's server or forwarder can still be sending to it.
 async fn receive(socket: &UdpSocket, relay: SocketAddr) -> (SocketAddr, Vec<u8>) {
     let deadline = tokio::time::Instant::now() + TIMEOUT;
     let mut datagram = vec![0; 65536];
@@ -74,8 +70,8 @@ async fn receive(socket: &UdpSocket, relay: SocketAddr) -> (SocketAddr, Vec<u8>)
     )
 }
 
-/// Asserts that nothing arrives on `socket` from `relay` for [`SILENCE`].
-/// Datagrams from other senders are skipped, as in [`receive`].
+/// Asserts that nothing arrives on `socket` from `relay` for [`SILENCE`]. Datagrams from other
+/// senders are skipped, as in [`receive`].
 async fn assert_silent(socket: &UdpSocket, relay: SocketAddr) {
     let deadline = tokio::time::Instant::now() + SILENCE;
     let mut datagram = vec![0; 65536];
@@ -90,8 +86,8 @@ async fn assert_silent(socket: &UdpSocket, relay: SocketAddr) {
     }
 }
 
-/// One datagram goes to the target, and its reply comes back with a header
-/// that names the target, on each datapath.
+/// One datagram goes to the target, and its reply comes back with a header that names the target,
+/// on each datapath.
 #[tokio::test]
 async fn one_datagram_goes_out_and_back() {
     let server = TestServer::start().await;
@@ -110,9 +106,8 @@ async fn one_datagram_goes_out_and_back() {
     }
 }
 
-/// A server with an `obfuscation_key` and a `bauta` with the same key carry a
-/// UDP association on each datapath, while a plain client on the same port
-/// carries a UDP session at the same time.
+/// A server with an `obfuscation_key` and a `bauta` with the same key carry a UDP association on
+/// each datapath, while a plain client on the same port carries a UDP session at the same time.
 #[tokio::test]
 async fn a_masked_bauta_and_a_plain_client_carry_udp_on_one_port() {
     let server =
@@ -146,16 +141,14 @@ async fn a_masked_bauta_and_a_plain_client_carry_udp_on_one_port() {
     }
 }
 
-/// A server with `obfuscation_key`, for the tests of the wire between it and a
-/// masked `bauta`.
+/// A server with `obfuscation_key`, for the tests of the wire between it and a masked `bauta`.
 async fn masked_server() -> TestServer {
     TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", obfuscation(OBFUSCATION_KEY))).await
 }
 
-/// [`masked_server`] with the SNI gate on, which refuses a long header of any
-/// version but 1. A datagram the server cannot identify then draws nothing:
-/// quinn drops a short header for no connection without a reply, since the
-/// server sends no Stateless Reset.
+/// [`masked_server`] with the SNI gate on, which refuses a long header of any version but 1. A
+/// datagram the server cannot identify then draws nothing: quinn drops a short header for no
+/// connection without a reply, since the server sends no Stateless Reset.
 async fn gated_masked_server() -> TestServer {
     TestServer::start_with(&format!("{}{GATE_LOCALHOST}", obfuscation(OBFUSCATION_KEY))).await
 }
@@ -181,22 +174,19 @@ async fn echo_through(tunnel: &mut TcpStream, payload: &[u8]) {
     assert!(back == payload, "the echo is the payload");
 }
 
-/// A pattern matcher on the path between a masked `bauta` and the server
-/// cannot recognise the datagrams as QUIC, while they carry a TCP tunnel and
-/// a UDP association.
+/// A pattern matcher on the path between a masked `bauta` and the server cannot recognise the
+/// datagrams as QUIC, while they carry a TCP tunnel and a UDP association.
 ///
-/// No datagram starts with a version 1 long header, and no datagram has the
-/// version 1 at bytes 1 to 4 whatever its first byte.
+/// No datagram starts with a version 1 long header, and no datagram has the version 1 at bytes 1 to
+/// 4 whatever its first byte.
 ///
-/// The first byte, over at least 2000 datagrams, takes more than 192 values.
-/// In each direction, over at least 500 datagrams, it has its top bit set in
-/// at least a quarter of them. The mask makes the byte uniform. The chance
-/// that 2000 uniform bytes miss 64 values or more is below C(256, 64) *
-/// (3/4)^2000, which is under 2^-600, and the chance that fewer than a
-/// quarter of 500 have the top bit is below e^-62 (Hoeffding), so neither
-/// bound fails by chance. Unmasked, the top bit is the long header bit, which
-/// only the few packets of a handshake have, so a direction left unmasked
-/// fails the second bound.
+/// The first byte, over at least 2000 datagrams, takes more than 192 values. In each direction,
+/// over at least 500 datagrams, it has its top bit set in at least a quarter of them. The mask
+/// makes the byte uniform. The chance that 2000 uniform bytes miss 64 values or more is below
+/// C(256, 64) * (3/4)^2000, which is under 2^-600, and the chance that fewer than a quarter of 500
+/// have the top bit is below e^-62 (Hoeffding), so neither bound fails by chance. Unmasked, the top
+/// bit is the long header bit, which only the few packets of a handshake have, so a direction left
+/// unmasked fails the second bound.
 #[tokio::test]
 async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic() {
     let server = masked_server().await;
@@ -249,10 +239,9 @@ async fn the_datagrams_between_a_masked_bauta_and_the_server_do_not_read_as_quic
     }
 }
 
-/// Sends `flight` to `server` from a new socket, asserts that the server
-/// logged each datagram as a replay, and returns what came back from the
-/// server until nothing came for [`SILENCE`]. Datagrams from other senders are
-/// skipped, as in [`receive`].
+/// Sends `flight` to `server` from a new socket, asserts that the server logged each datagram as a
+/// replay, and returns what came back from the server until nothing came for [`SILENCE`]. Datagrams
+/// from other senders are skipped, as in [`receive`].
 async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mark = log.mark();
     let prober = client_socket().await;
@@ -284,24 +273,20 @@ async fn replay(log: &SharedBuffer, server: &TestServer, flight: &[Vec<u8>]) -> 
     answers
 }
 
-/// The first flight of a masked `bauta`, recorded on the path and sent again
-/// from another socket to a server with the SNI gate, draws no datagram from
-/// the server, and the server logs each datagram as a replay. A plain client
-/// on the same port goes on working throughout.
+/// The first flight of a masked `bauta`, recorded on the path and sent again from another socket to
+/// a server with the SNI gate, draws no datagram from the server, and the server logs each datagram
+/// as a replay. A plain client on the same port goes on working throughout.
 ///
-/// The server passes a refused datagram up as it arrived, as bytes it cannot
-/// identify, and the gate and quinn answer such bytes with nothing. The
-/// replay is sent twice: while `bauta`'s connection is open, and once the
-/// connection has ended and its drain is over, when quinn has forgotten its
-/// connection IDs and would answer an admitted replay as a new handshake. The
-/// drain lasts three probe timeouts after the closing line, and the test waits
-/// until the server's endpoint holds only the plain client's connection, which
-/// is when quinn has removed `bauta`'s connection IDs.
+/// The server passes a refused datagram up as it arrived, as bytes it cannot identify, and the gate
+/// and quinn answer such bytes with nothing. The replay is sent twice: while `bauta`'s connection
+/// is open, and once the connection has ended and its drain is over, when quinn has forgotten its
+/// connection IDs and would answer an admitted replay as a new handshake. The drain lasts three
+/// probe timeouts after the closing line, and the test waits until the server's endpoint holds only
+/// the plain client's connection, which is when quinn has removed `bauta`'s connection IDs.
 ///
-/// The server answers a first flight it admits on loopback within
-/// milliseconds (the unit test `a_good_first_flight_is_answered_at_once`
-/// bounds it), so [`SILENCE`] is many times that. Its ClientHello has a
-/// post-quantum key share, so the flight is at least two datagrams.
+/// The server answers a first flight it admits on loopback within milliseconds (the unit test
+/// `a_good_first_flight_is_answered_at_once` bounds it), so [`SILENCE`] is many times that. Its
+/// ClientHello has a post-quantum key share, so the flight is at least two datagrams.
 #[tokio::test]
 async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     let log = SharedBuffer::shared("volto=debug");
@@ -315,8 +300,8 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
     let mut plain_tunnel = open_tcp_tunnel(&mut plain, &target.to_string()).await;
     echoes(&mut plain_tunnel, b"plain, before").await;
 
-    // A ClientHello in two datagrams under one 16-byte connection ID, and
-    // whatever a loaded runner had `bauta` send again before the answer.
+    // A ClientHello in two datagrams under one 16-byte connection ID, and whatever a loaded runner
+    // had `bauta` send again before the answer.
     let flight = forwarder.first_flight();
     assert!(flight.len() >= 2, "{} datagrams", flight.len());
     let first = [unmasked(&flight[0]), unmasked(&flight[1])];
@@ -348,13 +333,11 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
 /// No answer, as [`replay`] returns them.
 const NONE: [Vec<u8>; 0] = [];
 
-/// A replayed first flight never draws the handshake from a server without
-/// the SNI gate either.
+/// A replayed first flight never draws the handshake from a server without the SNI gate either.
 ///
-/// The refused datagrams go up as they arrived. quinn answers a long header
-/// of an unknown version in a datagram of 1200 bytes or more with a Version
-/// Negotiation packet, as it answers noise, and a masked first byte has the
-/// long header bit about half the time. That is all that may come back.
+/// The refused datagrams go up as they arrived. quinn answers a long header of an unknown version
+/// in a datagram of 1200 bytes or more with a Version Negotiation packet, as it answers noise, and
+/// a masked first byte has the long header bit about half the time. That is all that may come back.
 #[tokio::test]
 async fn a_replayed_first_flight_draws_no_handshake_from_a_server_without_the_gate() {
     let log = SharedBuffer::shared("volto=debug");
@@ -377,16 +360,14 @@ async fn a_replayed_first_flight_draws_no_handshake_from_a_server_without_the_ga
     echo_through(&mut tunnel, b"after").await;
 }
 
-/// A masked handshake completes and the server refuses none of its first
-/// datagrams when the path loses, once, the first datagram from `bauta`, or
-/// the server's whole first flight.
+/// A masked handshake completes and the server refuses none of its first datagrams when the path
+/// loses, once, the first datagram from `bauta`, or the server's whole first flight.
 ///
-/// With the server's flight lost, `bauta` has heard nothing, so it sends its
-/// first Initial again under its first connection ID, and the server has
-/// admitted that ID before. The packet number is new, so the tail is new and
-/// the datagram is admitted. With only the client's first datagram lost, the
-/// second one of its flight draws the server's acknowledgement, and `bauta`
-/// sends what was lost under the server's connection ID.
+/// With the server's flight lost, `bauta` has heard nothing, so it sends its first Initial again
+/// under its first connection ID, and the server has admitted that ID before. The packet number is
+/// new, so the tail is new and the datagram is admitted. With only the client's first datagram
+/// lost, the second one of its flight draws the server's acknowledgement, and `bauta` sends what
+/// was lost under the server's connection ID.
 #[tokio::test]
 async fn a_handshake_completes_when_a_first_datagram_is_lost() {
     let log = SharedBuffer::shared("volto=debug");
@@ -407,22 +388,21 @@ async fn a_handshake_completes_when_a_first_datagram_is_lost() {
     }
 }
 
-/// Whether `datagram` starts with a QUIC version 1 Retry packet: the first
-/// byte of a long header of type 3 (RFC 9000 section 17.2.5), and version 1.
+/// Whether `datagram` starts with a QUIC version 1 Retry packet: the first byte of a long header of
+/// type 3 (RFC 9000 section 17.2.5), and version 1.
 fn is_retry(datagram: &[u8]) -> bool {
     datagram.first().is_some_and(|first| first & 0xf0 == 0xf0)
         && datagram.get(1..5) == Some(&[0, 0, 0, 1][..])
 }
 
-/// At `max_connections`, a server with `obfuscation_key` asks a plain
-/// newcomer for a Retry, and evicts for a masked `bauta` at once.
+/// At `max_connections`, a server with `obfuscation_key` asks a plain newcomer for a Retry, and
+/// evicts for a masked `bauta` at once.
 ///
-/// The layer admitted `bauta`'s first datagram as fresh and from a holder of
-/// the key, once, which is what a Retry would establish. So the server treats
-/// it as a validated address: the forwarder sees no Retry, the server logs no
-/// request to validate, and `bauta` takes the slot of the plain newcomer,
-/// which never authenticated. The server's first answer to `bauta` is its
-/// handshake flight, at least 1200 bytes, where a Retry carries no padding.
+/// The layer admitted `bauta`'s first datagram as fresh and from a holder of the key, once, which
+/// is what a Retry would establish. So the server treats it as a validated address: the forwarder
+/// sees no Retry, the server logs no request to validate, and `bauta` takes the slot of the plain
+/// newcomer, which never authenticated. The server's first answer to `bauta` is its handshake
+/// flight, at least 1200 bytes, where a Retry carries no padding.
 #[tokio::test]
 async fn a_full_server_asks_a_plain_newcomer_for_a_retry_and_not_a_masked_bauta() {
     let log = SharedBuffer::shared("volto=debug");
@@ -468,12 +448,12 @@ async fn a_full_server_asks_a_plain_newcomer_for_a_retry_and_not_a_masked_bauta(
     assert!(answer.len() >= 1200, "{} bytes", answer.len());
 }
 
-/// Many datagrams cross in both directions. The order they arrive in is not
-/// asserted. Each round stays under the queue of one flow.
+/// Many datagrams cross in both directions. The order they arrive in is not asserted. Each round
+/// stays under the queue of one flow.
 ///
-/// One round trip opens the flow first. A burst on a flow whose session the
-/// server has not set up yet is cut to the few datagrams the server holds
-/// for a session that has not claimed them (`EARLY_DATAGRAMS`), as UDP may.
+/// One round trip opens the flow first. A burst on a flow whose session the server has not set up
+/// yet is cut to the few datagrams the server holds for a session that has not claimed them
+/// (`EARLY_DATAGRAMS`), as UDP may.
 #[tokio::test]
 async fn many_datagrams_cross_in_both_directions() {
     let server = TestServer::start().await;
@@ -501,14 +481,13 @@ async fn many_datagrams_cross_in_both_directions() {
     }
 }
 
-/// A payload too large for a QUIC datagram travels as a capsule on the
-/// request stream, before the response and after it, and reaches the target
-/// whole.
+/// A payload too large for a QUIC datagram travels as a capsule on the request stream, before the
+/// response and after it, and reaches the target whole.
 #[tokio::test]
 async fn a_payload_larger_than_a_quic_datagram_carries() {
     let server = TestServer::start().await;
-    // The reply is the length received, which fits in a datagram. A reply as
-    // large as the payload would be dropped by the server (RFC 9298 §6.1).
+    // The reply is the length received, which fits in a datagram. A reply as large as the payload
+    // would be dropped by the server (RFC 9298 §6.1).
     let target = spawn_udp_target(|packet| {
         Some(
             u32::try_from(packet.len())
@@ -532,8 +511,8 @@ async fn a_payload_larger_than_a_quic_datagram_carries() {
     }
 }
 
-/// Two targets in one association, and two associations, each get only
-/// their own replies, under the header of the target that sent them.
+/// Two targets in one association, and two associations, each get only their own replies, under the
+/// header of the target that sent them.
 #[tokio::test]
 async fn two_targets_and_two_associations_do_not_cross() {
     let server = TestServer::start().await;
@@ -574,9 +553,9 @@ async fn two_targets_and_two_associations_do_not_cross() {
     }
 }
 
-/// A target the server refuses gets no reply and costs the association
-/// nothing: the next target still works. The refusal is kept, so the server
-/// is asked about the refused target once, not once per datagram.
+/// A target the server refuses gets no reply and costs the association nothing: the next target
+/// still works. The refusal is kept, so the server is asked about the refused target once, not once
+/// per datagram.
 #[tokio::test]
 async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
     let log = SharedBuffer::shared("volto=debug");
@@ -608,15 +587,14 @@ async fn a_refused_target_drops_quietly_and_the_association_goes_on() {
     assert_eq!(asked, 1, "the server was asked about the refused target");
 }
 
-/// The flows of every association together stop at the link's bound, and a
-/// `CONNECT` made then gets its tunnel at once.
+/// The flows of every association together stop at the link's bound, and a `CONNECT` made then gets
+/// its tunnel at once.
 ///
-/// The server allows the bound and two more tunnels on one connection. The
-/// first association fills the bound. The second one's two targets are then
-/// dropped, and counted under a reason of their own. Without the shared bound
-/// they would take the last two tunnels, and the server would refuse the
-/// `CONNECT` with 503. Last, the first association opens a new target by
-/// ending its own flow used longest ago.
+/// The server allows the bound and two more tunnels on one connection. The first association fills
+/// the bound. The second one's two targets are then dropped, and counted under a reason of their
+/// own. Without the shared bound they would take the last two tunnels, and the server would refuse
+/// the `CONNECT` with 503. Last, the first association opens a new target by ending its own flow
+/// used longest ago.
 #[tokio::test]
 async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
     let log = SharedBuffer::shared("volto=debug");
@@ -683,8 +661,8 @@ async fn udp_flows_stop_at_the_links_bound_and_leave_room_for_a_connect() {
     .await;
 }
 
-/// Closing the association's TCP connection ends its flows, and the server
-/// sees each of its sessions finished.
+/// Closing the association's TCP connection ends its flows, and the server sees each of its
+/// sessions finished.
 #[tokio::test]
 async fn the_association_ends_with_its_tcp_connection() {
     let log = SharedBuffer::shared("volto=debug");
@@ -729,8 +707,8 @@ async fn the_association_ends_with_its_tcp_connection() {
     }
 }
 
-/// A server restarted between two datagrams is reached on a new connection,
-/// and the second datagram gets its reply.
+/// A server restarted between two datagrams is reached on a new connection, and the second datagram
+/// gets its reply.
 #[tokio::test]
 async fn a_restarted_server_is_reached_on_a_new_connection() {
     let mut server = TestServer::start_with(&format!("shutdown_grace = 0\n{ALLOW_PRIVATE}")).await;
@@ -771,14 +749,13 @@ async fn a_datagram_from_another_address_is_ignored() {
     );
 }
 
-/// After a GOAWAY, a flow that is already open goes on. Once the association
-/// has ended and nothing else holds the connection, the client closes it.
+/// After a GOAWAY, a flow that is already open goes on. Once the association has ended and nothing
+/// else holds the connection, the client closes it.
 ///
-/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in
-/// the GOAWAY test of `it_bauta_tcp`: volto closes a drained connection
-/// itself, so only a server that waits shows whether the client closes. This
-/// one answers the one request 200 and echoes its datagrams. It sends GOAWAY
-/// before the first echo, then echoes the second datagram, then waits.
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in the GOAWAY test
+/// of `it_bauta_tcp`: volto closes a drained connection itself, so only a server that waits shows
+/// whether the client closes. This one answers the one request 200 and echoes its datagrams. It
+/// sends GOAWAY before the first echo, then echoes the second datagram, then waits.
 #[tokio::test]
 async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
     let (endpoint, ca) = common::h3_server_endpoint();
@@ -843,15 +820,14 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
     assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
 }
 
-/// A DATAGRAM capsule with Context ID 0 whose payload is longer than 65527
-/// bytes aborts the stream with H3_DATAGRAM_ERROR (RFC 9298 §5), in both
-/// directions: the client resets its sending half and stops the server's.
+/// A DATAGRAM capsule with Context ID 0 whose payload is longer than 65527 bytes aborts the stream
+/// with H3_DATAGRAM_ERROR (RFC 9298 §5), in both directions: the client resets its sending half and
+/// stops the server's.
 ///
-/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in
-/// the test above, because volto never sends such a capsule. It answers the
-/// one request 200 and writes one capsule of 65528 bytes of payload on the
-/// request stream, then reads the stream until the client ends it, and waits
-/// for the client's STOP_SENDING on its own half.
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in the test above,
+/// because volto never sends such a capsule. It answers the one request 200 and writes one capsule
+/// of 65528 bytes of payload on the request stream, then reads the stream until the client ends it,
+/// and waits for the client's STOP_SENDING on its own half.
 #[tokio::test]
 async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
     let (endpoint, ca) = common::h3_server_endpoint();

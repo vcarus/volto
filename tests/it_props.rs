@@ -1,30 +1,26 @@
-//! Property tests over the hand-rolled parsers that read untrusted bytes, and
-//! over the destination policy's IPv6 forms that carry an IPv4 address.
+//! Property tests over the hand-rolled parsers that read untrusted bytes, and over the destination
+//! policy's IPv6 forms that carry an IPv4 address.
 //!
-//! `datagram`, `capsule`, `tunnel::udp::parse_target` and `client::socks5` all
-//! decode input a peer controls, and all four are small enough that the
-//! interesting failures are not "the happy path is wrong" but "some prefix,
-//! some chunking, some length nobody wrote a case for". The unit tests next to
-//! each module pin the cases a human thought of; these pin the shape of the
-//! answer for every input in a range, which is where a truncation or an
-//! off-by-one hides.
+//! `datagram`, `capsule`, `tunnel::udp::parse_target` and `client::socks5` all decode input a peer
+//! controls, and all four are small enough that the interesting failures are not "the happy path is
+//! wrong" but "some prefix, some chunking, some length nobody wrote a case for". The unit tests
+//! next to each module pin the cases a human thought of; these pin the shape of the answer for
+//! every input in a range, which is where a truncation or an off-by-one hides.
 //!
-//! The `datagram`, `capsule`, `authority` and `socks5` fuzz targets under
-//! `fuzz/` reach the same parsers and run once a day. This file states
-//! properties those targets do not assert, such as decoding that does not
-//! depend on chunking, runs them on stable Rust in every CI run, and shrinks a
-//! failure to a minimal case. The destination policy has no fuzz target. Run
-//! more cases with:
+//! The `datagram`, `capsule`, `authority` and `socks5` fuzz targets under `fuzz/` reach the same
+//! parsers and run once a day. This file states properties those targets do not assert, such as
+//! decoding that does not depend on chunking, runs them on stable Rust in every CI run, and shrinks
+//! a failure to a minimal case. The destination policy has no fuzz target. Run more cases with:
 //!
 //! ```sh
 //! PROPTEST_CASES=100000 cargo test --release --test it_props
 //! ```
 //!
-//! `PROPTEST_CASES` is honoured by every property here: the per-property case
-//! counts below are defaults for CI, applied only when the variable is unset.
+//! `PROPTEST_CASES` is honoured by every property here: the per-property case counts below are
+//! defaults for CI, applied only when the variable is unset.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the generated inputs have the lengths this file chose for them.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the generated
+// inputs have the lengths this file chose for them.
 #![allow(clippy::as_conversions)]
 
 #[path = "common/proptest_support.rs"]
@@ -54,8 +50,8 @@ const PREFIX: &str = "/.well-known/masque/udp/";
 
 /// Varints across all four length classes, with the boundaries oversampled.
 ///
-/// A uniform `0..=VARINT_MAX` would spend almost every case on 8-byte encodings
-/// and never see a 1-byte one.
+/// A uniform `0..=VARINT_MAX` would spend almost every case on 8-byte encodings and never see a
+/// 1-byte one.
 fn any_varint() -> impl Strategy<Value = u64> {
     prop_oneof![
         2 => 0u64..=0x3f,
@@ -86,9 +82,9 @@ fn any_quarter_stream_id() -> impl Strategy<Value = u64> {
     ]
 }
 
-/// Writes `value` as a varint of any length that can hold it, not necessarily
-/// the shortest -- which RFC 9000 §16 explicitly permits and `put_varint`, which
-/// only ever emits the shortest, cannot produce.
+/// Writes `value` as a varint of any length that can hold it, not necessarily the shortest -- which
+/// RFC 9000 §16 explicitly permits and `put_varint`, which only ever emits the shortest, cannot
+/// produce.
 fn put_padded_varint(buf: &mut BytesMut, value: u64, length: prop::sample::Index) {
     let lengths: Vec<usize> = [1usize, 2, 4, 8]
         .into_iter()
@@ -98,9 +94,8 @@ fn put_padded_varint(buf: &mut BytesMut, value: u64, length: prop::sample::Index
     put_varint_in(buf, value, *length.get(&lengths));
 }
 
-/// Bytes aimed at every branch of `datagram::decode`: long noise, short noise
-/// (where the two truncation errors live), and well-formed datagrams cut at an
-/// arbitrary point.
+/// Bytes aimed at every branch of `datagram::decode`: long noise, short noise (where the two
+/// truncation errors live), and well-formed datagrams cut at an arbitrary point.
 fn datagram_ish_bytes() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         3 => prop::collection::vec(any::<u8>(), 0..1500),
@@ -121,8 +116,8 @@ fn datagram_ish_bytes() -> impl Strategy<Value = Vec<u8>> {
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// Round trip: what `put_varint` writes, `take_varint` reads back, in
-    /// exactly `varint_len` bytes, leaving whatever followed it untouched.
+    /// Round trip: what `put_varint` writes, `take_varint` reads back, in exactly `varint_len`
+    /// bytes, leaving whatever followed it untouched.
     #[test]
     fn a_varint_round_trips_and_leaves_the_remainder_alone(
         value in any_varint(),
@@ -144,8 +139,8 @@ proptest! {
         prop_assert_eq!(&bytes[..], &tail[..], "the remainder must be untouched");
     }
 
-    /// Every proper prefix of a varint is "need more bytes", never a value and
-    /// never a panic -- and `take_varint` must not consume on failure.
+    /// Every proper prefix of a varint is "need more bytes", never a value and never a panic -- and
+    /// `take_varint` must not consume on failure.
     #[test]
     fn every_proper_prefix_of_a_varint_needs_more_bytes(value in any_varint()) {
         let mut buf = BytesMut::new();
@@ -162,8 +157,8 @@ proptest! {
         }
     }
 
-    /// Dividing a legal QUIC stream id by four can never leave the Quarter
-    /// Stream ID range, so nothing legitimate is ever refused as too large.
+    /// Dividing a legal QUIC stream id by four can never leave the Quarter Stream ID range, so
+    /// nothing legitimate is ever refused as too large.
     #[test]
     fn a_quarter_stream_id_from_a_legal_stream_id_is_always_legal(
         stream_id in 0u64..=VARINT_MAX,
@@ -177,8 +172,8 @@ proptest! {
 proptest! {
     #![proptest_config(config(512))]
 
-    /// `encoded_len` predicts `encode`, and a datagram survives the round trip
-    /// with its three parts intact.
+    /// `encoded_len` predicts `encode`, and a datagram survives the round trip with its three parts
+    /// intact.
     #[test]
     fn a_datagram_round_trips(
         quarter_stream_id in any_quarter_stream_id(),
@@ -214,8 +209,8 @@ proptest! {
         prop_assert_eq!(&decoded.payload[..], &payload[..]);
     }
 
-    /// A Quarter Stream ID above the legal maximum is a connection error, not a
-    /// dropped datagram -- RFC 9297 §2.1 makes that a MUST, and only that class.
+    /// A Quarter Stream ID above the legal maximum is a connection error, not a dropped datagram --
+    /// RFC 9297 §2.1 makes that a MUST, and only that class.
     #[test]
     fn an_oversized_quarter_stream_id_is_a_connection_error(
         quarter_stream_id in (MAX_QUARTER_STREAM_ID + 1)..=VARINT_MAX,
@@ -229,9 +224,9 @@ proptest! {
         prop_assert!(error.is_connection_error());
     }
 
-    /// A varint may be written longer than it needs to be (RFC 9000 §16), and a
-    /// peer that does so must still be understood. `encode` is therefore a
-    /// normaliser, not the inverse of `decode`: same meaning, shorter bytes.
+    /// A varint may be written longer than it needs to be (RFC 9000 §16), and a peer that does so
+    /// must still be understood. `encode` is therefore a normaliser, not the inverse of `decode`:
+    /// same meaning, shorter bytes.
     #[test]
     fn a_non_minimally_encoded_datagram_decodes_to_the_same_values(
         quarter_stream_id in any_quarter_stream_id(),
@@ -250,19 +245,18 @@ proptest! {
         prop_assert_eq!(&decoded.payload[..], &payload[..]);
     }
 
-    /// Arbitrary bytes: never a panic, errors classified exactly as the unit
-    /// test `only_quarter_stream_id_failures_are_connection_errors` says, and a
-    /// success that re-encodes to itself whenever the input was minimal.
+    /// Arbitrary bytes: never a panic, errors classified exactly as the unit test
+    /// `only_quarter_stream_id_failures_are_connection_errors` says, and a success that re-encodes
+    /// to itself whenever the input was minimal.
     #[test]
     fn decoding_arbitrary_bytes_never_panics(raw in datagram_ish_bytes()) {
         let bytes = Bytes::from(raw.clone());
 
         match datagram::decode(bytes) {
             Err(error) => {
-                // Only a Quarter Stream ID failure is a connection error. A
-                // Context ID that does not parse must stay droppable, or a
-                // peer could kill every session on the connection with one
-                // two-byte datagram.
+                // Only a Quarter Stream ID failure is a connection error. A Context ID that does
+                // not parse must stay droppable, or a peer could kill every session on the
+                // connection with one two-byte datagram.
                 let connection_error = matches!(
                     error,
                     DecodeError::MissingQuarterStreamId | DecodeError::QuarterStreamIdTooLarge(_)
@@ -287,10 +281,10 @@ proptest! {
                     decoded.clone()
                 );
 
-                // Byte equality only holds when the input used the shortest
-                // encoding for both varints: RFC 9000 §16 permits longer forms
-                // and `peek_varint` accepts them, so `encode` is a normaliser
-                // rather than an inverse. That is deliberate, not a defect.
+                // Byte equality only holds when the input used the shortest encoding for both
+                // varints: RFC 9000 §16 permits longer forms and `peek_varint` accepts them, so
+                // `encode` is a normaliser rather than an inverse. That is deliberate, not a
+                // defect.
                 let (_, quarter_len) = varint::peek_varint(&raw).expect("it decoded");
                 let (_, context_len) =
                     varint::peek_varint(&raw[quarter_len..]).expect("it decoded");
@@ -338,8 +332,8 @@ fn encode_unknown(capsule_type: u64, value: &[u8]) -> Bytes {
     buf.freeze()
 }
 
-/// Serialises `specs`, returning the wire bytes, the capsules a correct decoder
-/// must surface, and the byte offsets at which the sequence is between capsules.
+/// Serialises `specs`, returning the wire bytes, the capsules a correct decoder must surface, and
+/// the byte offsets at which the sequence is between capsules.
 fn wire(specs: &[Spec]) -> (Bytes, Vec<Capsule>, BTreeSet<usize>) {
     let mut buf = BytesMut::new();
     let mut expected = Vec::new();
@@ -369,8 +363,8 @@ fn wire(specs: &[Spec]) -> (Bytes, Vec<Capsule>, BTreeSet<usize>) {
     (buf.freeze(), expected, boundaries)
 }
 
-/// What a decoder did with a stream: the capsules, the errors, and whether it
-/// ended between capsules.
+/// What a decoder did with a stream: the capsules, the errors, and whether it ended between
+/// capsules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Outcome {
     capsules: Vec<Capsule>,
@@ -380,11 +374,10 @@ struct Outcome {
 
 /// Feeds `chunks` to a fresh decoder, draining after every push.
 ///
-/// Draining continues past an error: every error path consumes the bytes it
-/// rejected before returning, so the loop always makes progress, and continuing
-/// is what proves the decoder does not become unusable. A panic inside
-/// `next_capsule` -- or a state that stops consuming -- is itself the failure
-/// this driver catches.
+/// Draining continues past an error: every error path consumes the bytes it rejected before
+/// returning, so the loop always makes progress, and continuing is what proves the decoder does not
+/// become unusable. A panic inside `next_capsule` -- or a state that stops consuming -- is itself
+/// the failure this driver catches.
 fn drive(chunks: &[Bytes]) -> Outcome {
     let mut decoder = CapsuleDecoder::new();
     let mut capsules = Vec::new();
@@ -396,8 +389,8 @@ fn drive(chunks: &[Bytes]) -> Outcome {
             match decoder.next_capsule() {
                 Ok(Some(capsule)) => capsules.push(capsule),
                 Ok(None) => {
-                    // Nothing may appear out of thin air: without new bytes the
-                    // answer must stay the same.
+                    // Nothing may appear out of thin air: without new bytes the answer must stay
+                    // the same.
                     assert_eq!(decoder.next_capsule(), Ok(None), "None must be stable");
                     break;
                 }
@@ -432,11 +425,10 @@ fn one_byte_at_a_time(bytes: &Bytes) -> Vec<Bytes> {
 proptest! {
     #![proptest_config(config(256))]
 
-    /// Chunking invariance, the property the whole decoder exists for: capsules
-    /// do not align with stream reads, so the answer must not depend on where
-    /// the reads fall. Checked against a single push, against a byte at a time,
-    /// and against random split points -- and `at_capsule_boundary` must be
-    /// true at exactly the offsets that end a capsule.
+    /// Chunking invariance, the property the whole decoder exists for: capsules do not align with
+    /// stream reads, so the answer must not depend on where the reads fall. Checked against a
+    /// single push, against a byte at a time, and against random split points -- and
+    /// `at_capsule_boundary` must be true at exactly the offsets that end a capsule.
     #[test]
     fn capsule_decoding_does_not_depend_on_chunking(
         specs in prop::collection::vec(any_spec(), 1..8),
@@ -452,9 +444,8 @@ proptest! {
         prop_assert_eq!(&drive(&chunks(&bytes, &cuts)), &whole, "cuts {:?}", cuts);
         prop_assert_eq!(&drive(&one_byte_at_a_time(&bytes)), &whole);
 
-        // The boundary flag has to be exact, not merely true at the end: a
-        // decoder that claimed to be between capsules mid-value would let a
-        // truncated stream pass as well-formed.
+        // The boundary flag has to be exact, not merely true at the end: a decoder that claimed to
+        // be between capsules mid-value would let a truncated stream pass as well-formed.
         let mut decoder = CapsuleDecoder::new();
         for prefix_len in 0..=bytes.len() {
             if prefix_len > 0 {
@@ -471,8 +462,8 @@ proptest! {
         }
     }
 
-    /// A truncated sequence is "not yet", not "malformed": no error, no
-    /// boundary, and pushing the missing tail completes it.
+    /// A truncated sequence is "not yet", not "malformed": no error, no boundary, and pushing the
+    /// missing tail completes it.
     #[test]
     fn a_truncated_capsule_sequence_waits_for_the_rest(
         specs in prop::collection::vec(any_spec(), 1..6),
@@ -503,8 +494,8 @@ proptest! {
         prop_assert!(decoder.at_capsule_boundary());
     }
 
-    /// Arbitrary and near-miss bytes, pushed in arbitrary chunks: no panic, no
-    /// stall, and the same outcome however the bytes are split.
+    /// Arbitrary and near-miss bytes, pushed in arbitrary chunks: no panic, no stall, and the same
+    /// outcome however the bytes are split.
     #[test]
     fn arbitrary_capsule_bytes_decode_the_same_however_they_are_chunked(
         bytes in capsule_ish_bytes(),
@@ -516,9 +507,8 @@ proptest! {
     }
 }
 
-/// Bytes that look enough like capsules to reach the interesting states: pure
-/// noise, an alphabet of varint prefixes, and well-formed sequences with a few
-/// bytes corrupted.
+/// Bytes that look enough like capsules to reach the interesting states: pure noise, an alphabet of
+/// varint prefixes, and well-formed sequences with a few bytes corrupted.
 fn capsule_ish_bytes() -> impl Strategy<Value = Bytes> {
     prop_oneof![
         2 => prop::collection::vec(any::<u8>(), 0..512).prop_map(Bytes::from),
@@ -550,10 +540,9 @@ fn capsule_ish_bytes() -> impl Strategy<Value = Bytes> {
 proptest! {
     #![proptest_config(config(512))]
 
-    /// A DATAGRAM capsule that declares more than a UDP payload can hold is
-    /// refused from its header alone -- before a single value byte is accepted,
-    /// which is the whole point: the declared length must never become an
-    /// allocation.
+    /// A DATAGRAM capsule that declares more than a UDP payload can hold is refused from its header
+    /// alone -- before a single value byte is accepted, which is the whole point: the declared
+    /// length must never become an allocation.
     #[test]
     fn an_oversized_datagram_capsule_is_refused_from_its_header(
         length in (MAX_DATAGRAM_CAPSULE_VALUE + 1)..=VARINT_MAX,
@@ -570,11 +559,10 @@ proptest! {
             Err(capsule::Error::DatagramTooLarge { length })
         );
 
-        // Not one byte of the value was waited for: the decoder is back at a
-        // header, so the next bytes are read as the next capsule rather than as
-        // the rejected capsule's value. (`tunnel::udp` resets the stream on this
-        // error and never pushes again -- this only pins that the rejection
-        // costs no buffering, whatever the declared length claimed.)
+        // Not one byte of the value was waited for: the decoder is back at a header, so the next
+        // bytes are read as the next capsule rather than as the rejected capsule's value.
+        // (`tunnel::udp` resets the stream on this error and never pushes again -- this only pins
+        // that the rejection costs no buffering, whatever the declared length claimed.)
         decoder.push(capsule::encode_datagram(0, b"next"));
         prop_assert_eq!(
             decoder.next_capsule(),
@@ -585,15 +573,14 @@ proptest! {
         );
     }
 
-    /// The complement: at or below the maximum the header is accepted and the
-    /// decoder simply waits for the value.
+    /// The complement: at or below the maximum the header is accepted and the decoder simply waits
+    /// for the value.
     ///
-    /// Length 0 is excluded, and not arbitrarily: a zero-length value is already
-    /// complete when its header arrives, and a DATAGRAM capsule with no room for
-    /// its Context ID is malformed rather than pending. That case is pinned by
-    /// `capsule::tests::a_datagram_capsule_without_a_context_id_is_malformed`
-    /// and used again in `the_decoder_resumes_at_the_next_capsule_after_an_error`
-    /// below.
+    /// Length 0 is excluded, and not arbitrarily: a zero-length value is already complete when its
+    /// header arrives, and a DATAGRAM capsule with no room for its Context ID is malformed rather
+    /// than pending. That case is pinned by
+    /// `capsule::tests::a_datagram_capsule_without_a_context_id_is_malformed` and used again in
+    /// `the_decoder_resumes_at_the_next_capsule_after_an_error` below.
     #[test]
     fn a_datagram_capsule_within_the_maximum_is_accepted(
         length in 1..=MAX_DATAGRAM_CAPSULE_VALUE,
@@ -610,12 +597,12 @@ proptest! {
 
 /// A DATAGRAM capsule of exactly `MAX_DATAGRAM_CAPSULE_VALUE` bytes decodes.
 ///
-/// Pushing 64 KiB is not something to repeat 100000 times, so the boundary is a
-/// single case rather than a property.
+/// Pushing 64 KiB is not something to repeat 100000 times, so the boundary is a single case rather
+/// than a property.
 #[test]
 fn a_datagram_capsule_at_exactly_the_maximum_decodes() {
-    // An 8-byte Context ID varint leaves room for the largest possible UDP
-    // payload, which is how the cap was derived in the first place.
+    // An 8-byte Context ID varint leaves room for the largest possible UDP payload, which is how
+    // the cap was derived in the first place.
     let context_id = VARINT_MAX;
     let payload = pattern(MAX_UDP_PAYLOAD, 0x5c);
     let encoded = capsule::encode_datagram(context_id, &payload);
@@ -641,19 +628,18 @@ fn a_datagram_capsule_at_exactly_the_maximum_decodes() {
     assert!(decoder.at_capsule_boundary());
 }
 
-/// What the decoder does *after* an error, which the properties above exercise
-/// but do not describe: both errors consume the bytes they rejected and leave
-/// the decoder at a header, so the next call resumes at the following capsule
-/// rather than repeating the error. Neither error is sticky; deciding to abort
-/// the stream is the caller's job.
+/// What the decoder does *after* an error, which the properties above exercise but do not describe:
+/// both errors consume the bytes they rejected and leave the decoder at a header, so the next call
+/// resumes at the following capsule rather than repeating the error. Neither error is sticky;
+/// deciding to abort the stream is the caller's job.
 #[test]
 fn the_decoder_resumes_at_the_next_capsule_after_an_error() {
     let mut wire = BytesMut::new();
     // A DATAGRAM capsule with no room for its Context ID: malformed.
     varint::put_varint(&mut wire, CAPSULE_TYPE_DATAGRAM);
     varint::put_varint(&mut wire, 0);
-    // A DATAGRAM capsule that declares more than a UDP payload can hold. Its
-    // value never arrives, because the header alone is the error.
+    // A DATAGRAM capsule that declares more than a UDP payload can hold. Its value never arrives,
+    // because the header alone is the error.
     varint::put_varint(&mut wire, CAPSULE_TYPE_DATAGRAM);
     varint::put_varint(&mut wire, MAX_DATAGRAM_CAPSULE_VALUE + 1);
     wire.extend_from_slice(&capsule::encode_datagram(9, b"still readable"));
@@ -681,13 +667,12 @@ fn the_decoder_resumes_at_the_next_capsule_after_an_error() {
     assert_eq!(decoder.next_capsule(), Ok(None));
     assert!(decoder.at_capsule_boundary());
 
-    // Worth knowing rather than worth changing: because a rejected capsule is
-    // consumed, a decoder that has nothing else buffered reports a boundary
-    // immediately after an error -- the flag answers "is the buffer between
-    // capsules", not "was the stream so far well formed". Nothing consults it
-    // there (`tunnel::udp` resets the stream on `Err` and only asks about the
-    // boundary at a clean EOF), but a caller that tried to recover from an error
-    // would have to keep the error, not the flag.
+    // Worth knowing rather than worth changing: because a rejected capsule is consumed, a decoder
+    // that has nothing else buffered reports a boundary immediately after an error -- the flag
+    // answers "is the buffer between capsules", not "was the stream so far well formed". Nothing
+    // consults it there (`tunnel::udp` resets the stream on `Err` and only asks about the boundary
+    // at a clean EOF), but a caller that tried to recover from an error would have to keep the
+    // error, not the flag.
     let mut header = BytesMut::new();
     varint::put_varint(&mut header, CAPSULE_TYPE_DATAGRAM);
     varint::put_varint(&mut header, MAX_DATAGRAM_CAPSULE_VALUE + 1);
@@ -702,16 +687,16 @@ fn the_decoder_resumes_at_the_next_capsule_after_an_error() {
 // The CONNECT-UDP URI template
 // ---------------------------------------------------------------------------
 
-/// Percent-encodes every byte, which is always a legal spelling of a segment
-/// and is how an IPv6 literal reaches the server in the RFC 9298 §3 form.
+/// Percent-encodes every byte, which is always a legal spelling of a segment and is how an IPv6
+/// literal reaches the server in the RFC 9298 §3 form.
 fn percent_encode_all(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("%{byte:02X}")).collect()
 }
 
 /// Host characters that survive a path segment without being encoded.
 ///
-/// A literal `%` would start a percent escape and `/` would break the segment,
-/// so the generator cannot produce either and nothing here is filtered out.
+/// A literal `%` would start a percent escape and `/` would break the segment, so the generator
+/// cannot produce either and nothing here is filtered out.
 fn literal_host() -> impl Strategy<Value = String> {
     prop::collection::vec(
         prop_oneof![
@@ -728,8 +713,8 @@ fn literal_host() -> impl Strategy<Value = String> {
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// The template round trips: whatever host and port were put in the path
-    /// come back out, with or without the optional trailing slash.
+    /// The template round trips: whatever host and port were put in the path come back out, with or
+    /// without the optional trailing slash.
     #[test]
     fn the_template_round_trips_a_literal_host(
         host in literal_host(),
@@ -741,17 +726,16 @@ proptest! {
         prop_assert_eq!(parse_target(&path, None), Ok((host, port)));
     }
 
-    /// The same for a percent-encoded host: every reg-name character, each
-    /// one encoded, decodes back to the host it spelled.
+    /// The same for a percent-encoded host: every reg-name character, each one encoded, decodes
+    /// back to the host it spelled.
     #[test]
     fn the_template_round_trips_a_percent_encoded_host(
-        // RFC 3986's `unreserved` and `sub-delims`, the characters a reg-name
-        // is made of (`tunnel::parse_host`). A colon belongs to an IPv6
-        // address, which `the_template_round_trips_ip_literals` covers, and
-        // every other character is refused. Excluded by construction rather
-        // than by `prop_assume!`: the rejection budget is a constant 1024
-        // while `PROPTEST_CASES` scales, so an assume that discards a share
-        // of the inputs aborts any run long enough to be called a fuzzer.
+        // RFC 3986's `unreserved` and `sub-delims`, the characters a reg-name is made of
+        // (`tunnel::parse_host`). A colon belongs to an IPv6 address, which
+        // `the_template_round_trips_ip_literals` covers, and every other character is refused.
+        // Excluded by construction rather than by `prop_assume!`: the rejection budget is a
+        // constant 1024 while `PROPTEST_CASES` scales, so an assume that discards a share of the
+        // inputs aborts any run long enough to be called a fuzzer.
         host in "[A-Za-z0-9._~!$&'()*+,;=-]{1,32}",
         port in 1u16..=u16::MAX,
     ) {
@@ -759,8 +743,8 @@ proptest! {
         prop_assert_eq!(parse_target(&path, None), Ok((host, port)));
     }
 
-    /// IP literals in both accepted spellings: bare with escaped colons, and
-    /// bracketed, which is not the RFC form but is what some clients send.
+    /// IP literals in both accepted spellings: bare with escaped colons, and bracketed, which is
+    /// not the RFC form but is what some clients send.
     #[test]
     fn the_template_round_trips_ip_literals(
         v4 in any::<[u8; 4]>(),
@@ -780,8 +764,8 @@ proptest! {
             Ok((v6.clone(), port))
         );
 
-        // The bracketed spelling reaches the same host as the bare one: the
-        // brackets are the template's syntax and come off with it.
+        // The bracketed spelling reaches the same host as the bare one: the brackets are the
+        // template's syntax and come off with it.
         let bracketed = format!("[{v6}]").replace(':', "%3A");
         prop_assert_eq!(
             parse_target(&format!("{PREFIX}{bracketed}/{port}/"), None),
@@ -789,8 +773,8 @@ proptest! {
         );
     }
 
-    /// A query string means the request URI is not the template, whatever the
-    /// path says. An empty query is indistinguishable from none and is allowed.
+    /// A query string means the request URI is not the template, whatever the path says. An empty
+    /// query is indistinguishable from none and is allowed.
     #[test]
     fn any_query_string_is_refused(
         host in literal_host(),
@@ -809,13 +793,12 @@ proptest! {
         prop_assert!(parse_target(&path, None).is_err());
     }
 
-    /// The prefix with one edit is refused, however plausible, in front of a
-    /// target that parses under the real prefix.
+    /// The prefix with one edit is refused, however plausible, in front of a target that parses
+    /// under the real prefix.
     ///
-    /// Random text almost never starts with `/`, so the property above never
-    /// comes near the prefix. These are the near misses: a character deleted,
-    /// replaced or upper-cased, the trailing slash dropped, or another protocol
-    /// segment in place of `udp`.
+    /// Random text almost never starts with `/`, so the property above never comes near the prefix.
+    /// These are the near misses: a character deleted, replaced or upper-cased, the trailing slash
+    /// dropped, or another protocol segment in place of `udp`.
     #[test]
     fn a_near_miss_of_the_template_is_refused(
         prefix in near_miss_prefix(),
@@ -830,8 +813,8 @@ proptest! {
         prop_assert!(parse_target(&path, None).is_err(), "{:?} was accepted", path);
     }
 
-    /// Only 1..=65535 is a port. Zero is refused explicitly (it can never be a
-    /// UDP destination), and anything that is not a `u16` fails to parse.
+    /// Only 1..=65535 is a port. Zero is refused explicitly (it can never be a UDP destination),
+    /// and anything that is not a `u16` fails to parse.
     #[test]
     fn a_port_outside_the_range_is_refused(
         host in literal_host(),
@@ -848,10 +831,9 @@ proptest! {
         prop_assert!(parse_target(&path, None).is_err(), "port {:?}", port);
     }
 
-    /// A port is `*DIGIT` (RFC 3986 §3.2.3), so a sign is not a port however
-    /// well `u16::from_str` reads it. Percent-encoded signs are generated too,
-    /// because the template is decoded before the number is read: `%2B443` and
-    /// `+443` are one request.
+    /// A port is `*DIGIT` (RFC 3986 §3.2.3), so a sign is not a port however well `u16::from_str`
+    /// reads it. Percent-encoded signs are generated too, because the template is decoded before
+    /// the number is read: `%2B443` and `+443` are one request.
     #[test]
     fn a_signed_port_is_refused(
         host in literal_host(),
@@ -867,9 +849,8 @@ proptest! {
         prop_assert!(parse_target(&path, None).is_err(), "port {sign}{port}");
     }
 
-    /// A port has one spelling: any run of leading zeros in front of a port is
-    /// refused, percent-encoded or not, because the template is decoded before
-    /// the number is read.
+    /// A port has one spelling: any run of leading zeros in front of a port is refused,
+    /// percent-encoded or not, because the template is decoded before the number is read.
     #[test]
     fn a_port_with_a_leading_zero_is_refused(
         host in literal_host(),
@@ -880,8 +861,8 @@ proptest! {
         prop_assert!(parse_target(&path, None).is_err(), "port {zeros}{port}");
     }
 
-    /// Arbitrary input never panics, and a success is always a usable target:
-    /// a non-empty host and a non-zero port.
+    /// Arbitrary input never panics, and a success is always a usable target: a non-empty host and
+    /// a non-zero port.
     #[test]
     fn arbitrary_input_never_panics(
         path in template_ish_path(),
@@ -895,11 +876,11 @@ proptest! {
     }
 }
 
-/// What the template accepts that a reader might not expect, pinned so that a
-/// future tightening is a deliberate change rather than a surprise.
+/// What the template accepts that a reader might not expect, pinned so that a future tightening is
+/// a deliberate change rather than a surprise.
 ///
-/// None of it is a defect: percent-encoding applies to the whole template, the
-/// port segment included.
+/// None of it is a defect: percent-encoding applies to the whole template, the port segment
+/// included.
 #[test]
 fn the_template_accepts_more_spellings_than_it_advertises() {
     // Percent-encoding applies to the port segment too.
@@ -908,8 +889,8 @@ fn the_template_accepts_more_spellings_than_it_advertises() {
         Ok(("example.com".to_owned(), 53))
     );
 
-    // A decoded host is judged as a host: a space, a control character and a
-    // slash are not reg-name characters.
+    // A decoded host is judged as a host: a space, a control character and a slash are not reg-name
+    // characters.
     assert!(parse_target("/.well-known/masque/udp/%20%01not%2Fa%2Fhost/53/", None).is_err());
     // Nor is anything whose escapes do not spell UTF-8.
     assert!(parse_target("/.well-known/masque/udp/%FF/53/", None).is_err());
@@ -938,9 +919,8 @@ fn near_miss_prefix() -> impl Strategy<Value = String> {
     })
 }
 
-/// Paths aimed at the template's edges: percent escapes (including sequences
-/// that decode to invalid UTF-8), control characters, empty and over-long
-/// segments, too many segments, and pure noise.
+/// Paths aimed at the template's edges: percent escapes (including sequences that decode to invalid
+/// UTF-8), control characters, empty and over-long segments, too many segments, and pure noise.
 fn template_ish_path() -> impl Strategy<Value = String> {
     let segment = prop_oneof![
         2 => "\\PC{0,12}",
@@ -971,10 +951,9 @@ fn template_ish_path() -> impl Strategy<Value = String> {
         1 => prop::collection::vec(segment, 0..4)
             .prop_map(|segments| format!("/{}", segments.join("/"))),
         1 => "\\PC{0,48}",
-        // Without this branch the strategy above practically never lands on a
-        // path that parses, and the success half of the property would be
-        // vacuous: two segments have to line up, and the second has to be a
-        // port. A near-miss port keeps the failing side represented too.
+        // Without this branch the strategy above practically never lands on a path that parses, and
+        // the success half of the property would be vacuous: two segments have to line up, and the
+        // second has to be a port. A near-miss port keeps the failing side represented too.
         2 => (literal_host(), 0u32..70_000, any::<bool>()).prop_map(
             |(host, port, trailing_slash)| {
                 let slash = if trailing_slash { "/" } else { "" };
@@ -998,8 +977,8 @@ fn policies() -> [Policy; 2] {
     })
 }
 
-/// The IPv4 addresses no setting opens, spelled out rather than read from the
-/// server: unspecified, broadcast and multicast.
+/// The IPv4 addresses no setting opens, spelled out rather than read from the server: unspecified,
+/// broadcast and multicast.
 fn never_a_destination(v4: Ipv4Addr) -> bool {
     v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
 }
@@ -1007,9 +986,9 @@ fn never_a_destination(v4: Ipv4Addr) -> bool {
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// The IPv4-mapped form and the well-known NAT64 prefix get exactly the
-    /// verdict of the IPv4 address they carry, under both settings. Both lie
-    /// inside `::/8`, and its row must not shadow either.
+    /// The IPv4-mapped form and the well-known NAT64 prefix get exactly the verdict of the IPv4
+    /// address they carry, under both settings. Both lie inside `::/8`, and its row must not shadow
+    /// either.
     #[test]
     fn the_mapped_form_and_nat64_are_judged_as_their_ipv4(octets in any::<[u8; 4]>()) {
         let v4 = Ipv4Addr::from(octets);
@@ -1024,10 +1003,9 @@ proptest! {
         }
     }
 
-    /// The IPv4-translated form of RFC 2765, `::ffff:0:a.b.c.d`, and the
-    /// IPv4-compatible form of RFC 4291, `::a.b.c.d`, are refused by default
-    /// whatever they carry, and with private space open each is refused exactly
-    /// when what it carries is never a destination.
+    /// The IPv4-translated form of RFC 2765, `::ffff:0:a.b.c.d`, and the IPv4-compatible form of
+    /// RFC 4291, `::a.b.c.d`, are refused by default whatever they carry, and with private space
+    /// open each is refused exactly when what it carries is never a destination.
     #[test]
     fn the_translated_and_compatible_forms_are_private_and_keep_the_never_bucket(
         octets in any::<[u8; 4]>()
@@ -1048,8 +1026,8 @@ proptest! {
         }
     }
 
-    /// Every other address in `::/8` is refused by default: the first octet is
-    /// zero, and the address is neither IPv4-mapped nor in `64:ff9b::/96`.
+    /// Every other address in `::/8` is refused by default: the first octet is zero, and the
+    /// address is neither IPv4-mapped nor in `64:ff9b::/96`.
     #[test]
     fn the_rest_of_the_reserved_block_is_refused_by_default(
         segments in any::<[u16; 8]>().prop_map(|mut segments| {
@@ -1071,8 +1049,8 @@ proptest! {
 // The SOCKS5 wire format of `bauta`
 // ---------------------------------------------------------------------------
 
-/// Any address a SOCKS5 message can name: an IPv4 or IPv6 address, or a name
-/// under the module's rule.
+/// Any address a SOCKS5 message can name: an IPv4 or IPv6 address, or a name under the module's
+/// rule.
 fn socks5_address() -> impl Strategy<Value = Address> {
     let name = prop::string::string_regex(&format!("[A-Za-z0-9._-]{{1,{MAX_DOMAIN}}}"))
         .expect("a valid regex");
@@ -1087,8 +1065,8 @@ fn socks5_address() -> impl Strategy<Value = Address> {
 proptest! {
     #![proptest_config(config(256))]
 
-    /// A datagram header written for any address reads back as that address,
-    /// with the payload behind it.
+    /// A datagram header written for any address reads back as that address, with the payload
+    /// behind it.
     #[test]
     fn a_socks5_udp_header_reads_back_its_address(
         address in socks5_address(),
@@ -1100,9 +1078,8 @@ proptest! {
         prop_assert_eq!(socks5::udp_header(&bytes), Ok((address, &payload[..])));
     }
 
-    /// Every strict prefix of a greeting and of a request needs more bytes, the
-    /// whole of each is read with its length whatever follows it, and the two
-    /// together fit in `MAX_HANDSHAKE` bytes.
+    /// Every strict prefix of a greeting and of a request needs more bytes, the whole of each is
+    /// read with its length whatever follows it, and the two together fit in `MAX_HANDSHAKE` bytes.
     #[test]
     fn a_socks5_handshake_needs_more_until_each_message_is_whole(
         other_methods in prop::collection::vec(1u8..=255, 0..255),
@@ -1116,8 +1093,8 @@ proptest! {
         let mut greeting = vec![5, methods.len() as u8];
         greeting.extend_from_slice(&methods);
 
-        // A request is the version, the command and a reserved byte, then the
-        // address as a datagram header writes it after its own three bytes.
+        // A request is the version, the command and a reserved byte, then the address as a datagram
+        // header writes it after its own three bytes.
         let (command_byte, command) = if connect {
             (1, Command::Connect(address.clone()))
         } else {

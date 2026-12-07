@@ -1,17 +1,14 @@
 //! One tunnel: a SOCKS5 connection carried as a CONNECT request.
 //!
-//! The SOCKS5 client is answered before the server answers the CONNECT, so
-//! the client's first bytes travel right behind the request (D139). With a
-//! connection ready the answer goes out at once. Without one it goes out once
-//! a connection is open, so that a server that cannot be reached is a SOCKS5
-//! failure and not a silent close.
+//! The SOCKS5 client is answered before the server answers the CONNECT, so the client's first bytes
+//! travel right behind the request (D139). With a connection ready the answer goes out at once.
+//! Without one it goes out once a connection is open, so that a server that cannot be reached is a
+//! SOCKS5 failure and not a silent close.
 //!
-//! After the answer, every way the tunnel can end other than a clean end
-//! closes the local socket with a reset: a refused CONNECT, a reset stream, a
-//! lost connection, a local socket that failed, and the task's abort when the
-//! client stops. A clean end in one direction is passed on as a clean end:
-//! the local EOF finishes the stream, and the stream's end shuts down the
-//! local write side.
+//! After the answer, every way the tunnel can end other than a clean end closes the local socket
+//! with a reset: a refused CONNECT, a reset stream, a lost connection, a local socket that failed,
+//! and the task's abort when the client stops. A clean end in one direction is passed on as a clean
+//! end: the local EOF finishes the stream, and the stream's end shuts down the local write side.
 
 use std::fmt;
 use std::io;
@@ -34,8 +31,8 @@ use crate::h3api::{
 };
 use crate::tunnel::tcp::ready_for_read;
 
-/// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read,
-/// with `early`, the bytes that came after the request.
+/// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read, with `early`, the
+/// bytes that came after the request.
 pub(super) async fn run(
     mut local: TcpStream,
     authority: &str,
@@ -85,9 +82,9 @@ pub(super) async fn run(
 
 /// The local socket of a tunnel whose SOCKS5 answer has gone out.
 ///
-/// The drop resets the socket unless `clean` is set, so that a task aborted
-/// in the middle of a transfer resets it too. A plain drop would send a FIN,
-/// and the local client would read a clean end of a cut-off transfer.
+/// The drop resets the socket unless `clean` is set, so that a task aborted in the middle of a
+/// transfer resets it too. A plain drop would send a FIN, and the local client would read a clean
+/// end of a cut-off transfer.
 struct Local {
     socket: TcpStream,
     /// Whether both directions of the tunnel ended cleanly.
@@ -117,22 +114,20 @@ struct Tunnel {
 enum Failure {
     /// The server answered the CONNECT with a status that opens no tunnel.
     Refused(Status),
-    /// The request stream failed: a reset by the server, or the connection's
-    /// end.
+    /// The request stream failed: a reset by the server, or the connection's end.
     Stream(StreamError),
     /// The local socket failed.
     Local(io::Error),
 }
 
 impl Tunnel {
-    /// Sends the CONNECT for `authority` and relays both directions until
-    /// both have ended.
+    /// Sends the CONNECT for `authority` and relays both directions until both have ended.
     ///
-    /// On a failure the stream is reset here. The local socket is reset by
-    /// the drop of the caller's [`Local`].
+    /// On a failure the stream is reset here. The local socket is reset by the drop of the caller's
+    /// [`Local`].
     ///
-    /// `connection` may be replaced by another from `link`, as
-    /// [`send_connect`] describes. The caller holds it until the tunnel ends.
+    /// `connection` may be replaced by another from `link`, as [`send_connect`] describes. The
+    /// caller holds it until the tunnel ends.
     async fn carry(
         &mut self,
         connection: &mut Arc<ClientConnection>,
@@ -166,12 +161,11 @@ impl Tunnel {
 
 /// Sends the CONNECT for `authority` on `connection`.
 ///
-/// The link hands out a connection only while it takes requests, but a
-/// GOAWAY may arrive before the request is opened. The request is then
-/// refused here with nothing sent, and the SOCKS5 client has already been
-/// told it succeeded. So the link is asked once more, and `connection`
-/// becomes the one it gives. That happens once, not in a loop. A request the
-/// server itself refused or reset is not sent again.
+/// The link hands out a connection only while it takes requests, but a GOAWAY may arrive before the
+/// request is opened. The request is then refused here with nothing sent, and the SOCKS5 client has
+/// already been told it succeeded. So the link is asked once more, and `connection` becomes the one
+/// it gives. That happens once, not in a loop. A request the server itself refused or reset is not
+/// sent again.
 async fn send_connect(
     connection: &mut Arc<ClientConnection>,
     link: &Link,
@@ -190,11 +184,11 @@ async fn send_connect(
     }
 }
 
-/// Relays the local client's bytes to the server, `early` first, and finishes
-/// the stream at the client's EOF.
+/// Relays the local client's bytes to the server, `early` first, and finishes the stream at the
+/// client's EOF.
 ///
-/// Each read lands behind [`DATA_HEADER_ROOM`] bytes of room, so the block is
-/// sent as one DATA frame without a copy, as the server's relay does.
+/// Each read lands behind [`DATA_HEADER_ROOM`] bytes of room, so the block is sent as one DATA
+/// frame without a copy, as the server's relay does.
 async fn upload(
     local: &mut ReadHalf<'_>,
     writer: &mut Writer,
@@ -225,8 +219,8 @@ async fn upload(
     }
 }
 
-/// Waits for the response, then relays the server's bytes to the local
-/// client, and shuts down the local write side at the stream's end.
+/// Waits for the response, then relays the server's bytes to the local client, and shuts down the
+/// local write side at the stream's end.
 async fn download(
     pending: PendingResponse,
     local: &mut WriteHalf<'_>,
@@ -268,18 +262,16 @@ mod tests {
     use crate::quic::{Datapath, SEND_WINDOW};
     use crate::quicapi;
 
-    /// How long any one step may take before the test fails rather than
-    /// waits.
+    /// How long any one step may take before the test fails rather than waits.
     const TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// A request whose connection received GOAWAY after the link handed it
-    /// out goes to a second connection, once, and does not fail a tunnel
-    /// whose SOCKS5 client has already been told it succeeded.
+    /// A request whose connection received GOAWAY after the link handed it out goes to a second
+    /// connection, once, and does not fail a tunnel whose SOCKS5 client has already been told it
+    /// succeeded.
     ///
-    /// The window `send_connect` exists for lies between `Link::connection`
-    /// and the request. The test puts the GOAWAY there: it takes the first
-    /// connection from the link, has the server half send GOAWAY, and waits
-    /// until the connection holds the identifier before the request is sent.
+    /// The window `send_connect` exists for lies between `Link::connection` and the request. The
+    /// test puts the GOAWAY there: it takes the first connection from the link, has the server half
+    /// send GOAWAY, and waits until the connection holds the identifier before the request is sent.
     #[tokio::test]
     async fn a_request_refused_after_goaway_goes_to_a_new_connection() {
         let (server_config, client_config) =
@@ -326,8 +318,7 @@ mod tests {
         assert_eq!(identifier.ok(), Some(Some(0)), "no request was accepted");
 
         let mut connection = first.clone();
-        // Held until the end, so that no drop resets the request before the
-        // server half reads it.
+        // Held until the end, so that no drop resets the request before the server half reads it.
         let _request =
             match send_connect(&mut connection, &link, "example.test:443", &credentials).await {
                 Ok(request) => request,
@@ -347,8 +338,8 @@ mod tests {
         serving.abort();
     }
 
-    /// The `ended` field of a `tunnel ended` line names the client, not a
-    /// server, as the side that reset the stream or closed the connection.
+    /// The `ended` field of a `tunnel ended` line names the client, not a server, as the side that
+    /// reset the stream or closed the connection.
     #[test]
     fn a_local_ending_is_told_as_this_clients() {
         let reset = Err(Failure::Stream(StreamError::Local(Violation::stream(

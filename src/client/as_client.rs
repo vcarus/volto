@@ -1,11 +1,10 @@
 //! The HTTP/3 errors as the client's own log tells them.
 //!
-//! [`ConnectionError`] and [`StreamError`] display a close or a reset this
-//! endpoint made as "closed by this server" and "stream reset by this
-//! server". That is right in the server's log, where operators and tests
-//! match those words, and wrong in `bauta`'s, where this endpoint is the
-//! client. [`AsClient`] says "this client" for those two cases and leaves
-//! every other case to the error's own text.
+//! [`ConnectionError`] and [`StreamError`] display a close or a reset this endpoint made as "closed
+//! by this server" and "stream reset by this server". That is right in the server's log, where
+//! operators and tests match those words, and wrong in `bauta`'s, where this endpoint is the
+//! client. [`AsClient`] says "this client" for those two cases and leaves every other case to the
+//! error's own text.
 
 use std::fmt;
 
@@ -13,8 +12,8 @@ use crate::h3api::{ConnectionError, StreamError};
 
 /// An HTTP/3 error, displayed for the client's log.
 ///
-/// Borrowed for a log field, owned where the error goes on into an
-/// `anyhow::Error`, which keeps the error's source.
+/// Borrowed for a log field, owned where the error goes on into an `anyhow::Error`, which keeps the
+/// error's source.
 #[derive(Debug)]
 pub(super) struct AsClient<E>(pub(super) E);
 
@@ -88,16 +87,16 @@ mod tests {
         );
     }
 
-    /// The server's own texts are unchanged, so the wrapper is the only
-    /// place the client's words come from.
+    /// The server's own texts are unchanged, so the wrapper is the only place the client's words
+    /// come from.
     #[test]
     fn the_errors_own_text_still_names_this_server() {
         assert!(local_close().to_string().contains("this server"));
         assert!(local_reset().to_string().contains("this server"));
     }
 
-    /// Every case that is not this endpoint's own is the error's own text,
-    /// nested in a stream error or not.
+    /// Every case that is not this endpoint's own is the error's own text, nested in a stream error
+    /// or not.
     #[test]
     fn every_other_case_is_the_errors_own_text() {
         let closes = [
@@ -117,8 +116,8 @@ mod tests {
         assert_eq!(AsClient(&reset).to_string(), reset.to_string());
     }
 
-    /// The `sb751up7` reason is an `anyhow` chain printed with `{:#}`: an
-    /// owned wrapper in it names the client.
+    /// The `sb751up7` reason is an `anyhow` chain printed with `{:#}`: an owned wrapper in it names
+    /// the client.
     #[test]
     fn an_owned_close_names_this_client_in_an_error_chain() {
         let failure = anyhow::Error::new(AsClient(local_close()));

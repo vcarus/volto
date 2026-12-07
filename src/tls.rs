@@ -1,17 +1,15 @@
 //! TLS identity, and the TLS of the server and of the client.
 //!
-//! The handshake runs on AWS-LC's libssl through volto's own quinn crypto
-//! provider in `tls/awslc/` (D115), which also carries the ECH keys. The
-//! server's configuration comes from `server_config`, and a client's from
-//! [`client_config`], which checks the server's certificate by its SHA-256
+//! The handshake runs on AWS-LC's libssl through volto's own quinn crypto provider in `tls/awslc/`
+//! (D115), which also carries the ECH keys. The server's configuration comes from `server_config`,
+//! and a client's from [`client_config`], which checks the server's certificate by its SHA-256
 //! fingerprint alone (D139).
 //!
-//! This module holds what the provider and the configuration checks share:
-//! reading the certificate chain and the private key, and judging which names
-//! the certificate covers. Those call rustls-pki-types for the PEM parser and
-//! rustls-webpki for the certificate parse and the name check. rustls calls the
-//! same two crates for the same judgements, so a rustls client verifying the
-//! certificate applies this code.
+//! This module holds what the provider and the configuration checks share: reading the certificate
+//! chain and the private key, and judging which names the certificate covers. Those call
+//! rustls-pki-types for the PEM parser and rustls-webpki for the certificate parse and the name
+//! check. rustls calls the same two crates for the same judgements, so a rustls client verifying
+//! the certificate applies this code.
 
 use std::fs::File;
 use std::path::Path;
@@ -34,19 +32,17 @@ pub use awslc::{
 
 /// What an operator is told when the two configured files do not pair up.
 ///
-/// Kept word for word: it is the text of the startup, reload and
-/// `--check-config` error.
+/// Kept word for word: it is the text of the startup, reload and `--check-config` error.
 pub(crate) const UNUSABLE_PAIR: &str =
     "server.cert and server.key do not form a usable certificate/key pair";
 
 /// Refuses a leaf certificate webpki cannot parse.
 ///
-/// AWS-LC's `d2i_X509` reads certificates webpki refuses, an X.509
-/// version 1 certificate for one, so without this such a certificate would
-/// bind, [`names_not_covered`] would report nothing for it, and a client that
-/// verifies it would refuse every handshake. Called where the provider is
-/// built and where the configuration is checked, so startup, a reload and
-/// `--check-config` refuse the same leaf with the same words.
+/// AWS-LC's `d2i_X509` reads certificates webpki refuses, an X.509 version 1 certificate for one,
+/// so without this such a certificate would bind, [`names_not_covered`] would report nothing for
+/// it, and a client that verifies it would refuse every handshake. Called where the provider is
+/// built and where the configuration is checked, so startup, a reload and `--check-config` refuse
+/// the same leaf with the same words.
 pub(crate) fn check_leaf(leaf: &CertificateDer<'_>) -> Result<()> {
     webpki::EndEntityCert::try_from(leaf)
         .map(drop)
@@ -56,13 +52,11 @@ pub(crate) fn check_leaf(leaf: &CertificateDer<'_>) -> Result<()> {
 
 /// The names in `names` that the leaf certificate `cert` is not valid for.
 ///
-/// Judged the way a client judges it, with webpki's name check over the
-/// certificate's Subject Alternative Names, which is the check a rustls client
-/// runs (`rustls::client::verify_server_name` calls it). So what is reported
-/// here is what a client verifying the certificate by that name would refuse.
-/// A certificate webpki cannot parse reports nothing: [`check_leaf`] refuses
-/// that one at startup and on reload, with the reason, and a second complaint
-/// would only bury it.
+/// Judged the way a client judges it, with webpki's name check over the certificate's Subject
+/// Alternative Names, which is the check a rustls client runs (`rustls::client::verify_server_name`
+/// calls it). So what is reported here is what a client verifying the certificate by that name
+/// would refuse. A certificate webpki cannot parse reports nothing: [`check_leaf`] refuses that one
+/// at startup and on reload, with the reason, and a second complaint would only bury it.
 pub(crate) fn names_not_covered(cert: &CertificateDer<'_>, names: &[String]) -> Vec<String> {
     let Ok(parsed) = webpki::EndEntityCert::try_from(cert) else {
         return Vec::new();
@@ -70,9 +64,9 @@ pub(crate) fn names_not_covered(cert: &CertificateDer<'_>, names: &[String]) -> 
     names
         .iter()
         .filter(|name| {
-            // The gate ignores a trailing root dot (`Names::new`); the name
-            // check does not take one. The same helper, so the two cannot judge
-            // the same string differently; see `names::root_relative`.
+            // The gate ignores a trailing root dot (`Names::new`); the name check does not take
+            // one. The same helper, so the two cannot judge the same string differently; see
+            // `names::root_relative`.
             let bare = crate::names::root_relative(name);
             !ServerName::try_from(bare).is_ok_and(|server_name| {
                 parsed
@@ -104,16 +98,15 @@ pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
 
 /// Loads the first private key in a PEM file (PKCS#8, PKCS#1 or SEC1), as DER.
 ///
-/// The file's text and the parsed key are cleared before they are freed. One
-/// copy is not: the PEM parser's base64 buffer, which rustls-pki-types drops
-/// without clearing and gives no way to reach.
+/// The file's text and the parsed key are cleared before they are freed. One copy is not: the PEM
+/// parser's base64 buffer, which rustls-pki-types drops without clearing and gives no way to reach.
 fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let text = Zeroizing::new(
         std::fs::read(path)
             .with_context(|| format!("failed to open server.key = {}", path.display()))?,
     );
-    // `PrivateKeyDer` accepts PKCS#8, PKCS#1 and SEC1 sections and skips any
-    // other PEM object on the way, so a bundle file works too.
+    // `PrivateKeyDer` accepts PKCS#8, PKCS#1 and SEC1 sections and skips any other PEM object on
+    // the way, so a bundle file works too.
     match PrivateKeyDer::from_pem_slice(&text) {
         Ok(mut key) => {
             let der = Zeroizing::new(key.secret_der().to_vec());
@@ -136,12 +129,12 @@ pub fn random_bytes(out: &mut [u8]) -> Result<()> {
     aws_lc_rs::rand::fill(out).map_err(|_| anyhow::anyhow!("the random number generator failed"))
 }
 
-/// Writes `key` to a new file at `path`, readable by its owner only, or by its
-/// owner and the directory's group at mode 0640 when root writes it into a
-/// directory closed to other users and traversable by its group.
+/// Writes `key` to a new file at `path`, readable by its owner only, or by its owner and the
+/// directory's group at mode 0640 when root writes it into a directory closed to other users and
+/// traversable by its group.
 ///
-/// Refuses a path that exists: the file is a credential a client was given, and
-/// overwriting it would lock every such client out without a word.
+/// Refuses a path that exists: the file is a credential a client was given, and overwriting it
+/// would lock every such client out without a word.
 pub fn write_new_key_file(path: &Path, key: &EchKey) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::MetadataExt as _;
@@ -150,8 +143,8 @@ pub fn write_new_key_file(path: &Path, key: &EchKey) -> Result<()> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    // A directory that cannot be read is no reason to refuse: the file is then
-    // created for its owner only, and `create_new` reports the real error.
+    // A directory that cannot be read is no reason to refuse: the file is then created for its
+    // owner only, and `create_new` reports the real error.
     let group = std::fs::metadata(directory).ok().and_then(|directory| {
         shared_group(
             rustix::process::geteuid().is_root(),
@@ -162,32 +155,28 @@ pub fn write_new_key_file(path: &Path, key: &EchKey) -> Result<()> {
     write_new_file(path, group, |file| file.write_all(key.to_pem().as_bytes()))
 }
 
-/// The group a new key file is given read access to, or `None` to leave it
-/// readable by its owner only.
+/// The group a new key file is given read access to, or `None` to leave it readable by its owner
+/// only.
 ///
-/// Our own rule, for the layout the installer writes: `/etc/volto` is
-/// `root:volto` 0750, only root can create a file in it, and the service reads
-/// each file there through the group. A key written there by root for its
-/// owner only is one the service cannot open. So when root writes the file
-/// into a directory closed to other users (no `o` bits) whose group can
-/// traverse it, the file takes the directory's group at mode 0640, the mode
-/// of `key.pem` and `config.toml` beside it. Anything else (a run as another
-/// user, `/tmp`, `/etc`) stays 0600: the group of a directory open to every
+/// Our own rule, for the layout the installer writes: `/etc/volto` is `root:volto` 0750, only root
+/// can create a file in it, and the service reads each file there through the group. A key written
+/// there by root for its owner only is one the service cannot open. So when root writes the file
+/// into a directory closed to other users (no `o` bits) whose group can traverse it, the file takes
+/// the directory's group at mode 0640, the mode of `key.pem` and `config.toml` beside it. Anything
+/// else (a run as another user, `/tmp`, `/etc`) stays 0600: the group of a directory open to every
 /// user says nothing about who may read a private key.
 fn shared_group(root: bool, directory_mode: u32, directory_gid: u32) -> Option<u32> {
     (root && directory_mode & 0o007 == 0 && directory_mode & 0o010 != 0).then_some(directory_gid)
 }
 
-/// Creates `path`, which must not exist yet, readable by its owner only, or
-/// by its owner and `group` at mode 0640 when one is given, lets `fill` write
-/// it, and syncs it to disk.
+/// Creates `path`, which must not exist yet, readable by its owner only, or by its owner and
+/// `group` at mode 0640 when one is given, lets `fill` write it, and syncs it to disk.
 ///
-/// The file is created 0600 and given the group before anything is written,
-/// so the key is never readable by more than the two. When that, `fill` or
-/// the sync fails (a full disk, say), the file is removed again. It is ours
-/// to remove, because `create_new` made it a moment earlier, and leaving the
-/// partial file would make the next attempt at the same path fail, since an
-/// existing file is never replaced.
+/// The file is created 0600 and given the group before anything is written, so the key is never
+/// readable by more than the two. When that, `fill` or the sync fails (a full disk, say), the file
+/// is removed again. It is ours to remove, because `create_new` made it a moment earlier, and
+/// leaving the partial file would make the next attempt at the same path fail, since an existing
+/// file is never replaced.
 fn write_new_file(
     path: &Path,
     group: Option<u32>,
@@ -238,8 +227,8 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
-    /// A fresh directory for one test, named by process and a counter. The
-    /// test removes it. `awslc`'s tests use it too.
+    /// A fresh directory for one test, named by process and a counter. The test removes it.
+    /// `awslc`'s tests use it too.
     pub(super) fn scratch() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -249,8 +238,8 @@ mod tests {
         dir
     }
 
-    /// A write that fails half way leaves no file, so the next attempt at the
-    /// same path is not refused as an existing file.
+    /// A write that fails half way leaves no file, so the next attempt at the same path is not
+    /// refused as an existing file.
     #[test]
     fn a_failed_write_leaves_no_partial_file_behind() {
         let dir = scratch();
@@ -274,8 +263,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 
-    /// Root writing into a directory closed to other users gives the key the
-    /// directory's group; every other case leaves it to its owner.
+    /// Root writing into a directory closed to other users gives the key the directory's group;
+    /// every other case leaves it to its owner.
     #[test]
     fn only_root_in_a_closed_directory_shares_the_key_with_its_group() {
         const VOLTO: u32 = 998;
@@ -298,9 +287,8 @@ mod tests {
         }
     }
 
-    /// A shared key file is 0640 and carries the group from its first byte
-    /// on. Any user can give a file it owns to its own group, so this runs
-    /// without root.
+    /// A shared key file is 0640 and carries the group from its first byte on. Any user can give a
+    /// file it owns to its own group, so this runs without root.
     #[test]
     fn a_shared_key_file_is_0640_with_the_group_given() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};

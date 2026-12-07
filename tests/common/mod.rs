@@ -1,19 +1,17 @@
-//! Shared test harness: a self-signed Volto instance, HTTP/3 clients and
-//! cooperating TCP targets.
+//! Shared test harness: a self-signed Volto instance, HTTP/3 clients and cooperating TCP targets.
 //!
-//! The HTTP/3 client, [`h3client`], is built on `volto::h3`; its module
-//! documentation says what that costs.
+//! The HTTP/3 client, [`h3client`], is built on `volto::h3`; its module documentation says what
+//! that costs.
 //!
-//! Helpers that assert are synchronous `#[track_caller]` functions returning a
-//! future, so a failure names the test rather than the helper (D66). A public
-//! `*_at` variant takes the caller already captured, for a test file's own
-//! asserting helper.
+//! Helpers that assert are synchronous `#[track_caller]` functions returning a future, so a failure
+//! names the test rather than the helper (D66). A public `*_at` variant takes the caller already
+//! captured, for a test file's own asserting helper.
 
 #![allow(dead_code)]
 // Each integration test binary uses a subset of this.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the scaffolding counts numbers these binaries chose themselves.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the
+// scaffolding counts numbers these binaries chose themselves.
 #![allow(clippy::as_conversions)]
 
 pub mod bauta;
@@ -34,8 +32,8 @@ mod tls;
 mod wait;
 
 pub use h3client::{CONNECT_UDP, ClientStream, H3Client, Response};
-// Reached as `common::x`, as they were before the split. Each binary uses a
-// part of them, so a re-export some binary leaves unused is not a fault.
+// Reached as `common::x`, as they were before the split. Each binary uses a part of them, so a
+// re-export some binary leaves unused is not a fault.
 #[allow(unused_imports)]
 pub use {exchange::*, log::*, probe::*, server::*, targets::*, tls::*, wait::*};
 
@@ -66,6 +64,6 @@ use volto::shutdown::Trigger;
 /// Upper bound for anything that should complete promptly on loopback.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Generous upper bound for a shutdown that should take about as long as its
-/// grace period. Failing this means the grace period is not being enforced.
+/// Generous upper bound for a shutdown that should take about as long as its grace period. Failing
+/// this means the grace period is not being enforced.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(20);

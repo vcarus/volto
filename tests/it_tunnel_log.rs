@@ -1,23 +1,20 @@
 //! Tunnel log lines whose *level*, *wording* or *fields* are the product.
 //!
-//! The blackhole line is INFO (D44, D49), and the oversize line is the sentinel
-//! for the peer's `max_datagram_frame_size` (D48 §3). The policy refusal, INFO
-//! by D111, is held by `it_log_amplification`.
+//! The blackhole line is INFO (D44, D49), and the oversize line is the sentinel for the peer's
+//! `max_datagram_frame_size` (D48 §3). The policy refusal, INFO by D111, is held by
+//! `it_log_amplification`.
 //!
-//! None of that is visible to a test that only checks the response: the
-//! decisions behind these lines (`policy::is_dns_blackhole`, and the session's
-//! `oversize_drops` sampler in `tunnel::udp::path`) are unit-tested and stay
-//! green if the line they feed is renamed, demoted, or bypassed entirely. That
-//! last hop is what this binary drives.
+//! None of that is visible to a test that only checks the response: the decisions behind these
+//! lines (`policy::is_dns_blackhole`, and the session's `oversize_drops` sampler in
+//! `tunnel::udp::path`) are unit-tested and stay green if the line they feed is renamed, demoted,
+//! or bypassed entirely. That last hop is what this binary drives.
 //!
-//! The tunnel records (D127) are the other half: the `remote` that joins a
-//! tunnel's lines to its connection, and the figures on the two close lines.
-//! A failed setup and both close lines print at debug, so the binary's filter
-//! turns on the debug lines of the `volto::tunnel` target.
+//! The tunnel records (D127) are the other half: the `remote` that joins a tunnel's lines to its
+//! connection, and the figures on the two close lines. A failed setup and both close lines print at
+//! debug, so the binary's filter turns on the debug lines of the `volto::tunnel` target.
 //!
-//! The level test is one test function, for the reason `SharedBuffer::shared`
-//! gives. Each record test finds its own lines by a target address or a client
-//! address that only its own sockets have.
+//! The level test is one test function, for the reason `SharedBuffer::shared` gives. Each record
+//! test finds its own lines by a target address or a client address that only its own sockets have.
 
 mod common;
 
@@ -35,12 +32,12 @@ use common::{
 use volto::h3api::{Code, Status};
 use volto::quicapi;
 
-/// A name whose every address is the unspecified one: the shape a filtering
-/// resolver returns, and the only thing `is_dns_blackhole` accepts.
+/// A name whose every address is the unspecified one: the shape a filtering resolver returns, and
+/// the only thing `is_dns_blackhole` accepts.
 const BLACKHOLED: &str = "0.0.0.0:443";
 
-/// The filter every test in this binary installs: the shipped `volto=info`
-/// with the tunnel records turned on (D127).
+/// The filter every test in this binary installs: the shipped `volto=info` with the tunnel records
+/// turned on (D127).
 const FILTER: &str = "volto=info,volto::tunnel=debug";
 
 #[tokio::test]
@@ -51,13 +48,13 @@ async fn tunnel_refusals_and_drops_are_logged_at_the_level_they_were_graded() {
     the_oversize_sentinel_reports_on_a_doubling_schedule(&buffer).await;
 }
 
-/// D44/D49: a name the resolver blackholed is not this proxy's verdict, so its
-/// line is INFO and nothing about it may reach WARN.
+/// D44/D49: a name the resolver blackholed is not this proxy's verdict, so its line is INFO and
+/// nothing about it may reach WARN.
 ///
-/// The server runs the *default* policy, which is the point: the unspecified
-/// address is in the never-allowed bucket, so this branch is reached the same way
-/// whatever `allow_private_networks` says. The policy refusal, the other INFO
-/// refusal, is held by `it_log_amplification`'s policy storm.
+/// The server runs the *default* policy, which is the point: the unspecified address is in the
+/// never-allowed bucket, so this branch is reached the same way whatever `allow_private_networks`
+/// says. The policy refusal, the other INFO refusal, is held by `it_log_amplification`'s policy
+/// storm.
 async fn blackhole_is_information(buffer: &SharedBuffer) {
     let server = TestServer::start_with("").await;
     let mut client = H3Client::connect(&server).await;
@@ -71,8 +68,8 @@ async fn blackhole_is_information(buffer: &SharedBuffer) {
     );
 
     // Matched by this connection's remote as well:
-    // `tunnel_lines_carry_the_remote_of_their_connection` writes the same line
-    // into the same buffer, for a port of its own, while this test runs.
+    // `tunnel_lines_carry_the_remote_of_their_connection` writes the same line into the same
+    // buffer, for a port of its own, while this test runs.
     let line = buffer
         .wait_for_own_line(
             mark,
@@ -86,9 +83,9 @@ async fn blackhole_is_information(buffer: &SharedBuffer) {
         "the line must name the authority it is about: {line}"
     );
 
-    // The half that makes the demotion worth anything: nothing about this
-    // request may still be shouting. Matched on the authority so an unrelated
-    // warning from another scenario cannot satisfy it.
+    // The half that makes the demotion worth anything: nothing about this request may still be
+    // shouting. Matched on the authority so an unrelated warning from another scenario cannot
+    // satisfy it.
     let warnings = buffer.lines_since(mark, &[" WARN ", BLACKHOLED]);
     assert!(
         warnings.is_empty(),
@@ -97,17 +94,15 @@ async fn blackhole_is_information(buffer: &SharedBuffer) {
     );
 }
 
-/// D48 §2 as D97 leaves it: an oversized drop is INFO on the doubling schedule,
-/// with the two numbers that make it actionable and the running total, and every
-/// drop between reports is quiet.
+/// D48 §2 as D97 leaves it: an oversized drop is INFO on the doubling schedule, with the two
+/// numbers that make it actionable and the running total, and every drop between reports is quiet.
 ///
-/// This is the only reading we have on whether the peer still accepts datagrams
-/// of the size we assumed. Its failure mode is why it needs a test: if the line
-/// is demoted or the call site bypassed, the journal shows zero occurrences —
-/// byte for byte what "no drops are happening" looks like.
+/// This is the only reading we have on whether the peer still accepts datagrams of the size we
+/// assumed. Its failure mode is why it needs a test: if the line is demoted or the call site
+/// bypassed, the journal shows zero occurrences — byte for byte what "no drops are happening" looks
+/// like.
 ///
-/// Driven one packet at a time and asserted after each reported drop, so a
-/// failure names the drop.
+/// Driven one packet at a time and asserted after each reported drop, so a failure names the drop.
 async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuffer) {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
     // Comfortably above any QUIC datagram limit on a 1200-1500 byte path.
@@ -124,9 +119,9 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
         .expect("the server must accept datagrams");
     assert!(limit < 8000, "the reply must not fit in a datagram");
 
-    // Eight drops on the one session, one packet at a time. `owed` is what the
-    // schedule has promised so far: a report on the 1st, 2nd, 4th and 8th drop,
-    // and nothing for the drops between them.
+    // Eight drops on the one session, one packet at a time. `owed` is what the schedule has
+    // promised so far: a report on the 1st, 2nd, 4th and 8th drop, and nothing for the drops
+    // between them.
     let mut owed = 0usize;
     for nth in 1..=8u8 {
         send_udp_payload(&client.quic, qsid, &[nth]);
@@ -143,25 +138,23 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
                     ],
                 )
                 .await;
-            // The numbers are the reading. A line saying only "too large" would
-            // tell an operator nothing about how much too large, which is what
-            // decides whether `max_datagram_frame_size` moved or the targets
-            // simply got chattier — and `drops` is what says how long it has
-            // been happening, which is the half the unsampled version never
-            // told anybody.
+            // The numbers are the reading. A line saying only "too large" would tell an operator
+            // nothing about how much too large, which is what decides whether
+            // `max_datagram_frame_size` moved or the targets simply got chattier — and `drops` is
+            // what says how long it has been happening, which is the half the unsampled version
+            // never told anybody.
             assert!(
                 line.contains("encoded_len=") && line.contains("limit=") && line.contains(" mtu="),
                 "the sentinel must carry the encoded length, the datagram limit and the path MTU: {line}"
             );
-            // D127: a tunnel line carries its connection's `remote`, directly
-            // after the `log_id`.
+            // D127: a tunnel line carries its connection's `remote`, directly after the `log_id`.
             assert!(
                 line.contains(&format!(" log_id=\"ybux2nd9\" remote={remote} ")),
                 "the sentinel must carry the connection's remote {remote} after its log_id: {line}"
             );
 
-            // A drop between reports goes to DEBUG, so a line for one of them
-            // shows here as one line too many.
+            // A drop between reports goes to DEBUG, so a line for one of them shows here as one
+            // line too many.
             let sentinels = buffer.lines_since(
                 mark,
                 &[" INFO ", "target packet too large for a QUIC datagram"],
@@ -175,8 +168,8 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
         }
     }
 
-    // The drops between reports, the 3rd, 5th, 6th and 7th, are the DEBUG
-    // lines, and each names the connection as the INFO line does.
+    // The drops between reports, the 3rd, 5th, 6th and 7th, are the DEBUG lines, and each names the
+    // connection as the INFO line does.
     let quiet = buffer.lines_since(
         mark,
         &[" DEBUG ", "target packet too large for a QUIC datagram"],
@@ -189,12 +182,11 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
         );
     }
 
-    // A dropped packet is not a fault: the session survived it, and nothing here
-    // is an operator's problem. Read from the tunnel's own target and for this
-    // connection alone: the buffer holds every test's lines. A server that
-    // another test starts inside this window writes its startup warnings into
-    // it on a host whose limits draw them, and another test's tunnel warns for
-    // its own reasons, as the oversized payload test's does.
+    // A dropped packet is not a fault: the session survived it, and nothing here is an operator's
+    // problem. Read from the tunnel's own target and for this connection alone: the buffer holds
+    // every test's lines. A server that another test starts inside this window writes its startup
+    // warnings into it on a host whose limits draw them, and another test's tunnel warns for its
+    // own reasons, as the oversized payload test's does.
     let warnings = buffer.own_lines_since(mark, &remote, &[" WARN ", "volto::tunnel"]);
     assert!(
         warnings.is_empty(),
@@ -203,16 +195,14 @@ async fn the_oversize_sentinel_reports_on_a_doubling_schedule(buffer: &SharedBuf
     );
 }
 
-/// D127: every line about a tunnel carries the `remote` of the connection it
-/// is on, so a tunnel's lines join to that connection's `connection
-/// established` and `connection closed` lines.
+/// D127: every line about a tunnel carries the `remote` of the connection it is on, so a tunnel's
+/// lines join to that connection's `connection established` and `connection closed` lines.
 ///
-/// Held for the two established lines, the blackhole line, the policy refusal
-/// and the two failed-setup lines a test can provoke: a target that refuses
-/// the connect and a name no resolver can answer.
+/// Held for the two established lines, the blackhole line, the policy refusal and the two
+/// failed-setup lines a test can provoke: a target that refuses the connect and a name no resolver
+/// can answer.
 ///
-/// In RFC 9114 §4.4's order, where the refused connect is answered with its
-/// 502 (D135).
+/// In RFC 9114 §4.4's order, where the refused connect is answered with its 502 (D135).
 #[tokio::test]
 async fn tunnel_lines_carry_the_remote_of_their_connection() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -253,8 +243,7 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
         )
         .await;
 
-    // A port of its own, so the level test's blackhole line on 443 is not this
-    // one.
+    // A port of its own, so the level test's blackhole line on 443 is not this one.
     let response = respond_to(&mut client, connect_request("0.0.0.0:4433")).await;
     assert_eq!(response.status, Status::OK);
     let blackhole = buffer
@@ -294,10 +283,9 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
         );
     }
 
-    // The policy refusal, on a server of its own: the one above allows
-    // loopback, and this one prohibits it. The first refusal on a connection
-    // is INFO. Matched by this connection's remote, so another test's refusal
-    // cannot be the line found.
+    // The policy refusal, on a server of its own: the one above allows loopback, and this one
+    // prohibits it. The first refusal on a connection is INFO. Matched by this connection's remote,
+    // so another test's refusal cannot be the line found.
     let strict = TestServer::start_with("").await;
     let mut client = H3Client::connect(&strict).await;
     let remote = client.local_addr().to_string();
@@ -317,20 +305,18 @@ async fn tunnel_lines_carry_the_remote_of_their_connection() {
     assert_eq!(numeric_field(&prohibited, "refusals"), 1, "{prohibited}");
 }
 
-/// A setup that failed says how long the client had waited, as the established
-/// lines do for a setup that succeeded: `resolve_ms` on a failed lookup,
-/// `resolve_ms`, `connect_ms` and `attempts` on a failed connect, and the
-/// established line's own times on a setup whose 200 was not sent.
+/// A setup that failed says how long the client had waited, as the established lines do for a setup
+/// that succeeded: `resolve_ms` on a failed lookup, `resolve_ms`, `connect_ms` and `attempts` on a
+/// failed connect, and the established line's own times on a setup whose 200 was not sent.
 ///
-/// The last one is a target that was reached for a client that did not take
-/// the answer, which `rawstream::withheld_200_is_reset` provokes with a peer
-/// that grants no stream window. Without these fields a reading can count such
-/// setups and cannot say whether their clients had waited 50 ms or 3 s.
+/// The last one is a target that was reached for a client that did not take the answer, which
+/// `rawstream::withheld_200_is_reset` provokes with a peer that grants no stream window. Without
+/// these fields a reading can count such setups and cannot say whether their clients had waited 50
+/// ms or 3 s.
 ///
-/// In RFC 9114 §4.4's order, where the refused connect is answered with its
-/// 502 and a 200 that is not sent follows a target that was reached (D135).
-/// `a_connect_that_fails_after_the_200_is_counted_and_logged` holds the other
-/// order.
+/// In RFC 9114 §4.4's order, where the refused connect is answered with its 502 and a 200 that is
+/// not sent follows a target that was reached (D135).
+/// `a_connect_that_fails_after_the_200_is_counted_and_logged` holds the other order.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_setup_carries_the_times_the_client_waited() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -357,8 +343,8 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
     );
     assert_eq!(numeric_field(&unreachable, "attempts"), 1, "{unreachable}");
 
-    // A name of this test's own, so the line found is not the other record
-    // test's: as `unresolvable_host`, too long for any resolver to be asked.
+    // A name of this test's own, so the line found is not the other record test's: as
+    // `unresolvable_host`, too long for any resolver to be asked.
     let unresolvable = vec!["b".repeat(60); 5].join(".") + ".invalid";
     let response = respond_to(&mut client, connect_request(&format!("{unresolvable}:443"))).await;
     assert_eq!(response.status, Status::BAD_GATEWAY);
@@ -419,15 +405,15 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
     );
 }
 
-/// With the 200 sent first (D135, the default), a connect that fails is still
-/// a failed setup: the `failed to connect to target` line carries the times
-/// the client waited, and the connection's closing line counts it.
+/// With the 200 sent first (D135, the default), a connect that fails is still a failed setup: the
+/// `failed to connect to target` line carries the times the client waited, and the connection's
+/// closing line counts it.
 ///
-/// A 200 that is not sent dials nothing, and its line carries the fields that
-/// exist before a dial and none of the dial's.
+/// A 200 that is not sent dials nothing, and its line carries the fields that exist before a dial
+/// and none of the dial's.
 ///
-/// Every line is matched by its connection's address, which is this test's
-/// own, so the lines found are not another test's.
+/// Every line is matched by its connection's address, which is this test's own, so the lines found
+/// are not another test's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -437,8 +423,8 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
 
     let mut client = H3Client::connect(&server).await;
     let remote = client.local_addr().to_string();
-    // The answer is a 200 and a reset, or the reset alone when it overtakes
-    // the 200 (`it_tcp` asserts the stream's ending); what is read here is the log.
+    // The answer is a 200 and a reset, or the reset alone when it overtakes the 200 (`it_tcp`
+    // asserts the stream's ending); what is read here is the log.
     let mut request = client
         .send
         .send_request(connect_request(&refusing.to_string()))
@@ -464,8 +450,8 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     assert_eq!(numeric_field(&closed, "failed_connects"), 1, "{closed}");
     assert_eq!(numeric_field(&closed, "failed_resolves"), 0, "{closed}");
 
-    // A port of this test's own that nothing listens on: a dial would fail
-    // and write a line naming it.
+    // A port of this test's own that nothing listens on: a dial would fail and write a line naming
+    // it.
     let unsent = closed_address().await;
     withheld_200_is_reset(&server, connect_headers_frame(&unsent.to_string())).await;
     let tcp = buffer
@@ -487,10 +473,10 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     for absent in ["target=", "connect_ms=", "attempts="] {
         assert!(!tcp.contains(absent), "nothing was dialled: {tcp}");
     }
-    // The connection's closing line is written once its client has gone, after
-    // the reset and the wait for the connection that follows it. A dial the
-    // request had made would have failed by then, on a loopback port nothing
-    // listens on, and would be counted on that line as well as logged.
+    // The connection's closing line is written once its client has gone, after the reset and the
+    // wait for the connection that follows it. A dial the request had made would have failed by
+    // then, on a loopback port nothing listens on, and would be counted on that line as well as
+    // logged.
     let remote = field_text(&tcp, "remote");
     let closed = buffer
         .wait_for_own_line(mark, remote, &["connection closed"])
@@ -504,14 +490,12 @@ async fn a_connect_that_fails_after_the_200_is_counted_and_logged() {
     );
 }
 
-/// What finds the `failed to connect to target` line of a dial to `authority`,
-/// at any level.
+/// What finds the `failed to connect to target` line of a dial to `authority`, at any level.
 ///
-/// Matched by the connection as well, with
-/// [`SharedBuffer::wait_for_own_line`] or [`SharedBuffer::own_lines_since`]:
-/// the address is a port the system gave out and took back, and it can give
-/// the same port to another test of this binary, whose refused dial then
-/// names it too.
+/// Matched by the connection as well, with [`SharedBuffer::wait_for_own_line`]
+/// or [`SharedBuffer::own_lines_since`]: the address is a port the system gave out and took back,
+/// and it can give the same port to another test of this binary, whose refused dial then names it
+/// too.
 fn failed_connect_needles(authority: SocketAddr) -> [String; 2] {
     [
         "failed to connect to target".to_owned(),
@@ -519,8 +503,8 @@ fn failed_connect_needles(authority: SocketAddr) -> [String; 2] {
     ]
 }
 
-/// The DEBUG `failed to connect to target` line of a dial to `authority`
-/// from the connection whose client is at `remote`, logged after `mark`.
+/// The DEBUG `failed to connect to target` line of a dial to `authority` from the connection whose
+/// client is at `remote`, logged after `mark`.
 async fn failed_connect(
     buffer: &SharedBuffer,
     mark: usize,
@@ -547,8 +531,7 @@ async fn tcp_closed(buffer: &SharedBuffer, mark: usize, target: SocketAddr) -> S
         .await
 }
 
-/// The `udp session closed` line of the one session on `client`'s
-/// connection, logged after `mark`.
+/// The `udp session closed` line of the one session on `client`'s connection, logged after `mark`.
 async fn udp_closed(buffer: &SharedBuffer, mark: usize, client: &H3Client) -> String {
     buffer
         .wait_for_own_line(
@@ -559,8 +542,8 @@ async fn udp_closed(buffer: &SharedBuffer, mark: usize, client: &H3Client) -> St
         .await
 }
 
-/// The figures of a close line that a test can know exactly: the two counts
-/// of a TCP tunnel, or the four of a UDP session, then how it ended.
+/// The figures of a close line that a test can know exactly: the two counts of a TCP tunnel, or the
+/// four of a UDP session, then how it ended.
 fn figures<'a>(line: &'a str, counts: &[&str]) -> (Vec<u64>, &'a str) {
     let counted = counts
         .iter()
@@ -582,11 +565,11 @@ const UDP_COUNTS: [&str; 4] = [
     "to_client_bytes",
 ];
 
-/// D127: a TCP tunnel that ends cleanly in both directions reports the bytes
-/// it carried each way, and `ended=finished`.
+/// D127: a TCP tunnel that ends cleanly in both directions reports the bytes it carried each way,
+/// and `ended=finished`.
 ///
-/// The target reads to the client's FIN and answers with what it read plus a
-/// suffix, so the two counts differ and neither can stand in for the other.
+/// The target reads to the client's FIN and answers with what it read plus a suffix, so the two
+/// counts differ and neither can stand in for the other.
 #[tokio::test]
 async fn a_finished_tcp_tunnel_reports_what_it_carried() {
     const SUFFIX: &str = "-done";
@@ -615,8 +598,8 @@ async fn a_finished_tcp_tunnel_reports_what_it_carried() {
     assert_eq!(field_text(&line, "remote"), client.local_addr().to_string());
 }
 
-/// D127: a TCP tunnel whose target resets reports `ended=target_error`, with
-/// the bytes the target took before it reset.
+/// D127: a TCP tunnel whose target resets reports `ended=target_error`, with the bytes the target
+/// took before it reset.
 #[tokio::test]
 async fn a_tcp_tunnel_whose_target_resets_reports_a_target_error() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -639,15 +622,14 @@ async fn a_tcp_tunnel_whose_target_resets_reports_a_target_error() {
     );
 }
 
-/// D127: a TCP tunnel that is still open when the client closes the QUIC
-/// connection writes its close line, with what it carried so far.
+/// D127: a TCP tunnel that is still open when the client closes the QUIC connection writes its
+/// close line, with what it carried so far.
 ///
-/// Two tasks learn of the close at once. The tunnel's pumps watch the
-/// connection and end the tunnel as a client abort. The connection's task
-/// returns and aborts the tunnel's task, which is a cut. On this test's
-/// single-thread runtime the pumps run first. On the release binary's
-/// multi-thread runtime either may, so both tokens are accepted here, and the
-/// cut is held on its own by `tunnels_ended_from_outside_still_report`.
+/// Two tasks learn of the close at once. The tunnel's pumps watch the connection and end the tunnel
+/// as a client abort. The connection's task returns and aborts the tunnel's task, which is a cut.
+/// On this test's single-thread runtime the pumps run first. On the release binary's multi-thread
+/// runtime either may, so both tokens are accepted here, and the cut is held on its own by
+/// `tunnels_ended_from_outside_still_report`.
 #[tokio::test]
 async fn a_tcp_tunnel_open_when_its_client_leaves_still_reports() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -669,16 +651,15 @@ async fn a_tcp_tunnel_open_when_its_client_leaves_still_reports() {
     );
 }
 
-/// D127: a tunnel whose task is ended from outside, before either peer did
-/// anything, still writes its close line, with `ended=cut` and what it carried
-/// so far. Held for a TCP tunnel and a UDP session together.
+/// D127: a tunnel whose task is ended from outside, before either peer did anything, still writes
+/// its close line, with `ended=cut` and what it carried so far. Held for a TCP tunnel and a UDP
+/// session together.
 ///
-/// These are the tunnels the record is for. `crate::conn` aborts the request
-/// tasks of a connection that has ended, the end of the shutdown grace drops
-/// them, and the runtime drops every task left when the process stops. None
-/// of those reaches the statement after a tunnel's pumps. The test stops the
-/// proxy's own runtime, which drops its tasks without polling them again:
-/// neither peer has closed anything, so no pump can end the tunnel first.
+/// These are the tunnels the record is for. `crate::conn` aborts the request tasks of a connection
+/// that has ended, the end of the shutdown grace drops them, and the runtime drops every task left
+/// when the process stops. None of those reaches the statement after a tunnel's pumps. The test
+/// stops the proxy's own runtime, which drops its tasks without polling them again: neither peer
+/// has closed anything, so no pump can end the tunnel first.
 #[tokio::test]
 async fn tunnels_ended_from_outside_still_report() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -716,9 +697,9 @@ async fn tunnels_ended_from_outside_still_report() {
 
 /// D127: a UDP session reports the packets and bytes it carried each way.
 ///
-/// Each packet waits for its answer before the next goes, so every count is
-/// settled before the client closes the stream, which is the clean ending.
-/// The target adds a suffix to each answer, so the two byte counts differ.
+/// Each packet waits for its answer before the next goes, so every count is settled before the
+/// client closes the stream, which is the clean ending. The target adds a suffix to each answer, so
+/// the two byte counts differ.
 #[tokio::test]
 async fn a_finished_udp_session_reports_what_it_carried() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -743,8 +724,8 @@ async fn a_finished_udp_session_reports_what_it_carried() {
     assert_eq!(numeric_field(&line, "quarter_stream_id"), qsid);
 }
 
-/// D127: a UDP session the client resets reports `ended=client_abort`, with
-/// what it carried before the reset.
+/// D127: a UDP session the client resets reports `ended=client_abort`, with what it carried before
+/// the reset.
 #[tokio::test]
 async fn a_udp_session_the_client_resets_reports_a_client_abort() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -765,9 +746,8 @@ async fn a_udp_session_the_client_resets_reports_a_client_abort() {
     );
 }
 
-/// D72: a request that names no tunnel this server serves is answered 501
-/// before it takes a slot, so the connection's closing line does not count
-/// it in `tunnels`.
+/// D72: a request that names no tunnel this server serves is answered 501 before it takes a slot,
+/// so the connection's closing line does not count it in `tunnels`.
 #[tokio::test]
 async fn a_request_for_no_tunnel_is_not_counted_on_the_closing_line() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -788,8 +768,8 @@ async fn a_request_for_no_tunnel_is_not_counted_on_the_closing_line() {
     assert_eq!(numeric_field(&closed, "tunnels"), 0, "{closed}");
 }
 
-/// D127: the warning that a connection is at its tunnel limit carries the
-/// `remote` of that connection, which is what an operator acts on.
+/// D127: the warning that a connection is at its tunnel limit carries the `remote` of that
+/// connection, which is what an operator acts on.
 #[tokio::test]
 async fn the_tunnel_limit_warning_carries_the_remote() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -815,13 +795,12 @@ async fn the_tunnel_limit_warning_carries_the_remote() {
         .await;
 }
 
-/// D127: the warning that a client sent a UDP payload too large for a UDP
-/// datagram carries the `remote` of its connection, directly after its
-/// `log_id`. The Quarter Stream ID on the line is per connection, so without
-/// `remote` the line cannot be joined to the connection it was on.
+/// D127: the warning that a client sent a UDP payload too large for a UDP datagram carries the
+/// `remote` of its connection, directly after its `log_id`. The Quarter Stream ID on the line is
+/// per connection, so without `remote` the line cannot be joined to the connection it was on.
 ///
-/// The payload is 65528 bytes in one context-0 capsule, one past what RFC 9298
-/// §5 lets a session carry, which aborts the session.
+/// The payload is 65528 bytes in one context-0 capsule, one past what RFC 9298 §5 lets a session
+/// carry, which aborts the session.
 #[tokio::test]
 async fn the_oversized_payload_warning_carries_the_remote() {
     let buffer = SharedBuffer::shared(FILTER);

@@ -10,32 +10,29 @@ use crate::common::maybe_field;
 
 /// What the server said about itself, read back off its own log lines.
 ///
-/// The same lines production writes, read the same way: this is a Rust-side
-/// summary for the assertions, and the log is written out whole so
-/// `shape_extract.py` can build a full profile from it and put that beside the
-/// production one.
+/// The same lines production writes, read the same way: this is a Rust-side summary for the
+/// assertions, and the log is written out whole so `shape_extract.py` can build a full profile from
+/// it and put that beside the production one.
 #[derive(Default, Debug)]
 pub(crate) struct LabLog {
     pub(crate) established: u64,
     pub(crate) closed: u64,
     pub(crate) by_reason: HashMap<String, u64>,
-    /// The peer's application closes with H3_GENERAL_PROTOCOL_ERROR: the ones
-    /// the plan injects.
+    /// The peer's application closes with H3_GENERAL_PROTOCOL_ERROR: the ones the plan injects.
     pub(crate) violations: u64,
-    /// Closes this server decided on: a protocol violation it detected, or the
-    /// authentication budget. The only kind that would be news.
+    /// Closes this server decided on: a protocol violation it detected, or the authentication
+    /// budget. The only kind that would be news.
     pub(crate) server_decided: Vec<String>,
     /// Closes the peer decided on with some code the plan never sends.
     pub(crate) unexpected_peer_codes: Vec<String>,
     /// Everything else the transport reported, counted by text.
     ///
-    /// A stateless reset lands here, and one shows up every few hundred
-    /// connections: the replay opens a client endpoint per connection and lets
-    /// it go when the connection ends, so an ephemeral port comes back round to
-    /// a fresh endpoint that answers a straggling packet the way RFC 9000 §10.3
-    /// says an endpoint with no matching connection should. It is the harness's
-    /// churn, not the server's doing, so the run lets it pass. Every other text
-    /// here fails the run ([`Self::transport_endings_that_are_news`]).
+    /// A stateless reset lands here, and one shows up every few hundred connections: the replay
+    /// opens a client endpoint per connection and lets it go when the connection ends, so an
+    /// ephemeral port comes back round to a fresh endpoint that answers a straggling packet the way
+    /// RFC 9000 §10.3 says an endpoint with no matching connection should. It is the harness's
+    /// churn, not the server's doing, so the run lets it pass. Every other text here fails the run
+    /// ([`Self::transport_endings_that_are_news`]).
     pub(crate) transport_endings: BTreeMap<String, u64>,
     pub(crate) tunnels: u64,
     pub(crate) dropped_datagrams: u64,
@@ -44,21 +41,19 @@ pub(crate) struct LabLog {
 
     /// The round trip the server itself measured, one sample per closing line.
     ///
-    /// This is the check on the injection, and the reason it is collected at
-    /// all: the shaping is done by the kernel, outside this process, on a device
-    /// the harness cannot see the state of once the run is under way. What it
-    /// *can* see is that the server's own smoothed round trip came out where the
-    /// qdisc was told to put it. On loopback these are zero; if they are still
+    /// This is the check on the injection, and the reason it is collected at all: the shaping is
+    /// done by the kernel, outside this process, on a device the harness cannot see the state of
+    /// once the run is under way. What it *can* see is that the server's own smoothed round trip
+    /// came out where the qdisc was told to put it. On loopback these are zero; if they are still
     /// zero with netem installed, the run measured nothing and says so.
     pub(crate) rtt_ms: Vec<u64>,
     /// The path MTU each connection settled on.
     pub(crate) mtu: Vec<u64>,
     /// How often quinn's black-hole detector fired, summed over connections.
     ///
-    /// The path this harness builds has no black hole -- `lo` carries 1500 and
-    /// the server probes to 1464 -- so on a lossy run this is the D81 question
-    /// asked directly: does loss alone make the detector give up an MTU that was
-    /// never actually unreachable?
+    /// The path this harness builds has no black hole -- `lo` carries 1500 and the server probes to
+    /// 1464 -- so on a lossy run this is the D81 question asked directly: does loss alone make the
+    /// detector give up an MTU that was never actually unreachable?
     pub(crate) mtu_black_holes: u64,
     /// Connections that saw at least one, so the sum is readable.
     pub(crate) connections_with_black_holes: u64,
@@ -81,13 +76,12 @@ impl LabLog {
         }
     }
 
-    /// The transport endings that neither end of a replay should cause: every
-    /// one but the stateless reset [`Self::transport_endings`] explains.
+    /// The transport endings that neither end of a replay should cause: every one but the stateless
+    /// reset [`Self::transport_endings`] explains.
     ///
-    /// `aborted by peer: ...` is the client's QUIC stack closing because it
-    /// found fault with the server, and a transport error the server raised
-    /// itself is its QUIC stack finding fault with the client. Either is the
-    /// news this run exists to catch.
+    /// `aborted by peer: ...` is the client's QUIC stack closing because it found fault with the
+    /// server, and a transport error the server raised itself is its QUIC stack finding fault with
+    /// the client. Either is the news this run exists to catch.
     pub(crate) fn transport_endings_that_are_news(&self) -> Vec<String> {
         self.transport_endings
             .keys()
@@ -107,8 +101,8 @@ impl LabLog {
     }
 }
 
-/// The numeric field `key` of `line`, quoted or not, or 0 if the line has no
-/// such field or its value is not a number.
+/// The numeric field `key` of `line`, quoted or not, or 0 if the line has no such field or its
+/// value is not a number.
 fn number(line: &str, key: &str) -> u64 {
     maybe_field(line, key)
         .and_then(|value| value.trim_matches('"').parse().ok())
@@ -129,12 +123,10 @@ pub(crate) fn read_log(text: &str) -> LabLog {
                 .nth(1)
                 .map(|rest| rest.split(" rtt_ms=").next().unwrap_or(rest).to_owned())
                 .unwrap_or_default();
-            // Which end decided this, and on what. The cases are kept apart
-            // because only a close this server decided on is ever its fault.
-            // That is tested first: such a close may carry
-            // H3_GENERAL_PROTOCOL_ERROR too, and it must not be counted with
-            // the closes the plan injects, which are the peer's application
-            // close with exactly that code.
+            // Which end decided this, and on what. The cases are kept apart because only a close
+            // this server decided on is ever its fault. That is tested first: such a close may
+            // carry H3_GENERAL_PROTOCOL_ERROR too, and it must not be counted with the closes the
+            // plan injects, which are the peer's application close with exactly that code.
             if error.starts_with("closed by this server:") {
                 log.server_decided.push(error);
             } else if error == "ApplicationClose: H3_GENERAL_PROTOCOL_ERROR" {
@@ -157,8 +149,8 @@ pub(crate) fn read_log(text: &str) -> LabLog {
     log
 }
 
-/// Closing lines in the shape `src/quic/close.rs` writes them, one per bucket
-/// `read_log` files them in. The addresses are documentation ones.
+/// Closing lines in the shape `src/quic/close.rs` writes them, one per bucket `read_log` files them
+/// in. The addresses are documentation ones.
 const CLOSING_LINES: &str = "\
 2026-12-05T10:00:01.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.1:51001 remote_now=192.0.2.1:51001 reason=\"idle\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=3 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id=\"8ro19wv6\" remote=192.0.2.2:40002 remote_now=192.0.2.2:40002 reason=\"grace_expired\" rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=1 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
@@ -169,8 +161,8 @@ const CLOSING_LINES: &str = "\
 2026-12-05T10:00:07.000000Z  WARN volto::quic::close: connection closed with error log_id=\"9pds6tk6\" remote=192.0.2.7:40007 remote_now=192.0.2.7:40007 error=aborted by peer: received more data than permitted in advertised data limits rtt_ms=1 mtu=1464 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=9000 rx_bytes=8000 sent_packets=20 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 ";
 
-/// Each closing line lands in its own bucket, and only the stateless reset
-/// is a transport ending the run lets pass.
+/// Each closing line lands in its own bucket, and only the stateless reset is a transport ending
+/// the run lets pass.
 #[test]
 fn read_log_files_each_closing_line_by_who_decided_it() {
     let log = read_log(CLOSING_LINES);
@@ -209,10 +201,9 @@ fn read_log_files_each_closing_line_by_who_decided_it() {
 // The field reader `read_log` shares with `tests/common`
 // --------------------------------------------------------------------------
 
-/// The cases where a reader of log fields could go wrong, on
-/// `common::maybe_field`, which `number` and `read_log` read through, and
-/// `common::field_text`, which every other binary reads through. Here because
-/// a test in `tests/common` would run once in every binary that loads it.
+/// The cases where a reader of log fields could go wrong, on `common::maybe_field`, which `number`
+/// and `read_log` read through, and `common::field_text`, which every other binary reads through.
+/// Here because a test in `tests/common` would run once in every binary that loads it.
 const FIELDS: &str = "x_remote=192.0.2.1:51001 remote=192.0.2.2:40002 encoded_len=1464 len=20 reason=\"idle\" tunnels=3";
 
 /// A value ends at the next space, or at the end of the line.
@@ -230,8 +221,8 @@ fn a_quoted_field_value_keeps_its_quotes() {
     assert_eq!(number("rtt_ms=\"7\"", "rtt_ms"), 7);
 }
 
-/// A field is found by its whole name: `remote` is not read off `x_remote=`,
-/// nor `len` off `encoded_len=`, even where those come first.
+/// A field is found by its whole name: `remote` is not read off `x_remote=`, nor `len` off
+/// `encoded_len=`, even where those come first.
 #[test]
 fn a_field_is_found_by_its_whole_name() {
     assert_eq!(maybe_field(FIELDS, "len"), Some("20"));
@@ -245,9 +236,8 @@ fn a_field_at_the_start_of_the_line_is_read() {
     assert_eq!(maybe_field(FIELDS, "x_remote"), Some("192.0.2.1:51001"));
 }
 
-/// A line is a connection's own when its `remote` field is that address
-/// exactly: at the end of the line or before another field, and never for an
-/// address that only begins with it.
+/// A line is a connection's own when its `remote` field is that address exactly: at the end of the
+/// line or before another field, and never for an address that only begins with it.
 #[test]
 fn a_line_is_own_by_its_whole_remote_field() {
     use crate::common::is_own;
@@ -270,8 +260,8 @@ fn a_line_is_own_by_its_whole_remote_field() {
     assert!(!is_own("x_remote=192.0.2.1:5000 len=20", "192.0.2.1:5000"));
 }
 
-/// A missing field is `None` to `maybe_field`, 0 to `number`, and a panic
-/// that names the field to `field_text`.
+/// A missing field is `None` to `maybe_field`, 0 to `number`, and a panic that names the field to
+/// `field_text`.
 #[test]
 #[should_panic(expected = "no mtu= in:")]
 fn a_missing_field_is_none_zero_or_a_panic() {

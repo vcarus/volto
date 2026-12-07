@@ -1,11 +1,9 @@
 //! TCP CONNECT tunnels (RFC 9114 §4.4).
 //!
-//! This file sets a tunnel up: it parses and admits the target, walks the
-//! target's addresses, writes the 200 before or after the connect
-//! (`establish` says when), and writes the established line or the line of
-//! a setup that failed. The `relay` module carries the bytes once the tunnel
-//! is set up, and its doc holds the close semantics of both directions and
-//! what bounds their waits.
+//! This file sets a tunnel up: it parses and admits the target, walks the target's addresses,
+//! writes the 200 before or after the connect (`establish` says when), and writes the established
+//! line or the line of a setup that failed. The `relay` module carries the bytes once the tunnel is
+//! set up, and its doc holds the close semantics of both directions and what bounds their waits.
 
 use std::io;
 
@@ -30,36 +28,31 @@ pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
     relay(authority, stream, tcp, ctx).await;
 }
 
-/// Parses and admits the target, answers the 200 and connects to it, or
-/// answers the refusal and returns `None`.
+/// Parses and admits the target, answers the 200 and connects to it, or answers the refusal and
+/// returns `None`.
 ///
-/// A step of its own so that what the setup holds (the host, the address
-/// lists, the other family's lookup) is dropped before the relay starts.
-/// `dial` opens one connection to one address: `TcpStream::connect`, or a
-/// test's stand-in that decides when the target answers.
+/// A step of its own so that what the setup holds (the host, the address lists, the other family's
+/// lookup) is dropped before the relay starts. `dial` opens one connection to one address:
+/// `TcpStream::connect`, or a test's stand-in that decides when the target answers.
 ///
 /// # When the 200 goes out
 ///
-/// With `[limits] answer_before_connect` on, the default, the 200 is sent as
-/// soon as the target is admitted, and the walk over its addresses runs after
-/// it (D135). A client that sends its first bytes only after the 200 then
-/// sends them while the target connects, which saves each new tunnel the
-/// shorter of the connect and the client's round trip. That order is ours.
-/// RFC 9114 §4.4 puts the answer after the connect: "Once this connection is
-/// successfully established, the proxy sends a HEADERS frame containing a 2xx
-/// series status code to the client". With the key off this function keeps
-/// that order.
+/// With `[limits] answer_before_connect` on, the default, the 200 is sent as soon as the target is
+/// admitted, and the walk over its addresses runs after it (D135). A client that sends its first
+/// bytes only after the 200 then sends them while the target connects, which saves each new tunnel
+/// the shorter of the connect and the client's round trip. That order is ours. RFC 9114 §4.4 puts
+/// the answer after the connect: "Once this connection is successfully established, the proxy sends
+/// a HEADERS frame containing a 2xx series status code to the client". With the key off this
+/// function keeps that order.
 ///
-/// Every refusal [`tunnel::admit_target`] makes comes before the 200 in both
-/// orders, so a denied port, a prohibited address and a name that does not
-/// resolve are answered with their status and `Proxy-Status` either way. What
-/// changes is the answer to a connect that fails. Once a 200 has gone out no
-/// other status can follow it, so the stream is ended the way the relay ends
-/// it for a target that fails, which is §4.4's own signal for an error on the
-/// TCP connection: "A TCP connection error is signaled by abruptly terminating
-/// the stream. A proxy treats any error in the TCP connection, which includes
-/// receiving a TCP segment with the RST bit set, as a stream error of type
-/// H3_CONNECT_ERROR." See [`end_for_target_error`].
+/// Every refusal [`tunnel::admit_target`] makes comes before the 200 in both orders, so a denied
+/// port, a prohibited address and a name that does not resolve are answered with their status and
+/// `Proxy-Status` either way. What changes is the answer to a connect that fails. Once a 200 has
+/// gone out no other status can follow it, so the stream is ended the way the relay ends it for a
+/// target that fails, which is §4.4's own signal for an error on the TCP connection: "A TCP
+/// connection error is signaled by abruptly terminating the stream. A proxy treats any error in the
+/// TCP connection, which includes receiving a TCP segment with the RST bit set, as a stream error
+/// of type H3_CONNECT_ERROR." See [`end_for_target_error`].
 ///
 /// # The established line
 ///
@@ -71,12 +64,12 @@ pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
 /// one says that an earlier address failed, or had not answered within
 /// `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128), or within
 /// `tunnel::REMEMBERED_ATTEMPT_DELAY` for an address that recently did not answer (D134).
-/// `setup_ms` runs from the start of this function to the later of two moments, the 200 having
-/// been written and the target having answered, so it holds both times. In RFC 9114 §4.4's order
-/// the later is the 200, and the rest is its write. With the 200 sent early (D135) the later is
-/// the target's answer, and the rest is the early write of the 200. Either way the line is written
-/// once the target has answered. With the 200 sent early, the client's first bytes travel during
-/// the connect, so only the part of `connect_ms` longer than the client's round trip delays them.
+/// `setup_ms` runs from the start of this function to the later of two moments, the 200 having been
+/// written and the target having answered, so it holds both times. In RFC 9114 §4.4's order the
+/// later is the 200, and the rest is its write. With the 200 sent early (D135) the later is the
+/// target's answer, and the rest is the early write of the 200. Either way the line is written once
+/// the target has answered. With the 200 sent early, the client's first bytes travel during the
+/// connect, so only the part of `connect_ms` longer than the client's round trip delays them.
 async fn establish<D, F>(
     authority: &str,
     stream: &mut Stream,
@@ -100,10 +93,9 @@ where
         }
     };
 
-    // Port policy, resolution and destination policy, in that order and with
-    // every refusal already answered by the time this returns; see
-    // [`tunnel::admit_target`]. An accepted TCP tunnel carries no response
-    // fields of its own, so the 200-then-close path is handed an empty list.
+    // Port policy, resolution and destination policy, in that order and with every refusal already
+    // answered by the time this returns; see [`tunnel::admit_target`]. An accepted TCP tunnel
+    // carries no response fields of its own, so the 200-then-close path is handed an empty list.
     let tunnel::Admitted {
         addresses: first,
         mut later,
@@ -116,16 +108,14 @@ where
         })
     });
 
-    // D135: the 200 before the connect. Nothing reads the request stream
-    // from here until `relay` splits it, so bytes the client sends behind the
-    // 200 while the target connects stay in the QUIC stream's receive window,
-    // under its flow control, where bytes sent behind the request HEADERS can
-    // already wait. Nothing is buffered here for them.
+    // D135: the 200 before the connect. Nothing reads the request stream from here until `relay`
+    // splits it, so bytes the client sends behind the 200 while the target connects stay in the
+    // QUIC stream's receive window, under its flow control, where bytes sent behind the request
+    // HEADERS can already wait. Nothing is buffered here for them.
     let early = ctx.answer_before_connect;
     if early && !answer_ok(stream).await {
-        // No address has been dialled, so the fields are the ones that exist
-        // here. `setup_ms` ends when the write of the 200 failed or was given
-        // up.
+        // No address has been dialled, so the fields are the ones that exist here. `setup_ms` ends
+        // when the write of the 200 failed or was given up.
         debug!(
             remote = %ctx.remote,
             stream_id,
@@ -137,14 +127,12 @@ where
         return None;
     }
 
-    // Bounded because the slot and the descriptor are held for the walk, and
-    // a target that drops SYNs would hold them for the kernel's two minutes of
-    // retries. A client reset mid-connect is not noticed; the bound makes that
-    // acceptable. An attempt started beside another holds a slot of this
-    // connection's quota for its descriptor, and gives it back when it is no
-    // longer in flight (D128). An address that recently did not answer is
-    // tried after the target's others, and what this walk learns about its
-    // addresses goes back into the server's table (D134).
+    // Bounded because the slot and the descriptor are held for the walk, and a target that drops
+    // SYNs would hold them for the kernel's two minutes of retries. A client reset mid-connect is
+    // not noticed; the bound makes that acceptable. An attempt started beside another holds a slot
+    // of this connection's quota for its descriptor, and gives it back when it is no longer in
+    // flight (D128). An address that recently did not answer is tried after the target's others,
+    // and what this walk learns about its addresses goes back into the server's table (D134).
     let (walk, walked) = tunnel::timed(ctx.slow_addresses.walk(
         first,
         later,
@@ -154,8 +142,8 @@ where
         CONNECT_FAILED,
     ))
     .await;
-    // A wait for the other family's lookup with no attempt in flight is lookup
-    // time, so it moves from `connect_ms` to `resolve_ms`.
+    // A wait for the other family's lookup with no attempt in flight is lookup time, so it moves
+    // from `connect_ms` to `resolve_ms`.
     let resolve = resolve + walk.waited;
     let connect = walked.saturating_sub(walk.waited);
     let allowed = walk.addresses;
@@ -163,8 +151,8 @@ where
     let tcp = match walk.result {
         Ok(tcp) => Reached(Some(tcp)),
         Err(failure) => {
-            // Counted and logged the same in both orders: the failed setup
-            // and the time the client waited for its answer.
+            // Counted and logged the same in both orders: the failed setup and the time the client
+            // waited for its answer.
             ctx.failed_setups.connect(resolve + connect);
             debug!(
                 remote = %ctx.remote,
@@ -172,9 +160,8 @@ where
                 authority,
                 allowed = %crate::logfmt::addresses(&allowed),
                 error = %failure.error,
-                // The times of the established line, for a setup that ended
-                // here: what the client waited before its refusal, or before
-                // its stream was reset after an early 200.
+                // The times of the established line, for a setup that ended here: what the client
+                // waited before its refusal, or before its stream was reset after an early 200.
                 resolve_ms = resolve.as_millis(),
                 connect_ms = connect.as_millis(),
                 attempts,
@@ -184,11 +171,10 @@ where
                 // The 200 is out, so no status can follow it.
                 end_for_target_error(stream);
             } else {
-                // RFC 9114 §4.4's order: the connection was not established,
-                // so no 2xx was sent, and the answer is a non-2xx status.
-                // Which non-2xx follows from the RFC 9209 type, so a timeout
-                // is a 504 and an unreachable target a 503 rather than all of
-                // them 502, and the answer names the address that failed.
+                // RFC 9114 §4.4's order: the connection was not established, so no 2xx was sent,
+                // and the answer is a non-2xx status. Which non-2xx follows from the RFC 9209 type,
+                // so a timeout is a 504 and an unreachable target a 503 rather than all of them
+                // 502, and the answer names the address that failed.
                 tunnel::refuse_unreachable(stream, &failure).await;
             }
             return None;
@@ -202,15 +188,14 @@ where
 
     let target = tcp.stream().peer_addr().ok();
 
-    // In RFC 9114 §4.4's order, a 200 that did not land, by failure, by lapse
-    // or by the task being ended during the write, leaves a target connection
-    // that will carry nothing. Every one of those returns or is dropped here
-    // without `established`, so [`Reached`]'s drop resets the target.
+    // In RFC 9114 §4.4's order, a 200 that did not land, by failure, by lapse or by the task being
+    // ended during the write, leaves a target connection that will carry nothing. Every one of
+    // those returns or is dropped here without `established`, so [`Reached`]'s drop resets the
+    // target.
     if !early && !answer_ok(stream).await {
-        // The established line's fields at debug, for a target that was
-        // reached for a client that did not take the answer. `setup_ms` ends
-        // when the write of the 200 failed or was given up, so a client that
-        // had stopped waiting shows here with the time it had waited.
+        // The established line's fields at debug, for a target that was reached for a client that
+        // did not take the answer. `setup_ms` ends when the write of the 200 failed or was given
+        // up, so a client that had stopped waiting shows here with the time it had waited.
         debug!(
             remote = %ctx.remote,
             stream_id,
@@ -243,14 +228,13 @@ where
 
 /// The target the walk reached, for as long as [`establish`] holds it.
 ///
-/// Dropping it resets the target, and [`Self::established`] is the one way to
-/// let it go without a reset. In RFC 9114 §4.4's order the 200 is written
-/// while this is held, and a 200 that does not land leaves a connection that
-/// will carry nothing: §4.4 asks for it to be closed with a reset (quoted at
-/// [`abort_target`]). That covers the write that fails, the write that lapses,
-/// and the task ended from outside during the write, which is the reason the
-/// reset is in a drop, as it is for `UploadHalf` in [`mod@relay`]. With the 200
-/// sent before the connect (D135), nothing awaits while this is held.
+/// Dropping it resets the target, and [`Self::established`] is the one way to let it go without a
+/// reset. In RFC 9114 §4.4's order the 200 is written while this is held, and a 200 that does not
+/// land leaves a connection that will carry nothing: §4.4 asks for it to be closed with a reset
+/// (quoted at [`abort_target`]). That covers the write that fails, the write that lapses, and the
+/// task ended from outside during the write, which is the reason the reset is in a drop, as it is
+/// for `UploadHalf` in [`mod@relay`]. With the 200 sent before the connect (D135), nothing awaits
+/// while this is held.
 struct Reached(Option<TcpStream>);
 
 impl Reached {
@@ -279,9 +263,9 @@ impl Drop for Reached {
 
 /// Writes a CONNECT's 200 and answers whether it reached the stream.
 ///
-/// Bounded as every refusal is, for the reason [`tunnel::respond`] gives: the
-/// pumps do not exist until this write returns. One call site for each order
-/// in [`establish`], with the same two debug lines.
+/// Bounded as every refusal is, for the reason [`tunnel::respond`] gives: the pumps do not exist
+/// until this write returns. One call site for each order in [`establish`], with the same two debug
+/// lines.
 async fn answer_ok(stream: &mut Stream) -> bool {
     tunnel::respond(
         stream,
@@ -293,45 +277,39 @@ async fn answer_ok(stream: &mut Stream) -> bool {
     .await
 }
 
-/// Ends a request stream whose 200 has gone out and whose target could not be
-/// reached: the sending side is reset and the receiving side stopped, both
-/// with `H3_CONNECT_ERROR` (D135).
+/// Ends a request stream whose 200 has gone out and whose target could not be reached: the sending
+/// side is reset and the receiving side stopped, both with `H3_CONNECT_ERROR` (D135).
 ///
-/// The code is [`Teardown::code`]'s for a target error, the one the relay puts
-/// on both halves when a target fails after the tunnel has started, so a
-/// connect that fails after an early 200 reaches the client as a target that
-/// failed. The stream is whole here rather than split, so its two ends are
-/// closed through [`Stream::reset`] and [`Stream::stop_receiving`]. No second
-/// HEADERS frame and no DATA are sent. The reset leaves at once whatever
-/// flow-control credit the client grants, and a 200 still in quinn's send
-/// buffer at that moment is discarded with the rest of the stream's data.
+/// The code is [`Teardown::code`]'s for a target error, the one the relay puts on both halves when
+/// a target fails after the tunnel has started, so a connect that fails after an early 200 reaches
+/// the client as a target that failed. The stream is whole here rather than split, so its two ends
+/// are closed through [`Stream::reset`] and [`Stream::stop_receiving`]. No second HEADERS frame and
+/// no DATA are sent. The reset leaves at once whatever flow-control credit the client grants, and a
+/// 200 still in quinn's send buffer at that moment is discarded with the rest of the stream's data.
 fn end_for_target_error(stream: &mut Stream) {
     let code = Teardown::TargetError.code();
     stream.reset(code);
     stream.stop_receiving(code);
 }
 
-/// The debug line for one address that failed to accept, or that was still in
-/// flight when the connect budget ended. Other addresses may be in flight
-/// beside it, or start after it (D128).
+/// The debug line for one address that failed to accept, or that was still in flight when the
+/// connect budget ended. Other addresses may be in flight beside it, or start after it (D128).
 const CONNECT_FAILED: &str = "target address unreachable";
 
 /// Splits a CONNECT `:authority` into host and port.
 ///
-/// RFC 9114 §4.4 requires authority-form (`host:port`), with IPv6 literals in
-/// brackets as per RFC 3986.
+/// RFC 9114 §4.4 requires authority-form (`host:port`), with IPv6 literals in brackets as per
+/// RFC 3986.
 ///
-/// Public for the reason [`super::udp::parse_target`] is: the two are the same
-/// decision reached along the two routes a client can name a target by, what
-/// comes out of either is what gets dialled, and reaching one through a live
-/// tunnel costs a QUIC connection per input. `fuzz/fuzz_targets/authority.rs`
-/// holds both to the same invariants.
+/// Public for the reason [`super::udp::parse_target`] is: the two are the same decision reached
+/// along the two routes a client can name a target by, what comes out of either is what gets
+/// dialled, and reaching one through a live tunnel costs a QUIC connection per input.
+/// `fuzz/fuzz_targets/authority.rs` holds both to the same invariants.
 ///
-/// The host is judged by `tunnel::parse_host`, which the template route
-/// calls too, so the two give one host one answer. What is left here is the
-/// authority's own syntax: no userinfo, and a port after the last colon unless
-/// the host is an IP literal, whose brackets keep its colons apart from the
-/// port's.
+/// The host is judged by `tunnel::parse_host`, which the template route calls too, so the two give
+/// one host one answer. What is left here is the authority's own syntax: no userinfo, and a port
+/// after the last colon unless the host is an IP literal, whose brackets keep its colons apart from
+/// the port's.
 pub fn split_authority(authority: &str) -> Result<(String, u16), &'static str> {
     if authority.contains('@') {
         return Err("userinfo is not allowed in a CONNECT authority");

@@ -1,5 +1,5 @@
-//! First flights judged by `judgement`, the seam the socket path calls: hand
-//! spelled ones, section (a), and ones from a real stack, section (b).
+//! First flights judged by `judgement`, the seam the socket path calls: hand spelled ones, section
+//! (a), and ones from a real stack, section (b).
 
 use super::*;
 
@@ -7,8 +7,8 @@ use super::*;
 // (a) Hand-spelled first flights, judged through the seam the socket uses
 // ---------------------------------------------------------------------------
 
-/// The control: a first packet, keyed by its own Destination Connection ID, is
-/// opened and judged by the name it carries.
+/// The control: a first packet, keyed by its own Destination Connection ID, is opened and judged by
+/// the name it carries.
 #[test]
 fn a_first_initial_is_opened_under_its_own_keys() {
     let crypto = nameless_crypto();
@@ -34,11 +34,10 @@ fn a_first_initial_is_opened_under_its_own_keys() {
 
 /// A packet [`sealed_initial`] builds opens under rustls's Initial keys.
 ///
-/// `sealed_initial` seals with the server's own key code, the code the gate
-/// opens with, so the `hold` fuzz target and its seeds would pass whatever
-/// that code derived. Here rustls's code, through [`nameless_crypto`], removes
-/// the header protection and opens the payload, which judges the seal with a
-/// second implementation.
+/// `sealed_initial` seals with the server's own key code, the code the gate opens with, so the
+/// `hold` fuzz target and its seeds would pass whatever that code derived. Here rustls's code,
+/// through [`nameless_crypto`], removes the header protection and opens the payload, which judges
+/// the seal with a second implementation.
 #[test]
 fn a_sealed_initial_opens_under_rustls_initial_keys() {
     let frames = crypto_frame_at(0, &named_hello("localhost"));
@@ -49,8 +48,8 @@ fn a_sealed_initial_opens_under_rustls_initial_keys() {
     let keys = nameless_crypto()
         .initial_keys(QUIC_V1, &ConnectionId::new(&CLIENT_CID))
         .expect("Initial keys for QUIC v1");
-    // The first byte, the version, the connection ID with its length, the
-    // empty Source Connection ID and token, and the two-byte Length field.
+    // The first byte, the version, the connection ID with its length, the empty Source Connection
+    // ID and token, and the two-byte Length field.
     let number_offset = 1 + 4 + 1 + CLIENT_CID.len() + 1 + 1 + 2;
     keys.header.remote.decrypt(number_offset, &mut packet);
     assert_eq!(
@@ -72,10 +71,9 @@ fn a_sealed_initial_opens_under_rustls_initial_keys() {
     );
 }
 
-/// A later Initial of an admitted handshake cannot be opened here, and must
-/// not be refused for it: the Handshake packet carrying the client's Finished
-/// rides in the same datagram, and blinding it costs the handshake a probe
-/// timeout.
+/// A later Initial of an admitted handshake cannot be opened here, and must not be refused for it:
+/// the Handshake packet carrying the client's Finished rides in the same datagram, and blinding it
+/// costs the handshake a probe timeout.
 #[test]
 fn a_later_initial_keyed_by_the_first_packet_is_not_a_stranger() {
     let crypto = nameless_crypto();
@@ -93,9 +91,9 @@ fn a_later_initial_keyed_by_the_first_packet_is_not_a_stranger() {
         Verdict::Pass
     );
 
-    // Even one that looks like a stranger's ClientHello once opened under the
-    // wrong keys cannot be told from an acknowledgement without the
-    // connection's state; quinn, which has it, is the one to judge.
+    // Even one that looks like a stranger's ClientHello once opened under the wrong keys cannot be
+    // told from an acknowledgement without the connection's state; quinn, which has it, is the one
+    // to judge.
     let hello = crypto_frame_at(0, &named_hello("other.example"));
     assert_eq!(
         judgement(&shaped_initial(&*crypto, &later, &hello), &names),
@@ -105,13 +103,11 @@ fn a_later_initial_keyed_by_the_first_packet_is_not_a_stranger() {
 
 /// A first Initial whose Destination Connection ID is under eight bytes.
 ///
-/// That it opens at all is what makes it a first Initial rather than a later
-/// packet of a flight already admitted, and a first Initial has a floor of
-/// eight bytes (RFC 9000 §7.2). quinn answers this one with
-/// CONNECTION_CLOSE(PROTOCOL_VIOLATION) before it reads a frame, which is one
-/// of the three replies the gate exists to take away — so the header is judged
-/// ahead of anything the packet carries, and the two witnesses here carry
-/// nothing and carry a name on the list.
+/// That it opens at all is what makes it a first Initial rather than a later packet of a flight
+/// already admitted, and a first Initial has a floor of eight bytes (RFC 9000 §7.2). quinn answers
+/// this one with CONNECTION_CLOSE(PROTOCOL_VIOLATION) before it reads a frame, which is one of the
+/// three replies the gate exists to take away — so the header is judged ahead of anything the
+/// packet carries, and the two witnesses here carry nothing and carry a name on the list.
 #[test]
 fn a_first_initial_with_a_short_connection_id_is_refused() {
     let crypto = nameless_crypto();
@@ -140,9 +136,9 @@ fn a_first_initial_with_a_short_connection_id_is_refused() {
 
 /// The same packet behind a connection ID a client may actually choose.
 ///
-/// The sibling of the test above and the half that says the rule is about the
-/// length rather than about the shape: eight bytes is the floor, and a datagram
-/// carrying nothing to judge is passed through as it always was.
+/// The sibling of the test above and the half that says the rule is about the length rather than
+/// about the shape: eight bytes is the floor, and a datagram carrying nothing to judge is passed
+/// through as it always was.
 #[test]
 fn a_first_initial_with_a_full_connection_id_is_not_refused_for_its_length() {
     let crypto = nameless_crypto();
@@ -158,14 +154,12 @@ fn a_first_initial_with_a_full_connection_id_is_not_refused_for_its_length() {
 
 /// A short connection ID is refused whether or not the packet authenticates.
 ///
-/// The length is read off the header, ahead of the decryption, because quinn
-/// reads it ahead of its own decryption: `early_validate_first_packet` runs
-/// before `first_decode.finish` and answers a Destination Connection ID under
-/// eight bytes with CONNECTION_CLOSE(PROTOCOL_VIOLATION) without opening the
-/// packet. So an Initial nobody sealed, which costs its sender no cryptography
-/// at all, would draw that reply if the length were read after the
-/// decryption. The two other witnesses for this rule both seal their payloads,
-/// which is why this one is built by hand.
+/// The length is read off the header, ahead of the decryption, because quinn reads it ahead of its
+/// own decryption: `early_validate_first_packet` runs before `first_decode.finish` and answers a
+/// Destination Connection ID under eight bytes with CONNECTION_CLOSE(PROTOCOL_VIOLATION) without
+/// opening the packet. So an Initial nobody sealed, which costs its sender no cryptography at all,
+/// would draw that reply if the length were read after the decryption. The two other witnesses for
+/// this rule both seal their payloads, which is why this one is built by hand.
 #[test]
 fn an_unsealed_initial_with_a_short_connection_id_is_refused() {
     let names = Names::new(&["localhost".to_owned()]);
@@ -179,9 +173,9 @@ fn an_unsealed_initial_with_a_short_connection_id_is_refused() {
         "an Initial nobody sealed, behind a four-byte connection ID"
     );
 
-    // The same shape behind a connection ID a client may choose is passed
-    // through, which is what says this payload authenticates under no key: an
-    // Initial the gate cannot open is one it passes.
+    // The same shape behind a connection ID a client may choose is passed through, which is what
+    // says this payload authenticates under no key: an Initial the gate cannot open is one it
+    // passes.
     assert_eq!(
         judgement(&unsealed_initial(&CLIENT_CID), &names),
         Verdict::Pass,
@@ -189,10 +183,9 @@ fn an_unsealed_initial_with_a_short_connection_id_is_refused() {
     );
 }
 
-/// A refused name is carried as the bytes the extension spelled, so a build
-/// that is not logging at DEBUG formats nothing for a flood of refused
-/// handshakes. `a_refused_name_is_logged_escaped_by_both_gates` reads the line
-/// that escapes it.
+/// A refused name is carried as the bytes the extension spelled, so a build that is not logging at
+/// DEBUG formats nothing for a flood of refused handshakes.
+/// `a_refused_name_is_logged_escaped_by_both_gates` reads the line that escapes it.
 #[test]
 fn a_refused_name_is_carried_as_the_bytes_the_peer_sent() {
     let crypto = nameless_crypto();
@@ -210,21 +203,19 @@ fn a_refused_name_is_carried_as_the_bytes_the_peer_sent() {
     );
 }
 
-/// A name with the characters log escaping exists for: a quote, a newline, a
-/// carriage return and an escape byte. Any of them raw in a log line would let
-/// an unauthenticated peer forge a journal entry or a terminal sequence.
+/// A name with the characters log escaping exists for: a quote, a newline, a carriage return and an
+/// escape byte. Any of them raw in a log line would let an unauthenticated peer forge a journal
+/// entry or a terminal sequence.
 const HOSTILE: &str = "a\"b\nc\r\u{1b}.example";
 
-/// The field the gate's log lines carry for [`HOSTILE`], written out here
-/// rather than computed with `logfmt::escaped_bytes`, so that the lines are
-/// judged against a second spelling.
+/// The field the gate's log lines carry for [`HOSTILE`], written out here rather than computed with
+/// `logfmt::escaped_bytes`, so that the lines are judged against a second spelling.
 const HOSTILE_LOGGED: &str = r#"server_name="a\"b\nc\r\u{1b}.example""#;
 
-/// Both gates log a refused name escaped: the stateless gate's refusal
-/// (`log_refusal`) and the hold's drop (`log_drop`). Each line is found by
-/// the probe's own address and must carry the escaped name whole, which a raw
-/// newline would cut in two, and the log must hold no raw carriage return or
-/// escape byte.
+/// Both gates log a refused name escaped: the stateless gate's refusal (`log_refusal`) and the
+/// hold's drop (`log_drop`). Each line is found by the probe's own address and must carry the
+/// escaped name whole, which a raw newline would cut in two, and the log must hold no raw carriage
+/// return or escape byte.
 #[tokio::test]
 async fn a_refused_name_is_logged_escaped_by_both_gates() {
     let log = SharedBuffer::shared(LOG_FILTER);
@@ -265,14 +256,12 @@ async fn a_refused_name_is_logged_escaped_by_both_gates() {
     }
 }
 
-/// An Initial whose Length field leaves no room for a packet number is passed
-/// through.
+/// An Initial whose Length field leaves no room for a packet number is passed through.
 ///
-/// RFC 9001 §5.4.2 samples header protection from four bytes past the packet
-/// number offset, so a packet declaring fewer bytes than that after the offset
-/// cannot be opened under any cipher. `gate::initial::decrypt` makes this
-/// check before it derives keys. A packet that does not open is one quinn
-/// tells apart with state this gate does not have, so it reaches quinn.
+/// RFC 9001 §5.4.2 samples header protection from four bytes past the packet number offset, so a
+/// packet declaring fewer bytes than that after the offset cannot be opened under any cipher.
+/// `gate::initial::decrypt` makes this check before it derives keys. A packet that does not open is
+/// one quinn tells apart with state this gate does not have, so it reaches quinn.
 #[test]
 fn an_initial_too_short_for_a_packet_number_is_passed_through() {
     let crypto = nameless_crypto();
@@ -289,9 +278,9 @@ fn an_initial_too_short_for_a_packet_number_is_passed_through() {
         "the packet must be refused for its name before it is shortened"
     );
 
-    // Where `shaped_initial` writes the Length: the first byte, the version,
-    // each connection ID behind its own length byte, then a one-byte token
-    // length of zero. The packet number follows the two bytes of it.
+    // Where `shaped_initial` writes the Length: the first byte, the version, each connection ID
+    // behind its own length byte, then a one-byte token length of zero. The packet number follows
+    // the two bytes of it.
     let shape = Shape::default();
     assert!(shape.token.is_empty(), "the default shape carries no token");
     let length_offset = 1 + 4 + 1 + shape.dcid.len() + 1 + shape.scid.len() + 1;
@@ -311,20 +300,17 @@ fn an_initial_too_short_for_a_packet_number_is_passed_through() {
     );
 }
 
-// Shape metamorphism: an unusual but legal first flight is judged by its name
-// and by nothing else.
+// Shape metamorphism: an unusual but legal first flight is judged by its name and by nothing else.
 //
-// Everything below is one property with many witnesses. A first flight has a
-// great deal of freedom in how it is laid out -- how many CRYPTO frames carry
-// it and in what order, what else rides in front of them, how long the
-// connection IDs and the packet number are, whether a token is there, whether
-// a second packet is coalesced behind it, and how the ClientHello itself is
-// spelled -- and none of that freedom may move the verdict. So each shape is
-// built twice, once naming a host on the list and once naming a host that is
-// not, and both halves are asserted: a shape that turns a listed name into a
-// refusal is a client this server has become unreachable to, and a shape that
-// turns an unlisted name into a pass is the gate gone blind. A parser that
-// gives up reads as the second.
+// Everything below is one property with many witnesses. A first flight has a great deal of freedom
+// in how it is laid out -- how many CRYPTO frames carry it and in what order, what else rides in
+// front of them, how long the connection IDs and the packet number are, whether a token is there,
+// whether a second packet is coalesced behind it, and how the ClientHello itself is spelled -- and
+// none of that freedom may move the verdict. So each shape is built twice, once naming a host on
+// the list and once naming a host that is not, and both halves are asserted: a shape that turns a
+// listed name into a refusal is a client this server has become unreachable to, and a shape that
+// turns an unlisted name into a pass is the gate gone blind. A parser that gives up reads as the
+// second.
 
 /// How a first flight's bytes are spread over the frames of one payload.
 type Layout = fn(&[u8]) -> Vec<u8>;
@@ -334,9 +320,8 @@ type Spelling = fn(&str) -> Vec<u8>;
 
 /// Asserts that a datagram laid out by `build` is judged by its name alone.
 ///
-/// Written as a plain function taking a builder rather than two datagrams so
-/// that the listed and the unlisted half can never drift apart: they are the
-/// same shape twice.
+/// Written as a plain function taking a builder rather than two datagrams so that the listed and
+/// the unlisted half can never drift apart: they are the same shape twice.
 #[track_caller]
 fn judged_by_its_name_alone(shape: &str, build: impl Fn(&str) -> Vec<u8>) {
     let names = Names::new(&[LISTED.to_owned()]);
@@ -356,8 +341,8 @@ fn judged_by_its_name_alone(shape: &str, build: impl Fn(&str) -> Vec<u8>) {
 
 /// How a first flight's bytes are distributed over the frames of one packet.
 ///
-/// Every one of these is a legal Initial payload that a client is free to
-/// send, and RFC 9000 §19.6 puts no order on CRYPTO frames within a packet.
+/// Every one of these is a legal Initial payload that a client is free to send, and RFC 9000 §19.6
+/// puts no order on CRYPTO frames within a packet.
 #[test]
 fn the_frames_a_first_flight_is_laid_out_in_do_not_change_the_verdict() {
     let crypto = nameless_crypto();
@@ -394,18 +379,17 @@ fn the_frames_a_first_flight_is_laid_out_in_do_not_change_the_verdict() {
             frames
         }),
         ("an ACK frame before the CRYPTO frame", |hello| {
-            // Largest Acknowledged 10, delay 27, no further ranges, first
-            // range 3. Every field is distinct and non-zero on purpose: an ACK
-            // of zeroes is indistinguishable from PADDING, so a walk that
-            // lands one varint out still finds the CRYPTO frame and the shape
-            // proves nothing.
+            // Largest Acknowledged 10, delay 27, no further ranges, first range 3. Every field is
+            // distinct and non-zero on purpose: an ACK of zeroes is indistinguishable from PADDING,
+            // so a walk that lands one varint out still finds the CRYPTO frame and the shape proves
+            // nothing.
             let mut frames = vec![0x02, 0x0a, 0x1b, 0x00, 0x03];
             frames.extend_from_slice(&crypto_frame_at(0, hello));
             frames
         }),
         ("a two-range ACK frame before the CRYPTO frame", |hello| {
-            // Largest 10, delay 27, two further ranges, first range 1, then
-            // the gap and length of each of them.
+            // Largest 10, delay 27, two further ranges, first range 1, then the gap and length of
+            // each of them.
             let mut frames = vec![0x02, 0x0a, 0x1b, 0x02, 0x01, 0x02, 0x03, 0x04, 0x05];
             frames.extend_from_slice(&crypto_frame_at(0, hello));
             frames
@@ -508,10 +492,9 @@ fn the_header_a_first_flight_wears_does_not_change_the_verdict() {
 
 /// A packet coalesced behind the Initial is not what the gate judges.
 ///
-/// RFC 9000 §12.2 lets a receiver route on the first packet of a datagram
-/// alone, and this gate does. The witness is a second packet that names the
-/// *other* host: if any of it were read, both halves of the property would
-/// come out inverted rather than merely wrong.
+/// RFC 9000 §12.2 lets a receiver route on the first packet of a datagram alone, and this gate
+/// does. The witness is a second packet that names the *other* host: if any of it were read, both
+/// halves of the property would come out inverted rather than merely wrong.
 #[test]
 fn a_packet_coalesced_behind_the_initial_is_not_what_is_judged() {
     let crypto = nameless_crypto();
@@ -520,8 +503,8 @@ fn a_packet_coalesced_behind_the_initial_is_not_what_is_judged() {
         ..Shape::default()
     };
 
-    // A long header of each type a client may coalesce behind an Initial, and
-    // a short header, which RFC 9000 §12.2 allows only last.
+    // A long header of each type a client may coalesce behind an Initial, and a short header, which
+    // RFC 9000 §12.2 allows only last.
     let followers: [(&str, u8); 3] = [
         ("a 0-RTT packet", 0xd0),
         ("a Handshake packet", 0xe0),
@@ -554,14 +537,12 @@ fn a_packet_coalesced_behind_the_initial_is_not_what_is_judged() {
 
 /// A first flight that needs two Initial packets is passed whatever it names.
 ///
-/// This is the shape every handshake of a Surge beta has had since it offered
-/// an ML-KEM key share: a ClientHello of 1468 bytes in two Initial packets of
-/// 1350, the CRYPTO stream cut into about thirty pieces and sent out of order
-/// with PING and PADDING between them. The gate keeps no state between
-/// datagrams, so it never holds the whole message, and a message that is not
-/// whole is not judged. The name starts in the first packet in every case below
-/// and is still not judged. The TLS layer refuses the unlisted name
-/// (`it_sni_gate`).
+/// This is the shape every handshake of a Surge beta has had since it offered an ML-KEM key share:
+/// a ClientHello of 1468 bytes in two Initial packets of 1350, the CRYPTO stream cut into about
+/// thirty pieces and sent out of order with PING and PADDING between them. The gate keeps no state
+/// between datagrams, so it never holds the whole message, and a message that is not whole is not
+/// judged. The name starts in the first packet in every case below and is still not judged. The TLS
+/// layer refuses the unlisted name (`it_sni_gate`).
 #[test]
 fn a_first_flight_over_two_packets_is_passed_whatever_it_names() {
     let crypto = nameless_crypto();
@@ -574,8 +555,8 @@ fn a_first_flight_over_two_packets_is_passed_whatever_it_names() {
         coalesced.extend_from_slice(&second);
         assert_eq!(coalesced.len(), 2 * LARGE_FLIGHT_PACKET);
 
-        // The stretch at offsets 64 to 85 sent in the second packet, so the
-        // first has a hole in its stream.
+        // The stretch at offsets 64 to 85 sent in the second packet, so the first has a hole in its
+        // stream.
         let (holed, filling) = large_first_flight(&*crypto, host, 64..86);
 
         for (shape, datagram) in [
@@ -596,10 +577,9 @@ fn a_first_flight_over_two_packets_is_passed_whatever_it_names() {
 
 /// The same cuts and the same order on a ClientHello that fits one packet.
 ///
-/// The control for the test above: with the whole message in the packet, about
-/// twenty out-of-order pieces are joined and the name decides. So the passes
-/// above come from the message being unfinished and not from a frame walk that
-/// gave up.
+/// The control for the test above: with the whole message in the packet, about twenty out-of-order
+/// pieces are joined and the name decides. So the passes above come from the message being
+/// unfinished and not from a frame walk that gave up.
 #[test]
 fn a_whole_client_hello_in_many_shuffled_pieces_is_judged_by_its_name() {
     let crypto = nameless_crypto();
@@ -616,10 +596,9 @@ fn a_whole_client_hello_in_many_shuffled_pieces_is_judged_by_its_name() {
     });
 }
 
-/// How the ClientHello itself is spelled, which is where a real stack's
-/// idiosyncrasies live: Chrome's 32-byte session id, the GREASE values RFC
-/// 8701 has clients scatter through it, and where in the extension list
-/// `server_name` happens to fall.
+/// How the ClientHello itself is spelled, which is where a real stack's idiosyncrasies live:
+/// Chrome's 32-byte session id, the GREASE values RFC 8701 has clients scatter through it, and
+/// where in the extension list `server_name` happens to fall.
 #[test]
 fn the_way_a_client_hello_is_spelled_does_not_change_the_verdict() {
     let crypto = nameless_crypto();
@@ -714,11 +693,10 @@ const REAL_NAME: &str = "localhost";
 
 /// A real quinn client's first datagram reads as the name it asked for.
 ///
-/// Captured off a UDP socket that never answers, so what is judged is exactly
-/// the bytes quinn put on the wire and nothing the harness shaped. Both halves
-/// are asserted: the name on the list passes, and the same datagram judged
-/// against a list that does not hold it is refused *for its name*, which is what
-/// says the ClientHello was read rather than given up on.
+/// Captured off a UDP socket that never answers, so what is judged is exactly the bytes quinn put
+/// on the wire and nothing the harness shaped. Both halves are asserted: the name on the list
+/// passes, and the same datagram judged against a list that does not hold it is refused *for its
+/// name*, which is what says the ClientHello was read rather than given up on.
 #[tokio::test]
 async fn a_real_quinn_first_flight_is_judged_by_the_name_it_carries() {
     let datagram = quinn_first_flight(REAL_NAME, &["h3"]).await;
@@ -738,10 +716,10 @@ async fn a_real_quinn_first_flight_is_judged_by_the_name_it_carries() {
 
 /// A real quinn first flight too large for one packet is passed through.
 ///
-/// The documented hole, seen on the wire rather than argued: the padded ALPN
-/// list of `it_sni_gate`'s large-ClientHello tests pushes the extensions past
-/// the end of the first Initial, and the gate's answer to a first packet it
-/// cannot finish reading is to let it by whatever the list says.
+/// The documented hole, seen on the wire rather than argued: the padded ALPN list of
+/// `it_sni_gate`'s large-ClientHello tests pushes the extensions past the end of the first Initial,
+/// and the gate's answer to a first packet it cannot finish reading is to let it by whatever the
+/// list says.
 #[tokio::test]
 async fn a_real_first_flight_larger_than_one_packet_is_passed_by_both_lists() {
     let alpn = bulk_alpn();
@@ -757,12 +735,11 @@ async fn a_real_first_flight_larger_than_one_packet_is_passed_by_both_lists() {
     }
 }
 
-/// A real quinn client asked for an IP literal sends no `server_name`, and the
-/// gate refuses its first flight as anonymous.
+/// A real quinn client asked for an IP literal sends no `server_name`, and the gate refuses its
+/// first flight as anonymous.
 ///
-/// This is the premise of `it_sni_gate`'s test of a handshake carrying no
-/// server name. That test sees only silence, which a name off the list draws
-/// too, so the ClientHello is read here.
+/// This is the premise of `it_sni_gate`'s test of a handshake carrying no server name. That test
+/// sees only silence, which a name off the list draws too, so the ClientHello is read here.
 #[tokio::test]
 async fn a_real_quinn_first_flight_to_an_ip_literal_carries_no_name() {
     let datagram = quinn_first_flight("127.0.0.1", &["h3"]).await;
@@ -772,12 +749,12 @@ async fn a_real_quinn_first_flight_to_an_ip_literal_carries_no_name() {
     );
 }
 
-/// The first datagram a quinn client sends when asking for `name`, under a
-/// certificate for [`REAL_NAME`].
+/// The first datagram a quinn client sends when asking for `name`, under a certificate for
+/// [`REAL_NAME`].
 ///
-/// The client offers [`small_groups`], so that its ClientHello fits one
-/// Initial packet unless `alpn` makes it larger. The socket never answers, so
-/// it does not matter that no server here would accept that group.
+/// The client offers [`small_groups`], so that its ClientHello fits one Initial packet unless
+/// `alpn` makes it larger. The socket never answers, so it does not matter that no server here
+/// would accept that group.
 async fn quinn_first_flight(name: &str, alpn: &[&str]) -> Vec<u8> {
     let sink = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
@@ -809,14 +786,13 @@ async fn quinn_first_flight(name: &str, alpn: &[&str]) -> Vec<u8> {
 
 /// A first flight from aioquic, pinned as the bytes it put on the wire.
 ///
-/// A second stack, which coalesces packets where quinn does not. Captured with
-/// aioquic 1.3.0 asking for `localhost`, and kept as bytes because generating it
-/// needs a Python interpreter the `cargo test` jobs do not have.
+/// A second stack, which coalesces packets where quinn does not. Captured with aioquic 1.3.0 asking
+/// for `localhost`, and kept as bytes because generating it needs a Python interpreter the
+/// `cargo test` jobs do not have.
 ///
-/// Two things about it are worth reading off the hex before the assertions: the
-/// Initial packet is 518 bytes and the remaining 682 of the datagram are zero
-/// bytes *after* the packet rather than PADDING frames inside it, and the whole
-/// first flight still fits one packet.
+/// Two things about it are worth reading off the hex before the assertions: the Initial packet is
+/// 518 bytes and the remaining 682 of the datagram are zero bytes *after* the packet rather than
+/// PADDING frames inside it, and the whole first flight still fits one packet.
 const AIOQUIC_FIRST_FLIGHT: &str = concat!(
     "ce00000001085f1c8df9350ecb1a0872ce3016cd1496a70041ec72a9f6efbd599129dea2038047cf2dc2a7623c060992",
     "86315b062a38b6ce90758e495a37fd1567f23f79b4d9ceaaaecb037de0b5f00fbcdec75e2a34c6b85a36ffa5a2fdb97a",

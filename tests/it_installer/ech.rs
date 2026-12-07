@@ -1,5 +1,5 @@
-//! `--ech-public-name`: the key, the config that names it, and the refusals before
-//! anything is written.
+//! `--ech-public-name`: the key, the config that names it, and the refusals before anything is
+//! written.
 
 use super::*;
 
@@ -19,9 +19,8 @@ fn conf_dir_entries(root: &Path) -> Vec<String> {
     names
 }
 
-/// `--ech-public-name` turns the example's commented `ech_key` line into one
-/// that names the key file the install writes. Without the option the line
-/// stays a comment and the config sets no key.
+/// `--ech-public-name` turns the example's commented `ech_key` line into one that names the key
+/// file the install writes. Without the option the line stays a comment and the config sets no key.
 #[test]
 fn the_ech_option_points_the_generated_config_at_the_key_file() {
     let with = generated_config(&["--ech-public-name", ECH_PUBLIC_NAME]);
@@ -43,14 +42,13 @@ fn the_ech_option_points_the_generated_config_at_the_key_file() {
     );
 }
 
-/// A first install with `--ech-public-name` sets ECH up in one run: the key
-/// file beside the certificate, a config that names it and that the binary
-/// loads, and `ech-config` on the policy line. A later run without the option
-/// reads the key out of the config and prints the line with it again.
+/// A first install with `--ech-public-name` sets ECH up in one run: the key file beside the
+/// certificate, a config that names it and that the binary loads, and `ech-config` on the policy
+/// line. A later run without the option reads the key out of the config and prints the line with it
+/// again.
 ///
-/// Without a terminal the list is not printed, for the reason the password is
-/// not: it is what lets a client in. The line then names the command that
-/// prints it.
+/// Without a terminal the list is not printed, for the reason the password is not: it is what lets
+/// a client in. The line then names the command that prints it.
 #[test]
 fn a_first_install_with_the_ech_option_sets_up_ech_in_one_run() {
     let root = host_root("ech-first");
@@ -122,13 +120,12 @@ fn a_first_install_with_the_ech_option_sets_up_ech_in_one_run() {
     assert_eq!(ech_config_list(&key), list, "a re-run must keep the key");
 }
 
-/// On a terminal the policy line carries the ECHConfigList itself, and the
-/// password, ready to paste.
+/// On a terminal the policy line carries the ECHConfigList itself, and the password, ready to
+/// paste.
 ///
-/// Every other test here runs the installer on a pipe, where both print as a
-/// pointer to where they are. Python's `pty.spawn` gives this run a terminal
-/// and copies what it prints. The test is skipped, with the reason printed,
-/// only when no `python3` is on `PATH`.
+/// Every other test here runs the installer on a pipe, where both print as a pointer to where they
+/// are. Python's `pty.spawn` gives this run a terminal and copies what it prints. The test is
+/// skipped, with the reason printed, only when no `python3` is on `PATH`.
 #[test]
 fn on_a_terminal_the_policy_line_carries_the_ech_config_list() {
     if !python3_on_path("on_a_terminal_the_policy_line_carries_the_ech_config_list") {
@@ -162,9 +159,9 @@ fn on_a_terminal_the_policy_line_carries_the_ech_config_list() {
     );
 }
 
-/// A config regenerated on a host that has an ECH key, without the option,
-/// does not name the key, and the run says so: clients that send ECH would
-/// otherwise stop connecting with nothing printed about it.
+/// A config regenerated on a host that has an ECH key, without the option, does not name the key,
+/// and the run says so: clients that send ECH would otherwise stop connecting with nothing printed
+/// about it.
 #[test]
 fn a_regenerated_config_that_leaves_an_ech_key_unused_is_pointed_out() {
     let root = host_root("ech-unused");
@@ -186,8 +183,8 @@ fn a_regenerated_config_that_leaves_an_ech_key_unused_is_pointed_out() {
     assert!(!stdout.contains("ech-config="), "{stdout}");
 }
 
-/// On a host that already has a config, `--ech-public-name` writes nothing:
-/// the config is the operator's, and the run says how to add ECH to it.
+/// On a host that already has a config, `--ech-public-name` writes nothing: the config is the
+/// operator's, and the run says how to add ECH to it.
 #[test]
 fn the_ech_option_on_a_configured_host_writes_nothing_and_says_what_to_do() {
     let root = configured_root("ech-configured", "");
@@ -215,8 +212,8 @@ fn the_ech_option_on_a_configured_host_writes_nothing_and_says_what_to_do() {
     );
 }
 
-/// A public name that is not a host name is refused before anything is
-/// generated, by the flags that stop early as well.
+/// A public name that is not a host name is refused before anything is generated, by the flags that
+/// stop early as well.
 #[test]
 fn a_public_name_that_is_not_a_host_name_is_refused_before_anything_is_written() {
     for name in ["two words", "a..b", "-a.example", "192.0.2.1", ""] {
@@ -241,8 +238,8 @@ fn a_public_name_that_is_not_a_host_name_is_refused_before_anything_is_written()
     assert_eq!(conf_dir_entries(&root), Vec::<String>::new());
 }
 
-/// A volto without `ech-keygen` cannot make the key, so the run stops before
-/// it writes anything, the certificate included.
+/// A volto without `ech-keygen` cannot make the key, so the run stops before it writes anything,
+/// the certificate included.
 #[test]
 fn a_binary_without_ech_keygen_is_refused_before_anything_is_written() {
     let root = host_root("ech-old-binary");
@@ -274,12 +271,11 @@ fn a_binary_without_ech_keygen_is_refused_before_anything_is_written() {
     assert_eq!(conf_dir_entries(&root), Vec::<String>::new());
 }
 
-/// A symbolic link where the key belongs is refused, and the file it points at
-/// is not changed.
+/// A symbolic link where the key belongs is refused, and the file it points at is not changed.
 ///
-/// A host on the old layout, where the service user owned `/etc/volto`, may
-/// hold such a link to a file of root's. `test -f` follows the link, and the
-/// run's `chown` and `chmod` would then act on the link's target.
+/// A host on the old layout, where the service user owned `/etc/volto`, may hold such a link to a
+/// file of root's. `test -f` follows the link, and the run's `chown` and `chmod` would then act on
+/// the link's target.
 #[test]
 fn a_symbolic_link_in_place_of_the_key_is_refused() {
     let root = scratch_tree(
@@ -330,9 +326,9 @@ fn a_symbolic_link_in_place_of_the_key_is_refused() {
 
 /// The certificate name must be a host name before it reaches openssl.
 ///
-/// `--sni 'a.example,IP:192.0.2.1'` would put an IP address into the
-/// certificate's subjectAltName, a `/` would add subject fields to `-subj`, and
-/// either would go into the printed policy line as well.
+/// `--sni 'a.example,IP:192.0.2.1'` would put an IP address into the certificate's subjectAltName,
+/// a `/` would add subject fields to `-subj`, and either would go into the printed policy line as
+/// well.
 #[test]
 fn a_certificate_name_that_is_not_a_host_name_is_refused() {
     let long_label = format!("{}.example", "a".repeat(64));
@@ -379,12 +375,11 @@ fn a_certificate_name_that_is_not_a_host_name_is_refused() {
     }
 }
 
-/// The generated EC certificate asserts digitalSignature and not
-/// keyEncipherment.
+/// The generated EC certificate asserts digitalSignature and not keyEncipherment.
 ///
-/// RFC 8446 section 4.4.2.2 asks that "the digitalSignature bit MUST be set if
-/// the Key Usage extension is present". keyEncipherment is the RSA key
-/// transport bit, which an EC key cannot perform.
+/// RFC 8446 section 4.4.2.2 asks that "the digitalSignature bit MUST be set if the Key Usage
+/// extension is present". keyEncipherment is the RSA key transport bit, which an EC key cannot
+/// perform.
 #[test]
 fn the_generated_certificate_asserts_only_digital_signature() {
     let root = host_root("key-usage");

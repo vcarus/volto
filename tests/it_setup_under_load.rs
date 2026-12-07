@@ -1,28 +1,25 @@
-//! How long a new tunnel's 200 takes to be written while bulk downloads fill
-//! the same connection (D136).
+//! How long a new tunnel's 200 takes to be written while bulk downloads fill the same connection
+//! (D136).
 //!
-//! Every stream write on a QUIC connection draws on one budget: quinn admits a
-//! write only while the bytes the connection holds unacknowledged are below its
-//! send window. Bulk downloads keep that budget at zero. Without room kept for
-//! answers, a 200 of about ten bytes waits behind them until acknowledgements
-//! free enough of it. The server writes its answers into room above the send
+//! Every stream write on a QUIC connection draws on one budget: quinn admits a write only while the
+//! bytes the connection holds unacknowledged are below its send window. Bulk downloads keep that
+//! budget at zero. Without room kept for answers, a 200 of about ten bytes waits behind them until
+//! acknowledgements free enough of it. The server writes its answers into room above the send
 //! window, and relays hold their next write while an answer is being written.
 //!
-//! The test client reaches the server through a UDP shaper on loopback: per
-//! direction a rate limit, a one-way delay, a tail-drop queue and random loss.
-//! Bulk tunnels download from a local source that never ends. Probe tunnels
-//! then connect to a local echo target. The measure is the server's own: the
-//! `tcp tunnel established` line of each probe, `setup_ms` less `resolve_ms`
-//! and `connect_ms`, which is the time the 200 took to be written.
+//! The test client reaches the server through a UDP shaper on loopback: per direction a rate limit,
+//! a one-way delay, a tail-drop queue and random loss. Bulk tunnels download from a local source
+//! that never ends. Probe tunnels then connect to a local echo target. The measure is the server's
+//! own: the `tcp tunnel established` line of each probe, `setup_ms` less `resolve_ms` and
+//! `connect_ms`, which is the time the 200 took to be written.
 //!
-//! [`a_200_is_written_at_once_beside_bulk_downloads`] runs in the default
-//! suite. [`time_to_the_200_beside_bulk_downloads`] is a matrix of paths,
-//! client windows and bulk counts, ignored by default because it takes
-//! minutes. Run it with
-//! `cargo test --test it_setup_under_load -- --ignored --nocapture --test-threads 1`.
-//! `VOLTO_CELLS` picks cells by a comma-separated list of substrings of their
-//! names, `VOLTO_BULK` sets the bulk counts as a comma-separated list, and
-//! `VOLTO_BURST` sets how many probes are sent before any answer is read.
+//! [`a_200_is_written_at_once_beside_bulk_downloads`] runs in the default suite.
+//! [`time_to_the_200_beside_bulk_downloads`] is a matrix of paths, client windows and bulk counts,
+//! ignored by default because it takes minutes. Run it with
+//! `cargo test --test it_setup_under_load -- --ignored --nocapture --test-threads 1`. `VOLTO_CELLS`
+//! picks cells by a comma-separated list of substrings of their names, `VOLTO_BULK` sets the bulk
+//! counts as a comma-separated list, and `VOLTO_BURST` sets how many probes are sent before any
+//! answer is read.
 
 mod common;
 
@@ -93,8 +90,8 @@ fn leg(
     tokio::spawn(async move {
         let mut next = tokio::time::Instant::now();
         while let Some(packet) = in_rx.recv().await {
-            // A bucket of 5 ms: the timer's grain is 1 ms, so a pacer that
-            // slept before every packet would carry 1000 packets a second.
+            // A bucket of 5 ms: the timer's grain is 1 ms, so a pacer that slept before every
+            // packet would carry 1000 packets a second.
             let now = tokio::time::Instant::now();
             let floor = now - Duration::from_millis(5);
             if next < floor {
@@ -196,11 +193,10 @@ struct Setup {
 
 /// What one cell measured.
 struct Cell {
-    /// Per probe, on the server: `setup_ms - resolve_ms - connect_ms` of its
-    /// established line, which is the write of the 200, in milliseconds.
+    /// Per probe, on the server: `setup_ms - resolve_ms - connect_ms` of its established line,
+    /// which is the write of the 200, in milliseconds.
     writes: Vec<u128>,
-    /// Per probe, on the client: milliseconds from sending CONNECT to reading
-    /// the 200.
+    /// Per probe, on the client: milliseconds from sending CONNECT to reading the 200.
     waits: Vec<u128>,
     /// Probes whose 200 the client did not read within 15 s.
     timeouts: usize,
@@ -332,18 +328,16 @@ fn report(name: &str, cell: &Cell) {
     );
 }
 
-/// Ten answers written at once, beside eight bulk downloads that keep the
-/// connection's send window full, are each written within milliseconds.
+/// Ten answers written at once, beside eight bulk downloads that keep the connection's send window
+/// full, are each written within milliseconds.
 ///
-/// The path is slow, 0.5 MB/s with 30 ms each way and no loss, so the send
-/// window frees slowly. Eight relays each wait with a 16 KiB block, which is
-/// 128 KiB of budget that the path takes about a quarter of a second to free.
-/// Without room for answers the median write of the 200 is a few hundred
-/// milliseconds. With it the 200 is written at once. The bound of 20 ms sits
-/// far from both.
+/// The path is slow, 0.5 MB/s with 30 ms each way and no loss, so the send window frees slowly.
+/// Eight relays each wait with a 16 KiB block, which is 128 KiB of budget that the path takes about
+/// a quarter of a second to free. Without room for answers the median write of the 200 is a few
+/// hundred milliseconds. With it the 200 is written at once. The bound of 20 ms sits far from both.
 ///
-/// A warm-up of half a second is enough: the source fills the 10 MB send
-/// window within that time over loopback.
+/// A warm-up of half a second is enough: the source fills the 10 MB send window within that time
+/// over loopback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_200_is_written_at_once_beside_bulk_downloads() {
     const BOUND_MS: u128 = 20;
@@ -376,11 +370,10 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
         "the median write of the 200 was {median} ms, above {BOUND_MS} ms: {:?}",
         measured.writes
     );
-    // The probes were measured beside downloads only if the bulk tunnels
-    // carried data while they ran. The rate the client sees in that window
-    // ranged from 0.01 to 0.76 MB/s over 20 runs on a loaded machine, so the
-    // floor is half the lowest of them.
-    // A byte count, far inside an `f64`'s exact range.
+    // The probes were measured beside downloads only if the bulk tunnels carried data while they
+    // ran. The rate the client sees in that window ranged from 0.01 to 0.76 MB/s over 20 runs on a
+    // loaded machine, so the floor is half the lowest of them. A byte count, far inside an `f64`'s
+    // exact range.
     #[allow(clippy::as_conversions)]
     let rate = measured.bulk_bytes as f64 / measured.seconds;
     assert!(
@@ -390,23 +383,20 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
 }
 
 /// The lowest rate, in bytes a second, at which the bulk tunnels of
-/// [`a_200_is_written_at_once_beside_bulk_downloads`] must carry data while
-/// its probes run.
+/// [`a_200_is_written_at_once_beside_bulk_downloads`] must carry data while its probes run.
 const BULK_FLOOR: f64 = 2_500.0;
 
-/// An answer the client does not take holds the relays of its own connection
-/// until it lapses, and no longer.
+/// An answer the client does not take holds the relays of its own connection until it lapses, and
+/// no longer.
 ///
-/// Relays give way to an answer for as long as it is being written. The write
-/// is bounded by one idle timeout (`Stream::respond_within`), 1 s here, so
-/// that is also the longest a relay is held. The client grants four bytes per
-/// stream. A 200 is a HEADERS frame of five bytes, so on a stream the client
-/// never reads the answer stays one byte short, and the server sends
-/// STREAM_DATA_BLOCKED for it. The tunnel opened before it must carry data
-/// again once that answer has lapsed, about 1 s after the request was sent.
-/// The lower bound shows the answer was stuck: without it the test would pass
-/// on a 200 that fitted the window. The upper bound shows the relay was held
-/// for one idle timeout and not longer.
+/// Relays give way to an answer for as long as it is being written. The write is bounded by one
+/// idle timeout (`Stream::respond_within`), 1 s here, so that is also the longest a relay is held.
+/// The client grants four bytes per stream. A 200 is a HEADERS frame of five bytes, so on a stream
+/// the client never reads the answer stays one byte short, and the server sends STREAM_DATA_BLOCKED
+/// for it. The tunnel opened before it must carry data again once that answer has lapsed, about 1 s
+/// after the request was sent. The lower bound shows the answer was stuck: without it the test
+/// would pass on a 200 that fitted the window. The upper bound shows the relay was held for one
+/// idle timeout and not longer.
 #[tokio::test]
 async fn relays_resume_when_an_answer_nobody_takes_lapses() {
     let server = TestServer::start_with(&format!("{IMPATIENT}{ALLOW_PRIVATE}")).await;
@@ -446,8 +436,8 @@ async fn relays_resume_when_an_answer_nobody_takes_lapses() {
     );
 }
 
-/// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of
-/// bulk counts, on a 4 MB/s path with 60 ms each way.
+/// The matrix: loss 0 and 2 %, two pairs of client windows, and a list of bulk counts, on a 4 MB/s
+/// path with 60 ms each way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a matrix that takes minutes"]
 async fn time_to_the_200_beside_bulk_downloads() {

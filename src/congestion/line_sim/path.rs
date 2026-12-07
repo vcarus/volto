@@ -5,8 +5,7 @@ use std::time::Duration;
 use super::copied::LossRule;
 use super::report::{nanos, to_f64, to_u64};
 
-/// A token bucket without a queue: a packet that finds too few tokens is
-/// dropped.
+/// A token bucket without a queue: a packet that finds too few tokens is dropped.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Policer {
     /// Bytes per second.
@@ -15,8 +14,7 @@ pub(super) struct Policer {
     pub(super) depth: f64,
 }
 
-/// A first-in first-out queue drained at a fixed rate, which drops a packet
-/// that does not fit.
+/// A first-in first-out queue drained at a fixed rate, which drops a packet that does not fit.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Queue {
     /// Bytes per second.
@@ -25,9 +23,9 @@ pub(super) struct Queue {
     pub(super) limit: f64,
 }
 
-/// Loss in episodes: the path is quiet or lossy, each for a time drawn from an
-/// exponential distribution with the given mean, and in the lossy state it
-/// drops each packet with the given share.
+/// Loss in episodes: the path is quiet or lossy, each for a time drawn from an exponential
+/// distribution with the given mean, and in the lossy state it drops each packet with the given
+/// share.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Episodes {
     pub(super) quiet: Duration,
@@ -35,12 +33,11 @@ pub(super) struct Episodes {
     pub(super) share: f64,
 }
 
-/// A handshake: `flights` flights of `packets` packets, and nothing more
-/// until `bulk`, when the bulk data begins. The first flight goes at the
-/// start; each further one goes when an ACK of a packet of the one before it
-/// arrives, as the server's flights follow the client's. The sender is
-/// app-limited in between. With one flight, every ACK of the handshake
-/// arrives in one batch and no sample interval closes before the bulk data.
+/// A handshake: `flights` flights of `packets` packets, and nothing more until `bulk`, when the
+/// bulk data begins. The first flight goes at the start; each further one goes when an ACK of a
+/// packet of the one before it arrives, as the server's flights follow the client's. The sender is
+/// app-limited in between. With one flight, every ACK of the handshake arrives in one batch and no
+/// sample interval closes before the bulk data.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Handshake {
     pub(super) packets: u64,
@@ -54,8 +51,8 @@ pub(super) struct Outage {
     /// When it starts, or with `in_probe` the earliest time it may start.
     pub(super) at: Duration,
     pub(super) length: Duration,
-    /// Whether it starts at the first moment from `at` on at which a probe
-    /// holds its window, so that it falls into a base-loss reading.
+    /// Whether it starts at the first moment from `at` on at which a probe holds its window, so
+    /// that it falls into a base-loss reading.
     pub(super) in_probe: bool,
 }
 
@@ -64,8 +61,7 @@ pub(super) struct Outage {
 pub(super) struct Scenario {
     /// The round-trip time without any queue, half of it each way.
     pub(super) rtt: Duration,
-    /// The share of packets the path drops at random, after the policer and
-    /// the queue.
+    /// The share of packets the path drops at random, after the policer and the queue.
     pub(super) drop_share: f64,
     /// Changes of `drop_share`: from each second given, the share given.
     pub(super) drop_steps: &'static [(u64, f64)],
@@ -81,71 +77,66 @@ pub(super) struct Scenario {
     pub(super) packet: u16,
     /// ACKs reach the sender at multiples of this time.
     pub(super) ack_batch: Duration,
-    /// Each ACK batch arrives up to this much after its multiple of
-    /// `ack_batch`, by an amount fixed per batch and seed. Without it every
-    /// RTT sample of a path without a queue is a multiple of `ack_batch`, a
-    /// sample equal to the minimum comes every few batches, the minimum never
-    /// expires and no probe starts. On a real path the samples differ by
-    /// microseconds and the probe starts every 10 s.
+    /// Each ACK batch arrives up to this much after its multiple of `ack_batch`, by an amount fixed
+    /// per batch and seed. Without it every RTT sample of a path without a queue is a multiple of
+    /// `ack_batch`, a sample equal to the minimum comes every few batches, the minimum never
+    /// expires and no probe starts. On a real path the samples differ by microseconds and the probe
+    /// starts every 10 s.
     pub(super) ack_jitter: Duration,
     pub(super) loss_rule: LossRule,
-    /// A steady gain in per mille that the test sets again after every ACK
-    /// batch, or `None` to leave the gain to the controller.
+    /// A steady gain in per mille that the test sets again after every ACK batch, or `None` to
+    /// leave the gain to the controller.
     pub(super) pinned_gain: Option<u64>,
-    /// Prints the controller's state after every ACK batch and every
-    /// congestion event before this time, to read a start packet by packet.
+    /// Prints the controller's state after every ACK batch and every congestion event before this
+    /// time, to read a start packet by packet.
     pub(super) trace_until: Duration,
-    /// Runs the controller as it was before it read the base loss: the bound
-    /// of `BaseLoss` at zero, so the base loss is always zero, no early probe,
-    /// and the startup's one-interval exit from its first packet.
+    /// Runs the controller as it was before it read the base loss: the bound of `BaseLoss` at zero,
+    /// so the base loss is always zero, no early probe, and the startup's one-interval exit from
+    /// its first packet.
     pub(super) before: bool,
-    /// Sets `BaseLoss::bound` when `before` is not set. Only the two
-    /// scenarios that read `LINE_SIM_BOUND_PPM` set it, so an exported
-    /// variable does not change what an asserted scenario tests.
+    /// Sets `BaseLoss::bound` when `before` is not set. Only the two scenarios that read
+    /// `LINE_SIM_BOUND_PPM` set it, so an exported variable does not change what an asserted
+    /// scenario tests.
     pub(super) bound_ppm: Option<u64>,
     /// Ends the run once the window reaches this many bytes.
     pub(super) stop_window: Option<u64>,
-    /// Ends the run once this many bytes have arrived at the receiver, as a
-    /// transfer of a file of that size ends.
+    /// Ends the run once this many bytes have arrived at the receiver, as a transfer of a file of
+    /// that size ends.
     pub(super) transfer: Option<u64>,
-    /// The peer's flow control in its simplest form: no packet goes out while
-    /// in-flight data plus the packet would be above this many bytes, and the
-    /// sender is then app-limited, as quinn reports a sender blocked by flow
-    /// control.
+    /// The peer's flow control in its simplest form: no packet goes out while in-flight data plus
+    /// the packet would be above this many bytes, and the sender is then app-limited, as quinn
+    /// reports a sender blocked by flow control.
     pub(super) client_window: Option<u64>,
     /// A handshake in its simplest form; see [`Handshake`].
     pub(super) handshake: Option<Handshake>,
-    /// The sender has no data from the first time to the second: it is
-    /// app-limited, and in-flight data drains. The keep-alive of this crate's
-    /// transport settings is not modelled, so a span under its 20 s default
-    /// is what a scenario can trust.
+    /// The sender has no data from the first time to the second: it is app-limited, and in-flight
+    /// data drains. The keep-alive of this crate's transport settings is not modelled, so a span
+    /// under its 20 s default is what a scenario can trust.
     pub(super) idle: Option<(Duration, Duration)>,
-    /// With `idle`, the bytes to arrive after the idle span ends whose
-    /// transfer time [`Report::resumed_transfer`] gives.
+    /// With `idle`, the bytes to arrive after the idle span ends whose transfer time
+    /// [`Report::resumed_transfer`] gives.
     pub(super) resumed_transfer: Option<u64>,
-    /// Changes of `rtt`: from each second given, the round-trip time given,
-    /// for the packets sent from then on. A packet sent later must not arrive
-    /// earlier, so a test changes the RTT only while nothing is in flight.
+    /// Changes of `rtt`: from each second given, the round-trip time given, for the packets sent
+    /// from then on. A packet sent later must not arrive earlier, so a test changes the RTT only
+    /// while nothing is in flight.
     pub(super) rtt_steps: &'static [(u64, Duration)],
-    /// The packets with these numbers are dropped on the path whatever else
-    /// happens to them.
+    /// The packets with these numbers are dropped on the path whatever else happens to them.
     pub(super) drop_packets: &'static [u64],
-    /// A recorded sequence of fates, one byte per packet, `b'0'` for a packet
-    /// the path dropped: the n-th packet that passes the policer and the queue
-    /// meets the n-th byte from `trace_start` on, and the sequence starts again
-    /// at its end.
+    /// A recorded sequence of fates, one byte per packet, `b'0'` for a packet the path dropped: the
+    /// n-th packet that passes the policer and the queue meets the n-th byte from `trace_start` on,
+    /// and the sequence starts again at its end.
     pub(super) trace: Option<&'static [u8]>,
     pub(super) trace_start: usize,
-    /// How many packets in a row meet each byte of `trace`: with 2 or more,
-    /// the recorded runs are that many times longer, as loss that follows
-    /// time and not packets would be at that many times the recorded rate.
+    /// How many packets in a row meet each byte of `trace`: with 2 or more, the recorded runs are
+    /// that many times longer, as loss that follows time and not packets would be at that many
+    /// times the recorded rate.
     pub(super) trace_stretch: usize,
     pub(super) seed: u64,
 }
 
 impl Scenario {
-    /// A path of `rtt_ms` that drops `drop_share` of the packets, with no rate
-    /// limit, run for 60 s and measured from 10 s.
+    /// A path of `rtt_ms` that drops `drop_share` of the packets, with no rate limit, run for 60 s
+    /// and measured from 10 s.
     pub(super) fn new(rtt_ms: u64, drop_share: f64, seed: u64) -> Self {
         Self {
             rtt: Duration::from_millis(rtt_ms),
@@ -189,8 +180,7 @@ impl Scenario {
         self
     }
 
-    /// Adds a queue drained at `mbps` megabits per second that holds `limit`
-    /// bytes.
+    /// Adds a queue drained at `mbps` megabits per second that holds `limit` bytes.
     pub(super) fn queue(mut self, mbps: f64, limit: f64) -> Self {
         self.queue = Some(Queue {
             rate: mbps * 1e6 / 8.0,
@@ -199,10 +189,9 @@ impl Scenario {
         self
     }
 
-    /// Whether the recorded sequence drops the `n`-th packet that reaches it,
-    /// counted from zero; `false` without a sequence. The sequence is read
-    /// from `trace_start`, each of its bytes holds for `trace_stretch` packets
-    /// in a row, and it starts again at its end.
+    /// Whether the recorded sequence drops the `n`-th packet that reaches it, counted from zero;
+    /// `false` without a sequence. The sequence is read from `trace_start`, each of its bytes holds
+    /// for `trace_stretch` packets in a row, and it starts again at its end.
     pub(super) fn traced_drop(&self, n: usize) -> bool {
         self.trace.is_some_and(|trace| {
             let at = self.trace_start + n / self.trace_stretch.max(1);
@@ -210,8 +199,7 @@ impl Scenario {
         })
     }
 
-    /// The same scenario on the controller as it was before it read the base
-    /// loss.
+    /// The same scenario on the controller as it was before it read the base loss.
     pub(super) fn before(mut self) -> Self {
         self.before = true;
         self
@@ -256,8 +244,8 @@ impl Rng {
         (x >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// A time drawn from an exponential distribution with mean `mean`, in
-    /// nanoseconds, and at least one.
+    /// A time drawn from an exponential distribution with mean `mean`, in nanoseconds, and at least
+    /// one.
     pub(super) fn exponential(&mut self, mean: Duration) -> u64 {
         to_u64(-(1.0 - self.unit()).ln() * to_f64(nanos(mean))).max(1)
     }
@@ -277,13 +265,13 @@ pub(super) enum Fate {
     Arrives(u64),
     /// The policer or the queue dropped it.
     Limited,
-    /// A drop stage dropped it: the random share, a listed packet, the
-    /// recorded sequence, an episode or the outage.
+    /// A drop stage dropped it: the random share, a listed packet, the recorded sequence, an
+    /// episode or the outage.
     Dropped,
 }
 
-/// The path's state: its random generators, the policer, the queue, the
-/// episodes, the recorded sequence and the outage.
+/// The path's state: its random generators, the policer, the queue, the episodes, the recorded
+/// sequence and the outage.
 pub(super) struct Path {
     pub(super) rng: Rng,
     pub(super) episode_rng: Rng,
@@ -292,8 +280,7 @@ pub(super) struct Path {
     pub(super) policer_at: u64,
     /// When the queue has sent everything it holds.
     pub(super) queue_free_at: u64,
-    /// Whether the path is in a lossy episode, and until when the state
-    /// lasts.
+    /// Whether the path is in a lossy episode, and until when the state lasts.
     pub(super) lossy: bool,
     pub(super) state_until: u64,
     pub(super) episodes: u64,
@@ -324,9 +311,9 @@ impl Path {
         }
     }
 
-    /// Passes one packet sent at `now` through the policer, the queue, the
-    /// random drop, the episodes, the outage and the delay. Returns when it
-    /// reaches the receiver, or which stage dropped it.
+    /// Passes one packet sent at `now` through the policer, the queue, the random drop, the
+    /// episodes, the outage and the delay. Returns when it reaches the receiver, or which stage
+    /// dropped it.
     pub(super) fn carry(&mut self, sc: &Scenario, now: u64, size: u64, number: u64) -> Fate {
         let dropped = self.rng.unit() < sc.drop_share(now) || sc.drop_packets.contains(&number);
         let mut in_episode = false;

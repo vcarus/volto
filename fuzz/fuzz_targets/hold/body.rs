@@ -1,9 +1,8 @@
 //! The body of the fuzz target `hold`: the run of an input's records through
-//! `volto::gate::Screening`, and the oracles. The format and the oracles are
-//! in the module documentation of `fuzz_targets/hold.rs`, which runs [`run`]
-//! under libFuzzer. `tests/it_gate_shapes/seeds.rs` runs this same file on
-//! stable, on the seeds it writes, so an oracle that is wrong for an ordinary input
-//! fails there before it fails in CI.
+//! `volto::gate::Screening`, and the oracles. The format and the oracles are in the module
+//! documentation of `fuzz_targets/hold.rs`, which runs [`run`] under libFuzzer.
+//! `tests/it_gate_shapes/seeds.rs` runs this same file on stable, on the seeds it writes, so an
+//! oracle that is wrong for an ordinary input fails there before it fails in CI.
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -41,24 +40,22 @@ const RESERVED_BITS: u8 = 0x0c;
 /// The version field of QUIC version 1.
 const QUIC_V1: [u8; 4] = [0, 0, 0, 1];
 
-/// The longest connection ID QUIC version 1 allows (RFC 9000 §17.2). A long
-/// header with a longer one does not parse, for the gate (`parse_long` in
-/// `src/gate/initial.rs`) or for quinn-proto (`ConnectionId::decode_long`),
-/// and both stop reading the datagram there.
+/// The longest connection ID QUIC version 1 allows (RFC 9000 §17.2). A long header with a longer
+/// one does not parse, for the gate (`parse_long` in `src/gate/initial.rs`) or for quinn-proto
+/// (`ConnectionId::decode_long`), and both stop reading the datagram there.
 const MAX_CONNECTION_ID: usize = 20;
 
-/// How many packet numbers below the largest one quinn-proto's duplicate
-/// window tells apart; anything lower counts as a duplicate.
+/// How many packet numbers below the largest one quinn-proto's duplicate window tells apart;
+/// anything lower counts as a duplicate.
 const DEDUP_WINDOW: u64 = 128;
 
-/// Checks that the flight whose released datagrams are `flight` is one the
-/// rule table admits, reading its ClientHello again from their CRYPTO frames,
-/// and that quinn would read every Initial packet of it as the hold read it.
+/// Checks that the flight whose released datagrams are `flight` is one the rule table admits,
+/// reading its ClientHello again from their CRYPTO frames, and that quinn would read every Initial
+/// packet of it as the hold read it.
 ///
-/// The reassembly here is a plain vector of optional bytes, not the hold's
-/// stream and bitmap, and the rules are written out from the table in the
-/// gate's module documentation rather than called, so the hold's own
-/// judgement is not the oracle. The replay rule is not checked: a replay is a
+/// The reassembly here is a plain vector of optional bytes, not the hold's stream and bitmap, and
+/// the rules are written out from the table in the gate's module documentation rather than called,
+/// so the hold's own judgement is not the oracle. The replay rule is not checked: a replay is a
 /// drop, and this looks only at what was admitted.
 fn admitted_by_the_rules(
     flight: &[(SocketAddr, Vec<u8>)],
@@ -125,8 +122,8 @@ fn admitted_by_the_rules(
     }
 }
 
-/// One long-header packet at the start of a slice, as its header reads in
-/// the clear (RFC 9000 §17.2).
+/// One long-header packet at the start of a slice, as its header reads in the clear (RFC 9000
+/// §17.2).
 struct LongPacket {
     /// The Long Packet Type bits of the first byte.
     kind: u8,
@@ -151,10 +148,9 @@ fn varint(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     Some((value, at + size))
 }
 
-/// The version 1 long header at the start of `packet`, or `None` where
-/// quinn-proto's decode of a datagram stops: a short header, another version,
-/// a Retry, a connection ID longer than [`MAX_CONNECTION_ID`], or a header or
-/// Length that runs past the end.
+/// The version 1 long header at the start of `packet`, or `None` where quinn-proto's decode of a
+/// datagram stops: a short header, another version, a Retry, a connection ID longer than
+/// [`MAX_CONNECTION_ID`], or a header or Length that runs past the end.
 fn long_packet(packet: &[u8]) -> Option<LongPacket> {
     let first = *packet.first()?;
     let kind = first & LONG_PACKET_TYPE;
@@ -192,18 +188,17 @@ fn long_packet(packet: &[u8]) -> Option<LongPacket> {
     })
 }
 
-/// What an opened Initial packet carries that quinn-proto checks before it
-/// reads the packet's frames.
+/// What an opened Initial packet carries that quinn-proto checks before it reads the packet's
+/// frames.
 struct Read {
     reserved: u8,
     number: u64,
     number_length: usize,
 }
 
-/// Removes the header protection and the packet protection of the Initial
-/// `packet` under the client's Initial keys `keys`, with rustls's code, and
-/// opens it under the number its Packet Number field holds, as the hold
-/// does. `None` if it does not open.
+/// Removes the header protection and the packet protection of the Initial `packet` under the
+/// client's Initial keys `keys`, with rustls's code, and opens it under the number its Packet
+/// Number field holds, as the hold does. `None` if it does not open.
 fn open(keys: &DirectionalKeys, packet: &[u8], header: &LongPacket) -> Option<Read> {
     let sample_at = header.number_at + 4;
     let sample = packet.get(sample_at..sample_at + keys.header.sample_len())?;
@@ -231,9 +226,8 @@ fn open(keys: &DirectionalKeys, packet: &[u8], header: &LongPacket) -> Option<Re
     })
 }
 
-/// quinn-proto's `PacketNumber::expand`, written out from RFC 9000
-/// Appendix A.3: the number closest to `expected` whose last `length` bytes
-/// are `truncated`.
+/// quinn-proto's `PacketNumber::expand`, written out from RFC 9000 Appendix A.3: the number closest
+/// to `expected` whose last `length` bytes are `truncated`.
 fn expand(truncated: u64, length: usize, expected: u64) -> u64 {
     let win = 1u64 << (8 * length);
     let hwin = win / 2;
@@ -248,18 +242,15 @@ fn expand(truncated: u64, length: usize, expected: u64) -> u64 {
     }
 }
 
-/// Checks that quinn-proto 0.11.19 reads every Initial packet of the released
-/// `flight` as the hold read it, which is what `read_alike` in the hold
-/// promises: no Reserved Bits, the Source Connection ID and the token of the
-/// flight's first packet, and a packet number quinn opens the packet under
-/// and does not discard.
+/// Checks that quinn-proto 0.11.19 reads every Initial packet of the released `flight` as the hold
+/// read it, which is what `read_alike` in the hold promises: no Reserved Bits, the Source
+/// Connection ID and the token of the flight's first packet, and a packet number quinn opens the
+/// packet under and does not discard.
 ///
-/// A datagram the flight already held byte for byte is skipped: quinn reads
-/// the same bytes from it again or discards it. The walk of each datagram
-/// stops where quinn's does, and skips a Handshake or 0-RTT packet by its
-/// Length. Every Initial in a released datagram is addressed to the flight's
-/// first connection ID and opens under its keys, or the hold would not have
-/// read the datagram.
+/// A datagram the flight already held byte for byte is skipped: quinn reads the same bytes from it
+/// again or discards it. The walk of each datagram stops where quinn's does, and skips a Handshake
+/// or 0-RTT packet by its Length. Every Initial in a released datagram is addressed to the flight's
+/// first connection ID and opens under its keys, or the hold would not have read the datagram.
 fn read_alike_by_quinn(flight: &[(SocketAddr, Vec<u8>)]) {
     let Some((_, first)) = flight.first() else {
         return;
@@ -343,8 +334,7 @@ fn read_alike_by_quinn(flight: &[(SocketAddr, Vec<u8>)]) {
     }
 }
 
-/// Runs one input: the records of `data` through `Screening`, with every
-/// oracle after every record.
+/// Runs one input: the records of `data` through `Screening`, with every oracle after every record.
 pub fn run(data: &[u8]) {
     let Some(input) = HoldInput::new(data) else {
         return;
@@ -445,8 +435,8 @@ pub fn run(data: &[u8]) {
     }
 }
 
-/// Removes each of `released` from `held`, where it has to be: a released
-/// datagram is one the hold kept, from the address it came from.
+/// Removes each of `released` from `held`, where it has to be: a released datagram is one the hold
+/// kept, from the address it came from.
 fn take_held(held: &mut Vec<(SocketAddr, Vec<u8>)>, released: Vec<(SocketAddr, Vec<u8>)>) {
     for released in released {
         let Some(at) = held.iter().position(|entry| *entry == released) else {

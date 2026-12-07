@@ -1,12 +1,11 @@
-//! The state the gate keeps while an ECH key is configured: first flights held
-//! until their ClientHello is whole. The record of every ECH flight a key
-//! opened is in `replay`, and the rule table a whole flight is judged by in
-//! `judge`.
+//! The state the gate keeps while an ECH key is configured: first flights held until their
+//! ClientHello is whole. The record of every ECH flight a key opened is in `replay`, and the rule
+//! table a whole flight is judged by in `judge`.
 //!
-//! Everything here is fed by datagrams nobody has authenticated, so every part
-//! of it is bounded by a constant below, and each constant says why it has the
-//! value it has. The parent module's documentation says what the hold is for
-//! and how a held datagram reaches quinn; this module is the bookkeeping.
+//! Everything here is fed by datagrams nobody has authenticated, so every part of it is bounded by
+//! a constant below, and each constant says why it has the value it has. The parent module's
+//! documentation says what the hold is for and how a held datagram reaches quinn; this module is
+//! the bookkeeping.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -25,86 +24,70 @@ use super::{Policy, Screened};
 
 /// How long a first flight is held for its ClientHello to complete.
 ///
-/// The packets of one first flight leave the client in one burst, so on any
-/// path they arrive within milliseconds of each other. The rest of the window
-/// is for loss. The hold sends nothing back, so a client learns of no loss
-/// and sends at most two datagrams at each probe timeout, filled from its
-/// oldest packets that still carry data (RFC 9002 §6.2.4: "An endpoint MAY
-/// send up to two full-sized datagrams containing ack-eliciting packets to
-/// avoid an expensive consecutive PTO expiration due to a single lost
-/// datagram or to transmit data from multiple packet number spaces."). From
-/// the 333 ms initial RTT quinn and this server default to, the probe
-/// timeouts fall at about 1 s, 3 s and 7 s. A flight of three
-/// datagrams that loses its third gets the lost bytes back only at the
-/// second of them, 3 s after it began, and a flight of five or six, or a
-/// flight whose retransmission is lost once more, only at the third, 7 s
-/// after it began. So the window ends after the third probe timeout.
-/// `it_gate_shapes` drives the three-datagram case with a quinn client. A
-/// flight that is still incomplete after this is dropped without a reply.
-/// Our own value.
+/// The packets of one first flight leave the client in one burst, so on any path they arrive within
+/// milliseconds of each other. The rest of the window is for loss. The hold sends nothing back, so
+/// a client learns of no loss and sends at most two datagrams at each probe timeout, filled from
+/// its oldest packets that still carry data (RFC 9002 §6.2.4: "An endpoint MAY send up to two
+/// full-sized datagrams containing ack-eliciting packets to avoid an expensive consecutive PTO
+/// expiration due to a single lost datagram or to transmit data from multiple packet number
+/// spaces."). From the 333 ms initial RTT quinn and this server default to, the probe timeouts fall
+/// at about 1 s, 3 s and 7 s. A flight of three datagrams that loses its third gets the lost bytes
+/// back only at the second of them, 3 s after it began, and a flight of five or six, or a flight
+/// whose retransmission is lost once more, only at the third, 7 s after it began. So the window
+/// ends after the third probe timeout. `it_gate_shapes` drives the three-datagram case with a quinn
+/// client. A flight that is still incomplete after this is dropped without a reply. Our own value.
 ///
-/// The lifetime is not a bound on what a flood can hold: [`HOLD_FLIGHTS`]
-/// and [`HOLD_TOTAL_BYTES`] are, and a new flight evicts the oldest whatever
-/// its age.
+/// The lifetime is not a bound on what a flood can hold: [`HOLD_FLIGHTS`] and [`HOLD_TOTAL_BYTES`]
+/// are, and a new flight evicts the oldest whatever its age.
 pub const HOLD_LIFETIME: Duration = Duration::from_secs(8);
 
 /// How many first flights may be held at once.
 ///
-/// One flight per handshake in progress, and a handshake is in this table only
-/// for the milliseconds between its first and last Initial packet, so even a
-/// burst of reconnects after a network change holds a handful. When the table
-/// is full, a new flight evicts the oldest one, which is dropped without a
-/// reply. Evicting the oldest rather than refusing the newest is what keeps a
-/// flood of incomplete flights from shutting out a client: to push a client's
-/// flight out between its first and its last packet, a flood has to start this
-/// many new flights inside that gap, where refusing the newest would let it
-/// hold the table with this many packets every [`HOLD_LIFETIME`]. Our own value.
+/// One flight per handshake in progress, and a handshake is in this table only for the milliseconds
+/// between its first and last Initial packet, so even a burst of reconnects after a network change
+/// holds a handful. When the table is full, a new flight evicts the oldest one, which is dropped
+/// without a reply. Evicting the oldest rather than refusing the newest is what keeps a flood of
+/// incomplete flights from shutting out a client: to push a client's flight out between its first
+/// and its last packet, a flood has to start this many new flights inside that gap, where refusing
+/// the newest would let it hold the table with this many packets every [`HOLD_LIFETIME`]. Our own
+/// value.
 pub const HOLD_FLIGHTS: usize = 64;
 
-/// The most CRYPTO stream bytes the hold reassembles for one flight:
-/// libssl's limit for the Initial level, `hello::MAX_INITIAL_FLIGHT`, since
-/// no ClientHello libssl reads is longer. A flight whose CRYPTO bytes reach
-/// past it, or whose ClientHello says it is longer, is dropped.
+/// The most CRYPTO stream bytes the hold reassembles for one flight: libssl's limit for the Initial
+/// level, `hello::MAX_INITIAL_FLIGHT`, since no ClientHello libssl reads is longer. A flight whose
+/// CRYPTO bytes reach past it, or whose ClientHello says it is longer, is dropped.
 pub const HOLD_HELLO_BYTES: usize = hello::MAX_INITIAL_FLIGHT;
 
-/// The most bytes one held flight may count: its datagrams as received, plus
-/// the buffer its CRYPTO stream is reassembled in and that buffer's bitmap,
-/// each by its length.
+/// The most bytes one held flight may count: its datagrams as received, plus the buffer its CRYPTO
+/// stream is reassembled in and that buffer's bitmap, each by its length.
 ///
-/// The largest ClientHello the hold reassembles ([`HOLD_HELLO_BYTES`]) takes
-/// about fifteen Initial packets of 1200 bytes, which with its reassembly
-/// buffer is about 40 KiB; this leaves room above that for duplicates. A
-/// ClientHello of a client this server serves is under 2 KiB in two packets.
-/// A flight that would grow past it is dropped. Our own value. The heap behind
-/// a flight is more than its count; [`HOLD_TOTAL_BYTES`] says how much more.
+/// The largest ClientHello the hold reassembles ([`HOLD_HELLO_BYTES`]) takes about fifteen Initial
+/// packets of 1200 bytes, which with its reassembly buffer is about 40 KiB; this leaves room above
+/// that for duplicates. A ClientHello of a client this server serves is under 2 KiB in two packets.
+/// A flight that would grow past it is dropped. Our own value. The heap behind a flight is more
+/// than its count; [`HOLD_TOTAL_BYTES`] says how much more.
 pub const HOLD_FLIGHT_BYTES: usize = 64 * 1024;
 
-/// The most bytes the hold counts in all: every held flight as
-/// [`HOLD_FLIGHT_BYTES`] counts it, and the released datagrams waiting for the
-/// next receive call.
+/// The most bytes the hold counts in all: every held flight as [`HOLD_FLIGHT_BYTES`] counts it, and
+/// the released datagrams waiting for the next receive call.
 ///
-/// [`HOLD_FLIGHTS`] flights at [`HOLD_FLIGHT_BYTES`] each, 4 MiB. A datagram
-/// that would push the count past it evicts the oldest flights first, as a
-/// full table does.
+/// [`HOLD_FLIGHTS`] flights at [`HOLD_FLIGHT_BYTES`] each, 4 MiB. A datagram that would push the
+/// count past it evicts the oldest flights first, as a full table does.
 ///
-/// The count is of lengths, so the heap the hold takes at worst is larger:
-/// about 6 MiB, before the allocator's own rounding. std's vector grows by
-/// doubling, so a stream buffer's capacity is under twice its length, which
-/// is under 16 KiB more per flight for the bytes and 2 KiB for the bitmap.
-/// Each held datagram has a record of 96 bytes beside its bytes (its receive
-/// metadata and its vector), and a flight's list of records has room for at
-/// most 64, because a held datagram is at least 1200 bytes and a flight
-/// counts at most 64 KiB: 6 KiB. That is under 24 KiB per flight, 1.5 MiB for
-/// [`HOLD_FLIGHTS`] flights. The released queue holds at most 3495 datagrams
-/// of 1200 bytes inside the 4 MiB, and its records take at most 4096 times
-/// 96 bytes, 384 KiB.
+/// The count is of lengths, so the heap the hold takes at worst is larger: about 6 MiB, before the
+/// allocator's own rounding. std's vector grows by doubling, so a stream buffer's capacity is under
+/// twice its length, which is under 16 KiB more per flight for the bytes and 2 KiB for the bitmap.
+/// Each held datagram has a record of 96 bytes beside its bytes (its receive metadata and its
+/// vector), and a flight's list of records has room for at most 64, because a held datagram is at
+/// least 1200 bytes and a flight counts at most 64 KiB: 6 KiB. That is under 24 KiB per flight, 1.5
+/// MiB for [`HOLD_FLIGHTS`] flights. The released queue holds at most 3495 datagrams of 1200 bytes
+/// inside the 4 MiB, and its records take at most 4096 times 96 bytes, 384 KiB.
 pub const HOLD_TOTAL_BYTES: usize = HOLD_FLIGHTS * HOLD_FLIGHT_BYTES;
 
 /// One received datagram the hold keeps, as quinn would have received it.
 pub(super) struct HeldDatagram {
-    /// The receive metadata of the batch entry it came in: the source address,
-    /// the ECN bits and the local address. Its `len` and `stride` are set to
-    /// this one datagram when it is handed over.
+    /// The receive metadata of the batch entry it came in: the source address, the ECN bits and the
+    /// local address. Its `len` and `stride` are set to this one datagram when it is handed over.
     pub(super) meta: RecvMeta,
     /// The datagram's bytes, as they arrived.
     pub(super) bytes: Vec<u8>,
@@ -112,35 +95,33 @@ pub(super) struct HeldDatagram {
 
 /// Why a held first flight was dropped.
 ///
-/// Hidden and public for the same reason the gate's `Refusal` is: the fuzz
-/// target and the tests behind `Screening` say which drop they expected.
+/// Hidden and public for the same reason the gate's `Refusal` is: the fuzz target and the tests
+/// behind `Screening` say which drop they expected.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dropped {
     /// The first handshake message is not a ClientHello.
     NotClientHello,
-    /// A whole ClientHello with no extension block, or one whose block libssl
-    /// would refuse: it does not end where the ClientHello ends, or an
-    /// extension in it does not fit. Only the framing is checked; the other
-    /// things libssl refuses in a ClientHello are left to libssl.
+    /// A whole ClientHello with no extension block, or one whose block libssl would refuse: it does
+    /// not end where the ClientHello ends, or an extension in it does not fit. Only the framing is
+    /// checked; the other things libssl refuses in a ClientHello are left to libssl.
     UnreadableExtensions,
     /// CRYPTO bytes, or a ClientHello length, past [`HOLD_HELLO_BYTES`].
     TooLong,
     /// Two packets of the flight carried different bytes at one offset.
     Conflict,
-    /// A packet of the flight carried frames that do not parse, or a frame no
-    /// Initial packet may carry.
+    /// A packet of the flight carried frames that do not parse, or a frame no Initial packet may
+    /// carry.
     Frames,
-    /// A packet of the flight that quinn would not read as the hold reads it:
-    /// behind a datagram's first packet, an Initial with another Destination
-    /// Connection ID, which quinn reads under the flight's keys, or one with
-    /// the same connection ID that does not open here, which quinn may open;
-    /// in any packet, Reserved Bits set, a Source Connection ID or a token
-    /// other than the flight's first packet's, or a packet number quinn would
-    /// not accept after the ones before it (`hold::read_alike`).
+    /// A packet of the flight that quinn would not read as the hold reads it: behind a datagram's
+    /// first packet, an Initial with another Destination Connection ID, which quinn reads under the
+    /// flight's keys, or one with the same connection ID that does not open here, which quinn may
+    /// open; in any packet, Reserved Bits set, a Source Connection ID or a token other than the
+    /// flight's first packet's, or a packet number quinn would not accept after the ones before it
+    /// (`hold::read_alike`).
     Unmatched,
-    /// An ECH extension that names neither key's config_id, that the key it
-    /// names does not open, or that is not a well-formed outer extension.
+    /// An ECH extension that names neither key's config_id, that the key it names does not open, or
+    /// that is not a well-formed outer extension.
     EchNotOpened,
     /// An ECH extension a key opened, already admitted from another address.
     Replayed,
@@ -152,8 +133,7 @@ pub enum Dropped {
     OtherName(Vec<u8>),
     /// The ClientHello did not complete within [`HOLD_LIFETIME`].
     Expired,
-    /// The table was full, or the hold out of bytes, and this was the oldest
-    /// flight.
+    /// The table was full, or the hold out of bytes, and this was the oldest flight.
     Evicted,
     /// The flight would have grown past [`HOLD_FLIGHT_BYTES`].
     TooBig,
@@ -168,9 +148,8 @@ struct Flight {
     /// The sum of the datagrams' lengths.
     datagram_bytes: usize,
     stream: Stream,
-    /// The Source Connection ID and the token of the flight's first packet,
-    /// as ranges into its first datagram. Every later packet has to repeat
-    /// both ([`read_alike`]).
+    /// The Source Connection ID and the token of the flight's first packet, as ranges into its
+    /// first datagram. Every later packet has to repeat both ([`read_alike`]).
     scid: Range<usize>,
     token: Range<usize>,
     /// The packet numbers read so far, as quinn would hold them.
@@ -196,19 +175,17 @@ impl Flight {
     }
 }
 
-/// The packet numbers of a held flight, kept as quinn-proto 0.11.19 keeps
-/// those of the Initial space of the connection the flight becomes, so that
-/// the hold refuses a number quinn would not read.
+/// The packet numbers of a held flight, kept as quinn-proto 0.11.19 keeps those of the Initial
+/// space of the connection the flight becomes, so that the hold refuses a number quinn would not
+/// read.
 ///
-/// quinn opens the flight's first packet under its number expanded from 0,
-/// which is the number as it arrived (`Endpoint::accept`, `expand(0)`), and
-/// does not record it in the space's duplicate window:
-/// `Connection::handle_first_packet` passes it to `process_decrypted_packet`
-/// without `handle_packet`. It opens every later packet under the number
-/// expanded from one past the largest it has read
-/// (`packet_crypto::decrypt_packet_body`, `expand(rx_packet + 1)`), and
-/// `Connection::handle_packet` discards one that the window says may be a
-/// duplicate (`Dedup::insert`, "discarding possible duplicate packet").
+/// quinn opens the flight's first packet under its number expanded from 0, which is the number as
+/// it arrived (`Endpoint::accept`, `expand(0)`), and does not record it in the space's duplicate
+/// window: `Connection::handle_first_packet` passes it to `process_decrypted_packet` without
+/// `handle_packet`. It opens every later packet under the number expanded from one past the largest
+/// it has read (`packet_crypto::decrypt_packet_body`, `expand(rx_packet + 1)`), and
+/// `Connection::handle_packet` discards one that the window says may be a duplicate
+/// (`Dedup::insert`, "discarding possible duplicate packet").
 #[derive(Clone, Default)]
 struct Numbers {
     /// The first packet's number, once there is one.
@@ -217,34 +194,31 @@ struct Numbers {
     largest: u64,
     /// quinn's `Dedup::next`: one past the largest number recorded.
     next: u64,
-    /// quinn's `Dedup::window`: which of the 128 numbers below the largest
-    /// recorded were recorded.
+    /// quinn's `Dedup::window`: which of the 128 numbers below the largest recorded were recorded.
     window: u128,
 }
 
-/// How many numbers quinn-proto's `Dedup` tells apart: the largest recorded
-/// and the 128 below it. Anything lower counts as a duplicate.
+/// How many numbers quinn-proto's `Dedup` tells apart: the largest recorded and the 128 below it.
+/// Anything lower counts as a duplicate.
 const DEDUP_WINDOW: u64 = 1 + 128;
 
 impl Numbers {
-    /// Whether quinn would read a packet whose Packet Number field holds
-    /// `truncated` in `length` bytes after the packets read so far, and
-    /// records it if so.
+    /// Whether quinn would read a packet whose Packet Number field holds `truncated` in `length`
+    /// bytes after the packets read so far, and records it if so.
     ///
-    /// The gate opened the packet under `truncated` as the whole number, so a
-    /// packet quinn expands to another number does not open for quinn, and is
-    /// refused. A repeat of the first packet's number quinn would read again,
-    /// because it never recorded that one; the hold refuses it by a rule of
-    /// its own. RFC 9000 §12.3: "A QUIC endpoint MUST NOT reuse a packet
-    /// number within the same packet number space in one connection."
+    /// The gate opened the packet under `truncated` as the whole number, so a packet quinn expands
+    /// to another number does not open for quinn, and is refused. A repeat of the first packet's
+    /// number quinn would read again, because it never recorded that one; the hold refuses it by a
+    /// rule of its own. RFC 9000 §12.3: "A QUIC endpoint MUST NOT reuse a packet number within the
+    /// same packet number space in one connection."
     fn read(&mut self, truncated: u64, length: usize) -> bool {
         let Some(first) = self.first else {
             self.first = Some(truncated);
             self.largest = truncated;
             return true;
         };
-        // A Packet Number field is at most four bytes, so `largest` is below
-        // 2^32 and the sum cannot overflow.
+        // A Packet Number field is at most four bytes, so `largest` is below 2^32 and the sum
+        // cannot overflow.
         if expand(truncated, length, self.largest + 1) != truncated
             || truncated == first
             || self.duplicate(truncated)
@@ -255,9 +229,9 @@ impl Numbers {
         true
     }
 
-    /// quinn-proto's `Dedup::insert` (`connection/spaces.rs`): records
-    /// `number`, and says whether it may be a duplicate, which is the largest
-    /// number recorded, a recorded one below it, or one below the window.
+    /// quinn-proto's `Dedup::insert` (`connection/spaces.rs`): records `number`, and says whether
+    /// it may be a duplicate, which is the largest number recorded, a recorded one below it, or one
+    /// below the window.
     fn duplicate(&mut self, number: u64) -> bool {
         if let Some(diff) = number.checked_sub(self.next) {
             let shift = u32::try_from(diff).unwrap_or(u32::MAX);
@@ -281,11 +255,11 @@ impl Numbers {
     }
 }
 
-/// quinn-proto's `PacketNumber::expand` (`packet.rs`): the packet number
-/// closest to `expected` whose last `length` bytes are `truncated`.
+/// quinn-proto's `PacketNumber::expand` (`packet.rs`): the packet number closest to `expected`
+/// whose last `length` bytes are `truncated`.
 ///
-/// `length` is one to four, so the window is at most 2^32 and none of the
-/// arithmetic overflows for an `expected` below 2^32 + 1.
+/// `length` is one to four, so the window is at most 2^32 and none of the arithmetic overflows for
+/// an `expected` below 2^32 + 1.
 fn expand(truncated: u64, length: usize, expected: u64) -> u64 {
     let win = 1u64 << (8 * length);
     let hwin = win / 2;
@@ -303,47 +277,39 @@ fn expand(truncated: u64, length: usize, expected: u64) -> u64 {
     }
 }
 
-/// Whether quinn-proto 0.11.19 would read every Initial packet of `arrival`
-/// into the connection `flight` becomes, as the hold reads it, and if so the
-/// flight's packet numbers with the datagram's added.
+/// Whether quinn-proto 0.11.19 would read every Initial packet of `arrival` into the connection
+/// `flight` becomes, as the hold reads it, and if so the flight's packet numbers with the
+/// datagram's added.
 ///
-/// `Ok(None)` is a datagram `flight` already holds byte for byte, as a
-/// network may duplicate one. It is read again with the same result, as any
-/// datagram is, and its packet numbers are not counted a second time. quinn
-/// discards its packets as duplicates, except a copy of the flight's first
-/// packet, whose number it never recorded and which it reads again; either
-/// way it reads the bytes it read from the first copy.
+/// `Ok(None)` is a datagram `flight` already holds byte for byte, as a network may duplicate one.
+/// It is read again with the same result, as any datagram is, and its packet numbers are not
+/// counted a second time. quinn discards its packets as duplicates, except a copy of the flight's
+/// first packet, whose number it never recorded and which it reads again; either way it reads the
+/// bytes it read from the first copy.
 ///
-/// Otherwise every packet, the datagram's first one included, is held to
-/// what quinn checks before it reads a packet's frames into the connection,
-/// and the first one that fails makes the datagram [`Dropped::Unmatched`]:
+/// Otherwise every packet, the datagram's first one included, is held to what quinn checks before
+/// it reads a packet's frames into the connection, and the first one that fails makes the
+/// datagram [`Dropped::Unmatched`]:
 ///
-/// * Reserved Bits set. On the flight's first packet
-///   `Endpoint::handle_first_packet` drops the datagram ("dropping connection
-///   attempt with invalid reserved bits"), and the next datagram would start
-///   the connection instead. On a later one
-///   `packet_crypto::decrypt_packet_body` returns a PROTOCOL_VIOLATION and
-///   the connection closes. RFC 9000 §17.2: "An endpoint MUST treat receipt
-///   of a packet that has a non-zero value for these bits after removing both
-///   packet and header protection as a connection error of type
-///   PROTOCOL_VIOLATION."
-/// * A Source Connection ID other than the first packet's. A server's
-///   connection takes the first packet's as `rem_handshake_cid`, and
-///   `Connection::process_decrypted_packet` discards an Initial with another
-///   ("discarding packet with mismatched remote CID").
-/// * A token other than the first packet's. `Connection::handle_first_packet`
-///   keeps the first packet's as `expected_token`, and
-///   `Connection::handle_packet` discards an Initial with another
-///   ("discarding Initial with invalid retry token"). RFC 9000 §8.1.3: "The
-///   client MUST include the token in all Initial packets it sends, unless a
-///   Retry replaces the token with a newer one."
+/// * Reserved Bits set. On the flight's first packet `Endpoint::handle_first_packet` drops the
+///   datagram ("dropping connection attempt with invalid reserved bits"), and the next datagram
+///   would start the connection instead. On a later one `packet_crypto::decrypt_packet_body`
+///   returns a PROTOCOL_VIOLATION and the connection closes. RFC 9000 §17.2: "An endpoint MUST
+///   treat receipt of a packet that has a non-zero value for these bits after removing both packet
+///   and header protection as a connection error of type PROTOCOL_VIOLATION."
+/// * A Source Connection ID other than the first packet's. A server's connection takes the first
+///   packet's as `rem_handshake_cid`, and `Connection::process_decrypted_packet` discards an
+///   Initial with another ("discarding packet with mismatched remote CID").
+/// * A token other than the first packet's. `Connection::handle_first_packet` keeps the first
+///   packet's as `expected_token`, and `Connection::handle_packet` discards an Initial with another
+///   ("discarding Initial with invalid retry token"). RFC 9000 §8.1.3: "The client MUST include the
+///   token in all Initial packets it sends, unless a Retry replaces the token with a newer one."
 /// * A packet number [`Numbers::read`] refuses.
 ///
-/// The first packet's own token is not judged. `Endpoint::handle_first_packet`
-/// gives it to `IncomingToken::from_header`, which answers a Retry token this
-/// server sealed for another address, or one past its lifetime, with a
-/// CONNECTION_CLOSE of INVALID_TOKEN and no connection, and goes on as if
-/// there were no token for any token it cannot decode. libssl sees the
+/// The first packet's own token is not judged. `Endpoint::handle_first_packet` gives it to
+/// `IncomingToken::from_header`, which answers a Retry token this server sealed for another
+/// address, or one past its lifetime, with a CONNECTION_CLOSE of INVALID_TOKEN and no connection,
+/// and goes on as if there were no token for any token it cannot decode. libssl sees the
 /// ClientHello in the second case only, and then as the hold read it.
 fn read_alike(flight: Option<&Flight>, arrival: &Arrival<'_>) -> Result<Option<Numbers>, Dropped> {
     let datagram = arrival.datagram;
@@ -386,8 +352,7 @@ fn read_alike(flight: Option<&Flight>, arrival: &Arrival<'_>) -> Result<Option<N
 pub(super) struct Hold {
     /// Oldest first, which is the order both expiry and eviction take them in.
     flights: VecDeque<Flight>,
-    /// Datagrams of admitted flights, in arrival order, for the next receive
-    /// call to hand quinn.
+    /// Datagrams of admitted flights, in arrival order, for the next receive call to hand quinn.
     pub(super) released: VecDeque<HeldDatagram>,
     /// Every byte in `flights` and `released`, as [`HOLD_TOTAL_BYTES`] counts.
     bytes: usize,
@@ -401,8 +366,8 @@ pub(super) struct Arrival<'a> {
     pub(super) meta: RecvMeta,
     /// The whole datagram, as received.
     pub(super) datagram: &'a [u8],
-    /// The Destination Connection ID of its first packet, which with the
-    /// source address keys its flight.
+    /// The Destination Connection ID of its first packet, which with the source address keys its
+    /// flight.
     pub(super) dcid: ConnectionId,
     /// Every Initial packet the hold reads in it, its first packet first.
     pub(super) packets: &'a [Packet],
@@ -426,13 +391,13 @@ impl Hold {
         self.bytes
     }
 
-    /// Every byte the hold counts, summed from what it holds rather than
-    /// read from the running count: each flight's datagrams and its stream's
-    /// buffer and bitmap, and every released datagram.
+    /// Every byte the hold counts, summed from what it holds rather than read from the running
+    /// count: each flight's datagrams and its stream's buffer and bitmap, and every released
+    /// datagram.
     ///
-    /// The fuzz target and the tests compare it with [`Hold::bytes`] after
-    /// every datagram, because a bound checked against the count alone cannot
-    /// see a count that has drifted below what is held.
+    /// The fuzz target and the tests compare it with [`Hold::bytes`] after every datagram, because
+    /// a bound checked against the count alone cannot see a count that has drifted below what is
+    /// held.
     pub(super) fn recount(&self) -> usize {
         let flights: usize = self
             .flights
@@ -446,8 +411,8 @@ impl Hold {
         flights + released
     }
 
-    /// Drops every held flight, reporting none: for a reload that removed the
-    /// key, after which nothing would ever judge them.
+    /// Drops every held flight, reporting none: for a reload that removed the key, after which
+    /// nothing would ever judge them.
     pub(super) fn clear(&mut self) {
         let released: usize = self.released.iter().map(|d| d.bytes.len()).sum();
         self.flights.clear();
@@ -487,14 +452,12 @@ impl Hold {
             .position(|flight| flight.dcid == *dcid && flight.from == from)
     }
 
-    /// What the flight at `found`, or a new one when it is `None`, would count
-    /// with a datagram of `datagram` bytes in it and its stream grown to
-    /// `end`.
+    /// What the flight at `found`, or a new one when it is `None`, would count with a datagram of
+    /// `datagram` bytes in it and its stream grown to `end`.
     ///
-    /// The sum cannot overflow: a held flight counts at most
-    /// [`HOLD_FLIGHT_BYTES`], a datagram is a slice and so at most `isize::MAX`
-    /// bytes, and a stream with its bitmap is at most [`HOLD_HELLO_BYTES`] and
-    /// an eighth more.
+    /// The sum cannot overflow: a held flight counts at most [`HOLD_FLIGHT_BYTES`], a datagram is a
+    /// slice and so at most `isize::MAX` bytes, and a stream with its bitmap is at most
+    /// [`HOLD_HELLO_BYTES`] and an eighth more.
     fn bytes_after(&self, found: Option<usize>, datagram: usize, end: usize) -> usize {
         match found.and_then(|index| self.flights.get(index)) {
             Some(flight) => flight.datagram_bytes + datagram + flight.stream.footprint_at(end),
@@ -502,8 +465,8 @@ impl Hold {
         }
     }
 
-    /// Starts an empty flight for `arrival`, evicting the oldest one when the
-    /// table is full, and says where it is: last, since it is the newest.
+    /// Starts an empty flight for `arrival`, evicting the oldest one when the table is full, and
+    /// says where it is: last, since it is the newest.
     fn open(
         &mut self,
         arrival: &Arrival<'_>,
@@ -532,13 +495,12 @@ impl Hold {
         self.flights.len() - 1
     }
 
-    /// Evicts the oldest flights ahead of the one at `index` until the hold
-    /// has room for `growth` more bytes, as a full table does, and says where
-    /// that flight is now: `Ok` with room, `Err` when evicting every flight
-    /// ahead of it still leaves none.
+    /// Evicts the oldest flights ahead of the one at `index` until the hold has room for `growth`
+    /// more bytes, as a full table does, and says where that flight is now: `Ok` with room, `Err`
+    /// when evicting every flight ahead of it still leaves none.
     ///
-    /// `index` falls by one for each flight removed ahead of it, and the loop
-    /// stops at 0, so it cannot underflow.
+    /// `index` falls by one for each flight removed ahead of it, and the loop stops at 0, so it
+    /// cannot underflow.
     fn make_room(
         &mut self,
         mut index: usize,
@@ -558,19 +520,17 @@ impl Hold {
         }
     }
 
-    /// Writes `fragments` into the stream of the flight at `index` and, if
-    /// every one joins, keeps `arrival`'s datagram in it.
+    /// Writes `fragments` into the stream of the flight at `index` and, if every one joins, keeps
+    /// `arrival`'s datagram in it.
     ///
-    /// The only place a held flight's contents change. The count is raised by
-    /// what the flight counts after the writes less what it counted before
-    /// them, on the path that keeps the datagram and on the one that refuses
-    /// it, so it is always the sum of what is held. A fragment can be refused
-    /// after the fragments ahead of it in the same datagram have grown the
-    /// stream, and the caller then removes the flight with that growth in it,
-    /// which [`Hold::remove`] takes off the count again. The growth
-    /// [`Hold::make_room`] made room for is the most this can add: exactly it
-    /// when every fragment joins, less when one is refused. The subtraction
-    /// cannot underflow, because a stream and a flight's datagrams only grow.
+    /// The only place a held flight's contents change. The count is raised by what the flight
+    /// counts after the writes less what it counted before them, on the path that keeps the
+    /// datagram and on the one that refuses it, so it is always the sum of what is held. A fragment
+    /// can be refused after the fragments ahead of it in the same datagram have grown the stream,
+    /// and the caller then removes the flight with that growth in it, which [`Hold::remove`] takes
+    /// off the count again. The growth [`Hold::make_room`] made room for is the most this can add:
+    /// exactly it when every fragment joins, less when one is refused. The subtraction cannot
+    /// underflow, because a stream and a flight's datagrams only grow.
     fn write(
         &mut self,
         index: usize,
@@ -597,13 +557,12 @@ impl Hold {
     }
 }
 
-/// Where the CRYPTO stream of a flight ends once `fragments` have joined it,
-/// or `None` when one of them reaches past [`HOLD_HELLO_BYTES`].
+/// Where the CRYPTO stream of a flight ends once `fragments` have joined it, or `None` when one of
+/// them reaches past [`HOLD_HELLO_BYTES`].
 ///
-/// The limit test is [`Stream::insert`]'s own, applied to every fragment,
-/// empty ones included, so a datagram `insert` would refuse as too long is
-/// found here, before the hold makes room for it. An empty fragment does not
-/// move the end, because it does not grow the buffer.
+/// The limit test is [`Stream::insert`]'s own, applied to every fragment, empty ones included, so a
+/// datagram `insert` would refuse as too long is found here, before the hold makes room for it. An
+/// empty fragment does not move the end, because it does not grow the buffer.
 fn crypto_end(fragments: &[(u64, &[u8])]) -> Option<usize> {
     let mut end = 0usize;
     for (offset, bytes) in fragments {
@@ -618,9 +577,8 @@ fn crypto_end(fragments: &[(u64, &[u8])]) -> Option<usize> {
     Some(end)
 }
 
-/// The policy in force, the hold and the replay record, behind one lock in
-/// the gate, so that whatever reads the policy holds the lock that guards the
-/// hold.
+/// The policy in force, the hold and the replay record, behind one lock in the gate, so that
+/// whatever reads the policy holds the lock that guards the hold.
 pub(super) struct Memory {
     pub(super) policy: Arc<Policy>,
     pub(super) hold: Hold,
@@ -636,25 +594,21 @@ impl Memory {
         }
     }
 
-    /// Holds one opened first Initial and, if it completes its flight, judges
-    /// the flight under [`Memory::policy`].
+    /// Holds one opened first Initial and, if it completes its flight, judges the flight under
+    /// [`Memory::policy`].
     ///
-    /// `fragments` are the CRYPTO frames of every Initial packet the hold
-    /// reads in the datagram, the first one and those coalesced behind it, or
-    /// the reason to drop the datagram without reading them: [`Dropped::Frames`]
-    /// when the frames of one of them do not parse or include a type no
-    /// Initial packet may carry, [`Dropped::Unmatched`] for an Initial behind
-    /// the first that names another connection ID or does not open. Every
-    /// flight dropped on the way, this one or another, is reported once
-    /// through `report`.
+    /// `fragments` are the CRYPTO frames of every Initial packet the hold reads in the datagram,
+    /// the first one and those coalesced behind it, or the reason to drop the datagram without
+    /// reading them: [`Dropped::Frames`] when the frames of one of them do not parse or include a
+    /// type no Initial packet may carry, [`Dropped::Unmatched`] for an Initial behind the first
+    /// that names another connection ID or does not open. Every flight dropped on the way, this one
+    /// or another, is reported once through `report`.
     ///
-    /// The phases run in this order: expiry; the checks that need only the
-    /// datagram and the flight it joins (`fragments` refused, a packet quinn
-    /// would not read as the hold does, CRYPTO bytes past
-    /// [`HOLD_HELLO_BYTES`], a flight past [`HOLD_FLIGHT_BYTES`]);
-    /// a new flight, and room in the hold, both of which may evict the oldest
-    /// flights; the write; the judgement. So a datagram dropped by one of
-    /// those checks evicts no other flight.
+    /// The phases run in this order: expiry; the checks that need only the datagram and the flight
+    /// it joins (`fragments` refused, a packet quinn would not read as the hold does, CRYPTO bytes
+    /// past [`HOLD_HELLO_BYTES`], a flight past [`HOLD_FLIGHT_BYTES`]); a new flight, and room in
+    /// the hold, both of which may evict the oldest flights; the write; the judgement. So a
+    /// datagram dropped by one of those checks evicts no other flight.
     pub(super) fn take(
         &mut self,
         arrival: &Arrival<'_>,
@@ -688,9 +642,8 @@ impl Memory {
             Some(index) => index,
             None => self.hold.open(arrival, report),
         };
-        // `bytes_after` is at least what the flight counts now, because
-        // `footprint_at` is at least `footprint` and the datagram is added,
-        // so the subtraction cannot underflow.
+        // `bytes_after` is at least what the flight counts now, because `footprint_at` is at least
+        // `footprint` and the datagram is added, so the subtraction cannot underflow.
         let growth = after - self.hold.flights[index].bytes();
         let index = match self.hold.make_room(index, growth, report) {
             Ok(index) => index,
@@ -728,8 +681,8 @@ impl Memory {
         Screened::Dropped
     }
 
-    /// Drops the datagram from `from`, and with it the flight at `found` if
-    /// one is held, and reports why once, whether or not a flight was held.
+    /// Drops the datagram from `from`, and with it the flight at `found` if one is held, and
+    /// reports why once, whether or not a flight was held.
     fn drop_found(
         &mut self,
         found: Option<usize>,
@@ -744,8 +697,8 @@ impl Memory {
         Screened::Dropped
     }
 
-    /// Moves every datagram of the admitted flight at `index` to `released`,
-    /// in the order they arrived, keeping the byte count.
+    /// Moves every datagram of the admitted flight at `index` to `released`, in the order they
+    /// arrived, keeping the byte count.
     fn release(&mut self, index: usize) -> Screened {
         let Some(flight) = self.hold.remove(index) else {
             return Screened::Dropped;
@@ -766,8 +719,8 @@ mod tests {
         SocketAddr::from(([192, 0, 2, 1], port))
     }
 
-    /// Hands `memory` one datagram from `from`, addressed to `dcid`, and says
-    /// whether the hold kept it and which flights it dropped on the way.
+    /// Hands `memory` one datagram from `from`, addressed to `dcid`, and says whether the hold kept
+    /// it and which flights it dropped on the way.
     fn take_one(
         memory: &mut Memory,
         from: SocketAddr,
@@ -798,12 +751,12 @@ mod tests {
         (screened != Screened::Dropped, drops)
     }
 
-    /// `expand` decodes RFC 9000's own example, and the packet numbers of a
-    /// flight are refused where quinn-proto's duplicate window refuses them.
+    /// `expand` decodes RFC 9000's own example, and the packet numbers of a flight are refused
+    /// where quinn-proto's duplicate window refuses them.
     ///
-    /// RFC 9000 Appendix A.3: "For example, if the highest successfully
-    /// authenticated packet had a packet number of 0xa82f30ea, then a packet
-    /// containing a 16-bit value of 0x9b32 will be decoded as 0xa82f9b32."
+    /// RFC 9000 Appendix A.3: "For example, if the highest successfully authenticated packet had a
+    /// packet number of 0xa82f30ea, then a packet containing a 16-bit value of 0x9b32 will be
+    /// decoded as 0xa82f9b32."
     #[test]
     fn packet_numbers_are_read_as_quinn_reads_them() {
         assert_eq!(expand(0x9b32, 2, 0xa82f_30ea + 1), 0xa82f_9b32);
@@ -826,9 +779,8 @@ mod tests {
         assert!(numbers.read(100, 2), "within 128 of the largest");
     }
 
-    /// A datagram that starts a new flight and is dropped for what it carries
-    /// evicts no other flight, even with the table full: the drop is found
-    /// before the table makes room.
+    /// A datagram that starts a new flight and is dropped for what it carries evicts no other
+    /// flight, even with the table full: the drop is found before the table makes room.
     #[test]
     fn a_new_flight_the_hold_drops_evicts_nothing() {
         let mut memory = Memory::new(Arc::new(Policy::new(

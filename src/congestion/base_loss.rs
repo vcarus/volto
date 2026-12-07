@@ -1,145 +1,121 @@
-//! The path's base loss: the share of packets it drops whatever the sender
-//! sends, and the factor by which the window covers it. The reasoning and the
-//! measurements behind every rule here are in D117. The rules are ours.
+//! The path's base loss: the share of packets it drops whatever the sender sends, and the factor by
+//! which the window covers it. The reasoning and the measurements behind every rule here are in
+//! D117. The rules are ours.
 //!
-//! quinn takes an acknowledged packet out of in-flight data one round trip
-//! after it was sent, and a lost one only when it declares it lost, 1.25
-//! round trips after it was sent ([`super::LOSS_TIME_THRESHOLD`], D116). With
-//! a base loss p, a window of 1.25 times the bandwidth-delay product therefore
-//! delivers 1.25 (1 - p) / (1 + 0.25 p) times the estimate. Above about one
-//! sixth lost that is under one, each sample is lower than the estimate, and
-//! the window falls to its floor however much the path carries. So outside the
-//! startup and a probe the window is multiplied by (1 + t p) / (1 - p), where
-//! t is the time threshold minus one and p is the base loss, at most
-//! [`BOUND_PPM`].
+//! quinn takes an acknowledged packet out of in-flight data one round trip after it was sent, and a
+//! lost one only when it declares it lost, 1.25 round trips after it was sent
+//! ([`super::LOSS_TIME_THRESHOLD`], D116). With a base loss p, a window of 1.25 times the
+//! bandwidth-delay product therefore delivers 1.25 (1 - p) / (1 + 0.25 p) times the estimate. Above
+//! about one sixth lost that is under one, each sample is lower than the estimate, and the window
+//! falls to its floor however much the path carries. So outside the startup and a probe the window
+//! is multiplied by (1 + t p) / (1 - p), where t is the time threshold minus one and p is the base
+//! loss, at most [`BOUND_PPM`].
 //!
 //! # Where the base loss is read
 //!
-//! Loss the sender causes by sending above a rate limit or a queue is not base
-//! loss, and the window does not cover it. A window that grew with that loss
-//! would grow without end at a limiter, because what it adds is lost and
-//! covered again. So the base loss is read only where the sender's rate cannot
-//! cause it: during a probe, whose window is half the estimated
-//! bandwidth-delay product. The startup is no such place. It sends above the
-//! path by design. Behind a buffer of under ten packets the probe's own
-//! sending causes loss too, because quinn's pacer sends at least ten packets
-//! at once and those bursts overflow such a buffer at any rate. This is a
-//! known limit.
+//! Loss the sender causes by sending above a rate limit or a queue is not base loss, and the window
+//! does not cover it. A window that grew with that loss would grow without end at a limiter,
+//! because what it adds is lost and covered again. So the base loss is read only where the sender's
+//! rate cannot cause it: during a probe, whose window is half the estimated bandwidth-delay
+//! product. The startup is no such place. It sends above the path by design. Behind a buffer of
+//! under ten packets the probe's own sending causes loss too, because quinn's pacer sends at least
+//! ten packets at once and those bursts overflow such a buffer at any rate. This is a known limit.
 //!
-//! A reading counts the bytes acknowledged and the bytes lost of the packets
-//! sent from the moment in-flight data has fallen to the probe window until
-//! the probe ends. quinn reports a loss detection pass as one congestion event
-//! with the send time of the newest packet it found lost, so a pass counts
-//! whole when that packet was sent in the span. The reading closes
-//! [`CLOSE_RTTS`] smoothed RTTs after the probe ended, and the next probe waits
-//! for it to close. [`Closed`] lists what a closed reading can come to.
+//! A reading counts the bytes acknowledged and the bytes lost of the packets sent from the moment
+//! in-flight data has fallen to the probe window until the probe ends. quinn reports a loss
+//! detection pass as one congestion event with the send time of the newest packet it found lost, so
+//! a pass counts whole when that packet was sent in the span. The reading closes [`CLOSE_RTTS`]
+//! smoothed RTTs after the probe ended, and the next probe waits for it to close. [`Closed`] lists
+//! what a closed reading can come to.
 //!
-//! A probe that counted fewer than [`READING_PACKETS`] is not dropped: its
-//! bytes are carried into the next probe's, and the reading completes at the
-//! probe where the sum reaches them. A probe at half the window counts about
-//! the estimate times 200 ms or one smoothed RTT, whichever is longer, over
-//! 2 (1 + p / 4), so a sender at the 240 kB floor on an RTT of 200 ms or more
-//! counts under 100 packets in one probe. A probe or a completed reading that
-//! lost [`OUTAGE_PPM`] or more fell mostly into an outage and is dropped. A
-//! partial outage in the only reading can still raise the base loss until the
-//! next probe, and a probe can read the loss of an episode; that tail is
-//! accepted. A probe during a change of path can read too much loss, because
-//! quinn does not call `Controller::on_ack` while it validates a new path
-//! (quinn-proto `src/connection/mod.rs`, `Connection::on_packet_acked`) and
-//! still reports the losses. This is a known limit.
+//! A probe that counted fewer than [`READING_PACKETS`] is not dropped: its bytes are carried into
+//! the next probe's, and the reading completes at the probe where the sum reaches them. A probe at
+//! half the window counts about the estimate times 200 ms or one smoothed RTT, whichever is longer,
+//! over 2 (1 + p / 4), so a sender at the 240 kB floor on an RTT of 200 ms or more counts under 100
+//! packets in one probe. A probe or a completed reading that lost [`OUTAGE_PPM`] or more fell
+//! mostly into an outage and is dropped. A partial outage in the only reading can still raise the
+//! base loss until the next probe, and a probe can read the loss of an episode; that tail is
+//! accepted. A probe during a change of path can read too much loss, because quinn does not call
+//! `Controller::on_ack` while it validates a new path (quinn-proto `src/connection/mod.rs`,
+//! `Connection::on_packet_acked`) and still reports the losses. This is a known limit.
 //!
-//! The base loss is the lowest of the last [`READINGS`] readings. Loss that
-//! comes in episodes is missing from some probes, and loss that is steady
-//! shows in all of them. So a rise in the path's loss takes effect once every
-//! kept reading has risen, which is up to four probes. A single reading acts:
-//! waiting for a second one cost more than it saved. [`EMPTY_PROBES`] probes in
-//! a row that complete no kept reading clear the kept readings and the carry.
+//! The base loss is the lowest of the last [`READINGS`] readings. Loss that comes in episodes is
+//! missing from some probes, and loss that is steady shows in all of them. So a rise in the path's
+//! loss takes effect once every kept reading has risen, which is up to four probes. A single
+//! reading acts: waiting for a second one cost more than it saved. [`EMPTY_PROBES`] probes in a row
+//! that complete no kept reading clear the kept readings and the carry.
 //!
 //! # A reading tests its own premise
 //!
-//! A probe is under the path's rate only if half the estimate is, and right
-//! after a startup behind a policer with a large burst allowance it is not:
-//! the allowance lets the startup measure several times the token rate. On a
-//! path that delivers 1 - p of what is sent up to a limit, sending less makes
-//! less arrive only under the limit. So the reading compares the arrival rate
-//! of the packets sent while the probe held its window with the arrival rate
-//! of the packets sent in the round trip before the probe was entered, counted
-//! the same way by send time over the minimum RTT before entry, and is kept
-//! only when the ratio is at most [`VERIFY_PPM`]. The minimum RTT is the
-//! highest of three low arrivals within a second, so a single round trip can
-//! be shorter than it by up to the spread of those arrivals, and a packet of
-//! that round trip that was acknowledged before entry is missed. That lowers
-//! the arrival rate before entry by the share missed and raises the ratio.
+//! A probe is under the path's rate only if half the estimate is, and right after a startup behind
+//! a policer with a large burst allowance it is not: the allowance lets the startup measure several
+//! times the token rate. On a path that delivers 1 - p of what is sent up to a limit, sending less
+//! makes less arrive only under the limit. So the reading compares the arrival rate of the packets
+//! sent while the probe held its window with the arrival rate of the packets sent in the round trip
+//! before the probe was entered, counted the same way by send time over the minimum RTT before
+//! entry, and is kept only when the ratio is at most [`VERIFY_PPM`]. The minimum RTT is the highest
+//! of three low arrivals within a second, so a single round trip can be shorter than it by up to
+//! the spread of those arrivals, and a packet of that round trip that was acknowledged before entry
+//! is missed. That lowers the arrival rate before entry by the share missed and raises the ratio.
 //!
-//! A reading that fails is judged by what was sent in the two spans,
-//! acknowledged and lost, counted the same way. When the probe did not lower
-//! the sending to [`VERIFY_PPM`] of the round trip before it either, as when a
-//! client holds the sender, it says nothing about the path
-//! ([`Closed::Unverified`]). When it did lower the sending and the arrivals
-//! stayed, the sender was above the path's rate even at the probe's, and a
-//! base loss in force is what put it there or keeps it there
-//! ([`Closed::Cleared`]). That inference is wrong in two cases, where a base
-//! loss that was right is cleared until the next kept reading: a lossy path
-//! behind a policer whose burst allowance is half a second to two seconds of
-//! its rate, where the confirming probe falls above the limit; and an episode
-//! or a partial outage in the round trip before a probe, which lowers the
-//! arrivals before it. The two rules are kept for what they prevent at a
-//! limit. A probe whose rate stays above a limit while the allowance that fed
-//! the arrivals before it runs out inside it could pass; `line_sim` did not
-//! reproduce that case.
+//! A reading that fails is judged by what was sent in the two spans, acknowledged and lost, counted
+//! the same way. When the probe did not lower the sending to [`VERIFY_PPM`] of the round trip
+//! before it either, as when a client holds the sender, it says nothing about the path
+//! ([`Closed::Unverified`]). When it did lower the sending and the arrivals stayed, the sender was
+//! above the path's rate even at the probe's, and a base loss in force is what put it there or
+//! keeps it there ([`Closed::Cleared`]). That inference is wrong in two cases, where a base loss
+//! that was right is cleared until the next kept reading: a lossy path behind a policer whose burst
+//! allowance is half a second to two seconds of its rate, where the confirming probe falls above
+//! the limit; and an episode or a partial outage in the round trip before a probe, which lowers the
+//! arrivals before it. The two rules are kept for what they prevent at a limit. A probe whose rate
+//! stays above a limit while the allowance that fed the arrivals before it runs out inside it could
+//! pass; `line_sim` did not reproduce that case.
 
 use std::time::{Duration, Instant};
 
 /// How many readings the base loss is the lowest of. Our own value.
 pub(super) const READINGS: usize = 4;
 
-/// The fewest packets of the current MTU a reading must have counted to be
-/// kept. Our own value. A reading of 100 packets at a quarter lost has a
-/// standard error of about 0.04.
+/// The fewest packets of the current MTU a reading must have counted to be kept. Our own value. A
+/// reading of 100 packets at a quarter lost has a standard error of about 0.04.
 pub(super) const READING_PACKETS: u64 = 100;
 
-/// How many smoothed RTTs after the probe ended a reading closes. Our own
-/// value. A packet sent just before the end is acknowledged one round trip
-/// later or declared lost [`super::LOSS_DELAY_EXTRA_PERMILLE`] of a round
-/// trip after that, and the second round trip leaves room for a queue.
+/// How many smoothed RTTs after the probe ended a reading closes. Our own value. A packet sent just
+/// before the end is acknowledged one round trip later or declared lost
+/// [`super::LOSS_DELAY_EXTRA_PERMILLE`] of a round trip after that, and the second round trip
+/// leaves room for a queue.
 const CLOSE_RTTS: u32 = 2;
 
-/// After this many probes in a row that completed no kept reading, the kept
-/// readings and the carried bytes are cleared and the base loss is zero until a
-/// new reading. Our own value. On a path where four probes together count
-/// under [`READING_PACKETS`], a base loss once read would otherwise last for
-/// the whole connection.
+/// After this many probes in a row that completed no kept reading, the kept readings and the
+/// carried bytes are cleared and the base loss is zero until a new reading. Our own value. On a
+/// path where four probes together count under [`READING_PACKETS`], a base loss once read would
+/// otherwise last for the whole connection.
 const EMPTY_PROBES: u8 = 4;
 
-/// The highest base loss the window covers, in parts per million: 40
-/// percent, where the window is 1.83 times what it is without loss. Our own
-/// value.
+/// The highest base loss the window covers, in parts per million: 40 percent, where the window is
+/// 1.83 times what it is without loss. Our own value.
 const BOUND_PPM: u64 = 400_000;
 
-/// A reading of this share or more is dropped, in parts per million: 75
-/// percent. Most of such a probe fell into an outage. Our own value. A reading
-/// between [`BOUND_PPM`] and this is kept, and the base loss is held at the
-/// bound where it is used: dropping every reading above the bound left a path
-/// that drops 40 percent without any reading in one of three runs of
-/// `line_sim`.
+/// A reading of this share or more is dropped, in parts per million: 75 percent. Most of such a
+/// probe fell into an outage. Our own value. A reading between [`BOUND_PPM`] and this is kept, and
+/// the base loss is held at the bound where it is used: dropping every reading above the bound left
+/// a path that drops 40 percent without any reading in one of three runs of `line_sim`.
 const OUTAGE_PPM: u64 = 750_000;
 
-/// The highest ratio, in parts per million, of the probe's arrival rate to
-/// the arrival rate of the round trip before it at which a reading is kept:
-/// 0.75. Our own value. A probe at half the window that is under the path's
-/// rate delivers about half of what the round trip before it delivered. A probe
-/// still above a rate limit delivers as much, a ratio near 1, and its loss is
-/// the sender's own.
+/// The highest ratio, in parts per million, of the probe's arrival rate to the arrival rate of the
+/// round trip before it at which a reading is kept: 0.75. Our own value. A probe at half the window
+/// that is under the path's rate delivers about half of what the round trip before it delivered. A
+/// probe still above a rate limit delivers as much, a ratio near 1, and its loss is the sender's
+/// own.
 const VERIFY_PPM: u64 = 750_000;
 
-/// The share of its bytes a startup must have lost, in parts per million, for
-/// the first probe to start when it ends rather than when the minimum RTT
-/// expires: 5 percent. Our own value. Under it the factor the window would
-/// take is under 1.07.
+/// The share of its bytes a startup must have lost, in parts per million, for the first probe to
+/// start when it ends rather than when the minimum RTT expires: 5 percent. Our own value. Under it
+/// the factor the window would take is under 1.07.
 pub(super) const EARLY_PROBE_PPM: u64 = 50_000;
 
-/// The loss share of `lost` bytes among `acked + lost`, in parts per million;
-/// `None` when the two are fewer than `least` bytes.
+/// The loss share of `lost` bytes among `acked + lost`, in parts per million; `None` when the two
+/// are fewer than `least` bytes.
 pub(super) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
     let bytes = acked.saturating_add(lost);
     if bytes == 0 || bytes < least {
@@ -148,8 +124,7 @@ pub(super) fn share_ppm(acked: u64, lost: u64, least: u64) -> Option<u64> {
     u64::try_from(u128::from(lost) * 1_000_000 / u128::from(bytes)).ok()
 }
 
-/// The readings of the base loss and the one in progress; see the [module
-/// documentation](super).
+/// The readings of the base loss and the one in progress; see the [module documentation](super).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BaseLoss {
     /// The latest readings in parts per million, oldest overwritten first.
@@ -159,17 +134,17 @@ pub(super) struct BaseLoss {
     next: usize,
     /// The reading in progress, if any.
     reading: Option<Reading>,
-    /// The round trip before the probe of the reading in progress was
-    /// entered, whose arrivals the probe's are compared with.
+    /// The round trip before the probe of the reading in progress was entered, whose arrivals the
+    /// probe's are compared with.
     before: Option<Reading>,
     /// Probes in a row that completed no kept reading.
     empty: u8,
-    /// The bytes acknowledged and lost of the probes since the last completed
-    /// reading that counted too few bytes, carried into the next one.
+    /// The bytes acknowledged and lost of the probes since the last completed reading that counted
+    /// too few bytes, carried into the next one.
     carry: (u64, u64),
-    /// [`BOUND_PPM`] in tests. With it at zero and `early` at `u64::MAX`,
-    /// `line_sim` runs the controller as it was before the base loss was read.
-    /// A build that is not a test has neither field and uses the constants.
+    /// [`BOUND_PPM`] in tests. With it at zero and `early` at `u64::MAX`, `line_sim` runs the
+    /// controller as it was before the base loss was read. A build that is not a test has neither
+    /// field and uses the constants.
     #[cfg(test)]
     pub(super) bound: u64,
     /// [`EARLY_PROBE_PPM`] in tests.
@@ -200,16 +175,14 @@ impl Default for BaseLoss {
 pub(super) enum Closed {
     /// No reading was due to close.
     No,
-    /// A reading completed and was kept. `ratio_ppm` is the probe's arrival
-    /// rate over the arrival rate of the round trip before it. `share_ppm` is
-    /// the loss share the reading itself read, with what was carried into it,
-    /// which is not the base loss in force: that is the lowest of the kept
-    /// readings.
+    /// A reading completed and was kept. `ratio_ppm` is the probe's arrival rate over the arrival
+    /// rate of the round trip before it. `share_ppm` is the loss share the reading itself read,
+    /// with what was carried into it, which is not the base loss in force: that is the lowest of
+    /// the kept readings.
     Kept { ratio_ppm: u64, share_ppm: u64 },
-    /// The probe's bytes, `own` of them, are carried, because with the carry
-    /// they are still too few for a reading. `lost_ppm` is the loss share of
-    /// the carried bytes including this probe's. `cleared` when this was the
-    /// [`EMPTY_PROBES`]-th probe in a row without a kept reading, which
+    /// The probe's bytes, `own` of them, are carried, because with the carry they are still too few
+    /// for a reading. `lost_ppm` is the loss share of the carried bytes including this probe's.
+    /// `cleared` when this was the [`EMPTY_PROBES`]-th probe in a row without a kept reading, which
     /// emptied the carry.
     Short {
         own: u64,
@@ -217,24 +190,22 @@ pub(super) enum Closed {
         ratio_ppm: u64,
         cleared: bool,
     },
-    /// What arrived in the probe did not fall below [`VERIFY_PPM`] of what
-    /// arrived in the round trip before it, or nothing arrived in that round
-    /// trip, and neither did what was sent, so the probe was not under the
-    /// path's rate and says nothing about it. Its bytes are dropped, not
-    /// carried, and it does not count as a probe without a reading.
-    /// `ratio_ppm` is `None` when nothing arrived before it, and `sent_ppm`
-    /// is the same ratio of what was sent.
+    /// What arrived in the probe did not fall below [`VERIFY_PPM`] of what arrived in the round
+    /// trip before it, or nothing arrived in that round trip, and neither did what was sent, so the
+    /// probe was not under the path's rate and says nothing about it. Its bytes are dropped, not
+    /// carried, and it does not count as a probe without a reading. `ratio_ppm` is `None` when
+    /// nothing arrived before it, and `sent_ppm` is the same ratio of what was sent.
     Unverified {
         ratio_ppm: Option<u64>,
         sent_ppm: Option<u64>,
     },
-    /// What was sent in the probe fell to [`VERIFY_PPM`] of what was sent in
-    /// the round trip before it or less, and what arrived did not: the sender
-    /// was above the path's rate even at the probe's. The kept readings and
-    /// the carry are cleared, and the base loss is zero until a new reading.
+    /// What was sent in the probe fell to [`VERIFY_PPM`] of what was sent in the round trip before
+    /// it or less, and what arrived did not: the sender was above the path's rate even at the
+    /// probe's. The kept readings and the carry are cleared, and the base loss is zero until a new
+    /// reading.
     Cleared { ratio_ppm: u64, sent_ppm: u64 },
-    /// The probe or the completed reading lost [`OUTAGE_PPM`] or more and was
-    /// dropped. `cleared` as for `Short`.
+    /// The probe or the completed reading lost [`OUTAGE_PPM`] or more and was dropped. `cleared` as
+    /// for `Short`.
     Dropped { cleared: bool },
 }
 
@@ -264,22 +235,20 @@ impl BaseLoss {
         BOUND_PPM
     }
 
-    /// The highest base loss the window covers: [`BOUND_PPM`] unless a test
-    /// has set another value.
+    /// The highest base loss the window covers: [`BOUND_PPM`] unless a test has set another value.
     #[cfg(test)]
     pub(super) fn bound_ppm(&self) -> u64 {
         self.bound
     }
 
-    /// The startup loss from which the first probe starts early:
-    /// [`EARLY_PROBE_PPM`].
+    /// The startup loss from which the first probe starts early: [`EARLY_PROBE_PPM`].
     #[cfg(not(test))]
     pub(super) fn early_probe_ppm(&self) -> u64 {
         EARLY_PROBE_PPM
     }
 
-    /// The startup loss from which the first probe starts early:
-    /// [`EARLY_PROBE_PPM`] unless a test has set another value.
+    /// The startup loss from which the first probe starts early: [`EARLY_PROBE_PPM`] unless a test
+    /// has set another value.
     #[cfg(test)]
     pub(super) fn early_probe_ppm(&self) -> u64 {
         self.early
@@ -290,15 +259,14 @@ impl BaseLoss {
         self.len > 0
     }
 
-    /// Whether the reading of the last probe has not closed yet. A new probe
-    /// waits for it, since entering replaces the round trip it is compared
-    /// with and beginning replaces the reading.
+    /// Whether the reading of the last probe has not closed yet. A new probe waits for it, since
+    /// entering replaces the round trip it is compared with and beginning replaces the reading.
     pub(super) fn open(&self) -> bool {
         self.reading.is_some()
     }
 
-    /// The base loss in parts per million: the lowest of the kept readings,
-    /// at most [`BaseLoss::bound_ppm`], and zero before the first reading.
+    /// The base loss in parts per million: the lowest of the kept readings, at most
+    /// [`BaseLoss::bound_ppm`], and zero before the first reading.
     pub(super) fn ppm(&self) -> u64 {
         self.readings[..self.len]
             .iter()
@@ -308,11 +276,9 @@ impl BaseLoss {
             .min(self.bound_ppm())
     }
 
-    /// Keeps a reading, in place of the oldest when there are
-    /// [`READINGS`] already.
+    /// Keeps a reading, in place of the oldest when there are [`READINGS`] already.
     ///
-    /// A reading of [`OUTAGE_PPM`] or more is dropped. Returns whether the
-    /// reading was kept.
+    /// A reading of [`OUTAGE_PPM`] or more is dropped. Returns whether the reading was kept.
     pub(super) fn push(&mut self, ppm: u64) -> bool {
         if ppm >= OUTAGE_PPM {
             return false;
@@ -324,10 +290,9 @@ impl BaseLoss {
         true
     }
 
-    /// Opens, at `now` when a probe is entered, the span of the round trip
-    /// before it, `span` long, whose packets are counted by send time as the
-    /// reading's are. `span` is the minimum RTT, so that no packet sent in it
-    /// can have been acknowledged before `now`.
+    /// Opens, at `now` when a probe is entered, the span of the round trip before it, `span` long,
+    /// whose packets are counted by send time as the reading's are. `span` is the minimum RTT, so
+    /// that no packet sent in it can have been acknowledged before `now`.
     pub(super) fn enter(&mut self, now: Instant, span: Duration) {
         self.before = Some(Reading {
             from: now.checked_sub(span).unwrap_or(now),
@@ -337,8 +302,7 @@ impl BaseLoss {
         });
     }
 
-    /// Starts a reading at `now`, when in-flight data has fallen to the probe
-    /// window.
+    /// Starts a reading at `now`, when in-flight data has fallen to the probe window.
     pub(super) fn begin(&mut self, now: Instant) {
         self.reading = Some(Reading {
             from: now,
@@ -369,12 +333,11 @@ impl BaseLoss {
         }
     }
 
-    /// Counts the bytes of a loss detection pass whose newest lost packet was
-    /// sent at `sent`. quinn reports one pass as one congestion event with
-    /// the send time of that packet alone (quinn-proto
-    /// `src/connection/mod.rs`, `Connection::detect_lost_packets`), so the
-    /// whole pass counts when that packet was sent while the probe held its
-    /// window, or in the round trip before it.
+    /// Counts the bytes of a loss detection pass whose newest lost packet was sent at `sent`. quinn
+    /// reports one pass as one congestion event with the send time of that packet alone
+    /// (quinn-proto `src/connection/mod.rs`, `Connection::detect_lost_packets`), so the whole pass
+    /// counts when that packet was sent while the probe held its window, or in the round trip
+    /// before it.
     pub(super) fn on_loss(&mut self, sent: Instant, bytes: u64) {
         if let Some(reading) = &mut self.reading
             && reading.covers(sent)
@@ -388,8 +351,8 @@ impl BaseLoss {
         }
     }
 
-    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the probe ended.
-    /// A reading completes at `least` bytes. [`Closed`] lists the outcomes.
+    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the probe ended. A reading completes
+    /// at `least` bytes. [`Closed`] lists the outcomes.
     pub(super) fn close(&mut self, now: Instant, srtt: Duration, least: u64) -> Closed {
         let Some(reading) = self.reading else {
             return Closed::No;
@@ -404,9 +367,9 @@ impl BaseLoss {
         let before = self.before.take();
         let own = reading.acked.saturating_add(reading.lost);
         let outage = share_ppm(reading.acked, reading.lost, 1).is_some_and(|ppm| ppm >= OUTAGE_PPM);
-        // What arrived of the packets sent in the probe, per time, over what
-        // arrived of the packets sent in the round trip before it, per time;
-        // and the same of what was sent, acknowledged and lost.
+        // What arrived of the packets sent in the probe, per time, over what arrived of the packets
+        // sent in the round trip before it, per time; and the same of what was sent, acknowledged
+        // and lost.
         let rate_ratio = |probe: u64, earlier: u64| {
             let before = before?;
             let before_len = before

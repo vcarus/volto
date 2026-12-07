@@ -7,15 +7,13 @@ use std::task::Poll;
 
 /// How long a thread blocked on the swap is given to prove it is blocked.
 ///
-/// Nothing in the green direction depends on it: a reload waiting for the
-/// lock waits for as long as the test holds it. It is there for the red
-/// direction, where a reload that does not take the lock has to have
-/// finished before the assertions run, and parsing a configuration file and
-/// a certificate is milliseconds.
+/// Nothing in the green direction depends on it: a reload waiting for the lock waits for as long as
+/// the test holds it. It is there for the red direction, where a reload that does not take the lock
+/// has to have finished before the assertions run, and parsing a configuration file and a
+/// certificate is milliseconds.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// A bound server, and the files it was built from so a reload has
-/// something new to read.
+/// A bound server, and the files it was built from so a reload has something new to read.
 struct Bound {
     server: Server,
     config_path: PathBuf,
@@ -27,20 +25,19 @@ struct Bound {
 
 /// A directory that is removed with everything in it when dropped.
 ///
-/// A field of its own rather than `Drop for Bound`, so a test may still
-/// move the server out of a [`Bound`].
+/// A field of its own rather than `Drop for Bound`, so a test may still move the server out of a
+/// [`Bound`].
 struct ScratchDir(PathBuf);
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        // A failure leaves a directory behind and nothing else, so it is
-        // not worth failing a test over.
+        // A failure leaves a directory behind and nothing else, so it is not worth failing a test
+        // over.
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-/// Writes a configuration file naming `cert` and `key`, with `extra` after
-/// the `[server]` keys.
+/// Writes a configuration file naming `cert` and `key`, with `extra` after the `[server]` keys.
 fn write_config(path: &Path, cert: &Path, key: &Path, extra: &str) {
     std::fs::write(
         path,
@@ -55,17 +52,16 @@ fn write_config(path: &Path, cert: &Path, key: &Path, extra: &str) {
 
 /// Binds a real endpoint on an ephemeral loopback port.
 ///
-/// The reload race is between [`Server::drain`] and
-/// [`ReloadHandle::reload`], and both of those are methods on the real
-/// thing, so the test drives the real thing: a certificate on disk, a
-/// configuration file `reload` can re-read, and an endpoint whose server
-/// configuration those two write.
+/// The reload race is between [`Server::drain`] and [`ReloadHandle::reload`], and both of those are
+/// methods on the real thing, so the test drives the real thing: a certificate on disk, a
+/// configuration file `reload` can re-read, and an endpoint whose server configuration those two
+/// write.
 fn bound_server(extra: &str) -> Bound {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("a self-signed certificate");
 
-    // Distinct per call, not per instant: two tests minting in the same
-    // microsecond would otherwise share a directory.
+    // Distinct per call, not per instant: two tests minting in the same microsecond would otherwise
+    // share a directory.
     static MINTED: AtomicU64 = AtomicU64::new(0);
     let serial = MINTED.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("volto-quic-test-{}-{serial}", std::process::id()));
@@ -108,13 +104,12 @@ async fn a_bound_server_removes_its_files_when_dropped() {
     );
 }
 
-/// A peer that has not authenticated has one configured idle timeout to
-/// finish its handshake, for any value the file sets.
+/// A peer that has not authenticated has one configured idle timeout to finish its handshake, for
+/// any value the file sets.
 ///
-/// `a_quic_handshake_that_never_completes_gives_its_slot_back` in
-/// `tests/it_handshake.rs` shows from outside that a deadline exists and
-/// frees the slot, but its bound passes a deadline of up to about 4 s. The
-/// value is held here, where no clock is involved.
+/// `a_quic_handshake_that_never_completes_gives_its_slot_back` in `tests/it_handshake.rs` shows
+/// from outside that a deadline exists and frees the slot, but its bound passes a deadline of up to
+/// about 4 s. The value is held here, where no clock is involved.
 #[test]
 fn the_handshake_deadline_is_the_configured_idle_timeout() {
     for seconds in [1, 13] {
@@ -145,9 +140,8 @@ fn reload_on_another_thread(
     reloading
 }
 
-/// Connections accepted under one configuration generation share its
-/// credentials and destination rules, and a reload's generation gets its
-/// own.
+/// Connections accepted under one configuration generation share its credentials and destination
+/// rules, and a reload's generation gets its own.
 #[tokio::test]
 async fn a_generation_is_built_once_and_a_reload_builds_the_next() {
     let bound = bound_server("");
@@ -166,9 +160,8 @@ async fn a_generation_is_built_once_and_a_reload_builds_the_next() {
 
 /// The grace a reload raises is the grace the exit bound gets.
 ///
-/// `Server::drain` asks for it, so a `SIGHUP` raising the key raises the
-/// drain, and with it the exit bound, only while the read is of the live
-/// configuration.
+/// `Server::drain` asks for it, so a `SIGHUP` raising the key raises the drain, and with it the
+/// exit bound, only while the read is of the live configuration.
 #[tokio::test]
 async fn a_reload_moves_the_grace_the_exit_is_bounded_by() {
     let bound = bound_server("");
@@ -199,10 +192,9 @@ async fn a_reload_moves_the_grace_the_exit_is_bounded_by() {
 
 /// A reload that has not got the swap yet has applied none of its writes.
 ///
-/// The three are the SNI gate's list, the [`Live`] slot an accept reads and
-/// the endpoint's own copy. Under the swap they are one step against the
-/// drain, and the slot is one value, which is what D22 means by no
-/// half-applied state. The endpoint's copy has no getter, so the test reads
+/// The three are the SNI gate's list, the [`Live`] slot an accept reads and the endpoint's own
+/// copy. Under the swap they are one step against the drain, and the slot is one value, which is
+/// what D22 means by no half-applied state. The endpoint's copy has no getter, so the test reads
 /// the other two.
 #[tokio::test]
 async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
@@ -269,13 +261,12 @@ async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
 
 /// A reload cannot re-open the listener the drain has just closed.
 ///
-/// D22: "a listener that `drain` has just closed must not be reopened".
-/// `reload` reads the shutdown latch and then writes, so before the swap a
-/// `SIGTERM` landing between the two put the endpoint back to accepting
-/// handshakes for the whole grace period, with quinn's unaccepted
-/// `Incoming` queue growing behind it. The sequential case is
-/// `it_reload::a_reload_during_the_shutdown_drain_is_refused`; this is the
-/// racing one, made deterministic by holding the swap the drain holds.
+/// D22: "a listener that `drain` has just closed must not be reopened". `reload` reads the shutdown
+/// latch and then writes, so before the swap a `SIGTERM` landing between the two put the endpoint
+/// back to accepting handshakes for the whole grace period, with quinn's unaccepted `Incoming`
+/// queue growing behind it. The sequential case is
+/// `it_reload::a_reload_during_the_shutdown_drain_is_refused`; this is the racing one, made
+/// deterministic by holding the swap the drain holds.
 #[tokio::test]
 async fn a_reload_racing_the_drain_cannot_reopen_the_listener() {
     let bound = bound_server("[limits]\nmax_streams_bidi = 64\n");
@@ -315,8 +306,8 @@ async fn a_reload_racing_the_drain_cannot_reopen_the_listener() {
     );
 }
 
-/// A socket whose every receive fails with an error other than
-/// `ConnectionReset`, the one error quinn's endpoint driver does not end on.
+/// A socket whose every receive fails with an error other than `ConnectionReset`, the one error
+/// quinn's endpoint driver does not end on.
 #[derive(Debug)]
 struct FailingSocket(SocketAddr);
 
@@ -356,14 +347,13 @@ impl quicapi::AsyncUdpSocket for FailingSocket {
     }
 }
 
-/// An endpoint whose driver ends on a receive error stops the accept loop,
-/// and `run` says so rather than reporting a shutdown.
+/// An endpoint whose driver ends on a receive error stops the accept loop, and `run` says so rather
+/// than reporting a shutdown.
 ///
-/// The receive error is the real one: the endpoint is moved onto a socket
-/// whose receive fails, so quinn's driver returns the error, its `Drop`
-/// marks the driver lost and `accept` returns `None`. The trigger is never
-/// fired. Before D124 `run` returned the same `()` for this as for a
-/// shutdown, and the process exited with status 0.
+/// The receive error is the real one: the endpoint is moved onto a socket whose receive fails, so
+/// quinn's driver returns the error, its `Drop` marks the driver lost and `accept` returns `None`.
+/// The trigger is never fired. Before D124 `run` returned the same `()` for this as for a shutdown,
+/// and the process exited with status 0.
 #[tokio::test]
 async fn a_lost_endpoint_ends_the_accept_loop_as_a_failure() {
     let bound = bound_server("");

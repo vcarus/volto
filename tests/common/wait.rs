@@ -1,10 +1,10 @@
 use super::*;
 
-/// Waits until `condition` holds, reading it every 10 ms, and fails after
-/// [`TIMEOUT`] with `what` and the caller's location in the message.
+/// Waits until `condition` holds, reading it every 10 ms, and fails after [`TIMEOUT`] with `what`
+/// and the caller's location in the message.
 ///
-/// For a state the test can read but nothing signals, such as a counter of
-/// the client's QUIC statistics or the server's count of open connections.
+/// For a state the test can read but nothing signals, such as a counter of the client's QUIC
+/// statistics or the server's count of open connections.
 #[track_caller]
 pub fn until(what: &str, mut condition: impl FnMut() -> bool) -> impl Future<Output = ()> {
     let caller = Location::caller();

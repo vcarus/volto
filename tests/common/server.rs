@@ -2,10 +2,10 @@ use super::*;
 
 /// Config fragment opening up private address space.
 ///
-/// Every target in these tests is on loopback, which the destination policy
-/// refuses by default — as it must, since that default is what stops a client
-/// from reaching services that trust `127.0.0.1`. Tests that are *about* the
-/// policy build their own `[security]` section instead; see `it_policy`.
+/// Every target in these tests is on loopback, which the destination policy refuses by default — as
+/// it must, since that default is what stops a client from reaching services that trust
+/// `127.0.0.1`. Tests that are *about* the policy build their own `[security]` section instead; see
+/// `it_policy`.
 pub const ALLOW_PRIVATE: &str = "[security]\nallow_private_networks = true\n";
 
 /// The SNI gate on, naming only `localhost`, with loopback targets reachable.
@@ -14,47 +14,42 @@ pub const GATE_LOCALHOST: &str =
 
 /// One second of idle timeout, with keep-alives off so nothing refreshes it.
 ///
-/// Keep-alives have to be disabled explicitly: the default 20s interval would both
-/// fail validation against a 1s timeout and, if it did not, keep the connection
-/// alive forever. A client that connects and then says nothing is timed out by the
-/// server after about a second.
+/// Keep-alives have to be disabled explicitly: the default 20s interval would both fail validation
+/// against a 1s timeout and, if it did not, keep the connection alive forever. A client that
+/// connects and then says nothing is timed out by the server after about a second.
 pub const IMPATIENT: &str = "[limits]\nmax_idle_timeout = 1\nkeep_alive_interval = 0\n";
 
 /// A 2s idle timeout, which is also how long any one response may take.
 ///
-/// Long enough that a deadline lapsing is a deliberate act rather than a slow
-/// machine, and short enough for a test to wait out — twice, where it has to
-/// be: the connection-level bound of D76 is two of these, so a test can tell
-/// one deadline from the other.
+/// Long enough that a deadline lapsing is a deliberate act rather than a slow machine, and short
+/// enough for a test to wait out — twice, where it has to be: the connection-level bound of D76 is
+/// two of these, so a test can tell one deadline from the other.
 pub const DELIBERATE: &str = "[limits]\nmax_idle_timeout = 2\nkeep_alive_interval = 0\n";
 
-/// RFC 9114 §4.4's order for a TCP CONNECT: the 200 after the target has
-/// connected, so a connect that fails is answered with a 502, 503 or 504 and
-/// `Proxy-Status` rather than a stream reset after an early 200 (D135).
+/// RFC 9114 §4.4's order for a TCP CONNECT: the 200 after the target has connected, so a connect
+/// that fails is answered with a 502, 503 or 504 and `Proxy-Status` rather than a stream reset
+/// after an early 200 (D135).
 ///
-/// A line of the `[limits]` table, not a whole fragment, because a table may
-/// be opened only once in a file: it goes after a fragment that ends inside
-/// `[limits]` (`DELIBERATE`, `IMPATIENT`), or after a `[limits]` header the
-/// test writes itself.
+/// A line of the `[limits]` table, not a whole fragment, because a table may be opened only once in
+/// a file: it goes after a fragment that ends inside `[limits]` (`DELIBERATE`, `IMPATIENT`), or
+/// after a `[limits]` header the test writes itself.
 pub const RFC_ORDER: &str = "answer_before_connect = false\n";
 
 /// A path under the system temp directory, named for this process.
 ///
-/// The pid is what keeps two `cargo test` runs at once from writing to the same
-/// path; `name` is what tells one caller's scratch from another's in a directory
-/// listing after a crash.
+/// The pid is what keeps two `cargo test` runs at once from writing to the same path; `name` is
+/// what tells one caller's scratch from another's in a directory listing after a crash.
 ///
-/// Leaf modules have their own (`scripts::scratch_tree`), since they may not
-/// use this module (D66).
+/// Leaf modules have their own (`scripts::scratch_tree`), since they may not use this module (D66).
 pub fn scratch_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("volto-{name}-{}", std::process::id()))
 }
 
 /// A directory that deletes itself when dropped.
 ///
-/// However the test ends, including a panic: the run somebody is about to go and
-/// look at is exactly the run whose scratch would otherwise be left behind, and
-/// what one of these holds may be TLS secrets.
+/// However the test ends, including a panic: the run somebody is about to go and look at is exactly
+/// the run whose scratch would otherwise be left behind, and what one of these holds may be TLS
+/// secrets.
 pub struct TempDir {
     path: PathBuf,
 }
@@ -94,8 +89,7 @@ pub struct TestServer {
     /// Certificate and key paths, so a rewritten config can point at them again.
     cert: PathBuf,
     key: PathBuf,
-    /// The `[log]` additions the server started with, which a rewritten config
-    /// keeps.
+    /// The `[log]` additions the server started with, which a rewritten config keeps.
     log_extra: String,
     /// Fires the graceful shutdown, exactly as the SIGTERM handler does.
     trigger: Trigger,
@@ -103,33 +97,32 @@ pub struct TestServer {
     ///
     /// `None` only inside [`TestServer::restart`].
     reload: Option<ReloadHandle>,
-    /// How many connections the endpoint holds; see
-    /// [`TestServer::open_connections`].
+    /// How many connections the endpoint holds; see [`TestServer::open_connections`].
     open_connections: Box<dyn Fn() -> usize + Send + Sync>,
     /// The bound server, until its accept loop is started.
     ///
-    /// `Some` only between [`TestServer::bind_with`] and [`TestServer::serve`].
-    /// Every other constructor starts the loop before it returns, so for every
-    /// other test this is `None` from the first line.
+    /// `Some` only between [`TestServer::bind_with`] and [`TestServer::serve`]. Every other
+    /// constructor starts the loop before it returns, so for every other test this is `None` from
+    /// the first line.
     unserved: Option<Server>,
-    /// `None` until the accept loop is started, and again once it has been
-    /// awaited by `wait_until_stopped`.
+    /// `None` until the accept loop is started, and again once it has been awaited by
+    /// `wait_until_stopped`.
     task: Option<JoinHandle<Stopped>>,
 }
 
 impl TestServer {
     /// Generates a certificate, binds the server and starts its accept loop.
     ///
-    /// Loopback targets are reachable and authentication is off, which is what
-    /// every test that is not about the security policy wants.
+    /// Loopback targets are reachable and authentication is off, which is what every test that is
+    /// not about the security policy wants.
     pub async fn start() -> Self {
         Self::start_with(ALLOW_PRIVATE).await
     }
 
     /// Starts a server whose UDP sessions time out after `seconds`.
     ///
-    /// Well below the RFC 9298 §3.1 recommendation, which the config layer warns
-    /// about; tests cannot wait out a realistic timeout.
+    /// Well below the RFC 9298 §3.1 recommendation, which the config layer warns about; tests
+    /// cannot wait out a realistic timeout.
     pub async fn start_with_udp_timeout(seconds: u64) -> Self {
         Self::start_with(&format!(
             "[limits]\nudp_session_timeout = {seconds}\n{ALLOW_PRIVATE}"
@@ -139,36 +132,34 @@ impl TestServer {
 
     /// Starts a server with `extra` spliced into its configuration file.
     ///
-    /// `extra` is inserted directly after the `[server]` keys, so bare keys land
-    /// in `[server]` and anything starting with a table header opens its own
-    /// section.
+    /// `extra` is inserted directly after the `[server]` keys, so bare keys land in `[server]` and
+    /// anything starting with a table header opens its own section.
     pub async fn start_with(extra: &str) -> Self {
         Self::start_with_log(extra, "").await
     }
 
-    /// Starts a server with `extra` after the `[server]` keys and `log_extra`
-    /// appended inside the `[log]` section.
+    /// Starts a server with `extra` after the `[server]` keys and `log_extra` appended inside the
+    /// `[log]` section.
     pub async fn start_with_log(extra: &str, log_extra: &str) -> Self {
         Self::start_named(extra, log_extra, &[]).await
     }
 
     /// [`TestServer::start_with`] with a certificate that also covers `names`.
     ///
-    /// The escape hatch for the SNI gate (`it_sni_gate`), which is the one
-    /// subject that needs *two* names a client can complete a handshake under:
-    /// with a single-name certificate, "the gate let this through" and "the
-    /// certificate did not match" are the same outcome from the client's side.
+    /// The escape hatch for the SNI gate (`it_sni_gate`), which is the one subject that needs *two*
+    /// names a client can complete a handshake under: with a single-name certificate, "the gate let
+    /// this through" and "the certificate did not match" are the same outcome from the client's
+    /// side.
     pub async fn start_with_certificate_names(extra: &str, names: &[&str]) -> Self {
         Self::start_named(extra, "", names).await
     }
 
     /// [`TestServer::start_with`], with the server bound and served on `runtime`.
     ///
-    /// The endpoint, its driver task and the accept loop are all created while
-    /// `runtime` is the current runtime, and quinn's tokio runtime spawns with a
-    /// bare `tokio::spawn`, so the endpoint driver, every connection driver and
-    /// every task the server spawns run on `runtime`'s threads. The caller's
-    /// runtime keeps only the client and the targets. `it_bench` uses this to
+    /// The endpoint, its driver task and the accept loop are all created while `runtime` is the
+    /// current runtime, and quinn's tokio runtime spawns with a bare `tokio::spawn`, so the
+    /// endpoint driver, every connection driver and every task the server spawns run on `runtime`'s
+    /// threads. The caller's runtime keeps only the client and the targets. `it_bench` uses this to
     /// count the proxy's CPU apart from theirs.
     pub fn start_on(runtime: &tokio::runtime::Handle, extra: &str) -> Self {
         let _entered = runtime.enter();
@@ -179,12 +170,11 @@ impl TestServer {
 
     /// Binds the server and leaves its accept loop unstarted.
     ///
-    /// The endpoint is live from here: quinn spawns its driver task when the
-    /// endpoint is built, so a client's first Initial is received and queued as
-    /// an `Incoming` with nothing to accept it. That is the only way a test can
-    /// put a reload between a handshake's arrival and its acceptance, which is
-    /// the window `Incoming::accept_with` exists to cover. Call [`Self::serve`]
-    /// to start the loop.
+    /// The endpoint is live from here: quinn spawns its driver task when the endpoint is built, so
+    /// a client's first Initial is received and queued as an `Incoming` with nothing to accept it.
+    /// That is the only way a test can put a reload between a handshake's arrival and its
+    /// acceptance, which is the window `Incoming::accept_with` exists to cover. Call
+    /// [`Self::serve`] to start the loop.
     pub async fn bind_with(extra: &str) -> Self {
         Self::bind_named(extra, "", &[])
     }
@@ -219,13 +209,13 @@ impl TestServer {
         std::fs::write(&key, issued.signing_key.serialize_pem()).expect("write key");
         let ca = issued.cert.der().clone();
 
-        // Written to disk and read with `Config::load`, as production does, so
-        // `reload` has a file to re-read.
+        // Written to disk and read with `Config::load`, as production does, so `reload` has a file
+        // to re-read.
         let config_path = dir.path().join("config.toml");
         std::fs::write(&config_path, config_text(&cert, &key, extra, log_extra))
             .expect("write config");
-        // Private, as an installed file is: a file every local user can read
-        // draws a warning on every reload. A rewrite below keeps the mode.
+        // Private, as an installed file is: a file every local user can read draws a warning on
+        // every reload. A rewrite below keeps the mode.
         std::fs::set_permissions(
             &config_path,
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
@@ -257,8 +247,8 @@ impl TestServer {
         }
     }
 
-    /// Rewrites the configuration file with a new `extra` section and the
-    /// `[log]` additions the server started with.
+    /// Rewrites the configuration file with a new `extra` section and the `[log]` additions the
+    /// server started with.
     ///
     /// Does not apply it: call [`Self::reload`], which is what `SIGHUP` does.
     pub fn rewrite_config(&self, extra: &str) {
@@ -283,9 +273,8 @@ impl TestServer {
             .map(|_| ())
     }
 
-    /// How many connections the server's endpoint holds now, those in their
-    /// draining period included. Zero once quinn has forgotten every
-    /// connection it had.
+    /// How many connections the server's endpoint holds now, those in their draining period
+    /// included. Zero once quinn has forgotten every connection it had.
     pub fn open_connections(&self) -> usize {
         (self.open_connections)()
     }
@@ -302,9 +291,9 @@ impl TestServer {
 
     /// Waits for the accept loop to return, i.e. for shutdown to complete.
     ///
-    /// Panics if it takes longer than `within`, which is how the grace period is
-    /// asserted to be an upper bound rather than a suggestion. The loop has to
-    /// end as a shutdown: an endpoint lost on the way is a failure (D124).
+    /// Panics if it takes longer than `within`, which is how the grace period is asserted to be an
+    /// upper bound rather than a suggestion. The loop has to end as a shutdown: an endpoint lost on
+    /// the way is a failure (D124).
     pub async fn wait_until_stopped(&mut self, within: Duration) {
         let task = self.task.take().expect("the server is only awaited once");
         let stopped = tokio::time::timeout(within, task)
@@ -314,12 +303,11 @@ impl TestServer {
         assert_eq!(stopped, Stopped::Shutdown, "the accept loop's ending");
     }
 
-    /// Shuts the server down gracefully, waits for it to stop, and starts a
-    /// new one on the same address with the same certificate and
-    /// configuration file.
+    /// Shuts the server down gracefully, waits for it to stop, and starts a new one on the same
+    /// address with the same certificate and configuration file.
     ///
-    /// The old endpoint's socket may outlive its task for a moment, so the
-    /// bind is retried until [`TIMEOUT`].
+    /// The old endpoint's socket may outlive its task for a moment, so the bind is retried until
+    /// [`TIMEOUT`].
     pub async fn restart(&mut self) {
         self.shutdown();
         self.wait_until_stopped(STOP_TIMEOUT).await;
@@ -367,8 +355,8 @@ pub fn auth_section(users: &[(&str, &str)]) -> String {
 
 /// An HTTP Basic credentials field value.
 ///
-/// Encoded here rather than through the server's own decoder, so a bug in that
-/// decoder cannot make these tests agree with it.
+/// Encoded here rather than through the server's own decoder, so a bug in that decoder cannot make
+/// these tests agree with it.
 pub fn basic_credentials(username: &str, password: &str) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -395,7 +383,8 @@ pub fn basic_credentials(username: &str, password: &str) -> String {
 
 /// Renders a test configuration file.
 ///
-/// See [`TestServer::start_with`] for where `extra` lands. Written unindented: a TOML table header must start its own line.
+/// See [`TestServer::start_with`] for where `extra` lands. Written unindented: a TOML table header
+/// must start its own line.
 fn config_text(cert: &Path, key: &Path, extra: &str, log_extra: &str) -> String {
     format!(
         "{}{extra}\n[log]\nlevel = \"debug\"\n{log_extra}\n",
@@ -412,16 +401,15 @@ impl Drop for TestServer {
 }
 
 impl TestServer {
-    /// The `[server]` table of this server's own file: loopback on any port,
-    /// and its certificate pair. For a test that writes a whole file with
-    /// [`Self::write_invalid_config`].
+    /// The `[server]` table of this server's own file: loopback on any port, and its certificate
+    /// pair. For a test that writes a whole file with [`Self::write_invalid_config`].
     pub fn server_section(&self) -> String {
         server_table::server_section(&self.cert, &self.key, "127.0.0.1:0")
     }
 }
 
-/// Two requests that name no tunnel `server` serves: a method other than
-/// CONNECT, and a CONNECT whose `:protocol` is one it does not implement.
+/// Two requests that name no tunnel `server` serves: a method other than CONNECT, and a CONNECT
+/// whose `:protocol` is one it does not implement.
 pub fn requests_for_no_tunnel(server: &TestServer) -> [Request; 2] {
     let mut get = Request::new(Method::Other("GET".into()));
     get.scheme = Some("https".into());

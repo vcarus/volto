@@ -15,8 +15,8 @@ use crate::{begin, env_u64};
 // The gate's cost per first flight, beside one handshake's (D115)
 // ---------------------------------------------------------------------------
 
-/// A first flight of `hello` sealed as one Initial per piece, as a client
-/// sends it, each 1200 bytes or more.
+/// A first flight of `hello` sealed as one Initial per piece, as a client sends it, each 1200 bytes
+/// or more.
 fn sealed_flight(dcid: &[u8; 8], hello: &[u8], pieces: usize) -> Vec<Vec<u8>> {
     let run = hello.len().div_ceil(pieces);
     hello
@@ -36,8 +36,8 @@ fn sealed_flight(dcid: &[u8; 8], hello: &[u8], pieces: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// A rustls QUIC client offering `ech` (an ECHConfigList) or no ECH, with
-/// `groups` in that order, trusting `root`.
+/// A rustls QUIC client offering `ech` (an ECHConfigList) or no ECH, with `groups` in that order,
+/// trusting `root`.
 fn rustls_quic_client(
     ech: Option<&[u8]>,
     groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
@@ -61,21 +61,18 @@ fn rustls_quic_session(config: &Arc<rustls::ClientConfig>) -> rustls::quic::Clie
     .expect("a client")
 }
 
-/// The CPU one unauthenticated first flight costs the gate, by kind, beside
-/// the CPU the server's TLS spends on one whole handshake (D115).
+/// The CPU one unauthenticated first flight costs the gate, by kind, beside the CPU the server's
+/// TLS spends on one whole handshake (D115).
 ///
-/// Single-threaded and in memory, so wall time is CPU time. The gate's work
-/// runs through `gate::Screening`, which is the receive path's own
-/// classification, Initial decryption, hold and judgement; the socket, the
-/// batch walk and the copy into quinn's buffers are left out. Its Initial keys
-/// come from rustls on aws-lc-rs where the server's come from `tls::awslc` on
-/// aws-lc-rs, which derive the same keys with the same HKDF. A one-packet
-/// flight carries an X25519 ClientHello, which is the most HPKE work one
-/// 1200-byte datagram can ask for; a two-packet flight carries the
-/// X25519MLKEM768 ClientHello Surge sends. The handshake is the server half
-/// of one TLS 1.3 handshake through `tls::ProbeSession` with a rustls client
-/// offering X25519MLKEM768 first, an ECDSA P-384 certificate as
-/// `install-selfsigned.sh` makes, and no ECH; QUIC packet protection and
+/// Single-threaded and in memory, so wall time is CPU time. The gate's work runs through
+/// `gate::Screening`, which is the receive path's own classification, Initial decryption, hold and
+/// judgement; the socket, the batch walk and the copy into quinn's buffers are left out. Its
+/// Initial keys come from rustls on aws-lc-rs where the server's come from `tls::awslc` on
+/// aws-lc-rs, which derive the same keys with the same HKDF. A one-packet flight carries an X25519
+/// ClientHello, which is the most HPKE work one 1200-byte datagram can ask for; a two-packet flight
+/// carries the X25519MLKEM768 ClientHello Surge sends. The handshake is the server half of one TLS
+/// 1.3 handshake through `tls::ProbeSession` with a rustls client offering X25519MLKEM768 first, an
+/// ECDSA P-384 certificate as `install-selfsigned.sh` makes, and no ECH; QUIC packet protection and
 /// quinn's own work are not in it.
 #[test]
 #[ignore = "benchmark: run it deliberately, with --release --nocapture"]
@@ -108,10 +105,9 @@ fn bench_gate_cost_per_first_flight() {
     let dcid = [0x5e; 8];
     let from = SocketAddr::from(([127, 0, 0, 1], 40_000));
 
-    // Each case with what the gate makes of its last datagram the first time
-    // the flight arrives, which is what says the case reaches the branch it
-    // names: a case that fell through to a cheaper path would be timed as
-    // that path, under this name.
+    // Each case with what the gate makes of its last datagram the first time the flight arrives,
+    // which is what says the case reaches the branch it names: a case that fell through to a
+    // cheaper path would be timed as that path, under this name.
     let cases: Vec<(&str, Policy, Vec<Vec<u8>>, Screened)> = vec![
         (
             "no key, stateless gate, a listed name, 1 packet",

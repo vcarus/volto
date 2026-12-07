@@ -4,8 +4,8 @@ use super::{Config, EXAMPLE_PLACEHOLDER_PASSWORD};
 
 /// Ports that `security.denied_ports` may hold but that clients depend on.
 ///
-/// Each row is a port and the reason the warning gives for it. A port on this
-/// list in `denied_ports` draws one warning with its own reason.
+/// Each row is a port and the reason the warning gives for it. A port on this list in
+/// `denied_ports` draws one warning with its own reason.
 const PORTS_CLIENTS_NEED: &[(u16, &str)] = &[
     (
         53,
@@ -23,15 +23,13 @@ const PORTS_CLIENTS_NEED: &[(u16, &str)] = &[
 impl Config {
     /// Settings that are legal but that an operator should be told about.
     ///
-    /// Returned rather than logged, so the caller can emit them *after* the
-    /// tracing subscriber exists and so they can be asserted on in tests. A
-    /// warning logged during `load()` would be written to a subscriber that has
-    /// not been installed yet, which is nowhere.
+    /// Returned rather than logged, so the caller can emit them *after* the tracing subscriber
+    /// exists and so they can be asserted on in tests. A warning logged during `load()` would be
+    /// written to a subscriber that has not been installed yet, which is nowhere.
     ///
-    /// This opens and parses `server.cert` when `security.expected_sni` is not
-    /// empty, so it is a blocking file read and not only a walk over the parsed
-    /// configuration. `ReloadHandle::reload` calls it before it takes the
-    /// `ConfigSwap` guard for that reason.
+    /// This opens and parses `server.cert` when `security.expected_sni` is not empty, so it is a
+    /// blocking file read and not only a walk over the parsed configuration. `ReloadHandle::reload`
+    /// calls it before it takes the `ConfigSwap` guard for that reason.
     ///
     /// The warnings come in groups, each from its own function, in this order.
     pub fn warnings(&self) -> Vec<String> {
@@ -55,12 +53,11 @@ impl Config {
             );
         }
 
-        // The sibling of the warning above, for a table that is not empty and
-        // admits everybody anyway. The example is meant to be edited and is
-        // startable unedited, so this is the one mistake that leaves a server
-        // authenticating against a secret published in the repository. The
-        // entries are named by index and the password is not printed, for the
-        // reason `parse_error` gives: nothing out of `[auth]` goes to stderr.
+        // The sibling of the warning above, for a table that is not empty and admits everybody
+        // anyway. The example is meant to be edited and is startable unedited, so this is the one
+        // mistake that leaves a server authenticating against a secret published in the repository.
+        // The entries are named by index and the password is not printed, for the reason
+        // `parse_error` gives: nothing out of `[auth]` goes to stderr.
         let placeholders: Vec<String> = self
             .auth
             .users
@@ -79,11 +76,10 @@ impl Config {
             ));
         }
 
-        // The file holds every password and the obfuscation key in clear text.
-        // Group-readable (0640) is the installed state, where the service reads
-        // it through its group; a file readable by others is usually a copy made
-        // under a permissive umask. A file with neither secret draws no warning.
-        // `file_mode` is set by `load`, on Unix only.
+        // The file holds every password and the obfuscation key in clear text. Group-readable
+        // (0640) is the installed state, where the service reads it through its group; a file
+        // readable by others is usually a copy made under a permissive umask. A file with neither
+        // secret draws no warning. `file_mode` is set by `load`, on Unix only.
         let secrets = match (
             !self.auth.users.is_empty(),
             self.server.obfuscation_key.is_some(),
@@ -101,15 +97,14 @@ impl Config {
         }
     }
 
-    /// Settings under which every client, or every client but those sending
-    /// one name, fails its handshake with no explanation.
+    /// Settings under which every client, or every client but those sending one name, fails its
+    /// handshake with no explanation.
     fn handshake_warnings(&self, warnings: &mut Vec<String>) {
-        // `h3` is the identifier a client offers for HTTP/3 unless it is
-        // configured with another, and this server speaks HTTP/3 under
-        // whichever identifier the handshake picks. A list without `h3` is
-        // legal (the key exists for interop debugging), and a client
-        // configured with one of its identifiers is served. Every other client
-        // is refused in the handshake, which is the mistake this warning names.
+        // `h3` is the identifier a client offers for HTTP/3 unless it is configured with another,
+        // and this server speaks HTTP/3 under whichever identifier the handshake picks. A list
+        // without `h3` is legal (the key exists for interop debugging), and a client configured
+        // with one of its identifiers is served. Every other client is refused in the handshake,
+        // which is the mistake this warning names.
         if !self.server.alpn.iter().any(|id| id == "h3") {
             warnings.push(format!(
                 "server.alpn = [{}] does not offer \"h3\", the identifier a client offers \
@@ -122,12 +117,11 @@ impl Config {
             ));
         }
 
-        // A typo in `expected_sni` makes the server silent, and silence is what
-        // the gate is for, so this is the one place the mistake can be noticed.
-        // The certificate is read here because this runs before the TLS
-        // configuration exists; one that cannot be read is left for the bind to
-        // refuse, loudly. `first()` rather than an index keeps the reliance on
-        // `load_certs` refusing an empty chain local.
+        // A typo in `expected_sni` makes the server silent, and silence is what the gate is for, so
+        // this is the one place the mistake can be noticed. The certificate is read here because
+        // this runs before the TLS configuration exists; one that cannot be read is left for the
+        // bind to refuse, loudly. `first()` rather than an index keeps the reliance on `load_certs`
+        // refusing an empty chain local.
         if !self.security.expected_sni.is_empty()
             && let Ok(certs) = crate::tls::load_certs(&self.server.cert)
             && let Some(leaf) = certs.first()
@@ -266,20 +260,18 @@ impl Config {
     }
 }
 
-/// Writes the configuration warnings to stderr when the log filter hides
-/// them, so that they reach the operator whatever the filter.
+/// Writes the configuration warnings to stderr when the log filter hides them, so that they reach
+/// the operator whatever the filter.
 ///
-/// `shown` is whether the filter enables WARN at the target the caller's own
-/// warning lines carry. The caller asks, because `tracing::enabled!` judges
-/// the target of the place it is written. On a reload the filter is the one in
-/// force before the reload, because the binary applies a reloaded `log.level`
-/// only after the reload has returned. The
-/// warnings say such things as "authentication is DISABLED", and an accepted
-/// filter such as `log.level = "error"` hides WARN, so without this copy a
-/// file that opens the proxy would leave no line anywhere.
+/// `shown` is whether the filter enables WARN at the target the caller's own warning lines carry.
+/// The caller asks, because `tracing::enabled!` judges the target of the place it is written. On a
+/// reload the filter is the one in force before the reload, because the binary applies a reloaded
+/// `log.level` only after the reload has returned. The warnings say such things as "authentication
+/// is DISABLED", and an accepted filter such as `log.level = "error"` hides WARN, so without this
+/// copy a file that opens the proxy would leave no line anywhere.
 ///
-/// One line each, `warning: ` first as `--check-config` writes them, and the
-/// warning priority `<4>` before that when journald reads stderr.
+/// One line each, `warning: ` first as `--check-config` writes them, and the warning priority `<4>`
+/// before that when journald reads stderr.
 pub fn copy_hidden_warnings(warnings: &[String], shown: bool) {
     if shown {
         return;
@@ -294,8 +286,8 @@ pub fn copy_hidden_warnings(warnings: &[String], shown: bool) {
     );
 }
 
-/// The text [`copy_hidden_warnings`] writes, with the warning priority on
-/// each line when `journal` is true.
+/// The text [`copy_hidden_warnings`] writes, with the warning priority on each line when `journal`
+/// is true.
 fn hidden_warnings_report(warnings: &[String], journal: bool) -> String {
     let prefix = if journal {
         crate::systemd::syslog_prefix(&tracing::Level::WARN)
@@ -308,11 +300,11 @@ fn hidden_warnings_report(warnings: &[String], journal: bool) -> String {
         .collect()
 }
 
-/// The warning for a configuration file at `path` with permission bits `mode`
-/// that every user on the host can read, or `None` when others cannot read it.
+/// The warning for a configuration file at `path` with permission bits `mode` that every user on
+/// the host can read, or `None` when others cannot read it.
 ///
-/// `secrets` names what the file holds in clear text. The server's file and
-/// the client's file are judged by this one rule.
+/// `secrets` names what the file holds in clear text. The server's file and the client's file are
+/// judged by this one rule.
 pub(crate) fn readable_by_others(path: &Path, mode: u32, secrets: &str) -> Option<String> {
     (mode & 0o004 != 0).then(|| {
         format!(

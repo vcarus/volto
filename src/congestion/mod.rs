@@ -1,57 +1,47 @@
-//! The `bbr` congestion controller: a window of at most 1.25 times the
-//! bandwidth-delay product it measures, plus what the path's own loss takes
-//! out of it.
+//! The `bbr` congestion controller: a window of at most 1.25 times the bandwidth-delay product it
+//! measures, plus what the path's own loss takes out of it.
 //!
-//! It is the default (D108). The type is [`Bbr`]. It uses no part of quinn's
-//! BBR, whose estimate is too high for its window to limit in-flight data. It
-//! measures its own delivery rate and minimum RTT, and computes its window
-//! from them alone (D108).
+//! It is the default (D108). The type is [`Bbr`]. It uses no part of quinn's BBR, whose estimate is
+//! too high for its window to limit in-flight data. It measures its own delivery rate and minimum
+//! RTT, and computes its window from them alone (D108).
 //!
-//! The window is a gain times the delivery rate measured once per round trip
-//! (see `rate.rs`) times the minimum RTT (see `min_rtt.rs`). The gain is 1.25
-//! unless the path's loss has lowered it.
+//! The window is a gain times the delivery rate measured once per round trip (see `rate.rs`) times
+//! the minimum RTT (see `min_rtt.rs`). The gain is 1.25 unless the path's loss has lowered it.
 //!
-//! quinn paces from the window (quinn-proto `src/connection/pacing.rs`,
-//! `Pacer::delay`, which adds 1.25 windows of tokens per smoothed RTT), so the
-//! window also sets the pacing rate. In-flight data sits at the window, and at
-//! 1.25 a quarter of a bandwidth-delay product stands in the bottleneck queue
-//! when the queue can hold it. 1.25 is the highest pacing gain of BBR's
-//! ProbeBW cycle. BBR's window gain of two is a ceiling above a sender that
-//! paces at the estimated rate. In quinn the window is what the sender sends,
-//! so a gain of two keeps a whole bandwidth-delay product queued and loses
-//! packets wherever the queue is shorter than that.
+//! quinn paces from the window (quinn-proto `src/connection/pacing.rs`, `Pacer::delay`, which adds
+//! 1.25 windows of tokens per smoothed RTT), so the window also sets the pacing rate. In-flight
+//! data sits at the window, and at 1.25 a quarter of a bandwidth-delay product stands in the
+//! bottleneck queue when the queue can hold it. 1.25 is the highest pacing gain of BBR's ProbeBW
+//! cycle. BBR's window gain of two is a ceiling above a sender that paces at the estimated rate. In
+//! quinn the window is what the sender sends, so a gain of two keeps a whole bandwidth-delay
+//! product queued and loses packets wherever the queue is shorter than that.
 //!
 //! # States
 //!
-//! - The startup (`startup.rs`): the startup gain of about 2.89 until the
-//!   estimate stops growing or an interval loses more than the base loss
-//!   explains. It returns when the estimate climbs back after a fall. Until
-//!   the first startup has ended, the window is at most the initial window
-//!   plus the bytes acknowledged so far.
-//! - The steady state: the steady gain between 1.05 and 1.25 (`gain.rs`),
-//!   times the factor that covers the path's base loss (`base_loss.rs`).
-//! - A probe (`min_rtt.rs`): half the estimated bandwidth-delay product, and at
-//!   least four packets, while the minimum RTT is measured again and the base
-//!   loss is read.
-//! - A recovery (`recovery.rs`), beside the other states: after a loss,
-//!   in-flight data is held for a round trip.
+//! - The startup (`startup.rs`): the startup gain of about 2.89 until the estimate stops growing or
+//!   an interval loses more than the base loss explains. It returns when the estimate climbs back
+//!   after a fall. Until the first startup has ended, the window is at most the initial window plus
+//!   the bytes acknowledged so far.
+//! - The steady state: the steady gain between 1.05 and 1.25 (`gain.rs`), times the factor that
+//!   covers the path's base loss (`base_loss.rs`).
+//! - A probe (`min_rtt.rs`): half the estimated bandwidth-delay product, and at least four packets,
+//!   while the minimum RTT is measured again and the base loss is read.
+//! - A recovery (`recovery.rs`), beside the other states: after a loss, in-flight data is held for
+//!   a round trip.
 //!
 //! # Invariants
 //!
-//! - Outside a recovery and a probe the window is never below
-//!   `INITIAL_WINDOW` (D121). Until there is a delivery-rate sample and a
-//!   minimum RTT, the window is the initial window.
-//! - The steady gain is at most 1.25, so what is in flight and will arrive is
-//!   at most 1.25 bandwidth-delay products. The base-loss factor adds only
-//!   what the path drops.
+//! - Outside a recovery and a probe the window is never below `INITIAL_WINDOW` (D121). Until there
+//!   is a delivery-rate sample and a minimum RTT, the window is the initial window.
+//! - The steady gain is at most 1.25, so what is in flight and will arrive is at most 1.25
+//!   bandwidth-delay products. The base-loss factor adds only what the path drops.
 //! - The startup gain and the probe window do not take the base-loss factor.
 //! - The recovery window limits the window only after the startup has ended.
-//! - The window is computed when one of its inputs changes and stored,
-//!   because quinn reads it before every packet it sends. The inputs are the
-//!   estimate, the minimum RTT, the probe, the startup with its slow-start
-//!   limit, the steady gain, the base loss, the recovery window and the MTU.
-//! - What the connection's record line reports at its end is counted in
-//!   `record.rs`.
+//! - The window is computed when one of its inputs changes and stored, because quinn reads it
+//!   before every packet it sends. The inputs are the estimate, the minimum RTT, the probe, the
+//!   startup with its slow-start limit, the steady gain, the base loss, the recovery window and the
+//!   MTU.
+//! - What the connection's record line reports at its end is counted in `record.rs`.
 //!
 //! Lab measurements are in `docs/configuration.md`.
 
@@ -85,56 +75,51 @@ pub(crate) use record::Record;
 use recovery::Recovery;
 use startup::Startup;
 
-/// The window a connection starts with, and the floor of the window outside a
-/// probe and a recovery: 200 packets of 1200 bytes, the default initial window
-/// of the BBR in quinn-proto 0.11 (`quinn::congestion::BbrConfig::default()`),
-/// which this controller replaced. On a path whose bandwidth-delay product is
-/// under 192 kB the window is therefore above 1.25 of it. The floor was
+/// The window a connection starts with, and the floor of the window outside a probe and a recovery:
+/// 200 packets of 1200 bytes, the default initial window of the BBR in quinn-proto 0.11
+/// (`quinn::congestion::BbrConfig::default()`), which this controller replaced. On a path whose
+/// bandwidth-delay product is under 192 kB the window is therefore above 1.25 of it. The floor was
 /// measured against larger, smaller and adaptive ones and kept (D121).
 const INITIAL_WINDOW: u64 = 200 * 1200;
 
-/// The probe window as a multiple of the estimated bandwidth-delay product, in
-/// per mille: half, the target of BBRv2's ProbeRTT.
+/// The probe window as a multiple of the estimated bandwidth-delay product, in per mille: half, the
+/// target of BBRv2's ProbeRTT.
 const PROBE_GAIN_PERMILLE: u128 = 500;
 
-/// The window until the estimate stops growing, in per mille: BBR's Startup
-/// gain, 2/ln 2, to three decimals.
+/// The window until the estimate stops growing, in per mille: BBR's Startup gain, 2/ln 2, to three
+/// decimals.
 const STARTUP_GAIN_PERMILLE: u128 = 2_885;
 
-/// The smallest probe window and the smallest recovery window, in packets:
-/// BBR's minimum congestion window.
+/// The smallest probe window and the smallest recovery window, in packets: BBR's minimum congestion
+/// window.
 const MIN_WINDOW_PACKETS: u64 = 4;
 
-/// How old a packet must be, as a multiple of the round-trip time, before
-/// quinn declares it lost once a later packet has been acknowledged.
+/// How old a packet must be, as a multiple of the round-trip time, before quinn declares it lost
+/// once a later packet has been acknowledged.
 ///
-/// quinn's default is 9/8, the value RFC 9002 section 6.1.2 recommends. The
-/// same section notes: "TCP's RACK \[RFC8985\] specifies a slightly larger
-/// threshold, equivalent to 5/4, for a similar purpose." It allows other
-/// values and names what they cost: "Smaller thresholds reduce reordering
-/// resilience and increase spurious retransmissions, and larger thresholds
-/// increase loss detection delay." RFC 8985 section 6.2, step 4, gives RACK's
-/// value: "it starts with a conservative RACK.reo_wnd of RACK.min_RTT/4."
+/// quinn's default is 9/8, the value RFC 9002 section 6.1.2 recommends. The same section notes:
+/// "TCP's RACK \[RFC8985\] specifies a slightly larger threshold, equivalent to 5/4, for a similar
+/// purpose." It allows other values and names what they cost: "Smaller thresholds reduce reordering
+/// resilience and increase spurious retransmissions, and larger thresholds increase loss detection
+/// delay." RFC 8985 section 6.2, step 4, gives RACK's value: "it starts with a conservative
+/// RACK.reo_wnd of RACK.min_RTT/4."
 ///
-/// The round-trip time quinn multiplies is the larger of the smoothed one and
-/// the latest sample, so the allowance for a late packet is a quarter of it:
-/// 15 ms on a 60 ms path. On the reordering path of D116 it declares far fewer
-/// late packets lost than 9/8. A packet that really was lost is sent again an
-/// eighth of a round trip later, which costs throughput where the client's
-/// connection window is tight (D116).
+/// The round-trip time quinn multiplies is the larger of the smoothed one and the latest sample, so
+/// the allowance for a late packet is a quarter of it: 15 ms on a 60 ms path. On the reordering
+/// path of D116 it declares far fewer late packets lost than 9/8. A packet that really was lost is
+/// sent again an eighth of a round trip later, which costs throughput where the client's connection
+/// window is tight (D116).
 ///
-/// `src/quic/transport.rs` gives this value to quinn. The congestion
-/// controller reads it too: a lost packet stays in flight for this many round
-/// trips, and the window covers that on a path with base loss
-/// ([`LOSS_DELAY_EXTRA_PERMILLE`]). It is defined here, beside the window that
-/// reads it, so that the transport imports from this module and this module
-/// imports nothing from the transport.
+/// `src/quic/transport.rs` gives this value to quinn. The congestion controller reads it too: a
+/// lost packet stays in flight for this many round trips, and the window covers that on a path with
+/// base loss ([`LOSS_DELAY_EXTRA_PERMILLE`]). It is defined here, beside the window that reads it,
+/// so that the transport imports from this module and this module imports nothing from the
+/// transport.
 pub(crate) const LOSS_TIME_THRESHOLD: f32 = 1.25;
 
-/// How much longer than a round trip a lost packet stays in flight, in per
-/// mille of a round trip: quinn's time threshold minus one, taken from
-/// [`LOSS_TIME_THRESHOLD`] above so that the two cannot differ. quinn
-/// declares a packet lost once a later one has been acknowledged and its age
+/// How much longer than a round trip a lost packet stays in flight, in per mille of a round trip:
+/// quinn's time threshold minus one, taken from [`LOSS_TIME_THRESHOLD`] above so that the two
+/// cannot differ. quinn declares a packet lost once a later one has been acknowledged and its age
 /// is the threshold times the RTT.
 #[allow(
     clippy::as_conversions,
@@ -185,24 +170,21 @@ impl ControllerFactory for BbrConfig {
     }
 }
 
-/// A controller whose window is at most 1.25 times the measured
-/// bandwidth-delay product, plus what the path's own loss takes out of it.
-/// See the [module documentation](self).
+/// A controller whose window is at most 1.25 times the measured bandwidth-delay product, plus what
+/// the path's own loss takes out of it. See the [module documentation](self).
 #[derive(Debug, Clone)]
 pub(crate) struct Bbr {
     rate: DeliveryRate,
     startup: Startup,
-    /// The minimum RTT and when it was taken or last renewed; `None` before
-    /// the first ACK.
+    /// The minimum RTT and when it was taken or last renewed; `None` before the first ACK.
     min_rtt: Option<(Duration, Instant)>,
-    /// The samples under the minimum that are not confirmed yet, and during a
-    /// probe the lowest samples of the probe.
+    /// The samples under the minimum that are not confirmed yet, and during a probe the lowest
+    /// samples of the probe.
     low: LowSamples,
     /// The probe in progress, if any.
     probe: Option<Probe>,
-    /// quinn's smoothed RTT as it was before the latest ACK frame, since quinn
-    /// updates it after `on_ack` and `on_end_acks`: how long a sample interval
-    /// lasts.
+    /// quinn's smoothed RTT as it was before the latest ACK frame, since quinn updates it after
+    /// `on_ack` and `on_end_acks`: how long a sample interval lasts.
     srtt: Duration,
     mtu: u64,
     /// Bytes acknowledged since the last ACK batch ended.
@@ -211,71 +193,64 @@ pub(crate) struct Bbr {
     lost: u64,
     /// The recovery in progress, if any.
     recovery: Option<Recovery>,
-    /// The slow-start limit of a new connection: the initial window plus the
-    /// bytes acknowledged so far. `None` once the first startup has ended.
+    /// The slow-start limit of a new connection: the initial window plus the bytes acknowledged so
+    /// far. `None` once the first startup has ended.
     slow_start: Option<u64>,
     /// The steady gain and the loss windows that move it.
     gain: Gain,
     /// The path's base loss and the reading in progress.
     base: BaseLoss,
-    /// Whether the minimum RTT's lifetime is treated as over, so that a probe
-    /// starts at the next ACK whose sample is above the minimum RTT, that
-    /// does not find the sender app-limited and that comes while no reading
-    /// is open: set when a startup that lost [`base_loss::EARLY_PROBE_PPM`]
-    /// of its bytes or more ends with no reading kept, again for `repeat`,
-    /// and when `confirm` runs out. The rules of these three fields are in
-    /// the [`probes`] documentation (D117).
+    /// Whether the minimum RTT's lifetime is treated as over, so that a probe starts at the next
+    /// ACK whose sample is above the minimum RTT, that does not find the sender app-limited and
+    /// that comes while no reading is open: set when a startup that lost
+    /// [`base_loss::EARLY_PROBE_PPM`] of its bytes or more ends with no reading kept, again for
+    /// `repeat`, and when `confirm` runs out. The rules of these three fields are in the [`probes`]
+    /// documentation (D117).
     probe_due: bool,
-    /// Whether the early probe repeats: set with `probe_due` at the end of a
-    /// startup. Cleared once a reading is kept, when a probe closes short
-    /// having counted under a quarter of [`READING_PACKETS`] or with its carry
-    /// under [`base_loss::EARLY_PROBE_PPM`] lost, and when a probe is
-    /// unverified or clears the base loss. A probe dropped as an outage leaves
-    /// it as it is. While it is set, a probe whose reading closes short makes
-    /// the next one due at once.
+    /// Whether the early probe repeats: set with `probe_due` at the end of a startup. Cleared once
+    /// a reading is kept, when a probe closes short having counted under a quarter of
+    /// [`READING_PACKETS`] or with its carry under [`base_loss::EARLY_PROBE_PPM`] lost, and when a
+    /// probe is unverified or clears the base loss. A probe dropped as an outage leaves it as it
+    /// is. While it is set, a probe whose reading closes short makes the next one due at once.
     repeat: bool,
-    /// Sample intervals, not counting those of a probe, until the probe that
-    /// confirms a first reading is due.
+    /// Sample intervals, not counting those of a probe, until the probe that confirms a first
+    /// reading is due.
     confirm: Option<usize>,
     /// When the latest reading closed and what became of it, for `line_sim`.
     #[cfg(test)]
     last_closed: Option<(Instant, Closed)>,
-    /// What [`Bbr::exit_packets`] returns; zero runs the startup's exit as it
-    /// was before.
+    /// What [`Bbr::exit_packets`] returns; zero runs the startup's exit as it was before.
     #[cfg(test)]
     exit_packets: u64,
     /// What [`Bbr::compute_cap`] returned when an input last changed.
     cap: Option<u64>,
-    /// What [`Controller::window`] returns: the cap, or the initial window
-    /// while there is none, lowered to the slow-start limit during the first
-    /// startup and to the recovery window after the startup.
+    /// What [`Controller::window`] returns: the cap, or the initial window while there is none,
+    /// lowered to the slow-start limit during the first startup and to the recovery window after
+    /// the startup.
     window: u64,
-    /// The cap and the window in force when the ACK that entered a probe
-    /// arrived, kept until the sample interval that ACK is in has closed, for
-    /// `record`. `None` at every other time.
+    /// The cap and the window in force when the ACK that entered a probe arrived, kept until the
+    /// sample interval that ACK is in has closed, for `record`. `None` at every other time.
     before_probe: Option<(Option<u64>, u64)>,
     /// What the connection's record line reports at its end; see [`Record`].
     record: Record,
-    /// The sum of the times in flight of the bytes acknowledged since the
-    /// last sample interval closed, in byte-microseconds, for `record`.
+    /// The sum of the times in flight of the bytes acknowledged since the last sample interval
+    /// closed, in byte-microseconds, for `record`.
     flight: u128,
-    /// In-flight data as the controller can count it since the last send: what
-    /// the last ACK batch left in flight, less the bytes declared lost since.
-    /// `None` once a packet has been sent after that batch. At zero, the next
-    /// send is the first after an idle period, or an ACK-only packet sent in
-    /// it, which [`DeliveryRate::resume`] tells apart.
+    /// In-flight data as the controller can count it since the last send: what the last ACK batch
+    /// left in flight, less the bytes declared lost since. `None` once a packet has been sent after
+    /// that batch. At zero, the next send is the first after an idle period, or an ACK-only packet
+    /// sent in it, which [`DeliveryRate::resume`] tells apart.
     unsent: Option<u64>,
 }
 
 impl Bbr {
-    /// What the controller has counted for the record line its connection
-    /// ends with.
+    /// What the controller has counted for the record line its connection ends with.
     pub(crate) fn record(&self) -> Record {
         self.record
     }
 
-    /// The part of [`Controller::on_ack`] that is ours, split out because
-    /// [`RttEstimator`] has no public constructor and the tests cannot make one.
+    /// The part of [`Controller::on_ack`] that is ours, split out because [`RttEstimator`] has no
+    /// public constructor and the tests cannot make one.
     fn record_ack(
         &mut self,
         now: Instant,
@@ -295,30 +270,30 @@ impl Bbr {
         if let Some(limit) = &mut self.slow_start {
             *limit = limit.saturating_add(bytes);
         }
-        // A probe holds the window below the path's rate on purpose, so its ACKs
-        // count as app-limited and its low samples do not lower the estimate.
+        // A probe holds the window below the path's rate on purpose, so its ACKs count as
+        // app-limited and its low samples do not lower the estimate.
         let probing = self.probe.is_some();
         self.rate.on_ack(sent, bytes, app_limited || probing);
         self.on_rtt_sample(now, rtt, app_limited);
     }
 
-    /// The packets of the current MTU a startup counts before one interval
-    /// can end it: [`READING_PACKETS`].
+    /// The packets of the current MTU a startup counts before one interval can end it:
+    /// [`READING_PACKETS`].
     #[cfg(not(test))]
     fn exit_packets(&self) -> u64 {
         READING_PACKETS
     }
 
-    /// The packets of the current MTU a startup counts before one interval
-    /// can end it: [`READING_PACKETS`] unless a test has set another value.
+    /// The packets of the current MTU a startup counts before one interval can end it:
+    /// [`READING_PACKETS`] unless a test has set another value.
     #[cfg(test)]
     fn exit_packets(&self) -> u64 {
         self.exit_packets
     }
 
-    /// Runs the controller as it was before it read the base loss: the bound
-    /// of [`BaseLoss`] at zero, so the base loss is always zero, no early
-    /// probe, and the startup's one-interval exit from its first packet.
+    /// Runs the controller as it was before it read the base loss: the bound of [`BaseLoss`] at
+    /// zero, so the base loss is always zero, no early probe, and the startup's one-interval exit
+    /// from its first packet.
     #[cfg(test)]
     fn before_base_loss(&mut self) {
         self.base.bound = 0;
@@ -337,9 +312,8 @@ impl Bbr {
         };
     }
 
-    /// One debug line per delivery-rate sample, with the terms that limit the
-    /// window after the ACK batch that closed it. Off under the shipped
-    /// `volto=info` filter.
+    /// One debug line per delivery-rate sample, with the terms that limit the window after the ACK
+    /// batch that closed it. Off under the shipped `volto=info` filter.
     fn trace(&self, sample: &Sample, in_flight: u64) {
         tracing::debug!(
             sample_bytes_per_sec = sample.rate,
@@ -362,10 +336,9 @@ impl Bbr {
         );
     }
 
-    /// What a closed sample interval moves, in this order: the startup,
-    /// which hands over the interval's acknowledged and lost bytes, the
-    /// record's counts, the early probe after the startup, the steady gain
-    /// and the countdown to the probe that confirms a first reading. The
+    /// What a closed sample interval moves, in this order: the startup, which hands over the
+    /// interval's acknowledged and lost bytes, the record's counts, the early probe after the
+    /// startup, the steady gain and the countdown to the probe that confirms a first reading. The
     /// caller refreshes the window.
     fn on_interval(&mut self, sample: &Sample) {
         let was_ended = self.startup.ended;
@@ -382,14 +355,12 @@ impl Bbr {
             exit_above,
             self.exit_packets() * self.mtu,
         );
-        // The record's counts, with the cap, the window, the minimum RTT, the
-        // base loss and the steady gain that held through the interval. The
-        // startup moves none of them; the steady gain moves below, and the
-        // caller refreshes the cap. A probe's ACKs count as app-limited, so
-        // an interval with a probe in it is left out with the others. The
-        // one exception is the interval the ACK entering a probe closes: it
-        // is counted, and the entry has already set the probe's cap, so the
-        // cap and the window are the ones kept from before the entry.
+        // The record's counts, with the cap, the window, the minimum RTT, the base loss and the
+        // steady gain that held through the interval. The startup moves none of them; the steady
+        // gain moves below, and the caller refreshes the cap. A probe's ACKs count as app-limited,
+        // so an interval with a probe in it is left out with the others. The one exception is the
+        // interval the ACK entering a probe closes: it is counted, and the entry has already set
+        // the probe's cap, so the cap and the window are the ones kept from before the entry.
         if was_ended && !sample.app_limited {
             self.record.count(Counted {
                 length: sample.ack_elapsed,
@@ -422,15 +393,13 @@ impl Bbr {
         self.count_confirm();
     }
 
-    /// The window limit, once there is a delivery-rate sample to compute it
-    /// from: the steady gain times the bandwidth-delay product, the startup
-    /// gain times it until the startup has ended, or half of it during a probe.
-    /// The steady window also covers the base loss `p`: it is multiplied by
-    /// (1 + t p) / (1 - p), where t is [`LOSS_DELAY_EXTRA_PERMILLE`] (D117).
+    /// The window limit, once there is a delivery-rate sample to compute it from: the steady gain
+    /// times the bandwidth-delay product, the startup gain times it until the startup has ended, or
+    /// half of it during a probe. The steady window also covers the base loss `p`: it is multiplied
+    /// by (1 + t p) / (1 - p), where t is [`LOSS_DELAY_EXTRA_PERMILLE`] (D117).
     ///
-    /// Outside a probe the limit is never below [`INITIAL_WINDOW`], so a
-    /// connection that has measured a low rate is never slower to send than a
-    /// fresh one.
+    /// Outside a probe the limit is never below [`INITIAL_WINDOW`], so a connection that has
+    /// measured a low rate is never slower to send than a fresh one.
     fn compute_cap(&self) -> Option<u64> {
         let bandwidth = self.rate.max()?;
         let (min_rtt, _) = self.min_rtt?;
@@ -452,9 +421,8 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
-    /// quinn calls this once per datagram batch, after its packets count as
-    /// in flight (quinn-proto `src/connection/mod.rs`,
-    /// `Connection::poll_transmit`).
+    /// quinn calls this once per datagram batch, after its packets count as in flight (quinn-proto
+    /// `src/connection/mod.rs`, `Connection::poll_transmit`).
     fn on_sent(&mut self, _now: Instant, _bytes: u64, _last_packet_number: u64) {
         if self.unsent.take() == Some(0) {
             self.rate.resume();
@@ -479,8 +447,8 @@ impl Controller for Bbr {
         app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
-        // After the acknowledged packets and before the lost ones, which
-        // `on_congestion_event` takes off.
+        // After the acknowledged packets and before the lost ones, which `on_congestion_event`
+        // takes off.
         self.unsent = Some(in_flight);
         let sample = self.rate.on_end_acks(now, app_limited, self.srtt);
         if let Some(sample) = &sample {
@@ -491,8 +459,8 @@ impl Controller for Bbr {
         let probe_ended = self.update_probe(now, in_flight);
         let closed = self.on_reading(now);
         let recovery_changed = self.update_recovery(now, in_flight);
-        // Nothing above reads the window, so one refresh covers them all. The
-        // slow-start limit moved with the bytes this batch acknowledged.
+        // Nothing above reads the window, so one refresh covers them all. The slow-start limit
+        // moved with the bytes this batch acknowledged.
         if probe_ended || closed || recovery_changed || self.slow_start.is_some() {
             self.refresh();
         }
@@ -508,8 +476,8 @@ impl Controller for Bbr {
         _is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
-        // quinn takes the same bytes out of in-flight data, except those of a
-        // lost MTU probe, which it does not report.
+        // quinn takes the same bytes out of in-flight data, except those of a lost MTU probe, which
+        // it does not report.
         if let Some(unsent) = &mut self.unsent {
             *unsent = unsent.saturating_sub(lost_bytes);
         }

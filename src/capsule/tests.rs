@@ -129,9 +129,9 @@ fn skips_an_unknown_capsule_with_an_empty_value() {
     assert!(decoder.at_capsule_boundary());
 }
 
-/// A stream that ends on the last byte of a skipped capsule ended between
-/// capsules, not inside one. `next_capsule` turns a spent `Skip` into
-/// `Header` before it returns, so no caller sees the decoder in that state.
+/// A stream that ends on the last byte of a skipped capsule ended between capsules, not inside one.
+/// `next_capsule` turns a spent `Skip` into `Header` before it returns, so no caller sees the
+/// decoder in that state.
 #[test]
 fn a_fully_skipped_unknown_capsule_ends_at_a_boundary() {
     let mut decoder = CapsuleDecoder::new();
@@ -139,14 +139,14 @@ fn a_fully_skipped_unknown_capsule_ends_at_a_boundary() {
     assert!(drain(&mut decoder).unwrap().is_empty());
     assert!(decoder.at_capsule_boundary());
 
-    // Not a boundary while bytes are still waiting: this one is the first of
-    // the next capsule's header, which has not arrived whole.
+    // Not a boundary while bytes are still waiting: this one is the first of the next capsule's
+    // header, which has not arrived whole.
     decoder.push(Bytes::from_static(&[0x00]));
     assert!(!decoder.at_capsule_boundary());
 }
 
-/// What [`CapsuleDecoder::buffered_len`] reports: a DATAGRAM value is held
-/// whole, while a header and a skipped value are not held at all.
+/// What [`CapsuleDecoder::buffered_len`] reports: a DATAGRAM value is held whole, while a header
+/// and a skipped value are not held at all.
 #[test]
 fn buffered_len_reports_the_bytes_still_held() {
     let mut decoder = CapsuleDecoder::new();
@@ -182,13 +182,12 @@ fn buffered_len_reports_the_bytes_still_held() {
     );
 }
 
-/// A capsule inside one chunk is a slice of that chunk, and a drained
-/// decoder refers to no chunk at all.
+/// A capsule inside one chunk is a slice of that chunk, and a drained decoder refers to no chunk at
+/// all.
 ///
-/// The second half is the memory bound: a decoder that kept any handle on a
-/// chunk would keep the whole chunk allocated, however little of it was
-/// left undecoded. Only the start of the unfinished capsule at the end is
-/// kept, as a copy.
+/// The second half is the memory bound: a decoder that kept any handle on a chunk would keep the
+/// whole chunk allocated, however little of it was left undecoded. Only the start of the unfinished
+/// capsule at the end is kept, as a copy.
 #[test]
 fn a_drained_decoder_keeps_no_chunk_alive() {
     let mut wire = BytesMut::new();
@@ -250,8 +249,7 @@ fn a_push_before_the_drain_joins_the_chunks() {
     assert!(decoder.at_capsule_boundary());
 }
 
-/// An unknown capsule's value must never be buffered, no matter how large it
-/// claims to be.
+/// An unknown capsule's value must never be buffered, no matter how large it claims to be.
 #[test]
 fn an_unknown_capsule_value_is_discarded_as_it_arrives() {
     let mut header = BytesMut::new();
@@ -330,10 +328,9 @@ fn a_datagram_capsule_without_a_context_id_is_malformed() {
     assert_eq!(decoder.next_capsule(), Err(Error::MalformedDatagram));
 }
 
-/// The tunnel's reader gives a payload of Context ID 0 up to 65527 bytes, the
-/// id of a capsule of another Context ID, and refuses a payload of Context ID 0
-/// one byte longer with H3_DATAGRAM_ERROR (RFC 9298 §5). The longest payload
-/// of another Context ID is not held to that rule.
+/// The tunnel's reader gives a payload of Context ID 0 up to 65527 bytes, the id of a capsule of
+/// another Context ID, and refuses a payload of Context ID 0 one byte longer with H3_DATAGRAM_ERROR
+/// (RFC 9298 §5). The longest payload of another Context ID is not held to that rule.
 #[test]
 fn the_udp_reader_applies_rfc_9298_section_5() {
     let mut decoder = CapsuleDecoder::new();
@@ -391,9 +388,8 @@ fn encoding_matches_the_wire_layout() {
     assert_eq!(&encode_datagram(0, b"hello")[..], b"\x00\x06\x00hello");
 }
 
-/// A header written in front of a payload decodes as the capsule it
-/// stands for, at both edges of each length the Capsule Length varint can
-/// take.
+/// A header written in front of a payload decodes as the capsule it stands for, at both edges of
+/// each length the Capsule Length varint can take.
 #[test]
 fn a_header_written_in_front_of_a_payload_decodes() {
     for (payload_len, expected) in [
@@ -425,11 +421,11 @@ fn a_header_written_in_front_of_a_payload_decodes() {
     }
 }
 
-/// A chunk that ends inside a capsule header is not kept: the bytes of the
-/// unfinished header are copied out, and the decoder lets go of the chunk.
+/// A chunk that ends inside a capsule header is not kept: the bytes of the unfinished header are
+/// copied out, and the decoder lets go of the chunk.
 ///
-/// Otherwise one byte of header would keep a chunk of any size allocated
-/// until the rest of the header arrived.
+/// Otherwise one byte of header would keep a chunk of any size allocated until the rest of the
+/// header arrived.
 #[test]
 fn a_chunk_that_ends_inside_a_header_is_let_go() {
     let mut wire = BytesMut::new();

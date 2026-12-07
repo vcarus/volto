@@ -1,5 +1,4 @@
-//! A server handshake driven by hand, for the `tls` fuzz target and the
-//! benchmark.
+//! A server handshake driven by hand, for the `tls` fuzz target and the benchmark.
 
 use std::sync::Arc;
 
@@ -13,16 +12,15 @@ use super::{EchKey, EchKeySet};
 use crate::hello;
 use crate::quicapi::crypto;
 
-/// The ceiling on what one probed handshake may hold in this provider's own
-/// buffers: the outer ClientHello copy, bounded by libssl's Initial flight
-/// limit `hello::MAX_INITIAL_FLIGHT`, plus the handshake bytes libssl queued
-/// and quinn has not taken, which are the server's own flight (a certificate
-/// chain and a few small messages).
+/// The ceiling on what one probed handshake may hold in this provider's own buffers: the outer
+/// ClientHello copy, bounded by libssl's Initial flight limit `hello::MAX_INITIAL_FLIGHT`, plus the
+/// handshake bytes libssl queued and quinn has not taken, which are the server's own flight (a
+/// certificate chain and a few small messages).
 pub const PROBE_HELD_LIMIT: usize = hello::MAX_INITIAL_FLIGHT + 64 * 1024;
 
-/// A server configuration for [`ProbeSession`]: the certificate and key as
-/// DER, ALPN `h3`, no gate list, and the ECH key if given, as the only key of
-/// its set. Everything else is what `server_config` builds.
+/// A server configuration for [`ProbeSession`]: the certificate and key as DER, ALPN `h3`, no gate
+/// list, and the ECH key if given, as the only key of its set. Everything else is what
+/// `server_config` builds.
 pub fn probe_server_config(
     cert: &[u8],
     key: &[u8],
@@ -36,17 +34,16 @@ pub fn probe_server_config(
 
 /// One server handshake driven by hand rather than by quinn.
 ///
-/// This is how `fuzz/fuzz_targets/tls.rs` reaches the provider: it reads CRYPTO
-/// bytes at the level whose keys quinn would hold, and writes the way quinn's
-/// `Connection::write_crypto` does, so the session moves through its levels as
-/// it would on a real connection. Nothing here is used by the server itself.
+/// This is how `fuzz/fuzz_targets/tls.rs` reaches the provider: it reads CRYPTO bytes at the level
+/// whose keys quinn would hold, and writes the way quinn's `Connection::write_crypto` does, so the
+/// session moves through its levels as it would on a real connection. Nothing here is used by the
+/// server itself.
 pub struct ProbeSession(pub(super) Session);
 
 impl ProbeSession {
-    /// A fresh server session on `config`, for QUIC version 1, with
-    /// `transport_parameters` as the server's own encoded parameters. The
-    /// debug line's work is done whatever the subscriber enables, so that the
-    /// fuzz target, which installs no subscriber, reaches the outer
+    /// A fresh server session on `config`, for QUIC version 1, with `transport_parameters` as the
+    /// server's own encoded parameters. The debug line's work is done whatever the subscriber
+    /// enables, so that the fuzz target, which installs no subscriber, reaches the outer
     /// ClientHello copy.
     pub fn new(config: Arc<ServerConfig>, transport_parameters: &[u8]) -> Result<Self> {
         let mut session = Session::new(config, Version::V1, transport_parameters)?;
@@ -54,16 +51,15 @@ impl ProbeSession {
         Ok(Self(session))
     }
 
-    /// Hands `bytes` to the session at its current level, as quinn hands the
-    /// bytes of one CRYPTO frame. `false` when the session refused them, which
-    /// ends a real connection.
+    /// Hands `bytes` to the session at its current level, as quinn hands the bytes of one CRYPTO
+    /// frame. `false` when the session refused them, which ends a real connection.
     pub fn read(&mut self, bytes: &[u8]) -> bool {
         crypto::Session::read_handshake(&mut self.0, bytes).is_ok()
     }
 
-    /// Takes everything the session has to send, as quinn does after every
-    /// read: one `(level, bytes)` entry per level that had bytes, where the
-    /// level is 0 for Initial, 2 for Handshake and 3 for 1-RTT.
+    /// Takes everything the session has to send, as quinn does after every read: one
+    /// `(level, bytes)` entry per level that had bytes, where the level is 0 for Initial, 2 for
+    /// Handshake and 3 for 1-RTT.
     pub fn write(&mut self) -> Vec<(u8, Vec<u8>)> {
         let mut out = Vec::new();
         loop {
@@ -90,17 +86,15 @@ impl ProbeSession {
         self.0.handshaking
     }
 
-    /// Whether libssl accepted ECH on this session, which it decides when it
-    /// reads a ClientHello. For the tests of the `tls` fuzz target's ECH
-    /// modes: a fixture whose ECH no longer opens would leave them fuzzing the
-    /// outer ClientHello alone, and this is what tells.
+    /// Whether libssl accepted ECH on this session, which it decides when it reads a ClientHello.
+    /// For the tests of the `tls` fuzz target's ECH modes: a fixture whose ECH no longer opens
+    /// would leave them fuzzing the outer ClientHello alone, and this is what tells.
     pub fn ech_accepted(&self) -> bool {
         self.0.ech_accepted()
     }
 
-    /// The bytes this provider holds for the session in its own buffers: the
-    /// outer ClientHello copy and the queued handshake bytes. At most
-    /// [`PROBE_HELD_LIMIT`] if buffering is bounded.
+    /// The bytes this provider holds for the session in its own buffers: the outer ClientHello copy
+    /// and the queued handshake bytes. At most [`PROBE_HELD_LIMIT`] if buffering is bounded.
     pub fn held_bytes(&self) -> usize {
         let queued: usize = self.0.lock().out.iter().map(Vec::len).sum();
         self.0.initial.len() + queued

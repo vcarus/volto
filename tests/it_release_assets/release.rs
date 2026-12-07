@@ -1,6 +1,6 @@
-//! The release build and its workflows: the shared build action, the smoke run,
-//! the strip and machine checks, the gate, the attestation, the cross trigger,
-//! the pinned images and the auto-merge list.
+//! The release build and its workflows: the shared build action, the smoke run, the strip and
+//! machine checks, the gate, the attestation, the cross trigger, the pinned images and the
+//! auto-merge list.
 
 use super::*;
 
@@ -14,17 +14,14 @@ const RELEASE_BUILD: &str = "release-build";
 /// How a workflow step calls [`RELEASE_BUILD`].
 const RELEASE_BUILD_USES: &str = "uses: ./.github/actions/release-build";
 
-/// A green cross build is only evidence about the release build if it *is* the
-/// release build.
+/// A green cross build is only evidence about the release build if it *is* the release build.
 ///
-/// The `build` jobs of release.yml and cross.yml each call [`RELEASE_BUILD`]
-/// once, with their matrix target, and neither workflow names the cross-build
-/// action itself, so neither can build the binary another way. In release.yml
-/// the call comes before the `Package` step, and in cross.yml before the upload
-/// the `installed` job installs from. The build is the same for every target,
-/// so it is evidence about a target only while cross.yml builds that target
-/// too. cross.yml runs when the action changes, and Dependabot watches the
-/// action it pins.
+/// The `build` jobs of release.yml and cross.yml each call [`RELEASE_BUILD`] once, with their
+/// matrix target, and neither workflow names the cross-build action itself, so neither can build
+/// the binary another way. In release.yml the call comes before the `Package` step, and in
+/// cross.yml before the upload the `installed` job installs from. The build is the same for every
+/// target, so it is evidence about a target only while cross.yml builds that target too. cross.yml
+/// runs when the action changes, and Dependabot watches the action it pins.
 #[test]
 fn release_yml_and_cross_yml_run_the_same_release_build() {
     for (name, after) in [
@@ -74,9 +71,9 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
             path.display()
         );
 
-        // The calling step is its name, the call and the target, and nothing
-        // else: an `if:` would skip the build, and `continue-on-error` would
-        // let the job go on past a failed strip check or smoke run.
+        // The calling step is its name, the call and the target, and nothing else: an `if:` would
+        // skip the build, and `continue-on-error` would let the job go on past a failed strip check
+        // or smoke run.
         let steps = job_steps(name, "build");
         let calling = steps
             .iter()
@@ -137,14 +134,12 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
     );
 }
 
-/// No failure in the release build, or in the two workflows that call it, is
-/// let through.
+/// No failure in the release build, or in the two workflows that call it, is let through.
 ///
-/// `continue-on-error: true` on a step lets the job go on past that step's
-/// failure, and on a job lets the jobs that need it run as if it had passed.
-/// Anywhere in [`RELEASE_BUILD`] it turns the strip check or the smoke run into
-/// a log line, and in release.yml it lets a red gate or a failed build reach
-/// the draft.
+/// `continue-on-error: true` on a step lets the job go on past that step's failure, and on a job
+/// lets the jobs that need it run as if it had passed. Anywhere in [`RELEASE_BUILD`] it turns the
+/// strip check or the smoke run into a log line, and in release.yml it lets a red gate or a failed
+/// build reach the draft.
 #[test]
 fn no_failure_in_the_release_build_is_let_through() {
     for relative in [
@@ -165,16 +160,14 @@ fn no_failure_in_the_release_build_is_let_through() {
 
 /// A green cross build is not evidence that the released binary runs.
 ///
-/// [`RELEASE_BUILD`] runs the built binary, after the build, with `--version`
-/// and with `--check-config` on a minimal planted configuration. The build
-/// step cross-builds the committed lockfile in release mode for the target it
-/// is given, from an action pinned to a commit.
+/// [`RELEASE_BUILD`] runs the built binary, after the build, with `--version` and with
+/// `--check-config` on a minimal planted configuration. The build step cross-builds the committed
+/// lockfile in release mode for the target it is given, from an action pinned to a commit.
 ///
-/// The run is gated to `x86_64-unknown-linux-musl` because the aarch64 artifact
-/// cannot execute on the x86_64 runner. The aarch64 artifact is still covered by
-/// the strip assertion and by the packaging assertion in release.yml. Both
-/// workflows call the action, and release.yml before it packages
-/// ([`release_yml_and_cross_yml_run_the_same_release_build`]).
+/// The run is gated to `x86_64-unknown-linux-musl` because the aarch64 artifact cannot execute on
+/// the x86_64 runner. The aarch64 artifact is still covered by the strip assertion and by the
+/// packaging assertion in release.yml. Both workflows call the action, and release.yml before it
+/// packages ([`release_yml_and_cross_yml_run_the_same_release_build`]).
 #[test]
 fn the_released_binary_is_executed_before_publishing() {
     let steps = composite_steps(RELEASE_BUILD);
@@ -227,8 +220,8 @@ fn the_released_binary_is_executed_before_publishing() {
              `{needle}`:\n{text}"
         );
     }
-    // The two runs are whole lines of the block, under `set -euo pipefail`,
-    // and nothing in the step lets a failure of either through.
+    // The two runs are whole lines of the block, under `set -euo pipefail`, and nothing in the step
+    // lets a failure of either through.
     let run = run_block(step);
     assert_eq!(
         run.first().map(String::as_str),
@@ -256,19 +249,17 @@ fn the_released_binary_is_executed_before_publishing() {
 /// The release build proves the binary is stripped, for every target.
 ///
 /// `strip = true` in Cargo.toml is what strips the binary
-/// ([`the_package_table_repeats_the_strip_setting`]), and nothing but this
-/// check sees a release binary that keeps its symbols. It runs in
-/// [`RELEASE_BUILD`] after the build, on the binary where the build left it,
-/// with no condition, so both targets are checked on every cross.yml run and
-/// before release.yml packages. Its floor fails a reader that found no
-/// `.text` section. It is written once: neither workflow runs readelf itself.
+/// ([`the_package_table_repeats_the_strip_setting`]), and nothing but this check sees a release
+/// binary that keeps its symbols. It runs in [`RELEASE_BUILD`] after the build, on the binary where
+/// the build left it, with no condition, so both targets are checked on every cross.yml run and
+/// before release.yml packages. Its floor fails a reader that found no `.text` section. It is
+/// written once: neither workflow runs readelf itself.
 ///
-/// The same step reads the machine field of the ELF header with `readelf -h`
-/// and fails unless it is the target's: `Advanced Micro Devices X86-64` for an
-/// `x86_64-` target and `AArch64` for an `aarch64-` one, the names GNU
-/// readelf prints after `Machine:`. The aarch64 binary is never executed, so
-/// nothing else would see an archive that carries a binary of the other
-/// machine. Every target of the release matrix has its arm.
+/// The same step reads the machine field of the ELF header with `readelf -h` and fails unless it is
+/// the target's: `Advanced Micro Devices X86-64` for an `x86_64-` target and `AArch64` for an
+/// `aarch64-` one, the names GNU readelf prints after `Machine:`. The aarch64 binary is never
+/// executed, so nothing else would see an archive that carries a binary of the other machine. Every
+/// target of the release matrix has its arm.
 #[test]
 fn the_release_build_checks_that_the_binary_is_stripped() {
     let steps = composite_steps(RELEASE_BUILD);
@@ -308,8 +299,8 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
         );
     }
 
-    // What makes each check fail the step: bash, `set -euo pipefail` first,
-    // and after each `||` an error that ends in `exit 1`.
+    // What makes each check fail the step: bash, `set -euo pipefail` first, and after each `||` an
+    // error that ends in `exit 1`.
     assert!(
         step.iter().any(|line| line == "shell: bash"),
         "the strip check of the {RELEASE_BUILD} action no longer runs in bash:\n{}",
@@ -346,8 +337,8 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
         );
     }
 
-    // The machine check: one arm per architecture and a failure for any other
-    // target, then the `Machine:` field of the header compared whole.
+    // The machine check: one arm per architecture and a failure for any other target, then the
+    // `Machine:` field of the header compared whole.
     let mut from = 0;
     for line in [
         "case \"${{ inputs.target }}\" in",
@@ -377,9 +368,9 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
         );
     }
 
-    // Nothing passes cargo another strip setting than Cargo.toml's: not the
-    // environment of the action or of a workflow that calls it, and not cross,
-    // which hands the build only the variables Cross.toml passes through.
+    // Nothing passes cargo another strip setting than Cargo.toml's: not the environment of the
+    // action or of a workflow that calls it, and not cross, which hands the build only the
+    // variables Cross.toml passes through.
     for relative in [
         ".github/actions/release-build/action.yml",
         ".github/workflows/release.yml",
@@ -414,11 +405,10 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
     }
 }
 
-/// The workflow must not publish. A published release without `SHA256SUMS.sig`
-/// is one every host refuses and the README's one-line install fails on, and
-/// the signature is made off GitHub, after the provenance of the tarballs has
-/// been checked. So the release step leaves a draft, and the job attests the
-/// tarballs it uploads.
+/// The workflow must not publish. A published release without `SHA256SUMS.sig` is one every host
+/// refuses and the README's one-line install fails on, and the signature is made off GitHub, after
+/// the provenance of the tarballs has been checked. So the release step leaves a draft, and the job
+/// attests the tarballs it uploads.
 #[test]
 fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
     let code: Vec<String> = workflow_code("release.yml")
@@ -444,8 +434,8 @@ fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
         "release.yml no longer attests the provenance of the tarballs"
     );
 
-    // `draft: true` has to belong to the step that creates the release, which
-    // is the last step of the file.
+    // `draft: true` has to belong to the step that creates the release, which is the last step of
+    // the file.
     let release_step = code
         .iter()
         .position(|line| line.starts_with("- uses: softprops/action-gh-release@"))
@@ -461,8 +451,8 @@ fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
         "a step now follows the one that creates the release; check that it cannot publish"
     );
 
-    // That step is the only thing in the file that writes a release, and the
-    // only `draft:` line is its `draft: true`.
+    // That step is the only thing in the file that writes a release, and the only `draft:` line is
+    // its `draft: true`.
     for writer in ["gh release", "gh api", "--draft=false", "softprops/"] {
         let found: Vec<&&str> = code.iter().filter(|line| line.contains(writer)).collect();
         let allowed = usize::from(writer == "softprops/");
@@ -510,13 +500,12 @@ fn the_release_workflow_attests_its_tarballs_and_leaves_a_draft() {
 
 /// And it is only evidence at all if editing release.yml runs it.
 ///
-/// One occurrence on each side of the `pull_request:` key rather than two
-/// anywhere in the file. The property is "one under `push` and one under
-/// `pull_request`", and a count of two is also what moving both entries under
-/// `push:` produces, which is precisely the failure the reasoning below
-/// describes: a pull request that only the `push` filter named would run the
-/// check after the merge that needed it. Exact counts rather than minima here,
-/// because "one on each side" is the whole property.
+/// One occurrence on each side of the `pull_request:` key rather than two anywhere in the file. The
+/// property is "one under `push` and one under `pull_request`", and a count of two is also what
+/// moving both entries under `push:` produces, which is precisely the failure the reasoning below
+/// describes: a pull request that only the `push` filter named would run the check after the merge
+/// that needed it. Exact counts rather than minima here, because "one on each side" is the whole
+/// property.
 #[test]
 fn editing_release_yml_triggers_the_cross_workflow() {
     let entry = "- .github/workflows/release.yml";
@@ -547,13 +536,11 @@ fn cross_trigger_halves() -> (Vec<String>, Vec<String>) {
 
 /// The release gate counts only a push run on `main`.
 ///
-/// A `pull_request` run reports the pull request's head commit as its SHA, so
-/// a query by commit alone also finds it. That run tested the merge with the
-/// base rather than the commit, and its scrub gate does not fail when the
-/// secret is missing, as it is on a pull request from a fork or from
-/// Dependabot. The query asks GitHub for push runs on `main`, and the `jq`
-/// filter that counts green runs checks the same two fields again, so neither
-/// half alone decides.
+/// A `pull_request` run reports the pull request's head commit as its SHA, so a query by commit
+/// alone also finds it. That run tested the merge with the base rather than the commit, and its
+/// scrub gate does not fail when the secret is missing, as it is on a pull request from a fork or
+/// from Dependabot. The query asks GitHub for push runs on `main`, and the `jq` filter that counts
+/// green runs checks the same two fields again, so neither half alone decides.
 #[test]
 fn the_release_gate_counts_only_a_push_run_on_main() {
     let code = job_code("release.yml", "ci-passed");
@@ -611,9 +598,9 @@ fn the_release_gate_counts_only_a_push_run_on_main() {
         "the release gate finds no green run and does not exit 1: {code:#?}"
     );
 
-    // And the jobs after it wait for it: `build` needs the gate and `release`
-    // needs `build`, and neither runs under a condition of its own, which
-    // `if: always()` would turn into a run past a failed gate.
+    // And the jobs after it wait for it: `build` needs the gate and `release` needs `build`, and
+    // neither runs under a condition of its own, which `if: always()` would turn into a run past a
+    // failed gate.
     for (job, needs) in [("build", "needs: ci-passed"), ("release", "needs: build")] {
         let lines = job_lines("release.yml", job);
         let keys: Vec<&str> = lines
@@ -632,14 +619,12 @@ fn the_release_gate_counts_only_a_push_run_on_main() {
     }
 }
 
-/// The Package step packages the binary the release build checked, under the
-/// crate's own version.
+/// The Package step packages the binary the release build checked, under the crate's own version.
 ///
-/// deploy.sh decides "already deployed" by comparing `volto --version` with
-/// the release tag, so a tag that is not the crate's version makes every
-/// timered host reinstall every day; the step refuses one. The binary it
-/// copies is the one [`RELEASE_BUILD`] left for the matrix target, and the
-/// tarball is the directory it filled.
+/// deploy.sh decides "already deployed" by comparing `volto --version` with the release tag, so a
+/// tag that is not the crate's version makes every timered host reinstall every day; the step
+/// refuses one. The binary it copies is the one [`RELEASE_BUILD`] left for the matrix target, and
+/// the tarball is the directory it filled.
 #[test]
 fn the_package_step_packages_the_checked_binary_under_the_crates_version() {
     let steps = job_steps("release.yml", "build");
@@ -698,11 +683,10 @@ fn the_package_step_packages_the_checked_binary_under_the_crates_version() {
 
 /// The cached packages are saved straight after apt wrote them.
 ///
-/// A later job installs what the cache restores with `sudo dpkg -i`, with no
-/// signature or hash check. `actions/cache` saves in its post step, at the end
-/// of the job, so every step after the install (build scripts, `pip install`,
-/// Go modules) could change the files that are saved. The split actions save
-/// in the step right after the install, before the job runs anything else.
+/// A later job installs what the cache restores with `sudo dpkg -i`, with no signature or hash
+/// check. `actions/cache` saves in its post step, at the end of the job, so every step after the
+/// install (build scripts, `pip install`, Go modules) could change the files that are saved. The
+/// split actions save in the step right after the install, before the job runs anything else.
 #[test]
 fn the_cached_packages_are_saved_before_the_job_runs_anything_else() {
     let steps = composite_steps("cmake-libclang");
@@ -755,11 +739,10 @@ fn the_cached_packages_are_saved_before_the_job_runs_anything_else() {
 
 /// The release binaries are built in images pinned by digest.
 ///
-/// Without `Cross.toml`, cross runs its default image for each target by tag,
-/// and a tag can be moved. Each target's image is named by tag and digest in a
-/// Dockerfile of its own, which Dependabot's `docker` entry watches, so an
-/// update arrives as a pull request that runs cross.yml. The digest is not
-/// checked here, only its form: a test that ran offline could not look it up.
+/// Without `Cross.toml`, cross runs its default image for each target by tag, and a tag can be
+/// moved. Each target's image is named by tag and digest in a Dockerfile of its own, which
+/// Dependabot's `docker` entry watches, so an update arrives as a pull request that runs cross.yml.
+/// The digest is not checked here, only its form: a test that ran offline could not look it up.
 #[test]
 fn every_release_target_is_built_in_an_image_pinned_by_digest() {
     let root = repo_root();
@@ -844,8 +827,8 @@ fn every_release_target_is_built_in_an_image_pinned_by_digest() {
          would never be updated"
     );
 
-    // An image bump changes only these two paths, so cross.yml has to run on
-    // them to build the release targets in the new image.
+    // An image bump changes only these two paths, so cross.yml has to run on them to build the
+    // release targets in the new image.
     let (under_push, under_pull_request) = cross_trigger_halves();
     for entry in ["- Cross.toml", "- .github/cross/**"] {
         for (key, half) in [("push", &under_push), ("pull_request", &under_pull_request)] {
@@ -862,8 +845,8 @@ fn every_release_target_is_built_in_an_image_pinned_by_digest() {
 // Auto-merge reaches the interop manifests and nothing else
 // ---------------------------------------------------------------------------
 
-/// The files a Dependabot pull request may change and still be merged without
-/// a person: the manifests of the three interop clients Dependabot watches.
+/// The files a Dependabot pull request may change and still be merged without a person: the
+/// manifests of the three interop clients Dependabot watches.
 const AUTO_MERGED_MANIFESTS: [&str; 5] = [
     "tests/interop/go.mod",
     "tests/interop/go.sum",
@@ -872,16 +855,14 @@ const AUTO_MERGED_MANIFESTS: [&str; 5] = [
     "tests/interop/aioquic/requirements.txt",
 ];
 
-/// `dependabot-auto-merge.yml` holds a token that can merge, so what it may
-/// merge and what it may run are both pinned here.
+/// `dependabot-auto-merge.yml` holds a token that can merge, so what it may merge and what it may
+/// run are both pinned here.
 ///
-/// It names the manifests twice, as the trigger's `paths` and as the allow
-/// list its step compares the changed files with. The trigger starts the run
-/// when one changed file matches; the allow list refuses the pull request when
-/// one changed file does not. Each list alone would let a manifest be added in
-/// one place only. The workflow uses no action, so it checks out nothing and
-/// runs no code of the pull request, and every merge call it makes is one that
-/// waits for branch protection.
+/// It names the manifests twice, as the trigger's `paths` and as the allow list its step compares
+/// the changed files with. The trigger starts the run when one changed file matches; the allow list
+/// refuses the pull request when one changed file does not. Each list alone would let a manifest be
+/// added in one place only. The workflow uses no action, so it checks out nothing and runs no code
+/// of the pull request, and every merge call it makes is one that waits for branch protection.
 #[test]
 fn auto_merge_reaches_only_the_interop_manifests() {
     let root = repo_root();

@@ -18,8 +18,8 @@ use crate::varint::{len_u64, put_varint};
 /// How long any one step may take before the test fails rather than waits.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The idle bound both halves are given. Shorter than [`TIMEOUT`], so a wait
-/// that only the bound ends still ends inside a test's patience.
+/// The idle bound both halves are given. Shorter than [`TIMEOUT`], so a wait that only the bound
+/// ends still ends inside a test's patience.
 const IDLE: Duration = Duration::from_secs(3);
 
 /// quinn's default send window, which is the value the server sets.
@@ -88,9 +88,8 @@ fn server_settings() -> Vec<u8> {
     ])
 }
 
-/// A HEADERS frame carrying `lines` as a static-table-only encoder writes
-/// them. The encoder copies any bytes, so a test can write lines no
-/// conformant server would.
+/// A HEADERS frame carrying `lines` as a static-table-only encoder writes them. The encoder copies
+/// any bytes, so a test can write lines no conformant server would.
 fn headers(lines: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut block = BytesMut::new();
     qpack::encode(&mut block, lines.iter().copied());
@@ -119,8 +118,8 @@ async fn read_exactly(reader: &mut Reader, want: usize) -> Vec<u8> {
     got
 }
 
-/// The client half over a loopback connection whose server side the test
-/// writes by hand, frame by frame.
+/// The client half over a loopback connection whose server side the test writes by hand, frame by
+/// frame.
 struct Raw {
     client: ClientConnection,
     server: quicapi::Connection,
@@ -147,8 +146,8 @@ impl Raw {
         }
     }
 
-    /// Opens a unidirectional stream from the server and writes `bytes` on
-    /// it, the stream type included.
+    /// Opens a unidirectional stream from the server and writes `bytes` on it, the stream type
+    /// included.
     async fn uni(&self, bytes: &[u8]) -> quicapi::SendStream {
         let mut send = self.server.open_uni().await.expect("open a stream");
         send.write_all(bytes).await.expect("write the stream");
@@ -192,8 +191,8 @@ impl Raw {
         }
     }
 
-    /// Answers a fresh request with `wire` and returns what the client made
-    /// of it, with the exchange.
+    /// Answers a fresh request with `wire` and returns what the client made of it, with the
+    /// exchange.
     async fn answer(&self, wire: &[u8]) -> (Result<ConnectResponse, StreamError>, Exchange) {
         let mut exchange = self.request().await;
         exchange
@@ -205,8 +204,8 @@ impl Raw {
         (response, exchange)
     }
 
-    /// Answers a fresh request with `wire` and asserts that the client, while
-    /// reading it, closes the whole connection with `code`.
+    /// Answers a fresh request with `wire` and asserts that the client, while reading it, closes
+    /// the whole connection with `code`.
     async fn assert_answer_closes(&self, wire: &[u8], code: Code) {
         let (response, _exchange) = self.answer(wire).await;
         match response {
@@ -217,8 +216,8 @@ impl Raw {
         assert_eq!(self.closed_with().await, code);
     }
 
-    /// Asserts that a fresh request on the connection still gets an answer,
-    /// which is what "the connection lives" means here.
+    /// Asserts that a fresh request on the connection still gets an answer, which is what "the
+    /// connection lives" means here.
     async fn assert_alive(&self) {
         let (response, _exchange) = self.answer(&headers(&[(b":status", b"200")])).await;
         let response = response.expect("the connection still carries requests");
@@ -267,8 +266,8 @@ fn assert_stream_error(response: Result<ConnectResponse, StreamError>, code: Cod
 // Against the server half
 // ---------------------------------------------------------------------------
 
-/// The tunnel's first bytes go out behind the CONNECT, before the client has
-/// read the response, and reach the server in the order they were written.
+/// The tunnel's first bytes go out behind the CONNECT, before the client has read the response, and
+/// reach the server in the order they were written.
 #[tokio::test]
 async fn early_bytes_reach_the_server_in_order_before_the_response_is_read() {
     let (client, mut server) = both_halves().await;
@@ -317,9 +316,8 @@ async fn early_bytes_reach_the_server_in_order_before_the_response_is_read() {
     assert_eq!(read_exactly(&mut tunnel, 5).await, b"reply");
 }
 
-/// A refusal hands the caller the status and fields and no tunnel. The
-/// caller then resets its writer, and the server's reader meets
-/// H3_REQUEST_CANCELLED after the early bytes.
+/// A refusal hands the caller the status and fields and no tunnel. The caller then resets its
+/// writer, and the server's reader meets H3_REQUEST_CANCELLED after the early bytes.
 #[tokio::test]
 async fn a_refused_request_gets_its_status_and_no_tunnel() {
     let (client, mut server) = both_halves().await;
@@ -398,8 +396,8 @@ async fn a_refused_request_gets_its_status_and_no_tunnel() {
     );
 }
 
-/// The server's GOAWAY reaches the client's watcher with its identifier, and
-/// the client sends no new request afterwards (RFC 9114 §5.2).
+/// The server's GOAWAY reaches the client's watcher with its identifier, and the client sends no
+/// new request afterwards (RFC 9114 §5.2).
 #[tokio::test]
 async fn a_goaway_from_the_server_reaches_the_watcher() {
     let (client, mut server) = both_halves().await;
@@ -432,9 +430,8 @@ async fn a_goaway_from_the_server_reaches_the_watcher() {
     assert!(refused_after_goaway(&refused), "{refused}");
 }
 
-/// Only the refusal after GOAWAY satisfies [`refused_after_goaway`]: not a
-/// reset by the server with the same code, not a local error with the same
-/// code and another text, and no other failure.
+/// Only the refusal after GOAWAY satisfies [`refused_after_goaway`]: not a reset by the server with
+/// the same code, not a local error with the same code and another text, and no other failure.
 #[test]
 fn only_the_refusal_after_goaway_is_taken_for_it() {
     for other in [
@@ -459,8 +456,8 @@ fn only_the_refusal_after_goaway_is_taken_for_it() {
     }
 }
 
-/// A client that drops its connection closes it, and the server reads that
-/// as H3_NO_ERROR, which is a goodbye and not a violation.
+/// A client that drops its connection closes it, and the server reads that as H3_NO_ERROR, which is
+/// a goodbye and not a violation.
 #[tokio::test]
 async fn a_close_by_the_client_reaches_the_server_as_no_error() {
     let (client, mut server) = both_halves().await;
@@ -479,8 +476,7 @@ async fn a_close_by_the_client_reaches_the_server_as_no_error() {
     );
 }
 
-/// A close by the server reaches the client's wait for the end, as
-/// H3_NO_ERROR.
+/// A close by the server reaches the client's wait for the end, as H3_NO_ERROR.
 #[tokio::test]
 async fn a_close_by_the_server_reaches_the_client_as_no_error() {
     let (client, server) = both_halves().await;
@@ -497,8 +493,7 @@ async fn a_close_by_the_server_reaches_the_client_as_no_error() {
     );
 }
 
-/// The server half's SETTINGS reach the client: datagrams and extended
-/// CONNECT are both on.
+/// The server half's SETTINGS reach the client: datagrams and extended CONNECT are both on.
 #[tokio::test]
 async fn the_servers_settings_reach_the_client() {
     let (client, _server) = both_halves().await;
@@ -583,8 +578,8 @@ async fn a_max_push_id_from_the_server_is_refused() {
     assert_eq!(raw.closed_with().await, Code::H3_FRAME_UNEXPECTED);
 }
 
-/// RFC 9114 §7.2.6: a server's GOAWAY names a client-initiated
-/// bidirectional stream, whose id is a multiple of four.
+/// RFC 9114 §7.2.6: a server's GOAWAY names a client-initiated bidirectional stream, whose id is a
+/// multiple of four.
 #[tokio::test]
 async fn a_goaway_naming_another_kind_of_stream_is_refused() {
     for identifier in [1, 2, 3, 6] {
@@ -618,8 +613,8 @@ async fn a_goaway_that_grows_is_refused() {
     );
 }
 
-/// RFC 9114 §7.2.3: no push ID is allowed on a connection where this client
-/// sent no MAX_PUSH_ID, so every CANCEL_PUSH names one past the limit.
+/// RFC 9114 §7.2.3: no push ID is allowed on a connection where this client sent no MAX_PUSH_ID, so
+/// every CANCEL_PUSH names one past the limit.
 #[tokio::test]
 async fn a_cancel_push_is_refused() {
     let raw = Raw::start().await;
@@ -647,8 +642,7 @@ async fn a_second_control_stream_is_refused() {
     assert_eq!(raw.closed_with().await, Code::H3_STREAM_CREATION_ERROR);
 }
 
-/// RFC 8441 §3: the value is 0 or 1. Our rule makes any other value from a
-/// server a settings error.
+/// RFC 8441 §3: the value is 0 or 1. Our rule makes any other value from a server a settings error.
 #[tokio::test]
 async fn an_enable_connect_protocol_outside_0_and_1_is_refused() {
     let raw = Raw::start().await;
@@ -658,8 +652,8 @@ async fn an_enable_connect_protocol_outside_0_and_1_is_refused() {
     assert_eq!(raw.closed_with().await, Code::H3_SETTINGS_ERROR);
 }
 
-/// RFC 9114 §9: a frame of an unknown type on the control stream is passed
-/// over, and the stream goes on.
+/// RFC 9114 §9: a frame of an unknown type on the control stream is passed over, and the stream
+/// goes on.
 #[tokio::test]
 async fn an_unknown_frame_on_the_control_stream_is_passed_over() {
     let raw = Raw::start().await;
@@ -703,8 +697,8 @@ async fn a_bidirectional_stream_from_the_server_is_refused() {
 // The response stream
 // ---------------------------------------------------------------------------
 
-/// RFC 9114 §7.2.5 with §4.6: no push ID is allowed, so a PUSH_PROMISE on a
-/// response stream names one past the limit.
+/// RFC 9114 §7.2.5 with §4.6: no push ID is allowed, so a PUSH_PROMISE on a response stream names
+/// one past the limit.
 #[tokio::test]
 async fn a_push_promise_on_a_response_stream_is_refused() {
     let raw = Raw::start().await;
@@ -720,8 +714,8 @@ async fn data_before_the_response_is_refused() {
         .await;
 }
 
-/// RFC 9114 §4.1: an interim response carries no content, so DATA after one
-/// is an invalid sequence too.
+/// RFC 9114 §4.1: an interim response carries no content, so DATA after one is an invalid sequence
+/// too.
 #[tokio::test]
 async fn data_after_an_interim_response_is_refused() {
     let raw = Raw::start().await;
@@ -731,8 +725,8 @@ async fn data_after_an_interim_response_is_refused() {
         .await;
 }
 
-/// RFC 9114 §7.2.4, §7.2.3, §7.2.7 and §7.2.6: SETTINGS, CANCEL_PUSH,
-/// MAX_PUSH_ID and GOAWAY belong on the control stream only.
+/// RFC 9114 §7.2.4, §7.2.3, §7.2.7 and §7.2.6: SETTINGS, CANCEL_PUSH, MAX_PUSH_ID and GOAWAY belong
+/// on the control stream only.
 #[tokio::test]
 async fn control_frames_on_a_response_stream_are_refused() {
     for wire in [
@@ -747,8 +741,8 @@ async fn control_frames_on_a_response_stream_are_refused() {
     }
 }
 
-/// RFC 9114 §4.1.2: a malformed response is a stream error. The client stops
-/// the receiving side with H3_MESSAGE_ERROR, and the connection carries on.
+/// RFC 9114 §4.1.2: a malformed response is a stream error. The client stops the receiving side
+/// with H3_MESSAGE_ERROR, and the connection carries on.
 #[tokio::test]
 async fn a_malformed_response_is_a_stream_error() {
     let raw = Raw::start().await;
@@ -787,8 +781,8 @@ async fn a_malformed_response_is_a_stream_error() {
     raw.assert_alive().await;
 }
 
-/// RFC 9110 §15.2: interim responses are read and passed over, and so are
-/// frames of unknown types, before the response and on the tunnel.
+/// RFC 9110 §15.2: interim responses are read and passed over, and so are frames of unknown types,
+/// before the response and on the tunnel.
 #[tokio::test]
 async fn interim_responses_and_unknown_frames_are_passed_over() {
     let raw = Raw::start().await;
@@ -829,8 +823,8 @@ async fn a_frame_other_than_data_on_the_tunnel_is_refused() {
     assert_eq!(raw.closed_with().await, Code::H3_FRAME_UNEXPECTED);
 }
 
-/// A response that is not 2xx is read without its body: the response side
-/// is stopped with H3_REQUEST_CANCELLED.
+/// A response that is not 2xx is read without its body: the response side is stopped with
+/// H3_REQUEST_CANCELLED.
 #[tokio::test]
 async fn the_body_of_a_refusal_is_not_read() {
     let raw = Raw::start().await;
@@ -848,9 +842,9 @@ async fn the_body_of_a_refusal_is_not_read() {
     raw.assert_alive().await;
 }
 
-/// The field section size this client advertises is enforced on the frame
-/// that carries a response: a HEADERS frame announcing more is answered on
-/// its stream with H3_EXCESSIVE_LOAD, and the connection lives.
+/// The field section size this client advertises is enforced on the frame that carries a response:
+/// a HEADERS frame announcing more is answered on its stream with H3_EXCESSIVE_LOAD, and the
+/// connection lives.
 #[tokio::test]
 async fn an_oversized_response_is_a_stream_error() {
     let raw = Raw::start().await;
@@ -863,8 +857,8 @@ async fn an_oversized_response_is_a_stream_error() {
     raw.assert_alive().await;
 }
 
-/// The same bound on the decoded size: a section inside the frame cap whose
-/// fields add up past the advertised size.
+/// The same bound on the decoded size: a section inside the frame cap whose fields add up past the
+/// advertised size.
 #[tokio::test]
 async fn a_response_past_the_advertised_section_size_is_a_stream_error() {
     let raw = Raw::start().await;
@@ -877,8 +871,8 @@ async fn a_response_past_the_advertised_section_size_is_a_stream_error() {
     raw.assert_alive().await;
 }
 
-/// The zero QPACK table: a field line that names a dynamic entry closes the
-/// connection (RFC 9204 §2.2.3).
+/// The zero QPACK table: a field line that names a dynamic entry closes the connection (RFC 9204
+/// §2.2.3).
 #[tokio::test]
 async fn a_dynamic_table_reference_in_a_response_is_refused() {
     let raw = Raw::start().await;
@@ -890,8 +884,8 @@ async fn a_dynamic_table_reference_in_a_response_is_refused() {
     .await;
 }
 
-/// A response stream that ends before its final response carries no
-/// response, which is a stream error.
+/// A response stream that ends before its final response carries no response, which is a stream
+/// error.
 #[tokio::test]
 async fn a_response_stream_that_ends_early_is_a_stream_error() {
     let raw = Raw::start().await;
@@ -929,8 +923,8 @@ async fn a_reset_in_place_of_the_response_is_reported() {
     }
 }
 
-/// A pending response dropped unread stops the response side with
-/// H3_REQUEST_CANCELLED (RFC 9114 §4.1.1).
+/// A pending response dropped unread stops the response side with H3_REQUEST_CANCELLED (RFC 9114
+/// §4.1.1).
 #[tokio::test]
 async fn a_pending_response_dropped_unread_cancels_the_request() {
     let raw = Raw::start().await;
@@ -943,8 +937,8 @@ async fn a_pending_response_dropped_unread_cancels_the_request() {
     );
 }
 
-/// A `response()` future dropped before the response arrives stops the
-/// response side with H3_REQUEST_CANCELLED too.
+/// A `response()` future dropped before the response arrives stops the response side with
+/// H3_REQUEST_CANCELLED too.
 #[tokio::test]
 async fn a_response_read_abandoned_midway_cancels_the_request() {
     let raw = Raw::start().await;
@@ -974,8 +968,7 @@ async fn an_invalid_authority_is_not_sent() {
     raw.assert_alive().await;
 }
 
-/// The request carries `:method` and `:authority` and then the caller's
-/// fields, and nothing else.
+/// The request carries `:method` and `:authority` and then the caller's fields, and nothing else.
 #[tokio::test]
 async fn the_request_carries_only_method_authority_and_the_callers_fields() {
     let raw = Raw::start().await;
@@ -1013,13 +1006,12 @@ async fn the_request_carries_only_method_authority_and_the_callers_fields() {
 // Extended CONNECT with HTTP Datagrams
 // ---------------------------------------------------------------------------
 
-/// The `:protocol` and `:path` every extended CONNECT in these tests sends,
-/// to [`AUTHORITY`]. This module gives them no meaning.
+/// The `:protocol` and `:path` every extended CONNECT in these tests sends, to [`AUTHORITY`]. This
+/// module gives them no meaning.
 const PROTOCOL: &str = "example-protocol";
 const PATH: &str = "/example/path/";
 
-/// Sends an extended CONNECT and accepts it on the server half, which has
-/// not answered it yet.
+/// Sends an extended CONNECT and accepts it on the server half, which has not answered it yet.
 async fn extended_exchange(
     client: &ClientConnection,
     server: &mut Connection,
@@ -1036,8 +1028,8 @@ async fn extended_exchange(
     (request, stream)
 }
 
-/// The server half reads the extended CONNECT with every pseudo-header field
-/// as sent, and the caller's fields after them.
+/// The server half reads the extended CONNECT with every pseudo-header field as sent, and the
+/// caller's fields after them.
 #[tokio::test]
 async fn an_extended_connect_is_read_by_the_server_half() {
     let (client, mut server) = both_halves().await;
@@ -1070,8 +1062,8 @@ async fn an_extended_connect_is_read_by_the_server_half() {
     );
 }
 
-/// The first `len` bytes of the next request stream the raw server accepts,
-/// with the stream's two sides kept so it stays open.
+/// The first `len` bytes of the next request stream the raw server accepts, with the stream's two
+/// sides kept so it stays open.
 async fn first_request_bytes(
     server: &quicapi::Connection,
     len: usize,
@@ -1089,22 +1081,20 @@ async fn first_request_bytes(
 }
 
 /// The first capacity `headers_frame` reserves for a HEADERS frame: the
-/// `BytesMut::with_capacity(256)` in `src/h3/stream/writer.rs`. When that
-/// value changes, change this one with it, and lengthen the credential of
-/// [`a_requests_headers_frame_is_its_frame_header_and_its_qpack_block`] if its
-/// frame no longer passes it.
+/// `BytesMut::with_capacity(256)` in `src/h3/stream/writer.rs`. When that value changes, change
+/// this one with it, and lengthen the credential of
+/// [`a_requests_headers_frame_is_its_frame_header_and_its_qpack_block`] if its frame no longer
+/// passes it.
 const HEADERS_FIRST_CAPACITY: usize = 256;
 
-/// A request's HEADERS frame on the wire is its frame header and then the
-/// QPACK block of its lines in order, for a classic CONNECT and for an
-/// extended one.
+/// A request's HEADERS frame on the wire is its frame header and then the QPACK block of its lines
+/// in order, for a classic CONNECT and for an extended one.
 ///
 /// The credential is long enough that the extended request's frame passes
-/// [`HEADERS_FIRST_CAPACITY`] by about 80 bytes, so `qpack::encode` grows the
-/// buffer that already holds the frame header's room. The buffer holds that
-/// room and the block, and the room is at least as long as the header the
-/// frame carries, so a frame longer than the capacity means a buffer that
-/// grew.
+/// [`HEADERS_FIRST_CAPACITY`] by about 80 bytes, so `qpack::encode` grows the buffer that already
+/// holds the frame header's room. The buffer holds that room and the block, and the room is at
+/// least as long as the header the frame carries, so a frame longer than the capacity means a
+/// buffer that grew.
 #[tokio::test]
 async fn a_requests_headers_frame_is_its_frame_header_and_its_qpack_block() {
     const CREDENTIAL: &str = "Basic dXNlcjE6YS1wYXNzd29yZC10aGF0LWlzLWxvbmctZW5vdWdoLXRvLXBhc3MtdGhlLWZpcnN0LWNhcGFjaXR5LWEtcGFzc3dvcmQtdGhhdC1pcy1sb25nLWVub3VnaC10by1wYXNzLXRoZS1maXJzdC1jYXBhY2l0eS1hLXBhc3N3b3JkLXRoYXQtaXMtbG9uZy1lbm91Z2gtdG8tcGFzcy10aGUtZmlyc3QtY2FwYWNpdHkt";
@@ -1149,9 +1139,9 @@ async fn a_requests_headers_frame_is_its_frame_header_and_its_qpack_block() {
     assert_eq!(wire, want, "the extended CONNECT's HEADERS frame");
 }
 
-/// Without both SETTINGS the request is refused here, with an error that
-/// names them, and nothing reaches the server. A server that sends no
-/// SETTINGS at all is waited for within the bound, then refused the same way.
+/// Without both SETTINGS the request is refused here, with an error that names them, and nothing
+/// reaches the server. A server that sends no SETTINGS at all is waited for within the bound, then
+/// refused the same way.
 #[tokio::test]
 async fn an_extended_connect_is_refused_without_the_settings_that_allow_it() {
     for control in [
@@ -1185,10 +1175,9 @@ async fn an_extended_connect_is_refused_without_the_settings_that_allow_it() {
     }
 }
 
-/// A server that completes the handshake and closes the connection before it
-/// sends SETTINGS ends the wait for them. The request fails with the
-/// connection's error at once, not after the bound and not as a refusal over
-/// SETTINGS.
+/// A server that completes the handshake and closes the connection before it sends SETTINGS ends
+/// the wait for them. The request fails with the connection's error at once, not after the bound
+/// and not as a refusal over SETTINGS.
 #[tokio::test]
 async fn an_extended_connect_fails_with_the_connection_when_it_ends_before_the_settings() {
     let raw = Raw::start().await;
@@ -1214,8 +1203,8 @@ async fn an_extended_connect_fails_with_the_connection_when_it_ends_before_the_s
     }
 }
 
-/// A datagram sent before the response reaches the server half's stream
-/// once it claims its datagrams.
+/// A datagram sent before the response reaches the server half's stream once it claims its
+/// datagrams.
 #[tokio::test]
 async fn a_datagram_sent_before_the_response_reaches_the_server_half() {
     let (client, mut server) = both_halves().await;
@@ -1238,8 +1227,8 @@ async fn a_datagram_sent_before_the_response_reaches_the_server_half() {
     assert_eq!(&payload[..], b"early");
 }
 
-/// A datagram the server sends before its response is delivered to the
-/// request, which then reads its response as usual.
+/// A datagram the server sends before its response is delivered to the request, which then reads
+/// its response as usual.
 #[tokio::test]
 async fn a_datagram_from_the_server_before_the_response_is_delivered() {
     let (client_quic, server_quic) = crate::quic::tests::default_loopback_pair().await;

@@ -17,8 +17,8 @@ fn tunnel_reader(recv: quicapi::RecvStream) -> FrameReader {
     reader
 }
 
-/// Reads DATA items into `delivered` until the reader stops, and returns
-/// how it stopped: `Ok(())` for the clean end of the stream.
+/// Reads DATA items into `delivered` until the reader stops, and returns how it stopped: `Ok(())`
+/// for the clean end of the stream.
 async fn read_body(reader: &mut FrameReader, delivered: &mut Vec<u8>) -> Result<(), Error> {
     loop {
         let item = tokio::time::timeout(loopback::TIMEOUT, reader.next())
@@ -32,16 +32,15 @@ async fn read_body(reader: &mut FrameReader, delivered: &mut Vec<u8>) -> Result<
     }
 }
 
-/// The chunks one read took from quinn are handed out in order, ahead of a
-/// reset the stream meets afterwards.
+/// The chunks one read took from quinn are handed out in order, ahead of a reset the stream meets
+/// afterwards.
 ///
-/// The body and then the reset are each inside quinn on the server before
-/// the reader is asked for them. quinn drops a stream's unread bytes when
-/// its reset arrives, so what comes out between the first item and the
-/// reset is exactly what the first read took. A reader that takes one chunk
-/// per read hands out a single chunk here, under 1.5 KB; one with a
-/// read-ahead hands out up to `READ_AHEAD_CHUNKS` of them, every byte in
-/// the order it was sent, and only then reports the reset.
+/// The body and then the reset are each inside quinn on the server before the reader is asked for
+/// them. quinn drops a stream's unread bytes when its reset arrives, so what comes out between the
+/// first item and the reset is exactly what the first read took. A reader that takes one chunk per
+/// read hands out a single chunk here, under 1.5 KB; one with a read-ahead hands out up to
+/// `READ_AHEAD_CHUNKS` of them, every byte in the order it was sent, and only then reports the
+/// reset.
 #[tokio::test]
 async fn chunks_one_read_took_are_delivered_before_a_later_reset() {
     let (wire, payload) = loopback::numbered_frames(48, 1000);
@@ -82,12 +81,11 @@ async fn chunks_one_read_took_are_delivered_before_a_later_reset() {
     );
 }
 
-/// Before its CONNECT completes, a request stream is read one chunk at a
-/// time, as it always was.
+/// Before its CONNECT completes, a request stream is read one chunk at a time, as it always was.
 ///
-/// The same sequence as above on a reader still in request mode: what comes
-/// out before the reset is one chunk at most. This is what keeps the
-/// read-ahead out of reach of a peer that has not authenticated.
+/// The same sequence as above on a reader still in request mode: what comes out before the reset is
+/// one chunk at most. This is what keeps the read-ahead out of reach of a peer that has not
+/// authenticated.
 #[tokio::test]
 async fn a_stream_whose_connect_has_not_completed_reads_one_chunk_at_a_time() {
     let (wire, payload) = loopback::numbered_frames(48, 1000);
@@ -117,11 +115,10 @@ async fn a_stream_whose_connect_has_not_completed_reads_one_chunk_at_a_time() {
     );
 }
 
-/// Every byte before the client's FIN is handed out before the end of the
-/// stream is.
+/// Every byte before the client's FIN is handed out before the end of the stream is.
 ///
-/// The body is far more than one read-ahead, so the end is met after
-/// several reads have each been drained.
+/// The body is far more than one read-ahead, so the end is met after several reads have each been
+/// drained.
 #[tokio::test]
 async fn everything_before_the_fin_comes_out_before_the_end() {
     let (wire, payload) = loopback::numbered_frames(200, 1000);
@@ -136,13 +133,12 @@ async fn everything_before_the_fin_comes_out_before_the_end() {
     assert_eq!(delivered, payload, "every byte, in order, then the end");
 }
 
-/// A stream that ends inside a frame is still refused, after every byte
-/// before that frame (RFC 9114 §7.1, quoted on `at_frame_boundary`).
+/// A stream that ends inside a frame is still refused, after every byte before that frame (RFC 9114
+/// §7.1, quoted on `at_frame_boundary`).
 ///
-/// The truncated frame's header and part of its payload arrive in the same
-/// read as whole frames before it. The verdict depends on where the decoder
-/// stands when quinn reports the end, so it must be reached only after the
-/// read-ahead has been drained into the decoder.
+/// The truncated frame's header and part of its payload arrive in the same read as whole frames
+/// before it. The verdict depends on where the decoder stands when quinn reports the end, so it
+/// must be reached only after the read-ahead has been drained into the decoder.
 #[tokio::test]
 async fn a_stream_that_ends_inside_a_frame_is_refused_after_the_frames_before_it() {
     let (mut wire, payload) = loopback::numbered_frames(40, 1000);
@@ -173,8 +169,8 @@ async fn a_stream_that_ends_inside_a_frame_is_refused_after_the_frames_before_it
     );
 }
 
-/// The verdict on a truncated last frame is the same on every later read,
-/// so a caller that polls again after the error never sees a clean end.
+/// The verdict on a truncated last frame is the same on every later read, so a caller that polls
+/// again after the error never sees a clean end.
 #[tokio::test]
 async fn a_truncated_frame_is_refused_on_every_later_read() {
     let mut wire = BytesMut::new();
@@ -199,13 +195,11 @@ async fn a_truncated_frame_is_refused_on_every_later_read() {
     }
 }
 
-/// `try_next` hands out what the last read took and then stops, without
-/// reading quinn.
+/// `try_next` hands out what the last read took and then stops, without reading quinn.
 ///
-/// It is a plain function, so it cannot wait. What this pins is that the
-/// awaited reads take several chunks each and `try_next` hands those out,
-/// and that the end of the stream, inside quinn the whole time, still comes
-/// from `next` after the last of them.
+/// It is a plain function, so it cannot wait. What this pins is that the awaited reads take several
+/// chunks each and `try_next` hands those out, and that the end of the stream, inside quinn the
+/// whole time, still comes from `next` after the last of them.
 #[tokio::test]
 async fn try_next_hands_out_the_read_ahead_and_never_the_end() {
     let (wire, payload) = loopback::numbered_frames(100, 1000);
@@ -239,9 +233,8 @@ async fn try_next_hands_out_the_read_ahead_and_never_the_end() {
     );
 }
 
-/// `stop` drops what the read-ahead holds and the rest of the chunk the
-/// decoder is working through, as quinn drops a stopped stream's unread
-/// bytes.
+/// `stop` drops what the read-ahead holds and the rest of the chunk the decoder is working through,
+/// as quinn drops a stopped stream's unread bytes.
 #[tokio::test]
 async fn stopping_a_stream_empties_its_read_ahead() {
     let (wire, _) = loopback::numbered_frames(48, 1000);
@@ -254,8 +247,8 @@ async fn stopping_a_stream_empties_its_read_ahead() {
     );
     reader.stop(Code::H3_REQUEST_CANCELLED);
 
-    // Nothing is left: not the read-ahead, and not the rest of the chunk
-    // the first item was cut from.
+    // Nothing is left: not the read-ahead, and not the rest of the chunk the first item was cut
+    // from.
     let mut left = 0;
     while let Some(item) = reader.try_next().expect("decodes") {
         let Item::Data(data) = item else {
@@ -274,8 +267,8 @@ async fn stopping_a_stream_empties_its_read_ahead() {
     assert!(reader.recv.ahead_is_empty());
 }
 
-/// A wait that finds nothing, short enough for a test and long enough for the
-/// reader to have asked quinn.
+/// A wait that finds nothing, short enough for a test and long enough for the reader to have asked
+/// quinn.
 const NOTHING_QUEUED: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Reads DATA items until `expected` bytes have come out, and returns them.
@@ -296,8 +289,8 @@ async fn read_bytes(reader: &mut FrameReader, expected: usize) -> Vec<u8> {
 
 /// Waits twice on a stream with nothing queued and drops each wait.
 ///
-/// The first wait asks quinn, which stores the reader's waker. The second is
-/// one the record of quinn's wakes answers without asking.
+/// The first wait asks quinn, which stores the reader's waker. The second is one the record of
+/// quinn's wakes answers without asking.
 async fn wait_and_drop_twice(reader: &mut FrameReader) {
     for _ in 0..2 {
         assert!(
@@ -309,14 +302,12 @@ async fn wait_and_drop_twice(reader: &mut FrameReader) {
     }
 }
 
-/// A tunnel's read that was dropped while it waited is still woken when bytes
-/// arrive, whether they arrive while no read exists or while a later one
-/// waits.
+/// A tunnel's read that was dropped while it waited is still woken when bytes arrive, whether they
+/// arrive while no read exists or while a later one waits.
 ///
-/// This pins what `frame::recv` rests on: quinn keeps the waker of a read that
-/// found nothing after that read's future is gone. If quinn dropped the waker
-/// with the future, the reads here would never ask quinn again, and the test
-/// would fail at its timeout.
+/// This pins what `frame::recv` rests on: quinn keeps the waker of a read that found nothing after
+/// that read's future is gone. If quinn dropped the waker with the future, the reads here would
+/// never ask quinn again, and the test would fail at its timeout.
 #[tokio::test]
 async fn a_read_dropped_while_it_waits_is_still_woken() {
     let (wire, payload) = loopback::numbered_frames(1, 100);
@@ -334,8 +325,8 @@ async fn a_read_dropped_while_it_waits_is_still_woken() {
     upload.settle().await;
     assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
 
-    // Bytes that arrive while a read waits: the read is polled first, finds
-    // the record unwoken, and is woken through it by the write.
+    // Bytes that arrive while a read waits: the read is polled first, finds the record unwoken, and
+    // is woken through it by the write.
     wait_and_drop_twice(&mut reader).await;
     let (delivered, ()) = tokio::join!(read_bytes(&mut reader, payload.len()), async {
         upload
@@ -347,8 +338,8 @@ async fn a_read_dropped_while_it_waits_is_still_woken() {
     assert_eq!(delivered, payload);
 }
 
-/// The same for the peer's reset, which is an ending and not data: it reaches
-/// a tunnel's reader after a wait that was dropped.
+/// The same for the peer's reset, which is an ending and not data: it reaches a tunnel's reader
+/// after a wait that was dropped.
 #[tokio::test]
 async fn a_reset_reaches_a_read_after_a_dropped_wait() {
     let (wire, payload) = loopback::numbered_frames(1, 100);
@@ -373,10 +364,9 @@ async fn a_reset_reaches_a_read_after_a_dropped_wait() {
     );
 }
 
-/// A read after `stop` asks quinn although nothing woke the reader: quinn
-/// drops a stopped stream's waker without waking it, so a reader that waited
-/// for a wake would wait for ever. quinn reports a stream this side stopped as
-/// ended.
+/// A read after `stop` asks quinn although nothing woke the reader: quinn drops a stopped stream's
+/// waker without waking it, so a reader that waited for a wake would wait for ever. quinn reports a
+/// stream this side stopped as ended.
 #[tokio::test]
 async fn a_read_after_stop_does_not_wait_for_a_wake() {
     let (wire, payload) = loopback::numbered_frames(1, 100);
@@ -394,13 +384,12 @@ async fn a_read_after_stop_does_not_wait_for_a_wake() {
     assert_matches!(item, None, "a stopped stream has nothing to read");
 }
 
-/// One poll of a loop over [`FrameReader::next`] returns `Pending` before it
-/// has taken everything quinn holds, once it has used up the task's budget.
+/// One poll of a loop over [`FrameReader::next`] returns `Pending` before it has taken everything
+/// quinn holds, once it has used up the task's budget.
 ///
-/// A request-mode reader takes one chunk per read, and every chunk here is
-/// under 1.5 KB, so the 510 KB of body are far more than the 128 reads of
-/// one budget. A loop that read the stream without charging the budget
-/// would take all of it in one poll.
+/// A request-mode reader takes one chunk per read, and every chunk here is under 1.5 KB, so the 510
+/// KB of body are far more than the 128 reads of one budget. A loop that read the stream without
+/// charging the budget would take all of it in one poll.
 #[tokio::test]
 async fn one_poll_of_a_reading_loop_stops_at_the_budget() {
     let (wire, payload) = loopback::numbered_frames(255, 2000);

@@ -1,14 +1,12 @@
 //! The client's QUIC socket over Network.framework, the datapath
 //! `[server] datapath = "network-framework"` chooses, which is macOS's default.
 //!
-//! An [`NwSocket`] is one flow to a [`Target`] for its whole life: the
-//! server's address, and the interface the flow is held to, if any.
-//! `try_send` copies a datagram into a bounded queue and returns; a drain on
-//! the flow's queue sends what is queued in one batch, so no send runs under
-//! quinn's connection lock. The flow's queue copies each received datagram
-//! into a bounded ring, and `poll_recv` copies it out. A datagram for any
-//! address but the target's is dropped. One datagram per transmit and per
-//! receive, no ECN either way.
+//! An [`NwSocket`] is one flow to a [`Target`] for its whole life: the server's address, and the
+//! interface the flow is held to, if any. `try_send` copies a datagram into a bounded queue and
+//! returns; a drain on the flow's queue sends what is queued in one batch, so no send runs under
+//! quinn's connection lock. The flow's queue copies each received datagram into a bounded ring, and
+//! `poll_recv` copies it out. A datagram for any address but the target's is dropped. One datagram
+//! per transmit and per receive, no ECN either way.
 //!
 //! The endpoint is built on a plain socket, and a first flow takes over by
 //! `rebind_abstract`: at once for a server given as an IP address, and at the
@@ -17,32 +15,26 @@
 //! under the endpoint at once in the same way. It need not be ready, because
 //! a socket holds datagrams until its flow's first ready state.
 //!
-//! A retarget to another server address ends what a connection still open to
-//! the old address can send. quinn moves every connection to the new flow,
-//! including one that received GOAWAY and still carries tunnels, and
-//! `State::queue` drops every transmit whose destination is not the flow's
-//! target, so that connection's tunnels stall until its idle timeout ends it.
-//! On the plain datapath, and here after the fallback, the socket is not
-//! connected, and such a connection keeps sending to the old address while
-//! the new address has the old one's family. A new address of the other
-//! family puts a socket of that family under the endpoint, an IPv6 one taking
-//! IPv6 only. The system refuses each send to the old address from it, and
-//! quinn-udp logs the failed send and drops the datagram, so that
-//! connection's tunnels stall there too.
+//! A retarget to another server address ends what a connection still open to the old address can
+//! send. quinn moves every connection to the new flow, including one that received GOAWAY and still
+//! carries tunnels, and `State::queue` drops every transmit whose destination is not the flow's
+//! target, so that connection's tunnels stall until its idle timeout ends it. On the plain
+//! datapath, and here after the fallback, the socket is not connected, and such a connection keeps
+//! sending to the old address while the new address has the old one's family. A new address of the
+//! other family puts a socket of that family under the endpoint, an IPv6 one taking IPv6 only. The
+//! system refuses each send to the old address from it, and quinn-udp logs the failed send and
+//! drops the datagram, so that connection's tunnels stall there too.
 //!
-//! Each socket reports its flow's events to a supervisor task, which makes
-//! every decision about flows ([`decide`]) and acts through the endpoint. A new
-//! flow takes over by `rebind_abstract`, so quinn moves to an unused
-//! connection ID, probes the new path, and reads the old socket until the new
-//! one carries. After [`decide::FAILED_FLOWS`] flows fail in a row with no
-//! datagram received, the supervisor moves the endpoint for good to a plain
-//! UDP socket bound for the target, and from then on a retarget moves it as on
-//! the plain datapath. Only failures lead there, never waiting: a flow that
-//! waits has no network, and the plain socket would have none either, so a
-//! fallback on waiting would end the datapath after every outage. When the
-//! plain socket cannot be opened, the endpoint stays on the last flow, and the
-//! next retarget opens it, to the same target too. The link retargets before
-//! every connection attempt, so a server given as an address gets that retry
+//! Each socket reports its flow's events to a supervisor task, which makes every decision about
+//! flows ([`decide`]) and acts through the endpoint. A new flow takes over by `rebind_abstract`, so
+//! quinn moves to an unused connection ID, probes the new path, and reads the old socket until the
+//! new one carries. After [`decide::FAILED_FLOWS`] flows fail in a row with no datagram received,
+//! the supervisor moves the endpoint for good to a plain UDP socket bound for the target, and from
+//! then on a retarget moves it as on the plain datapath. Only failures lead there, never waiting: a
+//! flow that waits has no network, and the plain socket would have none either, so a fallback on
+//! waiting would end the datapath after every outage. When the plain socket cannot be opened, the
+//! endpoint stays on the last flow, and the next retarget opens it, to the same target too. The
+//! link retargets before every connection attempt, so a server given as an address gets that retry
 //! as well.
 //!
 //! * [`socket`]: the socket over one flow.
@@ -82,23 +74,22 @@ enum Report {
     Broken(&'static str),
 }
 
-/// The channel to the supervisor. A send never blocks, and fails only once
-/// the supervisor has ended, when nobody needs the report.
+/// The channel to the supervisor. A send never blocks, and fails only once the supervisor has
+/// ended, when nobody needs the report.
 type Reports = mpsc::UnboundedSender<(FlowId, Report)>;
 
 /// A target for the supervisor, and where its answer goes.
 type Retarget = (Target, oneshot::Sender<anyhow::Result<()>>);
 
-/// The Network.framework datapath of a client endpoint: the supervisor, once
-/// the endpoint is on a first flow.
+/// The Network.framework datapath of a client endpoint: the supervisor, once the endpoint is on a
+/// first flow.
 pub(crate) struct Flows(Mutex<Option<Supervised>>);
 
 impl Flows {
-    /// The datapath of `endpoint`, on a first flow to `server` at once. For a
-    /// server named by a host name, `None`, the endpoint stays on its plain
-    /// socket until the first [`Flows::retarget`] names an address. Every
-    /// flow and the fallback's socket go under the endpoint through
-    /// `sockets`.
+    /// The datapath of `endpoint`, on a first flow to `server` at once. For a server named by a
+    /// host name, `None`, the endpoint stays on its plain socket until the first
+    /// [`Flows::retarget`] names an address. Every flow and the fallback's socket go under the
+    /// endpoint through `sockets`.
     pub(crate) fn new(
         endpoint: &quicapi::Endpoint,
         sockets: &ClientSockets,
@@ -110,8 +101,8 @@ impl Flows {
         });
         let supervised = first
             .map(|target| {
-                // The one test seam of the datapath, compiled only into the
-                // unit tests: see `tests::FAILED_FALLBACK`.
+                // The one test seam of the datapath, compiled only into the unit tests: see
+                // `tests::FAILED_FALLBACK`.
                 #[cfg(test)]
                 if let Some(fallen_back) = tests::FAILED_FALLBACK.take() {
                     return tests::after_a_failed_fallback(endpoint, sockets, target, fallen_back);
@@ -122,8 +113,8 @@ impl Flows {
         Ok(Self(Mutex::new(supervised)))
     }
 
-    /// Moves `endpoint` to a first flow to `target` if it has none, and
-    /// otherwise has the supervisor move it.
+    /// Moves `endpoint` to a first flow to `target` if it has none, and otherwise has the
+    /// supervisor move it.
     pub(crate) async fn retarget(
         &self,
         endpoint: &quicapi::Endpoint,
@@ -146,8 +137,8 @@ impl Flows {
         answered.await.map_err(|_| ended())?
     }
 
-    /// The socket after the fallback, and Network.framework before it and
-    /// while the fallback has not opened its socket.
+    /// The socket after the fallback, and Network.framework before it and while the fallback has
+    /// not opened its socket.
     pub(crate) fn datapath(&self) -> Datapath {
         let supervised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match &*supervised {
@@ -157,8 +148,8 @@ impl Flows {
     }
 }
 
-/// The supervisor's task, aborted when this is dropped: it holds a clone of
-/// the endpoint, so it would otherwise keep the endpoint open.
+/// The supervisor's task, aborted when this is dropped: it holds a clone of the endpoint, so it
+/// would otherwise keep the endpoint open.
 struct Supervised {
     targets: mpsc::UnboundedSender<Retarget>,
     task: AbortHandle,
@@ -172,8 +163,8 @@ impl Drop for Supervised {
     }
 }
 
-/// Moves `endpoint` to a first flow to `target`, and starts the supervisor
-/// that moves it from then on.
+/// Moves `endpoint` to a first flow to `target`, and starts the supervisor that moves it from then
+/// on.
 fn supervise(
     endpoint: &quicapi::Endpoint,
     sockets: &ClientSockets,
@@ -194,8 +185,7 @@ fn supervise(
 /// The task that carries out [`Decide`]'s actions.
 struct Supervisor {
     endpoint: quicapi::Endpoint,
-    /// What every flow and the fallback's socket go under the endpoint
-    /// through.
+    /// What every flow and the fallback's socket go under the endpoint through.
     sockets: ClientSockets,
     /// Where the current flow and every candidate go.
     target: Target,
@@ -208,8 +198,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    /// Moves `endpoint` to a first flow to `target`, whose socket reports to
-    /// `reports`.
+    /// Moves `endpoint` to a first flow to `target`, whose socket reports to `reports`.
     fn new(
         endpoint: &quicapi::Endpoint,
         sockets: &ClientSockets,
@@ -230,8 +219,8 @@ impl Supervisor {
         })
     }
 
-    /// Runs until it is aborted. After the fallback the flows are closed,
-    /// and a target moves the endpoint as on the plain datapath ([`Fallen`]).
+    /// Runs until it is aborted. After the fallback the flows are closed, and a target moves the
+    /// endpoint as on the plain datapath ([`Fallen`]).
     async fn run(
         mut self,
         mut inbox: mpsc::UnboundedReceiver<(FlowId, Report)>,
@@ -259,8 +248,8 @@ impl Supervisor {
         }
     }
 
-    /// Moves the endpoint to a new current flow to `target`, unless its flow
-    /// goes there already. A candidate to the old target is dropped.
+    /// Moves the endpoint to a new current flow to `target`, unless its flow goes there already. A
+    /// candidate to the old target is dropped.
     fn retarget(&mut self, target: Target) -> anyhow::Result<()> {
         if target == self.target {
             return Ok(());
@@ -289,8 +278,7 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Carries out one action; the endpoint's state after the fallback, once
-    /// it has fallen back.
+    /// Carries out one action; the endpoint's state after the fallback, once it has fallen back.
     fn act(&mut self, action: Action) -> Option<Fallen> {
         match action {
             Action::Open { id, why } => {
@@ -330,8 +318,8 @@ impl Supervisor {
                 };
                 let local =
                     |path: &Option<volto_nwflow::Path>| path.as_ref().and_then(|path| path.local);
-                // An `NwSocket` always has a local address, the one thing
-                // `rebind_abstract` can fail on.
+                // An `NwSocket` always has a local address, the one thing `rebind_abstract` can
+                // fail on.
                 if let Err(error) = self
                     .endpoint
                     .rebind_abstract(self.sockets.wrap(next.clone()))
@@ -377,24 +365,23 @@ impl Supervisor {
     }
 }
 
-/// The endpoint after the fallback: on a plain UDP socket bound for the
-/// target, or still on the last flow when no socket could be opened.
+/// The endpoint after the fallback: on a plain UDP socket bound for the target, or still on the
+/// last flow when no socket could be opened.
 struct Fallen {
     endpoint: quicapi::Endpoint,
     sockets: ClientSockets,
     target: Target,
-    /// The binding of the plain socket under the endpoint, `None` while there
-    /// is none.
+    /// The binding of the plain socket under the endpoint, `None` while there is none.
     bound: Option<Binding>,
     fallen_back: Arc<AtomicBool>,
 }
 
 impl Fallen {
-    /// Moves the endpoint to a plain UDP socket bound for the target, and
-    /// returns its local address.
+    /// Moves the endpoint to a plain UDP socket bound for the target, and returns its local
+    /// address.
     ///
-    /// On a failure the endpoint stays where it is, on the last flow, and
-    /// nothing records a socket, so the next [`Fallen::retarget`] tries again.
+    /// On a failure the endpoint stays where it is, on the last flow, and nothing records a socket,
+    /// so the next [`Fallen::retarget`] tries again.
     fn open(&mut self) -> anyhow::Result<SocketAddr> {
         let wanted = Binding::of(self.target);
         self.endpoint.rebind_abstract(self.sockets.open(wanted)?)?;
@@ -403,9 +390,9 @@ impl Fallen {
         Ok(self.endpoint.local_addr()?)
     }
 
-    /// Moves the endpoint to a plain socket for `target`, as on the plain
-    /// datapath. With no socket under the endpoint yet, because the fallback
-    /// could not open one, it opens one now, also for the target it had.
+    /// Moves the endpoint to a plain socket for `target`, as on the plain datapath. With no socket
+    /// under the endpoint yet, because the fallback could not open one, it opens one now, also for
+    /// the target it had.
     fn retarget(&mut self, target: Target) -> anyhow::Result<()> {
         self.target = target;
         match &mut self.bound {

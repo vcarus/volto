@@ -1,29 +1,25 @@
 //! Standard base64 (RFC 4648 §4), both directions, for the whole crate.
 //!
-//! The decoder reads the Basic credentials of a request, the
-//! `obfuscation_key` of either configuration and the client's
-//! ECHConfigList. The encoder writes the ECH key file, the ECHConfigList
-//! that `volto ech-config` prints and the client's Basic token.
+//! The decoder reads the Basic credentials of a request, the `obfuscation_key` of either
+//! configuration and the client's ECHConfigList. The encoder writes the ECH key file, the
+//! ECHConfigList that `volto ech-config` prints and the client's Basic token.
 
 use zeroize::Zeroizing;
 
 /// Decodes standard base64 (RFC 4648 §4).
 ///
-/// Hand-rolled (D13). Deliberately strict about
-/// framing (length a multiple of four, padding only at the very end), because
-/// the input is an authentication credential, and lenient only about the unused
-/// low bits of a padded quantum, which some encoders leave non-zero.
+/// Hand-rolled (D13). Deliberately strict about framing (length a multiple of four, padding only at
+/// the very end), because the input is an authentication credential, and lenient only about the
+/// unused low bits of a padded quantum, which some encoders leave non-zero.
 ///
-/// The output is a user-id and a password, right or wrong, so it is cleared
-/// when dropped, on the early returns as well. It is allocated once at its
-/// final size, so no reallocation leaves an uncleared copy behind.
+/// The output is a user-id and a password, right or wrong, so it is cleared when dropped, on the
+/// early returns as well. It is allocated once at its final size, so no reallocation leaves an
+/// uncleared copy behind.
 ///
-/// That clears this one copy and no other. The configured password is a plain
-/// `String` in `config::User`, which every `Config` holds;
-/// [`crate::auth::Authenticator`] keeps a clone of it; and the base64 text
-/// this decodes stays in the request's `Fields`, which `conn::handle_request`
-/// holds until the tunnel the request opened has ended. None of those is
-/// cleared when dropped.
+/// That clears this one copy and no other. The configured password is a plain `String` in
+/// `config::User`, which every `Config` holds; [`crate::auth::Authenticator`] keeps a clone of it;
+/// and the base64 text this decodes stays in the request's `Fields`, which `conn::handle_request`
+/// holds until the tunnel the request opened has ended. None of those is cleared when dropped.
 pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;
@@ -32,8 +28,8 @@ pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let quanta = input.len() / 4;
     let mut out = Zeroizing::new(Vec::with_capacity(quanta * 3));
 
-    // The length check above is what makes the remainder half of `as_chunks`
-    // empty, so nothing is dropped by looking only at the quanta.
+    // The length check above is what makes the remainder half of `as_chunks` empty, so nothing is
+    // dropped by looking only at the quanta.
     for (index, quantum) in input.as_chunks::<4>().0.iter().enumerate() {
         let padding = if index + 1 == quanta {
             quantum.iter().filter(|byte| **byte == b'=').count()
@@ -48,8 +44,8 @@ pub(crate) fn decode(input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
         let significant = 4 - padding;
         let mut bits: u32 = 0;
         for byte in &quantum[..significant] {
-            // Catches '=' inside a quantum as well as any non-alphabet byte,
-            // whitespace and newlines included.
+            // Catches '=' inside a quantum as well as any non-alphabet byte, whitespace and
+            // newlines included.
             bits = (bits << 6) | u32::from(sextet(*byte)?);
         }
 

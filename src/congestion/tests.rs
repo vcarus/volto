@@ -23,8 +23,7 @@ fn the_factory_starts_a_connection_in_its_startup_at_quinns_mtu() {
 /// `max(gain x bandwidth-delay product, initial window)`.
 #[test]
 fn the_window_is_the_cap_and_the_cap_never_goes_below_the_initial_window() {
-    // The bytes acknowledged and how long after the interval started, then
-    // the cap and the window.
+    // The bytes acknowledged and how long after the interval started, then the cap and the window.
     for (bytes, after, cap, window, case) in [
         (
             1_500_000,
@@ -65,9 +64,8 @@ fn the_window_is_the_cap_and_the_cap_never_goes_below_the_initial_window() {
     }
 }
 
-/// Before the first sample there is no cap, and the window is the initial
-/// window however many bytes are acknowledged: it does not grow by them,
-/// and a loss during the startup does not lower it.
+/// Before the first sample there is no cap, and the window is the initial window however many bytes
+/// are acknowledged: it does not grow by them, and a loss during the startup does not lower it.
 #[test]
 fn before_the_first_sample_the_window_is_the_initial_window() {
     let mut c = starting();
@@ -93,8 +91,8 @@ fn before_the_first_sample_the_window_is_the_initial_window() {
     );
 }
 
-/// During the first startup the window follows the bytes acknowledged
-/// batch by batch, and the limit ends with that startup for good.
+/// During the first startup the window follows the bytes acknowledged batch by batch, and the limit
+/// ends with that startup for good.
 #[test]
 fn the_slow_start_limit_moves_with_each_batch_and_ends_with_the_first_startup() {
     let t0 = Instant::now();
@@ -135,8 +133,8 @@ fn a_cap_too_large_for_u64_saturates_instead_of_wrapping() {
     assert_eq!(c.window(), u64::MAX);
 }
 
-// The stored cap and window are refreshed at each change of an input. Each
-// test below changes one input and reads the stored window at once.
+// The stored cap and window are refreshed at each change of an input. Each test below changes one
+// input and reads the stored window at once.
 #[test]
 fn the_stored_window_follows_each_new_estimate() {
     let mut c = capped();
@@ -196,8 +194,8 @@ fn the_stored_window_follows_the_start_and_the_end_of_a_probe() {
     );
 }
 
-/// A kept reading raises the window at the batch that closes it, with no
-/// sample interval, probe or recovery changing in that batch.
+/// A kept reading raises the window at the batch that closes it, with no sample interval, probe or
+/// recovery changing in that batch.
 #[test]
 fn the_stored_window_follows_a_reading_that_closes() {
     let t0 = Instant::now();
@@ -240,16 +238,15 @@ fn the_stored_window_follows_the_mtu() {
 #[derive(Debug, Default)]
 struct Shadow {
     acks: u64,
-    /// Every point where the stored cap or window differed from a fresh
-    /// computation, or the controller did not hold quinn's smoothed RTT.
+    /// Every point where the stored cap or window differed from a fresh computation, or the
+    /// controller did not hold quinn's smoothed RTT.
     mismatches: Vec<String>,
     min_rtt: Option<Duration>,
     estimate: Option<u64>,
 }
 
-/// A [`Bbr`] that quinn drives, which is the one way to call
-/// [`Controller::on_ack`] with a real [`RttEstimator`], checked after every
-/// callback.
+/// A [`Bbr`] that quinn drives, which is the one way to call [`Controller::on_ack`] with a real
+/// [`RttEstimator`], checked after every callback.
 #[derive(Debug, Clone)]
 struct Shadowed {
     capped: Bbr,
@@ -262,9 +259,8 @@ impl Shadowed {
         let mut fresh = self.capped.clone();
         fresh.refresh();
         let stored = (self.capped.cap, self.capped.window);
-        // During the first startup the slow-start limit moves with each
-        // ACK and the window is stored once per ACK batch, which is when
-        // quinn reads it next.
+        // During the first startup the slow-start limit moves with each ACK and the window is
+        // stored once per ACK batch, which is when quinn reads it next.
         let between_batches = after == "on_ack" && self.capped.slow_start.is_some();
         if (fresh.cap, fresh.window) != stored && !between_batches {
             let computed = (fresh.cap, fresh.window);
@@ -356,9 +352,8 @@ impl ControllerFactory for ShadowedConfig {
     }
 }
 
-/// `on_ack` hands `record_ack` quinn's smoothed RTT, and the stored cap and
-/// window match a fresh computation after every callback: the server sends
-/// 8 MB over a real connection.
+/// `on_ack` hands `record_ack` quinn's smoothed RTT, and the stored cap and window match a fresh
+/// computation after every callback: the server sends 8 MB over a real connection.
 #[tokio::test]
 async fn on_ack_records_quinns_smoothed_rtt_and_the_stored_window_stays_current() {
     const BYTES: usize = 8_000_000;

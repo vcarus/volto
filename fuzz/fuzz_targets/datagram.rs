@@ -1,13 +1,12 @@
 //! Two modes on the HTTP/3 datagram codec, chosen by the first byte.
 //!
-//! Even inputs: arbitrary bytes through [`datagram::decode`]. A successful
-//! decode is re-encoded and decoded again, and the two decodes must agree:
-//! the wire form may shorten (varints have non-canonical spellings) but the
-//! meaning must not move. [`varint::peek_varint`] and
+//! Even inputs: arbitrary bytes through [`datagram::decode`]. A successful decode is re-encoded and
+//! decoded again, and the two decodes must agree: the wire form may shorten (varints have
+//! non-canonical spellings) but the meaning must not move. [`varint::peek_varint`] and
 //! [`varint::take_varint`] must also agree with each other on the raw bytes.
 //!
-//! Odd inputs: a structured round trip through [`datagram::encode`], with
-//! [`datagram::encoded_len`] checked against the bytes actually produced.
+//! Odd inputs: a structured round trip through [`datagram::encode`], with [`datagram::encoded_len`]
+//! checked against the bytes actually produced.
 
 #![no_main]
 

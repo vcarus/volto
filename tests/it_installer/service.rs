@@ -1,14 +1,13 @@
-//! The service on a first install, a rerun and `--replace-binary`, the health
-//! check and the rollback of the binary and unit.
+//! The service on a first install, a rerun and `--replace-binary`, the health check and the
+//! rollback of the binary and unit.
 
 use super::*;
 
 /// A service that failed to start must turn the install into a failure.
 ///
-/// A port already bound
-/// leaves the host without a proxy while the installer reports success. The
-/// report and the security notes still print, so the operator has the
-/// fingerprint and the policy line before the refusal.
+/// A port already bound leaves the host without a proxy while the installer reports success. The
+/// report and the security notes still print, so the operator has the fingerprint and the policy
+/// line before the refusal.
 #[test]
 fn an_install_whose_service_failed_is_not_reported_as_success() {
     let root = host_root("service-failed");
@@ -33,13 +32,11 @@ fn an_install_whose_service_failed_is_not_reported_as_success() {
     );
 }
 
-/// A first install whose `systemctl start` fails still prints the report
-/// before it fails.
+/// A first install whose `systemctl start` fails still prints the report before it fails.
 ///
-/// Under `Type=notify` the start fails at once when the binary cannot be
-/// executed, and after `TimeoutStartSec=` when the server never reports ready.
-/// Without a guard on that call `set -e` would end the run there, and the
-/// operator would get neither the fingerprint nor the policy line.
+/// Under `Type=notify` the start fails at once when the binary cannot be executed, and after
+/// `TimeoutStartSec=` when the server never reports ready. Without a guard on that call `set -e`
+/// would end the run there, and the operator would get neither the fingerprint nor the policy line.
 #[test]
 fn a_first_install_whose_start_fails_still_prints_the_report() {
     let root = host_root("start-fails");
@@ -69,8 +66,8 @@ fn a_first_install_whose_start_fails_still_prints_the_report() {
     );
 }
 
-/// And a service that is active still succeeds, with the report printed, the
-/// binary and the unit installed and the service enabled before it starts.
+/// And a service that is active still succeeds, with the report printed, the binary and the unit
+/// installed and the service enabled before it starts.
 #[test]
 fn an_install_whose_service_is_active_reports_success() {
     let root = host_root("service-active");
@@ -101,12 +98,10 @@ fn an_install_whose_service_is_active_reports_success() {
     );
 }
 
-/// A re-run on a host that already has a config leaves the binary and the unit
-/// alone and does not restart the service, so a re-run to regenerate a
-/// certificate from a checkout holding an older build cannot downgrade the
-/// binary. With `--force` the
-/// certificate is regenerated and the running service reloaded, which keeps
-/// its tunnels.
+/// A re-run on a host that already has a config leaves the binary and the unit alone and does not
+/// restart the service, so a re-run to regenerate a certificate from a checkout holding an older
+/// build cannot downgrade the binary. With `--force` the certificate is regenerated and the running
+/// service reloaded, which keeps its tunnels.
 #[test]
 fn a_rerun_on_a_configured_host_keeps_the_binary_and_the_unit() {
     for (name, args) in [("rerun-plain", &[][..]), ("rerun-force", &["--force"][..])] {
@@ -155,8 +150,8 @@ fn a_rerun_on_a_configured_host_keeps_the_binary_and_the_unit() {
     }
 }
 
-/// `--replace-binary` asks the new binary about the existing config before
-/// anything moves, and a refusal leaves the host as it was.
+/// `--replace-binary` asks the new binary about the existing config before anything moves, and a
+/// refusal leaves the host as it was.
 #[test]
 fn replacing_the_binary_is_refused_when_it_cannot_load_the_existing_config() {
     let root = configured_root(
@@ -194,10 +189,9 @@ fn replacing_the_binary_is_refused_when_it_cannot_load_the_existing_config() {
     );
 }
 
-/// `--replace-binary` asks the new binary with the `RUST_LOG` the installed
-/// unit sets, as `deploy.sh` does, so a value the binary refuses at startup
-/// stops the run before anything moves, and one it accepts does not.
-/// The binary is the real one, so its own rule judges the value.
+/// `--replace-binary` asks the new binary with the `RUST_LOG` the installed unit sets, as
+/// `deploy.sh` does, so a value the binary refuses at startup stops the run before anything moves,
+/// and one it accepts does not. The binary is the real one, so its own rule judges the value.
 #[test]
 fn replacing_the_binary_is_checked_with_the_units_rust_log() {
     for (name, environment, refused) in [
@@ -247,8 +241,8 @@ fn replacing_the_binary_is_checked_with_the_units_rust_log() {
     }
 }
 
-/// `--replace-binary` with a binary that loads the config keeps the previous
-/// binary and unit as `.prev`, the way `deploy.sh` does, and restarts.
+/// `--replace-binary` with a binary that loads the config keeps the previous binary and unit as
+/// `.prev`, the way `deploy.sh` does, and restarts.
 #[test]
 fn replacing_the_binary_keeps_the_previous_one_and_restarts() {
     let root = configured_root("replace-accepted", "");
@@ -294,8 +288,8 @@ fn replacing_the_binary_keeps_the_previous_one_and_restarts() {
     );
 }
 
-/// A failed restart after `--replace-binary` puts the previous binary and unit
-/// back and starts the service on them.
+/// A failed restart after `--replace-binary` puts the previous binary and unit back and starts the
+/// service on them.
 #[test]
 fn a_replaced_binary_that_fails_to_restart_is_rolled_back() {
     let root = configured_root("replace-rollback", "");
@@ -331,14 +325,12 @@ fn a_replaced_binary_that_fails_to_restart_is_rolled_back() {
     );
 }
 
-/// A replaced binary that comes up and then is not active at the health check
-/// is rolled back, as a failed restart is: the previous binary and unit go
-/// back and the service is restarted on them.
+/// A replaced binary that comes up and then is not active at the health check is rolled back, as a
+/// failed restart is: the previous binary and unit go back and the service is restarted on them.
 ///
-/// The health check is the `is-active` after the installer's wait. Two
-/// services reach it: one that was active, is restarted and then dies, and
-/// one that was not active, so the installer takes its `start` arm, and that
-/// never comes up.
+/// The health check is the `is-active` after the installer's wait. Two services reach it: one that
+/// was active, is restarted and then dies, and one that was not active, so the installer takes its
+/// `start` arm, and that never comes up.
 #[test]
 fn a_replaced_binary_that_is_down_at_the_health_check_is_rolled_back() {
     for (name, service, calls) in [
@@ -394,10 +386,9 @@ fn a_replaced_binary_that_is_down_at_the_health_check_is_rolled_back() {
     }
 }
 
-/// A new certificate on a configured host whose service is not running is not
-/// reloaded: there is nothing to reload, and `systemctl reload` would fail the
-/// run before the report. The run asks once and fails at the end on the
-/// service's status, after the report.
+/// A new certificate on a configured host whose service is not running is not reloaded: there is
+/// nothing to reload, and `systemctl reload` would fail the run before the report. The run asks
+/// once and fails at the end on the service's status, after the report.
 #[test]
 fn a_new_certificate_reloads_only_a_running_service() {
     let root = configured_root("rerun-force-inactive", "");
@@ -424,13 +415,12 @@ fn a_new_certificate_reloads_only_a_running_service() {
     );
 }
 
-/// The unit is written beside its target and renamed over it, on a first
-/// install, on `--replace-binary` and on its rollback.
+/// The unit is written beside its target and renamed over it, on a first install, on
+/// `--replace-binary` and on its rollback.
 ///
-/// Written straight to its name, a full `/etc` or a crash in mid-write would
-/// leave a truncated unit that systemd then parses at `daemon-reload`. The stand-in
-/// `install` records its arguments already; the stand-in `mv` here records its
-/// own and runs the host's.
+/// Written straight to its name, a full `/etc` or a crash in mid-write would leave a truncated unit
+/// that systemd then parses at `daemon-reload`. The stand-in `install` records its arguments
+/// already; the stand-in `mv` here records its own and runs the host's.
 #[test]
 fn the_unit_is_replaced_by_a_rename() {
     for (name, rollback) in [("unit-rename-first", false), ("unit-rename-rollback", true)] {
@@ -488,15 +478,14 @@ fn the_unit_is_replaced_by_a_rename() {
     }
 }
 
-/// A signal while `--replace-binary` swaps the binary and unit rolls them back
-/// as a failure there does.
+/// A signal while `--replace-binary` swaps the binary and unit rolls them back as a failure there
+/// does.
 ///
-/// The stand-in `systemctl` sends the signal to the script on the first
-/// `daemon-reload`, before the restart is issued, or on every `restart volto`,
-/// the rollback's own included. Before the restart the rollback starts the
-/// service, which leaves the old process serving; after it the rollback
-/// restarts the service on the restored files, because systemd finishes the
-/// restart job without the script.
+/// The stand-in `systemctl` sends the signal to the script on the first `daemon-reload`, before the
+/// restart is issued, or on every `restart volto`, the rollback's own included. Before the restart
+/// the rollback starts the service, which leaves the old process serving; after it the rollback
+/// restarts the service on the restored files, because systemd finishes the restart job without the
+/// script.
 #[test]
 fn a_signal_while_replacing_the_binary_rolls_it_back() {
     for (n, (trigger, signal, expected)) in [
@@ -568,12 +557,12 @@ fn a_signal_while_replacing_the_binary_rolls_it_back() {
     }
 }
 
-/// A rollback after `--replace-binary` puts the unit back only together with
-/// the binary, as `deploy.sh` does.
+/// A rollback after `--replace-binary` puts the unit back only together with the binary, as
+/// `deploy.sh` does.
 ///
-/// The installed binary here is not executable, so no `volto.prev` is made,
-/// while `volto.service.prev` is. Restoring that unit alone would put the new
-/// binary under the old unit and report a rollback.
+/// The installed binary here is not executable, so no `volto.prev` is made, while
+/// `volto.service.prev` is. Restoring that unit alone would put the new binary under the old unit
+/// and report a rollback.
 #[test]
 fn a_rollback_without_a_previous_binary_leaves_the_new_pair() {
     let root = configured_root("replace-no-prev-binary", "");
@@ -610,12 +599,12 @@ fn a_rollback_without_a_previous_binary_leaves_the_new_pair() {
     );
 }
 
-/// A first install writes the root-owned layout: `/etc/volto` root:volto 0750,
-/// the config and the key root:volto 0640, the certificate root:volto 0644.
+/// A first install writes the root-owned layout: `/etc/volto` root:volto 0750, the config and the
+/// key root:volto 0640, the certificate root:volto 0644.
 ///
-/// Root writes, renames, chowns and chmods by name inside the directory, which
-/// is safe only while the service user cannot change it. The stand-in `chown` and `install`
-/// record what they were asked, since this host has no `volto` group.
+/// Root writes, renames, chowns and chmods by name inside the directory, which is safe only while
+/// the service user cannot change it. The stand-in `chown` and `install` record what they were
+/// asked, since this host has no `volto` group.
 #[test]
 fn a_first_install_writes_the_root_owned_layout() {
     let root = host_root("layout");

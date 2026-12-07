@@ -1,10 +1,9 @@
 //! One flow: the datagrams of one target, carried as one CONNECT-UDP request.
 //!
-//! A payload goes out in a QUIC datagram when it fits in one, and otherwise
-//! as a DATAGRAM capsule on the request stream, which is how the server sends
-//! a payload when it has no datagram path. Both may go before the response.
-//! What the server sends comes back as datagrams and, after a 2xx, as
-//! capsules on the stream, which are read as the server reads a client's.
+//! A payload goes out in a QUIC datagram when it fits in one, and otherwise as a DATAGRAM capsule
+//! on the request stream, which is how the server sends a payload when it has no datagram path.
+//! Both may go before the response. What the server sends comes back as datagrams and, after a 2xx,
+//! as capsules on the stream, which are read as the server reads a client's.
 
 use std::sync::Arc;
 
@@ -23,8 +22,8 @@ use crate::h3api::{
 };
 use crate::tunnel::udp::WELL_KNOWN_PREFIX;
 
-/// The bytes a `target_host` keeps as they are when the template is filled
-/// in: RFC 3986's unreserved characters. Every other byte is percent-encoded.
+/// The bytes a `target_host` keeps as they are when the template is filled in: RFC 3986's
+/// unreserved characters. Every other byte is percent-encoded.
 ///
 /// That is our rule, and it covers the one RFC 9298 §3 states:
 ///
@@ -37,8 +36,8 @@ const TEMPLATE_KEEPS: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// The fields of every CONNECT-UDP request: the credentials, then
-/// `capsule-protocol: ?1`. The link builds them once.
+/// The fields of every CONNECT-UDP request: the credentials, then `capsule-protocol: ?1`. The link
+/// builds them once.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9297#section-3.4
 //# When using the Capsule Protocol, HTTP endpoints SHOULD send the
@@ -49,8 +48,8 @@ pub(in crate::client) fn request_fields(credentials: &Fields) -> Fields {
     fields
 }
 
-/// The path of the default template filled in for `target`, or `None` for a
-/// target the template cannot name.
+/// The path of the default template filled in for `target`, or `None` for a target the template
+/// cannot name.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9298#section-2
 //# Client implementations of this specification that are constrained by
@@ -60,8 +59,7 @@ pub(in crate::client) fn request_fields(credentials: &Fields) -> Fields {
 //# udp/{target_host}/{target_port}/", where $PROXY_HOST and $PROXY_PORT
 //# are the configured host and port of the UDP proxy, respectively.
 ///
-/// `$PROXY_HOST:$PROXY_PORT` is the request's `:authority`, so the path is
-/// the rest.
+/// `$PROXY_HOST:$PROXY_PORT` is the request's `:authority`, so the path is the rest.
 fn template_path(target: &Address) -> Option<String> {
     let host = target.host.to_string();
     //= https://www.rfc-editor.org/rfc/rfc9298#section-3
@@ -99,9 +97,8 @@ fn template_path(target: &Address) -> Option<String> {
 //# Content), and 206 (Partial Content) MUST NOT be sent on responses
 //# that use the Capsule Protocol.
 ///
-/// `transfer-encoding` is not looked for here. The HTTP/3 layer refuses a
-/// response that has it as malformed, because it is a connection-specific
-/// field, so no such response reaches this check.
+/// `transfer-encoding` is not looked for here. The HTTP/3 layer refuses a response that has it as
+/// malformed, because it is a connection-specific field, so no such response reaches this check.
 fn opens_tunnel(status: &Status, fields: &Fields) -> bool {
     status.is_successful()
         && !matches!(status.as_str(), "204" | "205" | "206")
@@ -119,21 +116,19 @@ pub(super) struct Reply {
 /// How a flow ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// The target cannot be named in a request, or the server answered 4xx.
-    /// Asking again would get the same answer.
+    /// The target cannot be named in a request, or the server answered 4xx. Asking again would get
+    /// the same answer.
     Refused,
-    /// No tunnel opened, for a reason that may pass: a response other than
-    /// 2xx or 4xx, a 2xx that cannot start the Capsule Protocol, or no
-    /// response at all, as when no connection could be opened or the request
-    /// could not be sent.
+    /// No tunnel opened, for a reason that may pass: a response other than 2xx or 4xx, a 2xx that
+    /// cannot start the Capsule Protocol, or no response at all, as when no connection could be
+    /// opened or the request could not be sent.
     Failed,
-    /// Anything else: the association ended the flow, or the tunnel was open
-    /// and then ended.
+    /// Anything else: the association ended the flow, or the tunnel was open and then ended.
     Ended,
 }
 
-/// The outcome of a request that ended without a response: [`Outcome::Failed`]
-/// while no tunnel has opened, and [`Outcome::Ended`] after.
+/// The outcome of a request that ended without a response: [`Outcome::Failed`] while no tunnel has
+/// opened, and [`Outcome::Ended`] after.
 fn cut_off(tunnel: &Option<Reader>) -> Outcome {
     if tunnel.is_some() {
         Outcome::Ended
@@ -142,8 +137,8 @@ fn cut_off(tunnel: &Option<Reader>) -> Outcome {
     }
 }
 
-/// The outcome of a response that opens no tunnel: [`Outcome::Refused`] for a
-/// 4xx, and [`Outcome::Failed`] for any other status.
+/// The outcome of a response that opens no tunnel: [`Outcome::Refused`] for a 4xx, and
+/// [`Outcome::Failed`] for any other status.
 fn refusal(status: &Status) -> Outcome {
     if status.as_str().starts_with('4') {
         Outcome::Refused
@@ -152,8 +147,8 @@ fn refusal(status: &Status) -> Outcome {
     }
 }
 
-/// Carries the payloads `queue` gives for `target`, and sends what the
-/// server sends back to `replies`, until the flow ends.
+/// Carries the payloads `queue` gives for `target`, and sends what the server sends back to
+/// `replies`, until the flow ends.
 pub(super) async fn run(
     link: Arc<Link>,
     target: Arc<Address>,
@@ -163,8 +158,7 @@ pub(super) async fn run(
     let Some(path) = template_path(&target) else {
         return Outcome::Refused;
     };
-    // Held to the end: the last flow or tunnel on a connection that received
-    // GOAWAY closes it.
+    // Held to the end: the last flow or tunnel on a connection that received GOAWAY closes it.
     let Some(connection) = link.connection().await else {
         return Outcome::Failed;
     };
@@ -225,8 +219,7 @@ pub(super) async fn run(
                     let opens = opens_tunnel(&answered.status, &answered.fields);
                     match answered.tunnel {
                         Some(reader) if opens => tunnel = Some(reader),
-                        // A response that fails the check aborts the request
-                        // as a refusal does.
+                        // A response that fails the check aborts the request as a refusal does.
                         refused => {
                             if let Some(mut reader) = refused {
                                 reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
@@ -261,19 +254,18 @@ pub(super) async fn run(
 struct Flow {
     target: Arc<Address>,
     writer: Writer,
-    /// The request stream's body after a 2xx is a capsule sequence (RFC 9297
-    /// §3.2).
+    /// The request stream's body after a 2xx is a capsule sequence (RFC 9297 §3.2).
     decoder: CapsuleDecoder,
     replies: mpsc::Sender<Reply>,
 }
 
 impl Flow {
-    /// Sends `payload` as a DATAGRAM capsule on the request stream, and says
-    /// whether the flow goes on.
+    /// Sends `payload` as a DATAGRAM capsule on the request stream, and says whether the flow goes
+    /// on.
     ///
-    /// The write waits on the server's flow control, so it is bounded by
-    /// [`FLOW_TIMEOUT`]. A write that does not finish in that time resets the
-    /// stream, because a half-written frame may not be followed by a FIN.
+    /// The write waits on the server's flow control, so it is bounded by [`FLOW_TIMEOUT`]. A write
+    /// that does not finish in that time resets the stream, because a half-written frame may not be
+    /// followed by a FIN.
     async fn send_capsule(&mut self, payload: &[u8]) -> bool {
         let block = capsule::udp_payload_block(payload);
         match tokio::time::timeout(FLOW_TIMEOUT, self.writer.send_data_in_place(block)).await {
@@ -285,9 +277,8 @@ impl Flow {
         }
     }
 
-    /// Passes `payload` to the association, and says whether the flow goes
-    /// on. The association waits on nothing but a loopback socket, so this
-    /// waits only for its loop to come round.
+    /// Passes `payload` to the association, and says whether the flow goes on. The association
+    /// waits on nothing but a loopback socket, so this waits only for its loop to come round.
     async fn reply(&self, payload: Bytes) -> bool {
         let reply = Reply {
             target: self.target.clone(),
@@ -296,16 +287,13 @@ impl Flow {
         self.replies.send(reply).await.is_ok()
     }
 
-    /// Reads the capsules in `chunk`, a read of the tunnel, and says whether
-    /// the flow goes on.
+    /// Reads the capsules in `chunk`, a read of the tunnel, and says whether the flow goes on.
     ///
-    /// The rules are the server's for the same stream (`tunnel::udp`), from
-    /// the same reader, [`CapsuleDecoder::next_udp_capsule`]: a DATAGRAM
-    /// capsule with Context ID 0 is a payload, one with another Context ID is
-    /// dropped, a payload longer than a UDP datagram and a capsule that cannot
-    /// be decoded reset the stream with the code [`capsule::Error::code`]
-    /// gives, and a stream that ends inside a capsule resets it with
-    /// H3_MESSAGE_ERROR.
+    /// The rules are the server's for the same stream (`tunnel::udp`), from the same
+    /// reader, [`CapsuleDecoder::next_udp_capsule`]: a DATAGRAM capsule with Context ID 0 is a
+    /// payload, one with another Context ID is dropped, a payload longer than a UDP datagram and a
+    /// capsule that cannot be decoded reset the stream with the code [`capsule::Error::code`]
+    /// gives, and a stream that ends inside a capsule resets it with H3_MESSAGE_ERROR.
     async fn read_capsules(
         &mut self,
         reader: &mut Reader,
@@ -352,8 +340,7 @@ mod tests {
     use super::*;
     use crate::client::socks5::Host;
 
-    /// The server's template parser reads back the target the client names,
-    /// for each kind of host.
+    /// The server's template parser reads back the target the client names, for each kind of host.
     #[test]
     fn the_server_reads_back_the_target_in_the_path() {
         for (host, path) in [
@@ -416,8 +403,8 @@ mod tests {
         (status, fields)
     }
 
-    /// A 2xx opens the tunnel, with or without `capsule-protocol`: RFC 9297
-    /// §3.4 makes sending it a SHOULD, not a MUST.
+    /// A 2xx opens the tunnel, with or without `capsule-protocol`: RFC 9297 §3.4 makes sending it a
+    /// SHOULD, not a MUST.
     #[test]
     fn a_2xx_that_can_start_the_capsule_protocol_opens_the_tunnel() {
         for (status, fields) in [
@@ -429,8 +416,8 @@ mod tests {
         }
     }
 
-    /// A 4xx will not change, so it is a refusal. Every other status that
-    /// opens no tunnel may pass, so it is a failure.
+    /// A 4xx will not change, so it is a refusal. Every other status that opens no tunnel may pass,
+    /// so it is a failure.
     #[test]
     fn only_a_4xx_is_a_refusal() {
         for status in ["400", "403", "407"] {

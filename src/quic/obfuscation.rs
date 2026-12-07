@@ -8,100 +8,84 @@
 //!
 //! # The mask
 //!
-//! The last 16 bytes of a datagram are the IV, and the bytes before them, the
-//! body, are XORed with an AES-256-CTR keystream under that IV. When the
-//! datagram's first packet has a long header, the whole body is masked, since
-//! packets coalesced behind it carry headers of their own. When it has a short
-//! header, only the first [`HEAD_LEN`] bytes of the body are masked: they hold
-//! the whole header, and every byte after it is the output of header
-//! protection and of the AEAD (RFC 9001 section 5.4.1: "Header protection is
-//! applied after packet protection is applied"). A short-header packet is the
-//! last of its datagram, so nothing follows it. No QUIC version, packet type or
-//! connection ID stays readable, and every byte on the wire is either masked
-//! or already ciphertext.
+//! The last 16 bytes of a datagram are the IV, and the bytes before them, the body, are XORed with
+//! an AES-256-CTR keystream under that IV. When the datagram's first packet has a long header, the
+//! whole body is masked, since packets coalesced behind it carry headers of their own. When it has
+//! a short header, only the first [`HEAD_LEN`] bytes of the body are masked: they hold the whole
+//! header, and every byte after it is the output of header protection and of the AEAD (RFC 9001
+//! section 5.4.1: "Header protection is applied after packet protection is applied"). A
+//! short-header packet is the last of its datagram, so nothing follows it. No QUIC version, packet
+//! type or connection ID stays readable, and every byte on the wire is either masked or already
+//! ciphertext.
 //!
-//! The sender reads the form bit of the first byte before it masks. The
-//! receiver unmasks the first [`HEAD_LEN`] bytes, reads the form bit there,
-//! and unmasks the rest only for a long header, with the keystream continued
-//! where the head ended ([`past_head`]). The last 16 bytes do not change, so
-//! the receiver finds the same IV. Nothing is added or removed: a masked
-//! datagram has the length quinn gave it, so MTU, GSO and GRO work as without
-//! the mask. A datagram of 16 bytes or fewer is not changed.
+//! The sender reads the form bit of the first byte before it masks. The receiver unmasks the first
+//! [`HEAD_LEN`] bytes, reads the form bit there, and unmasks the rest only for a long header, with
+//! the keystream continued where the head ended ([`past_head`]). The last 16 bytes do not change,
+//! so the receiver finds the same IV. Nothing is added or removed: a masked datagram has the length
+//! quinn gave it, so MTU, GSO and GRO work as without the mask. A datagram of 16 bytes or fewer is
+//! not changed.
 //!
-//! An IV must not repeat under one key. Every datagram quinn sends towards a
-//! masked peer ends in the AEAD tag of its last packet, because quinn pads a
-//! datagram inside its last packet before it seals it (quinn-proto 0.11.19,
-//! `PacketBuilder::pad_to` and `PacketBuilder::finish`). The one exception is
-//! a Stateless Reset, which ends in a token fixed per connection ID. The
-//! server never sends one (`super::cid`), and [`Keys::client_endpoint_config`]
-//! says how `bauta` sends at most one. A Stateless Reset starts as a short
-//! header does, and is masked as one.
+//! An IV must not repeat under one key. Every datagram quinn sends towards a masked peer ends in
+//! the AEAD tag of its last packet, because quinn pads a datagram inside its last packet before it
+//! seals it (quinn-proto 0.11.19, `PacketBuilder::pad_to` and `PacketBuilder::finish`). The one
+//! exception is a Stateless Reset, which ends in a token fixed per connection ID. The server never
+//! sends one (`super::cid`), and [`Keys::client_endpoint_config`] says how `bauta` sends at most
+//! one. A Stateless Reset starts as a short header does, and is masked as one.
 //!
-//! The mask is not a security layer. Confidentiality and integrity stay
-//! QUIC's, and a holder of the key learns only that the datagrams are QUIC.
+//! The mask is not a security layer. Confidentiality and integrity stay QUIC's, and a holder of the
+//! key learns only that the datagrams are QUIC.
 //!
 //! # The server
 //!
-//! [`Obfuscated::server`] sits between the runtime's socket and the SNI gate,
-//! so the gate and quinn see unmasked datagrams. It judges each datagram by
-//! its first packet alone. Its one state is the set of first datagrams it
-//! admitted, which the next section describes. A received datagram is
-//! plain when its first packet is a version 1 long header, or a short header
-//! addressed to a connection ID the server's own generator made. Otherwise its
-//! first [`HEAD_LEN`] bytes are unmasked into a copy, and the same two tests
-//! are applied to the copy; if one passes, the datagram is unmasked in place,
-//! with no byte passed through AES twice. Anything else goes up exactly as it
-//! arrived, so the gate and quinn treat it as they did without the key.
+//! [`Obfuscated::server`] sits between the runtime's socket and the SNI gate, so the gate and quinn
+//! see unmasked datagrams. It judges each datagram by its first packet alone. Its one state is the
+//! set of first datagrams it admitted, which the next section describes. A received datagram is
+//! plain when its first packet is a version 1 long header, or a short header addressed to a
+//! connection ID the server's own generator made. Otherwise its first [`HEAD_LEN`] bytes are
+//! unmasked into a copy, and the same two tests are applied to the copy; if one passes, the
+//! datagram is unmasked in place, with no byte passed through AES twice. Anything else goes up
+//! exactly as it arrived, so the gate and quinn treat it as they did without the key.
 //!
-//! A datagram is masked on its way out when its first packet is a version 1
-//! long header or a short header addressed to a connection ID `bauta`'s
-//! generator made. `bauta` keys that generator with a value derived from the
-//! shared key, so the server tells its connection IDs from another client's
-//! without a table. A long header of another version, which is what a Version
-//! Negotiation packet is, is never masked.
+//! A datagram is masked on its way out when its first packet is a version 1 long header or a short
+//! header addressed to a connection ID `bauta`'s generator made. `bauta` keys that generator with a
+//! value derived from the shared key, so the server tells its connection IDs from another client's
+//! without a table. A long header of another version, which is what a Version Negotiation packet
+//! is, is never masked.
 //!
-//! Both tests rest on the 40-bit signature of quinn's
-//! `HashedConnectionIdGenerator`. A plain client's 8-byte connection ID
-//! passes the test for `bauta`'s by chance once in 2^40. The send rule
-//! matches per connection ID, so the server then masks every packet it sends
-//! to that ID, the client cannot read them, and that connection fails. The
-//! client's next connection draws other IDs.
+//! Both tests rest on the 40-bit signature of quinn's `HashedConnectionIdGenerator`. A plain
+//! client's 8-byte connection ID passes the test for `bauta`'s by chance once in 2^40. The send
+//! rule matches per connection ID, so the server then masks every packet it sends to that ID, the
+//! client cannot read them, and that connection fails. The client's next connection draws other
+//! IDs.
 //!
 //! # A replayed first packet
 //!
-//! A masked datagram recorded on the path and sent again from any address
-//! would draw the server's handshake flight, which is an answer to a prober.
-//! The connection ID of a client's first Initial is the client's own choice,
-//! so `bauta` writes into it the time and a tag only the key's holders can
-//! make ([`Keys::first_ids`]). The server admits a masked datagram that
-//! unmasks to a version 1 Initial addressed to a connection ID the server did
-//! not make only if that ID is [`FIRST_ID_LEN`] bytes long, its tag verifies,
-//! its time is within [`WINDOW`] of the server's clock, and the datagram's
-//! last 16 bytes are not among the [`Tails`] it admitted and still holds.
-//! Anything else goes up as it arrived, masked, like any datagram the layer
-//! cannot identify, so it never draws the handshake. Its fate is that of
-//! noise: a server without the SNI gate answers a long header of an unknown
-//! version with a Version Negotiation packet, whether or not the key is set,
-//! and the gate refuses it. Blinding it instead would make its silence differ
-//! from the answer noise draws, which would tell a prober that the server
-//! recognised those bytes. A refusal writes one line at DEBUG, which a sender
-//! repeats at will (D97), with the reason, so that a wrong clock can be told
+//! A masked datagram recorded on the path and sent again from any address would draw the server's
+//! handshake flight, which is an answer to a prober. The connection ID of a client's first Initial
+//! is the client's own choice, so `bauta` writes into it the time and a tag only the key's holders
+//! can make ([`Keys::first_ids`]). The server admits a masked datagram that unmasks to a version 1
+//! Initial addressed to a connection ID the server did not make only if that ID is [`FIRST_ID_LEN`]
+//! bytes long, its tag verifies, its time is within [`WINDOW`] of the server's clock, and the
+//! datagram's last 16 bytes are not among the [`Tails`] it admitted and still holds. Anything else
+//! goes up as it arrived, masked, like any datagram the layer cannot identify, so it never draws
+//! the handshake. Its fate is that of noise: a server without the SNI gate answers a long header of
+//! an unknown version with a Version Negotiation packet, whether or not the key is set, and the
+//! gate refuses it. Blinding it instead would make its silence differ from the answer noise draws,
+//! which would tell a prober that the server recognised those bytes. A refusal writes one line at
+//! DEBUG, which a sender repeats at will (D97), with the reason, so that a wrong clock can be told
 //! from a wrong key.
 //!
-//! The tail and not the connection ID tells a replay. A client sends its
-//! first Initial again under the same connection ID with a new packet number,
-//! and a ClientHello with a post-quantum key share spans two datagrams under
-//! one connection ID. Both end in other tails. A replay ends in the same one.
-//! An Initial addressed to one of the server's own connection IDs belongs to
-//! a handshake the server already admitted, and is not judged again.
+//! The tail and not the connection ID tells a replay. A client sends its first Initial again under
+//! the same connection ID with a new packet number, and a ClientHello with a post-quantum key share
+//! spans two datagrams under one connection ID. Both end in other tails. A replay ends in the same
+//! one. An Initial addressed to one of the server's own connection IDs belongs to a handshake the
+//! server already admitted, and is not judged again.
 //!
-//! The time is the wall clock, the one reading of it in this crate:
-//! [`unix_seconds`] says why.
+//! The time is the wall clock, the one reading of it in this crate: [`unix_seconds`] says why.
 //!
 //! # The client
 //!
-//! [`Obfuscated::client`] masks every datagram it sends and unmasks every
-//! datagram it receives.
+//! [`Obfuscated::client`] masks every datagram it sends and unmasks every datagram it receives.
 
 mod first;
 mod mask;
@@ -140,14 +124,12 @@ const CLIENT_IDS_LABEL: &[u8] = b"volto obfuscation client connection ids";
 /// The HKDF label of the HMAC key of `bauta`'s first connection IDs.
 const FIRST_IDS_LABEL: &[u8] = b"volto obfuscation first connection ids";
 
-/// Longer than any endpoint lives, and short enough that quinn's
-/// `last + min_reset_interval` cannot overflow. std's `Instant` on macOS and
-/// on Linux holds the seconds since boot in an `i64` (`CLOCK_UPTIME_RAW` and
-/// `CLOCK_MONOTONIC`), and this adds 2^32 seconds, about 136 years, to it.
+/// Longer than any endpoint lives, and short enough that quinn's `last + min_reset_interval` cannot
+/// overflow. std's `Instant` on macOS and on Linux holds the seconds since boot in an `i64`
+/// (`CLOCK_UPTIME_RAW` and `CLOCK_MONOTONIC`), and this adds 2^32 seconds, about 136 years, to it.
 ///
-/// The cost: after its one reset, `bauta` resets no connection of the server
-/// that it has dropped without a close. The server then holds each such
-/// connection until its idle timeout.
+/// The cost: after its one reset, `bauta` resets no connection of the server that it has dropped
+/// without a close. The server then holds each such connection until its idle timeout.
 const ONE_RESET: Duration = Duration::from_secs(1 << 32);
 
 /// What `[server] obfuscation_key` expands into, once per process.
@@ -166,11 +148,10 @@ impl Keys {
         Self::derive(key.bytes())
     }
 
-    /// The keys derived from the bytes of a configured key, as [`Keys::new`]
-    /// derives them.
+    /// The keys derived from the bytes of a configured key, as [`Keys::new`] derives them.
     fn derive(key: &[u8; OBFUSCATION_KEY_LEN]) -> Self {
-        // No salt: the configured key is uniformly random already, so the
-        // extraction has nothing to even out.
+        // No salt: the configured key is uniformly random already, so the extraction has nothing to
+        // even out.
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(key);
         let mut mask = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
         expand(&prk, MASK_LABEL, &mut *mask);
@@ -188,15 +169,14 @@ impl Keys {
         }
     }
 
-    /// The generator of `bauta`'s connection IDs. It is a key and a lifetime,
-    /// so making one costs nothing.
+    /// The generator of `bauta`'s connection IDs. It is a key and a lifetime, so making one costs
+    /// nothing.
     fn clients(&self) -> HashedConnectionIdGenerator {
         HashedConnectionIdGenerator::from_key(self.client_ids)
     }
 
-    /// `bauta`'s endpoint configuration: quinn's default, with the generator
-    /// the server tells `bauta`'s connection IDs by, and at most one Stateless
-    /// Reset in the endpoint's life.
+    /// `bauta`'s endpoint configuration: quinn's default, with the generator the server tells
+    /// `bauta`'s connection IDs by, and at most one Stateless Reset in the endpoint's life.
     ///
     /// The reset is our rule. Two resets for one connection ID end in the same
     /// token, so masked they would share an IV and keystream, and two
@@ -220,8 +200,8 @@ impl Keys {
         config
     }
 
-    /// Whether the first packet of `datagram`, as it is sent, is addressed to
-    /// one of `bauta`'s connection IDs.
+    /// Whether the first packet of `datagram`, as it is sent, is addressed to one of `bauta`'s
+    /// connection IDs.
     fn for_a_client(&self, datagram: &[u8]) -> bool {
         matches!(header(datagram), Some((_, Some(id))) if self.clients().validate(&id).is_ok())
     }
@@ -250,14 +230,12 @@ fn expand(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) {
 
 /// The Unix time in seconds, modulo 2^32, from the wall clock.
 ///
-/// This is the one reading of the wall clock in this crate, and
-/// `tests/it_clock.rs` allows it and no other. The refusal of a replayed
-/// first packet compares a time written by `bauta` with the clock of the
-/// server, and two hosts share no clock but the wall clock. The reading feeds
-/// no timer and no deadline, only the comparison against [`WINDOW`]. A clock
-/// that is wrong by more than the window makes the server silent to new
-/// connections of a `bauta` with the key until the clocks agree, and changes
-/// nothing else. A clock before 1970 reads as 0.
+/// This is the one reading of the wall clock in this crate, and `tests/it_clock.rs` allows it and
+/// no other. The refusal of a replayed first packet compares a time written by `bauta` with the
+/// clock of the server, and two hosts share no clock but the wall clock. The reading feeds no timer
+/// and no deadline, only the comparison against [`WINDOW`]. A clock that is wrong by more than the
+/// window makes the server silent to new connections of a `bauta` with the key until the clocks
+/// agree, and changes nothing else. A clock before 1970 reads as 0.
 fn unix_seconds() -> u32 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let [.., a, b, c, d] = since.map_or(0, |since| since.as_secs()).to_be_bytes();
@@ -272,9 +250,8 @@ enum Side {
     Server {
         /// The generator of the server's own connection IDs.
         own: HashedConnectionIdGenerator,
-        /// The tails of the first datagrams it admitted. The lock is taken
-        /// only for a masked first Initial whose tag and time pass, never for
-        /// a packet of an open connection.
+        /// The tails of the first datagrams it admitted. The lock is taken only for a masked first
+        /// Initial whose tag and time pass, never for a packet of an open connection.
         tails: Mutex<Tails>,
     },
 }
@@ -286,10 +263,9 @@ struct Layer {
 }
 
 impl Layer {
-    /// Unmasks every datagram of one received buffer that the layer
-    /// identifies as masked, in place. `now` is the server's clock in Unix
-    /// seconds, read from [`unix_seconds`] the first time a masked first
-    /// Initial needs it when it is `None`.
+    /// Unmasks every datagram of one received buffer that the layer identifies as masked, in place.
+    /// `now` is the server's clock in Unix seconds, read from [`unix_seconds`] the first time a
+    /// masked first Initial needs it when it is `None`.
     fn receive(&self, meta: &RecvMeta, buf: &mut [u8], now: &mut Option<u32>) {
         each_datagram(meta, buf, |datagram| match &self.side {
             Side::Client => self.keys.unmask(datagram),
@@ -299,14 +275,13 @@ impl Layer {
         });
     }
 
-    /// The server's receive rule for one datagram; the module documentation
-    /// gives it. The datagram is judged on an unmasked copy of its first
-    /// [`HEAD_LEN`] bytes, and changed only if it is identified.
+    /// The server's receive rule for one datagram; the module documentation gives it. The datagram
+    /// is judged on an unmasked copy of its first [`HEAD_LEN`] bytes, and changed only if it is
+    /// identified.
     ///
-    /// A first Initial the server refuses goes up as it arrived, like any
-    /// bytes the layer cannot identify. Its fate is then that of noise: the
-    /// gate and quinn treat it as they treat any datagram that is not QUIC of
-    /// this server, and it never draws the handshake.
+    /// A first Initial the server refuses goes up as it arrived, like any bytes the layer cannot
+    /// identify. Its fate is then that of noise: the gate and quinn treat it as they treat any
+    /// datagram that is not QUIC of this server, and it never draws the handshake.
     fn unmask_if_identified(
         &self,
         own: &HashedConnectionIdGenerator,
@@ -322,9 +297,8 @@ impl Layer {
             return;
         };
         let (head, rest) = body.split_at_mut(body.len().min(HEAD_LEN));
-        // The copy holds the datagram's first bytes as the sender wrote them:
-        // the head of the body unmasked, then the start of the tail when the
-        // body is shorter than the copy.
+        // The copy holds the datagram's first bytes as the sender wrote them: the head of the body
+        // unmasked, then the start of the tail when the body is shorter than the copy.
         let mut copy = [0; HEAD_LEN];
         let copy = &mut copy[..(head.len() + IV_LEN).min(HEAD_LEN)];
         let (opened, tail) = copy.split_at_mut(head.len());
@@ -346,10 +320,9 @@ impl Layer {
         }
     }
 
-    /// Whether the server admits the datagram that ends in `tail` and starts
-    /// with `head`, the unmasked first bytes of a first Initial of a masked
-    /// client; the module documentation gives the rule. The connection ID it
-    /// reads ends within the first 26 bytes.
+    /// Whether the server admits the datagram that ends in `tail` and starts with `head`, the
+    /// unmasked first bytes of a first Initial of a masked client; the module documentation gives
+    /// the rule. The connection ID it reads ends within the first 26 bytes.
     fn admit(
         &self,
         tails: &Mutex<Tails>,
@@ -375,10 +348,9 @@ impl Layer {
             .admit(time, tail, now)
     }
 
-    /// Whether a transmit whose contents begin with `first` is masked: on the
-    /// client always, on the server when its first packet is for `bauta`.
-    /// Every segment of one transmit is for one connection, so the first
-    /// decides for all.
+    /// Whether a transmit whose contents begin with `first` is masked: on the client always, on the
+    /// server when its first packet is for `bauta`. Every segment of one transmit is for one
+    /// connection, so the first decides for all.
     fn masks(&self, first: &[u8]) -> bool {
         match self.side {
             Side::Client => true,
@@ -386,8 +358,7 @@ impl Layer {
         }
     }
 
-    /// Copies `transmit`'s contents into `scratch` and masks each segment on
-    /// its own tail.
+    /// Copies `transmit`'s contents into `scratch` and masks each segment on its own tail.
     fn mask_into(&self, transmit: &Transmit<'_>, scratch: &mut Vec<u8>) {
         scratch.clear();
         scratch.extend_from_slice(transmit.contents);
@@ -398,8 +369,8 @@ impl Layer {
     }
 }
 
-/// Whether the server reads `datagram` as it is: a version 1 long header, or
-/// a short header addressed to one of the server's own connection IDs.
+/// Whether the server reads `datagram` as it is: a version 1 long header, or a short header
+/// addressed to one of the server's own connection IDs.
 fn plain(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
     match header(datagram) {
         Some((Header::LongV1, _)) => true,
@@ -408,8 +379,8 @@ fn plain(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
     }
 }
 
-/// Whether `datagram` starts with a version 1 Initial addressed to a
-/// connection ID the server did not make: the first Initial of a client.
+/// Whether `datagram` starts with a version 1 Initial addressed to a connection ID the server did
+/// not make: the first Initial of a client.
 fn first_initial(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
     match header(datagram) {
         Some((Header::LongV1, id)) => {
@@ -419,16 +390,16 @@ fn first_initial(own: &HashedConnectionIdGenerator, datagram: &[u8]) -> bool {
     }
 }
 
-/// A UDP socket with the mask between it and quinn; the module documentation
-/// says what each end does.
+/// A UDP socket with the mask between it and quinn; the module documentation says what each end
+/// does.
 ///
-/// Everything but sending and receiving is passed to the inner socket,
-/// including the capability answers, for the reason `crate::gate::Gate` gives.
+/// Everything but sending and receiving is passed to the inner socket, including the capability
+/// answers, for the reason `crate::gate::Gate` gives.
 pub(crate) struct Obfuscated {
     inner: Arc<dyn AsyncUdpSocket>,
     layer: Layer,
-    /// The masked copy of a transmit, kept so that a send allocates nothing
-    /// once it has grown to the largest transmit.
+    /// The masked copy of a transmit, kept so that a send allocates nothing once it has grown to
+    /// the largest transmit.
     scratch: Mutex<Vec<u8>>,
 }
 
@@ -446,10 +417,9 @@ impl Obfuscated {
         Self::new(inner, keys, Side::Client)
     }
 
-    /// The server's socket `inner` under the mask of `keys`, and the key the
-    /// endpoint's connection ID generator has to be built with, which the
-    /// layer tells the server's own connection IDs by. The key is drawn at
-    /// random, as quinn draws its default generator's.
+    /// The server's socket `inner` under the mask of `keys`, and the key the endpoint's connection
+    /// ID generator has to be built with, which the layer tells the server's own connection IDs by.
+    /// The key is drawn at random, as quinn draws its default generator's.
     pub(crate) fn server(inner: Arc<dyn AsyncUdpSocket>, keys: Arc<Keys>) -> Result<(Self, u64)> {
         let mut own = [0; 8];
         crate::tls::random_bytes(&mut own)?;

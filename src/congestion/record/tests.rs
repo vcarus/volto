@@ -15,9 +15,9 @@ fn floor_counts(c: &Bbr) -> (Duration, Duration, Duration, u64) {
     (r.window_limited, r.floor, r.floor_lossless, r.peak)
 }
 
-/// The record line has a target of its own, so a filter that turns it on
-/// leaves the line per delivery-rate sample off: `volto::congestion=debug`
-/// would write one of those per sample on a production host.
+/// The record line has a target of its own, so a filter that turns it on leaves the line per
+/// delivery-rate sample off: `volto::congestion=debug` would write one of those per sample on a
+/// production host.
 #[test]
 fn the_record_line_can_be_turned_on_without_the_sample_lines() {
     let run = |filter: &str| {
@@ -58,8 +58,8 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
         "no per-sample line under the record's target; log was:\n{logged}"
     );
 
-    // The target above it is what turns the per-sample line on, so the
-    // first half is not passing for want of samples.
+    // The target above it is what turns the per-sample line on, so the first half is not passing
+    // for want of samples.
     let logged = run("info,volto::congestion=debug");
     assert!(logged.contains("bbr sample"), "log was:\n{logged}");
     assert!(
@@ -70,9 +70,8 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
     assert!(run("info").is_empty(), "both are debug lines");
 }
 
-/// What the record line reports of the controller. 2 MB/s at 60 ms is a
-/// bandwidth-delay product of 120 kB, so the cap is at its floor; 10 MB/s
-/// gives 750 kB.
+/// What the record line reports of the controller. 2 MB/s at 60 ms is a bandwidth-delay product of
+/// 120 kB, so the cap is at its floor; 10 MB/s gives 750 kB.
 #[test]
 fn the_record_counts_the_time_the_window_held_the_sender_and_the_part_at_the_floor() {
     let mut c = capped();
@@ -98,19 +97,18 @@ fn the_record_counts_the_time_the_window_held_the_sender_and_the_part_at_the_flo
     t = interval(&mut c, t, 2_000_000, true);
     assert_eq!(c.record().window_limited, 3 * SRTT);
 
-    // The interval that raises the estimate closed with the cap still at
-    // the floor; the next one closes above it.
+    // The interval that raises the estimate closed with the cap still at the floor; the next one
+    // closes above it.
     t = interval(&mut c, t, 10_000_000, false);
     interval(&mut c, t, 10_000_000, false);
     assert_eq!(floor_counts(&c), (5 * SRTT, 3 * SRTT, 2 * SRTT, 10_000_000));
 }
 
-/// The interval that the ACK entering a probe closes is counted with the
-/// cap and the window in force before the entry. 5 MB/s at 60 ms is a
-/// bandwidth-delay product of 300 kB: the steady cap is 375 kB, above the
-/// floor, and the probe's is 150 kB, under it. The ACK that finds the
-/// minimum RTT expired went into the sample before the probe existed, so
-/// its interval is the window's, and the window was not at the floor.
+/// The interval that the ACK entering a probe closes is counted with the cap and the window in
+/// force before the entry. 5 MB/s at 60 ms is a bandwidth-delay product of 300 kB: the steady cap
+/// is 375 kB, above the floor, and the probe's is 150 kB, under it. The ACK that finds the minimum
+/// RTT expired went into the sample before the probe existed, so its interval is the window's, and
+/// the window was not at the floor.
 #[test]
 fn the_interval_a_probes_entry_closes_is_counted_with_the_cap_before_the_probe() {
     let t0 = Instant::now();
@@ -142,10 +140,9 @@ fn the_interval_a_probes_entry_closes_is_counted_with_the_cap_before_the_probe()
     );
 }
 
-/// A connection idle for 30 s and then held by its window again counts the
-/// interval from its first send after the gap, not the gap, whether its
-/// last ACK batch emptied the flight or the loss declared after it did.
-/// That batch closed an interval, so the one after it holds no ACK that
+/// A connection idle for 30 s and then held by its window again counts the interval from its first
+/// send after the gap, not the gap, whether its last ACK batch emptied the flight or the loss
+/// declared after it did. That batch closed an interval, so the one after it holds no ACK that
 /// found the sender app-limited.
 #[test]
 fn an_idle_gap_is_not_counted_as_time_the_window_held_the_sender() {
@@ -182,11 +179,10 @@ fn an_idle_gap_is_not_counted_as_time_the_window_held_the_sender() {
     }
 }
 
-/// An ACK frame that acknowledges only an ACK-only packet, after the batch
-/// that emptied the flight and within one smoothed RTT of it, finds the
-/// sender with nothing to send and so app-limited. The gap that follows
-/// restarts the interval at the first send after it, and that interval is
-/// the window's: the flag from before the gap does not carry into it.
+/// An ACK frame that acknowledges only an ACK-only packet, after the batch that emptied the flight
+/// and within one smoothed RTT of it, finds the sender with nothing to send and so app-limited. The
+/// gap that follows restarts the interval at the first send after it, and that interval is the
+/// window's: the flag from before the gap does not carry into it.
 #[test]
 fn an_app_limited_ack_before_an_idle_gap_does_not_mark_the_interval_after_it() {
     let mut c = capped();
@@ -213,12 +209,10 @@ fn an_app_limited_ack_before_an_idle_gap_does_not_mark_the_interval_after_it() {
     );
 }
 
-/// quinn calls `on_sent` for a datagram that carries only ACK frames too.
-/// Such a packet is not in flight and is never acknowledged, so an ACK-only
-/// send in the gap does not start the interval: it starts at the send of
-/// the first packet acknowledged after the gap. The peer acknowledging
-/// that ACK-only packet ends an ACK batch with nothing acknowledged, which
-/// closes no interval either.
+/// quinn calls `on_sent` for a datagram that carries only ACK frames too. Such a packet is not in
+/// flight and is never acknowledged, so an ACK-only send in the gap does not start the interval: it
+/// starts at the send of the first packet acknowledged after the gap. The peer acknowledging that
+/// ACK-only packet ends an ACK batch with nothing acknowledged, which closes no interval either.
 #[test]
 fn an_ack_only_send_in_an_idle_gap_does_not_start_the_interval() {
     for (left, peer_acks) in [(0, false), (2_400, false), (0, true), (2_400, true)] {
@@ -234,8 +228,7 @@ fn an_ack_only_send_in_an_idle_gap_does_not_start_the_interval() {
         }
         assert_eq!(c.record().window_limited, 2 * SRTT);
 
-        // An ACK-only packet 1 s into the gap, and the peer's ACK of it
-        // 2 s into the gap.
+        // An ACK-only packet 1 s into the gap, and the peer's ACK of it 2 s into the gap.
         c.on_sent(t + Duration::from_secs(1), 50, 900);
         if peer_acks {
             c.on_end_acks(t + Duration::from_secs(2), 0, false, None);
@@ -279,10 +272,9 @@ fn the_record_reads_the_time_in_flight_the_base_loss_and_the_gain_as_means() {
         "nothing counted yet"
     );
 
-    // One interval whose bytes were all in flight for one minimum RTT, at
-    // the top gain and without a base loss. The window of 240 kB was held
-    // for 100 ms, which is 400 kB of window per minimum RTT of 60 ms, and
-    // 200 kB were delivered: two minimum RTTs per window.
+    // One interval whose bytes were all in flight for one minimum RTT, at the top gain and without
+    // a base loss. The window of 240 kB was held for 100 ms, which is 400 kB of window per minimum
+    // RTT of 60 ms, and 200 kB were delivered: two minimum RTTs per window.
     t = interval(&mut c, t, 2_000_000, false);
     let r = c.record();
     assert_eq!(
@@ -296,10 +288,9 @@ fn the_record_reads_the_time_in_flight_the_base_loss_and_the_gain_as_means() {
     );
     assert_eq!(r.turnover_permille(), Some(2000));
 
-    // A second one of the same length: a third of its bytes were in flight
-    // for one minimum RTT and two thirds for two, a base loss of 0.10 is in
-    // force and the gain is 1.05. Of the bytes of both intervals, half were
-    // in flight for two minimum RTTs.
+    // A second one of the same length: a third of its bytes were in flight for one minimum RTT and
+    // two thirds for two, a base loss of 0.10 is in force and the gain is 1.05. Of the bytes of
+    // both intervals, half were in flight for two minimum RTTs.
     assert!(c.base.push(100_000));
     c.gain.permille = 1_050;
     let end = t + SRTT;
@@ -323,8 +314,7 @@ fn the_record_reads_the_time_in_flight_the_base_loss_and_the_gain_as_means() {
         "the same window for twice the time, and 600 kB delivered"
     );
 
-    // An app-limited interval adds nothing, and its bytes do not wait for
-    // the next one.
+    // An app-limited interval adds nothing, and its bytes do not wait for the next one.
     let end = end + SRTT;
     ack(&mut c, end, 3 * MIN_RTT, 400_000, true);
     end_acks(&mut c, end, true);
@@ -349,8 +339,7 @@ fn the_record_leaves_out_a_startup_and_a_probe() {
     assert!(!c.startup.ended);
     assert_eq!(c.record(), Record::default());
 
-    // A probe: it holds the window low on purpose, and its ACKs count
-    // as app-limited.
+    // A probe: it holds the window low on purpose, and its ACKs count as app-limited.
     let mut c = capped();
     end_acks(&mut c, t, false);
     t = interval(&mut c, t, 2_000_000, false);

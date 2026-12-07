@@ -1,47 +1,41 @@
 //! Every production log statement in `src/` is accounted for.
 //!
-//! D97 settled that log volume is a bounded resource: `journald` rate limiting
-//! counts *lines*, per unit, so a peer that can provoke one production-level
-//! line per request does not merely fill a disk — it spends this service's whole
-//! allowance and the genuine lines that follow are dropped. The rule it left
-//! behind is that a production line a peer can repeat at will goes through
-//! [`volto::logfmt::Sampler`]'s doubling schedule, or is deliberately unsampled
-//! for a reason somebody wrote down.
+//! D97 settled that log volume is a bounded resource: `journald` rate limiting counts *lines*, per
+//! unit, so a peer that can provoke one production-level line per request does not merely fill a
+//! disk — it spends this service's whole allowance and the genuine lines that follow are dropped.
+//! The rule it left behind is that a production line a peer can repeat at will goes through
+//! [`volto::logfmt::Sampler`]'s doubling schedule, or is deliberately unsampled for a reason
+//! somebody wrote down.
 //!
-//! `it_log_amplification` is the *behavioural* half of that rule: it drives its
-//! scenarios and counts what reaches a capturing subscriber. What it cannot see
-//! is a `warn!` added tomorrow, on a path no probe walks, reaching production
-//! with nobody having asked the question. This is the other half:
-//! every `info!`, `warn!` and `error!` in `src/` has to appear in the table
-//! below, saying what bounds it and why. Adding a production log line is then a
-//! deliberate act with a diff, and so is deleting one.
+//! `it_log_amplification` is the *behavioural* half of that rule: it drives its scenarios and
+//! counts what reaches a capturing subscriber. What it cannot see is a `warn!` added tomorrow, on a
+//! path no probe walks, reaching production with nobody having asked the question. This is the
+//! other half: every `info!`, `warn!` and `error!` in `src/` has to appear in the table below,
+//! saying what bounds it and why. Adding a production log line is then a deliberate act with a
+//! diff, and so is deleting one.
 //!
 //! # The key is the `log_id`
 //!
-//! Every production statement carries a `log_id` field: eight lowercase letters
-//! and digits, generated once and never changed. That id, and not the message
-//! text, is what this table is keyed by, and it is what an operator greps the
-//! journal for. The rule it buys is in D100: an id is permanent, a reworded line
-//! keeps its id, a new line gets a new one, and an id is never reused. The
-//! message and the file stay in the table as the columns a human reads, so
-//! rewording a line means updating its row without arguing about its bound
-//! again.
+//! Every production statement carries a `log_id` field: eight lowercase letters and digits,
+//! generated once and never changed. That id, and not the message text, is what this table is keyed
+//! by, and it is what an operator greps the journal for. The rule it buys is in D100: an id is
+//! permanent, a reworded line keeps its id, a new line gets a new one, and an id is never reused.
+//! The message and the file stay in the table as the columns a human reads, so rewording a line
+//! means updating its row without arguing about its bound again.
 //!
-//! The level is a column too, held to the source the same way, because it is
-//! what the operator reads the line by: the shipped filter keeps or drops it by
-//! level, and journald files it under the matching priority. A page that states
-//! the level of a quoted `log_id` is held to the column. So are the names of the
-//! fields a line writes, in order: they are what a script or the patrol reads
-//! out of the line.
+//! The level is a column too, held to the source the same way, because it is what the operator
+//! reads the line by: the shipped filter keeps or drops it by level, and journald files it under
+//! the matching priority. A page that states the level of a quoted `log_id` is held to the column.
+//! So are the names of the fields a line writes, in order: they are what a script or the patrol
+//! reads out of the line.
 //!
 //! # What is in scope
 //!
 //! `info!`, `warn!` and `error!`, because the shipped filter is `volto=info`
-//! (`script/config.example.toml`, `docs/configuration.md`) and those are the
-//! three levels that survive it. `debug!` and `trace!` are out: an operator has
-//! to turn them on, and D97 deliberately left the per-packet debug lines
-//! unsampled. `error!` is in even though nothing a peer does reaches one today —
-//! the point of the gate is that the first one to be reachable is a decision
+//! (`script/config.example.toml`, `docs/configuration.md`) and those are the three levels that
+//! survive it. `debug!` and `trace!` are out: an operator has to turn them on, and D97 deliberately
+//! left the per-packet debug lines unsampled. `error!` is in even though nothing a peer does
+//! reaches one today — the point of the gate is that the first one to be reachable is a decision
 //! rather than an accident.
 //!
 //! Comments are excluded, so the prose explaining a line does not count as the
@@ -55,11 +49,10 @@
 //!
 //! # What this gate does *not* claim
 //!
-//! It does not prove that an entry marked [`Bound::Sampled`] really reaches a
-//! sampler on every path; that is what `it_log_amplification`'s probes and the
-//! unit tests beside each call site are for. What it proves is that the set of
-//! production log statements in `src/` is exactly the set somebody has answered
-//! the D97 question about. Membership is the invariant; the reason column is
+//! It does not prove that an entry marked [`Bound::Sampled`] really reaches a sampler on every
+//! path; that is what `it_log_amplification`'s probes and the unit tests beside each call site are
+//! for. What it proves is that the set of production log statements in `src/` is exactly the set
+//! somebody has answered the D97 question about. Membership is the invariant; the reason column is
 //! where the answer lives.
 
 #[path = "common/scripts.rs"]
@@ -74,34 +67,28 @@ use scripts::{code_lines, literal_len, read_text, repo_root, rust_files, source_
 
 /// What keeps one production log statement from becoming a flood.
 ///
-/// Every entry in [`ACCOUNTED`] carries one of these plus a sentence saying why
-/// it applies *there*. The enum is the vocabulary D97 argues in; the sentence is
-/// the argument.
+/// Every entry in [`ACCOUNTED`] carries one of these plus a sentence saying why it applies *there*.
+/// The enum is the vocabulary D97 argues in; the sentence is the argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bound {
-    /// Not reachable by a peer at all: this is the operator's own start,
-    /// reload, shutdown or signal, and there are as many of them as the
-    /// operator asked for.
+    /// Not reachable by a peer at all: this is the operator's own start, reload, shutdown or
+    /// signal, and there are as many of them as the operator asked for.
     Lifecycle,
-    /// At most one per QUIC connection, so a peer pays a whole handshake per
-    /// line. D76 bounds an unauthenticated connection in time, bytes and
-    /// concurrency at once, which is what makes that price real.
+    /// At most one per QUIC connection, so a peer pays a whole handshake per line. D76 bounds an
+    /// unauthenticated connection in time, bytes and concurrency at once, which is what makes that
+    /// price real.
     PerConnection,
-    /// One per tunnel or session: the access log. Deliberately unsampled — an
-    /// access log that drops records is not an access log. For a CONNECT-UDP
-    /// session, `it_log_amplification` pins the whole INFO cost to exactly this
-    /// one line.
+    /// One per tunnel or session: the access log. Deliberately unsampled — an access log that drops
+    /// records is not an access log. For a CONNECT-UDP session, `it_log_amplification` pins the
+    /// whole INFO cost to exactly this one line.
     PerTunnel,
-    /// Peer-repeatable, and bounded by [`volto::logfmt::Sampler`]'s doubling
-    /// schedule.
+    /// Peer-repeatable, and bounded by [`volto::logfmt::Sampler`]'s doubling schedule.
     Sampled,
-    /// Peer-repeatable, and bounded by a configured budget instead: the
-    /// connection is closed when the budget runs out, so the line count per
-    /// handshake is a number in the configuration file.
+    /// Peer-repeatable, and bounded by a configured budget instead: the connection is closed when
+    /// the budget runs out, so the line count per handshake is a number in the configuration file.
     Budgeted,
-    /// Peer-repeatable, unsampled, and deliberately so. The reason has to say
-    /// what makes each line expensive enough for the peer that there is no
-    /// flood to bound.
+    /// Peer-repeatable, unsampled, and deliberately so. The reason has to say what makes each line
+    /// expensive enough for the peer that there is no flood to bound.
     UnsampledOnPurpose,
 }
 
@@ -116,8 +103,8 @@ enum Level {
 }
 
 impl Level {
-    /// The level the macro `name` writes at, or `None` for `event!`, whose
-    /// level is its first argument.
+    /// The level the macro `name` writes at, or `None` for `event!`, whose level is its first
+    /// argument.
     fn of_macro(name: &str) -> Option<Self> {
         match name {
             "info!" => Some(Self::Info),
@@ -127,8 +114,8 @@ impl Level {
         }
     }
 
-    /// The level a `Level::` constant names: `Level::WARN`, and the same
-    /// constant through a path such as `tracing::Level::WARN`.
+    /// The level a `Level::` constant names: `Level::WARN`, and the same constant through a path
+    /// such as `tracing::Level::WARN`.
     fn of_constant(argument: &str) -> Option<Self> {
         let (path, constant) = argument.rsplit_once("Level::")?;
         let path_only = path.is_empty()
@@ -154,38 +141,34 @@ impl Level {
 struct Accounted {
     /// The statement's permanent id: the value of its `log_id` field.
     ///
-    /// The key. Eight lowercase letters and digits, generated once, never
-    /// changed and never reused (D100).
+    /// The key. Eight lowercase letters and digits, generated once, never changed and never reused
+    /// (D100).
     id: &'static str,
     /// The file it lives in, relative to `src/`.
     ///
-    /// A column for the reader rather than part of the key, so that moving a
-    /// statement between files is a row to update and not a bound to re-argue.
-    /// [`every_entry_names_its_statements_file_and_message`] holds it to the
-    /// source.
+    /// A column for the reader rather than part of the key, so that moving a statement between
+    /// files is a row to update and not a bound to re-argue.
+    /// [`every_entry_names_its_statements_file_and_message`] holds it to the source.
     file: &'static str,
-    /// The level it writes at: the macro's name, or the `Level::` argument of
-    /// an `event!`.
+    /// The level it writes at: the macro's name, or the `Level::` argument of an `event!`.
     ///
-    /// The level decides whether the shipped `volto=info` filter keeps the
-    /// line and which journald priority files it, so `journalctl -p` and an
-    /// alert read it. [`every_entry_names_its_statements_file_and_message`]
-    /// holds it to the source, and
-    /// [`every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at`]
-    /// holds the pages to it.
+    /// The level decides whether the shipped `volto=info` filter keeps the line and which journald
+    /// priority files it, so `journalctl -p` and an alert read it.
+    /// [`every_entry_names_its_statements_file_and_message`] holds it to the source, and
+    /// [`every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at`] holds the pages
+    /// to it.
     level: Level,
-    /// The message it writes, exactly — the last string literal of the macro
-    /// invocation, with Rust's escapes resolved.
+    /// The message it writes, exactly — the last string literal of the macro invocation, with
+    /// Rust's escapes resolved.
     ///
-    /// A column for the reader, for the same reason the file is one, and held to
-    /// the source by the same test.
+    /// A column for the reader, for the same reason the file is one, and held to the source by the
+    /// same test.
     message: &'static str,
-    /// The names of the fields it writes, `log_id` included, in the order the
-    /// formatter prints them after the message.
+    /// The names of the fields it writes, `log_id` included, in the order the formatter prints them
+    /// after the message.
     ///
-    /// Scripts and the patrol read a line by these names, so a field renamed,
-    /// removed, added or moved changes what they read. Held to the source by
-    /// the same test as the message.
+    /// Scripts and the patrol read a line by these names, so a field renamed, removed, added or
+    /// moved changes what they read. Held to the source by the same test as the message.
     fields: &'static [&'static str],
     /// Which kind of bound applies.
     bound: Bound,
@@ -195,11 +178,10 @@ struct Accounted {
 
 /// Every production log statement in `src/`, and why each cannot become a flood.
 ///
-/// Keyed by [`Accounted::id`]: a new line and a deleted line both fail this gate
-/// until somebody edits this table, and a reworded one keeps its row because it
-/// keeps its id. The four entries D97 calls deliberately unsampled carry that
-/// ADR's own reasoning, so the argument lives beside the line rather than only
-/// in a document `src/` cannot see.
+/// Keyed by [`Accounted::id`]: a new line and a deleted line both fail this gate until somebody
+/// edits this table, and a reworded one keeps its row because it keeps its id. The four entries D97
+/// calls deliberately unsampled carry that ADR's own reasoning, so the argument lives beside the
+/// line rather than only in a document `src/` cannot see.
 const ACCOUNTED: &[Accounted] = &[
     Accounted {
         id: "2rquy1sk",
@@ -942,17 +924,15 @@ const ACCOUNTED: &[Accounted] = &[
 
 /// The macros a production log line is written with, named up to the `!`.
 ///
-/// A call is the name, optional whitespace, and an opening `(`, `[` or `{`.
-/// [`read_file`] refuses a name followed by anything else.
+/// A call is the name, optional whitespace, and an opening `(`, `[` or `{`. [`read_file`] refuses a
+/// name followed by anything else.
 ///
-/// `event!` is listed though `src/` writes none, so the first one is red; its
-/// level is an argument, so `event!(Level::DEBUG, ..)` is accounted too, which
-/// is the safe direction. Its level is read from that argument when it is a
-/// `Level::` constant, and the call is refused when it is not.
+/// `event!` is listed though `src/` writes none, so the first one is red; its level is an argument,
+/// so `event!(Level::DEBUG, ..)` is accounted too, which is the safe direction. Its level is read
+/// from that argument when it is a `Level::` constant, and the call is refused when it is not.
 const PRODUCTION_MACROS: [&str; 4] = ["info!", "warn!", "error!", "event!"];
 
-/// The names of [`PRODUCTION_MACROS`] without the `!`, as a `use` item names
-/// them.
+/// The names of [`PRODUCTION_MACROS`] without the `!`, as a `use` item names them.
 const LEVEL_NAMES: [&str; 4] = ["info", "warn", "error", "event"];
 
 /// A production log statement found in `src/`.
@@ -964,15 +944,15 @@ struct Statement {
     line: usize,
     /// The value of its `log_id` field, or `None` when it has none.
     ///
-    /// `None` is the whole point of the option: a statement written without one
-    /// has to be red rather than invisible.
+    /// `None` is the whole point of the option: a statement written without one has to be red
+    /// rather than invisible.
     id: Option<String>,
     /// The level it writes at.
     level: Level,
     /// The message the statement writes.
     message: String,
-    /// The names of the fields it writes, in the order the formatter prints
-    /// them; see [`field_names`].
+    /// The names of the fields it writes, in the order the formatter prints them; see
+    /// [`field_names`].
     fields: Vec<String>,
 }
 
@@ -985,11 +965,10 @@ impl Statement {
 
 /// The value of the `log_id` field inside one macro invocation.
 ///
-/// Read out of the invocation's own source rather than through [`invocation`],
-/// which takes the *last* literal because that is where `tracing` puts the
-/// message. `log_id` is a field, so it is found by name: the whole word
-/// `log_id` outside any literal, its `=`, and the string literal after it. A
-/// field whose name ends in `log_id`, such as `catalog_id`, is not it.
+/// Read out of the invocation's own source rather than through [`invocation`], which takes the
+/// *last* literal because that is where `tracing` puts the message. `log_id` is a field, so it is
+/// found by name: the whole word `log_id` outside any literal, its `=`, and the string literal
+/// after it. A field whose name ends in `log_id`, such as `catalog_id`, is not it.
 fn log_id(invocation: &str) -> Option<String> {
     const FIELD: &str = "log_id";
     let mut at = 0;
@@ -1027,19 +1006,16 @@ fn well_formed(id: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
 }
 
-/// `text` with the comments and the test-only items blanked out, line for
-/// line; see [`test_only_attribute`] for what marks one.
+/// `text` with the comments and the test-only items blanked out, line for line; see
+/// [`test_only_attribute`] for what marks one.
 ///
-/// Line for line matters: the result is joined back together with newlines and
-/// keeps the same line count as the file, so an offset into it still names a
-/// line an operator can open.
+/// Line for line matters: the result is joined back together with newlines and keeps the same line
+/// count as the file, so an offset into it still names a line an operator can open.
 ///
-/// A test-only item is skipped to its own end rather than to the end of
-/// the file, because several of them in this crate are a single function, a
-/// single `impl` or a single `const` with production code after them
-/// (`logfmt::Sampler::seen`, `h3::frame`'s test-only accessor,
-/// `quic::transport`'s test-only window). See [`test_item_len`] for where an
-/// item ends.
+/// A test-only item is skipped to its own end rather than to the end of the file, because several
+/// of them in this crate are a single function, a single `impl` or a single `const` with production
+/// code after them (`logfmt::Sampler::seen`, `h3::frame`'s test-only accessor, `quic::transport`'s
+/// test-only window). See [`test_item_len`] for where an item ends.
 fn production_code(text: &str) -> String {
     split_tests(text).0
 }
@@ -1077,13 +1053,12 @@ fn split_tests(text: &str) -> (String, BTreeSet<String>) {
     (out, names)
 }
 
-/// The length in bytes of the `#[cfg(...)]` attribute at the start of `rest`
-/// when it marks its item as test code, and `None` otherwise.
+/// The length in bytes of the `#[cfg(...)]` attribute at the start of `rest` when it marks its item
+/// as test code, and `None` otherwise.
 ///
-/// It does when its predicate can hold only under `test`; see
-/// [`requires_test`]. So `#[cfg(test)]` and `#[cfg(all(test, unix))]` mark
-/// test code, and `#[cfg(any(test, feature = "x"))]` and `#[cfg(not(test))]`
-/// mark code that a production build can compile.
+/// It does when its predicate can hold only under `test`; see [`requires_test`]. So `#[cfg(test)]`
+/// and `#[cfg(all(test, unix))]` mark test code, and `#[cfg(any(test, feature = "x"))]` and
+/// `#[cfg(not(test))]` mark code that a production build can compile.
 fn test_only_attribute(rest: &str) -> Option<usize> {
     if !rest.starts_with("#[cfg(") {
         return None;
@@ -1093,10 +1068,9 @@ fn test_only_attribute(rest: &str) -> Option<usize> {
     requires_test(predicate).then_some(len)
 }
 
-/// Whether a `cfg` predicate can hold only when `test` does: `test` itself, an
-/// `all(...)` with such a predicate among its arguments, or an `any(...)` whose
-/// every argument is one. `not(...)` and every other predicate can hold in a
-/// production build.
+/// Whether a `cfg` predicate can hold only when `test` does: `test` itself, an `all(...)` with such
+/// a predicate among its arguments, or an `any(...)` whose every argument is one. `not(...)` and
+/// every other predicate can hold in a production build.
 fn requires_test(predicate: &str) -> bool {
     let predicate = predicate.trim();
     let inner = |name: &str| {
@@ -1119,20 +1093,19 @@ fn requires_test(predicate: &str) -> bool {
     false
 }
 
-/// The length in bytes of the test-only item that starts at byte `at` of
-/// `code`, its attribute included, the attribute being `attribute` bytes long.
+/// The length in bytes of the test-only item that starts at byte `at` of `code`, its attribute
+/// included, the attribute being `attribute` bytes long.
 ///
-/// The item ends at the brace that closes its body, at a `;` or a `,` outside
-/// any bracket, or just before a bracket that closes one it is inside. Literals
-/// are skipped whole, so a `'{'` or a `"}"` does not count as a brace.
+/// The item ends at the brace that closes its body, at a `;` or a `,` outside any bracket, or just
+/// before a bracket that closes one it is inside. Literals are skipped whole, so a `'{'` or a `"}"`
+/// does not count as a brace.
 ///
-/// A `,` outside any bracket also occurs inside an item, in a generic list such
-/// as `<A, B>`, and then the item is taken to end early. That error is loud: the
-/// rest of the test item is read as production code, and a log statement there
-/// fails the gate. The opposite error, an end found too late, would blank
-/// production code and hide a statement nobody has accounted for. No rule here
-/// can produce it as long as the brackets in the item balance, which the Rust
-/// compiler already requires.
+/// A `,` outside any bracket also occurs inside an item, in a generic list such as `<A, B>`, and
+/// then the item is taken to end early. That error is loud: the rest of the test item is read as
+/// production code, and a log statement there fails the gate. The opposite error, an end found too
+/// late, would blank production code and hide a statement nobody has accounted for. No rule here
+/// can produce it as long as the brackets in the item balance, which the Rust compiler already
+/// requires.
 fn test_item_len(code: &str, at: usize, attribute: usize) -> usize {
     let mut depth = 0isize;
     let mut index = at + attribute;
@@ -1163,19 +1136,17 @@ fn test_item_len(code: &str, at: usize, attribute: usize) -> usize {
     code.len() - at
 }
 
-/// The names of the modules `text` declares test-only with their body in a
-/// file of their own, such as `tests` for `#[cfg(test)] mod tests;` and for
-/// `#[cfg(all(test, unix))] mod tests;`.
+/// The names of the modules `text` declares test-only with their body in a file of their own, such
+/// as `tests` for `#[cfg(test)] mod tests;` and for `#[cfg(all(test, unix))] mod tests;`.
 ///
-/// [`production_code`] cannot blank such a module, because the attribute is in
-/// the parent's text and the body in another file. [`is_test_file`] uses this
-/// to leave the file out instead.
+/// [`production_code`] cannot blank such a module, because the attribute is in the parent's text
+/// and the body in another file. [`is_test_file`] uses this to leave the file out instead.
 fn test_module_files(text: &str) -> BTreeSet<String> {
     split_tests(text).1
 }
 
-/// The module's name when `item` is `mod NAME;`, a module whose body is a
-/// file, after any further attributes and a visibility.
+/// The module's name when `item` is `mod NAME;`, a module whose body is a file, after any further
+/// attributes and a visibility.
 fn file_module_name(item: &str) -> Option<&str> {
     let mut rest = item.trim_start();
     while rest.starts_with("#[") {
@@ -1195,16 +1166,14 @@ fn file_module_name(item: &str) -> Option<&str> {
     (!name.is_empty() && name.chars().all(is_identifier)).then_some(name)
 }
 
-/// Whether the file at `relative`, a path under `src/`, is test code as a
-/// whole: the module file that declares it does so test-only, or is such a
-/// file itself.
+/// Whether the file at `relative`, a path under `src/`, is test code as a whole: the module file
+/// that declares it does so test-only, or is such a file itself.
 ///
-/// This is how D133 lays out a test module of 300 lines or more: a sibling
-/// `tests.rs`, declared with `#[cfg(test)] mod tests;`. Nothing in that file's
-/// own text says it is test code. `modules` returns what [`test_module_files`]
-/// reads out of a file under `src/`, or `None` when there is no such file. A
-/// crate root, `lib.rs` or `main.rs`, has no parent and is production code.
-/// `#[path]` is not read, because this crate does not use it.
+/// This is how D133 lays out a test module of 300 lines or more: a sibling `tests.rs`, declared
+/// with `#[cfg(test)] mod tests;`. Nothing in that file's own text says it is test code. `modules`
+/// returns what [`test_module_files`] reads out of a file under `src/`, or `None` when there is no
+/// such file. A crate root, `lib.rs` or `main.rs`, has no parent and is production code. `#[path]`
+/// is not read, because this crate does not use it.
 fn is_test_file(relative: &Path, modules: &dyn Fn(&Path) -> Option<BTreeSet<String>>) -> bool {
     let stem = relative.file_stem().and_then(|stem| stem.to_str());
     let directory = relative.parent().unwrap_or(Path::new(""));
@@ -1233,19 +1202,19 @@ fn is_test_file(relative: &Path, modules: &dyn Fn(&Path) -> Option<BTreeSet<Stri
     })
 }
 
-/// A production file under `src/`: its path relative to `src/`, and its code
-/// as [`production_code`] returns it.
+/// A production file under `src/`: its path relative to `src/`, and its code as [`production_code`]
+/// returns it.
 struct Source {
     file: String,
     code: String,
 }
 
-/// Every `.rs` file under `src/` that is not test code as a whole by
-/// [`is_test_file`], with its production code.
+/// Every `.rs` file under `src/` that is not test code as a whole by [`is_test_file`], with its
+/// production code.
 ///
-/// Each file is read and walked once per run of this binary, and every test
-/// that reads the source shares the result: the walk of a parent that
-/// [`is_test_file`] asks about is the one its own entry already made.
+/// Each file is read and walked once per run of this binary, and every test that reads the source
+/// shares the result: the walk of a parent that [`is_test_file`] asks about is the one its own
+/// entry already made.
 fn production_sources() -> &'static [Source] {
     static SOURCES: OnceLock<Vec<Source>> = OnceLock::new();
     SOURCES.get_or_init(|| {
@@ -1281,9 +1250,8 @@ fn line_at(code: &str, offset: usize) -> usize {
 
 /// The index just past the string literal whose opening quote is at `open`.
 ///
-/// Escapes are honoured, so a `\"` inside a message does not end it. Raw
-/// strings are not: this crate has none outside its test modules, which are
-/// blanked before anything gets here.
+/// Escapes are honoured, so a `\"` inside a message does not end it. Raw strings are not: this
+/// crate has none outside its test modules, which are blanked before anything gets here.
 fn string_end(chars: &[(usize, char)], open: usize) -> usize {
     let mut index = open + 1;
     while index < chars.len() {
@@ -1329,14 +1297,13 @@ fn unescape(chars: impl Iterator<Item = char>) -> String {
     out
 }
 
-/// The macro invocation whose opening delimiter is at `open`: the index just
-/// past its closing one, and the last string literal inside it.
+/// The macro invocation whose opening delimiter is at `open`: the index just past its closing one,
+/// and the last string literal inside it.
 ///
-/// The last literal is the message: `tracing` takes the structured fields first
-/// and the message last, and every call in this crate is written that way. A
-/// literal in a field value (there is none today) would be overtaken by the
-/// message that follows it. The three kinds of bracket are counted as one
-/// depth, which the compiler's own balancing makes safe.
+/// The last literal is the message: `tracing` takes the structured fields first and the message
+/// last, and every call in this crate is written that way. A literal in a field value (there is
+/// none today) would be overtaken by the message that follows it. The three kinds of bracket are
+/// counted as one depth, which the compiler's own balancing makes safe.
 fn invocation(chars: &[(usize, char)], open: usize) -> (usize, String) {
     let mut depth = 0usize;
     let mut message = String::new();
@@ -1368,9 +1335,9 @@ fn invocation(chars: &[(usize, char)], open: usize) -> (usize, String) {
     (chars.len(), message)
 }
 
-/// The top-level arguments of a macro invocation, `body` being the text
-/// between its delimiters: split at each comma outside any bracket and any
-/// literal, each trimmed, and the empty tail a trailing comma leaves dropped.
+/// The top-level arguments of a macro invocation, `body` being the text between its delimiters:
+/// split at each comma outside any bracket and any literal, each trimmed, and the empty tail a
+/// trailing comma leaves dropped.
 fn arguments(body: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let (mut depth, mut start, mut at) = (0usize, 0, 0);
@@ -1398,8 +1365,8 @@ fn arguments(body: &str) -> Vec<&str> {
     items
 }
 
-/// The arguments after the ones that name no field and no level: `target:`,
-/// `parent:` and `name:`, which `tracing`'s macros take before the rest.
+/// The arguments after the ones that name no field and no level: `target:`, `parent:` and `name:`,
+/// which `tracing`'s macros take before the rest.
 fn after_prefixes<'a>(items: &'a [&'a str]) -> &'a [&'a str] {
     let prefixed = |item: &str| {
         ["target", "parent", "name"].iter().any(|key| {
@@ -1414,10 +1381,9 @@ fn after_prefixes<'a>(items: &'a [&'a str]) -> &'a [&'a str] {
 
 /// The level the invocation of `name`, whose arguments are `items`, writes at.
 ///
-/// `info!`, `warn!` and `error!` carry it in their name. `event!` carries it as
-/// its first argument after the prefixes, which is read when it is a `Level::`
-/// constant and refused otherwise, because a level held in a variable is one
-/// the scanner cannot see.
+/// `info!`, `warn!` and `error!` carry it in their name. `event!` carries it as its first argument
+/// after the prefixes, which is read when it is a `Level::` constant and refused otherwise, because
+/// a level held in a variable is one the scanner cannot see.
 fn statement_level(name: &str, items: &[&str]) -> Result<Level, String> {
     if let Some(level) = Level::of_macro(name) {
         return Ok(level);
@@ -1431,26 +1397,23 @@ fn statement_level(name: &str, items: &[&str]) -> Result<Level, String> {
     })
 }
 
-/// The names of the fields an invocation writes, in the order the formatter
-/// prints them, `items` being its arguments after the prefixes and, for an
-/// `event!`, after the level.
+/// The names of the fields an invocation writes, in the order the formatter prints them, `items`
+/// being its arguments after the prefixes and, for an `event!`, after the level.
 ///
-/// The rules are `tracing`'s own (its `fieldset!` macro), one argument at a
-/// time:
+/// The rules are `tracing`'s own (its `fieldset!` macro), one argument at a time:
 ///
 /// - `name = value`, `name = ?value` and `name = %value` write `name`;
 /// - `?name`, `%name` and a bare `name` write `name`;
-/// - a name is one identifier or several joined by `.`, written as the
-///   formatter prints it: `a.b`, with a raw identifier's `r#` taken off;
+/// - a name is one identifier or several joined by `.`, written as the formatter prints it: `a.b`,
+///   with a raw identifier's `r#` taken off;
 /// - `"name" = value` writes the text of the literal;
-/// - the first argument that is none of these is the message, a string
-///   literal, and every argument after it is a value of its format string.
+/// - the first argument that is none of these is the message, a string literal, and every argument
+///   after it is a value of its format string.
 ///
-/// Refused, loudly, as a shape the scanner cannot read: a name given as a
-/// constant in braces (`{ NAME } = value`), a `?` or `%` before something that
-/// is not a name, and a message that is not a string literal, such as a
-/// `format_args!` call or what is left of a value whose top-level comma
-/// [`arguments`] split.
+/// Refused, loudly, as a shape the scanner cannot read: a name given as a constant in braces
+/// (`{ NAME } = value`), a `?` or `%` before something that is not a name, and a message that is
+/// not a string literal, such as a `format_args!` call or what is left of a value whose top-level
+/// comma [`arguments`] split.
 fn field_names(items: &[&str]) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for item in items {
@@ -1493,9 +1456,9 @@ fn field_names(items: &[&str]) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// The field name at the start of `text`, as the formatter prints it, and the
-/// text after it: identifiers joined by `.`, each with a raw identifier's
-/// `r#` taken off. Empty when `text` does not start with an identifier.
+/// The field name at the start of `text`, as the formatter prints it, and the text after it:
+/// identifiers joined by `.`, each with a raw identifier's `r#` taken off. Empty when `text` does
+/// not start with an identifier.
 fn field_path(text: &str) -> (String, &str) {
     let mut segments = Vec::new();
     let mut rest = text;
@@ -1522,8 +1485,8 @@ fn field_path(text: &str) -> (String, &str) {
     (segments.join("."), rest)
 }
 
-/// Whether `ch` could be part of an identifier, and so whether a macro name
-/// starting here is really the start of one.
+/// Whether `ch` could be part of an identifier, and so whether a macro name starting here is really
+/// the start of one.
 fn is_identifier(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -1532,15 +1495,15 @@ fn is_identifier(ch: char) -> bool {
 struct FileScan {
     /// The production log statements it found.
     statements: Vec<Statement>,
-    /// Each place where a log line could be written in a shape the scanner
-    /// cannot read, named `src/<file>:<line>` with the reason.
+    /// Each place where a log line could be written in a shape the scanner cannot read, named
+    /// `src/<file>:<line>` with the reason.
     refused: Vec<String>,
 }
 
 /// Every production log statement in one file's code.
 ///
-/// Panics, naming each place, if [`read_file`] refused any part of the file:
-/// a shape the scanner cannot read is a failure, not a file with fewer lines.
+/// Panics, naming each place, if [`read_file`] refused any part of the file: a shape the scanner
+/// cannot read is a failure, not a file with fewer lines.
 fn log_statements(file: &str, code: &str) -> Vec<Statement> {
     let scanned = read_file(file, code);
     assert!(
@@ -1552,17 +1515,15 @@ fn log_statements(file: &str, code: &str) -> Vec<Statement> {
     scanned.statements
 }
 
-/// The production log statements in one file's code, and the places it
-/// refuses.
+/// The production log statements in one file's code, and the places it refuses.
 ///
-/// Four shapes can write a production line without a statement the scan
-/// would read, and each is refused where it occurs: a level macro name with
-/// no delimiter after it, a `use` that imports a level macro under another
-/// name, a `macro_rules!` whose body calls a level macro or a macro passed in
-/// as `$name!`, and a `#[instrument]` attribute with `err` or `ret`, which
-/// writes an event of its own. A call with brackets or braces is read like
-/// one with parentheses. A statement whose level the scanner cannot read, an
-/// `event!` whose level is not a `Level::` constant, is refused too.
+/// Four shapes can write a production line without a statement the scan would read, and each is
+/// refused where it occurs: a level macro name with no delimiter after it, a `use` that imports a
+/// level macro under another name, a `macro_rules!` whose body calls a level macro or a macro
+/// passed in as `$name!`, and a `#[instrument]` attribute with `err` or `ret`, which writes an
+/// event of its own. A call with brackets or braces is read like one with parentheses. A statement
+/// whose level the scanner cannot read, an `event!` whose level is not a `Level::` constant, is
+/// refused too.
 fn read_file(file: &str, code: &str) -> FileScan {
     let chars: Vec<(usize, char)> = code.char_indices().collect();
     let mut scanned = FileScan {
@@ -1574,16 +1535,16 @@ fn read_file(file: &str, code: &str) -> FileScan {
     while index < chars.len() {
         let (offset, _) = chars[index];
 
-        // A literal is text, never a macro. Skipping a `'"'` as one character
-        // is what keeps its quote from being read as the start of a string.
+        // A literal is text, never a macro. Skipping a `'"'` as one character is what keeps its
+        // quote from being read as the start of a string.
         if let Some(len) = literal_len(code, offset) {
             index += code[offset..offset + len].chars().count();
             continue;
         }
 
-        // `tracing::warn!` is reached through a path, so what precedes the name
-        // may be a colon; what it may not be is another identifier character,
-        // which is what would make this the tail of a different name.
+        // `tracing::warn!` is reached through a path, so what precedes the name may be a colon;
+        // what it may not be is another identifier character, which is what would make this the
+        // tail of a different name.
         let starts_a_name = index == 0 || !is_identifier(chars[index - 1].1);
         if !starts_a_name {
             index += 1;
@@ -1611,9 +1572,9 @@ fn read_file(file: &str, code: &str) -> FileScan {
                 continue;
             }
             let (end, message) = invocation(&chars, open);
-            // The invocation's own source, for the field lookup: `end` is an
-            // index into `chars` just past the closing delimiter, and the last
-            // invocation in a file ends at the end of it.
+            // The invocation's own source, for the field lookup: `end` is an index into `chars`
+            // just past the closing delimiter, and the last invocation in a file ends at the end of
+            // it.
             let close = chars
                 .get(end)
                 .map_or(code.len(), |(byte_offset, _)| *byte_offset);
@@ -1653,8 +1614,8 @@ fn read_file(file: &str, code: &str) -> FileScan {
     scanned
 }
 
-/// Why the item at the start of `rest` can write a log line the scan cannot
-/// read, or `None` when it cannot.
+/// Why the item at the start of `rest` can write a log line the scan cannot read, or `None` when it
+/// cannot.
 fn unreadable(rest: &str) -> Option<&'static str> {
     let words = |item: &str| -> Vec<String> {
         item.split(|ch: char| !is_identifier(ch))
@@ -1707,8 +1668,8 @@ fn unreadable(rest: &str) -> Option<&'static str> {
     None
 }
 
-/// The length in bytes of `text` up to and including the bracket that closes
-/// the first one opened in it, literals skipped; all of `text` if none closes.
+/// The length in bytes of `text` up to and including the bracket that closes the first one opened
+/// in it, literals skipped; all of `text` if none closes.
 fn balanced_len(text: &str) -> usize {
     let mut depth = 0usize;
     let mut at = 0;
@@ -1733,8 +1694,8 @@ fn balanced_len(text: &str) -> usize {
     text.len()
 }
 
-/// Every production log statement in `src/`, in a stable order: read once per
-/// run of this binary and shared by the tests that read it.
+/// Every production log statement in `src/`, in a stable order: read once per run of this binary
+/// and shared by the tests that read it.
 fn scan() -> &'static [Statement] {
     static STATEMENTS: OnceLock<Vec<Statement>> = OnceLock::new();
     STATEMENTS.get_or_init(|| {
@@ -1747,17 +1708,15 @@ fn scan() -> &'static [Statement] {
     })
 }
 
-/// Nothing writes a production log line without somebody having said what
-/// bounds it.
+/// Nothing writes a production log line without somebody having said what bounds it.
 #[test]
 fn every_production_log_statement_is_accounted_for() {
     let found = scan();
 
-    // The way a source-scanning gate fails without saying so: it stops finding
-    // anything and reports that everything is accounted for. A scanner that has
-    // gone partly blind is
-    // caught by `the_table_names_no_statement_that_is_gone` instead, which turns
-    // every statement it stopped seeing into a stale entry.
+    // The way a source-scanning gate fails without saying so: it stops finding anything and reports
+    // that everything is accounted for. A scanner that has gone partly blind is caught by
+    // `the_table_names_no_statement_that_is_gone` instead, which turns every statement it stopped
+    // seeing into a stale entry.
     assert!(
         !found.is_empty(),
         "the scanner found no production log statement at all in {}, which cannot \
@@ -1785,13 +1744,13 @@ fn every_production_log_statement_is_accounted_for() {
     );
 }
 
-/// A production log line an operator cannot grep for by id is not one this gate
-/// can key, so the field is required and its shape is fixed.
+/// A production log line an operator cannot grep for by id is not one this gate can key, so the
+/// field is required and its shape is fixed.
 ///
-/// Three failures in one test because they are one rule: the id has to be there,
-/// it has to be eight lowercase letters and digits, and it has to belong to this
-/// statement alone. A duplicate is the dangerous one -- two lines would share a
-/// row, and the reason written for one of them would silently cover the other.
+/// Three failures in one test because they are one rule: the id has to be there, it has to be eight
+/// lowercase letters and digits, and it has to belong to this statement alone. A duplicate is the
+/// dangerous one -- two lines would share a row, and the reason written for one of them would
+/// silently cover the other.
 #[test]
 fn every_production_log_statement_carries_its_own_well_formed_log_id() {
     let found = scan();
@@ -1824,9 +1783,8 @@ fn every_production_log_statement_carries_its_own_well_formed_log_id() {
 
 /// The table may not outlive the lines it describes.
 ///
-/// A stale entry is worse than a missing one: it makes the gate look like it is
-/// guarding something it is not, and it keeps a reason alive for a line that no
-/// longer exists to be judged against it.
+/// A stale entry is worse than a missing one: it makes the gate look like it is guarding something
+/// it is not, and it keeps a reason alive for a line that no longer exists to be judged against it.
 #[test]
 fn the_table_names_no_statement_that_is_gone() {
     let found: BTreeSet<&str> = scan().iter().filter_map(|s| s.id.as_deref()).collect();
@@ -1849,9 +1807,8 @@ fn the_table_names_no_statement_that_is_gone() {
 
 /// The file, level, message and fields columns say what the source says.
 ///
-/// They are not part of the key, so a moved, reworded, re-levelled or
-/// re-fielded statement keeps its row, and this test makes that row be updated
-/// with it.
+/// They are not part of the key, so a moved, reworded, re-levelled or re-fielded statement keeps
+/// its row, and this test makes that row be updated with it.
 #[test]
 fn every_entry_names_its_statements_file_and_message() {
     let found = scan();
@@ -1910,9 +1867,8 @@ fn every_entry_names_its_statements_file_and_message() {
 
 /// Every `log_id=` a tracked page quotes names a statement in `src/`.
 ///
-/// The pages are `README.md`, `SECURITY.md` and every `*.md` under `docs/`. A
-/// quote is `log_id=` followed by the id, with or without the double quotes the
-/// journal writes around it.
+/// The pages are `README.md`, `SECURITY.md` and every `*.md` under `docs/`. A quote is `log_id=`
+/// followed by the id, with or without the double quotes the journal writes around it.
 #[test]
 fn every_log_id_the_docs_quote_names_a_statement() {
     let ids: BTreeSet<&str> = scan().iter().filter_map(|s| s.id.as_deref()).collect();
@@ -1943,8 +1899,8 @@ fn every_log_id_the_docs_quote_names_a_statement() {
     );
 }
 
-/// The tracked pages a `log_id` may be quoted on: `README.md`, `SECURITY.md`
-/// and every `*.md` under `docs/`.
+/// The tracked pages a `log_id` may be quoted on: `README.md`, `SECURITY.md` and every `*.md` under
+/// `docs/`.
 fn tracked_pages() -> Vec<PathBuf> {
     let root = repo_root();
     let mut pages = vec![root.join("README.md"), root.join("SECURITY.md")];
@@ -1956,8 +1912,8 @@ fn tracked_pages() -> Vec<PathBuf> {
     pages
 }
 
-/// Each `log_id=` quote in `text`: its byte offset and the id after it, with
-/// or without the double quotes the journal writes around it.
+/// Each `log_id=` quote in `text`: its byte offset and the id after it, with or without the double
+/// quotes the journal writes around it.
 fn quoted_log_ids(text: &str) -> Vec<(usize, String)> {
     text.match_indices("log_id=")
         .map(|(offset, _)| {
@@ -1971,14 +1927,12 @@ fn quoted_log_ids(text: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// The phrases that state a level in a sentence of a page, and the level each
-/// states.
+/// The phrases that state a level in a sentence of a page, and the level each states.
 ///
-/// These are the phrasings the pages use beside a quoted `log_id`: "logs
-/// `log_id=…` at `err`", with the journald priority name, and "logs one warning
-/// (`log_id=…`, …)". The rest are the same phrase with the other spellings a
-/// page uses for a level: the priority name in backticks, or the formatter's
-/// word in capitals.
+/// These are the phrasings the pages use beside a quoted `log_id`: "logs `log_id=…` at `err`", with
+/// the journald priority name, and "logs one warning (`log_id=…`, …)". The rest are the same phrase
+/// with the other spellings a page uses for a level: the priority name in backticks, or the
+/// formatter's word in capitals.
 const STATED_LEVELS: [(&str, Level); 11] = [
     ("at `err`", Level::Error),
     ("at `error`", Level::Error),
@@ -1993,9 +1947,8 @@ const STATED_LEVELS: [(&str, Level); 11] = [
     ("at `debug`", Level::Debug),
 ];
 
-/// The sentence of `text` that holds the byte `at`: from the end of the
-/// sentence before it to the end of its own, where a sentence ends at a `.`
-/// followed by white space or at a blank line.
+/// The sentence of `text` that holds the byte `at`: from the end of the sentence before it to the
+/// end of its own, where a sentence ends at a `.` followed by white space or at a blank line.
 fn sentence_around(text: &str, at: usize) -> &str {
     let ends = |text: &str| -> Vec<usize> {
         let mut ends: Vec<usize> = text
@@ -2012,8 +1965,8 @@ fn sentence_around(text: &str, at: usize) -> &str {
     text[start..end].trim()
 }
 
-/// The levels the phrases of [`STATED_LEVELS`] state in `sentence`, each
-/// phrase matched as whole words.
+/// The levels the phrases of [`STATED_LEVELS`] state in `sentence`, each phrase matched as whole
+/// words.
 fn stated_levels(sentence: &str) -> BTreeSet<Level> {
     let word = |ch: char| ch.is_alphanumeric() || ch == '_';
     STATED_LEVELS
@@ -2031,14 +1984,13 @@ fn stated_levels(sentence: &str) -> BTreeSet<Level> {
         .collect()
 }
 
-/// A level a page states beside a quoted `log_id` is the level the table, and
-/// so the source, writes that line at.
+/// A level a page states beside a quoted `log_id` is the level the table, and so the source, writes
+/// that line at.
 ///
-/// A sentence that quotes one or more ids and states a level with one of the
-/// [`STATED_LEVELS`] phrases states it for each id it quotes. A sentence that
-/// states two levels is refused, because the reader cannot tell which id each
-/// belongs to. A level stated in another sentence, such as the paragraph
-/// before a fenced `grep log_id=…` block, is not read.
+/// A sentence that quotes one or more ids and states a level with one of the [`STATED_LEVELS`]
+/// phrases states it for each id it quotes. A sentence that states two levels is refused, because
+/// the reader cannot tell which id each belongs to. A level stated in another sentence, such as the
+/// paragraph before a fenced `grep log_id=…` block, is not read.
 #[test]
 fn every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at() {
     let root = repo_root();
@@ -2128,10 +2080,9 @@ fn every_entry_carries_a_reason_and_a_distinct_key() {
 
 /// An entry that claims the doubling schedule has to be in a file that has one.
 ///
-/// A smoke check, not a proof: what really pins the wiring is
-/// `it_log_amplification`, which counts the lines a storm buys, and the unit
-/// tests beside each sampler. What this catches is the cheap mistake — marking a
-/// line `Sampled` in a file where no sampler exists — which is exactly what
+/// A smoke check, not a proof: what really pins the wiring is `it_log_amplification`, which counts
+/// the lines a storm buys, and the unit tests beside each sampler. What this catches is the cheap
+/// mistake — marking a line `Sampled` in a file where no sampler exists — which is exactly what
 /// somebody reaching for the quietest entry in the enum would do.
 #[test]
 fn a_sampled_entry_lives_beside_a_sampler() {
@@ -2162,11 +2113,11 @@ fn a_sampled_entry_lives_beside_a_sampler() {
     }
 }
 
-/// The names `src/` gives a `logfmt::Sampler`: a field typed as one, and a
-/// field or local bound to `Sampler::new()`.
+/// The names `src/` gives a `logfmt::Sampler`: a field typed as one, and a field or local bound to
+/// `Sampler::new()`.
 ///
-/// Read from the text: the identifier before the `:` or `=` that precedes the
-/// type's name, its path stripped.
+/// Read from the text: the identifier before the `:` or `=` that precedes the type's name, its path
+/// stripped.
 fn sampler_names() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for Source { code, .. } in production_sources() {
@@ -2196,14 +2147,13 @@ fn sampler_names() -> BTreeSet<String> {
     names
 }
 
-/// Each shape that writes a line without a plain statement is read or refused,
-/// never skipped.
+/// Each shape that writes a line without a plain statement is read or refused, never skipped.
 #[test]
 fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
     let refused = |code: &str| read_file("x.rs", &production_code(code)).refused;
 
-    // 1. Brackets and braces are delimiters like parentheses, and rustfmt
-    //    leaves them as they are. A space before the delimiter is read too.
+    // 1. Brackets and braces are delimiters like parentheses, and rustfmt leaves them as they are.
+    //    A space before the delimiter is read too.
     let delimited = log_statements(
         "x.rs",
         "warn!{ log_id = \"aa11bb22\", \"braced\" };\n\
@@ -2222,8 +2172,8 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
         ]
     );
 
-    // 2. A level macro imported under another name has calls the scan cannot
-    //    find, so the import is refused where it is.
+    // 2. A level macro imported under another name has calls the scan cannot find, so the import is
+    //    refused where it is.
     for import in [
         "use tracing::warn as alert;\n",
         "use tracing::{debug, info as note};\n",
@@ -2237,8 +2187,8 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
         "an import by the macro's own name, or a rename of something else, is fine"
     );
 
-    // 3. A wrapper whose body calls a macro passed in as `$level!`, or a level
-    //    macro itself, hides its callers' level and `log_id`.
+    // 3. A wrapper whose body calls a macro passed in as `$level!`, or a level macro itself, hides
+    //    its callers' level and `log_id`.
     for wrapper in [
         "macro_rules! close_line {\n    ($level:ident, $($field:tt)*) => { $level!($($field)*) };\n}\n",
         "macro_rules! loud {\n    ($($field:tt)*) => { warn!($($field)*) };\n}\n",
@@ -2269,8 +2219,8 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
         "a span with no event is fine, and `retries` is not `ret`"
     );
 
-    // 5. `log_id` is the whole field name, so a field whose name ends in it is
-    //    not read as the id, and neither is a mention inside a literal.
+    // 5. `log_id` is the whole field name, so a field whose name ends in it is not read as the id,
+    //    and neither is a mention inside a literal.
     let named = log_statements(
         "x.rs",
         "info!(catalog_id = \"zzzz9999\", note = \"log_id = \\\"yyyy8888\\\"\", \
@@ -2279,11 +2229,10 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
     assert_eq!(named.len(), 1);
     assert_eq!(named[0].id.as_deref(), Some("ab12cd34"));
 
-    // 6. The fields are named as `tracing` names them, in order: a field set
-    //    with or without `?` or `%`, a shorthand one, a dotted one, a raw
-    //    identifier without its `r#`, a literal name. The arguments of the
-    //    message's format string are not fields, and an `event!`'s level and
-    //    the `target:` before it are neither.
+    // 6. The fields are named as `tracing` names them, in order: a field set with or without `?` or
+    //    `%`, a shorthand one, a dotted one, a raw identifier without its `r#`, a literal name. The
+    //    arguments of the message's format string are not fields, and an `event!`'s level and the
+    //    `target:` before it are neither.
     let fielded = log_statements(
         "x.rs",
         "warn!(log_id = \"ab12cd34\", a = 1, b = ?x, c = %y, ?d, %e, f, g.h = 2, \
@@ -2314,10 +2263,9 @@ fn the_scanner_reads_or_refuses_every_shape_that_writes_a_line() {
         ]
     );
 
-    // 7. A shape whose fields the scanner cannot name is refused: a name
-    //    given as a constant in braces, a `?` before an expression, a message
-    //    that is not a literal, and the pieces a top-level comma inside angle
-    //    brackets leaves.
+    // 7. A shape whose fields the scanner cannot name is refused: a name given as a constant in
+    //    braces, a `?` before an expression, a message that is not a literal, and the pieces a
+    //    top-level comma inside angle brackets leaves.
     for call in [
         "warn!(log_id = \"ab12cd34\", { NAME } = 1, \"m\");\n",
         "warn!(log_id = \"ab12cd34\", ?x.len(), \"m\");\n",
@@ -2347,14 +2295,14 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
         "the id is a field read by name, and the message is still the last literal"
     );
 
-    // The field missing is the case the gate exists to catch, and the scanner
-    // has to report it as absent rather than take some other literal for it.
+    // The field missing is the case the gate exists to catch, and the scanner has to report it as
+    // absent rather than take some other literal for it.
     let anonymous = log_statements("x.rs", "    info!(live = n, \"sent GOAWAY\");\n");
     assert_eq!(anonymous.len(), 1);
     assert_eq!(anonymous[0].id, None);
 
-    // The shape most of this crate's calls take: several lines, the message
-    // last, and a `\` continuation inside it.
+    // The shape most of this crate's calls take: several lines, the message last, and a `\`
+    // continuation inside it.
     let spread = production_code(
         "fn f() {\n\
          \x20   warn!(\n\
@@ -2377,8 +2325,8 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
         "the continuation's newline and indentation are not part of the message"
     );
 
-    // A comment about a log line is not a log line, and neither is a mention of
-    // the macro inside a message.
+    // A comment about a log line is not a log line, and neither is a mention of the macro inside a
+    // message.
     let prose = production_code(
         "// warn!(\"about to warn\");\n\
          /// The first drop is worth an `info!`.\n\
@@ -2403,9 +2351,9 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
          an argument rather than part of the spelling"
     );
 
-    // The level is the macro's name, or an `event!`'s `Level::` argument after
-    // any `target:` or `parent:`, through any path. A level in a variable is
-    // refused: the scanner cannot see what it holds.
+    // The level is the macro's name, or an `event!`'s `Level::` argument after any `target:` or
+    // `parent:`, through any path. A level in a variable is refused: the scanner cannot see what it
+    // holds.
     let levelled = log_statements(
         "x.rs",
         "info!(\"i\");\nwarn!(\"w\");\nerror!(\"e\");\n\
@@ -2424,8 +2372,8 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
         variable.refused
     );
 
-    // Parentheses inside a message are message, not structure -- a naive
-    // balance would end the invocation early and take the wrong literal.
+    // Parentheses inside a message are message, not structure -- a naive balance would end the
+    // invocation early and take the wrong literal.
     let parens = log_statements(
         "x.rs",
         "info!(log_id = \"pp00qq11\", n, \"a limit (D77) was reached\");\n",
@@ -2434,8 +2382,8 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     assert_eq!(parens[0].message, "a limit (D77) was reached");
     assert_eq!(parens[0].id.as_deref(), Some("pp00qq11"));
 
-    // Two statements in one file: the field lookup is per invocation, so the
-    // second may not pick up the first one's id.
+    // Two statements in one file: the field lookup is per invocation, so the second may not pick up
+    // the first one's id.
     let pair = log_statements(
         "x.rs",
         "info!(log_id = \"aaaa1111\", \"first\");\ninfo!(log_id = \"bbbb2222\", \"second\");\n",
@@ -2454,9 +2402,8 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     assert!(!well_formed("AB12cd34"), "an id is lowercase");
     assert!(!well_formed("ab12-d34"), "an id is letters and digits only");
 
-    // A test module writes log lines nobody can reach, and is blanked whole --
-    // while the production code after it survives, which is what a
-    // skip-to-end-of-file rule would get wrong.
+    // A test module writes log lines nobody can reach, and is blanked whole -- while the production
+    // code after it survives, which is what a skip-to-end-of-file rule would get wrong.
     let with_tests = production_code(
         "info!(\"production\");\n\
          #[cfg(test)]\n\
@@ -2475,11 +2422,10 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     );
     assert_eq!(statements[1].line, 6, "blanking must not renumber the file");
 
-    // A test module whose body is a file of its own is test code as a whole,
-    // which its parent's `#[cfg(test)]` says and its own text does not, and so
-    // is a module that file declares. A module declared without the attribute,
-    // or after a test-only item that ends before it, or after the attribute in
-    // a comment, is production code.
+    // A test module whose body is a file of its own is test code as a whole, which its parent's
+    // `#[cfg(test)]` says and its own text does not, and so is a module that file declares. A
+    // module declared without the attribute, or after a test-only item that ends before it, or
+    // after the attribute in a comment, is production code.
     let tree = std::collections::BTreeMap::from([
         ("lib.rs", "mod logic;\nmod config;\n"),
         (
@@ -2514,10 +2460,9 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
         assert_eq!(is_test_file(Path::new(file), &read), test, "{file}");
     }
 
-    // A compound `cfg` that can hold only under `test` marks test code, as
-    // `#[cfg(test)]` does, for an item and for a module in a file of its own.
-    // One that a production build can satisfy does not: `any(test, ..)` holds
-    // under the feature alone, and `not(test)` holds outside tests.
+    // A compound `cfg` that can hold only under `test` marks test code, as `#[cfg(test)]` does, for
+    // an item and for a module in a file of its own. One that a production build can satisfy does
+    // not: `any(test, ..)` holds under the feature alone, and `not(test)` holds outside tests.
     let compound = production_code(
         "#[cfg(all(test, unix))]\n\
          fn t() { warn!(\"test-only\"); }\n\
@@ -2545,8 +2490,8 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     assert!(is_test_file(Path::new("tests.rs"), &read));
     assert!(!is_test_file(Path::new("helpers.rs"), &read));
 
-    // A test-only item with no braces ends at its `;`, and the production
-    // code after it is still read.
+    // A test-only item with no braces ends at its `;`, and the production code after it is still
+    // read.
     let test_const = production_code(
         "#[cfg(test)]\n\
          const WINDOW: u64 = 1;\n\
@@ -2557,8 +2502,7 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     assert_eq!(statements[0].line, 3);
     assert_eq!(statements[0].message, "after a test-only const");
 
-    // A test-only struct field or match arm ends at its `,`, and the next one
-    // is production code.
+    // A test-only struct field or match arm ends at its `,`, and the next one is production code.
     let test_arm = production_code(
         "match x {\n\
          \x20   #[cfg(test)]\n\
@@ -2574,10 +2518,9 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
         vec!["the next arm"]
     );
 
-    // A character literal holding a quote is one character, not the start of
-    // a string; neither is a quote escaped inside one. A lifetime is not a
-    // literal at all. Read as a string, the first quote would hide everything
-    // after it.
+    // A character literal holding a quote is one character, not the start of a string; neither is a
+    // quote escaped inside one. A lifetime is not a literal at all. Read as a string, the first
+    // quote would hide everything after it.
     let quoted = production_code(
         "fn q(c: char) -> bool { c == '\"' || c == '\\'' }\n\
          fn r<'a>(s: &'a str) -> &'a str { s }\n\
@@ -2588,9 +2531,8 @@ fn the_scanner_finds_a_statement_and_leaves_the_prose_about_it_alone() {
     assert_eq!(statements[0].line, 3);
     assert_eq!(statements[0].message, "after a quote character");
 
-    // A `//` inside a string is not a comment, whether the string is on one
-    // line or continues onto the next, and a raw string's inner quotes do not
-    // close it.
+    // A `//` inside a string is not a comment, whether the string is on one line or continues onto
+    // the next, and a raw string's inner quotes do not close it.
     let url = production_code(
         "const HOME: &str = \"https://example.invalid\"; fn f() { warn!(log_id = \"dd22ee33\", \"on the same line\"); }\n\
          const LONG: &str = \"first line \\\n\

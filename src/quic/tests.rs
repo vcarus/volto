@@ -1,21 +1,20 @@
-//! Loopback connection pairs, for the tests of `quic` and of the modules
-//! that run over a QUIC connection.
+//! Loopback connection pairs, for the tests of `quic` and of the modules that run over a QUIC
+//! connection.
 
 use std::sync::Arc;
 
 use crate::quicapi::{self, crypto::QuicServerConfig};
 
-/// [`loopback_pair`] on quinn's default transport parameters, which is
-/// what the tests in `h3` and `tunnel` need.
+/// [`loopback_pair`] on quinn's default transport parameters, which is what the tests in `h3` and
+/// `tunnel` need.
 pub(crate) async fn default_loopback_pair() -> (quicapi::Connection, quicapi::Connection) {
     loopback_pair(quicapi::TransportConfig::default()).await
 }
 
-/// A QUIC connection over the loopback whose server side uses `transport`,
-/// returned as the client's side and the server's.
+/// A QUIC connection over the loopback whose server side uses `transport`, returned as the client's
+/// side and the server's.
 ///
-/// For the tests here and in `congestion` and `tunnel` that need a real
-/// connection.
+/// For the tests here and in `congestion` and `tunnel` that need a real connection.
 pub(crate) async fn loopback_pair(
     transport: quicapi::TransportConfig,
 ) -> (quicapi::Connection, quicapi::Connection) {
@@ -44,12 +43,11 @@ pub(crate) async fn loopback_pair(
     )
 }
 
-/// A server configuration on a fresh self-signed certificate for `localhost`,
-/// whose transport is `transport`, and a client configuration that trusts it.
-/// Both speak `h3`.
+/// A server configuration on a fresh self-signed certificate for `localhost`, whose transport is
+/// `transport`, and a client configuration that trusts it. Both speak `h3`.
 ///
-/// The certificate is generated here rather than taken from `tests/common`,
-/// which the lib target cannot reach.
+/// The certificate is generated here rather than taken from `tests/common`, which the lib target
+/// cannot reach.
 pub(crate) fn loopback_configs(
     transport: quicapi::TransportConfig,
 ) -> (quicapi::ServerConfig, quicapi::ClientConfig) {

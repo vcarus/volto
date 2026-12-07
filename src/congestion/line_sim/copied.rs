@@ -1,23 +1,19 @@
-//! Copies of quinn-proto 0.11.19 internals that the simulated sender runs:
-//! the pacer, the RTT estimator, the loss rule and their constants. They are
-//! copies and not imports, so an upgrade of quinn must compare each of them
-//! with the new version's code again. Two more copies are methods of `Sim` in
-//! `sim.rs`, because they read the simulated sender's state: `detect_lost`,
-//! quinn's loss detection pass, and `pto_at`, its probe timeout. An upgrade
-//! compares those two as well.
+//! Copies of quinn-proto 0.11.19 internals that the simulated sender runs: the pacer, the RTT
+//! estimator, the loss rule and their constants. They are copies and not imports, so an upgrade of
+//! quinn must compare each of them with the new version's code again. Two more copies are methods
+//! of `Sim` in `sim.rs`, because they read the simulated sender's state: `detect_lost`, quinn's
+//! loss detection pass, and `pto_at`, its probe timeout. An upgrade compares those two as well.
 
 use std::time::{Duration, Instant};
 
 use crate::congestion::LOSS_TIME_THRESHOLD;
 
-/// quinn's `TIMER_GRANULARITY` in quinn-proto `src/lib.rs`: the shortest loss
-/// delay.
+/// quinn's `TIMER_GRANULARITY` in quinn-proto `src/lib.rs`: the shortest loss delay.
 pub(super) const TIMER_GRANULARITY: Duration = Duration::from_millis(1);
 
-/// quinn's pacer, copied from quinn-proto `src/connection/pacing.rs`
-/// (`Pacer::new`, `Pacer::on_transmit`, `Pacer::delay` and
-/// `optimal_capacity`). It adds 1.25 windows of tokens per smoothed RTT, only
-/// when it is asked for more tokens than it holds.
+/// quinn's pacer, copied from quinn-proto `src/connection/pacing.rs` (`Pacer::new`,
+/// `Pacer::on_transmit`, `Pacer::delay` and `optimal_capacity`). It adds 1.25 windows of tokens per
+/// smoothed RTT, only when it is asked for more tokens than it holds.
 pub(super) struct Pacer {
     capacity: u64,
     last_window: u64,
@@ -60,8 +56,7 @@ impl Pacer {
         self.tokens = self.tokens.saturating_sub(packet_length.into());
     }
 
-    /// quinn's `Pacer::delay`, with its `as` conversions, so that it
-    /// truncates as quinn does.
+    /// quinn's `Pacer::delay`, with its `as` conversions, so that it truncates as quinn does.
     #[allow(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
@@ -110,9 +105,8 @@ impl Pacer {
     }
 }
 
-/// quinn's RTT estimator, copied from `RttEstimator::new`, `get`,
-/// `conservative` and `update` in quinn-proto `src/connection/paths.rs`.
-/// quinn's own type has no public constructor.
+/// quinn's RTT estimator, copied from `RttEstimator::new`, `get`, `conservative` and `update` in
+/// quinn-proto `src/connection/paths.rs`. quinn's own type has no public constructor.
 pub(super) struct Rtt {
     pub(super) latest: Duration,
     pub(super) smoothed: Option<Duration>,
@@ -150,19 +144,17 @@ impl Rtt {
 }
 
 /// The rule by which the sender declares a packet lost, as quinn's
-/// `Connection::detect_lost_packets` in `src/connection/mod.rs` applies it to
-/// a packet numbered below the largest acknowledged one.
+/// `Connection::detect_lost_packets` in `src/connection/mod.rs` applies it to a packet numbered
+/// below the largest acknowledged one.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum LossRule {
-    /// This crate's settings (D116): no packet threshold, and a packet is lost
-    /// once its age is `LOSS_TIME_THRESHOLD` times the larger of the smoothed
-    /// and the latest RTT. See `LOSS_PACKET_THRESHOLD` in
-    /// `src/quic/transport.rs` and `LOSS_TIME_THRESHOLD` in
+    /// This crate's settings (D116): no packet threshold, and a packet is lost once its age is
+    /// `LOSS_TIME_THRESHOLD` times the larger of the smoothed and the latest RTT. See
+    /// `LOSS_PACKET_THRESHOLD` in `src/quic/transport.rs` and `LOSS_TIME_THRESHOLD` in
     /// `src/congestion/mod.rs`.
     Ours,
-    /// quinn's defaults: a packet is lost once a packet numbered 3 or more
-    /// above it has been acknowledged, or once its age is 9/8 of the larger of
-    /// the smoothed and the latest RTT.
+    /// quinn's defaults: a packet is lost once a packet numbered 3 or more above it has been
+    /// acknowledged, or once its age is 9/8 of the larger of the smoothed and the latest RTT.
     QuinnDefault,
 }
 
@@ -176,8 +168,8 @@ impl LossRule {
     }
 }
 
-/// quinn's default `max_ack_delay` of the peer, 25 ms, which the probe
-/// timeout adds (quinn-proto `src/transport_parameters.rs`).
+/// quinn's default `max_ack_delay` of the peer, 25 ms, which the probe timeout adds (quinn-proto
+/// `src/transport_parameters.rs`).
 pub(super) const PEER_MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 
 /// quinn's `MAX_BACKOFF_EXPONENT` in `src/connection/mod.rs`.

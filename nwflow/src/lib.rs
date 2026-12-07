@@ -1,10 +1,9 @@
 //! One UDP flow over Apple's Network.framework, behind a safe interface.
 //!
-//! The flow is a connected `nw_connection` to one address. Every callback of
-//! [`Handler`] runs on the flow's private serial dispatch queue, one at a time.
-//! The C side is `shim.c`; this file holds the FFI and the ownership around it.
-//! The handler lives as long as the shim, which frees itself once the
-//! framework holds no block that can run on the flow's queue.
+//! The flow is a connected `nw_connection` to one address. Every callback of [`Handler`] runs on
+//! the flow's private serial dispatch queue, one at a time. The C side is `shim.c`; this file holds
+//! the FFI and the ownership around it. The handler lives as long as the shim, which frees itself
+//! once the framework holds no block that can run on the flow's queue.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -126,59 +125,54 @@ pub enum Event {
     Viable(bool),
     /// Whether the framework sees a better path than the flow's.
     BetterPath(bool),
-    /// A receive failed. The shim posts it again only after a datagram
-    /// arrives, so receives that fail in a row stop after the number kept
-    /// posted.
+    /// A receive failed. The shim posts it again only after a datagram arrives, so receives that
+    /// fail in a row stop after the number kept posted.
     ReceiveError(Option<Error>),
 }
 
-/// The callbacks of one flow. Each runs on the flow's queue, so none may
-/// block, and a panic in one aborts the process.
+/// The callbacks of one flow. Each runs on the flow's queue, so none may block, and a panic in one
+/// aborts the process.
 pub trait Handler: Send + Sync + 'static {
-    /// One datagram. The slice is the framework's buffer and lives only for
-    /// the call.
+    /// One datagram. The slice is the framework's buffer and lives only for the call.
     fn received(&self, datagram: &[u8]);
     /// After the run of [`Handler::received`] calls the queue had ready.
     fn received_all(&self);
     /// Returns whether to ask for a [`Handler::drain`].
     fn event(&self, event: Event) -> bool;
-    /// Asked for by [`Flow::drain_soon`]: send what is queued through `out`.
-    /// Everything sent in one call goes in one `nw_connection_batch`.
+    /// Asked for by [`Flow::drain_soon`]: send what is queued through `out`. Everything sent in one
+    /// call goes in one `nw_connection_batch`.
     fn drain(&self, out: &mut Sender<'_>);
-    /// The `count` datagrams of one drain have completed, with the error of
-    /// the last one. Returns whether to ask for another drain.
+    /// The `count` datagrams of one drain have completed, with the error of the last one. Returns
+    /// whether to ask for another drain.
     fn sent(&self, count: usize, error: Option<Error>) -> bool;
 }
 
-/// One open flow. Dropping it cancels the flow and does not wait, so it may
-/// happen inside a callback. No callback starts once the flow's queue sees the
-/// drop; one already running on that queue may still call the handler, which
-/// lives until the shim releases it.
+/// One open flow. Dropping it cancels the flow and does not wait, so it may happen inside a
+/// callback. No callback starts once the flow's queue sees the drop; one already running on that
+/// queue may still call the handler, which lives until the shim releases it.
 pub struct Flow<H: Handler> {
     raw: NonNull<ffi::Shim>,
     _handler: PhantomData<Arc<H>>,
 }
 
-// SAFETY: the shim's entry point that `Flow` calls from `&self`
-// (`nwshim_drain_soon`) is safe from any thread, and `nwshim_close` runs
-// once, from `drop`, on any thread.
+// SAFETY: the shim's entry point that `Flow` calls from `&self` (`nwshim_drain_soon`) is safe from
+// any thread, and `nwshim_close` runs once, from `drop`, on any thread.
 unsafe impl<H: Handler> Send for Flow<H> {}
 // SAFETY: as for `Send`.
 unsafe impl<H: Handler> Sync for Flow<H> {}
 
 impl<H: Handler> Flow<H> {
-    /// Opens a flow to `remote` with `receives` receives kept posted. The
-    /// state arrives later, as events.
+    /// Opens a flow to `remote` with `receives` receives kept posted. The state arrives later, as
+    /// events.
     ///
-    /// With `interface`, the flow is held to that interface's type (Wi-Fi,
-    /// wired, cellular or loopback): the framework has no public call that
-    /// requires one interface by its index without a path update first.
+    /// With `interface`, the flow is held to that interface's type (Wi-Fi, wired, cellular or
+    /// loopback): the framework has no public call that requires one interface by its index without
+    /// a path update first.
     ///
     /// # Errors
     ///
-    /// When `receives` is 0, `interface` does not exist or has no such type,
-    /// the framework refuses the endpoint or the connection, or memory runs
-    /// out.
+    /// When `receives` is 0, `interface` does not exist or has no such type, the framework refuses
+    /// the endpoint or the connection, or memory runs out.
     pub fn open(
         remote: SocketAddr,
         interface: Option<NonZeroU32>,
@@ -196,10 +190,9 @@ impl<H: Handler> Flow<H> {
             sent: sent::<H>,
             release: release::<H>,
         };
-        // SAFETY: `ip` is NUL-terminated and `callbacks` lives through the
-        // call, which copies it. The shim gives `ctx` back through `release`
-        // once, after its last callback, and the trampolines take it as
-        // `*const H`.
+        // SAFETY: `ip` is NUL-terminated and `callbacks` lives through the call, which copies it.
+        // The shim gives `ctx` back through `release` once, after its last callback, and the
+        // trampolines take it as `*const H`.
         let raw = unsafe {
             ffi::nwshim_open(
                 ip.as_ptr(),
@@ -211,8 +204,8 @@ impl<H: Handler> Flow<H> {
         };
         let Some(raw) = NonNull::new(raw) else {
             let error = io::Error::last_os_error();
-            // SAFETY: a shim that returns NULL keeps no `ctx` and makes no
-            // callback, so this is the one owner of the `Arc` made above.
+            // SAFETY: a shim that returns NULL keeps no `ctx` and makes no callback, so this is the
+            // one owner of the `Arc` made above.
             drop(unsafe { Arc::from_raw(handler) });
             return Err(error);
         };
@@ -222,8 +215,7 @@ impl<H: Handler> Flow<H> {
         })
     }
 
-    /// Asks for one [`Handler::drain`] on the flow's queue, and returns at
-    /// once.
+    /// Asks for one [`Handler::drain`] on the flow's queue, and returns at once.
     pub fn drain_soon(&self) {
         // SAFETY: `raw` is open until `drop`.
         unsafe { ffi::nwshim_drain_soon(self.raw.as_ptr()) }
@@ -232,8 +224,7 @@ impl<H: Handler> Flow<H> {
 
 impl<H: Handler> Drop for Flow<H> {
     fn drop(&mut self) {
-        // SAFETY: `raw` is open, and this is the one close; `raw` is not
-        // used after it.
+        // SAFETY: `raw` is open, and this is the one close; `raw` is not used after it.
         unsafe { ffi::nwshim_close(self.raw.as_ptr()) }
     }
 }
@@ -247,8 +238,8 @@ pub struct Sender<'a> {
 impl Sender<'_> {
     /// Sends one datagram. The bytes are copied before this returns.
     pub fn send(&mut self, datagram: &[u8]) {
-        // SAFETY: a `Sender` exists only inside the shim's drain callback,
-        // where `nwshim_send` is allowed, and the slice is valid for the call.
+        // SAFETY: a `Sender` exists only inside the shim's drain callback, where `nwshim_send` is
+        // allowed, and the slice is valid for the call.
         unsafe { ffi::nwshim_send(self.raw.as_ptr(), datagram.as_ptr(), datagram.len()) }
     }
 }
@@ -257,23 +248,21 @@ impl Sender<'_> {
 ///
 /// # Safety
 ///
-/// `ctx` is the pointer [`Flow::open`] passed to the shim, and the shim has
-/// not yet called `release`.
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and the shim has not yet called
+/// `release`.
 unsafe fn handler<'a, H: Handler>(ctx: *mut c_void) -> &'a H {
-    // SAFETY: by the contract, `ctx` came from `Arc::into_raw` and the `Arc`
-    // is alive.
+    // SAFETY: by the contract, `ctx` came from `Arc::into_raw` and the `Arc` is alive.
     unsafe { &*ctx.cast_const().cast::<H>() }
 }
 
 extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: usize) {
     let datagram: &[u8] = if data.is_null() || len == 0 {
-        // An empty datagram may come with a null `data`: libdispatch maps an
-        // empty object to no buffer. `from_raw_parts` needs a non-null
-        // pointer even for no bytes, so no pointer is read here.
+        // An empty datagram may come with a null `data`: libdispatch maps an empty object to no
+        // buffer. `from_raw_parts` needs a non-null pointer even for no bytes, so no pointer is
+        // read here.
         &[]
     } else {
-        // SAFETY: `data` is not null and points at `len` bytes that live for
-        // the call.
+        // SAFETY: `data` is not null and points at `len` bytes that live for the call.
         unsafe { std::slice::from_raw_parts(data, len) }
     };
     // SAFETY: the shim passes its `ctx` before `release`.
@@ -294,8 +283,7 @@ extern "C" fn event<H: Handler>(
 ) -> c_int {
     let error = Error::from_raw(domain, code);
     let event = match event {
-        // SAFETY: the shim passes a valid path with every ready event, and
-        // it lives for the call.
+        // SAFETY: the shim passes a valid path with every ready event, and it lives for the call.
         ffi::READY => Event::Ready(path_from(unsafe { &*path })),
         ffi::WAITING => Event::Waiting(error),
         ffi::FAILED => Event::Failed(error),
@@ -331,8 +319,8 @@ extern "C" fn sent<H: Handler>(
 }
 
 extern "C" fn release<H: Handler>(ctx: *mut c_void) {
-    // SAFETY: the shim calls this once, after its last callback, with the
-    // `ctx` that `Flow::open` made from `Arc::into_raw`.
+    // SAFETY: the shim calls this once, after its last callback, with the `ctx` that `Flow::open`
+    // made from `Arc::into_raw`.
     drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
 }
 
@@ -379,8 +367,8 @@ mod tests {
         }
     }
 
-    /// An empty datagram may come with no buffer: libdispatch's map of an
-    /// empty object gives a null pointer. The handler gets an empty slice.
+    /// An empty datagram may come with no buffer: libdispatch's map of an empty object gives a null
+    /// pointer. The handler gets an empty slice.
     #[test]
     fn an_empty_datagram_with_a_null_pointer_is_an_empty_slice() {
         let handler = Arc::new(Received::default());

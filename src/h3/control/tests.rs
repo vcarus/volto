@@ -22,8 +22,8 @@ fn the_first_frame_must_be_settings() {
         Item::Frame(Frame::Goaway(0)),
         Item::Frame(Frame::MaxPushId(0)),
         Item::Data(Bytes::from_static(b"nope")),
-        // A frame carrying nothing, and a frame this server cannot read,
-        // are both frames: neither is SETTINGS.
+        // A frame carrying nothing, and a frame this server cannot read, are both frames: neither
+        // is SETTINGS.
         Item::Data(Bytes::new()),
         Item::Skipped {
             kind: 0x1f * 3 + 0x21,
@@ -43,8 +43,8 @@ fn the_first_frame_must_be_settings() {
     );
 }
 
-/// RFC 9114 §9 once the connection is up: an unknown frame type on the
-/// control stream is ignored, and greasing peers send them on purpose.
+/// RFC 9114 §9 once the connection is up: an unknown frame type on the control stream is ignored,
+/// and greasing peers send them on purpose.
 #[test]
 fn an_unknown_frame_after_settings_is_ignored() {
     let shared = Shared::default();
@@ -69,15 +69,13 @@ fn an_unknown_frame_after_settings_is_ignored() {
         .expect("accepted");
 }
 
-/// A grease frame is two bytes on the wire and a peer may send them for as
-/// long as the connection lives, so a line apiece would be the highest
-/// ratio of journal to peer bytes in this server.
+/// A grease frame is two bytes on the wire and a peer may send them for as long as the connection
+/// lives, so a line apiece would be the highest ratio of journal to peer bytes in this server.
 ///
-/// What is asserted here is that every one of them reaches the sampler,
-/// which is the half the log cannot show: the schedule's whole point is that
-/// most occurrences produce no line, so a test reading lines could not tell
-/// "sampled" from "stopped counting". The schedule itself (1, 2, 4, 8, and
-/// seventeen lines for sixty-five thousand) is
+/// What is asserted here is that every one of them reaches the sampler, which is the half the log
+/// cannot show: the schedule's whole point is that most occurrences produce no line, so a test
+/// reading lines could not tell "sampled" from "stopped counting". The schedule itself (1, 2, 4, 8,
+/// and seventeen lines for sixty-five thousand) is
 /// `logfmt::tests::a_sampler_turns_a_flood_into_a_handful_of_lines`.
 #[test]
 fn every_skipped_frame_is_counted_and_only_a_few_are_said_out_loud() {
@@ -131,9 +129,8 @@ fn the_peers_settings_reach_the_shared_flag() {
     }
 }
 
-/// After SETTINGS, every item but the four the stream carries is
-/// H3_FRAME_UNEXPECTED. An empty DATA frame is a DATA frame like any other,
-/// and RFC 9114 §7.2.1 does not allow one here.
+/// After SETTINGS, every item but the four the stream carries is H3_FRAME_UNEXPECTED. An empty DATA
+/// frame is a DATA frame like any other, and RFC 9114 §7.2.1 does not allow one here.
 #[test]
 fn every_other_frame_after_settings_is_unexpected() {
     let shared = Shared::default();
@@ -155,8 +152,8 @@ fn every_other_frame_after_settings_is_unexpected() {
     }
 }
 
-/// This server never sends PUSH_PROMISE, so no push ID was ever mentioned
-/// and RFC 9114 §7.2.3 makes every CANCEL_PUSH an H3_ID_ERROR.
+/// This server never sends PUSH_PROMISE, so no push ID was ever mentioned and RFC 9114 §7.2.3 makes
+/// every CANCEL_PUSH an H3_ID_ERROR.
 #[test]
 fn a_cancel_push_names_a_push_that_was_never_promised() {
     let shared = Shared::default();
@@ -231,25 +228,23 @@ fn qpack_decoder_instructions_are_refused_except_stream_cancellation() {
 
 /// Bytes a QPACK stream can be built from without ending at its first one.
 ///
-/// Unaimed bytes are no test of the state the property below is about: on
-/// the decoder stream only `0b01xxxxxx` is an instruction this server
-/// accepts, and on the encoder stream only `0b0010_0000`, so a generator
-/// that did not aim would compare two runs that had both refused byte one.
+/// Unaimed bytes are no test of the state the property below is about: on the decoder stream only
+/// `0b01xxxxxx` is an instruction this server accepts, and on the encoder stream only
+/// `0b0010_0000`, so a generator that did not aim would compare two runs that had both refused byte
+/// one.
 ///
-/// `0x7f` is the Stream Cancellation whose 6-bit prefix is all ones, the
-/// one instruction in this server's vocabulary whose integer continues, and
-/// it is here twice so that continuations are common. `0xff` and `0x80`
-/// carry it on, `0x01` and `0x00` end it, and a long enough run of the
-/// first two reaches [`MAX_INTEGER_CONTINUATION`]. `0x40` and `0x20` are
-/// the two instructions that are complete in their first byte.
+/// `0x7f` is the Stream Cancellation whose 6-bit prefix is all ones, the one instruction in this
+/// server's vocabulary whose integer continues, and it is here twice so that continuations are
+/// common. `0xff` and `0x80` carry it on, `0x01` and `0x00` end it, and a long enough run of the
+/// first two reaches [`MAX_INTEGER_CONTINUATION`]. `0x40` and `0x20` are the two instructions that
+/// are complete in their first byte.
 const QPACK_ALPHABET: [u8; 8] = [0x7f, 0x7f, 0xff, 0x80, 0x01, 0x00, 0x40, 0x20];
 
-/// Feeds `chunks` to a fresh [`QpackProgress`] in order and reports what
-/// the stream drew.
+/// Feeds `chunks` to a fresh [`QpackProgress`] in order and reports what the stream drew.
 ///
-/// The first violation, or the state left behind if there was none. Two
-/// runs agree only if they refused at the same point for the same reason,
-/// or accepted everything and are equally far through an integer.
+/// The first violation, or the state left behind if there was none. Two runs agree only if they
+/// refused at the same point for the same reason, or accepted everything and are equally far
+/// through an integer.
 fn judge_qpack(kind: QpackStream, chunks: &[&[u8]]) -> Result<QpackProgress, Violation> {
     let mut progress = QpackProgress::default();
     for chunk in chunks {
@@ -260,17 +255,15 @@ fn judge_qpack(kind: QpackStream, chunks: &[&[u8]]) -> Result<QpackProgress, Vio
     Ok(progress)
 }
 
-/// The peer chooses where its QPACK stream is cut, and the verdict may not
-/// depend on that.
+/// The peer chooses where its QPACK stream is cut, and the verdict may not depend on that.
 ///
-/// `serve_qpack` judges whatever `read_chunk` hands it, and a peer may send
-/// one instruction a byte at a time or a hundred in one packet. The state
-/// that has to survive a cut is an integer still running from the last
-/// instruction, which is the only thing an instruction leaves behind.
+/// `serve_qpack` judges whatever `read_chunk` hands it, and a peer may send one instruction a byte
+/// at a time or a hundred in one packet. The state that has to survive a cut is an integer still
+/// running from the last instruction, which is the only thing an instruction leaves behind.
 ///
-/// Fed as one run and as an arbitrary split of the same bytes, in order.
-/// The oracle is the whole run rather than a second implementation, which
-/// is what makes this a property of the cutting alone.
+/// Fed as one run and as an arbitrary split of the same bytes, in order. The oracle is the whole
+/// run rather than a second implementation, which is what makes this a property of the cutting
+/// alone.
 #[test]
 fn a_qpack_stream_is_judged_the_same_however_it_is_cut() {
     proptest::proptest!(|(shape: Vec<u8>, cuts: Vec<u8>, encoder: bool)| {
@@ -280,9 +273,9 @@ fn a_qpack_stream_is_judged_the_same_however_it_is_cut() {
             QpackStream::Decoder
         };
 
-        // Half the bytes are drawn from [`QPACK_ALPHABET`] and half are the
-        // generator's own, so this covers both a stream that runs long
-        // enough to have a state and one that ends at its first byte.
+        // Half the bytes are drawn from [`QPACK_ALPHABET`] and half are the generator's own, so
+        // this covers both a stream that runs long enough to have a state and one that ends at its
+        // first byte.
         let bytes: Vec<u8> = shape
             .iter()
             .map(|byte| {
@@ -294,8 +287,8 @@ fn a_qpack_stream_is_judged_the_same_however_it_is_cut() {
             })
             .collect();
 
-        // Each cut is somewhere in the sequence, including both ends, so an
-        // empty fragment is a shape the peer can send and this can produce.
+        // Each cut is somewhere in the sequence, including both ends, so an empty fragment is a
+        // shape the peer can send and this can produce.
         let mut points: Vec<usize> = cuts
             .iter()
             .map(|cut| usize::from(*cut) % (bytes.len() + 1))
@@ -319,19 +312,17 @@ fn a_qpack_stream_is_judged_the_same_however_it_is_cut() {
 
 /// The limit itself, which the property above cannot pin.
 ///
-/// That property compares one run of the bytes against a cut-up run of the
-/// same bytes, and the state step is per byte, so the two agree by
-/// construction however long the integer is: it pins determinism and
-/// nothing else. These two cases are what say where the limit falls.
+/// That property compares one run of the bytes against a cut-up run of the same bytes, and the
+/// state step is per byte, so the two agree by construction however long the integer is: it pins
+/// determinism and nothing else. These two cases are what say where the limit falls.
 ///
-/// RFC 9204 §4.1.1 requires integers "up to and including 62 bits long",
-/// which a 6-bit prefix reaches in nine continuation bytes of seven bits
-/// each. A tenth is a value no conformant encoder produces.
+/// RFC 9204 §4.1.1 requires integers "up to and including 62 bits long", which a 6-bit prefix
+/// reaches in nine continuation bytes of seven bits each. A tenth is a value no conformant encoder
+/// produces.
 #[test]
 fn a_qpack_integer_past_the_continuation_limit_ends_the_connection() {
-    // Stream Cancellation whose 6-bit prefix is all ones, so its stream id
-    // continues, and then one continuation byte more than the limit allows,
-    // none of them ending the integer.
+    // Stream Cancellation whose 6-bit prefix is all ones, so its stream id continues, and then one
+    // continuation byte more than the limit allows, none of them ending the integer.
     let mut stream = vec![0x7f];
     stream.extend_from_slice(&[0xff; MAX_INTEGER_CONTINUATION + 1]);
 
@@ -349,12 +340,12 @@ fn a_qpack_integer_past_the_continuation_limit_ends_the_connection() {
     );
 }
 
-/// The other side of the same boundary: an integer that ends exactly at the
-/// limit is accepted, and leaves a stream ready for the next instruction.
+/// The other side of the same boundary: an integer that ends exactly at the limit is accepted, and
+/// leaves a stream ready for the next instruction.
 #[test]
 fn a_qpack_integer_that_ends_at_the_limit_is_accepted() {
-    // The same instruction, carried on by nine continuation bytes that do
-    // not end it, which is `MAX_INTEGER_CONTINUATION` exactly.
+    // The same instruction, carried on by nine continuation bytes that do not end it, which is
+    // `MAX_INTEGER_CONTINUATION` exactly.
     let mut running = vec![0x7f];
     running.extend_from_slice(&[0xff; MAX_INTEGER_CONTINUATION]);
 
@@ -412,8 +403,8 @@ fn a_goaway_identifier_may_shrink_but_not_grow() {
     assert_eq!(error.code(), Code::H3_ID_ERROR);
 }
 
-/// RFC 9114 §6.2.1 and RFC 9204 §4.2 stand while the connection does; once
-/// it is over, the same ending is the peer saying goodbye a packet early.
+/// RFC 9114 §6.2.1 and RFC 9204 §4.2 stand while the connection does; once it is over, the same
+/// ending is the peer saying goodbye a packet early.
 #[test]
 fn a_critical_stream_ending_is_a_fault_only_while_the_connection_lives() {
     let endings = [
@@ -449,22 +440,19 @@ fn a_critical_stream_ending_is_a_fault_only_while_the_connection_lives() {
     }
 }
 
-/// One poll of [`serve_qpack`] stops at the task's budget, however much of
-/// the stream quinn holds.
+/// One poll of [`serve_qpack`] stops at the task's budget, however much of the stream quinn holds.
 ///
-/// The stream carries 510 KB of one-byte Stream Cancellations and then its
-/// FIN, so the loop returns only at the end. Read one chunk of under 1.5 KB
-/// at a time, that is far more than the 128 reads of one budget. A loop
-/// that did not charge the budget would reach the end in its first poll.
+/// The stream carries 510 KB of one-byte Stream Cancellations and then its FIN, so the loop returns
+/// only at the end. Read one chunk of under 1.5 KB at a time, that is far more than the 128 reads
+/// of one budget. A loop that did not charge the budget would reach the end in its first poll.
 #[tokio::test]
 async fn one_poll_of_a_qpack_stream_stops_at_the_budget() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
     let mut send = client.open_uni().await.expect("open the stream");
-    // Above the barrier stream's default of 0, so quinn sends every byte
-    // of this stream before the barrier's byte.
+    // Above the barrier stream's default of 0, so quinn sends every byte of this stream before the
+    // barrier's byte.
     send.set_priority(1).expect("set the stream priority");
-    // Stream Cancellation for stream 0 (RFC 9204 §4.4.2), which this
-    // server accepts and reads past.
+    // Stream Cancellation for stream 0 (RFC 9204 §4.4.2), which this server accepts and reads past.
     send.write_all(&vec![0x40; 510_000])
         .await
         .expect("write the instructions");
@@ -509,9 +497,9 @@ async fn one_poll_of_a_qpack_stream_stops_at_the_budget() {
     );
 }
 
-/// The peer writes the reason phrase of its CONNECTION_CLOSE, and the line
-/// that reports the end of the datagram loop prints the error. A newline in
-/// the phrase must not start a second line in the log.
+/// The peer writes the reason phrase of its CONNECTION_CLOSE, and the line that reports the end of
+/// the datagram loop prints the error. A newline in the phrase must not start a second line in the
+/// log.
 #[test]
 fn a_peer_close_reason_cannot_split_the_datagram_line() {
     let reason = Bytes::from_static(b"goodbye\nWARN forged line");
@@ -535,13 +523,12 @@ fn a_peer_close_reason_cannot_split_the_datagram_line() {
     );
 }
 
-/// One poll of [`route_datagrams`] routes at most one cooperative budget of
-/// datagrams, however many the peer has queued, and then returns `Pending`.
+/// One poll of [`route_datagrams`] routes at most one cooperative budget of datagrams, however many
+/// the peer has queued, and then returns `Pending`.
 ///
-/// A task that the loop wakes waits in the worker's LIFO slot, which no
-/// other worker takes from, until the loop returns `Pending`. So without
-/// this bound a peer that keeps datagrams queued keeps that task from
-/// running.
+/// A task that the loop wakes waits in the worker's LIFO slot, which no other worker takes from,
+/// until the loop returns `Pending`. So without this bound a peer that keeps datagrams queued keeps
+/// that task from running.
 #[tokio::test]
 async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     // tokio 1.54's `Budget::initial()`: what a task may consume per poll.
@@ -552,9 +539,8 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
 
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
 
-    // Quarter Stream ID 0, Context ID 1, one byte of payload. The router
-    // drops an unknown Context ID and counts it, so the count of drops is
-    // the count of datagrams routed.
+    // Quarter Stream ID 0, Context ID 1, one byte of payload. The router drops an unknown Context
+    // ID and counts it, so the count of drops is the count of datagrams routed.
     for _ in 0..SENT {
         client
             .send_datagram(Bytes::from_static(&[0x00, 0x01, 0xff]))
@@ -571,8 +557,8 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     let routed = Arc::new(AtomicU64::new(0));
     let handle = Handle::for_tests_counting(server.clone(), routed.clone());
 
-    // Inside a task of its own, so the poll runs with a whole budget, as
-    // the spawned `route_datagrams` does.
+    // Inside a task of its own, so the poll runs with a whole budget, as the spawned
+    // `route_datagrams` does.
     let (first, after_first, second, after_second) = tokio::spawn(async move {
         let mut routing = std::pin::pin!(route_datagrams(handle));
 
@@ -618,8 +604,8 @@ async fn application_close(connection: &quicapi::Connection) -> (quicapi::VarInt
     (close.error_code, close.reason)
 }
 
-/// Waits until nothing but `established` holds its connection's state, which
-/// is when every task it started has ended.
+/// Waits until nothing but `established` holds its connection's state, which is when every task it
+/// started has ended.
 async fn tasks_ended(established: &Established) {
     tokio::time::timeout(PATIENCE, async {
         while Arc::strong_count(&established.handle.shared) > 1 {
@@ -635,12 +621,11 @@ async fn tasks_ended(established: &Established) {
     });
 }
 
-/// Both tasks that serve the peer end when the connection ends, in both
-/// roles, while the `Established` that started them is still held.
+/// Both tasks that serve the peer end when the connection ends, in both roles, while the
+/// `Established` that started them is still held.
 ///
-/// So neither task depends on the abort in `Drop` to end. The count before
-/// the close also says that both tasks were started: each holds a handle
-/// from the moment it is spawned.
+/// So neither task depends on the abort in `Drop` to end. The count before the close also says that
+/// both tasks were started: each holds a handle from the moment it is spawned.
 #[tokio::test]
 async fn both_tasks_end_when_the_peer_closes_the_connection() {
     for role in [Role::Server, Role::Client] {
@@ -671,8 +656,8 @@ async fn both_tasks_end_when_the_peer_closes_the_connection() {
     }
 }
 
-/// A STOP_SENDING ends [`serve_peer`] through [`Handle::fail`], and the close
-/// that sends ends the datagram task too.
+/// A STOP_SENDING ends [`serve_peer`] through [`Handle::fail`], and the close that sends ends the
+/// datagram task too.
 #[tokio::test]
 async fn a_stop_request_ends_the_datagram_task_with_the_connection() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
@@ -700,11 +685,11 @@ async fn a_stop_request_ends_the_datagram_task_with_the_connection() {
     );
 }
 
-/// A datagram [`route_datagram`] refuses closes the connection from the
-/// datagram task, with the violation's code and text, and ends the task.
+/// A datagram [`route_datagram`] refuses closes the connection from the datagram task, with the
+/// violation's code and text, and ends the task.
 ///
-/// `0xc0` opens an 8-byte varint and ends there, so no Quarter Stream ID can
-/// be parsed from it, which RFC 9297 §2.1 makes a connection error.
+/// `0xc0` opens an 8-byte varint and ends there, so no Quarter Stream ID can be parsed from it,
+/// which RFC 9297 §2.1 makes a connection error.
 #[tokio::test]
 async fn a_refused_datagram_closes_the_connection_from_the_datagram_task() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
@@ -727,12 +712,11 @@ async fn a_refused_datagram_closes_the_connection_from_the_datagram_task() {
         .expect("the datagram task");
 }
 
-/// While the peer keeps sending datagrams, a unidirectional stream it opens
-/// is still served: its control stream's SETTINGS are read.
+/// While the peer keeps sending datagrams, a unidirectional stream it opens is still served: its
+/// control stream's SETTINGS are read.
 ///
-/// Through [`Established::start`], so both tasks run as a connection runs
-/// them. The datagrams name Context ID 1, which the router drops and counts,
-/// so the count shows that they are being routed.
+/// Through [`Established::start`], so both tasks run as a connection runs them. The datagrams name
+/// Context ID 1, which the router drops and counts, so the count shows that they are being routed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;

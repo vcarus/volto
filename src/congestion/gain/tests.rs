@@ -25,8 +25,8 @@ fn windows(g: &mut Gain, n: usize, loss_ppm: u64) {
     }
 }
 
-/// Four loss windows of four intervals that each acknowledged 2.4 MB and
-/// lost 600 kB, a fifth of the bytes, with the base loss at `base_ppm`.
+/// Four loss windows of four intervals that each acknowledged 2.4 MB and lost 600 kB, a fifth of
+/// the bytes, with the base loss at `base_ppm`.
 fn lossy_windows(g: &mut Gain, base_ppm: u64) {
     for _ in 0..16 {
         g.on_interval(
@@ -166,8 +166,8 @@ fn windows_that_lost_more_than_a_queue_can_start_no_trial() {
 
 #[test]
 fn a_lower_gain_is_kept_when_four_windows_lose_less_than_any_before_and_no_more_than_the_middle() {
-    // 1250 at 8 percent carried 1150, so at 1150 the queue rule predicts no
-    // loss and the middle is 4 percent.
+    // 1250 at 8 percent carried 1150, so at 1150 the queue rule predicts no loss and the middle is
+    // 4 percent.
     let mut g = settled();
     g.backoff = 64;
     windows(&mut g, 4, 80_000);
@@ -199,8 +199,8 @@ fn a_lower_gain_is_kept_when_four_windows_lose_less_than_any_before_and_no_more_
     windows(&mut g, 1, 40_001);
     assert_eq!((g.permille, g.trial), (1250, None), "refused");
 
-    // 1250 at 20 percent carried 1000. At the floor, 1050, the rule predicts
-    // 1 - 1000/1050, 4.762 percent, and the middle is 12.381 percent.
+    // 1250 at 20 percent carried 1000. At the floor, 1050, the rule predicts 1 - 1000/1050, 4.762
+    // percent, and the middle is 12.381 percent.
     let mut g = settled();
     windows(&mut g, 4, 200_000);
     windows(&mut g, 6, 123_810);
@@ -306,8 +306,8 @@ fn a_lowered_gain_is_tried_one_step_higher_after_the_hold() {
 
 #[test]
 fn a_higher_gain_is_refused_when_the_loss_reaches_the_middle_and_the_hold_doubles() {
-    // 1100 without loss carried 1100. At 1150 the rule predicts
-    // 1 - 1100/1150, 4.3479 percent, and the middle is 2.1739 percent.
+    // 1100 without loss carried 1100. At 1150 the rule predicts 1 - 1100/1150, 4.3479 percent, and
+    // the middle is 2.1739 percent.
     let tried = || {
         let mut g = lowered(1100);
         g.up_wait = 1;
@@ -464,8 +464,8 @@ fn a_connection_too_slow_for_a_loss_window_goes_back_to_the_top() {
     }
     assert_eq!(g, settled(), "at 1.25 the window is only dropped");
 
-    // The windows before it are dropped as well: a later one would be
-    // measured against a transfer that has ended.
+    // The windows before it are dropped as well: a later one would be measured against a transfer
+    // that has ended.
     let mut g = settled();
     windows(&mut g, 3, 80_000);
     assert_eq!(g.recent_len, 3);
@@ -553,8 +553,8 @@ fn a_mostly_app_limited_window_can_refuse_a_higher_gain_and_cannot_keep_one() {
     g.on_window(21_739, ESTIMATE, true);
     assert_eq!((g.permille, g.trial), (1100, None), "refused all the same");
 
-    // Lowering does not wait for a window that is not app-limited: behind
-    // a short queue nearly half of all intervals are app-limited.
+    // Lowering does not wait for a window that is not app-limited: behind a short queue nearly half
+    // of all intervals are app-limited.
     let mut g = settled();
     for _ in 0..4 {
         g.on_window(80_000, ESTIMATE, true);
@@ -612,8 +612,8 @@ fn the_loss_window_counts_packets_of_the_current_mtu() {
     c.gain = settled();
     end_acks(&mut c, t0, false);
     let mut t = t0;
-    // 2000 packets of 1400 bytes are 2.8 MB. Each interval acknowledges
-    // 0.65 MB and loses 0.05 MB, so the window closes with the fourth.
+    // 2000 packets of 1400 bytes are 2.8 MB. Each interval acknowledges 0.65 MB and loses 0.05 MB,
+    // so the window closes with the fourth.
     for _ in 0..3 {
         c.on_congestion_event(t, t - MIN_RTT, false, 50_000);
         t = interval(&mut c, t, 6_500_000, false);
@@ -643,8 +643,7 @@ fn the_loss_window_counts_packets_of_the_current_mtu() {
     );
 }
 
-/// The controller feeds the loss windows from its ACKs and losses, and its
-/// cap follows the gain.
+/// The controller feeds the loss windows from its ACKs and losses, and its cap follows the gain.
 #[test]
 fn the_stored_window_follows_the_steady_gain() {
     let t0 = Instant::now();
@@ -653,8 +652,7 @@ fn the_stored_window_follows_the_steady_gain() {
     c.gain = settled();
     end_acks(&mut c, t0, false);
     let mut t = t0;
-    // Three loss windows of four intervals and three intervals of the
-    // fourth.
+    // Three loss windows of four intervals and three intervals of the fourth.
     for _ in 0..15 {
         c.on_congestion_event(t, t - MIN_RTT, false, 125_000);
         t = interval(&mut c, t, BANDWIDTH, false);

@@ -1,9 +1,8 @@
 //! The client half of the in-tree HTTP/3 layer, against the real server.
 //!
-//! Each test opens a QUIC connection with the suite's endpoint, runs
-//! `ClientConnection::handshake` on it, and sends classic CONNECT requests
-//! through `volto::h3api` alone. The server is the same one production runs,
-//! so these tests check that the two halves agree on the wire. They do not
+//! Each test opens a QUIC connection with the suite's endpoint, runs `ClientConnection::handshake`
+//! on it, and sends classic CONNECT requests through `volto::h3api` alone. The server is the same
+//! one production runs, so these tests check that the two halves agree on the wire. They do not
 //! check the client against an independent server.
 
 mod common;
@@ -21,12 +20,12 @@ use volto::h3api::{
 };
 use volto::quicapi;
 
-/// The send window the client half is told the connection has. The client
-/// writes no answers, so the value only has to be a plausible window.
+/// The send window the client half is told the connection has. The client writes no answers, so the
+/// value only has to be a plausible window.
 const SEND_WINDOW: u64 = 10_000_000;
 
-/// The client half on a fresh QUIC connection to `server`, with the endpoint
-/// it needs to stay alive.
+/// The client half on a fresh QUIC connection to `server`, with the endpoint it needs to stay
+/// alive.
 async fn client_for(server: &TestServer) -> (quicapi::Endpoint, ClientConnection) {
     let (endpoint, quic) = connect_quic(server).await;
     let client = ClientConnection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default())
@@ -35,8 +34,7 @@ async fn client_for(server: &TestServer) -> (quicapi::Endpoint, ClientConnection
     (endpoint, client)
 }
 
-/// A block for [`Writer::send_data_in_place`]: the frame header's room, then
-/// `payload`.
+/// A block for [`Writer::send_data_in_place`]: the frame header's room, then `payload`.
 fn block(payload: &[u8]) -> BytesMut {
     let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + payload.len());
     block.resize(DATA_HEADER_ROOM, 0);
@@ -54,8 +52,7 @@ fn credentials(username: &str, password: &str) -> Fields {
     fields
 }
 
-/// Sends a CONNECT to `target` and writes `early` on it before the response
-/// is read.
+/// Sends a CONNECT to `target` and writes `early` on it before the response is read.
 async fn connect_with_early_bytes(
     client: &ClientConnection,
     target: &str,
@@ -94,8 +91,8 @@ async fn read_exactly(reader: &mut Reader, want: usize) -> Vec<u8> {
     got
 }
 
-/// A tunnel to an echo target carries the bytes written before the response
-/// first, then the bytes written after it, and ends when the client finishes.
+/// A tunnel to an echo target carries the bytes written before the response first, then the bytes
+/// written after it, and ends when the client finishes.
 #[tokio::test]
 async fn a_tunnel_carries_early_bytes_to_an_echo_target() {
     let server = TestServer::start().await;
@@ -126,8 +123,8 @@ async fn a_tunnel_carries_early_bytes_to_an_echo_target() {
     );
 }
 
-/// A wrong password is answered 407 with no tunnel, the bytes written before
-/// it are lost, and the same connection carries the next request.
+/// A wrong password is answered 407 with no tunnel, the bytes written before it are lost, and the
+/// same connection carries the next request.
 #[tokio::test]
 async fn a_wrong_password_is_answered_407_and_the_connection_lives() {
     let server = TestServer::start_with(&format!(
@@ -163,8 +160,8 @@ async fn a_wrong_password_is_answered_407_and_the_connection_lives() {
     );
 }
 
-/// In RFC 9114 §4.4's order, a target that refuses the connection is answered
-/// 502 with a `Proxy-Status` that names the refusal, and no tunnel.
+/// In RFC 9114 §4.4's order, a target that refuses the connection is answered 502 with a
+/// `Proxy-Status` that names the refusal, and no tunnel.
 #[tokio::test]
 async fn a_target_that_refuses_is_answered_502() {
     let server = TestServer::start_with(&format!("[limits]\n{RFC_ORDER}{ALLOW_PRIVATE}")).await;
@@ -187,9 +184,9 @@ async fn a_target_that_refuses_is_answered_502() {
     );
 }
 
-/// With the server's default order the 200 goes out before the target is
-/// dialled, so a refusal arrives as a reset with H3_CONNECT_ERROR: in place
-/// of the response, or on the tunnel after the 200.
+/// With the server's default order the 200 goes out before the target is dialled, so a refusal
+/// arrives as a reset with H3_CONNECT_ERROR: in place of the response, or on the tunnel after
+/// the 200.
 #[tokio::test]
 async fn a_target_that_refuses_after_the_200_resets_the_tunnel() {
     let server = TestServer::start().await;
@@ -215,14 +212,12 @@ async fn a_target_that_refuses_after_the_200_resets_the_tunnel() {
     );
 }
 
-/// The server's graceful shutdown reaches the client's watcher as a GOAWAY.
-/// The client sends no new request after it, and the tunnel already open
-/// keeps carrying bytes while the server drains.
+/// The server's graceful shutdown reaches the client's watcher as a GOAWAY. The client sends no new
+/// request after it, and the tunnel already open keeps carrying bytes while the server drains.
 ///
-/// The tunnel is opened first for a reason on the server's side. A connection
-/// with no tunnel is closed as soon as its GOAWAY is written, and that close
-/// can arrive before the GOAWAY does. An open tunnel makes the server drain
-/// the connection instead.
+/// The tunnel is opened first for a reason on the server's side. A connection with no tunnel is
+/// closed as soon as its GOAWAY is written, and that close can arrive before the GOAWAY does. An
+/// open tunnel makes the server drain the connection instead.
 #[tokio::test]
 async fn the_servers_shutdown_reaches_the_client_as_goaway() {
     let server = TestServer::start().await;

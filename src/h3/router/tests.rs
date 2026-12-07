@@ -4,8 +4,8 @@ use bytes::{BufMut, BytesMut};
 
 use super::*;
 
-/// [`DatagramReceiver::recv`] with a deadline, so a router that stops
-/// delivering is a named failure rather than a hung test binary.
+/// [`DatagramReceiver::recv`] with a deadline, so a router that stops delivering is a named failure
+/// rather than a hung test binary.
 #[track_caller]
 fn recv_within(
     inbound: &mut DatagramReceiver,
@@ -24,13 +24,12 @@ fn datagram(quarter_stream_id: u64, context_id: u64, payload: &[u8]) -> datagram
         .expect("a well-formed datagram")
 }
 
-/// The routing rule itself: a datagram reaches the session that claimed its
-/// Quarter Stream ID and no other.
+/// The routing rule itself: a datagram reaches the session that claimed its Quarter Stream ID and
+/// no other.
 ///
-/// The bug class this guards against is silent: a session receiving
-/// another's traffic looks exactly like a session that works. So both
-/// halves are asserted: what each receiver got, and that neither got the
-/// other's.
+/// The bug class this guards against is silent: a session receiving another's traffic looks exactly
+/// like a session that works. So both halves are asserted: what each receiver got, and that neither
+/// got the other's.
 #[tokio::test]
 async fn a_datagram_reaches_the_session_that_claimed_its_quarter_stream_id() {
     let router = Arc::new(Router::default());
@@ -52,8 +51,7 @@ async fn a_datagram_reaches_the_session_that_claimed_its_quarter_stream_id() {
     assert!(second.inbound.try_recv().is_err(), "one payload each");
 }
 
-/// `try_recv` hands out what is already queued, in order, and nothing
-/// more, without waiting.
+/// `try_recv` hands out what is already queued, in order, and nothing more, without waiting.
 #[tokio::test]
 async fn try_recv_takes_what_is_queued_in_order() {
     let router = Arc::new(Router::default());
@@ -71,10 +69,9 @@ async fn try_recv_takes_what_is_queued_in_order() {
     assert_eq!(inbound.try_recv(), None, "three were queued");
 }
 
-/// The claim lasts exactly as long as the receiver: this is what keeps the
-/// table from leaking an entry per session, and what makes a datagram for a
-/// session that has ended a drop rather than a delivery to a queue nobody
-/// reads.
+/// The claim lasts exactly as long as the receiver: this is what keeps the table from leaking an
+/// entry per session, and what makes a datagram for a session that has ended a drop rather than a
+/// delivery to a queue nobody reads.
 #[tokio::test]
 async fn dropping_the_receiver_gives_up_the_quarter_stream_id() {
     let router = Arc::new(Router::default());
@@ -88,9 +85,8 @@ async fn dropping_the_receiver_gives_up_the_quarter_stream_id() {
 
     assert!(router.lock().sessions.is_empty(), "the entry must be gone");
 
-    // Which is observable from the outside: the id is free again, and a
-    // datagram that arrives in between is dropped instead of piling up in
-    // the queue the finished session left behind.
+    // Which is observable from the outside: the id is free again, and a datagram that arrives in
+    // between is dropped instead of piling up in the queue the finished session left behind.
     router.deliver(datagram(1, datagram::CONTEXT_ID_UDP_PAYLOAD, b"too late"));
     let mut reopened = router.register_datagrams(1).expect("free again");
     assert!(
@@ -99,19 +95,18 @@ async fn dropping_the_receiver_gives_up_the_quarter_stream_id() {
     );
 }
 
-/// A datagram that waits behind others in a session's queue is a copy, and
-/// one that goes into an empty queue is passed on as it is.
+/// A datagram that waits behind others in a session's queue is a copy, and one that goes into an
+/// empty queue is passed on as it is.
 ///
-/// A datagram's payload is a slice of the buffer quinn received its whole
-/// batch into, and a slice keeps that buffer allocated. With GRO on Linux a
-/// batch is up to 64 packets, so a queue of slices could hold up to 64
-/// batches. The copy is what keeps the queue at `INBOUND_QUEUE_DEPTH`
-/// payloads, and passing the first one uncopied is what keeps the copy off
-/// the path where the session keeps up.
+/// A datagram's payload is a slice of the buffer quinn received its whole batch into, and a slice
+/// keeps that buffer allocated. With GRO on Linux a batch is up to 64 packets, so a queue of slices
+/// could hold up to 64 batches. The copy is what keeps the queue at `INBOUND_QUEUE_DEPTH` payloads,
+/// and passing the first one uncopied is what keeps the copy off the path where the session keeps
+/// up.
 #[tokio::test]
 async fn a_datagram_that_waits_is_copied_out_of_its_batch() {
-    /// A receive batch whose first packet is a datagram for session 1, and
-    /// that datagram decoded as a slice of it.
+    /// A receive batch whose first packet is a datagram for session 1, and that datagram decoded as
+    /// a slice of it.
     fn batch(payload: &[u8]) -> (Bytes, datagram::Datagram) {
         let packet = datagram::encode(1, datagram::CONTEXT_ID_UDP_PAYLOAD, payload);
         let mut batch = BytesMut::from(&packet[..]);
@@ -141,11 +136,10 @@ async fn a_datagram_that_waits_is_copied_out_of_its_batch() {
     assert_eq!(inbound.try_recv().as_deref(), Some(b"second".as_slice()));
 }
 
-/// The same claim over a churn of sessions: the table returns to its
-/// baseline every time, rather than to its baseline plus one.
+/// The same claim over a churn of sessions: the table returns to its baseline every time, rather
+/// than to its baseline plus one.
 ///
-/// A live session is held throughout, so a table that grew by one entry per
-/// session would show it.
+/// A live session is held throughout, so a table that grew by one entry per session would show it.
 #[tokio::test]
 async fn the_routing_table_is_flat_across_a_churn_of_sessions() {
     const CHURN: u64 = 512;
@@ -177,26 +171,22 @@ async fn the_routing_table_is_flat_across_a_churn_of_sessions() {
 
 /// The same table with the router and the sessions running at once.
 ///
-/// Every test above drives it one step at a time, which is the one ordering
-/// the server never produces: `route_datagrams` routes datagrams on a task of
-/// its own while the sessions on the connection claim and give up their
-/// Quarter Stream IDs on theirs, so a delivery and a claim ending race by
-/// construction. Three failures could hide in that race and all three are
-/// silent: a payload handed to the session next door, an entry left behind
-/// by a receiver that was being delivered to as it dropped, and an id a
-/// session cannot re-claim because its own entry outlived it. So all three
-/// are asserted rather than inferred from the table being the right size.
+/// Every test above drives it one step at a time, which is the one ordering the server never
+/// produces: `route_datagrams` routes datagrams on a task of its own while the sessions on the
+/// connection claim and give up their Quarter Stream IDs on theirs, so a delivery and a claim
+/// ending race by construction. Three failures could hide in that race and all three are silent: a
+/// payload handed to the session next door, an entry left behind by a receiver that was being
+/// delivered to as it dropped, and an id a session cannot re-claim because its own entry outlived
+/// it. So all three are asserted rather than inferred from the table being the right size.
 ///
-/// Bounded on both sides: the sessions do a fixed number of rounds, and the
-/// router stops on their last one or on its own deadline, whichever comes
-/// first, so nothing here can spin.
+/// Bounded on both sides: the sessions do a fixed number of rounds, and the router stops on their
+/// last one or on its own deadline, whichever comes first, so nothing here can spin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delivery_racing_registration_neither_misroutes_nor_leaks() {
     const SESSIONS: u64 = 24;
     const ROUNDS: usize = 128;
-    /// How long a session waits once for its first delivery, so a session
-    /// cannot finish its rounds before the router has run; inside the
-    /// router's 30 s deadline.
+    /// How long a session waits once for its first delivery, so a session cannot finish its rounds
+    /// before the router has run; inside the router's 30 s deadline.
     const FIRST_DELIVERY: Duration = Duration::from_secs(10);
 
     let router = Arc::new(Router::default());
@@ -212,8 +202,8 @@ async fn delivery_racing_registration_neither_misroutes_nor_leaks() {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             while !stop.load(Ordering::Relaxed) && tokio::time::Instant::now() < deadline {
                 for id in 0..SESSIONS {
-                    // The payload names the session it is for, which is how
-                    // a misroute is told from an ordinary drop.
+                    // The payload names the session it is for, which is how a misroute is told from
+                    // an ordinary drop.
                     router.deliver(datagram(
                         id,
                         datagram::CONTEXT_ID_UDP_PAYLOAD,
@@ -237,11 +227,9 @@ async fn delivery_racing_registration_neither_misroutes_nor_leaks() {
                         panic!("session {id} could not re-claim its own id on round {round}")
                     });
 
-                    // The one blocking wait, and only on the round that has
-                    // no predecessor to have left anything in the queue.
-                    // What arrives here is a delivery like any other, so it
-                    // is held to the same misroute assertion and counted
-                    // the same way.
+                    // The one blocking wait, and only on the round that has no predecessor to have
+                    // left anything in the queue. What arrives here is a delivery like any other,
+                    // so it is held to the same misroute assertion and counted the same way.
                     if round == 0 {
                         let first = tokio::time::timeout(FIRST_DELIVERY, inbound.inbound.recv())
                             .await
@@ -298,17 +286,17 @@ async fn delivery_racing_registration_neither_misroutes_nor_leaks() {
     );
 }
 
-/// Both of the drops RFC 9297 §2.1 and RFC 9298 §5 call for, and the
-/// session surviving each of them.
+/// Both of the drops RFC 9297 §2.1 and RFC 9298 §5 call for, and the session surviving each of
+/// them.
 #[tokio::test]
 async fn unknown_ids_are_dropped_and_the_session_survives() {
     let router = Arc::new(Router::default());
     drop(router.register_datagrams(0).expect("a free id"));
     let mut inbound = router.register_datagrams(1).expect("a free id");
 
-    // A Quarter Stream ID no session owns: legitimate whenever a session
-    // closes with packets still in flight. Session 0 has closed, so its
-    // id is below the highest claimed one and is not held (D114).
+    // A Quarter Stream ID no session owns: legitimate whenever a session closes with packets still
+    // in flight. Session 0 has closed, so its id is below the highest claimed one and is not held
+    // (D114).
     router.deliver(datagram(0, datagram::CONTEXT_ID_UDP_PAYLOAD, b"nowhere"));
     // A context this server never registered (RFC 9298 §5).
     router.deliver(datagram(1, 9, b"unknown context"));
@@ -335,16 +323,14 @@ async fn unknown_ids_are_dropped_and_the_session_survives() {
     );
 }
 
-/// RFC 9298 §5 lets a client send UDP payloads before the response arrives,
-/// and lets the proxy buffer them. Claiming the Quarter Stream ID before the
-/// target socket exists is what turns that permission into behaviour: a
-/// datagram the router delivers while the session loop has not started yet
-/// must still be there when it does: once, in order, and without a consumer
-/// running.
+/// RFC 9298 §5 lets a client send UDP payloads before the response arrives, and lets the proxy
+/// buffer them. Claiming the Quarter Stream ID before the target socket exists is what turns that
+/// permission into behaviour: a datagram the router delivers while the session loop has not started
+/// yet must still be there when it does: once, in order, and without a consumer running.
 ///
-/// Deterministic on purpose: forcing that ordering through a live server
-/// would mean racing the resolver, so the guarantee is asserted where it
-/// actually lives, on the routing table and its queue.
+/// Deterministic on purpose: forcing that ordering through a live server would mean racing the
+/// resolver, so the guarantee is asserted where it actually lives, on the routing table and its
+/// queue.
 #[tokio::test]
 async fn datagrams_delivered_before_the_session_starts_are_kept() {
     let router = Arc::new(Router::default());
@@ -369,9 +355,8 @@ async fn datagrams_delivered_before_the_session_starts_are_kept() {
     );
 }
 
-/// The other half of the same design: the buffer is bounded by
-/// [`INBOUND_QUEUE_DEPTH`], and the router drops rather than blocks or grows
-/// when a session is not draining it.
+/// The other half of the same design: the buffer is bounded by [`INBOUND_QUEUE_DEPTH`], and the
+/// router drops rather than blocks or grows when a session is not draining it.
 #[tokio::test]
 async fn the_early_buffer_is_bounded_and_the_overflow_is_dropped() {
     let router = Arc::new(Router::default());
@@ -405,9 +390,8 @@ async fn the_early_buffer_is_bounded_and_the_overflow_is_dropped() {
     );
 }
 
-/// A datagram that arrives before its session claims its Quarter Stream ID
-/// is held and handed to the session when it does, ahead of anything that
-/// arrives after the claim (D114).
+/// A datagram that arrives before its session claims its Quarter Stream ID is held and handed to
+/// the session when it does, ahead of anything that arrives after the claim (D114).
 #[tokio::test]
 async fn a_datagram_that_arrives_before_its_session_is_delivered_in_order() {
     let router = Arc::new(Router::default());
@@ -436,8 +420,8 @@ async fn a_datagram_that_arrives_before_its_session_is_delivered_in_order() {
     );
 }
 
-/// The hold keeps [`EARLY_DATAGRAMS`] and drops the newcomer past that,
-/// counted as unroutable, rather than evicting one it already has.
+/// The hold keeps [`EARLY_DATAGRAMS`] and drops the newcomer past that, counted as unroutable,
+/// rather than evicting one it already has.
 #[test]
 fn the_hold_is_bounded_in_count_and_drops_the_newcomer() {
     let router = Arc::new(Router::default());
@@ -470,8 +454,8 @@ fn the_hold_is_bounded_in_count_and_drops_the_newcomer() {
     assert_eq!(inbound.try_recv(), None, "the newcomer was not kept");
 }
 
-/// A claim takes the datagrams held for its own Quarter Stream ID, in
-/// order, leaves the others held, and reports the number it moved.
+/// A claim takes the datagrams held for its own Quarter Stream ID, in order, leaves the others
+/// held, and reports the number it moved.
 #[test]
 fn a_release_moves_only_its_own_session_and_says_how_many() {
     let router = Arc::new(Router::default());
@@ -492,8 +476,8 @@ fn a_release_moves_only_its_own_session_and_says_how_many() {
     assert_eq!(inbound.try_recv().ok().as_deref(), Some(b"two".as_slice()));
 }
 
-/// An unclaimed datagram is let go once it has been held for
-/// [`EARLY_DATAGRAM_HOLD`], when the hold is next touched, and counted.
+/// An unclaimed datagram is let go once it has been held for [`EARLY_DATAGRAM_HOLD`], when the hold
+/// is next touched, and counted.
 #[test]
 fn the_hold_is_bounded_in_time() {
     let router = Arc::new(Router::default());
@@ -525,8 +509,8 @@ fn the_hold_is_bounded_in_time() {
     assert!(router.lock().early.is_empty(), "nothing is left behind");
 }
 
-/// A full hold first lets go of what has expired, so expired entries never
-/// cost a current datagram its place.
+/// A full hold first lets go of what has expired, so expired entries never cost a current datagram
+/// its place.
 #[test]
 fn a_full_hold_makes_room_only_by_expiry() {
     let router = Arc::new(Router::default());
@@ -551,10 +535,9 @@ fn a_full_hold_makes_room_only_by_expiry() {
     );
 }
 
-/// Only a datagram whose stream may still claim it is held. A stream at or
-/// below the highest claimed id has been accepted already: it is a closed
-/// session, or a stream that never claimed (a TCP tunnel, a refused
-/// request), and its datagrams are dropped at once.
+/// Only a datagram whose stream may still claim it is held. A stream at or below the highest
+/// claimed id has been accepted already: it is a closed session, or a stream that never claimed (a
+/// TCP tunnel, a refused request), and its datagrams are dropped at once.
 #[test]
 fn a_datagram_for_a_stream_already_past_its_claim_is_not_held() {
     let router = Arc::new(Router::default());
@@ -573,10 +556,9 @@ fn a_datagram_for_a_stream_already_past_its_claim_is_not_held() {
     assert_eq!(router.lock().early.len(), 1);
 }
 
-/// Only Context ID 0 is held. A datagram under any other Context ID is
-/// dropped at once even for a stream that may still claim its id, because
-/// no extension that could register that Context ID exists here (RFC 9298
-/// §5, the comment in [`Router::deliver_at`]).
+/// Only Context ID 0 is held. A datagram under any other Context ID is dropped at once even for a
+/// stream that may still claim its id, because no extension that could register that Context ID
+/// exists here (RFC 9298 §5, the comment in [`Router::deliver_at`]).
 #[test]
 fn an_unknown_context_id_is_never_held() {
     let router = Arc::new(Router::default());
@@ -602,8 +584,7 @@ fn a_held_datagram_reaches_only_its_own_session() {
     assert_eq!(seven.try_recv(), None, "six's datagrams stay held");
     assert_eq!(router.lock().early.len(), 2);
 
-    // 6 is below the mark now, but what was held for it before 7 claimed
-    // is still its own.
+    // 6 is below the mark now, but what was held for it before 7 claimed is still its own.
     let mut six = router.register_datagrams(6).expect("a free id");
     assert_eq!(six.try_recv().as_deref(), Some(b"for six".as_slice()));
     assert_eq!(six.try_recv().as_deref(), Some(b"for six again".as_slice()));
@@ -613,8 +594,8 @@ fn a_held_datagram_reaches_only_its_own_session() {
     assert_eq!(router.dropped_datagrams.load(Ordering::Relaxed), 0);
 }
 
-/// A held datagram is a copy, so the hold never keeps quinn's receive
-/// batch alive for the hold time.
+/// A held datagram is a copy, so the hold never keeps quinn's receive batch alive for the hold
+/// time.
 #[test]
 fn a_held_datagram_is_copied_out_of_its_batch() {
     let packet = datagram::encode(5, datagram::CONTEXT_ID_UDP_PAYLOAD, b"held");
@@ -633,8 +614,8 @@ fn a_held_datagram_is_copied_out_of_its_batch() {
     );
 }
 
-/// The hold does not outlive the connection: closing it lets go of and
-/// counts what was held, and nothing is held after.
+/// The hold does not outlive the connection: closing it lets go of and counts what was held, and
+/// nothing is held after.
 #[test]
 fn closing_the_connection_empties_the_hold() {
     let router = Arc::new(Router::default());
@@ -654,23 +635,21 @@ fn closing_the_connection_empties_the_hold() {
     assert_eq!(router.dropped_datagrams.load(Ordering::Relaxed), 3);
 }
 
-/// Arbitrary interleavings of datagrams, claims, releases and clock steps,
-/// against the three bounds and the routing rule (D114).
+/// Arbitrary interleavings of datagrams, claims, releases and clock steps, against the three bounds
+/// and the routing rule (D114).
 ///
-/// The standing check for code that runs before authentication. A
-/// cargo-fuzz target cannot reach [`Router`], which is private to the
-/// crate, so the interleavings are generated here instead.
+/// The standing check for code that runs before authentication. A cargo-fuzz target cannot reach
+/// [`Router`], which is private to the crate, so the interleavings are generated here instead.
 ///
-/// Every payload names its Quarter Stream ID and its place in the sequence
-/// sent, so a datagram delivered to the wrong session, or out of order,
-/// is seen. At the end every datagram sent has been received or counted as
-/// a drop, exactly once.
+/// Every payload names its Quarter Stream ID and its place in the sequence sent, so a datagram
+/// delivered to the wrong session, or out of order, is seen. At the end every datagram sent has
+/// been received or counted as a drop, exactly once.
 #[test]
 fn any_interleaving_keeps_the_hold_bounded_and_routes_nothing_astray() {
     use proptest::prelude::*;
 
-    /// quinn's default `max_udp_payload_size`, which no datagram payload
-    /// exceeds, so the byte bound is checked at its edge.
+    /// quinn's default `max_udp_payload_size`, which no datagram payload exceeds, so the byte bound
+    /// is checked at its edge.
     const MAX_PAYLOAD: usize = 1472;
 
     #[derive(Debug, Clone)]
@@ -745,9 +724,8 @@ fn any_interleaving_keeps_the_hold_bounded_and_routes_nothing_astray() {
                     "a datagram is held for a session that has claimed it"
                 );
             }
-            // Expiry is lazy, so an entry may stay past its hold time
-            // until the hold is next touched, and no further. Every touch
-            // that added or handed out an entry was at `now`.
+            // Expiry is lazy, so an entry may stay past its hold time until the hold is next
+            // touched, and no further. Every touch that added or handed out an entry was at `now`.
             if touched {
                 for early in &routes.early {
                     prop_assert!(
@@ -771,9 +749,8 @@ fn any_interleaving_keeps_the_hold_bounded_and_routes_nothing_astray() {
 
 /// A drop shape speaks on the doubling schedule; every drop counts.
 ///
-/// Eight drops, because the schedule itself is the assertion: a report has
-/// to land on the 1st, 2nd, 4th and 8th drop and on none of the others, and
-/// each has to carry the running total.
+/// Eight drops, because the schedule itself is the assertion: a report has to land on the 1st, 2nd,
+/// 4th and 8th drop and on none of the others, and each has to carry the running total.
 #[test]
 fn a_drop_shape_is_reported_on_a_doubling_schedule_and_counted_every_time() {
     let router = Router::default();

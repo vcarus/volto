@@ -49,8 +49,8 @@ fn first_id(time: u32, nonce: u8) -> [u8; FIRST_ID_LEN] {
     keys().first_id(time, [nonce; NONCE_LEN])
 }
 
-/// A version 1 Initial addressed to `dcid` whose last byte is `last`, so
-/// that two of them differ in their tails.
+/// A version 1 Initial addressed to `dcid` whose last byte is `last`, so that two of them differ in
+/// their tails.
 fn initial_ending(dcid: &[u8], last: u8) -> Vec<u8> {
     let mut bytes = initial(dcid, 1200);
     bytes[1199] = last;
@@ -59,11 +59,10 @@ fn initial_ending(dcid: &[u8], last: u8) -> Vec<u8> {
 
 /// `datagram` masked by its sender.
 ///
-/// The result can equal `datagram` when the keystream bytes it is XORed with
-/// are zero. For a body of `n` bytes that happens once in 2^(8n). A test that
-/// needs a change asserts it itself: on a fixed input, whose keystream under
-/// [`KEY`] is fixed, or on a drawn body of 16 bytes or more, where the chance
-/// is 2^-128 or less.
+/// The result can equal `datagram` when the keystream bytes it is XORed with are zero. For a body
+/// of `n` bytes that happens once in 2^(8n). A test that needs a change asserts it itself: on a
+/// fixed input, whose keystream under [`KEY`] is fixed, or on a drawn body of 16 bytes or more,
+/// where the chance is 2^-128 or less.
 fn masked(datagram: &[u8]) -> Vec<u8> {
     let mut masked = datagram.to_vec();
     keys().mask(&mut masked);
@@ -77,8 +76,8 @@ fn unmasked(datagram: &[u8]) -> Vec<u8> {
     unmasked
 }
 
-/// `length` bytes that are no QUIC header: the first byte has the long
-/// header bit and the version is 0xff.
+/// `length` bytes that are no QUIC header: the first byte has the long header bit and the version
+/// is 0xff.
 fn noise(length: usize, seed: u8) -> Vec<u8> {
     let mut bytes: Vec<u8> = (0..length)
         .map(|index| seed ^ u8::try_from(index % 251).expect("below 251"))
@@ -132,8 +131,7 @@ fn received(layer: &Layer, datagram: &[u8]) -> Vec<u8> {
     received_at(layer, datagram, NOW)
 }
 
-/// What the server's layer hands quinn for one datagram when its clock reads
-/// `now`.
+/// What the server's layer hands quinn for one datagram when its clock reads `now`.
 fn received_at(layer: &Layer, datagram: &[u8], now: u32) -> Vec<u8> {
     let mut buf = datagram.to_vec();
     layer.receive(&meta(buf.len(), buf.len()), &mut buf, &mut Some(now));
@@ -144,8 +142,8 @@ fn received_at(layer: &Layer, datagram: &[u8], now: u32) -> Vec<u8> {
 // The mask
 // ---------------------------------------------------------------------------
 
-/// The receiver undoes what the sender did, for a long and a short header,
-/// and the sender undoes what the receiver did, for any bytes.
+/// The receiver undoes what the sender did, for a long and a short header, and the sender undoes
+/// what the receiver did, for any bytes.
 #[test]
 fn unmasking_a_masked_datagram_gives_it_back_and_keeps_the_tail() {
     for datagram in [noise(1200, 7), short(&client_cid(), 1200)] {
@@ -161,10 +159,10 @@ fn unmasking_a_masked_datagram_gives_it_back_and_keeps_the_tail() {
     }
 }
 
-/// The receiver unmasks the head and the rest of a long-header datagram in
-/// two calls, the rest under the counter [`past_head`] gives. That equals the
-/// one call over the whole body that the sender makes, for any IV, including
-/// those whose counter carries out of its low 32 bits and out of all 128.
+/// The receiver unmasks the head and the rest of a long-header datagram in two calls, the rest
+/// under the counter [`past_head`] gives. That equals the one call over the whole body that the
+/// sender makes, for any IV, including those whose counter carries out of its low 32 bits and out
+/// of all 128.
 #[test]
 fn the_head_and_the_rest_in_two_calls_equal_the_body_in_one() {
     let keys = keys();
@@ -198,9 +196,8 @@ fn sixteen_bytes_or_fewer_are_not_masked() {
     assert_ne!(masked(&noise(17, 3)), noise(17, 3), "17 bytes are");
 }
 
-/// After a short header comes only the output of header protection and of the
-/// AEAD, so the mask covers the first 32 bytes of the datagram and no more.
-/// A body shorter than that is masked whole.
+/// After a short header comes only the output of header protection and of the AEAD, so the mask
+/// covers the first 32 bytes of the datagram and no more. A body shorter than that is masked whole.
 #[test]
 fn a_short_header_is_masked_in_its_first_32_bytes_only() {
     let datagram = short(&client_cid(), 1200);
@@ -213,8 +210,8 @@ fn a_short_header_is_masked_in_its_first_32_bytes_only() {
     assert_eq!(once[24..], brief[24..], "the tail stays");
 }
 
-/// A long header can be followed by further packets with headers of their
-/// own, so the whole body of its datagram is masked.
+/// A long header can be followed by further packets with headers of their own, so the whole body of
+/// its datagram is masked.
 #[test]
 fn a_long_header_is_masked_whole() {
     let datagram = initial(&first_id(NOW, 9), 1200);
@@ -255,8 +252,7 @@ fn the_server_unmasks_what_it_identifies() {
     assert_eq!(received(&layer, &masked(&later)), later);
     let plain_short = short(&server_cid(), 60);
     assert_eq!(received(&layer, &masked(&plain_short)), plain_short);
-    // The shortest short header the copy can judge: one byte of body past
-    // the ID.
+    // The shortest short header the copy can judge: one byte of body past the ID.
     let shortest = short(&server_cid(), 26);
     assert_eq!(received(&layer, &masked(&shortest)), shortest);
 }
@@ -269,8 +265,7 @@ fn the_server_passes_what_it_cannot_identify_byte_for_byte() {
         noise(40, 12),
         noise(5, 13),
         Vec::new(),
-        // A short header for a connection ID the server did not make, plain
-        // and masked.
+        // A short header for a connection ID the server did not make, plain and masked.
         short(&client_cid(), 60),
         masked(&short(&client_cid(), 60)),
         // Masked under another key.
@@ -283,10 +278,9 @@ fn the_server_passes_what_it_cannot_identify_byte_for_byte() {
     }
 }
 
-/// A datagram of 17 bytes has one byte of body, and the mask XORs it with
-/// one byte of keystream. That byte is zero for one IV in 256, and this
-/// datagram's IV is one of them under [`KEY`]. The datagram then arrives as
-/// it was sent, as plain QUIC, and the server passes it up untouched.
+/// A datagram of 17 bytes has one byte of body, and the mask XORs it with one byte of keystream.
+/// That byte is zero for one IV in 256, and this datagram's IV is one of them under [`KEY`]. The
+/// datagram then arrives as it was sent, as plain QUIC, and the server passes it up untouched.
 #[test]
 fn a_datagram_the_mask_leaves_unchanged_goes_up_as_plain_quic() {
     let mut datagram = initial(&[1, 205, 164, 250], 10);
@@ -319,9 +313,8 @@ fn each_datagram_of_a_gro_buffer_is_judged_on_its_own() {
     assert_eq!(buf, plain.concat());
 }
 
-/// Checks what the server's layer did to one datagram, `before` as it
-/// arrived and `after` as quinn gets it: nothing, or the datagram unmasked
-/// into plain QUIC.
+/// Checks what the server's layer did to one datagram, `before` as it arrived and `after` as quinn
+/// gets it: nothing, or the datagram unmasked into plain QUIC.
 fn changed_only_what_it_identifies(before: &[u8], after: &[u8]) -> Result<(), TestCaseError> {
     if after != before {
         let own = own();
@@ -335,8 +328,8 @@ fn changed_only_what_it_identifies(before: &[u8], after: &[u8]) -> Result<(), Te
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
-    /// The receive rule never panics, and a datagram it changes is one whose
-    /// unmasked form the server reads as plain QUIC, which it was not before.
+    /// The receive rule never panics, and a datagram it changes is one whose unmasked form the
+    /// server reads as plain QUIC, which it was not before.
     #[test]
     fn the_server_changes_only_what_it_identifies(
         bytes in proptest::collection::vec(any::<u8>(), 0..1500),
@@ -356,10 +349,9 @@ proptest! {
         }
     }
 
-    /// The same, for masked Initials with any connection ID up to 20 bytes,
-    /// a first connection ID of any time, and any body: the path of the first
-    /// Initial is in it. A first Initial reaches quinn unmasked only when its
-    /// ID is a first ID whose time is in the window, and only once.
+    /// The same, for masked Initials with any connection ID up to 20 bytes, a first connection ID
+    /// of any time, and any body: the path of the first Initial is in it. A first Initial reaches
+    /// quinn unmasked only when its ID is a first ID whose time is in the window, and only once.
     #[test]
     fn the_server_admits_only_a_good_first_initial_once(
         id in proptest::collection::vec(any::<u8>(), 0..=20),
@@ -376,12 +368,10 @@ proptest! {
         changed_only_what_it_identifies(&arriving, &once)?;
         let twice = received(&layer, &arriving);
         changed_only_what_it_identifies(&arriving, &twice)?;
-        // The mask leaves a body of 16 bytes or more unchanged with a chance
-        // of 2^-128 or less.
+        // The mask leaves a body of 16 bytes or more unchanged with a chance of 2^-128 or less.
         prop_assert!(datagram.len() < 2 * IV_LEN || arriving != datagram, "masked");
-        // 16 bytes or fewer are not masked, and a short body can meet
-        // keystream bytes that are all zero. Either datagram arrives as plain
-        // QUIC and goes up untouched.
+        // 16 bytes or fewer are not masked, and a short body can meet keystream bytes that are all
+        // zero. Either datagram arrives as plain QUIC and goes up untouched.
         let unmasked = arriving == datagram;
         let good = first && ahead(NOW, time).unsigned_abs() <= WINDOW;
         prop_assert_eq!(once == datagram, unmasked || good);
@@ -411,8 +401,8 @@ fn a_first_id_carries_its_time_under_a_tag() {
     }
 }
 
-/// A refused first datagram goes up byte for byte as it arrived, like any
-/// datagram the layer cannot identify.
+/// A refused first datagram goes up byte for byte as it arrived, like any datagram the layer cannot
+/// identify.
 #[test]
 fn a_masked_first_initial_is_admitted_once() {
     let layer = server();
@@ -442,8 +432,7 @@ fn a_first_initial_outside_the_window_is_refused() {
     }
 }
 
-/// While the set of tails is full, a good first datagram is refused, and
-/// goes up as it arrived.
+/// While the set of tails is full, a good first datagram is refused, and goes up as it arrived.
 #[test]
 fn a_first_initial_at_a_full_set_is_refused_as_it_arrived() {
     let layer = server();
@@ -485,9 +474,8 @@ fn a_wrong_tag_and_an_id_of_another_length_are_refused() {
     }
 }
 
-/// A first Initial sent again carries a new packet number, and a ClientHello
-/// that spans two datagrams carries one connection ID in both. Each ends in
-/// its own tail, so each is admitted.
+/// A first Initial sent again carries a new packet number, and a ClientHello that spans two
+/// datagrams carries one connection ID in both. Each ends in its own tail, so each is admitted.
 #[test]
 fn datagrams_under_one_first_id_with_other_tails_are_admitted() {
     let layer = server();
@@ -498,9 +486,9 @@ fn datagrams_under_one_first_id_with_other_tails_are_admitted() {
     }
 }
 
-/// An Initial addressed to one of the server's own connection IDs belongs to
-/// a handshake already admitted, and a plain one to a client without the key:
-/// neither is judged, however often it comes.
+/// An Initial addressed to one of the server's own connection IDs belongs to a handshake already
+/// admitted, and a plain one to a client without the key: neither is judged, however often it
+/// comes.
 #[test]
 fn later_and_plain_initials_are_not_judged() {
     let layer = server();
@@ -526,8 +514,8 @@ fn a_tail_is_held_until_its_time_leaves_the_window() {
     assert_eq!(tails.held.len(), 1);
 }
 
-/// Tails leave in the order they came, so one whose time is older than an
-/// earlier one's is held until that one leaves.
+/// Tails leave in the order they came, so one whose time is older than an earlier one's is held
+/// until that one leaves.
 #[test]
 fn a_tail_never_leaves_before_its_time_does() {
     let mut tails = Tails::default();
@@ -542,8 +530,7 @@ fn a_tail_never_leaves_before_its_time_does() {
     assert_eq!(tails.held, HashSet::from([[3; IV_LEN]]));
 }
 
-/// A full set refuses a new first datagram until a tail leaves, and lets no
-/// held tail go early.
+/// A full set refuses a new first datagram until a tail leaves, and lets no held tail go early.
 #[test]
 fn a_full_set_refuses_until_a_tail_leaves() {
     let mut tails = Tails::default();
@@ -573,9 +560,9 @@ fn the_clock_reads_the_unix_time() {
     assert!((1_795_000_000..4_102_444_800).contains(&unix_seconds()));
 }
 
-/// The datagrams a client endpoint whose first connection IDs come from
-/// `first` sends towards a server that never answers, masked: its first
-/// flight and what it sends again within a quarter second.
+/// The datagrams a client endpoint whose first connection IDs come from `first` sends towards a
+/// server that never answers, masked: its first flight and what it sends again within a quarter
+/// second.
 async fn first_flight(first: Arc<dyn Fn() -> ConnectionId + Send + Sync>) -> Vec<Vec<u8>> {
     let (_, mut client_config) =
         crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
@@ -600,24 +587,20 @@ async fn first_flight(first: Arc<dyn Fn() -> ConnectionId + Send + Sync>) -> Vec
     flight
 }
 
-/// How long a test waits for an answer that must not come. A masked server
-/// on loopback answers a first flight it admits within a few milliseconds,
-/// since quinn sends its first flight as soon as it reads the ClientHello;
-/// `a_good_first_flight_is_answered_at_once` holds it under half of this.
+/// How long a test waits for an answer that must not come. A masked server on loopback answers a
+/// first flight it admits within a few milliseconds, since quinn sends its first flight as soon as
+/// it reads the ClientHello; `a_good_first_flight_is_answered_at_once` holds it under half of this.
 const SILENCE: Duration = Duration::from_secs(1);
 
 /// No answer, as [`handshake_answers`] counts them.
 const NONE: [Duration; 0] = [];
 
-/// When each answer in `answers` that is not a Version Negotiation packet
-/// arrived.
+/// When each answer in `answers` that is not a Version Negotiation packet arrived.
 ///
-/// These servers have no SNI gate, so quinn answers a long header of an
-/// unknown version in a datagram of 1200 bytes or more with a Version
-/// Negotiation packet. A refused first datagram goes up as it arrived, as
-/// bytes the server cannot identify, and its masked first byte has the long
-/// header bit about half the time. Such an answer is what noise draws, and is
-/// no handshake.
+/// These servers have no SNI gate, so quinn answers a long header of an unknown version in a
+/// datagram of 1200 bytes or more with a Version Negotiation packet. A refused first datagram goes
+/// up as it arrived, as bytes the server cannot identify, and its masked first byte has the long
+/// header bit about half the time. Such an answer is what noise draws, and is no handshake.
 fn handshake_answers(answers: &[(Duration, Vec<u8>)]) -> Vec<Duration> {
     answers
         .iter()
@@ -626,8 +609,8 @@ fn handshake_answers(answers: &[(Duration, Vec<u8>)]) -> Vec<Duration> {
         .collect()
 }
 
-/// A server endpoint on loopback with the layer under [`KEY`], as
-/// `Server::bind` builds one, and its client configuration.
+/// A server endpoint on loopback with the layer under [`KEY`], as `Server::bind` builds one, and
+/// its client configuration.
 fn masked_server() -> (crate::quicapi::Endpoint, crate::quicapi::ClientConfig) {
     let (server_config, client_config) =
         crate::quic::tests::loopback_configs(crate::quicapi::TransportConfig::default());
@@ -646,9 +629,8 @@ fn masked_server() -> (crate::quicapi::Endpoint, crate::quicapi::ClientConfig) {
     (server, client_config)
 }
 
-/// Each datagram a masked server sends back to a fresh socket that sends it
-/// `flight`, with when it arrived, counted from the send, until none arrives
-/// for [`SILENCE`].
+/// Each datagram a masked server sends back to a fresh socket that sends it `flight`, with when it
+/// arrived, counted from the send, until none arrives for [`SILENCE`].
 async fn answers_to(flight: &[Vec<u8>]) -> Vec<(Duration, Vec<u8>)> {
     let (server, _) = masked_server();
     let address = server.local_addr().expect("an address");
@@ -674,11 +656,10 @@ async fn answers_to(flight: &[Vec<u8>]) -> Vec<(Duration, Vec<u8>)> {
     answers
 }
 
-/// The control of the two tests after it, which differ from it in the first
-/// connection ID alone: a first flight `bauta`'s provider makes now is
-/// answered, within half of [`SILENCE`]. The ClientHello of the loopback
-/// configuration has a post-quantum key share, so the flight starts with two
-/// datagrams under one 16-byte connection ID.
+/// The control of the two tests after it, which differ from it in the first connection ID alone: a
+/// first flight `bauta`'s provider makes now is answered, within half of [`SILENCE`]. The
+/// ClientHello of the loopback configuration has a post-quantum key share, so the flight starts
+/// with two datagrams under one 16-byte connection ID.
 #[tokio::test]
 async fn a_good_first_flight_is_answered_at_once() {
     let flight = first_flight(keys().first_ids()).await;
@@ -688,9 +669,8 @@ async fn a_good_first_flight_is_answered_at_once() {
     assert_eq!(first[0][6..22], first[1][6..22], "one connection ID");
     let answers = handshake_answers(&answers_to(&flight[..2]).await);
     assert!(!answers.is_empty());
-    // The other tests read silence after waiting [`SILENCE`]. That reading
-    // holds while an answer comes in half that time, which a loaded runner
-    // in a debug build meets with room to spare.
+    // The other tests read silence after waiting [`SILENCE`]. That reading holds while an answer
+    // comes in half that time, which a loaded runner in a debug build meets with room to spare.
     assert!(answers[0] < SILENCE / 2, "{answers:?}");
 }
 
@@ -724,9 +704,8 @@ async fn a_first_flight_with_a_wrong_tag_or_an_eight_byte_id_draws_no_handshake(
     assert_eq!(answers, NONE, "eight bytes");
 }
 
-/// A masked client's handshake completes when its ClientHello spans two
-/// datagrams under one first connection ID, as it does with the post-quantum
-/// key share of the loopback configuration.
+/// A masked client's handshake completes when its ClientHello spans two datagrams under one first
+/// connection ID, as it does with the post-quantum key share of the loopback configuration.
 #[tokio::test]
 async fn a_handshake_with_its_client_hello_in_two_datagrams_completes() {
     use crate::quic::{Datapath, client_endpoint};
@@ -893,10 +872,9 @@ fn the_client_masks_and_unmasks_everything() {
 // The client's endpoint
 // ---------------------------------------------------------------------------
 
-/// A stream open on a masked connection carries bytes both ways after the
-/// client's endpoint moves to a new socket, as a retarget moves it, and the
-/// server sees the new port. A new socket that went under the endpoint
-/// without the mask could not read the server's masked replies.
+/// A stream open on a masked connection carries bytes both ways after the client's endpoint moves
+/// to a new socket, as a retarget moves it, and the server sees the new port. A new socket that
+/// went under the endpoint without the mask could not read the server's masked replies.
 #[tokio::test]
 async fn a_masked_connection_survives_a_move_to_a_new_socket() {
     use crate::quic::{Binding, Datapath, client_endpoint, rebind_socket};
@@ -961,9 +939,8 @@ async fn a_masked_connection_survives_a_move_to_a_new_socket() {
     assert!(connection.close_reason().is_none(), "the same connection");
 }
 
-/// `bauta`'s endpoint sends one Stateless Reset in its life: the first stray
-/// packet for one of its connection IDs draws one, and a later one draws
-/// none, past quinn's default interval of 20 ms.
+/// `bauta`'s endpoint sends one Stateless Reset in its life: the first stray packet for one of its
+/// connection IDs draws one, and a later one draws none, past quinn's default interval of 20 ms.
 #[tokio::test]
 async fn the_client_endpoint_sends_one_stateless_reset() {
     let keys = keys();

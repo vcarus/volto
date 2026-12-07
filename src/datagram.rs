@@ -6,16 +6,14 @@
 //! Quarter Stream ID (varint) | Context ID (varint) | payload
 //! ```
 //!
-//! The **Quarter Stream ID** is the request stream's id divided by four
-//! (RFC 9297 §2.1), not the stream id itself. Getting this wrong makes every
-//! UDP session after the first on a connection misroute. The unit tests below
-//! pin the relationship.
+//! The **Quarter Stream ID** is the request stream's id divided by four (RFC 9297 §2.1), not the
+//! stream id itself. Getting this wrong makes every UDP session after the first on a connection
+//! misroute. The unit tests below pin the relationship.
 //!
-//! For CONNECT-UDP the Context ID is 0, meaning "the payload is a raw UDP
-//! datagram" (RFC 9298 §4).
+//! For CONNECT-UDP the Context ID is 0, meaning "the payload is a raw UDP datagram" (RFC 9298 §4).
 //!
-//! `Count` is the tally of UDP payloads in one direction that the close lines
-//! of the server's UDP session and of the client's UDP association report.
+//! `Count` is the tally of UDP payloads in one direction that the close lines of the server's UDP
+//! session and of the client's UDP association report.
 
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -26,21 +24,21 @@ pub const CONTEXT_ID_UDP_PAYLOAD: u64 = 0;
 
 /// Largest UDP payload that can be represented (RFC 9298 §5).
 ///
-/// A UDP datagram's length field covers the 8-byte header, so the payload cannot
-/// exceed `65535 - 8`.
+/// A UDP datagram's length field covers the 8-byte header, so the payload cannot exceed
+/// `65535 - 8`.
 pub const MAX_UDP_PAYLOAD: usize = 65527;
 
 /// Largest legal Quarter Stream ID (RFC 9297 §2.1).
 ///
-/// RFC 9297 §2.1, quoted at `h3::router::route_datagram`: a varint can carry
-/// more, so the excess is rejected here.
+/// RFC 9297 §2.1, quoted at `h3::router::route_datagram`: a varint can carry more, so the excess is
+/// rejected here.
 pub const MAX_QUARTER_STREAM_ID: u64 = (1 << 60) - 1;
 
 /// Why a datagram could not be decoded.
 ///
-/// The three cases are kept apart because RFC 9297 §2.1 treats them differently:
-/// the two that are about the Quarter Stream ID field are connection errors,
-/// while a Context ID that does not parse is not covered by any such rule.
+/// The three cases are kept apart because RFC 9297 §2.1 treats them differently: the two that are
+/// about the Quarter Stream ID field are connection errors, while a Context ID that does not parse
+/// is not covered by any such rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     /// The payload was too short to hold a Quarter Stream ID.
@@ -54,14 +52,13 @@ pub enum DecodeError {
 impl DecodeError {
     /// Whether RFC 9297 §2.1 requires the whole connection to be closed.
     ///
-    /// Two MUSTs, both about the Quarter Stream ID field: a value above
-    /// 2^60-1, and a payload too short to parse it. Both are quoted where they
-    /// are acted on, in `h3::router::route_datagram` (D79).
+    /// Two MUSTs, both about the Quarter Stream ID field: a value above 2^60-1, and a payload too
+    /// short to parse it. Both are quoted where they are acted on, in `h3::router::route_datagram`
+    /// (D79).
     ///
-    /// A truncated Context ID is deliberately *not* one of them. Nothing in
-    /// RFC 9298 §5 says what to do with it, so dropping the datagram is
-    /// legitimate, and escalating a droppable condition into a connection error
-    /// would hand the peer a way to kill every session at once.
+    /// A truncated Context ID is deliberately *not* one of them. Nothing in RFC 9298 §5 says what
+    /// to do with it, so dropping the datagram is legitimate, and escalating a droppable condition
+    /// into a connection error would hand the peer a way to kill every session at once.
     pub fn is_connection_error(self) -> bool {
         matches!(
             self,
@@ -100,27 +97,27 @@ pub struct Datagram {
 
 /// The Quarter Stream ID identifying the session on `stream_id`.
 ///
-/// RFC 9297 §2.1: request streams are the client-initiated bidirectional
-/// streams, whose ids are multiples of four, so dividing by four loses nothing.
+/// RFC 9297 §2.1: request streams are the client-initiated bidirectional streams, whose ids are
+/// multiples of four, so dividing by four loses nothing.
 #[inline]
 pub fn quarter_stream_id(stream_id: u64) -> u64 {
     stream_id >> 2
 }
 
-/// The length of the bytes in front of a raw UDP payload: the Quarter Stream ID
-/// and the Context ID 0, each as a varint.
+/// The length of the bytes in front of a raw UDP payload: the Quarter Stream ID and the Context ID
+/// 0, each as a varint.
 ///
-/// Constant for a session, because both values are. [`put_udp_payload_prefix`]
-/// writes exactly this many bytes.
+/// Constant for a session, because both values are. [`put_udp_payload_prefix`] writes exactly this
+/// many bytes.
 pub(crate) fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
     varint_len(quarter_stream_id) + varint_len(CONTEXT_ID_UDP_PAYLOAD)
 }
 
 /// Writes the bytes [`encode_udp_payload`] puts in front of a raw UDP payload.
 ///
-/// For a caller that receives the payload straight behind this prefix in a
-/// buffer of its own, so the datagram is never copied. The prefix and the
-/// payload together are byte for byte what [`encode_udp_payload`] returns.
+/// For a caller that receives the payload straight behind this prefix in a buffer of its own, so
+/// the datagram is never copied. The prefix and the payload together are byte for byte what
+/// [`encode_udp_payload`] returns.
 ///
 /// # Panics
 ///
@@ -148,19 +145,18 @@ pub fn encode(quarter_stream_id: u64, context_id: u64, payload: &[u8]) -> Bytes 
 
 /// The number of bytes [`encode`] will produce.
 ///
-/// Only tests and the `datagram` fuzz target call it: they size packets
-/// against quinn's datagram limit with it, or check it against what [`encode`]
-/// built. The server's send path writes the prefix in place and measures the
-/// packet it built (`tunnel::udp`'s `PacketBlock`).
+/// Only tests and the `datagram` fuzz target call it: they size packets against quinn's datagram
+/// limit with it, or check it against what [`encode`] built. The server's send path writes the
+/// prefix in place and measures the packet it built (`tunnel::udp`'s `PacketBlock`).
 pub fn encoded_len(quarter_stream_id: u64, context_id: u64, payload_len: usize) -> usize {
     varint_len(quarter_stream_id) + varint_len(context_id) + payload_len
 }
 
 /// Decodes an HTTP/3 datagram, sharing the payload buffer rather than copying.
 ///
-/// The Quarter Stream ID is validated here rather than by the caller: RFC 9297
-/// §2.1 makes an out-of-range value a connection error, which is only
-/// distinguishable from "no session owns this id" if decoding says so.
+/// The Quarter Stream ID is validated here rather than by the caller: RFC 9297 §2.1 makes an
+/// out-of-range value a connection error, which is only distinguishable from "no session owns this
+/// id" if decoding says so.
 pub fn decode(mut datagram: Bytes) -> Result<Datagram, DecodeError> {
     let quarter_stream_id =
         take_varint(&mut datagram).ok_or(DecodeError::MissingQuarterStreamId)?;
@@ -177,12 +173,11 @@ pub fn decode(mut datagram: Bytes) -> Result<Datagram, DecodeError> {
     })
 }
 
-/// UDP payloads and their bytes, carried in one direction: what a close line
-/// reports for a direction of the server's UDP session and of the client's
-/// UDP association.
+/// UDP payloads and their bytes, carried in one direction: what a close line reports for a
+/// direction of the server's UDP session and of the client's UDP association.
 ///
-/// Saturating, so a count that could ever reach the top stays there rather
-/// than wrapping to a small number or panicking in a debug build.
+/// Saturating, so a count that could ever reach the top stays there rather than wrapping to a small
+/// number or panicking in a debug build.
 #[derive(Debug, Default)]
 pub(crate) struct Count {
     /// Payloads counted.
@@ -206,8 +201,7 @@ mod tests {
     use super::*;
     use crate::varint::VARINT_MAX;
 
-    /// A count adds one payload and its length per call, and stops at the
-    /// top instead of wrapping.
+    /// A count adds one payload and its length per call, and stops at the top instead of wrapping.
     #[test]
     fn a_count_adds_payloads_and_saturates() {
         let mut count = Count::default();
@@ -232,8 +226,8 @@ mod tests {
         assert_eq!(quarter_stream_id(400), 100);
     }
 
-    /// Distinct sessions must encode to distinct Quarter Stream IDs, or every
-    /// session after the first misroutes.
+    /// Distinct sessions must encode to distinct Quarter Stream IDs, or every session after the
+    /// first misroutes.
     #[test]
     fn distinct_streams_encode_to_distinct_datagrams() {
         let mut seen = std::collections::HashSet::new();
@@ -250,8 +244,8 @@ mod tests {
         assert_eq!(seen.len(), 6);
     }
 
-    /// The two truncations are different conditions, and RFC 9297 §2.1 only
-    /// makes the first of them a connection error.
+    /// The two truncations are different conditions, and RFC 9297 §2.1 only makes the first of them
+    /// a connection error.
     #[test]
     fn truncated_datagrams_are_rejected() {
         assert_eq!(
@@ -270,8 +264,8 @@ mod tests {
         );
     }
 
-    /// RFC 9297 §2.1: a Quarter Stream ID above 2^60-1 could not name a QUIC
-    /// stream, and is a connection error rather than an unknown session.
+    /// RFC 9297 §2.1: a Quarter Stream ID above 2^60-1 could not name a QUIC stream, and is a
+    /// connection error rather than an unknown session.
     #[test]
     fn quarter_stream_ids_above_the_legal_maximum_are_rejected() {
         let legal = decode(encode(MAX_QUARTER_STREAM_ID, 0, b"fits")).expect("decodes");
@@ -286,8 +280,8 @@ mod tests {
         }
     }
 
-    /// Which failures close the connection is the whole point of splitting the
-    /// error, so it gets pinned here rather than left to the router.
+    /// Which failures close the connection is the whole point of splitting the error, so it gets
+    /// pinned here rather than left to the router.
     #[test]
     fn only_quarter_stream_id_failures_are_connection_errors() {
         assert!(DecodeError::MissingQuarterStreamId.is_connection_error());
@@ -298,8 +292,8 @@ mod tests {
         );
     }
 
-    /// The Quarter Stream ID of the highest client-initiated bidirectional
-    /// stream id is exactly the limit, so nothing legitimate is refused.
+    /// The Quarter Stream ID of the highest client-initiated bidirectional stream id is exactly the
+    /// limit, so nothing legitimate is refused.
     #[test]
     fn the_largest_usable_stream_id_maps_onto_the_legal_maximum() {
         assert_eq!(quarter_stream_id(VARINT_MAX), MAX_QUARTER_STREAM_ID);
@@ -325,9 +319,8 @@ mod tests {
         }
     }
 
-    /// A prefix written in place followed by the payload is the datagram
-    /// [`encode_udp_payload`] builds, at Quarter Stream IDs on both sides of
-    /// every varint length boundary.
+    /// A prefix written in place followed by the payload is the datagram [`encode_udp_payload`]
+    /// builds, at Quarter Stream IDs on both sides of every varint length boundary.
     #[test]
     fn a_prefix_written_in_place_is_the_encoded_datagram() {
         let quarter_stream_ids = [

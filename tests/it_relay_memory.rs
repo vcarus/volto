@@ -1,16 +1,14 @@
 //! What a trickle of small target reads costs the relay in heap blocks.
 //!
-//! The target → client pump hands each read on with `BytesMut::split`, which
-//! does not copy: the bytes handed to quinn and the capacity kept for the next
-//! read are two views of one heap block, and quinn holds its view until the
-//! segment carrying it is acknowledged. So a read of any size pins the whole
-//! block it came out of, and the only thing bounding unacknowledged data --
-//! quinn's `send_window` -- counts bytes rather than blocks.
+//! The target → client pump hands each read on with `BytesMut::split`, which does not copy: the
+//! bytes handed to quinn and the capacity kept for the next read are two views of one heap block,
+//! and quinn holds its view until the segment carrying it is acknowledged. So a read of any size
+//! pins the whole block it came out of, and the only thing bounding unacknowledged data -- quinn's
+//! `send_window` -- counts bytes rather than blocks.
 //!
-//! This binary counts that directly, with a `#[global_allocator]` that tallies
-//! every allocation of at least `RELAY_BUF_SIZE` made while a trickle is in
-//! flight. It is the one property the pump's own tests cannot show, because it
-//! is not on the wire: both shapes relay the same bytes.
+//! This binary counts that directly, with a `#[global_allocator]` that tallies every allocation of
+//! at least `RELAY_BUF_SIZE` made while a trickle is in flight. It is the one property the pump's
+//! own tests cannot show, because it is not on the wire: both shapes relay the same bytes.
 
 mod common;
 
@@ -29,19 +27,18 @@ use tokio::net::TcpListener;
 // Counting allocator
 // ---------------------------------------------------------------------------
 
-/// The smallest allocation this counts, and `tunnel::tcp`'s read window with
-/// the frame header room in front of it.
+/// The smallest allocation this counts, and `tunnel::tcp`'s read window with the frame header room
+/// in front of it.
 ///
-/// Written out rather than imported, so the bound does not move with the code
-/// under test.
+/// Written out rather than imported, so the bound does not move with the code under test.
 const RELAY_BUF_SIZE: usize = 16 * 1024;
 
 /// A pass-through allocator that tallies large allocations while armed.
 ///
-/// Armed rather than always counting, because the process this runs in also
-/// starts a QUIC server, a QUIC client and a TCP target, and none of that
-/// setup is what the measurement is about. Reallocation counts too: a `Vec`
-/// that doubles into this size range really did take a block of it.
+/// Armed rather than always counting, because the process this runs in also starts a QUIC server, a
+/// QUIC client and a TCP target, and none of that setup is what the measurement is about.
+/// Reallocation counts too: a `Vec` that doubles into this size range really did take a block of
+/// it.
 struct Counting;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -88,19 +85,18 @@ const TRICKLES: usize = 2000;
 
 /// The most allocations of at least [`RELAY_BUF_SIZE`] the trickle may take.
 ///
-/// Three times the largest count of ten runs on the dev host (5 in eight, 6 in
-/// two). The counted allocations are the relay's blocks and quinn's own large
-/// ones, which do not follow timing the way a rate does.
+/// Three times the largest count of ten runs on the dev host (5 in eight, 6 in two). The counted
+/// allocations are the relay's blocks and quinn's own large ones, which do not follow timing the
+/// way a rate does.
 const MAX_BLOCKS: u64 = 18;
 
 /// A TCP target that answers each go-ahead byte with one small write.
 ///
-/// Lock-step rather than free-running: a write that is only made once the
-/// client has taken the previous one is a write the proxy cannot coalesce with
-/// its neighbour, so the pump makes exactly [`TRICKLES`] reads of
-/// [`TRICKLE_BYTES`]. Left free-running, the kernel merges the trickle into
-/// roughly a hundred reads on loopback and the measurement stops being about
-/// small reads at all. `TCP_NODELAY` keeps each answer its own segment.
+/// Lock-step rather than free-running: a write that is only made once the client has taken the
+/// previous one is a write the proxy cannot coalesce with its neighbour, so the pump makes exactly
+/// [`TRICKLES`] reads of [`TRICKLE_BYTES`]. Left free-running, the kernel merges the trickle into
+/// roughly a hundred reads on loopback and the measurement stops being about small reads at all.
+/// `TCP_NODELAY` keeps each answer its own segment.
 async fn spawn_lockstep_target() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
     let addr = listener.local_addr().expect("target address");
@@ -133,13 +129,11 @@ async fn spawn_lockstep_target() -> SocketAddr {
 
 /// A trickle of small reads must not cost a heap block each.
 ///
-/// A 64 KiB block is abandoned once fewer than 16 KiB of it remain, so it carries
-/// at least 48 KiB, and 2000 reads of 100 bytes, each behind 5 bytes of frame
-/// header room, use 210000 bytes and so need 5 of them (`210000 / 49152` is
-/// 4.3) -- while a reserve per read is a block per read. Ten runs on the dev host
-/// counted 5 in eight and 6 in two, and the bound, [`MAX_BLOCKS`], is three
-/// times the largest: a relay that pins a block once in about 110 reads or more
-/// often fails.
+/// A 64 KiB block is abandoned once fewer than 16 KiB of it remain, so it carries at least 48 KiB,
+/// and 2000 reads of 100 bytes, each behind 5 bytes of frame header room, use 210000 bytes and so
+/// need 5 of them (`210000 / 49152` is 4.3) -- while a reserve per read is a block per read. Ten
+/// runs on the dev host counted 5 in eight and 6 in two, and the bound, [`MAX_BLOCKS`], is three
+/// times the largest: a relay that pins a block once in about 110 reads or more often fails.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trickle_of_small_reads_does_not_pin_a_block_each() {
     let server = TestServer::start().await;

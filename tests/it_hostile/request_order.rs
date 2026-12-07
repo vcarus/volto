@@ -12,19 +12,17 @@ use super::*;
 //# DATA frame before any HEADERS frame, or a HEADERS or DATA frame
 //# after the trailing HEADERS frame, is considered invalid.
 ///
-/// The one rule in this section that a frame *type* cannot settle: DATA is what
-/// a request body is made of, so nothing about it is out of place on a request
-/// stream except its arriving first. That makes this the only verdict here the
-/// reader of the request has to reach rather than the frame decoder, and the
-/// only one a peer can trip without sending a frame that is wrong anywhere.
+/// The one rule in this section that a frame *type* cannot settle: DATA is what a request body is
+/// made of, so nothing about it is out of place on a request stream except its arriving first. That
+/// makes this the only verdict here the reader of the request has to reach rather than the frame
+/// decoder, and the only one a peer can trip without sending a frame that is wrong anywhere.
 #[tokio::test]
 async fn a_data_frame_before_any_headers_ends_the_connection() {
     let server = TestServer::start().await;
     let (_endpoint, connection) = connect_quic(&server).await;
 
-    // Non-empty: an empty DATA frame carries nothing to hand the reader, and
-    // this test is about what the reader does with a body that arrives before
-    // the request it belongs to.
+    // Non-empty: an empty DATA frame carries nothing to hand the reader, and this test is about
+    // what the reader does with a body that arrives before the request it belongs to.
     let (mut send, _recv) = connection.open_bi().await.expect("open a request stream");
     send.write_all(&frame(FRAME_DATA, b"a body with no request in front of it"))
         .await

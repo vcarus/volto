@@ -89,8 +89,8 @@ fn the_right_user_out_of_several_is_reported() {
     }
 }
 
-/// A username from one user and a password from another must not combine into
-/// a valid credential, which a per-field lookup would allow.
+/// A username from one user and a password from another must not combine into a valid credential,
+/// which a per-field lookup would allow.
 #[test]
 fn credentials_may_not_be_mixed_between_users() {
     let auth = authenticator(&[("a", "pw-a"), ("b", "pw-b")]);
@@ -118,8 +118,8 @@ fn wrong_credentials_are_rejected_and_name_the_attempted_user() {
 
 /// One refusal per credential value tried, each naming its own claim.
 ///
-/// Two guesses in one request are two failures, and each is charged to the
-/// user-id its own value claimed rather than all of them to the first.
+/// Two guesses in one request are two failures, and each is charged to the user-id its own value
+/// claimed rather than all of them to the first.
 #[test]
 fn every_refused_value_draws_its_own_refusal() {
     let auth = authenticator(&[("user1", "s3cret")]);
@@ -164,8 +164,8 @@ fn credential_values_counts_both_field_names() {
     ]);
     assert_eq!(credential_values(&both), MAX_CREDENTIAL_VALUES);
 
-    // Repeating one name is how a request gets past two values, so the
-    // count is over values and not over names.
+    // Repeating one name is how a request gets past two values, so the count is over values and not
+    // over names.
     let three = fields(&[
         (PROXY_AUTHORIZATION, value("Basic eA==")),
         (PROXY_AUTHORIZATION, value("Basic eQ==")),
@@ -174,8 +174,8 @@ fn credential_values_counts_both_field_names() {
     assert_eq!(credential_values(&three), 3);
 }
 
-/// The classification a failure's bucket is chosen by: a user-id the
-/// operator configured, or a name nobody has.
+/// The classification a failure's bucket is chosen by: a user-id the operator configured, or a name
+/// nobody has.
 #[test]
 fn only_configured_user_ids_are_recognised() {
     let auth = authenticator(&[("user1", "s3cret"), ("user2", "hunter2")]);
@@ -183,8 +183,8 @@ fn only_configured_user_ids_are_recognised() {
     assert!(auth.is_configured("user1"));
     assert!(auth.is_configured("user2"));
 
-    // Exact, the way a password comparison is: a near miss is a name
-    // nobody has, and its guesses are charged where they cannot be cleared.
+    // Exact, the way a password comparison is: a near miss is a name nobody has, and its guesses
+    // are charged where they cannot be cleared.
     for name in ["", "user", "user3", "USER1", "user1 ", " user1"] {
         assert!(!auth.is_configured(name), "{name:?} is nobody");
     }
@@ -280,8 +280,8 @@ fn passwords_may_contain_colons() {
     assert_eq!(auth.authenticate(&fields), Ok(Some("user1")));
 }
 
-/// Credentials are bytes, so non-ASCII passwords work as long as the client
-/// encodes them the same way the config file does.
+/// Credentials are bytes, so non-ASCII passwords work as long as the client encodes them the same
+/// way the config file does.
 #[test]
 fn non_ascii_credentials_round_trip() {
     let auth = authenticator(&[("üser", "pässwörd")]);

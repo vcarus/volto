@@ -32,8 +32,8 @@ fn the_static_table_matches_rfc_9204_appendix_a() {
     );
 }
 
-/// RFC 9204 Appendix B.1: a field section that uses no dynamic table at
-/// all, one literal field line with the static name reference `:path`.
+/// RFC 9204 Appendix B.1: a field section that uses no dynamic table at all, one literal field line
+/// with the static name reference `:path`.
 #[test]
 fn the_rfc_9204_appendix_b1_example_decodes() {
     let block = [
@@ -45,12 +45,11 @@ fn the_rfc_9204_appendix_b1_example_decodes() {
     );
 }
 
-/// An indexed static field line, which is how every pseudo-header of a
-/// CONNECT request arrives.
+/// An indexed static field line, which is how every pseudo-header of a CONNECT request arrives.
 #[test]
 fn indexed_static_field_lines_decode() {
-    // 0xcf = 1 (indexed) 1 (static) 001111 = index 15, `:method: CONNECT`.
-    // 0xd7 = index 23, `:scheme: https`.
+    // 0xcf = 1 (indexed) 1 (static) 001111 = index 15, `:method: CONNECT`. 0xd7 = index 23,
+    // `:scheme: https`.
     assert_eq!(
         decoded(&section(&[0xcf, 0xd7])),
         vec![
@@ -60,14 +59,13 @@ fn indexed_static_field_lines_decode() {
     );
 }
 
-/// A literal with a static name reference, Huffman-encoded, which is what
-/// a client that compresses its field values emits for `:authority` and
-/// `:path`.
+/// A literal with a static name reference, Huffman-encoded, which is what a client that compresses
+/// its field values emits for `:authority` and `:path`.
 #[test]
 fn a_huffman_literal_with_a_name_reference_decodes() {
-    // 0x50 = 0101 0000: literal, N=0, T=1 (static), name index 0
-    // (`:authority`). Then 0x8c = H=1, length 12, followed by the twelve
-    // Huffman bytes RFC 7541 Appendix C.4 gives for "www.example.com".
+    // 0x50 = 0101 0000: literal, N=0, T=1 (static), name index 0 (`:authority`). Then 0x8c = H=1,
+    // length 12, followed by the twelve Huffman bytes RFC 7541 Appendix C.4 gives for
+    // "www.example.com".
     let mut body = vec![0x50, 0x8c];
     body.extend_from_slice(&[
         0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
@@ -78,9 +76,8 @@ fn a_huffman_literal_with_a_name_reference_decodes() {
     );
 }
 
-/// The whole reason the dynamic table can be left out: a reference to it is
-/// impossible after advertising a zero capacity, so it is a violation
-/// rather than a gap.
+/// The whole reason the dynamic table can be left out: a reference to it is impossible after
+/// advertising a zero capacity, so it is a violation rather than a gap.
 #[test]
 fn dynamic_table_references_are_refused() {
     for body in [
@@ -96,8 +93,8 @@ fn dynamic_table_references_are_refused() {
     }
 }
 
-/// RFC 9204 §4.5.1.1: with a zero table capacity nothing can have been
-/// inserted, so a non-zero count is one no conformant encoder could send.
+/// RFC 9204 §4.5.1.1: with a zero table capacity nothing can have been inserted, so a non-zero
+/// count is one no conformant encoder could send.
 #[test]
 fn a_non_zero_required_insert_count_is_refused() {
     let error =
@@ -106,14 +103,13 @@ fn a_non_zero_required_insert_count_is_refused() {
     assert!(error.is_connection_error(), "{error}");
 }
 
-/// RFC 9204 §4.5.1.2 makes a field block with a Sign bit of 1 invalid
-/// "if the value of Required Insert Count is less than or equal to the
-/// value of Delta Base". This decoder's Required Insert Count is always
-/// zero, so the Sign bit alone settles it.
+/// RFC 9204 §4.5.1.2 makes a field block with a Sign bit of 1 invalid "if the value of Required
+/// Insert Count is less than or equal to the value of Delta Base". This decoder's Required Insert
+/// Count is always zero, so the Sign bit alone settles it.
 #[test]
 fn a_set_sign_bit_is_refused() {
-    // 0x00 = Required Insert Count 0, 0x81 = S = 1 with Delta Base 1, then
-    // an ordinary indexed static field line that would otherwise decode.
+    // 0x00 = Required Insert Count 0, 0x81 = S = 1 with Delta Base 1, then an ordinary indexed
+    // static field line that would otherwise decode.
     let error =
         decode(&[0x00, 0x81, 0xd7], super::super::MAX_FIELD_SECTION_SIZE).expect_err("refused");
     assert_eq!(error.code(), Code::QPACK_DECOMPRESSION_FAILED);
@@ -144,8 +140,8 @@ fn a_static_index_past_the_table_is_refused() {
     );
 }
 
-/// The RFC states no class for a truncated representation, so this server
-/// picks the narrower one: the request dies, the connection does not.
+/// The RFC states no class for a truncated representation, so this server picks the narrower one:
+/// the request dies, the connection does not.
 #[test]
 fn a_truncated_representation_is_refused() {
     for body in [
@@ -160,9 +156,8 @@ fn a_truncated_representation_is_refused() {
     }
 }
 
-/// RFC 9204 §7.4 makes an undecodable value a *stream* error on a request
-/// stream, which is the only class the RFC states for this decoder's
-/// remaining failures.
+/// RFC 9204 §7.4 makes an undecodable value a *stream* error on a request stream, which is the only
+/// class the RFC states for this decoder's remaining failures.
 #[test]
 fn a_prefixed_integer_that_overflows_is_refused() {
     let mut body = vec![0xff];
@@ -174,8 +169,8 @@ fn a_prefixed_integer_that_overflows_is_refused() {
     assert!(!error.is_connection_error(), "{error}");
 }
 
-/// Prefixed integers round-trip at every boundary the prefix widths this
-/// codec uses can hit (RFC 7541 §5.1).
+/// Prefixed integers round-trip at every boundary the prefix widths this codec uses can hit (RFC
+/// 7541 §5.1).
 #[test]
 fn prefixed_integers_round_trip() {
     for prefix_bits in [3u32, 4, 6, 7, 8] {
@@ -190,9 +185,8 @@ fn prefixed_integers_round_trip() {
     }
 }
 
-/// The three examples of RFC 7541 Appendix C.1, encoded and decoded. This
-/// codec uses no five-bit prefix, but the algorithm is the same at every
-/// width.
+/// The three examples of RFC 7541 Appendix C.1, encoded and decoded. This codec uses no five-bit
+/// prefix, but the algorithm is the same at every width.
 #[test]
 fn prefixed_integers_match_the_rfc_examples() {
     for (prefix_bits, value, wire) in [
@@ -217,28 +211,26 @@ fn a_200_response_encodes_to_a_single_indexed_field() {
     assert_eq!(&buf[..], &[0x00, 0x00, 0xd9]);
 }
 
-/// A status the table does not carry keeps the `:status` name reference and
-/// spells out the value.
+/// A status the table does not carry keeps the `:status` name reference and spells out the value.
 #[test]
 fn an_unlisted_status_uses_the_static_name() {
     let mut buf = BytesMut::new();
     encode(&mut buf, [(&b":status"[..], &b"407"[..])]);
-    // 0x5f 0x09 = literal with static name reference, index 15 + 9 = 24
-    // (`:status`), then a three-byte literal value.
+    // 0x5f 0x09 = literal with static name reference, index 15 + 9 = 24 (`:status`), then a
+    // three-byte literal value.
     assert_eq!(&buf[..], &[0x00, 0x00, 0x5f, 0x09, 0x03, b'4', b'0', b'7']);
 }
 
-/// A field whose name is not in the table at all, such as the RFC 9209
-/// `proxy-status` this server answers refusals with.
+/// A field whose name is not in the table at all, such as the RFC 9209 `proxy-status` this server
+/// answers refusals with.
 #[test]
 fn an_unlisted_name_encodes_as_a_literal() {
     let mut buf = BytesMut::new();
     encode(&mut buf, [(&b"proxy-status"[..], &b"volto"[..])]);
 
-    // 0x27 = 001 (literal name) 0 (N) 0 (H) 111: a three-bit length
-    // prefix at its maximum, so the remaining 5 of the 12 name bytes
-    // follow as a continuation byte. The value's length fits its own
-    // seven-bit prefix.
+    // 0x27 = 001 (literal name) 0 (N) 0 (H) 111: a three-bit length prefix at its maximum, so the
+    // remaining 5 of the 12 name bytes follow as a continuation byte. The value's length fits its
+    // own seven-bit prefix.
     let mut expected = vec![0x00, 0x00, 0x27, 0x05];
     expected.extend_from_slice(b"proxy-status");
     expected.push(5);
@@ -271,8 +263,8 @@ fn encoded_sections_decode_to_what_went_in() {
     assert_eq!(decoded(&buf), expected);
 }
 
-/// The advertised limit has to bite on the decode side too: a peer that
-/// ignores SETTINGS must not be able to make this server accumulate.
+/// The advertised limit has to bite on the decode side too: a peer that ignores SETTINGS must not
+/// be able to make this server accumulate.
 #[test]
 fn a_field_section_past_the_limit_is_refused() {
     let mut buf = BytesMut::new();
@@ -288,8 +280,8 @@ fn a_field_section_past_the_limit_is_refused() {
     );
 }
 
-/// The size formula of RFC 9114 §4.2.2 counts 32 bytes of overhead per
-/// field, so a section of many tiny fields is bounded too.
+/// The size formula of RFC 9114 §4.2.2 counts 32 bytes of overhead per field, so a section of many
+/// tiny fields is bounded too.
 #[test]
 fn the_per_field_overhead_counts_towards_the_limit() {
     let field = Field {

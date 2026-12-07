@@ -1,18 +1,16 @@
 //! Behaviour tests: rustls clients against this provider.
 //!
-//! Most of these run the TLS handshake in memory: a `rustls::quic` client and
-//! a [`Session`] hand CRYPTO bytes to each other directly, without packets.
-//! That gives the tests the plaintext of every handshake message: whether the
-//! server answered the outer ClientHello, which certificate it sent, whether
-//! its EncryptedExtensions carry `retry_configs`, whether it issued a session
-//! ticket. On the wire the Handshake-level messages are protected with keys
-//! derived from the transcript, so a client whose ClientHello was altered in
-//! flight could not read them; the tests say so where it matters.
+//! Most of these run the TLS handshake in memory: a `rustls::quic` client and a [`Session`] hand
+//! CRYPTO bytes to each other directly, without packets. That gives the tests the plaintext of
+//! every handshake message: whether the server answered the outer ClientHello, which certificate it
+//! sent, whether its EncryptedExtensions carry `retry_configs`, whether it issued a session ticket.
+//! On the wire the Handshake-level messages are protected with keys derived from the transcript, so
+//! a client whose ClientHello was altered in flight could not read them; the tests say so where it
+//! matters.
 //!
-//! The ECH rows pin that AWS-LC never refuses a handshake for an ECH reason
-//! (D115). The last test is on real sockets: a quinn client on rustls sends
-//! its first flight to a bare UDP socket, which decrypts the Initial packets
-//! and checks how the ClientHello falls across them.
+//! The ECH rows pin that AWS-LC never refuses a handshake for an ECH reason (D115). The last test
+//! is on real sockets: a quinn client on rustls sends its first flight to a bare UDP socket, which
+//! decrypts the Initial packets and checks how the ClientHello falls across them.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,8 +40,8 @@ use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
 use crate::varint::peek_varint;
 
-/// The bytes a hex string spells, whitespace ignored, for the RFC test
-/// vectors the tests here and in `keys` and `client` copy.
+/// The bytes a hex string spells, whitespace ignored, for the RFC test vectors the tests here and
+/// in `keys` and `client` copy.
 pub(super) fn hex(s: &str) -> Vec<u8> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     (0..s.len())
@@ -58,8 +56,8 @@ struct Identity {
     key: Vec<u8>,
 }
 
-/// A self-signed ECDSA P-256 certificate for `localhost`, the shape every
-/// test server in the suite uses.
+/// A self-signed ECDSA P-256 certificate for `localhost`, the shape every test server in the suite
+/// uses.
 fn identity() -> Identity {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("generate a certificate");
@@ -99,8 +97,8 @@ fn rotating(current: &Arc<EchKey>, previous: &Arc<EchKey>) -> Arc<EchKeySet> {
     )
 }
 
-/// A server on `id`, with ECH under `ech` and the second gate's list `names`,
-/// built as `server_config` builds one: with a key, the second ECH line on.
+/// A server on `id`, with ECH under `ech` and the second gate's list `names`, built as
+/// `server_config` builds one: with a key, the second ECH line on.
 fn server(id: &Identity, ech: Option<&Arc<EchKey>>, names: &[&str]) -> Arc<ServerConfig> {
     built(id, ech.map(alone), names, ech.is_some(), false)
 }
@@ -110,12 +108,12 @@ fn requiring(id: &Identity, ech: &Arc<EchKey>) -> Arc<ServerConfig> {
     built(id, Some(alone(ech)), &[], true, true)
 }
 
-/// A server whose second ECH line is off, which is libssl's own ECH behaviour
-/// with nothing of this provider's in front of it.
+/// A server whose second ECH line is off, which is libssl's own ECH behaviour with nothing of this
+/// provider's in front of it.
 ///
-/// What AWS-LC does with an ECH extension it cannot use: it never refuses, and
-/// answers on the outer ClientHello with `retry_configs`, which the socket
-/// gate and the second line exist to keep from anybody without the key.
+/// What AWS-LC does with an ECH extension it cannot use: it never refuses, and answers on the outer
+/// ClientHello with `retry_configs`, which the socket gate and the second line exist to keep from
+/// anybody without the key.
 fn libssl_alone(id: &Identity, ech: &Arc<EchKey>, names: &[&str]) -> Arc<ServerConfig> {
     built(id, Some(alone(ech)), names, false, false)
 }
@@ -139,8 +137,7 @@ fn built(
     )
 }
 
-/// Accepts any certificate after checking its signature, and records what it
-/// was shown.
+/// Accepts any certificate after checking its signature, and records what it was shown.
 #[derive(Debug, Default)]
 struct Recorder {
     seen: Mutex<Vec<(String, Vec<u8>)>>,
@@ -246,9 +243,9 @@ fn grease() -> EchMode {
 /// Placeholder transport parameters: max_idle_timeout = 0.
 const PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
 
-/// The SHA-256 of "HelloRetryRequest", which a HelloRetryRequest carries as its
-/// random. RFC 8446 §4.1.3: "CF 21 AD 74 E5 9A 61 11 BE 1D 8C 02 1E 65 B8 91
-/// C2 A2 11 16 7A BB 8C 5E 07 9E 09 E2 C8 A8 33 9C".
+/// The SHA-256 of "HelloRetryRequest", which a HelloRetryRequest carries as its random. RFC 8446
+/// §4.1.3: "CF 21 AD 74 E5 9A 61 11 BE 1D 8C 02 1E 65 B8 91 C2 A2 11 16 7A BB 8C 5E 07 9E 09 E2 C8
+/// A8 33 9C".
 const HRR_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
@@ -275,8 +272,8 @@ struct Outcome {
     server_messages: Vec<(usize, u8, usize)>,
     /// The bodies of the NewSessionTicket messages the server wrote.
     tickets: Vec<Vec<u8>>,
-    /// The body of the ECH extension in the server's EncryptedExtensions,
-    /// which is the ECHConfigList it sent as `retry_configs`.
+    /// The body of the ECH extension in the server's EncryptedExtensions, which is the
+    /// ECHConfigList it sent as `retry_configs`.
     retry_configs: Option<Vec<u8>>,
     /// Whether the server sent a Certificate message.
     certificate_sent: bool,
@@ -322,8 +319,7 @@ fn extension_types(block: &[u8]) -> Vec<u16> {
     out
 }
 
-/// The body of the extension of type `wanted` in an extension block
-/// `<0..2^16-1>` at `block`.
+/// The body of the extension of type `wanted` in an extension block `<0..2^16-1>` at `block`.
 fn extension_body(block: &[u8], wanted: u16) -> Option<&[u8]> {
     let mut at = 2;
     while at + 4 <= block.len() {
@@ -338,9 +334,8 @@ fn extension_body(block: &[u8], wanted: u16) -> Option<&[u8]> {
     None
 }
 
-/// The extensions of a NewSessionTicket body: ticket_lifetime (4),
-/// ticket_age_add (4), ticket_nonce<0..255>, ticket<1..2^16-1>, extensions
-/// (RFC 8446 §4.6.1).
+/// The extensions of a NewSessionTicket body: ticket_lifetime (4), ticket_age_add (4),
+/// ticket_nonce<0..255>, ticket<1..2^16-1>, extensions (RFC 8446 §4.6.1).
 fn ticket_extensions(body: &[u8]) -> Vec<u16> {
     let nonce_len = usize::from(body[8]);
     let at = 9 + nonce_len;
@@ -348,8 +343,8 @@ fn ticket_extensions(body: &[u8]) -> Vec<u16> {
     extension_types(&body[at + 2 + ticket_len..])
 }
 
-/// One in-memory handshake: what it showed, the server session after it, and
-/// the client's next 1-RTT secrets, for the tests that go on from there.
+/// One in-memory handshake: what it showed, the server session after it, and the client's next
+/// 1-RTT secrets, for the tests that go on from there.
 struct Ran {
     outcome: Outcome,
     session: Session,
@@ -359,8 +354,7 @@ struct Ran {
 /// Handshake bytes on their way to one side: (level index, bytes).
 type Queue = std::collections::VecDeque<(usize, Vec<u8>)>;
 
-/// The packet number space rustls reads a level's bytes in: 0 Initial, 2
-/// Handshake, 3 1-RTT.
+/// The packet number space rustls reads a level's bytes in: 0 Initial, 2 Handshake, 3 1-RTT.
 fn space_of(level: usize) -> rustls::quic::Space {
     match level {
         0 => rustls::quic::Space::Initial,
@@ -369,8 +363,8 @@ fn space_of(level: usize) -> rustls::quic::Space {
     }
 }
 
-/// The rustls client of an in-memory handshake, the level it writes at, and
-/// its next 1-RTT secrets once it has them.
+/// The rustls client of an in-memory handshake, the level it writes at, and its next 1-RTT secrets
+/// once it has them.
 struct Client {
     tls: rustls::quic::ClientConnection,
     level: usize,
@@ -393,9 +387,8 @@ impl Client {
         }
     }
 
-    /// Queues everything the client has to send. It runs right after each
-    /// read, as quinn does, so the bytes a write returns ahead of a key change
-    /// belong to the old level.
+    /// Queues everything the client has to send. It runs right after each read, as quinn does, so
+    /// the bytes a write returns ahead of a key change belong to the old level.
     fn drain(&mut self, queue: &mut Queue) {
         loop {
             let mut buf = Vec::new();
@@ -452,8 +445,7 @@ impl Outcome {
     }
 }
 
-/// Runs one handshake in memory. `tamper` may rewrite each ClientHello before
-/// the server reads it.
+/// Runs one handshake in memory. `tamper` may rewrite each ClientHello before the server reads it.
 fn handshake(
     server: Arc<ServerConfig>,
     client: Arc<rustls::ClientConfig>,
@@ -505,11 +497,10 @@ fn handshake(
     out.group = unsafe { sys::SSL_get_group_id(session.ssl.as_ptr()) };
     // SAFETY: the session's SSL is valid; the getter only reads.
     let cipher = unsafe { sys::SSL_get_current_cipher(session.ssl.as_ptr()) };
-    // A handshake that failed before the server chose a suite has no current
-    // cipher, and `SSL_CIPHER_get_protocol_id` reads through its argument.
+    // A handshake that failed before the server chose a suite has no current cipher, and
+    // `SSL_CIPHER_get_protocol_id` reads through its argument.
     if !cipher.is_null() {
-        // SAFETY: a current cipher that is not null is a static AWS-LC table
-        // entry.
+        // SAFETY: a current cipher that is not null is a static AWS-LC table entry.
         out.suite = unsafe { sys::SSL_CIPHER_get_protocol_id(cipher) };
     }
     Ran {
@@ -519,8 +510,7 @@ fn handshake(
     }
 }
 
-/// One handshake against `server` from a fresh client with `ech`, `groups` and
-/// ALPN `h3`.
+/// One handshake against `server` from a fresh client with `ech`, `groups` and ALPN `h3`.
 fn run(
     server: Arc<ServerConfig>,
     ech: Option<EchMode>,
@@ -564,8 +554,8 @@ fn plain(client: rustls::ClientConfig, recorder: &Recorder) -> Outcome {
     .outcome
 }
 
-/// (a) The right ECHConfig: accepted, the inner name, our certificate, no
-/// retry_configs, and X25519MLKEM768.
+/// (a) The right ECHConfig: accepted, the inner name, our certificate, no retry_configs, and
+/// X25519MLKEM768.
 #[test]
 fn ech_with_the_right_config_is_accepted() {
     let id = identity();
@@ -590,8 +580,8 @@ fn ech_with_the_right_config_is_accepted() {
     );
 }
 
-/// (b) No ECH extension: an ordinary handshake on the only ClientHello, and no
-/// ECH extension in the answer, although the server holds a key.
+/// (b) No ECH extension: an ordinary handshake on the only ClientHello, and no ECH extension in the
+/// answer, although the server holds a key.
 #[test]
 fn a_client_without_ech_gets_an_ordinary_handshake() {
     let id = identity();
@@ -606,8 +596,8 @@ fn a_client_without_ech_gets_an_ordinary_handshake() {
     assert!(hello::ech_outer(body).is_none());
 }
 
-/// (c) GREASE ECH: not accepted, answered on the outer ClientHello with
-/// retry_configs, which rustls ignores in GREASE mode, so it completes.
+/// (c) GREASE ECH: not accepted, answered on the outer ClientHello with retry_configs, which rustls
+/// ignores in GREASE mode, so it completes.
 #[test]
 fn grease_ech_is_answered_on_the_outer_hello_with_retry_configs() {
     let id = identity();
@@ -620,9 +610,8 @@ fn grease_ech_is_answered_on_the_outer_hello_with_retry_configs() {
     assert!(outcome.retry_configs.is_some());
 }
 
-/// (d) ECH under a config_id the server does not hold: answered on the outer
-/// ClientHello, with our certificate and our retry_configs, and the client
-/// gives up.
+/// (d) ECH under a config_id the server does not hold: answered on the outer ClientHello, with our
+/// certificate and our retry_configs, and the client gives up.
 #[test]
 fn ech_under_another_key_is_answered_on_the_outer_hello() {
     let id = identity();
@@ -633,8 +622,7 @@ fn ech_under_another_key_is_answered_on_the_outer_hello() {
         Some(enable(&other.config_list())),
         pq_first(),
     );
-    // The client aborts after reading the server's flight, so the server never
-    // sees a Finished.
+    // The client aborts after reading the server's flight, so the server never sees a Finished.
     assert!(
         !outcome.ech_accepted && outcome.certificate_sent,
         "{outcome:?}"
@@ -676,8 +664,8 @@ fn a_damaged_ech_payload_is_answered_on_the_outer_hello() {
     );
 }
 
-/// The outer ClientHello body and its ECH extension, from the first ClientHello
-/// an in-memory handshake carried.
+/// The outer ClientHello body and its ECH extension, from the first ClientHello an in-memory
+/// handshake carried.
 fn outer_hello(outcome: &Outcome) -> (Vec<u8>, hello::EchOuter) {
     let body = hello::client_hello_body(&outcome.client_hellos[0])
         .expect("a whole ClientHello")
@@ -688,13 +676,11 @@ fn outer_hello(outcome: &Outcome) -> (Vec<u8>, hello::EchOuter) {
 
 /// `EchKey::opens` says yes to exactly the ClientHellos libssl accepts ECH on.
 ///
-/// A ClientHello that libssl took the inner ClientHello from is one the
-/// function opens, and the same ClientHello with any one byte changed is one it
-/// does not: a byte of the payload fails the AEAD tag, a byte of `enc` changes
-/// the HPKE shared secret, the config_id or the suite fails the checks ahead of
-/// HPKE, a length field changes what the extension is, and every other byte is
-/// part of the associated data. GREASE and an ECHConfig the server does not
-/// hold are not opened either.
+/// A ClientHello that libssl took the inner ClientHello from is one the function opens, and the
+/// same ClientHello with any one byte changed is one it does not: a byte of the payload fails the
+/// AEAD tag, a byte of `enc` changes the HPKE shared secret, the config_id or the suite fails the
+/// checks ahead of HPKE, a length field changes what the extension is, and every other byte is part
+/// of the associated data. GREASE and an ECHConfig the server does not hold are not opened either.
 #[test]
 fn ech_opens_exactly_when_libssl_accepts_it() {
     let id = identity();
@@ -719,8 +705,8 @@ fn ech_opens_exactly_when_libssl_accepts_it() {
     for at in 0..body.len() {
         let mut changed = body.clone();
         changed[at] ^= 0x01;
-        // A change to a length field can move the extension or make it
-        // unreadable; either way the ClientHello does not open.
+        // A change to a length field can move the extension or make it unreadable; either way the
+        // ClientHello does not open.
         let opens = hello::ech_outer(&changed).is_some_and(|ech| key.opens(&changed, &ech));
         assert!(
             !opens,
@@ -747,9 +733,8 @@ fn ech_opens_exactly_when_libssl_accepts_it() {
     assert!(other.opens(&body, &ech), "but it opens under its own key");
 }
 
-/// The client lists X25519 first and sends only its share; the server does
-/// not accept X25519, picks X25519MLKEM768, the first group both support, and
-/// asks for its share with a HelloRetryRequest.
+/// The client lists X25519 first and sends only its share; the server does not accept X25519, picks
+/// X25519MLKEM768, the first group both support, and asks for its share with a HelloRetryRequest.
 fn x25519_first() -> Vec<&'static dyn SupportedKxGroup> {
     vec![
         kx_group::X25519,
@@ -758,8 +743,7 @@ fn x25519_first() -> Vec<&'static dyn SupportedKxGroup> {
     ]
 }
 
-/// (f) A HelloRetryRequest with the right ECHConfig: ECH is kept across both
-/// ClientHellos.
+/// (f) A HelloRetryRequest with the right ECHConfig: ECH is kept across both ClientHellos.
 #[test]
 fn a_hello_retry_request_keeps_ech() {
     let id = identity();
@@ -777,15 +761,14 @@ fn a_hello_retry_request_keeps_ech() {
     );
 }
 
-/// The second ECH line: with a key configured, a ClientHello whose ECH
-/// extension libssl did not accept is refused with `handshake_failure(40)`
-/// before the server writes anything, so neither EncryptedExtensions nor its
-/// `retry_configs` leave the server. GREASE, another key, another key under
-/// our config_id, a damaged payload, and the same across a HelloRetryRequest
-/// are each refused; the right list and no ECH extension at all are not.
+/// The second ECH line: with a key configured, a ClientHello whose ECH extension libssl did not
+/// accept is refused with `handshake_failure(40)` before the server writes anything, so neither
+/// EncryptedExtensions nor its `retry_configs` leave the server. GREASE, another key, another key
+/// under our config_id, a damaged payload, and the same across a HelloRetryRequest are each
+/// refused; the right list and no ECH extension at all are not.
 ///
-/// The socket gate drops every one of these before libssl sees it, so this is
-/// the line that holds if the gate is wrong.
+/// The socket gate drops every one of these before libssl sees it, so this is the line that holds
+/// if the gate is wrong.
 #[test]
 fn the_second_ech_line_refuses_ech_it_did_not_accept_before_anything_is_sent() {
     let id = identity();
@@ -835,14 +818,12 @@ fn the_second_ech_line_refuses_ech_it_did_not_accept_before_anything_is_sent() {
     }
 }
 
-/// With a previous key beside the current one, libssl accepts ECH under
-/// either, and the retry configs it sends to a ClientHello that neither key
-/// opens are the current key's ECHConfigList and nothing else, because the
-/// previous key is added with `is_retry_config = 0`.
+/// With a previous key beside the current one, libssl accepts ECH under either, and the retry
+/// configs it sends to a ClientHello that neither key opens are the current key's ECHConfigList and
+/// nothing else, because the previous key is added with `is_retry_config = 0`.
 ///
-/// The last row runs libssl with the second ECH line off, which is the only
-/// way to see the retry configs: with it on, that ClientHello is refused
-/// before anything is sent.
+/// The last row runs libssl with the second ECH line off, which is the only way to see the retry
+/// configs: with it on, that ClientHello is refused before anything is sent.
 #[test]
 fn a_previous_key_is_accepted_and_is_never_sent_as_a_retry_config() {
     let id = identity();
@@ -878,8 +859,8 @@ fn a_previous_key_is_accepted_and_is_never_sent_as_a_retry_config() {
     );
 }
 
-/// Under `require_ech` the second line also refuses a ClientHello with no ECH
-/// extension, and GREASE, before anything is sent; the right list completes.
+/// Under `require_ech` the second line also refuses a ClientHello with no ECH extension, and
+/// GREASE, before anything is sent; the right list completes.
 #[test]
 fn under_require_ech_the_second_line_refuses_a_client_hello_without_ech() {
     let id = identity();
@@ -899,9 +880,8 @@ fn under_require_ech_the_second_line_refuses_a_client_hello_without_ech() {
     );
 }
 
-/// Asserts that the server refused with `handshake_failure(40)` and wrote no
-/// handshake message at all: no ServerHello, so no EncryptedExtensions and no
-/// `retry_configs`.
+/// Asserts that the server refused with `handshake_failure(40)` and wrote no handshake message at
+/// all: no ServerHello, so no EncryptedExtensions and no `retry_configs`.
 #[track_caller]
 fn refused_before_anything(outcome: &Outcome, what: &str) {
     assert!(!outcome.ech_accepted, "{what}: {outcome:?}");
@@ -923,10 +903,10 @@ fn refused_before_anything(outcome: &Outcome, what: &str) {
     );
 }
 
-/// The client shape `it_gate_shapes::wire::a_hello_retry_request_under_ech_completes_through_the_hold`
-/// uses draws a HelloRetryRequest from the production group list: it offers
-/// ML-KEM-768 alone first, which this server does not accept, and
-/// X25519MLKEM768 second, for which it sent no share.
+/// The client shape
+/// `it_gate_shapes::wire::a_hello_retry_request_under_ech_completes_through_the_hold` uses draws a
+/// HelloRetryRequest from the production group list: it offers ML-KEM-768 alone first, which this
+/// server does not accept, and X25519MLKEM768 second, for which it sent no share.
 #[test]
 fn a_client_offering_mlkem768_first_draws_a_hello_retry_request() {
     let id = identity();
@@ -959,8 +939,8 @@ fn a_hello_retry_request_keeps_a_rejection() {
     assert_eq!(retry_configs_in(&outcome.client_error), Some(true));
 }
 
-/// The second gate with ECH: the inner name when accepted, the outer name
-/// otherwise. The list names `localhost` only.
+/// The second gate with ECH: the inner name when accepted, the outer name otherwise. The list names
+/// `localhost` only.
 #[test]
 fn the_second_gate_judges_the_inner_name_when_ech_is_accepted() {
     let id = identity();
@@ -968,18 +948,17 @@ fn the_second_gate_judges_the_inner_name_when_ech_is_accepted() {
     let other = ech_key(2);
     let gated = libssl_alone(&id, &key, &["localhost"]);
 
-    // Accepted: inner `localhost` is judged, although the outer name is the
-    // public name, which is not on the list.
+    // Accepted: inner `localhost` is judged, although the outer name is the public name, which is
+    // not on the list.
     let outcome = run(gated.clone(), Some(enable(&key.config_list())), pq_first());
     assert!(outcome.ech_accepted && outcome.server_done, "{outcome:?}");
 
-    // GREASE keeps the real name in the outer ClientHello, which is on the
-    // list.
+    // GREASE keeps the real name in the outer ClientHello, which is on the list.
     let outcome = run(gated.clone(), Some(grease()), pq_first());
     assert!(outcome.server_done, "{outcome:?}");
 
-    // Another key: the outer ClientHello carries the public name, which is off
-    // the list, so the handshake is refused before any certificate.
+    // Another key: the outer ClientHello carries the public name, which is off the list, so the
+    // handshake is refused before any certificate.
     let outcome = run(gated, Some(enable(&other.config_list())), pq_first());
     assert!(!outcome.certificate_sent, "{outcome:?}");
     assert!(
@@ -991,8 +970,8 @@ fn the_second_gate_judges_the_inner_name_when_ech_is_accepted() {
     );
 }
 
-/// The second gate without ECH: a name off the list gets
-/// `unrecognized_name(112)` and no handshake message at all.
+/// The second gate without ECH: a name off the list gets `unrecognized_name(112)` and no handshake
+/// message at all.
 #[test]
 fn the_second_gate_refuses_a_name_off_the_list_without_a_certificate() {
     let id = identity();
@@ -1029,9 +1008,9 @@ fn sni_byte(to: u8) -> impl Fn(&mut [u8]) {
     }
 }
 
-/// A `host_name` that is not a DNS name is no name, as rustls's server took it:
-/// the gate refuses it, and with the gate off it never reaches quinn's
-/// handshake data, which the `connection established` line prints unescaped.
+/// A `host_name` that is not a DNS name is no name, as rustls's server took it: the gate refuses
+/// it, and with the gate off it never reaches quinn's handshake data, which the
+/// `connection established` line prints unescaped.
 #[test]
 fn a_server_name_that_is_not_a_dns_name_counts_as_none() {
     let id = identity();
@@ -1064,9 +1043,8 @@ fn a_server_name_that_is_not_a_dns_name_counts_as_none() {
     );
 }
 
-/// ALPN: a client offering none of the server's protocols, or no ALPN at all,
-/// is refused with `no_application_protocol(120)`, as the rustls server
-/// refused it.
+/// ALPN: a client offering none of the server's protocols, or no ALPN at all, is refused with
+/// `no_application_protocol(120)`, as the rustls server refused it.
 #[test]
 fn a_client_without_a_common_alpn_protocol_is_refused() {
     for offered in [vec![b"h2".to_vec()], Vec::new()] {
@@ -1084,8 +1062,7 @@ fn a_client_without_a_common_alpn_protocol_is_refused() {
         );
     }
 
-    // The server's first protocol that the client offered, in the server's
-    // order.
+    // The server's first protocol that the client offered, in the server's order.
     let recorder = Arc::new(Recorder::default());
     let mut client = client_config(None, pq_first(), recorder.clone());
     client.alpn_protocols = vec![b"h2".to_vec(), b"h3".to_vec()];
@@ -1097,14 +1074,12 @@ fn a_client_without_a_common_alpn_protocol_is_refused() {
     );
 }
 
-/// The three TLS 1.3 suites the rustls server offered are the three this one
-/// offers, and each is the one the server chooses when the client names it
-/// first.
+/// The three TLS 1.3 suites the rustls server offered are the three this one offers, and each is
+/// the one the server chooses when the client names it first.
 ///
-/// The client cannot offer a suite alone: since rustls 0.23.48 a QUIC client
-/// is refused unless its provider has TLS13_AES_128_GCM_SHA256, the suite of
-/// the Initial keys. So that suite follows the one under test, and the test
-/// reads which one the server chose.
+/// The client cannot offer a suite alone: since rustls 0.23.48 a QUIC client is refused unless its
+/// provider has TLS13_AES_128_GCM_SHA256, the suite of the Initial keys. So that suite follows the
+/// one under test, and the test reads which one the server chose.
 #[test]
 fn each_of_the_three_cipher_suites_completes() {
     let initial = provider::cipher_suite::TLS13_AES_128_GCM_SHA256;
@@ -1142,9 +1117,9 @@ fn each_of_the_three_cipher_suites_completes() {
     }
 }
 
-/// Each accepted group that rustls implements completes, from a client that
-/// offers only it. rustls has no SecP384r1MLKEM1024; the masque-go interop
-/// suite runs that one from Go's TLS (`TestSecP384r1MLKEM1024`).
+/// Each accepted group that rustls implements completes, from a client that offers only it. rustls
+/// has no SecP384r1MLKEM1024; the masque-go interop suite runs that one from Go's TLS
+/// (`TestSecP384r1MLKEM1024`).
 #[test]
 fn each_accepted_group_completes() {
     for group in [
@@ -1164,10 +1139,9 @@ fn each_accepted_group_completes() {
     }
 }
 
-/// A client without a post-quantum group is refused with
-/// `handshake_failure(40)` before the server writes anything: the classical
-/// groups one at a time, the three together as a client without ML-KEM lists
-/// them, and ML-KEM-768 alone, which is post-quantum and not in the list.
+/// A client without a post-quantum group is refused with `handshake_failure(40)` before the server
+/// writes anything: the classical groups one at a time, the three together as a client without
+/// ML-KEM lists them, and ML-KEM-768 alone, which is post-quantum and not in the list.
 #[test]
 fn a_client_without_an_accepted_group_is_refused() {
     for groups in [
@@ -1211,15 +1185,15 @@ fn no_session_ticket_is_issued() {
     assert!(outcome.tickets.is_empty(), "{:?}", outcome.server_messages);
 }
 
-/// With tickets forced on, which this server never does, a ticket still
-/// carries no `early_data` extension: the early-data switch is off on its own
-/// and not only because there is no ticket to resume with.
+/// With tickets forced on, which this server never does, a ticket still carries no `early_data`
+/// extension: the early-data switch is off on its own and not only because there is no ticket to
+/// resume with.
 #[test]
 fn a_ticket_would_not_offer_early_data_either() {
     let id = identity();
     let server = server(&id, None, &[]);
-    // SAFETY: the context has not been shared and no SSL has been made from
-    // it; these two calls undo the two ticket settings `Builder::build` made.
+    // SAFETY: the context has not been shared and no SSL has been made from it; these two calls
+    // undo the two ticket settings `Builder::build` made.
     unsafe {
         sys::SSL_CTX_clear_options(server.ctx.as_ptr(), OP_NO_TICKET);
         ffi::check(
@@ -1243,8 +1217,7 @@ fn a_ticket_would_not_offer_early_data_either() {
         );
     }
 
-    // The client resumes with one of them and, since the ticket allows no
-    // early data, offers none.
+    // The client resumes with one of them and, since the ticket allows no early data, offers none.
     let second = handshake(server, client, &recorder, &untouched).outcome;
     let body = hello::client_hello_body(&second.client_hellos[0]).expect("a ClientHello");
     let offered: Vec<u16> = hello::extensions(body)
@@ -1262,9 +1235,8 @@ fn a_ticket_would_not_offer_early_data_either() {
     );
 }
 
-/// Key update through the trait: in each of three generations, a packet
-/// sealed by the provider is opened by rustls, and one sealed by rustls is
-/// opened by the provider.
+/// Key update through the trait: in each of three generations, a packet sealed by the provider is
+/// opened by rustls, and one sealed by rustls is opened by the provider.
 #[test]
 fn next_1rtt_keys_follow_quic_ku() {
     let id = identity();
@@ -1327,8 +1299,8 @@ fn next_1rtt_keys_follow_quic_ku() {
     }
 }
 
-/// A private key in `der` written as one PEM block and read back through
-/// `tls::load_key`, the path `server.key` takes.
+/// A private key in `der` written as one PEM block and read back through `tls::load_key`, the path
+/// `server.key` takes.
 fn through_load_key(label: &str, der: &[u8]) -> Zeroizing<Vec<u8>> {
     let mut text = String::new();
     pem_block(&mut text, label, der);
@@ -1345,9 +1317,8 @@ fn pkcs1(pkcs8: &[u8]) -> Vec<u8> {
     let pkey = ffi::private_key_from_der(pkcs8).expect("an RSA key");
     let mut out = std::ptr::null_mut();
     let mut len = 0usize;
-    // SAFETY: `pkey` is a parsed RSA key owned here; EVP_PKEY_get0_RSA borrows
-    // its RSA without a new reference, and RSA_private_key_to_bytes allocates
-    // the output that `OpensslBytes` frees.
+    // SAFETY: `pkey` is a parsed RSA key owned here; EVP_PKEY_get0_RSA borrows its RSA without a
+    // new reference, and RSA_private_key_to_bytes allocates the output that `OpensslBytes` frees.
     let rc = unsafe {
         let rsa = sys::EVP_PKEY_get0_RSA(pkey.as_ptr());
         sys::RSA_private_key_to_bytes(&mut out, &mut len, rsa)
@@ -1359,9 +1330,9 @@ fn pkcs1(pkcs8: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// Every key type and every key format `docs/configuration.md` promises for
-/// `server.key` (PKCS#8, PKCS#1 and SEC1) signs a handshake the client
-/// verifies: ECDSA P-256, P-384 and P-521, Ed25519, RSA 2048.
+/// Every key type and every key format `docs/configuration.md` promises for `server.key` (PKCS#8,
+/// PKCS#1 and SEC1) signs a handshake the client verifies: ECDSA P-256, P-384 and P-521, Ed25519,
+/// RSA 2048.
 #[test]
 fn every_promised_key_type_and_format_signs_a_handshake() {
     let p256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("P-256");
@@ -1424,11 +1395,11 @@ fn every_promised_key_type_and_format_signs_a_handshake() {
     }
 }
 
-/// An X.509 version 1 certificate for `localhost` (no extensions, so no
-/// subjectAltName either) and its P-256 key, made once with LibreSSL 3.3.6:
-/// `openssl x509 -req -sha256 -in req.csr -signkey key.pem -days 36500`.
-/// webpki refuses a version 1 certificate (`UnsupportedCertVersion`) and
-/// AWS-LC's `d2i_X509` reads it. The key protects nothing.
+/// An X.509 version 1 certificate for `localhost` (no extensions, so no subjectAltName either) and
+/// its P-256 key, made once with LibreSSL 3.3.6:
+/// `openssl x509 -req -sha256 -in req.csr -signkey key.pem -days 36500`. webpki refuses a version 1
+/// certificate (`UnsupportedCertVersion`) and AWS-LC's `d2i_X509` reads it. The key protects
+/// nothing.
 const V1_CERT: &str = "\
 -----BEGIN CERTIFICATE-----
 MIIBGjCBwAIJALKFNYcyBwe7MAoGCCqGSM49BAMCMBQxEjAQBgNVBAMMCWxvY2Fs
@@ -1447,12 +1418,11 @@ l4C//p2WUXZZI6DSPHdrnjW3fT0qvLxAMccbKOs8PmtgAwjPb0pVq9Fo
 -----END PRIVATE KEY-----
 ";
 
-/// A leaf webpki cannot parse is refused at build, in the wording the rustls
-/// server used: that server parsed the leaf with webpki in `with_single_cert`,
-/// and without the refusal the certificate binds while the `expected_sni`
-/// coverage warning, which parses it the same way, says nothing. The cause
-/// after that wording names the leaf and webpki's reason. rustls is the
-/// oracle here, so the refusal is judged by the parse a rustls client runs.
+/// A leaf webpki cannot parse is refused at build, in the wording the rustls server used: that
+/// server parsed the leaf with webpki in `with_single_cert`, and without the refusal the
+/// certificate binds while the `expected_sni` coverage warning, which parses it the same way, says
+/// nothing. The cause after that wording names the leaf and webpki's reason. rustls is the oracle
+/// here, so the refusal is judged by the parse a rustls client runs.
 #[test]
 fn a_leaf_webpki_cannot_parse_is_refused_at_build() {
     use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -1479,10 +1449,9 @@ fn a_leaf_webpki_cannot_parse_is_refused_at_build() {
     );
 }
 
-/// A key that is not the certificate's is refused at build, in the operator's
-/// wording. A key of the leaf's type is refused by `SSL_CTX_use_PrivateKey`;
-/// a key of another type goes to another certificate slot and is refused by
-/// `SSL_CTX_check_private_key`, so that call is not redundant.
+/// A key that is not the certificate's is refused at build, in the operator's wording. A key of the
+/// leaf's type is refused by `SSL_CTX_use_PrivateKey`; a key of another type goes to another
+/// certificate slot and is refused by `SSL_CTX_check_private_key`, so that call is not redundant.
 #[test]
 fn a_key_that_does_not_match_the_certificate_is_refused_by_that_name() {
     let id = identity();
@@ -1525,9 +1494,9 @@ fn a_key_that_does_not_match_the_certificate_is_refused_by_that_name() {
     }
 }
 
-/// `Builder::new`'s defaults, which `server_config` and `probe_server_config`
-/// build on: with an ECH key the second ECH line is on, so GREASE is refused
-/// before anything is sent, and ALPN `h3` completes a handshake.
+/// `Builder::new`'s defaults, which `server_config` and `probe_server_config` build on: with an ECH
+/// key the second ECH line is on, so GREASE is refused before anything is sent, and ALPN `h3`
+/// completes a handshake.
 #[test]
 fn the_builder_defaults_keep_the_second_ech_line_on() {
     let id = identity();
@@ -1567,9 +1536,8 @@ fn client_hello() -> Vec<u8> {
     hello
 }
 
-/// The server's flight is handed to quinn's empty buffer rather than copied
-/// into it, so the session's queues keep no allocation once quinn has taken
-/// the bytes.
+/// The server's flight is handed to quinn's empty buffer rather than copied into it, so the
+/// session's queues keep no allocation once quinn has taken the bytes.
 #[test]
 fn the_server_flight_is_handed_over_without_a_copy() {
     let id = identity();
@@ -1585,8 +1553,8 @@ fn the_server_flight_is_handed_over_without_a_copy() {
     assert_eq!(capacities, [0; 4]);
 }
 
-/// The handshake data is reported ready by the read that completes the first
-/// ClientHello, and by no read before it.
+/// The handshake data is reported ready by the read that completes the first ClientHello, and by no
+/// read before it.
 #[test]
 fn the_handshake_data_is_ready_after_the_first_client_hello() {
     let id = identity();
@@ -1600,8 +1568,8 @@ fn the_handshake_data_is_ready_after_the_first_client_hello() {
     assert!(session.handshake_data().is_some());
 }
 
-/// The outer ClientHello is copied only when the debug line that reports it
-/// is enabled, which it is not in production.
+/// The outer ClientHello is copied only when the debug line that reports it is enabled, which it is
+/// not in production.
 #[test]
 fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
     let id = identity();
@@ -1625,15 +1593,14 @@ fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
 }
 
 thread_local! {
-    /// Makes `session_index` see what `SSL_get_ex_new_index` returns when its
-    /// allocation fails, on this test's thread only.
+    /// Makes `session_index` see what `SSL_get_ex_new_index` returns when its allocation fails, on
+    /// this test's thread only.
     pub(super) static EX_INDEX_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A failed ex_data index is an error from `Session::new` and from
-/// `Builder::build`, and never reaches `SSL_set_ex_data`, which aborts the
-/// process on a negative index (`CRYPTO_set_ex_data`). The next call, with the
-/// allocation back, succeeds.
+/// A failed ex_data index is an error from `Session::new` and from `Builder::build`, and never
+/// reaches `SSL_set_ex_data`, which aborts the process on a negative index (`CRYPTO_set_ex_data`).
+/// The next call, with the allocation back, succeeds.
 #[test]
 fn a_failed_ex_data_index_is_an_error_and_not_an_abort() {
     let id = identity();
@@ -1706,9 +1673,9 @@ fn crypto_ranges(datagram: &[u8], dcid_keys: &quicapi::crypto::Keys) -> Vec<(u64
     out
 }
 
-/// The first flight of a quinn client on rustls, read off the wire up to the
-/// datagram that completes its ClientHello: the datagram sizes, which
-/// datagram each CRYPTO range came in, and the reassembled ClientHello.
+/// The first flight of a quinn client on rustls, read off the wire up to the datagram that
+/// completes its ClientHello: the datagram sizes, which datagram each CRYPTO range came in, and the
+/// reassembled ClientHello.
 async fn first_flight(
     crypto: rustls::ClientConfig,
 ) -> (Vec<usize>, Vec<(usize, u64, usize)>, Vec<u8>) {
@@ -1727,11 +1694,11 @@ async fn first_flight(
     let mut sizes = Vec::new();
     let mut ranges = Vec::new();
     let mut hello = Vec::new();
-    // Which bytes of `hello` a CRYPTO range filled, so a gap is not read as
-    // part of the ClientHello.
+    // Which bytes of `hello` a CRYPTO range filled, so a gap is not read as part of the
+    // ClientHello.
     let mut filled = Vec::new();
-    // Until the CRYPTO bytes hold a whole ClientHello. The ceiling is far
-    // above any first flight on loopback and only fails the test.
+    // Until the CRYPTO bytes hold a whole ClientHello. The ceiling is far above any first flight on
+    // loopback and only fails the test.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while hello::client_hello_body(&hello).is_none() || filled.contains(&false) {
         let (n, _) = tokio::time::timeout_at(deadline, sink.recv_from(&mut buf))
@@ -1762,10 +1729,9 @@ async fn first_flight(
     (sizes, ranges, hello)
 }
 
-/// With an X25519MLKEM768 key share, the outer ClientHello of an ECH client
-/// does not fit one Initial packet, so whether ECH opens under our key cannot
-/// be judged from the first packet: the ECH AEAD authenticates the whole outer
-/// ClientHello (RFC 9849 §5.2). D115 rests on this.
+/// With an X25519MLKEM768 key share, the outer ClientHello of an ECH client does not fit one
+/// Initial packet, so whether ECH opens under our key cannot be judged from the first packet: the
+/// ECH AEAD authenticates the whole outer ClientHello (RFC 9849 §5.2). D115 rests on this.
 #[tokio::test]
 async fn an_ech_client_hello_with_a_post_quantum_share_spans_two_initials() {
     let key = ech_key(1);

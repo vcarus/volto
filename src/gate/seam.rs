@@ -1,9 +1,8 @@
 //! The gate's entry points for the fuzz targets and the tests (D83).
 //!
-//! Every item here exists for `fuzz/` and `tests/`. Each is public and hidden,
-//! and the gate re-exports it, so its path stays `volto::gate::<name>`. Each
-//! judging seam calls the functions the socket path calls, the server's
-//! Initial key code included.
+//! Every item here exists for `fuzz/` and `tests/`. Each is public and hidden, and the gate
+//! re-exports it, so its path stays `volto::gate::<name>`. Each judging seam calls the functions
+//! the socket path calls, the server's Initial key code included.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,11 +18,11 @@ use crate::tls::{EchKey, EchKeySet};
 
 /// What a first flight's CRYPTO bytes said, and the reader that says it.
 ///
-/// Both live in [`crate::hello`], the one ClientHello parser the gate, the TLS
-/// provider and the tests share. They are re-exported here, hidden and public,
-/// for the fuzz target and `tests/it_gate_shapes/`, which hand CRYPTO bytes
-/// to the reader directly, because the only other way to reach it is to spell
-/// a whole Initial packet that authenticates, which a fuzzer cannot do by luck.
+/// Both live in [`crate::hello`], the one ClientHello parser the gate, the TLS provider and the
+/// tests share. They are re-exported here, hidden and public, for the fuzz target and
+/// `tests/it_gate_shapes/`, which hand CRYPTO bytes to the reader directly, because the only other
+/// way to reach it is to spell a whole Initial packet that authenticates, which a fuzzer cannot do
+/// by luck.
 #[doc(hidden)]
 pub use crate::hello::{FirstFlight, first_flight};
 
@@ -37,21 +36,18 @@ pub use super::replay::REPLAY_ENTRIES;
 
 /// The gate's verdict on one datagram, for the fuzz target and the tests.
 ///
-/// This is the `judge` that `screen_one` calls, Initial key code included.
-/// The socket, the batch walk and the blinding are left out, and none of them
-/// is a parser.
+/// This is the `judge` that `screen_one` calls, Initial key code included. The socket, the batch
+/// walk and the blinding are left out, and none of them is a parser.
 #[doc(hidden)]
 pub fn judgement(datagram: &[u8], expected: &Names) -> Verdict {
     judge(datagram, expected)
 }
 
-/// The gate with the hold, driven one datagram at a time, for the fuzz target
-/// and the tests.
+/// The gate with the hold, driven one datagram at a time, for the fuzz target and the tests.
 ///
-/// It runs `screen_one`, the function the receive path calls for every
-/// datagram, under a policy the caller gives and a clock the caller moves.
-/// The socket, the batch walk, the blinding, the `any` flag and the delivery
-/// into quinn's buffers are what is left out, so a policy that is off is
+/// It runs `screen_one`, the function the receive path calls for every datagram, under a policy the
+/// caller gives and a clock the caller moves. The socket, the batch walk, the blinding, the `any`
+/// flag and the delivery into quinn's buffers are what is left out, so a policy that is off is
 /// judged here as a names-only policy with an empty list.
 #[doc(hidden)]
 pub struct Screening {
@@ -70,9 +66,8 @@ impl Screening {
 
     /// Screens `datagram` from `from`, received `after` the screening began.
     ///
-    /// Returns what became of it and every flight the hold dropped on the
-    /// way, with the address it came from. A policy without an ECH key is the
-    /// stateless gate, as on the socket path.
+    /// Returns what became of it and every flight the hold dropped on the way, with the address it
+    /// came from. A policy without an ECH key is the stateless gate, as on the socket path.
     pub fn receive(
         &mut self,
         after: Duration,
@@ -96,8 +91,8 @@ impl Screening {
         (screened, drops)
     }
 
-    /// Takes the datagrams of admitted flights, in the order quinn would get
-    /// them, with the address each came from.
+    /// Takes the datagrams of admitted flights, in the order quinn would get them, with the address
+    /// each came from.
     pub fn released(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
         std::iter::from_fn(|| self.memory.hold.pop_released())
             .map(|held| (held.meta.addr, held.bytes))
@@ -114,9 +109,8 @@ impl Screening {
         self.memory.hold.bytes()
     }
 
-    /// Every byte the hold occupies, summed from what it holds. Equal to
-    /// [`Screening::held_bytes`] after every datagram, or the count has
-    /// drifted.
+    /// Every byte the hold occupies, summed from what it holds. Equal to [`Screening::held_bytes`]
+    /// after every datagram, or the count has drifted.
     pub fn recounted_bytes(&self) -> usize {
         self.memory.hold.recount()
     }
@@ -126,21 +120,19 @@ impl Screening {
         self.memory.replay.len()
     }
 
-    /// Replaces the policy as a reload does, with the same effect on the
-    /// replay record and the hold as [`Expected::set`](super::Expected::set).
+    /// Replaces the policy as a reload does, with the same effect on the replay record and the hold
+    /// as [`Expected::set`](super::Expected::set).
     pub fn set(&mut self, policy: impl Into<Policy>) {
         follow(&mut self.memory, Arc::new(policy.into()));
     }
 }
 
-/// The CRYPTO frames the hold reads from `datagram`, as offsets and owned
-/// bytes, or `None` when the gate would not hand it to the hold as an opened
-/// first Initial whose frames all parse, or the hold drops it for an Initial
-/// coalesced behind its first packet.
+/// The CRYPTO frames the hold reads from `datagram`, as offsets and owned bytes, or `None` when the
+/// gate would not hand it to the hold as an opened first Initial whose frames all parse, or the
+/// hold drops it for an Initial coalesced behind its first packet.
 ///
-/// For the `hold` fuzz target: it reads a released flight's ClientHello again
-/// from these, with a reassembly and a rule check of its own, to say whether
-/// the hold should have admitted it.
+/// For the `hold` fuzz target: it reads a released flight's ClientHello again from these, with a
+/// reassembly and a rule check of its own, to say whether the hold should have admitted it.
 #[doc(hidden)]
 pub fn held_fragments(datagram: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     let Classified::Opened {
@@ -160,35 +152,30 @@ pub fn held_fragments(datagram: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
     )
 }
 
-/// The most frame bytes [`sealed_initial`] carries: what a two-byte Length
-/// field leaves after the one-byte packet number and the AEAD tag.
+/// The most frame bytes [`sealed_initial`] carries: what a two-byte Length field leaves after the
+/// one-byte packet number and the AEAD tag.
 const SEALED_FRAMES_MAX: usize = 0x3fff - 1 - 16;
 
-/// A first Initial carrying `frames`, sealed under the keys its own
-/// Destination Connection ID `dcid` derives, for the fuzz target `hold` and
-/// the test that writes its seeds.
+/// A first Initial carrying `frames`, sealed under the keys its own Destination Connection ID
+/// `dcid` derives, for the fuzz target `hold` and the test that writes its seeds.
 ///
-/// The fuzz target cannot spell a packet that authenticates, so without this
-/// it could change a held packet's bytes only by breaking its AEAD, and the
-/// hold would never see frames the fuzzer chose. With it, the fuzzer chooses
-/// the frames and this function seals them. The keys are the client's Initial
-/// keys, from the server's own key code (`tls::client_initial_keys`). That
-/// code is checked against RFC 9001 Appendix A in both directions, and
-/// `tests/it_gate_shapes/judgement.rs` opens a packet sealed here with
-/// rustls's keys.
+/// The fuzz target cannot spell a packet that authenticates, so without this it could change a held
+/// packet's bytes only by breaking its AEAD, and the hold would never see frames the fuzzer chose.
+/// With it, the fuzzer chooses the frames and this function seals them. The keys are the client's
+/// Initial keys, from the server's own key code (`tls::client_initial_keys`). That code is checked
+/// against RFC 9001 Appendix A in both directions, and `tests/it_gate_shapes/judgement.rs` opens a
+/// packet sealed here with rustls's keys.
 ///
-/// The header is the plainest a client sends: QUIC v1, no Source Connection
-/// ID, no token, a two-byte Length field and a one-byte packet number
-/// `number`. The frames are followed by PADDING up to a 1200-byte datagram,
-/// and cut at [`SEALED_FRAMES_MAX`] bytes.
+/// The header is the plainest a client sends: QUIC v1, no Source Connection ID, no token, a
+/// two-byte Length field and a one-byte packet number `number`. The frames are followed by PADDING
+/// up to a 1200-byte datagram, and cut at [`SEALED_FRAMES_MAX`] bytes.
 #[doc(hidden)]
 pub fn sealed_initial(dcid: &[u8; 8], number: u8, frames: &[u8]) -> Vec<u8> {
     sealed_shaped(dcid, number, SealedShape::default(), frames)
 }
 
-/// What a sealed record of a hold input may change in a packet's header
-/// besides its connection ID and number: the three things the hold's
-/// `read_alike` compares between the packets of one flight.
+/// What a sealed record of a hold input may change in a packet's header besides its connection ID
+/// and number: the three things the hold's `read_alike` compares between the packets of one flight.
 #[derive(Default)]
 struct SealedShape {
     scid: &'static [u8],
@@ -198,10 +185,9 @@ struct SealedShape {
 }
 
 impl SealedShape {
-    /// The shape one byte of a sealed record selects: bits 0 and 1 pick the
-    /// Source Connection ID from [`HOLD_INPUT_SCIDS`], bits 2 and 3 the token
-    /// from [`HOLD_INPUT_TOKENS`], and bits 4 and 5 are the two Reserved Bits.
-    /// Bits 6 and 7 are ignored.
+    /// The shape one byte of a sealed record selects: bits 0 and 1 pick the Source Connection ID
+    /// from [`HOLD_INPUT_SCIDS`], bits 2 and 3 the token from [`HOLD_INPUT_TOKENS`], and bits 4 and
+    /// 5 are the two Reserved Bits. Bits 6 and 7 are ignored.
     fn from_byte(byte: u8) -> Self {
         Self {
             scid: HOLD_INPUT_SCIDS[usize::from(byte & 0x03)],
@@ -211,8 +197,7 @@ impl SealedShape {
     }
 }
 
-/// [`sealed_initial`] with the Source Connection ID, the token and the
-/// Reserved Bits of `shape`.
+/// [`sealed_initial`] with the Source Connection ID, the token and the Reserved Bits of `shape`.
 fn sealed_shaped(dcid: &[u8; 8], number: u8, shape: SealedShape, frames: &[u8]) -> Vec<u8> {
     let keys = crate::tls::client_initial_keys(dcid);
     let tag = keys.packet.tag_len();
@@ -243,50 +228,45 @@ fn sealed_shaped(dcid: &[u8; 8], number: u8, shape: SealedShape, frames: &[u8]) 
     packet
 }
 
-/// The ECH key of the `hold` fuzz target, built from fixed bytes so that the
-/// seeds `tests/it_gate_shapes/seeds.rs` writes carry ECH that opens under
-/// it.
+/// The ECH key of the `hold` fuzz target, built from fixed bytes so that the seeds
+/// `tests/it_gate_shapes/seeds.rs` writes carry ECH that opens under it.
 #[doc(hidden)]
 pub fn hold_input_key() -> EchKey {
     EchKey::from_private_bytes(&[0x42; 32], "public.example", 7, 0).expect("the hold input key")
 }
 
-/// The previous ECH key of the `hold` fuzz target, which an input's policy
-/// byte may put beside [`hold_input_key`]: other fixed bytes and config_id 8,
-/// so the two keys differ in config_id as a server's two keys must.
+/// The previous ECH key of the `hold` fuzz target, which an input's policy byte may put
+/// beside [`hold_input_key`]: other fixed bytes and config_id 8, so the two keys differ in
+/// config_id as a server's two keys must.
 #[doc(hidden)]
 pub fn hold_input_previous_key() -> EchKey {
     EchKey::from_private_bytes(&[0x43; 32], "public.example", 8, 0)
         .expect("the hold input previous key")
 }
 
-/// The Destination Connection IDs a sealed record of a hold input may be
-/// addressed to.
+/// The Destination Connection IDs a sealed record of a hold input may be addressed to.
 const HOLD_INPUT_DCIDS: [[u8; 8]; 4] = [[0xaa; 8], [0xa1; 8], [0xa2; 8], [0xa3; 8]];
 
-/// The Reserved Bits of a long header's first byte (RFC 9000 §17.2), where a
-/// sealed record of a hold input puts the two its shape byte gives.
+/// The Reserved Bits of a long header's first byte (RFC 9000 §17.2), where a sealed record of a
+/// hold input puts the two its shape byte gives.
 const SEALED_RESERVED_BITS: u8 = 0x0c;
 
-/// The Source Connection IDs a sealed record of a hold input may carry: none,
-/// two of eight bytes, and one of the longest length QUIC version 1 allows.
+/// The Source Connection IDs a sealed record of a hold input may carry: none, two of eight bytes,
+/// and one of the longest length QUIC version 1 allows.
 const HOLD_INPUT_SCIDS: [&[u8]; 4] = [&[], &[0x5c; 8], &[0x5d; 8], &[0x5e; 20]];
 
-/// The tokens a sealed record of a hold input may carry: none, and three
-/// others.
+/// The tokens a sealed record of a hold input may carry: none, and three others.
 const HOLD_INPUT_TOKENS: [&[u8]; 4] = [&[], &[0x7a; 1], &[0x7b; 16], &[0x7c; 63]];
 
 /// The record header bit that makes a record's body frames to seal.
 const HOLD_INPUT_SEALED: u8 = 0x04;
 
-/// The policy one byte of a hold input selects, from the target's two fixed
-/// keys.
+/// The policy one byte of a hold input selects, from the target's two fixed keys.
 ///
-/// Bit 0 is `require_ech`. Bit 1 puts `localhost` on the name list. Bit 2 puts
-/// a previous key beside the current one. Bit 3 swaps the two keys' places, so
-/// the key that was the previous one is the current one, which is what a
-/// rotation does. Bit 4 leaves the server with no ECH key at all, which turns
-/// the hold off.
+/// Bit 0 is `require_ech`. Bit 1 puts `localhost` on the name list. Bit 2 puts a previous key
+/// beside the current one. Bit 3 swaps the two keys' places, so the key that was the previous one
+/// is the current one, which is what a rotation does. Bit 4 leaves the server with no ECH key at
+/// all, which turns the hold off.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HoldPolicy {
@@ -315,8 +295,8 @@ impl HoldPolicy {
         }
     }
 
-    /// The keys this policy holds, the current one first: none, one or both
-    /// of `key` and `previous`, the target's two fixed keys.
+    /// The keys this policy holds, the current one first: none, one or both of `key` and
+    /// `previous`, the target's two fixed keys.
     pub fn keys<'k>(
         &self,
         key: &'k Arc<EchKey>,
@@ -358,20 +338,18 @@ impl HoldPolicy {
 
 /// One input of the `hold` fuzz target, read step by step.
 ///
-/// This is the one reader of that format: the fuzz target and the test that
-/// writes its seeds both call it, so a seed's outcome in the test is its
-/// outcome in the target. The format is in the target's module
-/// documentation, `fuzz/fuzz_targets/hold.rs`. Byte 0 is the policy the run
-/// begins under, and its bit 5 says whether released datagrams wait; then
-/// each record is one header byte, a big-endian `u16` length, and that many
-/// bytes of body, cut at the end of the input.
+/// This is the one reader of that format: the fuzz target and the test that writes its seeds both
+/// call it, so a seed's outcome in the test is its outcome in the target. The format is in the
+/// target's module documentation, `fuzz/fuzz_targets/hold.rs`. Byte 0 is the policy the run begins
+/// under, and its bit 5 says whether released datagrams wait; then each record is one header byte,
+/// a big-endian `u16` length, and that many bytes of body, cut at the end of the input.
 #[doc(hidden)]
 pub struct HoldInput<'a> {
     /// The policy byte 0 selects.
     pub policy: HoldPolicy,
-    /// Bit 5 of byte 0: the released datagrams are taken only when the input
-    /// ends, so they count against the hold's byte bound meanwhile, as they
-    /// do on the socket until the next receive call.
+    /// Bit 5 of byte 0: the released datagrams are taken only when the input ends, so they count
+    /// against the hold's byte bound meanwhile, as they do on the socket until the next receive
+    /// call.
     pub keep_released: bool,
     rest: &'a [u8],
     after: Duration,
@@ -426,15 +404,15 @@ impl Iterator for HoldInput<'_> {
         self.after += Duration::from_millis(100 * u64::from(header >> 3));
         let from = SocketAddr::from(([127, 0, 0, 1], 40_000 + u16::from(header & 0x03)));
         let datagram = if header & HOLD_INPUT_SEALED == 0 {
-            // No datagram of one byte reaches the hold, so that length is the
-            // reload record, and its byte is the new policy.
+            // No datagram of one byte reaches the hold, so that length is the reload record, and
+            // its byte is the new policy.
             if let [policy] = body {
                 return Some(HoldStep::Reload(HoldPolicy::from_byte(*policy)));
             }
             body.to_vec()
         } else {
-            // A selector byte, a shape byte, then the frames. A body too short
-            // for either byte reads it as 0.
+            // A selector byte, a shape byte, then the frames. A body too short for either byte
+            // reads it as 0.
             let (selector, rest) = body.split_first().unwrap_or((&0, &[]));
             let (shape, frames) = rest.split_first().unwrap_or((&0, &[]));
             sealed_shaped(
@@ -456,9 +434,8 @@ impl Iterator for HoldInput<'_> {
 mod tests {
     use super::*;
 
-    /// The seam the `hold` fuzz target rereads a released flight with gives
-    /// the CRYPTO frames the hold is given, and nothing for a datagram the
-    /// hold is not given or drops for its frames.
+    /// The seam the `hold` fuzz target rereads a released flight with gives the CRYPTO frames the
+    /// hold is given, and nothing for a datagram the hold is not given or drops for its frames.
     #[test]
     fn held_fragments_are_the_crypto_frames_the_hold_reads() {
         let frames = [0x06, 0x05, 0x03, b'a', b'b', b'c', 0x01];
@@ -476,9 +453,9 @@ mod tests {
         assert_eq!(held_fragments(&sealed[..1199]), None);
     }
 
-    /// The shape byte of a sealed record puts the Source Connection ID, the
-    /// token and the Reserved Bits it selects into the packet, which still
-    /// opens under its connection ID's keys and carries its frames.
+    /// The shape byte of a sealed record puts the Source Connection ID, the token and the Reserved
+    /// Bits it selects into the packet, which still opens under its connection ID's keys and
+    /// carries its frames.
     #[test]
     fn a_shape_byte_selects_the_header_a_sealed_record_carries() {
         let frames = [0x06, 0x00, 0x02, b'h', b'i'];

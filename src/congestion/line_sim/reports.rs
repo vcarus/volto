@@ -1,5 +1,5 @@
-//! The print-only scenarios: measurement tools for reports, run by hand
-//! with `--ignored --nocapture`.
+//! The print-only scenarios: measurement tools for reports, run by hand with
+//! `--ignored --nocapture`.
 
 use std::time::Duration;
 
@@ -8,16 +8,16 @@ use super::path::{Episodes, Handshake, Outage, Scenario};
 use super::report::{both, run, series, to_f64};
 use super::{SEEDS, V4_EPISODES};
 
-/// [`Scenario::bound_ppm`] from `LINE_SIM_BOUND_PPM`, for the scenarios that
-/// take it from the environment.
+/// [`Scenario::bound_ppm`] from `LINE_SIM_BOUND_PPM`, for the scenarios that take it from the
+/// environment.
 fn bound_from_env() -> Option<u64> {
     std::env::var("LINE_SIM_BOUND_PPM")
         .ok()
         .and_then(|v| v.parse().ok())
 }
 
-/// V1: the drop share from 0 to 0.40 at 85 ms behind a policer of 200 Mbit/s
-/// and 1 MB, under both loss rules, before and after. Prints only.
+/// V1: the drop share from 0 to 0.40 at 85 ms behind a policer of 200 Mbit/s and 1 MB, under both
+/// loss rules, before and after. Prints only.
 #[test]
 #[ignore = "a sweep for a report"]
 fn a_sweep_of_the_drop_share_behind_a_policer_at_85_ms() {
@@ -55,8 +55,7 @@ fn a_policer_with_loss_in_episodes() {
     }
 }
 
-/// V5: a policer of 96 Mbit/s at 85 ms with 12 and 20 percent dropped.
-/// Prints only.
+/// V5: a policer of 96 Mbit/s at 85 ms with 12 and 20 percent dropped. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn a_policer_at_96_mbit_s_with_random_loss() {
@@ -68,8 +67,8 @@ fn a_policer_at_96_mbit_s_with_random_loss() {
     }
 }
 
-/// V6: a queue of 150 Mbit/s and 50 kB at 60 ms, without loss (S6) and with
-/// 2 percent dropped (S8). Prints only.
+/// V6: a queue of 150 Mbit/s and 50 kB at 60 ms, without loss (S6) and with 2 percent dropped (S8).
+/// Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn a_short_queue_with_and_without_random_loss() {
@@ -81,8 +80,8 @@ fn a_short_queue_with_and_without_random_loss() {
     }
 }
 
-/// V7: 20 percent dropped at 85 ms behind a policer of 200 Mbit/s, 40 s with
-/// the per-second series. Prints only.
+/// V7: 20 percent dropped at 85 ms behind a policer of 200 Mbit/s, 40 s with the per-second series.
+/// Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn twenty_percent_dropped_behind_a_policer_second_by_second() {
@@ -99,8 +98,8 @@ fn twenty_percent_dropped_behind_a_policer_second_by_second() {
     }
 }
 
-/// V8: the drop share steps from 0.10 to 0.25 at 20 s and back at 40 s,
-/// behind a policer of 200 Mbit/s at 85 ms. Prints only.
+/// V8: the drop share steps from 0.10 to 0.25 at 20 s and back at 40 s, behind a policer of 200
+/// Mbit/s at 85 ms. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn a_drop_share_that_steps_up_and_back() {
@@ -112,8 +111,8 @@ fn a_drop_share_that_steps_up_and_back() {
     }
 }
 
-/// V9: everything dropped for 150 ms at 25 s, once outside a probe and once
-/// during one, behind a policer of 191.5 Mbit/s at 55 ms. Prints only.
+/// V9: everything dropped for 150 ms at 25 s, once outside a probe and once during one, behind a
+/// policer of 191.5 Mbit/s at 55 ms. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn an_outage_of_150_ms() {
@@ -131,8 +130,8 @@ fn an_outage_of_150_ms() {
     }
 }
 
-/// V10: transfers of 15 s at 85 ms behind a policer of 200 Mbit/s and 1 MB,
-/// with 15 and 23 percent dropped, measured over the whole 15 s. Prints only.
+/// V10: transfers of 15 s at 85 ms behind a policer of 200 Mbit/s and 1 MB, with 15 and 23 percent
+/// dropped, measured over the whole 15 s. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn short_transfers_behind_a_policer_with_random_loss() {
@@ -146,8 +145,8 @@ fn short_transfers_behind_a_policer_with_random_loss() {
     }
 }
 
-/// A slow path with base loss: 85 ms, a policer of 40 Mbit/s and 1 MB, a fifth
-/// of the packets dropped. Prints only.
+/// A slow path with base loss: 85 ms, a policer of 40 Mbit/s and 1 MB, a fifth of the packets
+/// dropped. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn a_slow_policer_with_a_fifth_dropped() {
@@ -157,10 +156,9 @@ fn a_slow_policer_with_a_fifth_dropped() {
     }
 }
 
-/// An outage of 150 ms in the first probe from 5 s on, behind a policer of
-/// 60 Mbit/s and 20 kB at 60 ms. The probe that the startup's loss brings
-/// forward has already given a reading at about 0.7 s, so the outage's reading
-/// is not the only one; it reads near 1 and is dropped. Prints only.
+/// An outage of 150 ms in the first probe from 5 s on, behind a policer of 60 Mbit/s and 20 kB at
+/// 60 ms. The probe that the startup's loss brings forward has already given a reading at about 0.7
+/// s, so the outage's reading is not the only one; it reads near 1 and is dropped. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn an_outage_in_a_probe_behind_60_mbit_s() {
@@ -177,11 +175,10 @@ fn an_outage_in_a_probe_behind_60_mbit_s() {
     }
 }
 
-/// Three seconds at 90 percent dropped, from 25 s, on a path that drops a
-/// fifth of the packets behind a policer of 200 Mbit/s at 85 ms. The episode
-/// lowers the estimate under half of its highest value, and the climb back
-/// brings the startup back. A total outage does not: without ACKs no sample
-/// interval closes and the estimate stays. Prints only.
+/// Three seconds at 90 percent dropped, from 25 s, on a path that drops a fifth of the packets
+/// behind a policer of 200 Mbit/s at 85 ms. The episode lowers the estimate under half of its
+/// highest value, and the climb back brings the startup back. A total outage does not: without ACKs
+/// no sample interval closes and the estimate stays. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn a_loss_episode_that_brings_the_startup_back() {
@@ -193,38 +190,34 @@ fn a_loss_episode_that_brings_the_startup_back() {
     }
 }
 
-/// Loss in episodes calibrated to a production rate-limit line in a typical
-/// evening: 0.5 s quiet and 0.05 s lossy on average, 30 percent lost in the
-/// lossy state. The capture read, in stages of 8 s, a mean loss of 1.5 to 4.0
-/// percent, 200 ms windows at 5, 10 and 17 percent or more in 8 to 24, 1 to 13
-/// and 0 to 8 percent of the windows, and the lower of two windows 0.6 s apart
-/// at 5 and 10 percent or more in 0 to 14 and 0 to 6 percent. On a sender held
-/// at about 41 Mbit/s for 240 s, three seeds, this setting read a mean of
-/// 0.023 to 0.024, stages of 0.7 to 4.3 percent, windows in 18 to 19, 9 and 2
-/// to 3 percent, and the lower of two in 3 to 4 and 1 percent.
+/// Loss in episodes calibrated to a production rate-limit line in a typical evening: 0.5 s quiet
+/// and 0.05 s lossy on average, 30 percent lost in the lossy state. The capture read, in stages of
+/// 8 s, a mean loss of 1.5 to 4.0 percent, 200 ms windows at 5, 10 and 17 percent or more in 8 to
+/// 24, 1 to 13 and 0 to 8 percent of the windows, and the lower of two windows 0.6 s apart at 5 and
+/// 10 percent or more in 0 to 14 and 0 to 6 percent. On a sender held at about 41 Mbit/s for 240 s,
+/// three seeds, this setting read a mean of 0.023 to 0.024, stages of 0.7 to 4.3 percent, windows
+/// in 18 to 19, 9 and 2 to 3 percent, and the lower of two in 3 to 4 and 1 percent.
 const TYPICAL_EPISODES: Episodes = Episodes {
     quiet: Duration::from_millis(500),
     lossy: Duration::from_millis(50),
     share: 0.30,
 };
 
-/// Loss in episodes calibrated to the same line in a bad evening: 0.3 s quiet
-/// and 0.2 s lossy on average, 20 percent lost in the lossy state. The capture
-/// read a mean of 6.5 to 10.3 percent per stage, windows at 5, 10 and 17
-/// percent or more in 44 to 74, 21 to 45 and 12 to 21 percent, and the lower
-/// of two in 15 to 58 and 3 to 26 percent. This setting read a mean of 0.078
-/// to 0.081, stages of 3.9 to 11.1 percent, windows in 53 to 55, 38 to 39 and
-/// 21 to 22 percent, and the lower of two in 28 to 31 and 14 to 16 percent:
-/// within the capture except windows at 17 percent, at or just above its top,
-/// and stages that spread wider than its own.
+/// Loss in episodes calibrated to the same line in a bad evening: 0.3 s quiet and 0.2 s lossy on
+/// average, 20 percent lost in the lossy state. The capture read a mean of 6.5 to 10.3 percent per
+/// stage, windows at 5, 10 and 17 percent or more in 44 to 74, 21 to 45 and 12 to 21 percent, and
+/// the lower of two in 15 to 58 and 3 to 26 percent. This setting read a mean of 0.078 to 0.081,
+/// stages of 3.9 to 11.1 percent, windows in 53 to 55, 38 to 39 and 21 to 22 percent, and the lower
+/// of two in 28 to 31 and 14 to 16 percent: within the capture except windows at 17 percent, at or
+/// just above its top, and stages that spread wider than its own.
 const DENSE_EPISODES: Episodes = Episodes {
     quiet: Duration::from_millis(300),
     lossy: Duration::from_millis(200),
     share: 0.20,
 };
 
-/// The calibrated episodes behind the policer of 191.5 Mbit/s and 1 MB at
-/// 55 ms, 120 s, three seeds, with the window statistics. Prints only.
+/// The calibrated episodes behind the policer of 191.5 Mbit/s and 1 MB at 55 ms, 120 s, three
+/// seeds, with the window statistics. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn a_policer_with_loss_in_episodes_calibrated_to_production() {
@@ -238,15 +231,13 @@ fn a_policer_with_loss_in_episodes_calibrated_to_production() {
     }
 }
 
-/// Recorded loss sequences in place of the random share, for a report. Every
-/// `.txt` file of the directory `LINE_SIM_TRACE_DIR` whose name starts with
-/// `LINE_SIM_TRACE_PREFIX` is one sequence, a `0` per dropped packet and a `1`
-/// per delivered one. Each runs from three starting points behind a policer
-/// of each rate in `LINE_SIM_TRACE_MBPS` (megabits per second, separated by
-/// commas) with 1 MB, at `LINE_SIM_TRACE_RTT_MS`. With `LINE_SIM_TRACE_STRETCH`
-/// each recorded packet's fate is met by that many packets in a row, and with
-/// `LINE_SIM_BOUND_PPM` the base loss is bounded at that many parts per
-/// million. Prints only.
+/// Recorded loss sequences in place of the random share, for a report. Every `.txt` file of the
+/// directory `LINE_SIM_TRACE_DIR` whose name starts with `LINE_SIM_TRACE_PREFIX` is one sequence, a
+/// `0` per dropped packet and a `1` per delivered one. Each runs from three starting points behind
+/// a policer of each rate in `LINE_SIM_TRACE_MBPS` (megabits per second, separated by commas) with
+/// 1 MB, at `LINE_SIM_TRACE_RTT_MS`. With `LINE_SIM_TRACE_STRETCH` each recorded packet's fate is
+/// met by that many packets in a row, and with `LINE_SIM_BOUND_PPM` the base loss is bounded at
+/// that many parts per million. Prints only.
 #[test]
 #[ignore = "a scenario for a report"]
 fn recorded_loss_sequences() {
@@ -324,21 +315,18 @@ fn recorded_loss_sequences() {
     }
 }
 
-/// One scenario from environment variables, with its series: `LINE_SIM_RTT_MS`
-/// (85), `LINE_SIM_DROP` (0), `LINE_SIM_POLICER_MBPS` and `LINE_SIM_DEPTH`
-/// (none, 1 MB), `LINE_SIM_QUEUE_MBPS` and `LINE_SIM_QUEUE_BYTES` (none,
-/// 50 kB), `LINE_SIM_SECONDS` (60), `LINE_SIM_WARMUP` (10),
-/// `LINE_SIM_STOP_BYTES` (a window that ends the run; none),
-/// `LINE_SIM_TRANSFER_BYTES` (bytes whose arrival ends the run; none),
-/// `LINE_SIM_STEP_AT` and `LINE_SIM_STEP_DROP` (a drop share from that second
-/// on; none), `LINE_SIM_CLIENT_WINDOW` (none), `LINE_SIM_HANDSHAKE`
-/// (`packets,flights,bulk_ms`; none), `LINE_SIM_DROP_PACKETS` (none),
-/// `LINE_SIM_TRACE_MS` (none), `LINE_SIM_JITTER_US` (100), `LINE_SIM_EPISODES`
-/// (the episodes of V4, or `quiet_ms,lossy_ms,share`), `LINE_SIM_OUTAGE_AT_MS`,
-/// `LINE_SIM_OUTAGE_LEN_MS` (150) and `LINE_SIM_OUTAGE_IN_PROBE`,
-/// `LINE_SIM_SEED` (1), `LINE_SIM_QUINN_RULE` for quinn's default loss rule,
-/// and `LINE_SIM_BOUND_PPM` (the bound of the base loss; 400000).
-/// Runs the controller before the base loss and as it is. Prints only.
+/// One scenario from environment variables, with its series: `LINE_SIM_RTT_MS` (85),
+/// `LINE_SIM_DROP` (0), `LINE_SIM_POLICER_MBPS` and `LINE_SIM_DEPTH` (none, 1 MB),
+/// `LINE_SIM_QUEUE_MBPS` and `LINE_SIM_QUEUE_BYTES` (none, 50 kB), `LINE_SIM_SECONDS` (60),
+/// `LINE_SIM_WARMUP` (10), `LINE_SIM_STOP_BYTES` (a window that ends the run; none),
+/// `LINE_SIM_TRANSFER_BYTES` (bytes whose arrival ends the run; none), `LINE_SIM_STEP_AT` and
+/// `LINE_SIM_STEP_DROP` (a drop share from that second on; none), `LINE_SIM_CLIENT_WINDOW` (none),
+/// `LINE_SIM_HANDSHAKE` (`packets,flights,bulk_ms`; none), `LINE_SIM_DROP_PACKETS` (none),
+/// `LINE_SIM_TRACE_MS` (none), `LINE_SIM_JITTER_US` (100), `LINE_SIM_EPISODES` (the episodes of V4,
+/// or `quiet_ms,lossy_ms,share`), `LINE_SIM_OUTAGE_AT_MS`, `LINE_SIM_OUTAGE_LEN_MS` (150) and
+/// `LINE_SIM_OUTAGE_IN_PROBE`, `LINE_SIM_SEED` (1), `LINE_SIM_QUINN_RULE` for quinn's default loss
+/// rule, and `LINE_SIM_BOUND_PPM` (the bound of the base loss; 400000). Runs the controller before
+/// the base loss and as it is. Prints only.
 #[test]
 #[ignore = "a scenario for exploring"]
 fn a_scenario_from_the_environment() {

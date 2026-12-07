@@ -1,5 +1,5 @@
-//! The replay's drivers: the counters, the per-connection datagram router,
-//! the targets, and the tasks that drive one tunnel and one connection.
+//! The replay's drivers: the counters, the per-connection datagram router, the targets, and the
+//! tasks that drive one tunnel and one connection.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -33,10 +33,9 @@ pub(crate) struct Tally {
 
     /// Connections that never got a slot under the harness's own ceiling.
     ///
-    /// Zero on any path that can execute the plan. Non-zero means the run
-    /// stopped short of [`CONNECTION_CEILING_SHARE`] of the server's cap, and
-    /// so that this tier's connection count is short by the harness's doing and
-    /// not the server's. See [`Slots`].
+    /// Zero on any path that can execute the plan. Non-zero means the run stopped short of
+    /// [`CONNECTION_CEILING_SHARE`] of the server's cap, and so that this tier's connection count
+    /// is short by the harness's doing and not the server's. See [`Slots`].
     pub(crate) connections_never_started: AtomicU64,
     /// Arrivals that had to wait for one, and how long they waited in total.
     pub(crate) arrivals_delayed: AtomicU64,
@@ -44,44 +43,38 @@ pub(crate) struct Tally {
 
     /// Connections holding a slot right now, and the most there have ever been.
     ///
-    /// The peak is the number that says whether a run came anywhere near the
-    /// server's admission control, and it is the honest measure of the
-    /// concurrency a path produced: it counts a connection from the moment its
-    /// handshake starts to the moment the transport is genuinely over, which is
-    /// exactly the span the server holds a roster slot for.
+    /// The peak is the number that says whether a run came anywhere near the server's admission
+    /// control, and it is the honest measure of the concurrency a path produced: it counts a
+    /// connection from the moment its handshake starts to the moment the transport is genuinely
+    /// over, which is exactly the span the server holds a roster slot for.
     live_now: AtomicU64,
     pub(crate) live_peak: AtomicU64,
 
     /// Connections still working when their planned active window closed.
     ///
-    /// The plan gives every connection a working phase and the driver waits out
-    /// exactly that; on loopback the tunnels are long finished by the end of it.
-    /// Under loss they are not, and the connection goes on holding its slot
-    /// while its transfers run down their own timeouts. Counted rather than cut
-    /// short: cutting would change what every tier executes, and the point of
-    /// the number is to say how far a path pushed a connection past the
-    /// lifetime it was planned for.
+    /// The plan gives every connection a working phase and the driver waits out exactly that; on
+    /// loopback the tunnels are long finished by the end of it. Under loss they are not, and the
+    /// connection goes on holding its slot while its transfers run down their own timeouts. Counted
+    /// rather than cut short: cutting would change what every tier executes, and the point of the
+    /// number is to say how far a path pushed a connection past the lifetime it was planned for.
     pub(crate) connections_overrunning: AtomicU64,
 
     pub(crate) ended_idle: AtomicU64,
     pub(crate) ended_peer_close: AtomicU64,
     pub(crate) ended_violation: AtomicU64,
     pub(crate) ended_outlive: AtomicU64,
-    /// `Outlive` connections still open when their plan ran out, which the
-    /// server's shutdown then ends. An unshaped run asserts that the log calls
-    /// exactly this many `drained`.
+    /// `Outlive` connections still open when their plan ran out, which the server's shutdown then
+    /// ends. An unshaped run asserts that the log calls exactly this many `drained`.
     pub(crate) outlived: AtomicU64,
     pub(crate) aborted_by_burst: AtomicU64,
 
-    /// Connections whose transport was still live when their plan ran out,
-    /// `Outlive` ones apart: those are kept open on purpose, and counted in
-    /// `outlived`.
+    /// Connections whose transport was still live when their plan ran out, `Outlive` ones apart:
+    /// those are kept open on purpose, and counted in `outlived`.
     ///
-    /// Zero on loopback, where a connection has always finished and idled out
-    /// before the run's release instants come round. Non-zero once the path has
-    /// a round trip in it, which is what makes it worth counting: it is the
-    /// population that must not be dropped outright, and the size of the
-    /// difference between the two kinds of path.
+    /// Zero on loopback, where a connection has always finished and idled out before the run's
+    /// release instants come round. Non-zero once the path has a round trip in it, which is what
+    /// makes it worth counting: it is the population that must not be dropped outright, and the
+    /// size of the difference between the two kinds of path.
     pub(crate) handed_over_live: AtomicU64,
 
     pub(crate) tunnels_requested: AtomicU64,
@@ -103,20 +96,18 @@ pub(crate) struct Tally {
 
     /// How the refusals were spelled, and how many of each.
     ///
-    /// Status plus the RFC 9209 `Proxy-Status` reason, because a bare count of
-    /// refusals is not usable: production refuses tunnels too -- a name its
-    /// resolver will not answer, a port its policy denies -- and a refusal is
-    /// only news once it is clear which refusal it is and whether the lab
-    /// produced a kind production does not.
+    /// Status plus the RFC 9209 `Proxy-Status` reason, because a bare count of refusals is not
+    /// usable: production refuses tunnels too -- a name its resolver will not answer, a port its
+    /// policy denies -- and a refusal is only news once it is clear which refusal it is and whether
+    /// the lab produced a kind production does not.
     pub(crate) refusals: Mutex<BTreeMap<String, u64>>,
 
     /// How the handshakes that produced no client ended, and how many of each.
     ///
-    /// The same reasoning as `refusals`, one layer down. A bare count would say
-    /// nothing: a handshake the *server* refused because it was full, one it
-    /// evicted to make room, and one whose packets simply never arrived are
-    /// three different findings, and only the last is the path. So each is named
-    /// by what ended it.
+    /// The same reasoning as `refusals`, one layer down. A bare count would say nothing: a
+    /// handshake the *server* refused because it was full, one it evicted to make room, and one
+    /// whose packets simply never arrived are three different findings, and only the last is the
+    /// path. So each is named by what ended it.
     pub(crate) handshake_endings: Mutex<BTreeMap<String, u64>>,
 }
 
@@ -127,11 +118,10 @@ impl Tally {
 
     /// Records a handshake that produced no client, by what ended it.
     ///
-    /// The peer's own reason phrase is deliberately left out of the key: a
-    /// refusal carries none, and a key that carried arbitrary text would give
-    /// the table a row per connection instead of a row per kind. The transport
-    /// code is spelled with `Debug`, which quinn defines as the RFC 9000 §20.1
-    /// name (`CONNECTION_REFUSED`) where `Display` gives it a sentence.
+    /// The peer's own reason phrase is deliberately left out of the key: a refusal carries none,
+    /// and a key that carried arbitrary text would give the table a row per connection instead of a
+    /// row per kind. The transport code is spelled with `Debug`, which quinn defines as the RFC
+    /// 9000 §20.1 name (`CONNECTION_REFUSED`) where `Display` gives it a sentence.
     fn no_client(&self, error: &NoClient) {
         let kind = match error {
             NoClient::TooSlow(within) => format!("no handshake within {}s", within.as_secs()),
@@ -190,18 +180,16 @@ impl Tally {
 /// Demultiplexes one connection's inbound HTTP Datagrams by Quarter Stream ID.
 ///
 /// A connection may hold several CONNECT-UDP sessions at once, and
-/// `quinn::Connection::read_datagram` is one queue for all of them: sessions
-/// reading it directly would steal each other's packets and every answer would
-/// look like cross-talk. So each replayed connection runs one reader that routes
-/// by Quarter Stream ID, exactly as the server's own `route_datagrams` does.
+/// `quinn::Connection::read_datagram` is one queue for all of them: sessions reading it directly
+/// would steal each other's packets and every answer would look like cross-talk. So each replayed
+/// connection runs one reader that routes by Quarter Stream ID, exactly as the server's own
+/// `route_datagrams` does.
 ///
-/// The router also tells a misrouted answer from a late one. An answer for a
-/// session that has been released is late, which is normal. An answer for a
-/// Quarter Stream ID no session of this connection ever claimed was sent under
-/// the wrong id, and is counted as cross-talk: with UDP under one percent of
-/// tunnels, two sessions are rarely open on one connection at once, so a
-/// misroute usually lands on an id nothing holds rather than on another
-/// session.
+/// The router also tells a misrouted answer from a late one. An answer for a session that has been
+/// released is late, which is normal. An answer for a Quarter Stream ID no session of this
+/// connection ever claimed was sent under the wrong id, and is counted as cross-talk: with UDP
+/// under one percent of tunnels, two sessions are rarely open on one connection at once, so a
+/// misroute usually lands on an id nothing holds rather than on another session.
 #[derive(Clone)]
 struct Router {
     routes: Arc<Mutex<Routes>>,
@@ -242,8 +230,8 @@ impl Router {
         router
     }
 
-    /// Hands one arriving payload to the session that claimed its Quarter
-    /// Stream ID, or counts it as late or misrouted.
+    /// Hands one arriving payload to the session that claimed its Quarter Stream ID, or counts it
+    /// as late or misrouted.
     fn route(&self, quarter_stream_id: u64, payload: Bytes, tally: &Tally) {
         let sender = {
             let routes = self.routes.lock().expect("router lock");
@@ -279,9 +267,8 @@ impl Router {
     }
 }
 
-/// An answer under a Quarter Stream ID no session of the connection ever
-/// claimed is a misroute, and counts as cross-talk. One for a session that has
-/// been released is a late answer, and does not.
+/// An answer under a Quarter Stream ID no session of the connection ever claimed is a misroute, and
+/// counts as cross-talk. One for a session that has been released is a late answer, and does not.
 #[test]
 fn the_router_counts_an_answer_for_an_id_never_claimed_as_crosstalk() {
     let tally = Tally::default();
@@ -310,12 +297,11 @@ fn the_router_counts_an_answer_for_an_id_never_claimed_as_crosstalk() {
 
 /// The lab's stand-ins for the targets production reached.
 ///
-/// Names rather than addresses wherever the profile says production used a
-/// name: `getaddrinfo` runs for a name and not for a literal, so a replay whose
-/// targets were all literals would leave the resolver budget (D90) untouched.
-/// `localhost` is the only name a dev host is guaranteed to resolve without
-/// touching its DNS, so the distinct-target axis is carried by the port instead
-/// -- distinct authorities, one lookup each, which is what the budget counts.
+/// Names rather than addresses wherever the profile says production used a name: `getaddrinfo` runs
+/// for a name and not for a literal, so a replay whose targets were all literals would leave the
+/// resolver budget (D90) untouched. `localhost` is the only name a dev host is guaranteed to
+/// resolve without touching its DNS, so the distinct-target axis is carried by the port instead --
+/// distinct authorities, one lookup each, which is what the budget counts.
 pub(crate) struct Targets {
     pub(crate) echo: Vec<SocketAddr>,
     pub(crate) udp: Vec<SocketAddr>,
@@ -328,8 +314,8 @@ impl Targets {
             echo.push(spawn_echo_target().await);
         }
 
-        // Fewer UDP targets: they carry under one percent of production's
-        // tunnels, so a wide pool would only cost sockets.
+        // Fewer UDP targets: they carry under one percent of production's tunnels, so a wide pool
+        // would only cost sockets.
         let mut udp = Vec::with_capacity(count.div_ceil(8).max(1));
         for _ in 0..count.div_ceil(8).max(1) {
             udp.push(spawn_udp_echo_target().await);
@@ -345,10 +331,9 @@ impl Targets {
                 format!("localhost:{}", self.echo[index % self.echo.len()].port())
             }
             TunnelKind::TcpLiteral => self.echo[index % self.echo.len()].to_string(),
-            // Every address of the unspecified target is the unspecified one,
-            // which is the shape a resolver that blackholed a name returns
-            // (D49). The port is carried along so the request is otherwise
-            // ordinary.
+            // Every address of the unspecified target is the unspecified one, which is the shape a
+            // resolver that blackholed a name returns (D49). The port is carried along so the
+            // request is otherwise ordinary.
             TunnelKind::Blackhole => {
                 format!("0.0.0.0:{}", self.echo[index % self.echo.len()].port())
             }
@@ -363,11 +348,10 @@ impl Targets {
 
 /// The credentials every request carries, encoded once for the whole run.
 ///
-/// `basic_credentials` base64-encodes the pair, and the replay sends thousands
-/// of requests: this is harness cost competing with the server it measures, so
-/// it is paid once. The CONNECT-UDP requests take it from here; the classic
-/// CONNECT ones go through `common::authorized_connect`, which encodes the pair
-/// itself, and having one shared constructor is worth more than that encode.
+/// `basic_credentials` base64-encodes the pair, and the replay sends thousands of requests: this is
+/// harness cost competing with the server it measures, so it is paid once. The CONNECT-UDP requests
+/// take it from here; the classic CONNECT ones go through `common::authorized_connect`, which
+/// encodes the pair itself, and having one shared constructor is worth more than that encode.
 static CREDENTIALS: LazyLock<String> = LazyLock::new(|| basic_credentials(USER, PASSWORD));
 
 /// A CONNECT-UDP request for `target`, carrying this run's credentials.
@@ -380,10 +364,10 @@ fn connect_udp_request(proxy: SocketAddr, target: SocketAddr) -> Request {
 
 /// How a transfer through a TCP tunnel ended.
 ///
-/// The two failures are kept apart deliberately. A connection torn down under a
-/// transfer is a *result* of this run -- restart bursts do exactly that, several
-/// times a run, on purpose -- while a tunnel handed the wrong bytes is a fault
-/// of the server, and the only one of the two worth failing the run over.
+/// The two failures are kept apart deliberately. A connection torn down under a transfer is a
+/// *result* of this run -- restart bursts do exactly that, several times a run, on purpose -- while
+/// a tunnel handed the wrong bytes is a fault of the server, and the only one of the two worth
+/// failing the run over.
 enum Transferred {
     /// The echo came back, all of it this tunnel's own bytes.
     Echoed(u64),
@@ -395,17 +379,15 @@ enum Transferred {
 
 /// Pushes `bytes` through an accepted TCP tunnel and checks what comes back.
 ///
-/// The payload is this tunnel's own eight-byte tag, repeated, and every byte of
-/// the echo has to match the payload byte at the same offset. That is the whole
-/// cross-talk check: a tunnel handed another tunnel's data at any point of the
-/// transfer fails it, whatever else is true of the run.
+/// The payload is this tunnel's own eight-byte tag, repeated, and every byte of the echo has to
+/// match the payload byte at the same offset. That is the whole cross-talk check: a tunnel handed
+/// another tunnel's data at any point of the transfer fails it, whatever else is true of the run.
 async fn run_transfer(stream: &mut ClientStream, bytes: u32, tag: u64) -> Transferred {
     use bytes::Buf;
 
-    // One allocation for the whole transfer: `Bytes::slice` hands each chunk out
-    // as a view of it, where copying every 4096-byte chunk out of a buffer this
-    // function already owns is harness cost competing with the server it
-    // measures.
+    // One allocation for the whole transfer: `Bytes::slice` hands each chunk out as a view of it,
+    // where copying every 4096-byte chunk out of a buffer this function already owns is harness
+    // cost competing with the server it measures.
     let payload: Bytes = {
         let mut buffer = vec![0u8; bytes as usize];
         let tag = tag.to_be_bytes();
@@ -442,10 +424,9 @@ async fn run_transfer(stream: &mut ClientStream, bytes: u32, tag: u64) -> Transf
         }
     }
 
-    // Checked on whatever arrived, aborted or not: bytes that reached this
-    // tunnel from somewhere else are wrong however the tunnel then ended. The
-    // whole echo is compared, because a relay fault that mixes buffers after
-    // the first chunk leaves the first eight bytes intact.
+    // Checked on whatever arrived, aborted or not: bytes that reached this tunnel from somewhere
+    // else are wrong however the tunnel then ended. The whole echo is compared, because a relay
+    // fault that mixes buffers after the first chunk leaves the first eight bytes intact.
     if echoed.len() > payload.len() || echoed[..] != payload[..echoed.len()] {
         return Transferred::CrossTalk;
     }
@@ -457,9 +438,9 @@ async fn run_transfer(stream: &mut ClientStream, bytes: u32, tag: u64) -> Transf
 
 /// Drives one planned tunnel to whatever end it reaches.
 ///
-/// Nothing here panics on a failure of the tunnel: a connection aborted
-/// mid-transfer by a restart burst is a *result* of this run, not a fault of it,
-/// and the whole point of the harness is that those happen.
+/// Nothing here panics on a failure of the tunnel: a connection aborted mid-transfer by a restart
+/// burst is a *result* of this run, not a fault of it, and the whole point of the harness is that
+/// those happen.
 async fn run_tunnel(
     mut stream: ClientStream,
     plan: shape::TunnelPlan,
@@ -484,8 +465,8 @@ async fn run_tunnel(
 
     match plan.kind {
         TunnelKind::Blackhole => {
-            // D49: accepted, then closed at once with nothing sent. Reading must
-            // reach end of stream rather than fail.
+            // D49: accepted, then closed at once with nothing sent. Reading must reach end of
+            // stream rather than fail.
             let mut seen = 0usize;
             loop {
                 match timeout(RESPONSE_TIMEOUT, stream.recv_data()).await {
@@ -514,8 +495,8 @@ async fn run_tunnel(
             let quarter = datagram::quarter_stream_id(stream.id());
             let mut inbound = router.claim(quarter);
 
-            // A packet per kilobyte the plan asked for, capped: a UDP session in
-            // this data is a handful of DNS-sized exchanges, not a transfer.
+            // A packet per kilobyte the plan asked for, capped: a UDP session in this data is a
+            // handful of DNS-sized exchanges, not a transfer.
             let packets = (plan.bytes / 1024).clamp(1, 8);
             for index in 0..packets {
                 let payload = [&tag.to_be_bytes()[..], &index.to_be_bytes()[..]].concat();
@@ -527,18 +508,16 @@ async fn run_tunnel(
                 }
                 match timeout(Duration::from_secs(5), inbound.recv()).await {
                     Ok(Some(answer)) => {
-                        // The target echoes, so the answer is the payload,
-                        // tag and index both.
+                        // The target echoes, so the answer is the payload, tag and index both.
                         if answer[..] != payload[..] {
                             tally.bump(&tally.crosstalk);
                         } else {
                             tally.bump(&tally.udp_round_trips);
                         }
                     }
-                    // A connection that went away under the session, by a
-                    // restart burst or by its own planned close, is counted
-                    // as a TCP transfer cut short is. Only an answer missing
-                    // on a connection that is still open is lost.
+                    // A connection that went away under the session, by a restart burst or by its
+                    // own planned close, is counted as a TCP transfer cut short is. Only an answer
+                    // missing on a connection that is still open is lost.
                     Ok(None) | Err(_) if quic.close_reason().is_some() => {
                         tally.bump(&tally.tunnels_aborted);
                         break;
@@ -577,11 +556,10 @@ pub(crate) type Live = Arc<Mutex<Vec<quicapi::Connection>>>;
 
 /// The harness's own ceiling on how many connections it holds open at once.
 ///
-/// One permit is a connection's right to exist, taken before its handshake
-/// starts and given back the moment its transport is genuinely over -- the same
-/// span the server holds a roster slot for, so what this counts is what the
-/// server's `max_connections` counts. See [`CONNECTION_CEILING_SHARE`] for why
-/// there is a ceiling at all.
+/// One permit is a connection's right to exist, taken before its handshake starts and given back
+/// the moment its transport is genuinely over -- the same span the server holds a roster slot for,
+/// so what this counts is what the server's `max_connections` counts. See
+/// [`CONNECTION_CEILING_SHARE`] for why there is a ceiling at all.
 #[derive(Clone)]
 pub(crate) struct Slots {
     permits: Arc<Semaphore>,
@@ -598,11 +576,10 @@ impl Slots {
 
     /// Takes a slot, waiting no later than `until` for one.
     ///
-    /// `None` means the harness was at its ceiling for the whole of what was
-    /// left of the run window, so this connection is not opened at all. Waiting
-    /// happens inside the spawned driver rather than in the arrival loop on
-    /// purpose: a blocked arrival must not push every later arrival back with it
-    /// and turn one congested moment into a shifted schedule.
+    /// `None` means the harness was at its ceiling for the whole of what was left of the run
+    /// window, so this connection is not opened at all. Waiting happens inside the spawned driver
+    /// rather than in the arrival loop on purpose: a blocked arrival must not push every later
+    /// arrival back with it and turn one congested moment into a shifted schedule.
     async fn take(
         &self,
         until: Instant,
@@ -637,9 +614,9 @@ fn skip_remaining(tally: &Tally, plan: &shape::ConnectionPlan, done: usize) {
         .fetch_add((plan.tunnels.len() - done) as u64, Ordering::Relaxed);
 }
 
-/// What every connection driver shares: the server, its targets, the counters,
-/// the connections a burst may abort, the slots, the run's three instants, and
-/// the keep-alive an `Outlive` connection's client sends.
+/// What every connection driver shares: the server, its targets, the counters, the connections a
+/// burst may abort, the slots, the run's three instants, and the keep-alive an `Outlive`
+/// connection's client sends.
 #[derive(Clone)]
 pub(crate) struct Run {
     pub(crate) server: Arc<TestServer>,
@@ -653,22 +630,19 @@ pub(crate) struct Run {
     pub(crate) keep_alive: Duration,
 }
 
-/// A client whose transport sends a keep-alive every `interval`, for a
-/// connection planned to outlive the run.
+/// A client whose transport sends a keep-alive every `interval`, for a connection planned to
+/// outlive the run.
 ///
-/// [`Ending::Outlive`] is a connection still open when the server shuts down.
-/// The replay's other clients use quinn's default transport, which sends no
-/// keep-alive, and the lab server sends none (`keep_alive_interval = 0`), so
-/// without one the server's idle timer ends the connection one lab idle
-/// timeout after its last tunnel, long before the shutdown, and the log calls
-/// it idle.
+/// [`Ending::Outlive`] is a connection still open when the server shuts down. The replay's other
+/// clients use quinn's default transport, which sends no keep-alive, and the lab server sends none
+/// (`keep_alive_interval = 0`), so without one the server's idle timer ends the connection one lab
+/// idle timeout after its last tunnel, long before the shutdown, and the log calls it idle.
 ///
-/// `tests/common` has no constructor that both takes a transport and returns
-/// a failed handshake as a value, so `H3Client::connect_on`, which panics on
-/// one, runs in a task of its own under the bound every handshake here has. A
-/// panic or the bound is a handshake that produced no client. A handshake
-/// still running at the bound is left to finish in its task, whose client then
-/// closes with code 0 as it drops.
+/// `tests/common` has no constructor that both takes a transport and returns a failed handshake as
+/// a value, so `H3Client::connect_on`, which panics on one, runs in a task of its own under the
+/// bound every handshake here has. A panic or the bound is a handshake that produced no client. A
+/// handshake still running at the bound is left to finish in its task, whose client then closes
+/// with code 0 as it drops.
 async fn connect_kept_alive(
     server: &Arc<TestServer>,
     interval: Duration,
@@ -701,10 +675,10 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
         keep_alive,
     } = run;
 
-    // A restart burst is a client that came back: whatever it was holding is
-    // gone. Aborting a predecessor here rather than at plan time is what puts a
-    // transfer genuinely in flight when the abort lands. Before the slot is
-    // taken, so the burst's own victim is what makes room for it.
+    // A restart burst is a client that came back: whatever it was holding is gone. Aborting a
+    // predecessor here rather than at plan time is what puts a transfer genuinely in flight when
+    // the abort lands. Before the slot is taken, so the burst's own victim is what makes room for
+    // it.
     if plan.in_burst {
         let victim = live.lock().expect("live lock").pop();
         if let Some(victim) = victim {
@@ -719,10 +693,10 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
         return;
     };
 
-    // Not a panic, on any path. A handshake the server refused because it was
-    // full, one it evicted to make room (D76), and one whose packets never got
-    // there are all outcomes a lossy run is entitled to produce. Which one it
-    // was is kept, because only the last of the three is the path.
+    // Not a panic, on any path. A handshake the server refused because it was full, one it evicted
+    // to make room (D76), and one whose packets never got there are all outcomes a lossy run is
+    // entitled to produce. Which one it was is kept, because only the last of the three is the
+    // path.
     let connected = if plan.ending == Ending::Outlive {
         connect_kept_alive(&server, keep_alive).await
     } else {
@@ -751,10 +725,9 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
     live.lock().expect("live lock").push(quic.clone());
     let router = Router::spawn(quic.clone(), tally.clone());
 
-    // The slot goes back when the transport is over, which is not when the
-    // driver below stops using it: a connection whose plan ends in silence is
-    // reclaimed by the server's idle timer long before the run's release
-    // instants come round, and holding its slot until then would have the
+    // The slot goes back when the transport is over, which is not when the driver below stops using
+    // it: a connection whose plan ends in silence is reclaimed by the server's idle timer long
+    // before the run's release instants come round, and holding its slot until then would have the
     // harness counting connections the server has already let go of.
     tokio::spawn({
         let quic = quic.clone();
@@ -772,13 +745,11 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
     for (index, tunnel) in plan.tunnels.iter().enumerate() {
         sleep_until(started + Duration::from_millis(tunnel.at_ms)).await;
 
-        // A connection's target slot maps straight onto the pool, without a
-        // per-connection offset. Offsetting would spread the load evenly and
-        // that is the wrong shape: the capture is one device's traffic, so its
-        // popular targets are popular on *every* connection -- one target takes
-        // a seventh of all tunnels and ten take two thirds. Spreading would
-        // turn that into a flat scan and lose the per-target socket pressure
-        // that goes with concentration.
+        // A connection's target slot maps straight onto the pool, without a per-connection offset.
+        // Offsetting would spread the load evenly and that is the wrong shape: the capture is one
+        // device's traffic, so its popular targets are popular on *every* connection -- one target
+        // takes a seventh of all tunnels and ten take two thirds. Spreading would turn that into a
+        // flat scan and lose the per-target socket pressure that goes with concentration.
         let slot = tunnel.target;
         let request = match tunnel.kind {
             TunnelKind::Udp => {
@@ -790,12 +761,11 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
         tally.bump(&tally.tunnels_requested);
         let stream = match client.send.send_request(request).await {
             Ok(stream) => stream,
-            // The connection is gone -- aborted by a burst, or closed under us.
-            // Everything this connection had left to do goes with it, which is
-            // counted rather than left as a gap between what was planned and
-            // what the server saw: a burst that lands on a connection carrying
-            // hundreds of tunnels takes all of them, and that is a real effect
-            // worth being able to see in the numbers.
+            // The connection is gone -- aborted by a burst, or closed under us. Everything this
+            // connection had left to do goes with it, which is counted rather than left as a gap
+            // between what was planned and what the server saw: a burst that lands on a connection
+            // carrying hundreds of tunnels takes all of them, and that is a real effect worth being
+            // able to see in the numbers.
             Err(_) => {
                 tally.bump(&tally.tunnels_failed);
                 skip_remaining(&tally, &plan, index + 1);
@@ -815,17 +785,16 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
         )));
     }
 
-    // Let the transfers finish, but no longer than the connection was planned
-    // to be active: a connection that ends mid-transfer is exactly what a
-    // restart looks like from the server's side.
+    // Let the transfers finish, but no longer than the connection was planned to be active: a
+    // connection that ends mid-transfer is exactly what a restart looks like from the server's
+    // side.
     //
-    // The transfers are not cut short when the window closes, and that is a
-    // decision rather than an oversight: cutting them would change what every
-    // tier executes, and this run's whole premise is that the tiers differ only
-    // in the path. So a connection that is still working is counted instead --
-    // it goes on holding its slot while its tunnels run down their own timeouts,
-    // and `overran their window` is what says how far a path pushed one past the
-    // lifetime it was planned for.
+    // The transfers are not cut short when the window closes, and that is a decision rather than an
+    // oversight: cutting them would change what every tier executes, and this run's whole premise
+    // is that the tiers differ only in the path. So a connection that is still working is counted
+    // instead -- it goes on holding its slot while its tunnels run down their own timeouts, and
+    // `overran their window` is what says how far a path pushed one past the lifetime it was
+    // planned for.
     let deadline = started + Duration::from_millis(plan.active_ms);
     let finished = timeout(
         deadline.saturating_duration_since(Instant::now()),
@@ -853,16 +822,15 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
             tally.bump(&tally.ended_peer_close);
         }
         Ending::ProtocolViolation => {
-            // H3_GENERAL_PROTOCOL_ERROR: what a client sends when it decides the
-            // server broke the protocol. The reason is left empty, so the
-            // server's log line names the code and nothing this test invented.
+            // H3_GENERAL_PROTOCOL_ERROR: what a client sends when it decides the server broke the
+            // protocol. The reason is left empty, so the server's log line names the code and
+            // nothing this test invented.
             quic.close(quicapi::VarInt::from_u32(0x101), b"");
             tally.bump(&tally.ended_violation);
         }
         Ending::Idle => {
-            // Say nothing at all and hold the connection open: the server's idle
-            // timer is what ends it, which is how a client that switched
-            // networks or exited leaves.
+            // Say nothing at all and hold the connection open: the server's idle timer is what ends
+            // it, which is how a client that switched networks or exited leaves.
             tally.bump(&tally.ended_idle);
             sleep_until(idle_release).await;
         }
@@ -876,20 +844,18 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
         }
     }
 
-    // Letting go of the client is not a neutral act. Dropping an `H3Client`
-    // closes its connection with code 0, so the server sees a peer close. A
-    // client that has merely gone quiet sends no such thing; it stops sending,
-    // and nothing else.
+    // Letting go of the client is not a neutral act. Dropping an `H3Client` closes its connection
+    // with code 0, so the server sees a peer close. A client that has merely gone quiet sends no
+    // such thing; it stops sending, and nothing else.
     //
-    // On a path with a round trip the release instants above can come while
-    // the connection still works.
+    // On a path with a round trip the release instants above can come while the connection still
+    // works.
     //
-    // So the client is handed to a task that lets go of it only once the
-    // connection is genuinely over, however it ends -- the close above, the
-    // server's idle timer, or the server's shutdown at the end of the run. For
-    // the two endings that close explicitly this resolves at once and nothing
-    // changes. The endpoint goes with it, which is also why a quiet client keeps
-    // its socket for as long as production's would.
+    // So the client is handed to a task that lets go of it only once the connection is genuinely
+    // over, however it ends -- the close above, the server's idle timer, or the server's shutdown
+    // at the end of the run. For the two endings that close explicitly this resolves at once and
+    // nothing changes. The endpoint goes with it, which is also why a quiet client keeps its socket
+    // for as long as production's would.
     if plan.ending != Ending::Outlive && quic.close_reason().is_none() {
         tally.bump(&tally.handed_over_live);
     }
@@ -899,15 +865,14 @@ pub(crate) async fn run_connection(run: Run, plan: shape::ConnectionPlan, connec
     });
 }
 
-/// Awaits every handle in order, so all of them are finished before the caller
-/// moves on: `futures::future::join_all` without the dependency.
+/// Awaits every handle in order, so all of them are finished before the caller moves on:
+/// `futures::future::join_all` without the dependency.
 ///
-/// With `resume_panics`, a task's panic is resumed here. tokio catches a panic
-/// inside a spawned task and leaves it in the `JoinHandle`, so without this the
-/// only trace is a message on stderr and a run that quietly did less than it
-/// planned, which is indistinguishable from a finding. The connection drivers
-/// are joined that way. The tunnel bodies are not: they are supposed to be
-/// torn down mid-flight.
+/// With `resume_panics`, a task's panic is resumed here. tokio catches a panic inside a spawned
+/// task and leaves it in the `JoinHandle`, so without this the only trace is a message on stderr
+/// and a run that quietly did less than it planned, which is indistinguishable from a finding. The
+/// connection drivers are joined that way. The tunnel bodies are not: they are supposed to be torn
+/// down mid-flight.
 pub(crate) async fn join_all(handles: Vec<tokio::task::JoinHandle<()>>, resume_panics: bool) {
     for handle in handles {
         if let Err(error) = handle.await

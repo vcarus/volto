@@ -1,18 +1,16 @@
-//! Where the password goes: never onto a command line, and printed only on a
-//! terminal. Also the rule that every tool is called by its name.
+//! Where the password goes: never onto a command line, and printed only on a terminal. Also the
+//! rule that every tool is called by its name.
 
 use super::*;
 
-/// The password never appears on the argument vector of a program the
-/// installer runs.
+/// The password never appears on the argument vector of a program the installer runs.
 ///
-/// `/proc/<pid>/cmdline` is readable by every local user. Both runs here,
-/// `--print-config` and a first install, have the recorders' directory as
-/// their whole `PATH`, and every tool they run is recorded. A tool with no
-/// recorder is not found and is named in `missing`, which fails the test, so
-/// a new tool cannot take the password unseen. A tool called by its absolute
-/// path is out of a recorder's reach; `the_installer_calls_no_tool_by_its_path`
-/// holds the script to the calls that must be made that way.
+/// `/proc/<pid>/cmdline` is readable by every local user. Both runs here, `--print-config` and a
+/// first install, have the recorders' directory as their whole `PATH`, and every tool they run is
+/// recorded. A tool with no recorder is not found and is named in `missing`, which fails the test,
+/// so a new tool cannot take the password unseen. A tool called by its absolute path is out of a
+/// recorder's reach; `the_installer_calls_no_tool_by_its_path` holds the script to the calls that
+/// must be made that way.
 #[test]
 fn the_password_is_on_no_command_line_the_installer_runs() {
     const SECRET: &str = "argv-canary-4f1e9";
@@ -31,9 +29,9 @@ fn the_password_is_on_no_command_line_the_installer_runs() {
     let recorders = plant_argv_recorders(&root.join("recorders"), &stubs, &planted);
     let missing = root.join("missing");
 
-    // A bash older than 4, such as the 3.2 macOS ships as /bin/bash, runs no
-    // handle and records nothing. That fails here, naming the bash, rather
-    // than letting the runs below pass with no tool recorded as missing.
+    // A bash older than 4, such as the 3.2 macOS ships as /bin/bash, runs no handle and records
+    // nothing. That fails here, naming the bash, rather than letting the runs below pass with no
+    // tool recorded as missing.
     let bash = real_tool("bash");
     let probe = run_within_deadline(
         record_missing_commands(&mut Command::new(&bash), &missing)
@@ -103,14 +101,12 @@ fn the_password_is_on_no_command_line_the_installer_runs() {
     );
 }
 
-/// The installer runs no tool by its absolute path, which a recorder on
-/// `PATH` cannot see, except the three that must be: `"$BINARY"`, the volto it
-/// was handed, asked for `--help` and `--check-config` and, with
-/// `--ech-public-name`, for the ECH key (`ech-keygen`); `"$BIN"`, the
-/// installed one, asked for `--version` and for the ECHConfigList of the key
-/// the config names (`ech-config`); and `"$1"` in
-/// `check_config_as_the_unit`, which is `$BINARY` again. None of the three is
-/// given the password.
+/// The installer runs no tool by its absolute path, which a recorder on `PATH` cannot see, except
+/// the three that must be: `"$BINARY"`, the volto it was handed, asked for `--help` and
+/// `--check-config` and, with `--ech-public-name`, for the ECH key (`ech-keygen`); `"$BIN"`, the
+/// installed one, asked for `--version` and for the ECHConfigList of the key the config names
+/// (`ech-config`); and `"$1"` in `check_config_as_the_unit`, which is `$BINARY` again. None of the
+/// three is given the password.
 ///
 /// This one is a text check, because a run cannot show a call that bypasses
 /// `PATH`: the call reaches the real tool, and nothing records it.
@@ -140,8 +136,7 @@ fn the_installer_calls_no_tool_by_its_path() {
                         .chars()
                         .all(|ch| ch.is_ascii_alphanumeric() || "_{}".contains(ch))
             });
-            // A path written out, quoted or not, or built from a variable
-            // (`"$DIR/tool"`).
+            // A path written out, quoted or not, or built from a variable (`"$DIR/tool"`).
             let path = unquoted.starts_with('/')
                 || unquoted.starts_with("./")
                 || unquoted.starts_with("../")
@@ -167,8 +162,8 @@ fn the_installer_calls_no_tool_by_its_path() {
     );
 }
 
-/// Runs the full install path with no password given, so the installer
-/// generates one, with stdout a pipe as under the update timer.
+/// Runs the full install path with no password given, so the installer generates one, with stdout a
+/// pipe as under the update timer.
 fn run_install_generating_the_password(root: &Path, stubs: &Path) -> Output {
     run_within_deadline(
         installer(&installer_script())
@@ -185,10 +180,9 @@ fn run_install_generating_the_password(root: &Path, stubs: &Path) -> Output {
 
 /// A generated password is not printed when stdout is not a terminal.
 ///
-/// The update timer runs a first install when the config is missing, and its
-/// output goes to the journal of `volto-deploy.service`, which the `adm` and
-/// `systemd-journal` groups read. The policy line then names the config file
-/// in place of the password.
+/// The update timer runs a first install when the config is missing, and its output goes to the
+/// journal of `volto-deploy.service`, which the `adm` and `systemd-journal` groups read. The policy
+/// line then names the config file in place of the password.
 #[test]
 fn a_generated_password_is_not_printed_without_a_terminal() {
     let root = host_root("password-pipe");
@@ -213,13 +207,11 @@ fn a_generated_password_is_not_printed_without_a_terminal() {
     );
 }
 
-/// A run without a terminal does not replace the password of a host that
-/// already has an install.
+/// A run without a terminal does not replace the password of a host that already has an install.
 ///
-/// Deleting `config.toml` and re-running regenerates the config. When the
-/// re-run is the timer's, a generated password would replace every client's
-/// credential and be printed only to the journal, so such a run stops before
-/// anything changes; with the password given it goes ahead.
+/// Deleting `config.toml` and re-running regenerates the config. When the re-run is the timer's, a
+/// generated password would replace every client's credential and be printed only to the journal,
+/// so such a run stops before anything changes; with the password given it goes ahead.
 #[test]
 fn a_run_without_a_terminal_does_not_replace_the_password_silently() {
     let root = host_root("password-silent");

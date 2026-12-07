@@ -14,19 +14,18 @@ fn timer_at(deadline: tokio::time::Instant) -> Pin<Box<tokio::time::Sleep>> {
 
 /// A source the peer keeps ready must not carry a session past its deadline.
 ///
-/// The regression this exists for: `timeout_at` polls the future it wraps
-/// first and returns its value without consulting the clock, so a peer that
-/// always had another payload queued was never measured against the deadline
-/// at all. A thousand ready polls is a flood in miniature, and not one of
-/// them may buy the session a step. A clock that then jumps hours past the
-/// deadline, as a resumed VM's does, lands on the same answer.
+/// The regression this exists for: `timeout_at` polls the future it wraps first and returns its
+/// value without consulting the clock, so a peer that always had another payload queued was never
+/// measured against the deadline at all. A thousand ready polls is a flood in miniature, and not
+/// one of them may buy the session a step. A clock that then jumps hours past the deadline, as a
+/// resumed VM's does, lands on the same answer.
 #[tokio::test(start_paused = true)]
 async fn a_source_that_is_always_ready_does_not_step_over_the_deadline() {
     let budget = Duration::from_secs(180);
     let deadline = tokio::time::Instant::now() + budget;
 
-    // The deadline itself is already late enough: the comparison is `>=`,
-    // so a session does not get one more pass for landing exactly on it.
+    // The deadline itself is already late enough: the comparison is `>=`, so a session does not get
+    // one more pass for landing exactly on it.
     tokio::time::advance(budget).await;
 
     for step in 0..1000 {
@@ -56,9 +55,9 @@ async fn a_source_that_is_always_ready_does_not_step_over_the_deadline() {
 
 /// Work that arrives before the deadline is still served.
 ///
-/// The other half of the clock read, and the one that would turn a bound
-/// into a bug: a session with a millisecond left is a working session, and
-/// the packet in its queue belongs to the target, not to the floor.
+/// The other half of the clock read, and the one that would turn a bound into a bug: a session with
+/// a millisecond left is a working session, and the packet in its queue belongs to the target, not
+/// to the floor.
 #[tokio::test(start_paused = true)]
 async fn work_that_beats_the_deadline_is_served() {
     let budget = Duration::from_secs(180);
@@ -75,10 +74,9 @@ async fn work_that_beats_the_deadline_is_served() {
 
 /// A silent session ends at its deadline, and not a millisecond before.
 ///
-/// Nothing is ready here, which is the ordinary case the timer serves: the
-/// wait is still unresolved a millisecond short of the budget, and over at
-/// the budget. Auto-advance carries the paused clock through both without a
-/// real millisecond passing.
+/// Nothing is ready here, which is the ordinary case the timer serves: the wait is still unresolved
+/// a millisecond short of the budget, and over at the budget. Auto-advance carries the paused clock
+/// through both without a real millisecond passing.
 #[tokio::test(start_paused = true)]
 async fn a_silent_session_ends_at_its_deadline_and_not_before() {
     let budget = Duration::from_secs(180);
@@ -110,10 +108,9 @@ async fn a_silent_session_ends_at_its_deadline_and_not_before() {
     );
 }
 
-/// A session's timer is kept across waits and is not moved when the deadline
-/// moves, so it fires at a deadline the session has since left behind. That
-/// must not end the wait: the wait is unresolved a millisecond short of the
-/// real deadline and over at it, with the one timer serving both waits.
+/// A session's timer is kept across waits and is not moved when the deadline moves, so it fires at
+/// a deadline the session has since left behind. That must not end the wait: the wait is unresolved
+/// a millisecond short of the real deadline and over at it, with the one timer serving both waits.
 #[tokio::test(start_paused = true)]
 async fn a_timer_set_for_an_earlier_deadline_does_not_end_the_wait_early() {
     let budget = Duration::from_secs(180);
@@ -139,8 +136,7 @@ async fn a_timer_set_for_an_earlier_deadline_does_not_end_the_wait_early() {
     assert_eq!(tokio::time::Instant::now(), deadline);
 }
 
-/// Work that arrives after the kept timer fired, and before the deadline, is
-/// served.
+/// Work that arrives after the kept timer fired, and before the deadline, is served.
 #[tokio::test(start_paused = true)]
 async fn work_that_arrives_after_an_early_timer_is_served() {
     let now = tokio::time::Instant::now();
@@ -157,8 +153,8 @@ async fn work_that_arrives_after_an_early_timer_is_served() {
     );
 }
 
-/// The bound does not rest on the timer being set at or before the deadline:
-/// a timer found set later is set back, and the wait ends at the deadline.
+/// The bound does not rest on the timer being set at or before the deadline: a timer found set
+/// later is set back, and the wait ends at the deadline.
 #[tokio::test(start_paused = true)]
 async fn a_timer_set_later_than_the_deadline_is_set_back() {
     let budget = Duration::from_secs(180);
@@ -177,8 +173,8 @@ async fn a_timer_set_later_than_the_deadline_is_set_back() {
     );
 }
 
-/// A loopback connection whose client side gives each stream a receive
-/// window of `window` bytes, returned as the client's side and the server's.
+/// A loopback connection whose client side gives each stream a receive window of `window` bytes,
+/// returned as the client's side and the server's.
 async fn loopback_pair_with_client_window(
     window: u32,
 ) -> (crate::quicapi::Connection, crate::quicapi::Connection) {
@@ -212,14 +208,13 @@ async fn loopback_pair_with_client_window(
     )
 }
 
-/// The context of a session on `server` whose peer sent no
-/// SETTINGS_H3_DATAGRAM, so every packet goes out as a capsule.
+/// The context of a session on `server` whose peer sent no SETTINGS_H3_DATAGRAM, so every packet
+/// goes out as a capsule.
 fn capsule_context(server: crate::quicapi::Connection) -> Context {
     context(server, false)
 }
 
-/// The context of a session on `server`, whose peer sent
-/// SETTINGS_H3_DATAGRAM or did not.
+/// The context of a session on `server`, whose peer sent SETTINGS_H3_DATAGRAM or did not.
 fn context(server: crate::quicapi::Connection, h3_datagram: bool) -> Context {
     let config: crate::config::Config = toml::from_str(
         r#"
@@ -242,9 +237,9 @@ fn context(server: crate::quicapi::Connection, h3_datagram: bool) -> Context {
     )
 }
 
-/// A DATAGRAM capsule with Context ID 0 and a payload one byte longer than a
-/// UDP datagram can carry ends the session as malformed, and resets the
-/// request stream with H3_DATAGRAM_ERROR in both directions (RFC 9298 §5).
+/// A DATAGRAM capsule with Context ID 0 and a payload one byte longer than a UDP datagram can carry
+/// ends the session as malformed, and resets the request stream with H3_DATAGRAM_ERROR in both
+/// directions (RFC 9298 §5).
 #[tokio::test]
 async fn an_oversized_capsule_payload_aborts_the_session() {
     let (client, server) = loopback_pair_with_client_window(1 << 20).await;
@@ -289,14 +284,13 @@ async fn an_oversized_capsule_payload_aborts_the_session() {
     );
 }
 
-/// A client that stops reading the request stream ends the session, on the
-/// datagram path too and while the target keeps sending (D87).
+/// A client that stops reading the request stream ends the session, on the datagram path too and
+/// while the target keeps sending (D87).
 ///
-/// There the server writes nothing on the request stream, so no write meets
-/// the STOP_SENDING, and every packet from the target pushes the idle
-/// deadline out. The client neither resets nor finishes its own half. The
-/// session must end as a client abort well before `BUDGET` could, and stop
-/// the client's half with the client's own code.
+/// There the server writes nothing on the request stream, so no write meets the STOP_SENDING, and
+/// every packet from the target pushes the idle deadline out. The client neither resets nor
+/// finishes its own half. The session must end as a client abort well before `BUDGET` could, and
+/// stop the client's half with the client's own code.
 #[tokio::test]
 async fn a_stop_sending_ends_a_session_whose_target_keeps_sending() {
     const BUDGET: Duration = Duration::from_secs(2);
@@ -304,8 +298,8 @@ async fn a_stop_sending_ends_a_session_whose_target_keeps_sending() {
 
     let (client, server) = loopback_pair_with_client_window(1 << 20).await;
     let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
-    // An empty DATA frame, which makes the stream known to the server and
-    // which a tunnel's reader skips.
+    // An empty DATA frame, which makes the stream known to the server and which a tunnel's reader
+    // skips.
     send.write_all(&[0, 0])
         .await
         .expect("write the client's bytes");
@@ -330,8 +324,8 @@ async fn a_stop_sending_ends_a_session_whose_target_keeps_sending() {
         }
     });
 
-    // The client stops reading once a packet of the target has reached it
-    // as a datagram, so the stop finds a session that is carrying.
+    // The client stops reading once a packet of the target has reached it as a datagram, so the
+    // stop finds a session that is carrying.
     let datagrams = client.clone();
     let stopper = tokio::spawn(async move {
         datagrams
@@ -362,15 +356,14 @@ async fn a_stop_sending_ends_a_session_whose_target_keeps_sending() {
     drop(client);
 }
 
-/// On the capsule path the idle timeout counts from the end of the write
-/// that carried the last packet to the client, not from the packet's
-/// arrival: the timeout covers the wait for work and not the work.
+/// On the capsule path the idle timeout counts from the end of the write that carried the last
+/// packet to the client, not from the packet's arrival: the timeout covers the wait for work and
+/// not the work.
 ///
-/// The client's stream window is smaller than the one capsule, so the
-/// write lasts until the client reads, `WRITE` after the packet arrived.
-/// The session must then live one whole `BUDGET` past the write. Counted
-/// from the arrival, it ends `BUDGET` after the packet, which is before
-/// the check below. Real time, because the write waits on the loopback.
+/// The client's stream window is smaller than the one capsule, so the write lasts until the client
+/// reads, `WRITE` after the packet arrived. The session must then live one whole `BUDGET` past the
+/// write. Counted from the arrival, it ends `BUDGET` after the packet, which is before the check
+/// below. Real time, because the write waits on the loopback.
 #[tokio::test]
 async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
     const BUDGET: Duration = Duration::from_secs(1);
@@ -379,8 +372,8 @@ async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
 
     let (client, server) = loopback_pair_with_client_window(1000).await;
     let (mut send, mut recv) = client.open_bi().await.expect("open a request stream");
-    // An empty DATA frame, which makes the stream known to the server and
-    // which a tunnel's reader skips.
+    // An empty DATA frame, which makes the stream known to the server and which a tunnel's reader
+    // skips.
     send.write_all(&[0, 0])
         .await
         .expect("write the client's bytes");
@@ -394,8 +387,7 @@ async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
     let (socket, target) = block::socket_pair().await;
     let mut session = Session::new(stream, socket, inbound, &ctx);
 
-    // A DATA frame header of three bytes, type 0 and a two-byte length, in
-    // front of the capsule.
+    // A DATA frame header of three bytes, type 0 and a two-byte length, in front of the capsule.
     let frame_len =
         3 + crate::capsule::encode_datagram(datagram::CONTEXT_ID_UDP_PAYLOAD, &packet).len();
     target.send(&packet).await.expect("the target sends");
@@ -428,16 +420,14 @@ async fn the_idle_timeout_counts_from_the_end_of_a_capsule_write() {
     drop((send, client));
 }
 
-/// A burst takes at most `BURST` events, and ends at the first step that
-/// ends the session.
+/// A burst takes at most `BURST` events, and ends at the first step that ends the session.
 ///
-/// The bound is what lets the other two sources and the idle deadline be
-/// read between bursts; the early end is what keeps a closed or aborted
-/// session from handling another packet.
+/// The bound is what lets the other two sources and the idle deadline be read between bursts; the
+/// early end is what keeps a closed or aborted session from handling another packet.
 #[test]
 fn a_burst_is_bounded_and_ends_with_the_session() {
-    // Counted over a range past the bound, so a burst with no bound fails
-    // here rather than running for ever.
+    // Counted over a range past the bound, so a burst with no bound fails here rather than running
+    // for ever.
     let taken = (1..=4 * BURST)
         .take_while(|&handled| burst_continues(handled, Step::Continue))
         .count();
@@ -452,20 +442,17 @@ fn a_burst_is_bounded_and_ends_with_the_session() {
     }
 }
 
-/// One rule for both directions: an error about one packet costs that
-/// packet, and an error about the socket ends the session.
+/// One rule for both directions: an error about one packet costs that packet, and an error about
+/// the socket ends the session.
 ///
-/// RFC 9298 §5: a payload the link cannot carry is discarded, not a reason
-/// to end the session. RFC 9298 §3.1 requires the request stream to be
-/// closed when the socket itself is reported unusable, which is what
-/// `ECONNREFUSED` from an ICMP port-unreachable means. Both the send side
-/// and the read side ask [`is_per_packet_error`], so the verdicts below
-/// hold both.
+/// RFC 9298 §5: a payload the link cannot carry is discarded, not a reason to end the session. RFC
+/// 9298 §3.1 requires the request stream to be closed when the socket itself is reported unusable,
+/// which is what `ECONNREFUSED` from an ICMP port-unreachable means. Both the send side and the
+/// read side ask [`is_per_packet_error`], so the verdicts below hold both.
 ///
-/// Tested as a pure function because the condition cannot be produced on
-/// loopback: `EMSGSIZE` needs the DF bit, which is a no-op on macOS, and a
-/// Linux loopback MTU is far larger than anything a test would send. The
-/// codes below are POSIX and defined on both hosts.
+/// Tested as a pure function because the condition cannot be produced on loopback: `EMSGSIZE` needs
+/// the DF bit, which is a no-op on macOS, and a Linux loopback MTU is far larger than anything a
+/// test would send. The codes below are POSIX and defined on both hosts.
 #[test]
 fn a_per_packet_error_on_the_read_side_does_not_end_the_session() {
     for code in [Errno::MSGSIZE, Errno::PERM, Errno::ACCESS, Errno::NOBUFS] {

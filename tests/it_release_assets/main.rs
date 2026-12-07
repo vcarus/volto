@@ -1,7 +1,6 @@
 //! The release plumbing, which otherwise only fails at tag time.
 //!
-//! Each test reads tracked files as text and pins a relationship between two of
-//! them.
+//! Each test reads tracked files as text and pins a relationship between two of them.
 
 #[path = "../common/scripts.rs"]
 mod scripts;
@@ -33,15 +32,13 @@ fn indentation(line: &str) -> usize {
 
 /// The code lines of the YAML file at `relative` in the checkout, in order.
 ///
-/// A blank line and a comment line are dropped, and so is a shell comment
-/// inside a `run:` block, which reads the same. A command spread over lines
-/// with trailing backslashes is folded into one line first. Each line keeps
-/// its indentation, which is how [`nested`] finds a job or a step. Every test
-/// that reads a workflow, a composite action or `.github/dependabot.yml` reads
-/// it through this, so text in a comment never satisfies a check. The one
-/// exception is [`every_copy_of_the_msrv_is_the_one_cargo_toml_declares`],
-/// which holds the prose copies of the MSRV as well, and one of them is a
-/// comment in `ci.yml`.
+/// A blank line and a comment line are dropped, and so is a shell comment inside a `run:` block,
+/// which reads the same. A command spread over lines with trailing backslashes is folded into one
+/// line first. Each line keeps its indentation, which is how [`nested`] finds a job or a step.
+/// Every test that reads a workflow, a composite action or `.github/dependabot.yml` reads it
+/// through this, so text in a comment never satisfies a check. The one exception is
+/// [`every_copy_of_the_msrv_is_the_one_cargo_toml_declares`], which holds the prose copies of the
+/// MSRV as well, and one of them is a comment in `ci.yml`.
 fn yaml_code(relative: &str) -> Vec<String> {
     read_text(&repo_root().join(relative))
         .replace("\\\n", " ")
@@ -67,8 +64,7 @@ fn workflow_code(name: &str) -> Vec<String> {
     yaml_code(&format!(".github/workflows/{name}"))
 }
 
-/// The lines nested under `lines[at]`: the lines after it, up to the first
-/// one indented no deeper.
+/// The lines nested under `lines[at]`: the lines after it, up to the first one indented no deeper.
 fn nested(lines: &[String], at: usize) -> &[String] {
     let depth = indentation(&lines[at]);
     let end = lines[at + 1..]
@@ -97,8 +93,8 @@ fn job_code(name: &str, job: &str) -> Vec<String> {
         .collect()
 }
 
-/// The steps under the first `steps:` key of `lines`, each as its lines
-/// trimmed. `what` names the file or job in a failure.
+/// The steps under the first `steps:` key of `lines`, each as its lines trimmed. `what` names the
+/// file or job in a failure.
 fn steps_in(lines: &[String], what: &str) -> Vec<Vec<String>> {
     let start = lines
         .iter()
@@ -184,8 +180,8 @@ fn run_block(step: &[String]) -> &[String] {
     &step[at + 1..]
 }
 
-/// The code lines of `.github/workflows/<name>` nested under its trigger
-/// `key` (`push`, `pull_request`), each trimmed.
+/// The code lines of `.github/workflows/<name>` nested under its trigger `key` (`push`,
+/// `pull_request`), each trimmed.
 fn trigger_code(name: &str, key: &str) -> Vec<String> {
     let code = workflow_code(name);
     let header = format!("  {key}:");

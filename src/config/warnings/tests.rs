@@ -2,8 +2,8 @@ use super::*;
 
 use crate::config::tests::{assert_valid_apart_from_certs, parse};
 
-/// Zero disables keep-alives rather than failing the ratio check — but it is
-/// warned about, because behind a relay it is how idle connections die.
+/// Zero disables keep-alives rather than failing the ratio check — but it is warned about, because
+/// behind a relay it is how idle connections die.
 #[test]
 fn disabling_keep_alives_is_allowed_but_warned_about() {
     let cfg = parse("[limits]\nkeep_alive_interval = 0");
@@ -18,10 +18,9 @@ fn disabling_keep_alives_is_allowed_but_warned_about() {
     );
 }
 
-/// The reason the keep-alive warning gives holds only when the idle timeout
-/// outlasts the relay's 30 s conntrack expiry. At 30 or below the idle
-/// timeout fires first and both ends know the connection is gone, so the
-/// warning stops before the reason; above 30 it is the whole text.
+/// The reason the keep-alive warning gives holds only when the idle timeout outlasts the relay's 30
+/// s conntrack expiry. At 30 or below the idle timeout fires first and both ends know the
+/// connection is gone, so the warning stops before the reason; above 30 it is the whole text.
 #[test]
 fn the_keep_alive_warning_gives_its_reason_only_where_it_holds() {
     const WARNING: &str = "limits.keep_alive_interval = 0 disables QUIC keep-alives: \
@@ -53,9 +52,9 @@ fn the_keep_alive_warning_gives_its_reason_only_where_it_holds() {
     }
 }
 
-/// With discovery off there is no search to bound, and a key the operator
-/// wrote deserves a word about why nothing changed. That holds for a
-/// written value equal to the default too: the operator still set it.
+/// With discovery off there is no search to bound, and a key the operator wrote deserves a word
+/// about why nothing changed. That holds for a written value equal to the default too: the operator
+/// still set it.
 #[test]
 fn an_mtu_upper_bound_without_discovery_is_allowed_but_warned_about() {
     let cfg = parse("[limits]\nmtu_discovery = false\nmtu_upper_bound = 1464");
@@ -99,8 +98,8 @@ fn pinning_the_mtu_is_allowed_but_warned_about() {
     );
 }
 
-/// The open-proxy warning is the single most important thing an operator can
-/// be told at startup, so it is asserted rather than assumed.
+/// The open-proxy warning is the single most important thing an operator can be told at startup, so
+/// it is asserted rather than assumed.
 #[test]
 fn an_empty_user_list_warns_about_being_an_open_proxy() {
     let warnings = parse("").warnings();
@@ -173,9 +172,8 @@ fn a_replaced_password_draws_no_placeholder_warning() {
     );
 }
 
-/// A certificate and its private key in a directory of their own, which is
-/// removed with everything in it when this is dropped, however the test
-/// ends.
+/// A certificate and its private key in a directory of their own, which is removed with everything
+/// in it when this is dropped, however the test ends.
 struct Minted {
     dir: std::path::PathBuf,
     cert: std::path::PathBuf,
@@ -197,9 +195,8 @@ fn minted_certificate(names: &[&str]) -> Minted {
             .collect::<Vec<_>>(),
     )
     .expect("a self-signed certificate");
-    // Distinct per call, not per instant: two tests minting in the same
-    // microsecond would otherwise share a directory and read each other's
-    // certificate.
+    // Distinct per call, not per instant: two tests minting in the same microsecond would otherwise
+    // share a directory and read each other's certificate.
     static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir =
@@ -227,10 +224,9 @@ fn parse_with_certificate(cert: &std::path::Path, key: &std::path::Path, body: &
     .expect("parses")
 }
 
-/// A configuration file every local user can read is warned about, naming
-/// the file, its mode and the fix; a group-readable or private one is not.
-/// The mode is read by `load`, so the file is loaded the way the server
-/// loads it.
+/// A configuration file every local user can read is warned about, naming the file, its mode and
+/// the fix; a group-readable or private one is not. The mode is read by `load`, so the file is
+/// loaded the way the server loads it.
 #[cfg(unix)]
 #[test]
 fn a_configuration_file_readable_by_others_is_warned_about() {
@@ -267,8 +263,8 @@ fn a_configuration_file_readable_by_others_is_warned_about() {
     }
 }
 
-/// The warning about a file every local user can read names the secrets the
-/// file holds, and a file that holds none draws no such warning.
+/// The warning about a file every local user can read names the secrets the file holds, and a file
+/// that holds none draws no such warning.
 #[cfg(unix)]
 #[test]
 fn the_readable_file_warning_names_the_secrets_the_file_holds() {
@@ -324,9 +320,8 @@ fn the_readable_file_warning_names_the_secrets_the_file_holds() {
     }
 }
 
-/// The gate's one failure mode is silence, so the misconfiguration that
-/// causes it -- a name the certificate cannot vouch for -- is the one
-/// warning that has to be there.
+/// The gate's one failure mode is silence, so the misconfiguration that causes it -- a name the
+/// certificate cannot vouch for -- is the one warning that has to be there.
 #[test]
 fn an_expected_name_the_certificate_does_not_cover_is_warned_about() {
     let Minted { cert, key, .. } = &minted_certificate(&["proxy.example"]);
@@ -347,9 +342,8 @@ fn an_expected_name_the_certificate_does_not_cover_is_warned_about() {
     );
 }
 
-/// Covered names, in any case and with the root dot the gate also ignores,
-/// draw nothing; and a certificate that is not there is the bind's
-/// complaint, not this one's.
+/// Covered names, in any case and with the root dot the gate also ignores, draw nothing; and a
+/// certificate that is not there is the bind's complaint, not this one's.
 #[test]
 fn covered_expected_names_draw_no_warning() {
     let Minted { cert, key, .. } = &minted_certificate(&["proxy.example", "localhost"]);
@@ -410,8 +404,8 @@ fn risky_but_legal_settings_are_warned_about() {
     }
 }
 
-/// Each port in the table draws its own warning with its own reason, and a
-/// port outside the table draws none of them.
+/// Each port in the table draws its own warning with its own reason, and a port outside the table
+/// draws none of them.
 #[test]
 fn denying_a_port_clients_need_is_warned_about_by_port() {
     let ntp = parse("[security]\ndenied_ports = [25, 123]").warnings();
@@ -445,9 +439,9 @@ fn denying_a_port_clients_need_is_warned_about_by_port() {
     );
 }
 
-/// RFC 9298 §3.1 recommends two minutes, and a configuration that meets the
-/// recommendation exactly has nothing to be told about: 120 is the first
-/// value that draws no warning, 119 the last that does.
+/// RFC 9298 §3.1 recommends two minutes, and a configuration that meets the recommendation exactly
+/// has nothing to be told about: 120 is the first value that draws no warning, 119 the last that
+/// does.
 #[test]
 fn the_udp_session_timeout_warning_stops_at_the_recommended_two_minutes() {
     let warned = parse("[limits]\nudp_session_timeout = 119").warnings();
@@ -463,10 +457,9 @@ fn the_udp_session_timeout_warning_stops_at_the_recommended_two_minutes() {
     );
 }
 
-/// An unlimited retry budget is a warning about guessing configured
-/// credentials, so it belongs to a configuration that has some. With no
-/// users there is nothing to guess and no counter to exhaust, and repeating
-/// it under the open-proxy warning would only dilute that one.
+/// An unlimited retry budget is a warning about guessing configured credentials, so it belongs to a
+/// configuration that has some. With no users there is nothing to guess and no counter to exhaust,
+/// and repeating it under the open-proxy warning would only dilute that one.
 #[test]
 fn an_unlimited_auth_failure_budget_warns_only_where_there_are_credentials() {
     let with_users = parse(
@@ -493,11 +486,10 @@ fn an_unlimited_auth_failure_budget_warns_only_where_there_are_credentials() {
     );
 }
 
-/// An ALPN list without `h3` is legal and starts a server that refuses
-/// every client offering `h3` alone: TLS ends the handshake with
-/// `no_application_protocol`, which says nothing about why, so without the
-/// warning the only trace is a handshake error at each end. A client that
-/// offers a listed identifier is served, which `tests/it_settings.rs` shows.
+/// An ALPN list without `h3` is legal and starts a server that refuses every client offering `h3`
+/// alone: TLS ends the handshake with `no_application_protocol`, which says nothing about why, so
+/// without the warning the only trace is a handshake error at each end. A client that offers a
+/// listed identifier is served, which `tests/it_settings.rs` shows.
 #[test]
 fn an_alpn_list_without_h3_is_allowed_but_warned_about() {
     let cfg = parse(r#"alpn = ["h3-29"]"#);
@@ -510,8 +502,8 @@ fn an_alpn_list_without_h3_is_allowed_but_warned_about() {
         cfg.warnings()
     );
 
-    // A list that still offers h3 alongside another identifier is exactly
-    // what the key is for, and draws nothing.
+    // A list that still offers h3 alongside another identifier is exactly what the key is for, and
+    // draws nothing.
     let quiet = parse(r#"alpn = ["h3", "h3-29"]"#).warnings();
     assert!(
         !quiet.iter().any(|w| w.contains("server.alpn")),

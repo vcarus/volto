@@ -1,6 +1,6 @@
-//! The QUIC endpoints: the server's, with its accept loop and the closing line
-//! of each connection, and the client's, with what carries its datagrams. The
-//! transport parameters of both are in `transport`.
+//! The QUIC endpoints: the server's, with its accept loop and the closing line of each connection,
+//! and the client's, with what carries its datagrams. The transport parameters of both are in
+//! `transport`.
 
 mod cid;
 mod client;
@@ -41,19 +41,17 @@ pub enum Stopped {
     Shutdown,
     /// `quinn::Endpoint::accept` returned `None` while the trigger had not fired.
     ///
-    /// quinn's endpoint driver ends when the socket's receive call returns any
-    /// error but `ConnectionReset`, and from then on `accept` returns `None`
-    /// (quinn 0.11 `src/endpoint.rs`: `State::drive_recv`, `Drop for
-    /// EndpointDriver`, `Accept::poll`). No connection can be accepted or
-    /// served after that, and the tasks of the ones still open have been
-    /// dropped without a drain. The caller has to end the process with an
-    /// error, so that the service manager starts it again (D124).
+    /// quinn's endpoint driver ends when the socket's receive call returns any error but
+    /// `ConnectionReset`, and from then on `accept` returns `None` (quinn 0.11 `src/endpoint.rs`:
+    /// `State::drive_recv`, `Drop for EndpointDriver`, `Accept::poll`). No connection can be
+    /// accepted or served after that, and the tasks of the ones still open have been dropped
+    /// without a drain. The caller has to end the process with an error, so that the service
+    /// manager starts it again (D124).
     EndpointLost,
 }
 
-/// Unmasks `datagram` in place as `bauta` and the server unmask what they
-/// receive under `key` (`obfuscation`), for the tests that read the wire
-/// between them. Nothing in the crate calls it.
+/// Unmasks `datagram` in place as `bauta` and the server unmask what they receive under `key`
+/// (`obfuscation`), for the tests that read the wire between them. Nothing in the crate calls it.
 #[doc(hidden)]
 pub fn unmask(key: &crate::config::ObfuscationKey, datagram: &mut [u8]) {
     obfuscation::Keys::new(key).unmask(datagram);

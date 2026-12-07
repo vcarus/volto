@@ -1,10 +1,9 @@
 //! HTTP/3 error codes and the two error types the rest of the crate sees.
 //!
-//! The split between them is the one RFC 9114 §8 makes: a *stream* error ends
-//! one request and leaves the connection usable, while a *connection* error
-//! takes everything down. Which of the two a given violation is, is a property
-//! of the rule that was broken, so it is carried by [`Violation`] rather than
-//! decided at the point the error is handled.
+//! The split between them is the one RFC 9114 §8 makes: a *stream* error ends one request and
+//! leaves the connection usable, while a *connection* error takes everything down. Which of the two
+//! a given violation is, is a property of the rule that was broken, so it is carried by
+//! [`Violation`] rather than decided at the point the error is handled.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -13,9 +12,8 @@ use crate::quicapi;
 
 /// An HTTP/3 "application error code" (RFC 9114 §8.1).
 ///
-/// A newtype rather than an enum: the registry is open, and a peer may close a
-/// connection with a code this server has never heard of, which still has to be
-/// logged rather than lost.
+/// A newtype rather than an enum: the registry is open, and a peer may close a connection with a
+/// code this server has never heard of, which still has to be logged rather than lost.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Code(u64);
 
@@ -33,8 +31,7 @@ impl Code {
 
 /// Defines the registered codes and makes `Debug`/`Display` print their names.
 ///
-/// The name is what an operator reads in a log line; `H3_CONNECT_ERROR` says
-/// what `0x10f` does not.
+/// The name is what an operator reads in a log line; `H3_CONNECT_ERROR` says what `0x10f` does not.
 macro_rules! codes {
     ($( $(#[$doc:meta])* ($value:expr, $name:ident); )+) => {
         impl Code {
@@ -55,9 +52,8 @@ macro_rules! codes {
 codes! {
     /// A datagram or capsule could not be parsed (RFC 9297 §5.2).
     ///
-    /// The registry names 0x33 "Datagram or Capsule Protocol parse error", so
-    /// it is more precise than H3_MESSAGE_ERROR for a fault inside the payload
-    /// rather than in the HTTP message itself.
+    /// The registry names 0x33 "Datagram or Capsule Protocol parse error", so it is more precise
+    /// than H3_MESSAGE_ERROR for a fault inside the payload rather than in the HTTP message itself.
     (0x33, H3_DATAGRAM_ERROR);
     /// No error: a close with nothing to report (RFC 9114 §8.1).
     (0x100, H3_NO_ERROR);
@@ -85,9 +81,9 @@ codes! {
     (0x10b, H3_REQUEST_REJECTED);
     /// The request or its response is cancelled (RFC 9114 §8.1).
     ///
-    /// Also the closest registered code for a response body this server gives
-    /// up on because the peer stopped reading it: nothing was malformed and
-    /// nothing failed upstream, the transfer simply cannot be completed.
+    /// Also the closest registered code for a response body this server gives up on because the
+    /// peer stopped reading it: nothing was malformed and nothing failed upstream, the transfer
+    /// simply cannot be completed.
     (0x10c, H3_REQUEST_CANCELLED);
     /// The request stream ended without a fully formed request (RFC 9114 §4.1).
     (0x10d, H3_REQUEST_INCOMPLETE);
@@ -108,8 +104,8 @@ codes! {
 impl fmt::Debug for Code {
     /// The same text as `Display`.
     ///
-    /// Log fields recorded with tracing's `?` sigil go through `Debug`, and a
-    /// code is worth just as much there as behind `%`.
+    /// Log fields recorded with tracing's `?` sigil go through `Debug`, and a code is worth just as
+    /// much there as behind `%`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
@@ -117,11 +113,10 @@ impl fmt::Debug for Code {
 
 /// Something the peer did that RFC 9114 (or 9204, or 9297) forbids.
 ///
-/// Carries both halves of the answer the RFC prescribes: the error code to send,
-/// and whether the rule makes it a *connection* error rather than a stream one.
-/// The class is kept here rather than at the handling site so the two cannot
-/// disagree. The same violation reported from a request stream and from the
-/// control stream must end the same thing either way.
+/// Carries both halves of the answer the RFC prescribes: the error code to send, and whether the
+/// rule makes it a *connection* error rather than a stream one. The class is kept here rather than
+/// at the handling site so the two cannot disagree. The same violation reported from a request
+/// stream and from the control stream must end the same thing either way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Violation {
     code: Code,
@@ -134,8 +129,8 @@ pub struct Violation {
 enum Class {
     /// A stream error, answered by a bare reset.
     Stream,
-    /// A stream error about a field section this server would not hold, which
-    /// is the one thing a 431 answers. See [`Violation::field_section_too_large`].
+    /// A stream error about a field section this server would not hold, which is the one thing a
+    /// 431 answers. See [`Violation::field_section_too_large`].
     FieldSectionTooLarge,
     /// A connection error.
     Connection,
@@ -162,18 +157,15 @@ impl Violation {
 
     /// An H3_EXCESSIVE_LOAD stream error a 431 is the right answer to.
     ///
-    /// The 431 (Request Header Fields Too Large) that
-    /// [`crate::h3::stream::Resolver::resolve`] sends is a *diagnosis*, not a
-    /// consequence of the code: it tells a peer which part of its request to
-    /// shrink (RFC 9114 §10.5.1). It is sent only when the fault is a field
-    /// section too large to hold. There are three sources: the per-frame
-    /// buffering limit, the advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`, and
-    /// D77's connection-wide budget.
+    /// The 431 (Request Header Fields Too Large) that [`crate::h3::stream::Resolver::resolve`]
+    /// sends is a *diagnosis*, not a consequence of the code: it tells a peer which part of its
+    /// request to shrink (RFC 9114 §10.5.1). It is sent only when the fault is a field section too
+    /// large to hold. There are three sources: the per-frame buffering limit, the advertised
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE`, and D77's connection-wide budget.
     ///
-    /// It is marked here rather than inferred at the answering site because
-    /// `H3_EXCESSIVE_LOAD` is a code, not a class. RFC 9114 §10.5's
-    /// reserved-frame flood carries the same code with no header field sent, so
-    /// a 431 there would tell the peer to fix something it never did. A new
+    /// It is marked here rather than inferred at the answering site because `H3_EXCESSIVE_LOAD` is
+    /// a code, not a class. RFC 9114 §10.5's reserved-frame flood carries the same code with no
+    /// header field sent, so a 431 there would tell the peer to fix something it never did. A new
     /// source of this code gets the bare reset unless it is marked here.
     pub(crate) fn field_section_too_large(detail: impl Into<Cow<'static, str>>) -> Self {
         Self {
@@ -195,23 +187,23 @@ impl Violation {
 
     /// Whether a 431 is the right thing to tell the peer about this.
     ///
-    /// True only for [`Self::field_section_too_large`], which says why, and
-    /// false once such a violation is escalated to a connection error.
+    /// True only for [`Self::field_section_too_large`], which says why, and false once such a
+    /// violation is escalated to a connection error.
     pub(crate) fn is_field_section_too_large(&self) -> bool {
         self.class == Class::FieldSectionTooLarge
     }
 
     /// The same violation, escalated to end the connection.
     ///
-    /// Every stream the connection depends on takes this route: RFC 9114 §6.2.1
-    /// makes any failure of a critical stream fatal, whatever the underlying
-    /// rule would have been on a request stream.
+    /// Every stream the connection depends on takes this route: RFC 9114 §6.2.1 makes any failure
+    /// of a critical stream fatal, whatever the underlying rule would have been on a request
+    /// stream.
     ///
-    /// A field-section violation escalated here becomes a plain connection
-    /// error, so [`Self::is_field_section_too_large`] is false for the result.
+    /// A field-section violation escalated here becomes a plain connection error, so
+    /// [`Self::is_field_section_too_large`] is false for the result.
     ///
-    /// Not public: only the reader of a critical stream escalates, and all of
-    /// those are in [`super::control`].
+    /// Not public: only the reader of a critical stream escalates, and all of those are in
+    /// [`super::control`].
     pub(super) fn into_fatal(self) -> Self {
         Self {
             class: Class::Connection,
@@ -228,15 +220,13 @@ impl fmt::Display for Violation {
 
 /// Error affecting the whole HTTP/3 connection.
 ///
-/// The variants are the four endings that need telling apart downstream.
-/// `quic::graded` grades them by variant and code, not by variant alone: an
-/// `ApplicationClose` with code 0 or `H3_NO_ERROR`, the `Timeout`, a `Local`
-/// with `H3_NO_ERROR`, and a `Transport` that is the peer's close with the
-/// QUIC layer's `NO_ERROR` are ordinary goodbyes, and every other case is a
-/// fault. Everything the QUIC layer reports that is neither an
-/// application close nor the idle timeout stays in
-/// [`ConnectionError::Transport`] with quinn's own error inside it, so nothing
-/// is flattened away before an operator sees it.
+/// The variants are the four endings that need telling apart downstream. `quic::graded` grades them
+/// by variant and code, not by variant alone: an `ApplicationClose` with code 0 or `H3_NO_ERROR`,
+/// the `Timeout`, a `Local` with `H3_NO_ERROR`, and a `Transport` that is the peer's close with the
+/// QUIC layer's `NO_ERROR` are ordinary goodbyes, and every other case is a fault. Everything the
+/// QUIC layer reports that is neither an application close nor the idle timeout stays in
+/// [`ConnectionError::Transport`] with quinn's own error inside it, so nothing is flattened away
+/// before an operator sees it.
 #[derive(Debug, Clone)]
 pub enum ConnectionError {
     /// The peer closed the connection with an HTTP/3 error code.
@@ -246,37 +236,34 @@ pub enum ConnectionError {
     },
     /// The peer went silent and the QUIC idle timeout expired.
     Timeout,
-    /// This endpoint closed the connection: because the peer broke a rule, for
-    /// a reason of this endpoint's own, or, with `H3_NO_ERROR`, quietly,
-    /// because a peer that never authenticated went silent (D76).
+    /// This endpoint closed the connection: because the peer broke a rule, for a reason of this
+    /// endpoint's own, or, with `H3_NO_ERROR`, quietly, because a peer that never authenticated
+    /// went silent (D76).
     Local(Violation),
     /// Anything else the QUIC layer reported, including our own local close.
     Transport(quicapi::ConnectionError),
 }
 
 impl From<quicapi::ConnectionError> for ConnectionError {
-    /// Gives the application close and the idle timeout a variant each, keeps
-    /// everything else whole in `Transport`, and takes the peer's prose apart
-    /// from its verdict on the way.
+    /// Gives the application close and the idle timeout a variant each, keeps everything else whole
+    /// in `Transport`, and takes the peer's prose apart from its verdict on the way.
     ///
-    /// `LocallyClosed` deliberately stays in `Transport`. Every close this
-    /// server makes on purpose, the quiet idle close included, is reported as
-    /// `Local` by the code that made it, with its own code. A `LocallyClosed`
-    /// that reaches this conversion carries no such record, so it must not be
-    /// filed alongside a peer's clean goodbye.
+    /// `LocallyClosed` deliberately stays in `Transport`. Every close this server makes on purpose,
+    /// the quiet idle close included, is reported as `Local` by the code that made it, with its own
+    /// code. A `LocallyClosed` that reaches this conversion carries no such record, so it must not
+    /// be filed alongside a peer's clean goodbye.
     ///
     /// # The reason phrase
     ///
-    /// Both kinds of QUIC close carry a reason phrase the peer writes, and it
-    /// reaches the `WARN` that [`crate::quic`] writes for a connection that
-    /// ended badly; `crate::logfmt::peer_error` says what that would cost.
+    /// Both kinds of QUIC close carry a reason phrase the peer writes, and it reaches the `WARN`
+    /// that [`crate::quic`] writes for a connection that ended badly; `crate::logfmt::peer_error`
+    /// says what that would cost.
     ///
-    /// For an application close only the code survives the conversion, because
-    /// `quic::graded` grades on the code and nothing downstream reads the
-    /// text. The transport case keeps quinn's error whole, because a
-    /// peer's QUIC stack reports useful detail there. Its phrase is bounded and
-    /// escaped here by `crate::logfmt::peer_error`, where the peer's bytes
-    /// enter this type, rather than where they are logged.
+    /// For an application close only the code survives the conversion, because `quic::graded`
+    /// grades on the code and nothing downstream reads the text. The transport case keeps quinn's
+    /// error whole, because a peer's QUIC stack reports useful detail there. Its phrase is bounded
+    /// and escaped here by `crate::logfmt::peer_error`, where the peer's bytes enter this type,
+    /// rather than where they are logged.
     fn from(error: quicapi::ConnectionError) -> Self {
         match error {
             quicapi::ConnectionError::ApplicationClosed(close) => Self::ApplicationClose {
@@ -291,8 +278,8 @@ impl From<quicapi::ConnectionError> for ConnectionError {
 impl fmt::Display for ConnectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The variant name is spelled out because it is what an operator
-            // greps a journal for: "the peer closed this, and with what".
+            // The variant name is spelled out because it is what an operator greps a journal for:
+            // "the peer closed this, and with what".
             Self::ApplicationClose { code } => write!(f, "ApplicationClose: {code}"),
             Self::Timeout => f.write_str("Timeout"),
             Self::Local(violation) => write!(f, "closed by this server: {violation}"),
@@ -315,8 +302,8 @@ impl std::error::Error for ConnectionError {
 pub enum StreamError {
     /// The peer reset its sending side, or stopped ours, with `code`.
     ///
-    /// The two are one variant because a CONNECT tunnel treats them alike: the
-    /// client has abandoned this direction and said why.
+    /// The two are one variant because a CONNECT tunnel treats them alike: the client has abandoned
+    /// this direction and said why.
     RemoteTerminate {
         /// The code the peer sent in RESET_STREAM or STOP_SENDING.
         code: Code,
@@ -341,17 +328,15 @@ impl From<Violation> for StreamError {
 
 /// A quinn failure that is a fault in this stack rather than in the peer.
 ///
-/// The three conversions below all end here. The variants that reach it, and
-/// why none of them is caused by the peer:
+/// The three conversions below all end here. The variants that reach it, and why none of them is
+/// caused by the peer:
 ///
-/// * `ClosedStream`, on both `ReadError` and `WriteError`, is this endpoint
-///   having already finished with the stream.
-/// * `IllegalOrderedRead`, on `ReadError`, cannot occur: this stack only ever
-///   reads in order.
-/// * `ZeroRttRejected`, on both, is 0-RTT, which this server never accepts:
-///   `tls::awslc` calls `SSL_CTX_set_early_data_enabled` with 0, with RFC 9001
-///   §9.2 quoted beside it, so there is no rejection to report.
-///   [`super::stream::Writer::stopped`] says the same of its own arm.
+/// * `ClosedStream`, on both `ReadError` and `WriteError`, is this endpoint having already finished
+///   with the stream.
+/// * `IllegalOrderedRead`, on `ReadError`, cannot occur: this stack only ever reads in order.
+/// * `ZeroRttRejected`, on both, is 0-RTT, which this server never accepts: `tls::awslc` calls
+///   `SSL_CTX_set_early_data_enabled` with 0, with RFC 9001 §9.2 quoted beside it, so there is no
+///   rejection to report. [`super::stream::Writer::stopped`] says the same of its own arm.
 fn internal(error: &impl fmt::Display) -> StreamError {
     StreamError::Local(Violation::stream(
         Code::H3_INTERNAL_ERROR,
@@ -366,8 +351,8 @@ impl From<quicapi::ReadError> for StreamError {
                 code: Code::new(code.into_inner()),
             },
             quicapi::ReadError::ConnectionLost(error) => Self::Connection(error.into()),
-            // `ClosedStream`, `IllegalOrderedRead` and `ZeroRttRejected`, all
-            // three accounted for on [`internal`].
+            // `ClosedStream`, `IllegalOrderedRead` and `ZeroRttRejected`, all three accounted for
+            // on [`internal`].
             other => internal(&other),
         }
     }
@@ -380,8 +365,7 @@ impl From<quicapi::WriteError> for StreamError {
                 code: Code::new(code.into_inner()),
             },
             quicapi::WriteError::ConnectionLost(error) => Self::Connection(error.into()),
-            // `ClosedStream` and `ZeroRttRejected`, both accounted for on
-            // [`internal`].
+            // `ClosedStream` and `ZeroRttRejected`, both accounted for on [`internal`].
             other => internal(&other),
         }
     }
@@ -425,17 +409,16 @@ mod tests {
         assert_eq!(format!("{:?}", Code::H3_MESSAGE_ERROR), "H3_MESSAGE_ERROR");
     }
 
-    /// The registry is open, so an unknown code has to survive as a number
-    /// rather than be lost or panicked on.
+    /// The registry is open, so an unknown code has to survive as a number rather than be lost or
+    /// panicked on.
     #[test]
     fn unregistered_codes_print_as_hex() {
         assert_eq!(Code::new(0x4242).to_string(), "0x4242");
         assert_eq!(Code::new(0).to_string(), "0x0");
     }
 
-    /// The values as their defining documents register them: RFC 9114 §8.1
-    /// for the H3_ codes, RFC 9297 §5.2 for H3_DATAGRAM_ERROR, and RFC 9204
-    /// §8.3 for the QPACK ones.
+    /// The values as their defining documents register them: RFC 9114 §8.1 for the H3_ codes, RFC
+    /// 9297 §5.2 for H3_DATAGRAM_ERROR, and RFC 9204 §8.3 for the QPACK ones.
     #[test]
     fn code_values_match_the_registries() {
         assert_eq!(Code::H3_DATAGRAM_ERROR.value(), 0x33);
@@ -444,8 +427,8 @@ mod tests {
         assert_eq!(Code::QPACK_DECOMPRESSION_FAILED.value(), 0x200);
     }
 
-    /// `it_close_log` asserts that the WARN line for a peer close names the
-    /// variant, which an operator greps for.
+    /// `it_close_log` asserts that the WARN line for a peer close names the variant, which an
+    /// operator greps for.
     #[test]
     fn a_peer_application_close_names_itself() {
         let error = ConnectionError::from(quicapi::application_closed(42, bytes::Bytes::new()));
@@ -454,10 +437,9 @@ mod tests {
         assert!(!text.contains("Timeout"), "{text}");
     }
 
-    /// A peer's transport close carries prose the peer wrote, and this
-    /// `Display` reaches the WARN that ends a connection. A newline in it would
-    /// start a journal line of the peer's choosing, so the phrase is bounded and
-    /// escaped where it enters this type (`logfmt::peer_error`).
+    /// A peer's transport close carries prose the peer wrote, and this `Display` reaches the WARN
+    /// that ends a connection. A newline in it would start a journal line of the peer's choosing,
+    /// so the phrase is bounded and escaped where it enters this type (`logfmt::peer_error`).
     #[test]
     fn a_peer_transport_close_cannot_forge_a_log_line() {
         let forged = "bye\nINFO volto: authentication succeeded for admin";
@@ -475,9 +457,9 @@ mod tests {
         assert!(text.contains("bye"), "{text:?}");
     }
 
-    /// The same phrase, at the length a peer may actually send: the reason is
-    /// bounded only by the QUIC packet that carries it, so an unbounded copy is
-    /// a kilobyte of journal per handshake as well as an injection.
+    /// The same phrase, at the length a peer may actually send: the reason is bounded only by the
+    /// QUIC packet that carries it, so an unbounded copy is a kilobyte of journal per handshake as
+    /// well as an injection.
     #[test]
     fn a_peer_transport_close_reason_is_bounded() {
         let error = ConnectionError::from(quicapi::transport_closed(
@@ -486,9 +468,8 @@ mod tests {
         ));
 
         let text = error.to_string();
-        // The bulk of what is left is quinn's own prose for the error code,
-        // which is a constant; what the peer chose is the part that has to stop
-        // growing.
+        // The bulk of what is left is quinn's own prose for the error code, which is a constant;
+        // what the peer chose is the part that has to stop growing.
         assert!(
             !text.contains(&"r".repeat(33)),
             "the peer's phrase is unbounded: {text:?}"

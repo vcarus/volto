@@ -1,28 +1,24 @@
-//! What one peer can make this process *hold*, weighed rather than reasoned
-//! about.
+//! What one peer can make this process *hold*, weighed rather than reasoned about.
 //!
-//! Every other bound in this suite is asserted on the wire: a refusal arrives, a
-//! stream is reset, a packet is dropped. The bounds here leave no such trace.
-//! They are bytes on the heap, and the only way to state one is to weigh it, so
-//! this binary carries a `#[global_allocator]` that tallies live bytes -- every
-//! allocation minus every free -- while a measurement is armed, in the same
+//! Every other bound in this suite is asserted on the wire: a refusal arrives, a stream is reset, a
+//! packet is dropped. The bounds here leave no such trace. They are bytes on the heap, and the only
+//! way to state one is to weigh it, so this binary carries a `#[global_allocator]` that tallies
+//! live bytes -- every allocation minus every free -- while a measurement is armed, in the same
 //! spirit as `it_relay_memory`, which counts blocks rather than bytes.
 //!
-//! What the tally counts is *requested* bytes, not resident ones: a one-byte
-//! `Box<str>` is counted as one byte where the system allocator really hands out
-//! a bucket several times that. Every figure below is therefore a lower bound on
-//! what the host actually pays, which is the safe direction for a ceiling to be
-//! wrong in.
+//! What the tally counts is *requested* bytes, not resident ones: a one-byte `Box<str>` is counted
+//! as one byte where the system allocator really hands out a bucket several times that. Every
+//! figure below is therefore a lower bound on what the host actually pays, which is the safe
+//! direction for a ceiling to be wrong in.
 //!
-//! Each input here is one a *conformant* peer may send, so none of them can be
-//! answered by refusing it: what bounds them is arithmetic, and this is where
-//! that arithmetic is pinned. `docs/configuration.md` quotes figures from these
-//! measurements for an operator sizing a host. No test compares those figures
-//! with this file, so a change to a measurement or a ceiling here has to be
-//! carried to that page by hand.
+//! Each input here is one a *conformant* peer may send, so none of them can be answered by refusing
+//! it: what bounds them is arithmetic, and this is where that arithmetic is pinned.
+//! `docs/configuration.md` quotes figures from these measurements for an operator sizing a host. No
+//! test compares those figures with this file, so a change to a measurement or a ceiling here has
+//! to be carried to that page by hand.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the budget arithmetic is over the constants this file asserts about.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the budget
+// arithmetic is over the constants this file asserts about.
 #![allow(clippy::as_conversions)]
 
 mod common;
@@ -50,12 +46,11 @@ use volto::varint::put_varint;
 
 /// A pass-through allocator that tallies live bytes while armed.
 ///
-/// Armed rather than always counting, because the process this runs in starts a
-/// QUIC server, QUIC clients and targets, and none of that setup is what a
-/// measurement is about. A free of memory allocated *before* the arming makes
-/// the tally negative, which is why it is signed: every figure below is a
-/// difference across an armed window, and an unmatched free only ever
-/// understates the growth being measured.
+/// Armed rather than always counting, because the process this runs in starts a QUIC server, QUIC
+/// clients and targets, and none of that setup is what a measurement is about. A free of memory
+/// allocated *before* the arming makes the tally negative, which is why it is signed: every figure
+/// below is a difference across an armed window, and an unmatched free only ever understates the
+/// growth being measured.
 struct Tallying;
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -64,8 +59,8 @@ static LIVE: AtomicI64 = AtomicI64::new(0);
 thread_local! {
     /// Whether this thread's own allocations go to [`HERE_LIVE`].
     ///
-    /// A constant initialiser and no destructor, so reading it from inside the
-    /// allocator allocates nothing and never fails.
+    /// A constant initialiser and no destructor, so reading it from inside the allocator allocates
+    /// nothing and never fails.
     static HERE_ARMED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -101,24 +96,23 @@ static GLOBAL: alloc::PassThrough<Tallying> = alloc::PassThrough::new();
 
 /// Serialises the tests of this binary.
 ///
-/// The tally is one counter for the whole process, so two measurements running
-/// at once would weigh each other. `cargo test` runs the tests of a binary
-/// concurrently, so this is the only thing keeping them apart. Every test in
-/// this file takes it, through [`on_the_scales`] or [`take_the_scales`].
+/// The tally is one counter for the whole process, so two measurements running at once would weigh
+/// each other. `cargo test` runs the tests of a binary concurrently, so this is the only thing
+/// keeping them apart. Every test in this file takes it, through [`on_the_scales`] or
+/// [`take_the_scales`].
 ///
-/// A test holds it from before its runtime is built until after that runtime
-/// has been dropped. Dropping the runtime first matters: otherwise the previous
-/// test's server tasks are still freeing memory inside the next test's window.
+/// A test holds it from before its runtime is built until after that runtime has been dropped.
+/// Dropping the runtime first matters: otherwise the previous test's server tasks are still freeing
+/// memory inside the next test's window.
 ///
-/// The standard library's mutex rather than `tokio`'s, because it is held
-/// outside any runtime.
+/// The standard library's mutex rather than `tokio`'s, because it is held outside any runtime.
 static SCALES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Takes [`SCALES`], waiting for the test that holds them.
 ///
-/// A test that panicked while holding them poisons the mutex. Its runtime was
-/// still dropped before the guard, during the unwind, so the scales are as
-/// quiet as after a test that passed, and the poison is ignored.
+/// A test that panicked while holding them poisons the mutex. Its runtime was still dropped before
+/// the guard, during the unwind, so the scales are as quiet as after a test that passed, and the
+/// poison is ignored.
 fn take_the_scales() -> std::sync::MutexGuard<'static, ()> {
     SCALES
         .lock()
@@ -127,12 +121,11 @@ fn take_the_scales() -> std::sync::MutexGuard<'static, ()> {
 
 /// Runs `test` on a multi-thread runtime of its own while holding [`SCALES`].
 ///
-/// The scales are given up only after the runtime has been dropped. Dropping a
-/// `tokio` runtime drops every task still spawned on it, which includes the
-/// server's endpoint, connections and tunnels, and then joins its worker and
-/// blocking threads. So nothing this test started is still allocating or
-/// freeing when the next test's window opens. The guard is declared first, so a
-/// panic in `test` drops the runtime before the guard as well.
+/// The scales are given up only after the runtime has been dropped. Dropping a `tokio` runtime
+/// drops every task still spawned on it, which includes the server's endpoint, connections and
+/// tunnels, and then joins its worker and blocking threads. So nothing this test started is still
+/// allocating or freeing when the next test's window opens. The guard is declared first, so a panic
+/// in `test` drops the runtime before the guard as well.
 fn on_the_scales(test: impl Future<Output = ()>) {
     let _scales = take_the_scales();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -145,10 +138,9 @@ fn on_the_scales(test: impl Future<Output = ()>) {
 
 /// Runs `body` with the tally armed and reports what was still live at its end.
 ///
-/// The value `body` produces is read *after* the reading is taken, which is the
-/// whole arrangement: whatever must still be alive to be weighed -- open
-/// tunnels, live sessions -- is returned from the body and so is not dropped
-/// before the counter is read.
+/// The value `body` produces is read *after* the reading is taken, which is the whole arrangement:
+/// whatever must still be alive to be weighed -- open tunnels, live sessions -- is returned from
+/// the body and so is not dropped before the counter is read.
 async fn while_holding<F: Future>(body: F) -> (F::Output, i64) {
     LIVE.store(0, Ordering::Relaxed);
     ARMED.store(true, Ordering::Relaxed);
@@ -158,13 +150,11 @@ async fn while_holding<F: Future>(body: F) -> (F::Output, i64) {
     (out, held)
 }
 
-/// Runs `body` on this thread with this thread's tally armed, and reports what
-/// it left live.
+/// Runs `body` on this thread with this thread's tally armed, and reports what it left live.
 ///
-/// For a measurement with no runtime under it: allocations and frees on other
-/// threads, such as the test harness's own, are not counted. The caller still
-/// holds [`SCALES`], because the process-wide tally of [`while_holding`] would
-/// count this thread too.
+/// For a measurement with no runtime under it: allocations and frees on other threads, such as the
+/// test harness's own, are not counted. The caller still holds [`SCALES`], because the process-wide
+/// tally of [`while_holding`] would count this thread too.
 fn while_holding_here<T>(body: impl FnOnce() -> T) -> (T, i64) {
     HERE_LIVE.store(0, Ordering::Relaxed);
     HERE_ARMED.set(true);
@@ -176,11 +166,11 @@ fn while_holding_here<T>(body: impl FnOnce() -> T) -> (T, i64) {
 
 /// Waits until the tally satisfies `settled`, or [`TIMEOUT`] passes.
 ///
-/// The server side of every measurement here finishes without saying so on the
-/// wire -- an unfinished capsule draws no answer, and a session that has closed
-/// drops its buffers a few instructions after the FIN the client sees. So the
-/// tally is its own signal, and each caller states what it is waiting for and
-/// asserts the outcome itself. Bounded and self-terminating either way.
+/// The server side of every measurement here finishes without saying so on the wire -- an
+/// unfinished capsule draws no answer, and a session that has closed drops its buffers a few
+/// instructions after the FIN the client sees. So the tally is its own signal, and each caller
+/// states what it is waiting for and asserts the outcome itself. Bounded and self-terminating
+/// either way.
 async fn settle(settled: impl Fn(i64) -> bool) {
     let deadline = Instant::now() + TIMEOUT;
     while !settled(LIVE.load(Ordering::Relaxed)) && Instant::now() < deadline {
@@ -194,39 +184,34 @@ async fn settle(settled: impl Fn(i64) -> bool) {
 
 /// Octets in the one padded field value of the widest request.
 ///
-/// The width that matters here is the *wire*, not only the RFC 9114 §4.2.2 size:
-/// the client of [`H3Client::connect`] sends no Huffman-coded literal, so a
-/// value this long is a literal of the same length on the wire and the encoded HEADERS frame lands
-/// just under `MAX_BUFFERED_FRAME`, which is the most the frame decoder will
-/// buffer for one frame. That is what makes the decoder's own payload buffer
-/// visible to the scales.
+/// The width that matters here is the *wire*, not only the RFC 9114 §4.2.2 size: the client of
+/// [`H3Client::connect`] sends no Huffman-coded literal, so a value this long is a literal of the
+/// same length on the wire and the encoded HEADERS frame lands just under `MAX_BUFFERED_FRAME`,
+/// which is the most the frame decoder will buffer for one frame. That is what makes the decoder's
+/// own payload buffer visible to the scales.
 ///
-/// The §4.2.2 size stays inside the advertised limit at the same time, which is
-/// what makes the request one the server is obliged to accept: (32+7+7) for
-/// `:method: CONNECT`, (32+10+15) for a loopback `:authority` and (32+1+65000)
-/// for this field is 65136, some 400 bytes clear of the 65536 the server
-/// advertises and the suite's client enforces.
+/// The §4.2.2 size stays inside the advertised limit at the same time, which is what makes the
+/// request one the server is obliged to accept: (32+7+7) for `:method: CONNECT`, (32+10+15) for a
+/// loopback `:authority` and (32+1+65000) for this field is 65136, some 400 bytes clear of the
+/// 65536 the server advertises and the suite's client enforces.
 const PADDING_VALUE: usize = 65000;
 
-/// Tunnels opened per phase: enough that the per-tunnel figure is not noise,
-/// few enough that the phase is quick.
+/// Tunnels opened per phase: enough that the per-tunnel figure is not noise, few enough that the
+/// phase is quick.
 const TUNNELS: usize = 64;
 
-/// Live bytes one tunnel's held request may cost, at the widest field section
-/// this server accepts.
+/// Live bytes one tunnel's held request may cost, at the widest field section this server accepts.
 ///
-/// The measured figure on the dev host is 66933 bytes. That is roughly the
-/// advertised 64 KiB section size over again, which is no accident --
-/// RFC 9114 §4.2.2's 32-byte-per-field charge exists to model exactly the
-/// per-field cost of a `Fields`, a vector of 32-byte entries with an allocation
-/// per name.
+/// The measured figure on the dev host is 66933 bytes. That is roughly the advertised 64 KiB
+/// section size over again, which is no accident -- RFC 9114 §4.2.2's 32-byte-per-field charge
+/// exists to model exactly the per-field cost of a `Fields`, a vector of 32-byte entries with an
+/// allocation per name.
 ///
-/// The ceiling is 128 KiB: well above the measurement, so an allocator or a
-/// container that pads differently does not make this flap, and low enough that
-/// a field section held in some *third* form as well -- the decoded
-/// `Vec<Field>` kept alongside the `Fields` it was moved into, say -- fails it.
-/// A frame decoder that also kept its payload buffer is such a third form, and
-/// against it this measures 157531 bytes per tunnel.
+/// The ceiling is 128 KiB: well above the measurement, so an allocator or a container that pads
+/// differently does not make this flap, and low enough that a field section held in some *third*
+/// form as well -- the decoded `Vec<Field>` kept alongside the `Fields` it was moved into, say --
+/// fails it. A frame decoder that also kept its payload buffer is such a third form, and against it
+/// this measures 157531 bytes per tunnel.
 const HELD_PER_TUNNEL_CEILING: i64 = 128 * 1024;
 
 /// A CONNECT request as wide as the advertised field-section limit allows.
@@ -239,20 +224,17 @@ fn padded_connect_request(authority: &str) -> Request {
 
 /// A tunnel holds its request's decoded field section for as long as it lives.
 ///
-/// The ledger entry this pins, and the reason it is worth pinning: a decoded
-/// request is not released once the request has been routed.
-/// `conn::handle_request` keeps it for the whole life of the tunnel it opened,
-/// so what a field section costs is multiplied not by how many requests are
-/// being *parsed* -- which is what the D77 buffering budget bounds, and it
-/// bounds the *encoded* bytes at 1 MiB per connection -- but by
-/// `max_targets_per_conn` tunnels times `max_connections` connections, for as
-/// long as those tunnels carry traffic.
+/// The ledger entry this pins, and the reason it is worth pinning: a decoded request is not
+/// released once the request has been routed. `conn::handle_request` keeps it for the whole life of
+/// the tunnel it opened, so what a field section costs is multiplied not by how many requests are
+/// being *parsed* -- which is what the D77 buffering budget bounds, and it bounds the *encoded*
+/// bytes at 1 MiB per connection -- but by `max_targets_per_conn` tunnels times `max_connections`
+/// connections, for as long as those tunnels carry traffic.
 ///
-/// Two phases against one server, so everything but the field section cancels:
-/// the same number of tunnels to the same target over an equivalent connection,
-/// once with a bare CONNECT and once with the widest one the advertised limit
-/// allows. The first phase's tunnels stay open across the second, so nothing
-/// they allocated is freed inside the second's window.
+/// Two phases against one server, so everything but the field section cancels: the same number of
+/// tunnels to the same target over an equivalent connection, once with a bare CONNECT and once with
+/// the widest one the advertised limit allows. The first phase's tunnels stay open across the
+/// second, so nothing they allocated is freed inside the second's window.
 ///
 /// # Measured
 ///
@@ -263,9 +245,8 @@ fn padded_connect_request(authority: &str) -> Request {
 /// | bare CONNECT | 1.90 MiB |
 /// | one 65000-octet field value | 5.98 MiB |
 ///
-/// which is about 65 KiB per tunnel for the field section alone, from a request
-/// of about 65 KB on the wire. The wire size is the second thing this weighs:
-/// see [`PADDING_VALUE`].
+/// which is about 65 KiB per tunnel for the field section alone, from a request of about 65 KB on
+/// the wire. The wire size is the second thing this weighs: see [`PADDING_VALUE`].
 #[test]
 fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
     on_the_scales(async {
@@ -301,10 +282,10 @@ fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
 
         let per_tunnel = (padded_held - plain_held) / TUNNELS as i64;
 
-        // The floor is what keeps this about anything at all: a server that did not
-        // keep the section would pass the ceiling trivially, and so would a phase
-        // that failed to open its tunnels. A quarter of the ~65 KiB measured per
-        // tunnel is clear of any noise between two otherwise identical phases.
+        // The floor is what keeps this about anything at all: a server that did not keep the
+        // section would pass the ceiling trivially, and so would a phase that failed to open its
+        // tunnels. A quarter of the ~65 KiB measured per tunnel is clear of any noise between two
+        // otherwise identical phases.
         assert!(
             per_tunnel > 16 * 1024,
             "padded tunnels held only {per_tunnel} bytes more each than bare ones \
@@ -328,25 +309,22 @@ fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
 /// Sessions opened for the capsule measurement.
 const SESSIONS: usize = 16;
 
-/// The largest DATAGRAM capsule value `capsule::MAX_DATAGRAM_CAPSULE_VALUE`
-/// admits: a Context ID varint of up to 8 bytes, plus a whole UDP payload.
+/// The largest DATAGRAM capsule value `capsule::MAX_DATAGRAM_CAPSULE_VALUE` admits: a Context ID
+/// varint of up to 8 bytes, plus a whole UDP payload.
 const MAX_CAPSULE_VALUE: u64 = 8 + 65527;
 
 /// Live bytes one session's capsule decoder may hold.
 ///
-/// The decoder buffers a DATAGRAM capsule's value until all of it has arrived,
-/// because a UDP payload cannot be forwarded piecewise. A peer that declares the
-/// largest value the decoder admits and then stops one byte short leaves that
-/// much buffered until the session's idle timeout -- which is a *third*
-/// per-session buffer, beside the 16 KiB block target packets are received into
+/// The decoder buffers a DATAGRAM capsule's value until all of it has arrived, because a UDP
+/// payload cannot be forwarded piecewise. A peer that declares the largest value the decoder admits
+/// and then stops one byte short leaves that much buffered until the session's idle timeout --
+/// which is a *third* per-session buffer, beside the 16 KiB block target packets are received into
 /// and the ~92 KiB inbound datagram queue.
 ///
-/// The ceiling is four times the value itself: room for the reads that carried
-/// it and for quinn's bookkeeping of the stream. Each session is sent one
-/// complete capsule before the window and one unfinished capsule in it, so the
-/// ceiling bounds what one unfinished capsule costs. It does not
-/// test a decoder that accumulated across complete capsules, since none
-/// arrives inside the window.
+/// The ceiling is four times the value itself: room for the reads that carried it and for quinn's
+/// bookkeeping of the stream. Each session is sent one complete capsule before the window and one
+/// unfinished capsule in it, so the ceiling bounds what one unfinished capsule costs. It does not
+/// test a decoder that accumulated across complete capsules, since none arrives inside the window.
 const HELD_PER_SESSION_CEILING: i64 = 4 * (MAX_CAPSULE_VALUE as i64);
 
 /// A DATAGRAM capsule header (RFC 9297 §3.5) declaring `length` bytes of value.
@@ -359,26 +337,23 @@ fn datagram_capsule_header(length: u64) -> Bytes {
 
 /// A session holds one unfinished capsule, and no more than one.
 ///
-/// The input is conformant: RFC 9297 §3.2 lets a capsule be as long as its
-/// length says and arrive across as many stream reads as the sender likes, so a
-/// peer that sends a maximal DATAGRAM capsule and withholds its last byte is
-/// doing nothing this server may refuse. What that costs is what this weighs,
-/// and the ceiling is the claim that it is one capsule's worth rather than
-/// however much the peer chooses to send.
+/// The input is conformant: RFC 9297 §3.2 lets a capsule be as long as its length says and arrive
+/// across as many stream reads as the sender likes, so a peer that sends a maximal DATAGRAM capsule
+/// and withholds its last byte is doing nothing this server may refuse. What that costs is what
+/// this weighs, and the ceiling is the claim that it is one capsule's worth rather than however
+/// much the peer chooses to send.
 ///
-/// The window is armed only for the *stall*: the sessions are open and their two
-/// documented buffers already allocated before it opens, so what grows inside it
-/// is the capsule decoder, and quinn's buffer for stream bytes received and not
-/// yet read, which this process counts too. That second one is why each session
-/// first echoes a complete capsule: a session whose stream is not being read
-/// would fill quinn's buffer instead of the decoder's and still meet the floor
-/// below, but it cannot answer that capsule.
+/// The window is armed only for the *stall*: the sessions are open and their two documented buffers
+/// already allocated before it opens, so what grows inside it is the capsule decoder, and quinn's
+/// buffer for stream bytes received and not yet read, which this process counts too. That second
+/// one is why each session first echoes a complete capsule: a session whose stream is not being
+/// read would fill quinn's buffer instead of the decoder's and still meet the floor below, but it
+/// cannot answer that capsule.
 ///
 /// # Measured
 ///
-/// On the dev host (macOS, debug build), 16 sessions: 1.02 MiB of growth, about
-/// 65 KiB apiece, which is the value buffer allocated once at the declared
-/// length.
+/// On the dev host (macOS, debug build), 16 sessions: 1.02 MiB of growth, about 65 KiB apiece,
+/// which is the value buffer allocated once at the declared length.
 #[test]
 fn a_session_holds_one_unfinished_capsule_and_no_more() {
     on_the_scales(async {
@@ -390,8 +365,8 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
         for index in 0..SESSIONS {
             let (quarter, mut stream) = open_udp_session(&mut client, &server, echo).await;
 
-            // Proof that this session reads its capsule stream: a complete capsule
-            // is forwarded, and its echo comes back as a datagram.
+            // Proof that this session reads its capsule stream: a complete capsule is forwarded,
+            // and its echo comes back as a datagram.
             let payload = format!("capsule {index}");
             stream
                 .send_data(volto::capsule::encode_datagram(0, payload.as_bytes()))
@@ -428,9 +403,9 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
                     });
             }
 
-            // `send_data` returns once quinn has the bytes, not once the server has
-            // read them, and an unfinished capsule produces no answer to wait for --
-            // that being the point of it. So the tally is the signal.
+            // `send_data` returns once quinn has the bytes, not once the server has read them, and
+            // an unfinished capsule produces no answer to wait for -- that being the point of it.
+            // So the tally is the signal.
             settle(|live| live >= sent).await;
             sessions
         })
@@ -455,42 +430,37 @@ fn a_session_holds_one_unfinished_capsule_and_no_more() {
     });
 }
 
-/// Live bytes a capsule decoder alone may hold after a chunk that ends inside a
-/// maximal DATAGRAM capsule.
+/// Live bytes a capsule decoder alone may hold after a chunk that ends inside a maximal DATAGRAM
+/// capsule.
 ///
-/// One and a half times the value. With no stream under it and no reads in
-/// flight there is nothing to cost but the value buffer, which is allocated
-/// once at the declared length, so the four of [`HELD_PER_SESSION_CEILING`]
-/// would pass a decoder that held two capsules' worth.
+/// One and a half times the value. With no stream under it and no reads in flight there is nothing
+/// to cost but the value buffer, which is allocated once at the declared length, so the four of
+/// [`HELD_PER_SESSION_CEILING`] would pass a decoder that held two capsules' worth.
 const HELD_BY_DECODER_CEILING: i64 = MAX_CAPSULE_VALUE as i64 * 3 / 2;
 
-/// Bytes in the one stream chunk the next test feeds the decoder: about the
-/// 2 MiB stream receive window, which is as large as one chunk from quinn can be
-/// once it has merged a run of small stream frames into one buffer.
+/// Bytes in the one stream chunk the next test feeds the decoder: about the 2 MiB stream receive
+/// window, which is as large as one chunk from quinn can be once it has merged a run of small
+/// stream frames into one buffer.
 const LARGE_CHUNK: usize = 2 * 1024 * 1024;
 
-/// The decoder holds one unfinished capsule however large the chunk that
-/// carried it was.
+/// The decoder holds one unfinished capsule however large the chunk that carried it was.
 ///
-/// The session test above sends packet-sized chunks, which is what an ordinary
-/// client produces. A peer that orders its own stream frames can instead make
-/// quinn hand the server one chunk as large as the stream window. This drives the
-/// decoder with such a chunk directly: complete capsules up to about 2 MiB, then
-/// a maximal DATAGRAM capsule with only part of its value. The chunk is built
-/// inside the window and handed to the decoder, so what is left at its end is
-/// what the decoder kept. A decoder that copied the chunk into its own buffer
-/// kept that whole buffer alive behind the unfinished tail, about 2 MiB, for the
-/// life of the session.
+/// The session test above sends packet-sized chunks, which is what an ordinary client produces. A
+/// peer that orders its own stream frames can instead make quinn hand the server one chunk as large
+/// as the stream window. This drives the decoder with such a chunk directly: complete capsules up
+/// to about 2 MiB, then a maximal DATAGRAM capsule with only part of its value. The chunk is built
+/// inside the window and handed to the decoder, so what is left at its end is what the decoder
+/// kept. A decoder that copied the chunk into its own buffer kept that whole buffer alive behind
+/// the unfinished tail, about 2 MiB, for the life of the session.
 ///
-/// This test has no runtime and runs on one thread, so it weighs only that
-/// thread: see [`while_holding_here`]. It still takes [`SCALES`], because the
-/// process-wide tally of another test would count this thread too.
+/// This test has no runtime and runs on one thread, so it weighs only that thread: see
+/// [`while_holding_here`]. It still takes [`SCALES`], because the process-wide tally of another
+/// test would count this thread too.
 ///
 /// # Measured
 ///
-/// On the dev host (macOS, debug build): 65535 bytes, the value buffer
-/// allocated once at the declared length. The decoder that copied every chunk
-/// into its own buffer held about 2 MiB here.
+/// On the dev host (macOS, debug build): 65535 bytes, the value buffer allocated once at the
+/// declared length. The decoder that copied every chunk into its own buffer held about 2 MiB here.
 #[test]
 fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
     let _scales = take_the_scales();
@@ -534,49 +504,43 @@ fn a_decoder_keeps_one_unfinished_capsule_of_a_large_chunk() {
 // A large frame of an unknown type, skipped
 // ---------------------------------------------------------------------------
 
-/// The payload of the grease frame the next test sends: past
-/// `MAX_BUFFERED_FRAME`, the 64 KiB the frame decoder will buffer for one
-/// frame, sixteen times over.
+/// The payload of the grease frame the next test sends: past `MAX_BUFFERED_FRAME`, the 64 KiB the
+/// frame decoder will buffer for one frame, sixteen times over.
 const LARGE_GREASE: usize = 1024 * 1024;
 
-/// Live bytes a request stream may cost while it skips [`LARGE_GREASE`] bytes
-/// of a frame it does not know: a quarter of the payload.
+/// Live bytes a request stream may cost while it skips [`LARGE_GREASE`] bytes of a frame it does
+/// not know: a quarter of the payload.
 ///
-/// What stays live is the stream's state on both ends and what the two QUIC
-/// connections keep of their buffers after a megabyte has passed through them.
-/// That differs by platform and from run to run (the readings are on the test),
-/// so the ceiling is set against the payload and not against one host's
-/// reading. It tells a payload that is kept from one that is skipped. It does
-/// not tell a decoder that holds a bounded part of the payload under the
-/// ceiling from one that holds nothing.
+/// What stays live is the stream's state on both ends and what the two QUIC connections keep of
+/// their buffers after a megabyte has passed through them. That differs by platform and from run to
+/// run (the readings are on the test), so the ceiling is set against the payload and not against
+/// one host's reading. It tells a payload that is kept from one that is skipped. It does not tell a
+/// decoder that holds a bounded part of the payload under the ceiling from one that holds nothing.
 const HELD_WHILE_SKIPPING_CEILING: i64 = LARGE_GREASE as i64 / 4;
 
-/// A grease frame larger than any frame the server buffers is skipped as it
-/// arrives, not collected, and the request behind it is served.
+/// A grease frame larger than any frame the server buffers is skipped as it arrives, not collected,
+/// and the request behind it is served.
 ///
-/// RFC 9114 §9 has an unknown frame type ignored, and the frame decoder skips
-/// its payload by its declared length without allocating for it. The client
-/// declares 1 MiB of grease on a request stream and sends all of it but the
-/// last byte, so the frame is unfinished. Whatever the server had read of it
-/// and kept would still be live; whatever it had not read would be in quinn's
-/// receive buffer, which this process counts too. So the tally is waited on to
-/// fall under the ceiling, which happens only once the server has read most of
-/// the payload and kept no more than the ceiling allows. The ceiling is a
-/// quarter of the payload, 256 KiB, and the readings below are 30 to 89 KiB,
-/// so about 170 to 230 KiB of the payload may still be unread or kept when the
-/// tally passes. A decoder that keeps every skipped chunk never gets under it.
-/// The last byte and a CONNECT then follow, and the 200 proves the frame was
-/// skipped to its end and no further.
+/// RFC 9114 §9 has an unknown frame type ignored, and the frame decoder skips its payload by its
+/// declared length without allocating for it. The client declares 1 MiB of grease on a request
+/// stream and sends all of it but the last byte, so the frame is unfinished. Whatever the server
+/// had read of it and kept would still be live; whatever it had not read would be in quinn's
+/// receive buffer, which this process counts too. So the tally is waited on to fall under the
+/// ceiling, which happens only once the server has read most of the payload and kept no more than
+/// the ceiling allows. The ceiling is a quarter of the payload, 256 KiB, and the readings below are
+/// 30 to 89 KiB, so about 170 to 230 KiB of the payload may still be unread or kept when the tally
+/// passes. A decoder that keeps every skipped chunk never gets under it. The last byte and a
+/// CONNECT then follow, and the 200 proves the frame was skipped to its end and no further.
 ///
-/// Before authentication on purpose: that is where the per-frame cap and the
-/// D77 budget matter, and the grease is past both.
+/// Before authentication on purpose: that is where the per-frame cap and the D77 budget matter, and
+/// the grease is past both.
 ///
 /// # Measured
 ///
-/// Debug builds, once the tally stops falling: 30 to 38 KiB on the dev host
-/// (macOS) in five runs; 54150 to 89184 bytes in six runs in a Linux container
-/// on the same machine, and 66653 bytes in one CI run. A decoder that kept each
-/// skipped chunk alive held 1134486 bytes and the tally never settled.
+/// Debug builds, once the tally stops falling: 30 to 38 KiB on the dev host (macOS) in five runs;
+/// 54150 to 89184 bytes in six runs in a Linux container on the same machine, and 66653 bytes in
+/// one CI run. A decoder that kept each skipped chunk alive held 1134486 bytes and the tally never
+/// settled.
 #[test]
 fn a_large_unknown_frame_is_skipped_without_being_held() {
     on_the_scales(async {
@@ -597,9 +561,8 @@ fn a_large_unknown_frame_is_skipped_without_being_held() {
                 .await
                 .expect("send all but the last byte of the grease");
 
-            // The client's own copy of what it sent is freed once it is
-            // acknowledged, and quinn's receive buffer once the server has
-            // read it: the tally falls when both have happened.
+            // The client's own copy of what it sent is freed once it is acknowledged, and quinn's
+            // receive buffer once the server has read it: the tally falls when both have happened.
             settle(|live| live < HELD_WHILE_SKIPPING_CEILING).await;
             (send, recv)
         })
@@ -634,35 +597,31 @@ fn a_large_unknown_frame_is_skipped_without_being_held() {
 
 /// Sessions opened and closed one after another.
 ///
-/// Four times `INBOUND_QUEUE_DEPTH` and a quarter of the default
-/// `max_targets_per_conn`, so a session's worth of anything left behind is
-/// several megabytes by the end and impossible to mistake for noise.
+/// Four times `INBOUND_QUEUE_DEPTH` and a quarter of the default `max_targets_per_conn`, so a
+/// session's worth of anything left behind is several megabytes by the end and impossible to
+/// mistake for noise.
 const CHURNED_SESSIONS: usize = 64;
 
 /// Live bytes one connection may keep per session it has already closed.
 ///
-/// Nothing keeps a *session's* memory: the tunnel slot, the Quarter Stream ID
-/// registration, the inbound queue, the target socket, the 16 KiB packet block,
-/// the capsule decoder and the decoded request are all owned by things that end
-/// with it. What a connection does keep is quinn's own per-stream bookkeeping,
-/// which is why this is not zero.
+/// Nothing keeps a *session's* memory: the tunnel slot, the Quarter Stream ID registration, the
+/// inbound queue, the target socket, the 16 KiB packet block, the capsule decoder and the decoded
+/// request are all owned by things that end with it. What a connection does keep is quinn's own
+/// per-stream bookkeeping, which is why this is not zero.
 ///
-/// 8 KiB apiece is an order of magnitude under the ~108 KiB a live session
-/// costs, so a release path that leaves a buffer of the order of the 16 KiB
-/// packet block behind cannot pass this. A smaller leak can. A Quarter Stream
-/// ID registration left in the routing table keeps a map entry and the empty
-/// inbound channel it sends to, about 2 KiB a session on the dev host, and
-/// passes; the unit test
-/// `dropping_the_receiver_gives_up_the_quarter_stream_id` in
-/// `src/h3/router/tests.rs` is what catches that one.
+/// 8 KiB apiece is an order of magnitude under the ~108 KiB a live session costs, so a release path
+/// that leaves a buffer of the order of the 16 KiB packet block behind cannot pass this. A smaller
+/// leak can. A Quarter Stream ID registration left in the routing table keeps a map entry and the
+/// empty inbound channel it sends to, about 2 KiB a session on the dev host, and passes; the unit
+/// test `dropping_the_receiver_gives_up_the_quarter_stream_id` in `src/h3/router/tests.rs` is what
+/// catches that one.
 const KEPT_PER_CLOSED_SESSION: i64 = 8 * 1024;
 
 /// Closes a CONNECT-UDP session and waits for the server to close its half.
 ///
-/// RFC 9298 §3.1 pairs the two ends: the client finishing its side ends the
-/// session, and the session ending finishes the server's. So the FIN that comes
-/// back is the signal that the session loop has returned -- which is where
-/// everything it held goes.
+/// RFC 9298 §3.1 pairs the two ends: the client finishing its side ends the session, and the
+/// session ending finishes the server's. So the FIN that comes back is the signal that the session
+/// loop has returned -- which is where everything it held goes.
 async fn close_session(session: &mut ClientStream) {
     tokio::time::timeout(TIMEOUT, close_and_drain(session))
         .await
@@ -671,25 +630,22 @@ async fn close_session(session: &mut ClientStream) {
 
 /// A connection that has opened and closed sessions holds nothing for them.
 ///
-/// The composition question behind half the release paths in this server: a
-/// session's memory is held by no counter and freed by no explicit call -- the
-/// tunnel slot, the Quarter Stream ID claim, the inbound queue, the target
-/// socket and the decoded request are all released by *dropping* the things that
-/// own them, on whichever of the half-dozen paths a session ends by. Each of
-/// those drops is unit-tested where it lives; that they all actually run when a
-/// real session closes is only visible from here.
+/// The composition question behind half the release paths in this server: a session's memory is
+/// held by no counter and freed by no explicit call -- the tunnel slot, the Quarter Stream ID
+/// claim, the inbound queue, the target socket and the decoded request are all released by
+/// *dropping* the things that own them, on whichever of the half-dozen paths a session ends by.
+/// Each of those drops is unit-tested where it lives; that they all actually run when a real
+/// session closes is only visible from here.
 ///
-/// Every session is genuinely live before it is closed -- a datagram goes to the
-/// target and its answer comes back -- so a run that closed nothing because it
-/// opened nothing cannot pass.
+/// Every session is genuinely live before it is closed -- a datagram goes to the target and its
+/// answer comes back -- so a run that closed nothing because it opened nothing cannot pass.
 ///
 /// # Measured
 ///
-/// On the dev host (macOS, debug build), 64 sessions opened, exercised and
-/// closed one after another leave 220 to 290 KiB behind in total when the tally
-/// is first read under the allowance: 3.5 to 4.6 KiB a session, against the
-/// ~108 KiB each of them held while it was live. Left open instead of closed,
-/// the same run leaves 1.9 MiB behind, so the allowance below is about twice the
+/// On the dev host (macOS, debug build), 64 sessions opened, exercised and closed one after another
+/// leave 220 to 290 KiB behind in total when the tally is first read under the allowance: 3.5 to
+/// 4.6 KiB a session, against the ~108 KiB each of them held while it was live. Left open instead
+/// of closed, the same run leaves 1.9 MiB behind, so the allowance below is about twice the
 /// measurement and a quarter of a leak.
 #[test]
 fn a_connection_keeps_nothing_for_the_sessions_it_has_closed() {
@@ -698,8 +654,8 @@ fn a_connection_keeps_nothing_for_the_sessions_it_has_closed() {
         let echo = spawn_udp_echo_target().await;
         let mut client = H3Client::connect(&server).await;
 
-        // One session before the window, so what the window weighs is the churn
-        // rather than whatever a connection allocates for its first session.
+        // One session before the window, so what the window weighs is the churn rather than
+        // whatever a connection allocates for its first session.
         let (quarter, mut first) = open_udp_session(&mut client, &server, echo).await;
         udp_round_trip(&client, quarter, b"warm-up").await;
         close_session(&mut first).await;
@@ -719,9 +675,9 @@ fn a_connection_keeps_nothing_for_the_sessions_it_has_closed() {
                 close_session(&mut session).await;
             }
 
-            // The last session's FIN reaches the client a few instructions before
-            // the drops that follow it, so the tally is given a moment to catch up
-            // rather than being read on the heels of the loop.
+            // The last session's FIN reaches the client a few instructions before the drops that
+            // follow it, so the tally is given a moment to catch up rather than being read on the
+            // heels of the loop.
             settle(|live| live < allowed).await;
         })
         .await;

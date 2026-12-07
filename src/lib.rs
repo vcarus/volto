@@ -12,63 +12,55 @@
 //! * `base64`: standard base64, both directions (a private module).
 //! * [`config`]: TOML configuration and its validation.
 //! * [`policy`]: the destination ACL: which targets may be reached.
-//! * [`tls`]: certificate/key loading and the server's TLS, volto's own quinn
-//!   provider on AWS-LC's libssl with optional ECH.
+//! * [`tls`]: certificate/key loading and the server's TLS, volto's own quinn provider on AWS-LC's
+//!   libssl with optional ECH.
 //! * [`gate`]: the SNI gate: which handshakes reach quinn at all.
-//! * `names`: the host-name list both SNI gates accept, and the host-name
-//!   rule (a private module).
-//! * [`hello`]: the ClientHello parser the gate, the TLS provider and the
-//!   tests share.
+//! * `names`: the host-name list both SNI gates accept, and the host-name rule (a private module).
+//! * [`hello`]: the ClientHello parser the gate, the TLS provider and the tests share.
 //! * [`quic`]: the QUIC endpoint, transport parameters and the accept loop.
 //! * [`quicapi`]: the facade over quinn, and the only file that names it.
 //! * `congestion`: the default `bbr` controller, volto's own (a private module).
 //! * [`shutdown`]: the graceful-shutdown signal shared by endpoint and connections.
 //! * [`subscriber`]: the log subscriber both binaries install.
-//! * [`systemd`]: the service manager's notification protocol: readiness and
-//!   the watchdog's keep-alive.
-//! * [`h3`]: HTTP/3 (RFC 9114) for a proxy: framing, QPACK, the control
-//!   stream, request streams, and the routing of inbound HTTP Datagrams to the
-//!   stream each one names.
-//! * [`h3api`]: the facade over that layer, and the only HTTP/3 vocabulary
-//!   the rest of the crate uses.
+//! * [`systemd`]: the service manager's notification protocol: readiness and the watchdog's
+//!   keep-alive.
+//! * [`h3`]: HTTP/3 (RFC 9114) for a proxy: framing, QPACK, the control stream, request streams,
+//!   and the routing of inbound HTTP Datagrams to the stream each one names.
+//! * [`h3api`]: the facade over that layer, and the only HTTP/3 vocabulary the rest of the crate
+//!   uses.
 //! * `conn`: per-connection driving and request dispatch (a private module).
 //! * [`capsule`]: the Capsule Protocol (RFC 9297 §3) incremental decoder.
 //! * [`datagram`]: HTTP Datagram payload coding (RFC 9297).
-//! * [`varint`]: QUIC varints, and the type-and-length header of frames and
-//!   capsules.
+//! * [`varint`]: QUIC varints, and the type-and-length header of frames and capsules.
 //! * [`net`]: explicit name resolution and UDP socket setup.
-//! * [`logfmt`]: how a log field spells a value, and the bounds, escaping and
-//!   sampling applied to what a peer can put in a log line.
+//! * [`logfmt`]: how a log field spells a value, and the bounds, escaping and sampling applied to
+//!   what a peer can put in a log line.
 //! * [`tunnel`]: request routing, the per-connection context and the tunnels.
-//! * [`client`]: `bauta`, the client: a SOCKS5 listener whose connections are
-//!   carried as CONNECT tunnels to a server.
+//! * [`client`]: `bauta`, the client: a SOCKS5 listener whose connections are carried as CONNECT
+//!   tunnels to a server.
 //!
 //! # Security status
 //!
-//! Requests are authenticated ([`auth`]) and destinations are filtered
-//! ([`policy`]), but both are **configuration-dependent**: an empty
-//! `[auth].users` is an open proxy, and the `[security]` defaults leave the SNI
-//! [`gate`] off, because turning it on without knowing the name is a server
+//! Requests are authenticated ([`auth`]) and destinations are filtered ([`policy`]), but both are
+//! **configuration-dependent**: an empty `[auth].users` is an open proxy, and the `[security]`
+//! defaults leave the SNI [`gate`] off, because turning it on without knowing the name is a server
 //! nobody can reach. The [`config`] module doc lists the defaults.
 
-// No `unsafe` in the server outside one module. The raw socket and resource
-// calls it needs go through the safe wrappers of rustix and socket2: rustix
-// carries `getrlimit` for the startup fd check and `IP_MTU_DISCOVER` for the DF
-// bit, and socket2 carries `SO_RCVBUF` and `SO_SNDBUF` on the endpoint socket
-// and the vectored read of a target socket in `tunnel::udp`.
+// No `unsafe` in the server outside one module. The raw socket and resource calls it needs go
+// through the safe wrappers of rustix and socket2: rustix carries `getrlimit` for the startup fd
+// check and `IP_MTU_DISCOVER` for the DF bit, and socket2 carries `SO_RCVBUF` and `SO_SNDBUF` on
+// the endpoint socket and the vectored read of a target socket in `tunnel::udp`.
 //
-// The exception is `tls::awslc`, the binding to AWS-LC's libssl that runs the
-// server's TLS (D115). rustls has no server-side ECH, and no safe Rust crate
-// wraps libssl's QUIC and ECH interfaces, so the provider calls them through
-// `aws-lc-sys` and carries `#[allow(unsafe_code)]`, which `tls.rs` declares on
-// that one module. That is why this is `deny` and not `forbid`: `forbid`
-// cannot be lifted for one module. Any other `allow(unsafe_code)` in `src/` is
-// a change to this paragraph, and `tests/it_release_assets/` holds the crate
-// to it. `bin/volto/main.rs` keeps `forbid`, since the binary calls the
-// library only.
+// The exception is `tls::awslc`, the binding to AWS-LC's libssl that runs the server's TLS (D115).
+// rustls has no server-side ECH, and no safe Rust crate wraps libssl's QUIC and ECH interfaces, so
+// the provider calls them through `aws-lc-sys` and carries `#[allow(unsafe_code)]`, which `tls.rs`
+// declares on that one module. That is why this is `deny` and not `forbid`: `forbid` cannot be
+// lifted for one module. Any other `allow(unsafe_code)` in `src/` is a change to this paragraph,
+// and `tests/it_release_assets/` holds the crate to it. `bin/volto/main.rs` keeps `forbid`, since
+// the binary calls the library only.
 #![deny(unsafe_code)]
-// `warn`, not `deny`: CI runs clippy and rustdoc with `-D warnings`. Not
-// `[lints]` in `Cargo.toml`, which would reach `tests/` and `fuzz/`.
+// `warn`, not `deny`: CI runs clippy and rustdoc with `-D warnings`. Not `[lints]` in `Cargo.toml`,
+// which would reach `tests/` and `fuzz/`.
 #![warn(missing_docs)]
 #![doc(html_logo_url = "https://vcarus.github.io/volto/assets/logo.png")]
 #![doc(html_favicon_url = "https://vcarus.github.io/volto/theme/favicon.png")]

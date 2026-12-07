@@ -1,9 +1,8 @@
 //! Reading and opening a QUIC Initial packet, for the gate.
 //!
-//! The long-header constants, the reader of an Initial packet's header, the
-//! removal of header and packet protection under the Initial keys, and the
-//! walk of the frames that finds the CRYPTO data. Every byte read here comes
-//! from a peer that has not authenticated.
+//! The long-header constants, the reader of an Initial packet's header, the removal of header and
+//! packet protection under the Initial keys, and the walk of the frames that finds the CRYPTO data.
+//! Every byte read here comes from a peer that has not authenticated.
 
 use std::ops::Range;
 
@@ -29,8 +28,7 @@ pub(super) const INITIAL_PACKET_TYPE: u8 = 0x00;
 /// The Long Packet Type of a Retry packet in QUIC v1 (RFC 9000 §17.2.5).
 const RETRY_PACKET_TYPE: u8 = 0x30;
 
-/// The Reserved Bits of a long header's first byte, which header protection
-/// hides (RFC 9000 §17.2).
+/// The Reserved Bits of a long header's first byte, which header protection hides (RFC 9000 §17.2).
 const LONG_RESERVED_BITS: u8 = 0x0c;
 
 /// Offset of the Destination Connection ID Length field in a long header.
@@ -46,32 +44,29 @@ const FRAME_ACK_ECN: u64 = 0x03;
 const FRAME_CRYPTO: u64 = 0x06;
 const FRAME_CONNECTION_CLOSE: u64 = 0x1c;
 
-/// Removes header protection and packet protection from an Initial packet,
-/// returning the Initial keys it opened under and its frames.
+/// Removes header protection and packet protection from an Initial packet, returning the Initial
+/// keys it opened under and its frames.
 ///
-/// `None` is either a packet too short for the keys to be applied (one
-/// quinn could not read either) or an authentication failure under the
-/// keys this packet's own Destination Connection ID derives. The caller
-/// passes both through ([`classify`](super::classify) says why).
+/// `None` is either a packet too short for the keys to be applied (one quinn could not read either)
+/// or an authentication failure under the keys this packet's own Destination Connection ID derives.
+/// The caller passes both through ([`classify`](super::classify) says why).
 pub(super) fn decrypt(
     datagram: &[u8],
     header: &InitialHeader,
 ) -> Option<(ClientInitialKeys, Opened)> {
-    // The header key (`tls::awslc::keys`) reads its sample from four bytes
-    // past the start of the packet number and indexes the buffer it is given
-    // without a check, so a packet too short for that would panic rather
-    // than fail. RFC 9001 §5.4.2 puts the sample there.
+    // The header key (`tls::awslc::keys`) reads its sample from four bytes past the start of the
+    // packet number and indexes the buffer it is given without a check, so a packet too short for
+    // that would panic rather than fail. RFC 9001 §5.4.2 puts the sample there.
     //
-    // Checked before the key derivation, which is most of a packet's cost;
-    // `open_with` checks the half that needs the cipher's sample size.
+    // Checked before the key derivation, which is most of a packet's cost; `open_with` checks the
+    // half that needs the cipher's sample size.
     let number_end_limit = header.packet_number_offset.checked_add(4)?;
     if number_end_limit > header.packet_end {
         return None;
     }
 
-    // The keys are a function of the Destination Connection ID and the
-    // version alone, which is what makes this possible at all without any
-    // connection state.
+    // The keys are a function of the Destination Connection ID and the version alone, which is what
+    // makes this possible at all without any connection state.
     //
     //= https://www.rfc-editor.org/rfc/rfc9001#section-5.2
     //# Initial packets apply the packet protection process, but use a secret
@@ -83,72 +78,61 @@ pub(super) fn decrypt(
     Some((keys, opened))
 }
 
-/// Every Initial packet coalesced behind the first one of `datagram`, whose
-/// header is `first` and which opened under `keys`, opened, or `None` when
-/// the datagram carries an Initial the hold must not let through unread.
+/// Every Initial packet coalesced behind the first one of `datagram`, whose header is `first` and
+/// which opened under `keys`, opened, or `None` when the datagram carries an Initial the hold must
+/// not let through unread.
 ///
-/// Only the hold asks for these, because only the hold reads a flight rather
-/// than a packet: a client may put two Initial packets of one first flight
-/// into one datagram, and the ClientHello is then not whole without the
-/// second. The walk reads what quinn-proto 0.11.19 reads behind the first
-/// packet, because the bytes quinn reads are the bytes libssl parses.
-/// `Connection::handle_coalesced` decodes every packet left in the datagram
-/// with `PartialDecode::new` and hands each one to `handle_decode`, with no
-/// connection ID check, and it opens every Initial among them under the
-/// connection's Initial keys, which RFC 9001 §5.2 derives from the first
-/// packet's Destination Connection ID. So the keys the first packet opened
-/// under are the ones used here, and no second derivation is needed.
+/// Only the hold asks for these, because only the hold reads a flight rather than a packet: a
+/// client may put two Initial packets of one first flight into one datagram, and the ClientHello is
+/// then not whole without the second. The walk reads what quinn-proto 0.11.19 reads behind the
+/// first packet, because the bytes quinn reads are the bytes libssl parses.
+/// `Connection::handle_coalesced` decodes every packet left in the datagram with
+/// `PartialDecode::new` and hands each one to `handle_decode`, with no connection ID check, and it
+/// opens every Initial among them under the connection's Initial keys, which RFC 9001 §5.2 derives
+/// from the first packet's Destination Connection ID. So the keys the first packet opened under are
+/// the ones used here, and no second derivation is needed.
 ///
 /// Packet by packet:
 ///
-/// * A version 1 Initial with the first packet's Destination Connection ID
-///   is opened, and its frames are kept. One that does not open makes the
-///   whole datagram one to drop (`None`). quinn skips a packet it cannot
-///   authenticate, but it may authenticate one this walk cannot: it opens a
-///   packet behind the first under the number it expands from the largest
-///   number it has received (`decrypt_packet_body`, `expand(rx_packet + 1)`),
-///   while [`open_with`] takes the truncated number as the whole one. A
-///   packet sealed under such an expanded number opens for quinn and not
-///   here. No client's packet is dropped by this: the packets of its flight
-///   are sealed under the keys of the one connection ID and carry every bit
-///   of their numbers, so each one opens here.
-/// * A version 1 Initial with another Destination Connection ID makes the
-///   whole datagram one to drop (`None`). quinn would open it under the first
-///   packet's keys and read its CRYPTO frames like any other, so a
-///   ClientHello in it would reach libssl, and nothing legitimate is lost,
-///   because no sender may build this datagram. RFC 9000 §12.2: "Senders MUST
-///   NOT coalesce QUIC packets with different connection IDs into a single
-///   UDP datagram."
-/// * A version 1 Handshake or 0-RTT packet is skipped by its Length field.
-///   quinn decodes it and drops it, because while a first flight is arriving
-///   it either has no keys for it or the packet does not open under them: a
-///   client cannot seal a Handshake packet before it has the server's key
-///   share, and this server issues no tickets, so there are no 0-RTT keys.
-///   Then quinn goes on with the next packet.
+/// * A version 1 Initial with the first packet's Destination Connection ID is opened, and its
+///   frames are kept. One that does not open makes the whole datagram one to drop (`None`). quinn
+///   skips a packet it cannot authenticate, but it may authenticate one this walk cannot: it opens
+///   a packet behind the first under the number it expands from the largest number it has received
+///   (`decrypt_packet_body`, `expand(rx_packet + 1)`), while [`open_with`] takes the truncated
+///   number as the whole one. A packet sealed under such an expanded number opens for quinn and not
+///   here. No client's packet is dropped by this: the packets of its flight are sealed under the
+///   keys of the one connection ID and carry every bit of their numbers, so each one opens here.
+/// * A version 1 Initial with another Destination Connection ID makes the whole datagram one to
+///   drop (`None`). quinn would open it under the first packet's keys and read its CRYPTO frames
+///   like any other, so a ClientHello in it would reach libssl, and nothing legitimate is lost,
+///   because no sender may build this datagram. RFC 9000 §12.2: "Senders MUST NOT coalesce QUIC
+///   packets with different connection IDs into a single UDP datagram."
+/// * A version 1 Handshake or 0-RTT packet is skipped by its Length field. quinn decodes it and
+///   drops it, because while a first flight is arriving it either has no keys for it or the packet
+///   does not open under them: a client cannot seal a Handshake packet before it has the server's
+///   key share, and this server issues no tickets, so there are no 0-RTT keys. Then quinn goes on
+///   with the next packet.
 ///
 /// The walk stops where quinn's decode stops, at:
 ///
-/// * a short header, which `PartialDecode::new` reads as running to the end
-///   of the datagram, because it has no Length field;
-/// * a Retry, which has no Length field either and runs to the end in the
-///   same way;
-/// * a long header of a version other than 1: `handle_coalesced` passes
-///   `PartialDecode::new` the connection's version alone, so another version
-///   is a decode error, on which it stops reading the datagram, and version
-///   0, a Version Negotiation packet, has no Length field and runs to the end;
-/// * a header that does not parse, a Length field that runs past the end of
-///   the datagram included: `PartialDecode::new` returns an error for both
-///   ("packet too short to contain payload length" for the second), and
-///   `handle_coalesced` stops there without reading that packet.
+/// * a short header, which `PartialDecode::new` reads as running to the end of the datagram,
+///   because it has no Length field;
+/// * a Retry, which has no Length field either and runs to the end in the same way;
+/// * a long header of a version other than 1: `handle_coalesced` passes `PartialDecode::new` the
+///   connection's version alone, so another version is a decode error, on which it stops reading
+///   the datagram, and version 0, a Version Negotiation packet, has no Length field and runs to the
+///   end;
+/// * a header that does not parse, a Length field that runs past the end of the datagram included:
+///   `PartialDecode::new` returns an error for both ("packet too short to contain payload length"
+///   for the second), and `handle_coalesced` stops there without reading that packet.
 ///
-/// RFC 9000 §12.2 on the packets that end a datagram: "Retry packets (Section
-/// 17.2.5), Version Negotiation packets (Section 17.2.1), and packets with a
-/// short header (Section 17.3) do not contain a Length field and so cannot be
-/// followed by other packets in the same UDP datagram." Trailing zero bytes
-/// read as a short header, so they end the walk too, as they end quinn's.
+/// RFC 9000 §12.2 on the packets that end a datagram: "Retry packets (Section 17.2.5), Version
+/// Negotiation packets (Section 17.2.1), and packets with a short header (Section 17.3) do not
+/// contain a Length field and so cannot be followed by other packets in the same UDP datagram."
+/// Trailing zero bytes read as a short header, so they end the walk too, as they end quinn's.
 ///
-/// A datagram with nothing behind its first packet, which is every first
-/// flight quinn and Surge send, costs nothing here.
+/// A datagram with nothing behind its first packet, which is every first flight quinn and Surge
+/// send, costs nothing here.
 pub(super) fn coalesced_frames(
     keys: &ClientInitialKeys,
     datagram: &[u8],
@@ -183,11 +167,11 @@ pub(super) fn coalesced_frames(
     Some(opened)
 }
 
-/// Removes header protection and packet protection from the Initial packet at
-/// the start of `datagram`, whose header is `header`, under `keys`.
+/// Removes header protection and packet protection from the Initial packet at the start of
+/// `datagram`, whose header is `header`, under `keys`.
 ///
-/// `None` for a packet too short for the keys to be applied or one that does
-/// not authenticate; [`decrypt`] says what each means.
+/// `None` for a packet too short for the keys to be applied or one that does not authenticate;
+/// [`decrypt`] says what each means.
 fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) -> Option<Opened> {
     let number_end_limit = header.packet_number_offset.checked_add(4)?;
 
@@ -197,12 +181,10 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
         return None;
     }
 
-    // Only the header and the sample it is unmasked with are copied. Header
-    // protection reads up to `sample_end` and writes five bytes inside it,
-    // the first byte and the packet number, so the rest of the packet has
-    // no reason to be moved: the payload below is taken from the datagram
-    // where it already is, and the associated data the AEAD needs is inside
-    // this copy.
+    // Only the header and the sample it is unmasked with are copied. Header protection reads up to
+    // `sample_end` and writes five bytes inside it, the first byte and the packet number, so the
+    // rest of the packet has no reason to be moved: the payload below is taken from the datagram
+    // where it already is, and the associated data the AEAD needs is inside this copy.
     let mut head = datagram[..sample_end].to_vec();
     keys.header.decrypt(header.packet_number_offset, &mut head);
 
@@ -213,20 +195,17 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
         return None;
     }
 
-    // The truncated packet number, used as the full one. A client's Initial
-    // packet numbers start at zero and are still single digits by the time
-    // its first flight is complete, so the encoded bits are the whole number.
-    // RFC 9000 §17.1 makes the sender include enough of them for a peer
-    // that has acknowledged nothing to reconstruct it, and there is nothing
-    // to acknowledge yet.
+    // The truncated packet number, used as the full one. A client's Initial packet numbers start at
+    // zero and are still single digits by the time its first flight is complete, so the encoded
+    // bits are the whole number. RFC 9000 §17.1 makes the sender include enough of them for a peer
+    // that has acknowledged nothing to reconstruct it, and there is nothing to acknowledge yet.
     let mut number = 0u64;
     for byte in &head[header.packet_number_offset..number_end] {
         number = (number << 8) | u64::from(*byte);
     }
 
-    // The AEAD tag is the tail of the payload; a "packet" too short to hold
-    // one is not one, and the check is here rather than left to the cipher
-    // so that this function is total on its own terms.
+    // The AEAD tag is the tail of the payload; a "packet" too short to hold one is not one, and the
+    // check is here rather than left to the cipher so that this function is total on its own terms.
     if header.packet_end - number_end < keys.packet.tag_len() {
         return None;
     }
@@ -247,20 +226,19 @@ fn open_with(keys: &ClientInitialKeys, datagram: &[u8], header: &InitialHeader) 
     })
 }
 
-/// One Initial packet the gate opened: its frames, and what the hold
-/// compares between the packets of a flight.
+/// One Initial packet the gate opened: its frames, and what the hold compares between the packets
+/// of a flight.
 pub(super) struct Opened {
     pub(super) frames: BytesMut,
     pub(super) packet: Packet,
 }
 
-/// What quinn-proto checks of an Initial packet before it reads the packet's
-/// frames into a connection, as the hold compares it between the packets of
-/// one flight (`hold::read_alike`).
+/// What quinn-proto checks of an Initial packet before it reads the packet's frames into a
+/// connection, as the hold compares it between the packets of one flight (`hold::read_alike`).
 #[derive(Debug, Clone)]
 pub(super) struct Packet {
-    /// The Packet Number field once header protection is removed, which the
-    /// gate opened the packet under as the whole number.
+    /// The Packet Number field once header protection is removed, which the gate opened the packet
+    /// under as the whole number.
     pub(super) number: u64,
     /// How many bytes the Packet Number field takes, one to four.
     pub(super) number_length: usize,
@@ -273,9 +251,8 @@ pub(super) struct Packet {
 }
 
 impl Packet {
-    /// Moves the ranges of a packet read from `datagram[at..]` to the same
-    /// bytes counted from the start of `datagram`. They cannot overflow: both
-    /// lie inside the datagram.
+    /// Moves the ranges of a packet read from `datagram[at..]` to the same bytes counted from the
+    /// start of `datagram`. They cannot overflow: both lie inside the datagram.
     fn shift(&mut self, at: usize) {
         self.scid = self.scid.start + at..self.scid.end + at;
         self.token = self.token.start + at..self.token.end + at;
@@ -288,8 +265,7 @@ pub(super) struct InitialHeader {
     pub(super) dcid: Range<usize>,
     /// The Source Connection ID, as a range into the datagram.
     scid: Range<usize>,
-    /// The Token field, as a range into the datagram: empty in a packet type
-    /// without one.
+    /// The Token field, as a range into the datagram: empty in a packet type without one.
     token: Range<usize>,
     /// Where the Packet Number field starts.
     packet_number_offset: usize,
@@ -300,15 +276,15 @@ pub(super) struct InitialHeader {
 impl InitialHeader {
     /// Reads an Initial header, or `None` if it does not fit what arrived.
     ///
-    /// Every field is bounds-checked against the datagram rather than trusted,
-    /// because all of it is attacker-chosen and none of it is authenticated yet.
+    /// Every field is bounds-checked against the datagram rather than trusted, because all of it is
+    /// attacker-chosen and none of it is authenticated yet.
     pub(super) fn parse(datagram: &[u8]) -> Option<Self> {
         Self::parse_long(datagram, true)
     }
 
-    /// Reads the long header at the start of `datagram`, with a Token Length
-    /// and Token after the connection IDs when `token` is set, which an
-    /// Initial has and a Handshake or 0-RTT packet does not (RFC 9000 §17.2).
+    /// Reads the long header at the start of `datagram`, with a Token Length and Token after the
+    /// connection IDs when `token` is set, which an Initial has and a Handshake or 0-RTT packet
+    /// does not (RFC 9000 §17.2).
     fn parse_long(datagram: &[u8], token: bool) -> Option<Self> {
         let mut at = DCID_LENGTH_OFFSET;
 
@@ -357,22 +333,20 @@ impl InitialHeader {
     }
 }
 
-/// Walks an Initial packet's frames and returns its CRYPTO frames, each as its
-/// offset and data, in the order they came.
+/// Walks an Initial packet's frames and returns its CRYPTO frames, each as its offset and data, in
+/// the order they came.
 ///
-/// `None` is a frame whose fields do not fit the payload, or a frame type RFC
-/// 9000 §17.2.2 does not allow in an Initial packet. Frames are walked rather
-/// than searched for, because a frame's length is implied by its type and
-/// skipping one wrongly would find CRYPTO data that is not there.
+/// `None` is a frame whose fields do not fit the payload, or a frame type RFC 9000 §17.2.2 does not
+/// allow in an Initial packet. Frames are walked rather than searched for, because a frame's length
+/// is implied by its type and skipping one wrongly would find CRYPTO data that is not there.
 pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut fragments: Vec<(u64, &[u8])> = Vec::new();
     let mut at = 0usize;
 
     while at < payload.len() {
-        // A zero byte is a whole PADDING frame, and an Initial padded to 1200
-        // bytes can carry a thousand of them, so a run of zeros is skipped in
-        // one scan. A PADDING type written in more than one byte starts with a
-        // non-zero byte and is read by the general path below.
+        // A zero byte is a whole PADDING frame, and an Initial padded to 1200 bytes can carry a
+        // thousand of them, so a run of zeros is skipped in one scan. A PADDING type written in
+        // more than one byte starts with a non-zero byte and is read by the general path below.
         if payload[at] == 0 {
             at += zero_run(&payload[at..]);
             continue;
@@ -383,9 +357,9 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
         match frame {
             FRAME_PADDING | FRAME_PING => {}
             FRAME_ACK | FRAME_ACK_ECN => {
-                // Largest Acknowledged, ACK Delay, ACK Range Count, First ACK
-                // Range, then two varints per additional range, then three more
-                // for the ECN counts (RFC 9000 §19.3).
+                // Largest Acknowledged, ACK Delay, ACK Range Count, First ACK Range, then two
+                // varints per additional range, then three more for the ECN counts (RFC 9000
+                // §19.3).
                 at = skip_varints(payload, at, 2)?;
                 let (ranges, read) = peek_varint(payload.get(at..)?)?;
                 at += read;
@@ -415,8 +389,8 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
                     return None;
                 }
             }
-            // Not a frame type an Initial packet may carry. Stop reading rather
-            // than guess: what follows is not frames as we understand them.
+            // Not a frame type an Initial packet may carry. Stop reading rather than guess: what
+            // follows is not frames as we understand them.
             _ => return None,
         }
     }
@@ -424,18 +398,17 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     Some(fragments)
 }
 
-/// A CRYPTO stream reassembled from offset 0, up to [`MAX_INITIAL_FLIGHT`]:
-/// the one reassembly both of the gate's judgements read a ClientHello from.
+/// A CRYPTO stream reassembled from offset 0, up to [`MAX_INITIAL_FLIGHT`]: the one reassembly both
+/// of the gate's judgements read a ClientHello from.
 ///
-/// The buffer grows to the highest offset seen and a bitmap records which of
-/// its bytes have arrived. Inserting a fragment costs its own length, plus what
-/// the buffer grows by to reach its end, plus one step for each bitmap word of
-/// 64 bytes the contiguous prefix moves into. The buffer and the prefix only
-/// move forward, so over a flight's life the growth is at most
-/// [`MAX_INITIAL_FLIGHT`] bytes and the prefix takes at most one step per 64 of
-/// them, and no arrangement of fragments costs more: no fragment list to sort,
-/// no interval list to merge. The bitmap is read and set a word at a time, and
-/// bytes that have all arrived are compared as one slice.
+/// The buffer grows to the highest offset seen and a bitmap records which of its bytes have
+/// arrived. Inserting a fragment costs its own length, plus what the buffer grows by to reach its
+/// end, plus one step for each bitmap word of 64 bytes the contiguous prefix moves into. The buffer
+/// and the prefix only move forward, so over a flight's life the growth is at most
+/// [`MAX_INITIAL_FLIGHT`] bytes and the prefix takes at most one step per 64 of them, and no
+/// arrangement of fragments costs more: no fragment list to sort, no interval list to merge. The
+/// bitmap is read and set a word at a time, and bytes that have all arrived are compared as one
+/// slice.
 #[derive(Default)]
 pub(super) struct Stream {
     data: Vec<u8>,
@@ -454,8 +427,7 @@ pub(super) enum Refused {
 }
 
 impl Stream {
-    /// What the buffer and the bitmap count: their lengths, not their
-    /// capacity.
+    /// What the buffer and the bitmap count: their lengths, not their capacity.
     pub(super) fn footprint(&self) -> usize {
         self.data.len() + self.have.len() * 8
     }
@@ -468,14 +440,12 @@ impl Stream {
 
     /// Adds `bytes` at `offset`.
     ///
-    /// A byte that is already there must be the same byte again. RFC 9000
-    /// §2.2: "The data at a given offset MUST NOT change if it is sent
-    /// multiple times; an endpoint MAY treat receipt of different data at the
-    /// same offset within a stream as a connection error of type
-    /// PROTOCOL_VIOLATION." and §19.6: "CRYPTO frames are functionally
-    /// identical to STREAM frames, except that they do not bear a stream
-    /// identifier". Refusing the difference is what makes the ClientHello
-    /// judged by the gate the one quinn hands libssl, whatever order quinn's own
+    /// A byte that is already there must be the same byte again. RFC 9000 §2.2: "The data at a
+    /// given offset MUST NOT change if it is sent multiple times; an endpoint MAY treat receipt of
+    /// different data at the same offset within a stream as a connection error of type
+    /// PROTOCOL_VIOLATION." and §19.6: "CRYPTO frames are functionally identical to STREAM frames,
+    /// except that they do not bear a stream identifier". Refusing the difference is what makes the
+    /// ClientHello judged by the gate the one quinn hands libssl, whatever order quinn's own
     /// reassembly takes the overlapping fragments in.
     pub(super) fn insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Refused> {
         let start = usize::try_from(offset).map_err(|_| Refused::TooLong)?;
@@ -483,14 +453,13 @@ impl Stream {
         if end > MAX_INITIAL_FLIGHT {
             return Err(Refused::TooLong);
         }
-        // An empty fragment carries nothing, and must not grow the buffer to
-        // its offset.
+        // An empty fragment carries nothing, and must not grow the buffer to its offset.
         if bytes.is_empty() {
             return Ok(());
         }
-        // Checked whole before anything is written, so a refused fragment
-        // leaves the stream as it was. Only a byte whose bit is set has
-        // arrived: the buffer holds a zero in place of one that has not.
+        // Checked whole before anything is written, so a refused fragment leaves the stream as it
+        // was. Only a byte whose bit is set has arrived: the buffer holds a zero in place of one
+        // that has not.
         let known = end.min(self.data.len());
         if start < known {
             for (word, range, bits) in words(start, known) {
@@ -502,8 +471,8 @@ impl Stream {
                 let conflict = if arrived == bits {
                     self.data[range] != *new
                 } else {
-                    // Some of this word's bytes have arrived and some have
-                    // not, so each one is checked against its own bit.
+                    // Some of this word's bytes have arrived and some have not, so each one is
+                    // checked against its own bit.
                     let base = word * 64;
                     range.zip(new).any(|(at, byte)| {
                         arrived & (1 << (at - base)) != 0 && self.data[at] != *byte
@@ -522,8 +491,8 @@ impl Stream {
         for (word, _, bits) in words(start, end) {
             self.have[word] |= bits;
         }
-        // The bits past the end of the buffer are never set, so the prefix
-        // stops at the buffer's end at the latest.
+        // The bits past the end of the buffer are never set, so the prefix stops at the buffer's
+        // end at the latest.
         while self.prefix < self.data.len() {
             let bit = self.prefix % 64;
             let run = low_ones(self.have[self.prefix / 64] >> bit);
@@ -550,8 +519,8 @@ fn zero_run(bytes: &[u8]) -> usize {
 
 /// The words of a [`Stream`]'s bitmap that the bytes `start..end` fall in.
 ///
-/// Each item is a word's index, the bytes of `start..end` inside that word,
-/// and the bits of those bytes. `start` is below `end`.
+/// Each item is a word's index, the bytes of `start..end` inside that word, and the bits of those
+/// bytes. `start` is below `end`.
 fn words(start: usize, end: usize) -> impl Iterator<Item = (usize, Range<usize>, u64)> {
     (start / 64..end.div_ceil(64)).map(move |word| {
         let base = word * 64;

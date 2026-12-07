@@ -1,17 +1,16 @@
 //! QPACK field-section coding (RFC 9204), static table only.
 //!
 //! This server advertises `SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0` and
-//! `SETTINGS_QPACK_BLOCKED_STREAMS = 0`, which RFC 9204 §3.2.3 and §2.1.2 make
-//! binding on the encoder: it may not insert into the dynamic table, so every
-//! field line it sends is either a static-table reference or a literal. So the
-//! whole dynamic table is left out: insertion, eviction, the two instruction
-//! streams, and the head-of-line blocking they can introduce. A field line that
-//! does reference the dynamic table is therefore a protocol violation, and is
-//! answered as RFC 9204 §2.2.3 requires.
+//! `SETTINGS_QPACK_BLOCKED_STREAMS = 0`, which RFC 9204 §3.2.3 and §2.1.2 make binding on the
+//! encoder: it may not insert into the dynamic table, so every field line it sends is either a
+//! static-table reference or a literal. So the whole dynamic table is left out: insertion,
+//! eviction, the two instruction streams, and the head-of-line blocking they can introduce. A field
+//! line that does reference the dynamic table is therefore a protocol violation, and is answered as
+//! RFC 9204 §2.2.3 requires.
 //!
-//! Encoding uses the exact `(name, value)` in the static table when there is
-//! one, its name alone when only that matches, and a literal otherwise. Nothing
-//! is Huffman-encoded; [`super::huffman`] says why.
+//! Encoding uses the exact `(name, value)` in the static table when there is one, its name alone
+//! when only that matches, and a literal otherwise. Nothing is Huffman-encoded; [`super::huffman`]
+//! says why.
 
 use std::borrow::Cow;
 
@@ -24,21 +23,19 @@ use super::huffman;
 
 /// Per-field overhead in the size formula of RFC 9114 §4.2.2.
 ///
-/// "The size of a field list is calculated based on the uncompressed size of
-/// fields, including the length of the name and value in bytes plus an overhead
-/// of 32 bytes for each field."
+/// "The size of a field list is calculated based on the uncompressed size of fields, including the
+/// length of the name and value in bytes plus an overhead of 32 bytes for each field."
 const FIELD_OVERHEAD: u64 = 32;
 
 /// One decoded field line.
 ///
-/// Bytes rather than the [`super::message`] types, because a pseudo-header is
-/// neither a field name nor a field value: `:method` is not a token, and
-/// RFC 9114 §4.3's rule that the pseudo-headers come first can only be checked
-/// while the two kinds are still one sequence. Sorting them out is
+/// Bytes rather than the [`super::message`] types, because a pseudo-header is neither a field name
+/// nor a field value: `:method` is not a token, and RFC 9114 §4.3's rule that the pseudo-headers
+/// come first can only be checked while the two kinds are still one sequence. Sorting them out is
 /// [`super::request`]'s job, and it is the same pass that validates them.
 ///
-/// `Cow` rather than `Vec` so that a static-table hit costs a pointer instead
-/// of a copy. Every pseudo-header of a CONNECT request is one.
+/// `Cow` rather than `Vec` so that a static-table hit costs a pointer instead of a copy. Every
+/// pseudo-header of a CONNECT request is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Field {
     /// The field name, always lowercase on the wire (RFC 9114 §4.2).
@@ -160,9 +157,9 @@ const STATIC_TABLE: [(&[u8], &[u8]); 99] = [
 
 /// Decodes an encoded field section.
 ///
-/// `max_section_size` is the value advertised in
-/// `SETTINGS_MAX_FIELD_SECTION_SIZE`; a peer that ignores it is cut off at that
-/// point rather than allowed to make this server accumulate fields for it.
+/// `max_section_size` is the value advertised in `SETTINGS_MAX_FIELD_SECTION_SIZE`; a peer that
+/// ignores it is cut off at that point rather than allowed to make this server accumulate fields
+/// for it.
 pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violation> {
     let mut reader = Reader::new(block);
     let mut fields = Vec::new();
@@ -171,8 +168,8 @@ pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violati
     // 4.5.1. Encoded Field Section Prefix.
     let (_, required_insert_count) = reader.take_int(8)?;
     if required_insert_count != 0 {
-        // With a zero table capacity the encoder cannot have inserted anything,
-        // so no conformant encoder could have produced a non-zero count.
+        // With a zero table capacity the encoder cannot have inserted anything, so no conformant
+        // encoder could have produced a non-zero count.
         //
         //= https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.1
         //# If the decoder encounters a value of EncodedInsertCount that could
@@ -182,11 +179,10 @@ pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violati
             "a non-zero Required Insert Count with no dynamic table",
         ));
     }
-    // 4.5.1.2. Base, encoded as a Sign bit and a Delta Base value. The Delta
-    // Base itself is read and discarded: RFC 9204 §4.5.1.2 derives Base from
-    // it, and Base only ever names dynamic entries, every one of which is
-    // refused below. Parsing it is still necessary to find where the field
-    // lines start.
+    // 4.5.1.2. Base, encoded as a Sign bit and a Delta Base value. The Delta Base itself is read
+    // and discarded: RFC 9204 §4.5.1.2 derives Base from it, and Base only ever names dynamic
+    // entries, every one of which is refused below. Parsing it is still necessary to find where the
+    // field lines start.
     let (flags, _delta_base) = reader.take_int(7)?;
 
     //= https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
@@ -194,11 +190,10 @@ pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violati
     //# if the value of Required Insert Count is less than or equal to the
     //# value of Delta Base.
     //
-    // Required Insert Count is zero above, as a zero table capacity requires,
-    // and zero is less than or equal to every Delta Base. So a Sign bit of 1 is
-    // invalid here whatever follows it. §4.5.1.2 gives "invalid" no class. This
-    // decoder answers it as the same connection error as the Required Insert
-    // Count fault above, because after a prefix it cannot read this endpoint
+    // Required Insert Count is zero above, as a zero table capacity requires, and zero is less than
+    // or equal to every Delta Base. So a Sign bit of 1 is invalid here whatever follows it.
+    // §4.5.1.2 gives "invalid" no class. This decoder answers it as the same connection error as
+    // the Required Insert Count fault above, because after a prefix it cannot read this endpoint
     // cannot say what the field lines were encoded against.
     if flags & 1 == 1 {
         return Err(connection_error(
@@ -238,16 +233,16 @@ pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violati
                 value: Cow::Owned(reader.take_string(7)?),
             }
         } else {
-            // 4.5.3. Indexed Field Line With Post-Base Index and 4.5.5. Literal
-            // Field Line With Post-Base Name Reference. Both name dynamic table
-            // entries only, so neither can occur here.
+            // 4.5.3. Indexed Field Line With Post-Base Index and 4.5.5. Literal Field Line With
+            // Post-Base Name Reference. Both name dynamic table entries only, so neither can occur
+            // here.
             return Err(dynamic_reference());
         };
 
         size += field.size();
         if size > max_section_size {
-            // Not a QPACK failure: the section decoded, it is simply larger
-            // than what SETTINGS_MAX_FIELD_SECTION_SIZE told the peer to send.
+            // Not a QPACK failure: the section decoded, it is simply larger than what
+            // SETTINGS_MAX_FIELD_SECTION_SIZE told the peer to send.
             return Err(Violation::field_section_too_large(format!(
                 "field section exceeds the advertised {max_section_size} bytes"
             )));
@@ -260,13 +255,12 @@ pub fn decode(block: &[u8], max_section_size: u64) -> Result<Vec<Field>, Violati
 
 /// Encodes a field section: the prefix, then one line per field.
 ///
-/// The prefix is always `0x00 0x00`: Required Insert Count 0, then a sign bit
-/// of 0 and a Delta Base of 0, which make the Base 0. The first byte is
-/// required. RFC 9204 §2.1.2: "For a field section encoded with no references
-/// to the dynamic table, the Required Insert Count is zero." The second is this
-/// encoder's choice. §4.5.1.2: "A field section that was encoded without
-/// references to the dynamic table can use any value for the Base; setting
-/// Delta Base to zero is one of the most efficient encodings."
+/// The prefix is always `0x00 0x00`: Required Insert Count 0, then a sign bit of 0 and a Delta Base
+/// of 0, which make the Base 0. The first byte is required. RFC 9204 §2.1.2: "For a field section
+/// encoded with no references to the dynamic table, the Required Insert Count is zero." The second
+/// is this encoder's choice. §4.5.1.2: "A field section that was encoded without references to the
+/// dynamic table can use any value for the Base; setting Delta Base to zero is one of the most
+/// efficient encodings."
 pub fn encode<'a, I>(out: &mut BytesMut, fields: I)
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
@@ -304,13 +298,13 @@ enum Found {
 
 /// Searches the static table for `name`/`value`, in one pass.
 ///
-/// Linear because the table is 99 entries and a response carries three of them
-/// at most: an index would cost more to build than it could ever save.
+/// Linear because the table is 99 entries and a response carries three of them at most: an index
+/// would cost more to build than it could ever save.
 fn find(name: &[u8], value: &[u8]) -> Found {
     let mut name_only = None;
 
-    // Counted in `u64` rather than through `enumerate`, because a static table
-    // index goes on the wire as one.
+    // Counted in `u64` rather than through `enumerate`, because a static table index goes on the
+    // wire as one.
     for (index, (entry_name, entry_value)) in (0u64..).zip(STATIC_TABLE.iter()) {
         if *entry_name != name {
             continue;
@@ -352,26 +346,23 @@ fn dynamic_reference() -> Violation {
 
 /// A failure this decoder answers by closing the connection.
 ///
-/// This decoder can reach four: a dynamic-table reference (§2.2.3), an
-/// invalid static index (§3.1), a Required Insert Count no conformant encoder
-/// could produce (§4.5.1.1), and a Sign bit of 1 (§4.5.1.2). The RFC calls the
-/// last one invalid without a class, and this server grades it the same way.
-/// The two others RFC 9204 names (§2.1.2, §2.2.1) need a dynamic table. Each is
-/// quoted where it is raised.
+/// This decoder can reach four: a dynamic-table reference (§2.2.3), an invalid static index (§3.1),
+/// a Required Insert Count no conformant encoder could produce (§4.5.1.1), and a Sign bit of 1
+/// (§4.5.1.2). The RFC calls the last one invalid without a class, and this server grades it the
+/// same way. The two others RFC 9204 names (§2.1.2, §2.2.1) need a dynamic table. Each is quoted
+/// where it is raised.
 fn connection_error(detail: &'static str) -> Violation {
     Violation::connection(Code::QPACK_DECOMPRESSION_FAILED, detail)
 }
 
 /// A failure answered on the one stream it arrived on.
 ///
-/// Every other fault in a field section, such as a representation that ends
-/// early or a Huffman literal that does not decode, ends only its request.
-/// That is our own rule: RFC 7541 §5.2 calls a bad literal a "decoding error"
-/// without a class. With no dynamic table this decoder keeps no state between
-/// sections, so nothing is left out of step, and the answer costs one request
-/// rather than every tunnel on the connection. The one case the RFC does class,
-/// an integer too large to decode, is a stream error under §7.4, quoted where
-/// it is raised.
+/// Every other fault in a field section, such as a representation that ends early or a Huffman
+/// literal that does not decode, ends only its request. That is our own rule: RFC 7541 §5.2 calls a
+/// bad literal a "decoding error" without a class. With no dynamic table this decoder keeps no
+/// state between sections, so nothing is left out of step, and the answer costs one request rather
+/// than every tunnel on the connection. The one case the RFC does class, an integer too large to
+/// decode, is a stream error under §7.4, quoted where it is raised.
 fn stream_error(detail: &'static str) -> Violation {
     Violation::stream(Code::QPACK_DECOMPRESSION_FAILED, detail)
 }
@@ -393,16 +384,15 @@ impl<'a> Reader<'a> {
 
     /// Reads a prefixed integer with a `prefix_bits`-wide field (RFC 7541 §5.1).
     ///
-    /// Returns the bits above the prefix, which are the representation's flags,
-    /// along with the value.
+    /// Returns the bits above the prefix, which are the representation's flags, along with the
+    /// value.
     fn take_int(&mut self, prefix_bits: u32) -> Result<(u8, u64), Violation> {
         let (first, rest) = self.buf.split_first().ok_or_else(truncated)?;
         self.buf = rest;
 
-        // Computed in `u16` so a full eight-bit prefix (the Required Insert
-        // Count) does not shift a `u8` by its own width. Back to `u8` is
-        // exact both times: no call site passes more than eight prefix bits, so
-        // the mask is at most 255, and the flags are what is left of a byte
+        // Computed in `u16` so a full eight-bit prefix (the Required Insert Count) does not shift a
+        // `u8` by its own width. Back to `u8` is exact both times: no call site passes more than
+        // eight prefix bits, so the mask is at most 255, and the flags are what is left of a byte
         // after a shift right.
         #[allow(clippy::as_conversions)]
         let mask = ((1u16 << prefix_bits) - 1) as u8;
@@ -422,8 +412,8 @@ impl<'a> Reader<'a> {
             let added = u64::from(byte & 0x7f)
                 .checked_shl(shift)
                 .and_then(|added| {
-                    // A shift that dropped bits, or a sum past 2^64, is a value
-                    // no field section can legitimately carry.
+                    // A shift that dropped bits, or a sum past 2^64, is a value no field section
+                    // can legitimately carry.
                     (added >> shift == u64::from(byte & 0x7f)).then_some(added)
                 })
                 .and_then(|added| value.checked_add(added))
@@ -465,19 +455,17 @@ impl<'a> Reader<'a> {
 
 /// The section ended in the middle of a field line.
 ///
-/// A stream error: see [`stream_error`] for why this class rather than the
-/// other.
+/// A stream error: see [`stream_error`] for why this class rather than the other.
 fn truncated() -> Violation {
     stream_error("the field section ended mid-representation")
 }
 
 /// Writes a prefixed integer with `flags` in the bits above the prefix.
 ///
-/// Every `as u8` here writes a byte a line above it has already bounded: the
-/// flags are masked to eight bits, `mask` is at most 255 because no call site
-/// passes more than eight prefix bits, the short form is taken only while
-/// `value` is below the mask, a continuation byte is masked to seven bits, and
-/// the last one is written only once `remaining` is below 0x80.
+/// Every `as u8` here writes a byte a line above it has already bounded: the flags are masked to
+/// eight bits, `mask` is at most 255 because no call site passes more than eight prefix bits, the
+/// short form is taken only while `value` is below the mask, a continuation byte is masked to seven
+/// bits, and the last one is written only once `remaining` is below 0x80.
 #[allow(clippy::as_conversions)]
 fn put_int(out: &mut BytesMut, prefix_bits: u32, flags: u8, value: u64) {
     let mask = u64::from((1u16 << prefix_bits) - 1);
@@ -499,8 +487,8 @@ fn put_int(out: &mut BytesMut, prefix_bits: u32, flags: u8, value: u64) {
 
 /// Writes a string literal, never Huffman-encoded.
 ///
-/// `flags` are the bits above the `H` bit, which this encoder always leaves
-/// clear. [`super::huffman`] says why nothing is Huffman-encoded.
+/// `flags` are the bits above the `H` bit, which this encoder always leaves clear.
+/// [`super::huffman`] says why nothing is Huffman-encoded.
 fn put_string(out: &mut BytesMut, prefix_bits: u32, flags: u8, value: &[u8]) {
     put_int(out, prefix_bits, flags << 1, len_u64(value.len()));
     out.put_slice(value);

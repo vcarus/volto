@@ -1,5 +1,5 @@
-//! Shapes sent at a running server over loopback: the nameless refusals of
-//! section (d), the hold on the wire, and the probe socket's own port.
+//! Shapes sent at a running server over loopback: the nameless refusals of section (d), the hold on
+//! the wire, and the probe socket's own port.
 
 use super::*;
 
@@ -7,14 +7,13 @@ use super::*;
 // (d) Shapes with no name in them at all, sent at a running server
 // ---------------------------------------------------------------------------
 
-/// Sends a first Initial addressed to `dcid` and carrying `frames` at a server
-/// with the gate off, then at one with it on, and asserts the second one says
-/// nothing.
+/// Sends a first Initial addressed to `dcid` and carrying `frames` at a server with the gate off,
+/// then at one with it on, and asserts the second one says nothing.
 ///
-/// The control is part of the probe rather than a separate test that could rot
-/// away from it: a probe nobody answers proves nothing, so the gate-off server
-/// has to answer. Its first reply is enough for that; the gate-on server gets
-/// the whole of [`PATIENCE`], because proving silence takes the full wait.
+/// The control is part of the probe rather than a separate test that could rot away from it: a
+/// probe nobody answers proves nothing, so the gate-off server has to answer. Its first reply is
+/// enough for that; the gate-on server gets the whole of [`PATIENCE`], because proving silence
+/// takes the full wait.
 async fn draws_no_reply(what: &str, dcid: &[u8], frames: &[u8]) {
     let crypto = nameless_crypto();
     let shape = initial(&*crypto, dcid, frames);
@@ -38,22 +37,19 @@ async fn draws_no_reply(what: &str, dcid: &[u8], frames: &[u8]) {
 
 /// An Initial with nothing in it but PADDING, and a connection ID too short.
 ///
-/// There is no name in this datagram anywhere, and it is still refused: the
-/// packet opens, which says its keys came from the connection ID written in it
-/// and therefore that it is a client's first Initial, and a first Initial's
-/// Destination Connection ID is at least eight bytes (RFC 9000 §7.2). quinn
-/// answers a shorter one with a CONNECTION_CLOSE before it looks at a single
-/// frame (`early_validate_first_packet`), which is what
-/// the gate-off half of this probe records.
+/// There is no name in this datagram anywhere, and it is still refused: the packet opens, which
+/// says its keys came from the connection ID written in it and therefore that it is a client's
+/// first Initial, and a first Initial's Destination Connection ID is at least eight bytes (RFC 9000
+/// §7.2). quinn answers a shorter one with a CONNECTION_CLOSE before it looks at a single frame
+/// (`early_validate_first_packet`), which is what the gate-off half of this probe records.
 #[tokio::test]
 async fn a_padding_only_initial_with_a_short_connection_id_is_silent() {
     draws_no_reply("a PADDING-only Initial, DCID 4 bytes", &[0x11; 4], &[]).await;
 }
 
-/// The three nameless shapes the stateless gate passes, each under a
-/// connection ID of its own: a PING alone, a ClientHello cut inside its
-/// fixed fields, before the extensions the name lives in, and a CRYPTO frame
-/// that starts past offset 0.
+/// The three nameless shapes the stateless gate passes, each under a connection ID of its own: a
+/// PING alone, a ClientHello cut inside its fixed fields, before the extensions the name lives in,
+/// and a CRYPTO frame that starts past offset 0.
 fn nameless_residue(crypto: &dyn quicapi::crypto::ServerConfig) -> Vec<(&'static str, Vec<u8>)> {
     let named = named_hello("localhost");
     vec![
@@ -76,18 +72,16 @@ fn nameless_residue(crypto: &dyn quicapi::crypto::ServerConfig) -> Vec<(&'static
     ]
 }
 
-/// Without an ECH key, the shapes of [`nameless_residue`] are answered with
-/// the gate on. This is the residue D106 accepts.
+/// Without an ECH key, the shapes of [`nameless_residue`] are answered with the gate on. This is
+/// the residue D106 accepts.
 ///
-/// The stateless gate cannot tell them from what a client sends: a PING alone
-/// or a CRYPTO frame past offset 0 is what a later packet of an admitted flight
-/// looks like, and a ClientHello cut short is what the first packet of a large
-/// one looks like. So each is passed, and quinn acknowledges it because it is
-/// ack-eliciting. Each costs its sender the public Initial AEAD. With an ECH
-/// key the hold keeps them, and `a_flight_that_never_completes_draws_nothing`
-/// shows them silent. This test turns red when the stateless gate starts to
-/// drop one of them, and D106 and the gate's module documentation then change
-/// with it.
+/// The stateless gate cannot tell them from what a client sends: a PING alone or a CRYPTO frame
+/// past offset 0 is what a later packet of an admitted flight looks like, and a ClientHello cut
+/// short is what the first packet of a large one looks like. So each is passed, and quinn
+/// acknowledges it because it is ack-eliciting. Each costs its sender the public Initial AEAD. With
+/// an ECH key the hold keeps them, and `a_flight_that_never_completes_draws_nothing` shows them
+/// silent. This test turns red when the stateless gate starts to drop one of them, and D106 and the
+/// gate's module documentation then change with it.
 #[tokio::test]
 async fn the_stateless_gate_still_answers_three_nameless_shapes() {
     let crypto = nameless_crypto();
@@ -102,9 +96,8 @@ async fn the_stateless_gate_still_answers_three_nameless_shapes() {
 
 /// An Initial carrying a STREAM frame, a type no Initial packet may carry.
 ///
-/// quinn closes such a connection with a CONNECTION_CLOSE, which the gate-off
-/// half of this probe records. No client sends this shape, so the gate
-/// refuses it, as the hold does.
+/// quinn closes such a connection with a CONNECTION_CLOSE, which the gate-off half of this probe
+/// records. No client sends this shape, so the gate refuses it, as the hold does.
 #[tokio::test]
 async fn an_initial_carrying_a_frame_no_initial_may_carry_is_silent() {
     draws_no_reply(
@@ -115,10 +108,9 @@ async fn an_initial_carrying_a_frame_no_initial_may_carry_is_silent() {
     .await;
 }
 
-/// Without a key, a first Initial whose frames do not parse, or carry a type
-/// no Initial packet may carry, is refused whatever else it holds: alone, and
-/// beside a ClientHello naming a listed host. The hold drops the same shapes
-/// as `Dropped::Frames`.
+/// Without a key, a first Initial whose frames do not parse, or carry a type no Initial packet may
+/// carry, is refused whatever else it holds: alone, and beside a ClientHello naming a listed host.
+/// The hold drops the same shapes as `Dropped::Frames`.
 #[test]
 fn a_first_initial_whose_frames_no_initial_may_carry_is_refused() {
     let crypto = nameless_crypto();
@@ -149,12 +141,10 @@ fn a_first_initial_whose_frames_no_initial_may_carry_is_refused() {
     }
 }
 
-/// Without a key, a first Initial's CRYPTO frames are joined by the
-/// reassembly the hold uses, so the two paths read one packet alike: two
-/// frames that carry different bytes at one offset are refused, whichever
-/// comes first and whichever name each carries, and so is a frame that ends
-/// past the 16 KiB libssl reads at the Initial level. A duplicate that agrees
-/// is joined.
+/// Without a key, a first Initial's CRYPTO frames are joined by the reassembly the hold uses, so
+/// the two paths read one packet alike: two frames that carry different bytes at one offset are
+/// refused, whichever comes first and whichever name each carries, and so is a frame that ends past
+/// the 16 KiB libssl reads at the Initial level. A duplicate that agrees is joined.
 #[test]
 fn a_first_initial_is_reassembled_as_the_hold_reassembles_it() {
     let crypto = nameless_crypto();
@@ -196,8 +186,8 @@ fn a_first_initial_is_reassembled_as_the_hold_reassembles_it() {
     );
 }
 
-/// Sends every flight of `shapes` from a socket of its own, all at once, and
-/// asserts that none of them draws a single datagram.
+/// Sends every flight of `shapes` from a socket of its own, all at once, and asserts that none of
+/// them draws a single datagram.
 #[track_caller]
 fn all_silent<'a>(
     addr: SocketAddr,
@@ -220,17 +210,15 @@ fn all_silent<'a>(
     }
 }
 
-/// An ECH flight the key opens is answered, and its ClientHello copied into a
-/// new flight from another address draws nothing. With `require_ech` on,
-/// which changes nothing for a flight whose ECH opens.
+/// An ECH flight the key opens is answered, and its ClientHello copied into a new flight from
+/// another address draws nothing. With `require_ech` on, which changes nothing for a flight whose
+/// ECH opens.
 ///
-/// The copy is wrapped under a connection ID of its own, which is what a
-/// replay does: Initial keys come from the connection ID the sender picks
-/// (RFC 9001 §5.2), so anybody who saw a first flight can re-send its
-/// ClientHello as a new one. Sent under the original connection ID instead,
-/// quinn would route it to the connection the original opened and answer
-/// nothing, whether or not the gate dropped it, so the test would prove
-/// nothing about the gate.
+/// The copy is wrapped under a connection ID of its own, which is what a replay does: Initial keys
+/// come from the connection ID the sender picks (RFC 9001 §5.2), so anybody who saw a first flight
+/// can re-send its ClientHello as a new one. Sent under the original connection ID instead, quinn
+/// would route it to the connection the original opened and answer nothing, whether or not the gate
+/// dropped it, so the test would prove nothing about the gate.
 #[tokio::test]
 async fn an_ech_flight_is_answered_and_its_copy_from_elsewhere_draws_nothing() {
     let crypto = nameless_crypto();
@@ -255,17 +243,16 @@ async fn an_ech_flight_is_answered_and_its_copy_from_elsewhere_draws_nothing() {
     );
 }
 
-/// Every flight the rule table drops draws nothing on the wire, with
-/// `require_ech` off and on, while the same server answers an ECH flight its
-/// key opens.
+/// Every flight the rule table drops draws nothing on the wire, with `require_ech` off and on,
+/// while the same server answers an ECH flight its key opens.
 #[tokio::test]
 async fn every_flight_the_rule_table_drops_draws_nothing_either_way() {
     let crypto = nameless_crypto();
     let key = ech_key(7);
     let groups = surge_groups();
     let ours = rustls_hello(&Offer::Ech(key.config_list()), &groups, "localhost");
-    // Each flight under a connection ID of its own, so that quinn would open a
-    // new connection for any of them the gate let through, and answer it.
+    // Each flight under a connection ID of its own, so that quinn would open a new connection for
+    // any of them the gate let through, and answer it.
     let next = std::cell::Cell::new(0x40u8);
     let flight = |hello: &[u8]| {
         next.set(next.get() + 1);
@@ -317,8 +304,8 @@ async fn every_flight_the_rule_table_drops_draws_nothing_either_way() {
     }
 }
 
-/// Without `require_ech`, a flight with no ECH extension naming a host on the
-/// list is answered: a client that has no list is not dropped for it.
+/// Without `require_ech`, a flight with no ECH extension naming a host on the list is answered: a
+/// client that has no list is not dropped for it.
 #[tokio::test]
 async fn without_require_ech_a_flight_without_ech_is_judged_by_its_name() {
     let crypto = nameless_crypto();
@@ -337,12 +324,10 @@ async fn without_require_ech_a_flight_without_ech_is_judged_by_its_name() {
     );
 }
 
-/// A flight that never completes draws nothing: the first packet of two, and
-/// the three shapes that draw an acknowledgement from the stateless gate,
-/// which with a key are held and dropped like any other incomplete flight.
-/// The controls send the same three to a server without the gate, which
-/// acknowledges them, and the whole flight to the server with the key, which
-/// answers it.
+/// A flight that never completes draws nothing: the first packet of two, and the three shapes that
+/// draw an acknowledgement from the stateless gate, which with a key are held and dropped like any
+/// other incomplete flight. The controls send the same three to a server without the gate, which
+/// acknowledges them, and the whole flight to the server with the key, which answers it.
 #[tokio::test]
 async fn a_flight_that_never_completes_draws_nothing() {
     let crypto = nameless_crypto();
@@ -382,20 +367,16 @@ async fn a_flight_that_never_completes_draws_nothing() {
     all_silent(server.addr, shapes).await;
 }
 
-/// A first flight of three datagrams whose third is lost completes through
-/// the hold.
+/// A first flight of three datagrams whose third is lost completes through the hold.
 ///
-/// The client is quinn, with an ECH ClientHello padded by a long ALPN list
-/// until it takes three Initial datagrams. A relay drops the client's third
-/// datagram and carries everything else. The hold sends nothing back, so the
-/// client learns of no loss and sends two datagrams at each probe timeout
-/// (RFC 9002 §6.2.4: "An endpoint MAY send up to two full-sized datagrams
-/// containing ack-eliciting packets to avoid an expensive consecutive PTO
-/// expiration due to a single lost datagram."). quinn fills them from its
-/// oldest packets that still carry data, so the first probe repeats the
-/// first two datagrams and the lost bytes come only with the second probe,
-/// about three seconds after the flight began. The flight has to be held
-/// that long.
+/// The client is quinn, with an ECH ClientHello padded by a long ALPN list until it takes three
+/// Initial datagrams. A relay drops the client's third datagram and carries everything else. The
+/// hold sends nothing back, so the client learns of no loss and sends two datagrams at each probe
+/// timeout (RFC 9002 §6.2.4: "An endpoint MAY send up to two full-sized datagrams containing
+/// ack-eliciting packets to avoid an expensive consecutive PTO expiration due to a single lost
+/// datagram."). quinn fills them from its oldest packets that still carry data, so the first probe
+/// repeats the first two datagrams and the lost bytes come only with the second probe, about three
+/// seconds after the flight began. The flight has to be held that long.
 #[tokio::test]
 async fn a_three_datagram_first_flight_that_loses_its_third_completes_through_the_hold() {
     let key = ech_key(44);
@@ -470,11 +451,11 @@ async fn handshake_with(
         .expect("a handshake ends one way or the other")
 }
 
-/// Asserts that one quinn handshake with `offer` hears nothing at all, so
-/// that its client gives up with `TimedOut`.
+/// Asserts that one quinn handshake with `offer` hears nothing at all, so that its client gives up
+/// with `TimedOut`.
 ///
-/// Written as a synchronous function returning a future so that
-/// `#[track_caller]` survives to the poll that panics (D66).
+/// Written as a synchronous function returning a future so that `#[track_caller]` survives to the
+/// poll that panics (D66).
 #[track_caller]
 fn hears_nothing<'a>(
     server: &'a TestServer,
@@ -495,9 +476,8 @@ fn hears_nothing<'a>(
     }
 }
 
-/// With `require_ech` on, a real client holding the list connects, and one
-/// without it, or with another key's list, hears nothing. With it off, the
-/// client without a list connects too.
+/// With `require_ech` on, a real client holding the list connects, and one without it, or with
+/// another key's list, hears nothing. With it off, the client without a list connects too.
 #[tokio::test]
 async fn require_ech_admits_a_client_with_the_list_and_nothing_else() {
     let key = ech_key(7);
@@ -526,12 +506,11 @@ async fn require_ech_admits_a_client_with_the_list_and_nothing_else() {
         .expect("without require_ech a client with no list connects");
 }
 
-/// One unauthenticated datagram whose CRYPTO frames disagree with each other
-/// draws nothing, and the server goes on answering: a client with the list
-/// connects after it.
+/// One unauthenticated datagram whose CRYPTO frames disagree with each other draws nothing, and the
+/// server goes on answering: a client with the list connects after it.
 ///
-/// An underflow of the hold's byte count on this datagram would panic inside
-/// `poll_recv`, under quinn's endpoint driver, and end the endpoint.
+/// An underflow of the hold's byte count on this datagram would panic inside `poll_recv`, under
+/// quinn's endpoint driver, and end the endpoint.
 #[tokio::test]
 async fn a_datagram_that_disagrees_with_itself_leaves_the_server_answering() {
     let crypto = nameless_crypto();
@@ -551,17 +530,16 @@ async fn a_datagram_that_disagrees_with_itself_leaves_the_server_answering() {
         .expect("a client with the list still connects");
 }
 
-/// A HelloRetryRequest under ECH: the client offers ML-KEM-768 alone first
-/// and sends only that share, which this server does not accept, so libssl
-/// asks for an X25519MLKEM768 share with a HelloRetryRequest. The second ClientHello
-/// travels in Initial packets addressed to the server's connection ID, which
-/// the gate cannot open and passes, and ECH is kept across both (the
+/// A HelloRetryRequest under ECH: the client offers ML-KEM-768 alone first and sends only that
+/// share, which this server does not accept, so libssl asks for an X25519MLKEM768 share with a
+/// HelloRetryRequest. The second ClientHello travels in Initial packets addressed to the server's
+/// connection ID, which the gate cannot open and passes, and ECH is kept across both (the
 /// provider's `a_hello_retry_request_keeps_ech`). Under `require_ech`.
 ///
-/// The server's "TLS handshake complete" line says the retry happened: the
-/// group it names is X25519MLKEM768, which the client sent no share of in its
-/// first ClientHello. The key's config_id, 43, is used by no other test here, which
-/// is how the line is told apart from the lines of the tests beside it.
+/// The server's "TLS handshake complete" line says the retry happened: the group it names is
+/// X25519MLKEM768, which the client sent no share of in its first ClientHello. The key's config_id,
+/// 43, is used by no other test here, which is how the line is told apart from the lines of the
+/// tests beside it.
 #[tokio::test]
 async fn a_hello_retry_request_under_ech_completes_through_the_hold() {
     let log = SharedBuffer::shared(LOG_FILTER);
@@ -579,9 +557,9 @@ async fn a_hello_retry_request_under_ech_completes_through_the_hold() {
     assert!(line.contains("ech_accepted=true"), "{line}");
 }
 
-/// `require_ech` is reloadable, like `expected_sni`: turning it on drops a
-/// client without the list from the next handshake on, and a reload that
-/// would set it without a key is refused and changes nothing.
+/// `require_ech` is reloadable, like `expected_sni`: turning it on drops a client without the list
+/// from the next handshake on, and a reload that would set it without a key is refused and changes
+/// nothing.
 #[tokio::test]
 async fn require_ech_is_reloadable_and_refused_without_a_key() {
     let key = ech_key(7);
@@ -625,9 +603,9 @@ async fn require_ech_is_reloadable_and_refused_without_a_key() {
     .await;
 }
 
-/// The hold's drop line names why a flight was dropped: a flight with another
-/// Source Connection ID on its second packet is logged, by the probe's own
-/// address, as one with a packet quinn would not read as the gate reads it.
+/// The hold's drop line names why a flight was dropped: a flight with another Source Connection ID
+/// on its second packet is logged, by the probe's own address, as one with a packet quinn would not
+/// read as the gate reads it.
 #[tokio::test]
 async fn a_flight_with_a_packet_quinn_reads_otherwise_is_logged_as_unmatched() {
     let log = SharedBuffer::shared(LOG_FILTER);
@@ -663,11 +641,10 @@ async fn a_flight_with_a_packet_quinn_reads_otherwise_is_logged_as_unmatched() {
 
 /// The port a probe sent from stays taken after the probe has returned.
 ///
-/// A server that answered a probe sends its flight again to that port for
-/// seconds after the probe stopped listening. If the next probe's socket were
-/// given the same port, it would hear those datagrams and a test of silence
-/// would count them as an answer ([`common::udp_answers`] says how it keeps
-/// the port).
+/// A server that answered a probe sends its flight again to that port for seconds after the probe
+/// stopped listening. If the next probe's socket were given the same port, it would hear those
+/// datagrams and a test of silence would count them as an answer ([`common::udp_answers`] says how
+/// it keeps the port).
 #[tokio::test]
 async fn the_port_of_a_finished_probe_is_not_free_for_the_next_one() {
     let target = tokio::net::UdpSocket::bind("127.0.0.1:0")

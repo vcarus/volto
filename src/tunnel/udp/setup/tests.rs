@@ -6,12 +6,11 @@ fn parse(path: &str) -> Result<(String, u16), &'static str> {
     parse_target(path, None)
 }
 
-/// Ruling 4 of D123: CONNECT-UDP opens its socket on the first address
-/// with a route, and goes on to the other family when every preferred
-/// address has failed to connect, and only then.
+/// Ruling 4 of D123: CONNECT-UDP opens its socket on the first address with a route, and goes on to
+/// the other family when every preferred address has failed to connect, and only then.
 ///
-/// No slot is spare, so the stand-in shows whether the other family was
-/// asked for at all, and the wait for it is lookup time.
+/// No slot is spare, so the stand-in shows whether the other family was asked for at all, and the
+/// wait for it is lookup time.
 #[tokio::test(start_paused = true)]
 async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails() {
     use crate::config::IpFamilyPreference;
@@ -107,8 +106,7 @@ fn percent_encoded_hosts_are_decoded() {
     );
 }
 
-/// RFC 9298 §3: an IPv6 literal appears with its colons escaped and no
-/// brackets.
+/// RFC 9298 §3: an IPv6 literal appears with its colons escaped and no brackets.
 #[test]
 fn parses_bare_ipv6_literals() {
     assert_eq!(
@@ -119,9 +117,9 @@ fn parses_bare_ipv6_literals() {
 
 /// A bracket anywhere but around the whole host is not part of a host.
 ///
-/// `tcp::split_authority` refuses the same shape on the other route, and the
-/// two must diagnose one malformed target the same way rather than one
-/// answering 400 and the other letting the resolver answer 502.
+/// `tcp::split_authority` refuses the same shape on the other route, and the two must diagnose one
+/// malformed target the same way rather than one answering 400 and the other letting the resolver
+/// answer 502.
 #[test]
 fn rejects_a_stray_bracket_in_the_target_host() {
     assert!(parse("/.well-known/masque/udp/example.com%5D/53/").is_err());
@@ -130,8 +128,8 @@ fn rejects_a_stray_bracket_in_the_target_host() {
     assert!(parse("/.well-known/masque/udp/exa%5Dmple.com/53/").is_err());
 }
 
-/// Not the standard form, but cheap to accept and some clients send it. The
-/// brackets are this template's syntax, so they come off with it.
+/// Not the standard form, but cheap to accept and some clients send it. The brackets are this
+/// template's syntax, so they come off with it.
 #[test]
 fn tolerates_bracketed_ipv6_literals() {
     assert_eq!(
@@ -156,11 +154,10 @@ fn rejects_a_missing_or_invalid_port() {
     assert!(parse("/.well-known/masque/udp/192.0.2.1/domain").is_err());
 }
 
-/// RFC 9298 §3 writes `target_port = port`, which is RFC 3986 §3.2.3's
-/// `*DIGIT`, and `u16::from_str` accepts a leading sign on top of that. The
-/// percent-encoded spellings are here because this template is decoded
-/// before the number is read, so `%2B443` is the same request as `+443` and
-/// has to meet the same rule.
+/// RFC 9298 §3 writes `target_port = port`, which is RFC 3986 §3.2.3's `*DIGIT`, and
+/// `u16::from_str` accepts a leading sign on top of that. The percent-encoded spellings are here
+/// because this template is decoded before the number is read, so `%2B443` is the same request as
+/// `+443` and has to meet the same rule.
 #[test]
 fn rejects_a_port_that_is_not_digits() {
     for path in [
@@ -174,8 +171,8 @@ fn rejects_a_port_that_is_not_digits() {
     }
 }
 
-/// The authority route's rule for a port with a leading zero, and on the
-/// decoded segment, so `%30443` meets it as `0443` does.
+/// The authority route's rule for a port with a leading zero, and on the decoded segment, so
+/// `%30443` meets it as `0443` does.
 #[test]
 fn rejects_a_port_with_a_leading_zero() {
     for path in [
@@ -213,10 +210,9 @@ fn rejects_a_query_string() {
     assert!(parse_target("/.well-known/masque/udp/192.0.2.1/53/", Some("")).is_ok());
 }
 
-/// A percent-encoded slash must stay inside its segment. It then reaches
-/// the host rule as part of the host, which refuses it: a slash is not a
-/// reg-name character. A split at it would have refused the path for its
-/// segment count instead.
+/// A percent-encoded slash must stay inside its segment. It then reaches the host rule as part of
+/// the host, which refuses it: a slash is not a reg-name character. A split at it would have
+/// refused the path for its segment count instead.
 #[test]
 fn an_encoded_slash_does_not_split_segments() {
     assert_eq!(
@@ -240,9 +236,9 @@ fn accepts_a_well_formed_request() {
     assert_eq!(validate(&connect_udp_request()), Ok(()));
 }
 
-/// RFC 9298 §3.4: `:scheme` must be there and must not be empty. Only a
-/// hand-rolled client can get this wrong (a client library fills the field
-/// in), which is exactly why the server cannot assume it.
+/// RFC 9298 §3.4: `:scheme` must be there and must not be empty. Only a hand-rolled client can get
+/// this wrong (a client library fills the field in), which is exactly why the server cannot assume
+/// it.
 #[test]
 fn rejects_a_request_without_a_scheme() {
     let mut request = connect_udp_request();
@@ -262,8 +258,8 @@ fn accepts_any_non_empty_scheme() {
     assert_eq!(validate(&request), Ok(()));
 }
 
-/// RFC 9297 §3.2: none of these can describe the body of a capsule stream,
-/// and a receiver that sees one must treat the message as malformed.
+/// RFC 9297 §3.2: none of these can describe the body of a capsule stream, and a receiver that sees
+/// one must treat the message as malformed.
 #[test]
 fn rejects_content_framing_headers() {
     for (name, value) in [
@@ -281,8 +277,8 @@ fn rejects_content_framing_headers() {
     }
 }
 
-/// The capsule protocol is in use because the upgrade token says so, so the
-/// header is advisory and none of its values change what happens here.
+/// The capsule protocol is in use because the upgrade token says so, so the header is advisory and
+/// none of its values change what happens here.
 #[test]
 fn the_capsule_protocol_header_is_never_a_reason_to_refuse() {
     for value in ["?1", "?0", "1", "not-a-boolean", ""] {

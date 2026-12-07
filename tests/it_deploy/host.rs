@@ -1,5 +1,5 @@
-//! The stand-in host for runs of the real install path: `Host`, the service it
-//! runs and the release candidates it publishes.
+//! The stand-in host for runs of the real install path: `Host`, the service it runs and the release
+//! candidates it publishes.
 
 use super::*;
 
@@ -7,8 +7,8 @@ use super::*;
 // The install path, end to end
 // ---------------------------------------------------------------------------
 
-/// The release the end-to-end runs install by name. It is from before signing,
-/// so `--allow-unsigned` applies to it and no release key is needed.
+/// The release the end-to-end runs install by name. It is from before signing, so
+/// `--allow-unsigned` applies to it and no release key is needed.
 pub(crate) const UNSIGNED_TAG: &str = "v1.3.7";
 
 /// The version the planted install reports.
@@ -23,33 +23,32 @@ pub(crate) enum Service {
     RestartFails,
     /// `restart` succeeds and the health check finds the service inactive.
     DiesAfterRestart,
-    /// The first `daemon-reload` sends the named signal to the script, as a
-    /// Ctrl-C, a dropped SSH session or a stop of the timer's service does,
-    /// before the restart is issued. Everything else succeeds.
+    /// The first `daemon-reload` sends the named signal to the script, as a Ctrl-C, a dropped SSH
+    /// session or a stop of the timer's service does, before the restart is issued. Everything else
+    /// succeeds.
     InterruptedBeforeRestart(&'static str),
-    /// Every `restart volto` sends the named signal to the script and then
-    /// succeeds, as systemd finishes a restart job whose `systemctl` is gone.
-    /// The rollback's own restart is signalled too.
+    /// Every `restart volto` sends the named signal to the script and then succeeds, as systemd
+    /// finishes a restart job whose `systemctl` is gone. The rollback's own restart is signalled
+    /// too.
     InterruptedDuringRestart(&'static str),
 }
 
 /// How the binary inside a published release answers `--check-config`.
 ///
-/// Every candidate records the `RUST_LOG` its check ran with, or `<unset>`,
-/// one line per check, in `logs/check-rust-log`.
+/// Every candidate records the `RUST_LOG` its check ran with, or `<unset>`, one line per check, in
+/// `logs/check-rust-log`.
 #[derive(Clone, Copy)]
 pub(crate) enum Candidate {
     LoadsTheConfig,
     RefusesTheConfig,
-    /// Loads the config, and refuses `RUST_LOG=quinn=debug` with the real
-    /// binary's message, as the real rule does (`it_cli` holds the real
-    /// binary to that refusal).
+    /// Loads the config, and refuses `RUST_LOG=quinn=debug` with the real binary's message, as the
+    /// real rule does (`it_cli` holds the real binary to that refusal).
     RefusesASilencingRustLog,
-    /// Runs, and predates `--check-config`: its `--help` exits 0 and names no
-    /// such flag, and any other argument is a usage error.
+    /// Runs, and predates `--check-config`: its `--help` exits 0 and names no such flag, and any
+    /// other argument is a usage error.
     PredatesTheFlag,
-    /// A file the kernel refuses to execute, as it refuses a binary of
-    /// another architecture: an ELF header and then text.
+    /// A file the kernel refuses to execute, as it refuses a binary of another architecture: an ELF
+    /// header and then text.
     CannotBeExecuted,
     /// A script whose interpreter does not exist.
     HasNoInterpreter,
@@ -57,15 +56,13 @@ pub(crate) enum Candidate {
 
 /// A host for a run of the real install path of `script/deploy.sh`.
 ///
-/// `root` is `VOLTO_DEPLOY_ROOT`. `stubs` holds the commands that need root, a
-/// Linux host, systemd or the network: `id` reports root, `uname` reports an
-/// x86_64 Linux host, `chown` records its arguments in `logs` and changes
-/// nothing, `sleep` returns at once, `sha256sum` runs `shasum`, and `systemctl`
-/// and `curl` record their arguments in `logs`. `curl` serves the
-/// files under `release/<tag>/` by the last two parts of the URL it is asked
-/// for, and answers the latest-release lookup with the URL in `logs/latest`.
-/// Everything else the script runs is the host's own: `install`, `tar`,
-/// `mktemp`, `cmp`, `readlink`, `awk` and `bash`.
+/// `root` is `VOLTO_DEPLOY_ROOT`. `stubs` holds the commands that need root, a Linux host, systemd
+/// or the network: `id` reports root, `uname` reports an x86_64 Linux host, `chown` records its
+/// arguments in `logs` and changes nothing, `sleep` returns at once, `sha256sum` runs `shasum`, and
+/// `systemctl` and `curl` record their arguments in `logs`. `curl` serves the files under
+/// `release/<tag>/` by the last two parts of the URL it is asked for, and answers the
+/// latest-release lookup with the URL in `logs/latest`. Everything else the script runs is the
+/// host's own: `install`, `tar`, `mktemp`, `cmp`, `readlink`, `awk` and `bash`.
 pub(crate) struct Host {
     /// Holds the tree the paths below are in.
     pub(crate) _base: Scratch,
@@ -106,9 +103,8 @@ impl Host {
             _base: base,
         };
 
-        // `id -u volto` answers the uid in `logs/volto-uid`, or a uid no file
-        // here belongs to, so the ownership migration finds nothing to move
-        // unless a test asks for it.
+        // `id -u volto` answers the uid in `logs/volto-uid`, or a uid no file here belongs to, so
+        // the ownership migration finds nothing to move unless a test asks for it.
         write_executable(
             &host.stubs.join("id"),
             &format!(
@@ -142,8 +138,7 @@ impl Host {
             | Service::InterruptedBeforeRestart(_)
             | Service::InterruptedDuringRestart(_) => (0, 0),
         };
-        // The stand-in is run by the script's own shell, so `$PPID` is the
-        // script.
+        // The stand-in is run by the script's own shell, so `$PPID` is the script.
         let interrupt = match service {
             Service::InterruptedBeforeRestart(signal) => format!(
                 "[ \"$*\" = daemon-reload ] && [ ! -e '{marker}' ] && : > '{marker}' && kill -{signal} \"$PPID\"\n",
@@ -154,10 +149,9 @@ impl Host {
             }
             _ => String::new(),
         };
-        // `show` is a query, recorded apart from the calls that act on the
-        // service so that every sequence asserted below stays the sequence of
-        // actions. It answers the unit's Environment= words from
-        // `logs/unit-environment` and its EnvironmentFile= list from
+        // `show` is a query, recorded apart from the calls that act on the service so that every
+        // sequence asserted below stays the sequence of actions. It answers the unit's Environment=
+        // words from `logs/unit-environment` and its EnvironmentFile= list from
         // `logs/unit-environment-files`, empty when the file is absent.
         write_executable(
             &host.stubs.join("systemctl"),
@@ -240,9 +234,9 @@ impl Host {
         plant_unit(&self.root);
     }
 
-    /// Publishes `tag` for x86_64 without a signature: the archive, with a
-    /// binary that answers `--check-config` as `candidate` says, and the
-    /// `SHA256SUMS` that lists it. Returns the binary's text.
+    /// Publishes `tag` for x86_64 without a signature: the archive, with a binary that answers
+    /// `--check-config` as `candidate` says, and the `SHA256SUMS` that lists it. Returns the
+    /// binary's text.
     pub(crate) fn publish(&self, tag: &str, candidate: Candidate) -> String {
         self.publish_with_mode(tag, candidate, 0o755)
     }
@@ -295,9 +289,9 @@ impl Host {
                  \x20 *) echo \"error: unexpected argument '$1' found\" >&2; exit 2 ;;\n\
                  esac\n"
             ),
-            // The ELF magic, a 64-bit little-endian header and the x86_64
-            // machine, then text: the NUL on the first line makes the shell
-            // read it as a binary, and the kernel refuses the format.
+            // The ELF magic, a 64-bit little-endian header and the x86_64 machine, then text: the
+            // NUL on the first line makes the shell read it as a binary, and the kernel refuses the
+            // format.
             Candidate::CannotBeExecuted => format!(
                 "\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0\n\
                  the binary inside the {tag} archive, which this host cannot execute\n"
@@ -347,8 +341,7 @@ impl Host {
             .arg("-C")
             .arg(&self.staging)
             .arg(&name)
-            // macOS tar would otherwise add AppleDouble entries for extended
-            // attributes.
+            // macOS tar would otherwise add AppleDouble entries for extended attributes.
             .env("COPYFILE_DISABLE", "1")
             .output()
             .expect("tar must be runnable");
@@ -362,8 +355,8 @@ impl Host {
         binary
     }
 
-    /// Signs the published `SHA256SUMS` of `tag` with a key made for this host,
-    /// and returns that key's public half.
+    /// Signs the published `SHA256SUMS` of `tag` with a key made for this host, and returns that
+    /// key's public half.
     pub(crate) fn sign_release(&self, tag: &str) -> String {
         let signer = generate_key(&self.logs, "test-signer");
         sign(
@@ -375,8 +368,8 @@ impl Host {
         signer
     }
 
-    /// Replaces `tar` with a stand-in that records its arguments in
-    /// `logs/tar` and runs the host's own.
+    /// Replaces `tar` with a stand-in that records its arguments in `logs/tar` and runs the host's
+    /// own.
     pub(crate) fn record_tar(&self) {
         write_executable(
             &self.stubs.join("tar"),
@@ -397,14 +390,13 @@ impl Host {
         .expect("the latest marker must be writable");
     }
 
-    /// A run of `script/deploy.sh` on this host: [`deploy`] with the stubs,
-    /// the release page's repository and the run's `TMPDIR`.
+    /// A run of `script/deploy.sh` on this host: [`deploy`] with the stubs, the release page's
+    /// repository and the run's `TMPDIR`.
     pub(crate) fn command(&self) -> Command {
         self.command_running(&deploy_script())
     }
 
-    /// [`Host::command`], running the script at `script` in place of
-    /// `script/deploy.sh`.
+    /// [`Host::command`], running the script at `script` in place of `script/deploy.sh`.
     pub(crate) fn command_running(&self, script: &Path) -> Command {
         let mut command = deploy_shell(&self.root, &self.stubs);
         command
@@ -414,8 +406,8 @@ impl Host {
         command
     }
 
-    /// Writes a copy of `script/deploy.sh` whose `RELEASE_SIGNER` is `signer`
-    /// and returns its path. Only the key's value differs from the script.
+    /// Writes a copy of `script/deploy.sh` whose `RELEASE_SIGNER` is `signer` and returns its path.
+    /// Only the key's value differs from the script.
     pub(crate) fn script_trusting(&self, signer: &str) -> PathBuf {
         let script =
             fs::read_to_string(deploy_script()).expect("the deploy script must be readable");
@@ -447,15 +439,14 @@ case \"$1\" in -m) echo {machine} ;; *) echo Linux ;; esac\n"
         );
     }
 
-    /// Runs `script/deploy.sh` on this host with `args`. Every fetch of the
-    /// run carried `--connect-timeout` and `--max-time`: the stand-in `curl`
-    /// refuses and records one that did not.
+    /// Runs `script/deploy.sh` on this host with `args`. Every fetch of the run carried
+    /// `--connect-timeout` and `--max-time`: the stand-in `curl` refuses and records one that did
+    /// not.
     pub(crate) fn run(&self, args: &[&str]) -> Output {
         self.run_command(self.command().args(args))
     }
 
-    /// Runs `command`, one [`Host::command`] with more set, as [`Host::run`]
-    /// does.
+    /// Runs `command`, one [`Host::command`] with more set, as [`Host::run`] does.
     pub(crate) fn run_command(&self, command: &mut Command) -> Output {
         let output = run_within_deadline(command);
         let unbounded = self.calls("curl-unbounded");

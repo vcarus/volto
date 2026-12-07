@@ -12,11 +12,11 @@ type Arrival = (Instant, Vec<u8>);
 /// What [`heartbeat`] is expected to answer, with the error's text left out.
 type Expected = Result<Option<Duration>, ()>;
 
-/// A directory of the test's own, short enough for a socket path, removed
-/// with the socket in it when this is dropped.
+/// A directory of the test's own, short enough for a socket path, removed with the socket in it
+/// when this is dropped.
 ///
-/// `sun_path` holds 104 bytes on macOS and 108 on Linux, and the temporary
-/// directory on macOS is already about 50 of them.
+/// `sun_path` holds 104 bytes on macOS and 108 on Linux, and the temporary directory on macOS is
+/// already about 50 of them.
 struct SocketDir(PathBuf);
 
 impl SocketDir {
@@ -121,8 +121,8 @@ fn any_other_value_is_refused() {
     }
 }
 
-/// The leading `@` names an abstract socket on Linux, and is refused
-/// elsewhere, where the kernel has no such names.
+/// The leading `@` names an abstract socket on Linux, and is refused elsewhere, where the kernel
+/// has no such names.
 #[test]
 fn an_abstract_name_is_linux_only() {
     let read = address(OsStr::new("@/org/freedesktop/systemd1/notify"));
@@ -172,9 +172,8 @@ fn readiness_reaches_an_abstract_socket() {
     assert_eq!(next_message(&receiver), READY);
 }
 
-/// A path where nothing listens turns notifications off rather than
-/// failing; the WARN line it writes is asserted on the real binary in
-/// `tests/it_cli/`.
+/// A path where nothing listens turns notifications off rather than failing; the WARN line it
+/// writes is asserted on the real binary in `tests/it_cli/`.
 #[test]
 fn a_socket_nobody_listens_on_turns_notifications_off() {
     let dir = SocketDir::new("absent");
@@ -193,24 +192,20 @@ const STALL: Duration = Duration::from_millis(1500);
 
 /// How long after the stall begins a keep-alive is still allowed to be read.
 ///
-/// One sent just before the stall can be read by the receiving thread a
-/// little later on a loaded machine. Nothing else may arrive inside the
-/// stall.
+/// One sent just before the stall can be read by the receiving thread a little later on a loaded
+/// machine. Nothing else may arrive inside the stall.
 const READ_LAG: Duration = Duration::from_millis(250);
 
-/// The fewest keep-alives each side of the stall must show. Ten periods
-/// fit in [`SETTLED`], so this holds on a machine that runs a third of
-/// them late.
+/// The fewest keep-alives each side of the stall must show. Ten periods fit in [`SETTLED`], so this
+/// holds on a machine that runs a third of them late.
 const AT_LEAST: usize = 3;
 
-/// Worker threads of the stall tests' runtime: `start` in
-/// `src/bin/volto/main.rs` builds the same multi-thread runtime, with as
-/// many as the host has cores, and a small fixed number makes every one of
-/// them reachable.
+/// Worker threads of the stall tests' runtime: `start` in `src/bin/volto/main.rs` builds the same
+/// multi-thread runtime, with as many as the host has cores, and a small fixed number makes every
+/// one of them reachable.
 const WORKERS: usize = 2;
 
-/// The datagrams that reach a socket file, each with the moment the
-/// receiving thread read it.
+/// The datagrams that reach a socket file, each with the moment the receiving thread read it.
 struct Arrivals {
     /// Held so the directory goes when the arrivals do.
     _dir: SocketDir,
@@ -221,8 +216,7 @@ struct Arrivals {
 }
 
 impl Arrivals {
-    /// Binds a receiving socket in a directory of its own and starts
-    /// reading it.
+    /// Binds a receiving socket in a directory of its own and starts reading it.
     fn listen(name: &str) -> Self {
         let dir = SocketDir::new(name);
         let path = dir.socket();
@@ -274,8 +268,7 @@ impl Arrivals {
     }
 }
 
-/// The runtime `start` in `src/bin/volto/main.rs` builds, with [`WORKERS`]
-/// workers.
+/// The runtime `start` in `src/bin/volto/main.rs` builds, with [`WORKERS`] workers.
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
@@ -284,8 +277,8 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("build the runtime")
 }
 
-/// Holds a stall test's arrivals to its three phases: keep-alives before
-/// the stall, none inside it, and keep-alives again after it.
+/// Holds a stall test's arrivals to its three phases: keep-alives before the stall, none inside it,
+/// and keep-alives again after it.
 #[track_caller]
 fn assert_stalled(arrivals: &[Arrival], began: Instant, ended: Instant) {
     assert!(
@@ -312,12 +305,12 @@ fn assert_stalled(arrivals: &[Arrival], began: Instant, ended: Instant) {
     assert!(after >= AT_LEAST, "{after} keep-alives after the stall");
 }
 
-/// Case A: with every worker blocked, no keep-alive is sent, though the
-/// future that sends them is free to run.
+/// Case A: with every worker blocked, no keep-alive is sent, though the future that sends them is
+/// free to run.
 ///
-/// The accept loop's stand-in spawns one task per worker, each of which
-/// blocks its thread, and awaits them. Its own thread stays free. The
-/// keep-alive's timer is turned by the workers alone, so it does not fire.
+/// The accept loop's stand-in spawns one task per worker, each of which blocks its thread, and
+/// awaits them. Its own thread stays free. The keep-alive's timer is turned by the workers alone,
+/// so it does not fire.
 #[test]
 fn keep_alives_stop_while_every_worker_is_blocked() {
     let arrivals = Arrivals::listen("workers");
@@ -351,8 +344,8 @@ fn keep_alives_stop_while_every_worker_is_blocked() {
     assert_stalled(&arrivals.finish(), began, ended);
 }
 
-/// Case B: with the accept loop's thread blocked, no keep-alive is sent,
-/// though every worker is free and the timer fires.
+/// Case B: with the accept loop's thread blocked, no keep-alive is sent, though every worker is
+/// free and the timer fires.
 #[test]
 fn keep_alives_stop_while_the_accept_loop_is_blocked() {
     let arrivals = Arrivals::listen("main");

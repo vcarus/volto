@@ -1,15 +1,14 @@
-//! The report the installer prints: the Surge policy line and the sing-box
-//! outbound, with and without a terminal.
+//! The report the installer prints: the Surge policy line and the sing-box outbound, with and
+//! without a terminal.
 
 use super::*;
 
 /// The report must survive a certificate that openssl cannot read.
 ///
-/// Under `set -euo pipefail` the plain assignments that read the fingerprint and
-/// the expiry end the script when `openssl x509` fails. By that point the
-/// certificate may have been regenerated and the service restarted, so the exit
-/// is silent, prints no fingerprint, and lands exactly when every client's
-/// pinned fingerprint has just gone stale. The report is the point of a re-run.
+/// Under `set -euo pipefail` the plain assignments that read the fingerprint and the expiry end the
+/// script when `openssl x509` fails. By that point the certificate may have been regenerated and
+/// the service restarted, so the exit is silent, prints no fingerprint, and lands exactly when
+/// every client's pinned fingerprint has just gone stale. The report is the point of a re-run.
 #[test]
 fn an_unreadable_certificate_still_prints_the_report() {
     let root = host_root("corrupt-certificate");
@@ -35,9 +34,9 @@ fn an_unreadable_certificate_still_prints_the_report() {
     );
 }
 
-/// The sing-box outbound the report printed, read by Python's `json` module
-/// and written back with its keys sorted and its non-ASCII characters as they
-/// are, so a test can compare it with [`expected_sing_box_outbound`].
+/// The sing-box outbound the report printed, read by Python's `json` module and written back with
+/// its keys sorted and its non-ASCII characters as they are, so a test can compare it with
+/// [`expected_sing_box_outbound`].
 ///
 /// The object is the lines from `  {` to `  }` after the report's
 /// `sing-box outbound` heading. A run on a terminal ends its lines in `\r\n`.
@@ -84,9 +83,8 @@ fn printed_sing_box_outbound(root: &Path, stdout: &str) -> String {
     stdout_of(&output).trim_end().to_owned()
 }
 
-/// The outbound the report must print, in the form
-/// [`printed_sing_box_outbound`] gives. No value here needs a JSON escape: the
-/// tests choose them so, and the installer refuses `"` and `\` in a
+/// The outbound the report must print, in the form [`printed_sing_box_outbound`] gives. No value
+/// here needs a JSON escape: the tests choose them so, and the installer refuses `"` and `\` in a
 /// credential.
 fn expected_sing_box_outbound(
     server: &str,
@@ -120,8 +118,8 @@ fn policy_line_address(stdout: &str) -> String {
         .to_owned()
 }
 
-/// Standard padded base64 (RFC 4648 section 4), written out here so the test
-/// does not compute the pin the way the installer does.
+/// Standard padded base64 (RFC 4648 section 4), written out here so the test does not compute the
+/// pin the way the installer does.
 fn base64_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -142,8 +140,8 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// sing-box's `certificate_sha256` for the certificate the install wrote: the
-/// base64 SHA-256 of its DER encoding.
+/// sing-box's `certificate_sha256` for the certificate the install wrote: the base64 SHA-256 of its
+/// DER encoding.
 fn certificate_pin(root: &Path) -> String {
     use rustls_pki_types::CertificateDer;
     use rustls_pki_types::pem::PemObject;
@@ -153,8 +151,8 @@ fn certificate_pin(root: &Path) -> String {
     base64_encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &der).as_ref())
 }
 
-/// The pin is checked against a known value, so a wrong encoder here cannot
-/// agree with a wrong one in the installer.
+/// The pin is checked against a known value, so a wrong encoder here cannot agree with a wrong one
+/// in the installer.
 #[test]
 fn the_test_base64_encoder_matches_rfc_4648() {
     for (input, encoded) in [
@@ -170,12 +168,11 @@ fn the_test_base64_encoder_matches_rfc_4648() {
     }
 }
 
-/// After the Surge policy line the report prints a sing-box `http` outbound:
-/// valid JSON, HTTP/3 with no fallback, and the certificate pinned by the
-/// base64 SHA-256 sing-box's `certificate_sha256` takes, which is the
-/// fingerprint the report prints in hex. Without a terminal the password is a
-/// pointer to the config, as on the policy line, and without an ECH key there
-/// is no `ech` object.
+/// After the Surge policy line the report prints a sing-box `http` outbound: valid JSON, HTTP/3
+/// with no fallback, and the certificate pinned by the base64 SHA-256 sing-box's
+/// `certificate_sha256` takes, which is the fingerprint the report prints in hex. Without a
+/// terminal the password is a pointer to the config, as on the policy line, and without an ECH key
+/// there is no `ech` object.
 #[test]
 fn the_report_prints_a_sing_box_outbound_that_pins_the_certificate() {
     if !python3_on_path("the_report_prints_a_sing_box_outbound_that_pins_the_certificate") {
@@ -206,9 +203,8 @@ fn the_report_prints_a_sing_box_outbound_that_pins_the_certificate() {
     );
 }
 
-/// With an ECH key and no terminal, the outbound's `ech.config` names the
-/// command that prints the list, inside the PEM lines sing-box takes, and the
-/// list itself is printed nowhere.
+/// With an ECH key and no terminal, the outbound's `ech.config` names the command that prints the
+/// list, inside the PEM lines sing-box takes, and the list itself is printed nowhere.
 #[test]
 fn without_a_terminal_the_sing_box_outbound_names_where_the_ech_list_is() {
     if !python3_on_path("without_a_terminal_the_sing_box_outbound_names_where_the_ech_list_is") {
@@ -244,11 +240,10 @@ fn without_a_terminal_the_sing_box_outbound_names_where_the_ech_list_is() {
     );
 }
 
-/// On a terminal the outbound carries the password and the ECHConfigList, and
-/// it stays valid JSON for credentials made of the characters the installer
-/// accepts that mean something to a shell, to JSON or to a terminal: every
-/// printable character but `"`, `\`, a comma and whitespace, and non-ASCII
-/// letters.
+/// On a terminal the outbound carries the password and the ECHConfigList, and it stays valid JSON
+/// for credentials made of the characters the installer accepts that mean something to a shell, to
+/// JSON or to a terminal: every printable character but `"`, `\`, a comma and whitespace, and
+/// non-ASCII letters.
 #[test]
 fn on_a_terminal_the_sing_box_outbound_carries_the_secrets_as_valid_json() {
     if !python3_on_path("on_a_terminal_the_sing_box_outbound_carries_the_secrets_as_valid_json") {
@@ -290,11 +285,10 @@ fn on_a_terminal_the_sing_box_outbound_carries_the_secrets_as_valid_json() {
     );
 }
 
-/// A credential read back from a config edited by hand can hold a TOML escape,
-/// which the installer does not decode. The Surge policy line and the sing-box
-/// outbound then both name the config in its place rather than print a value
-/// that is not the credential, on a terminal and on a pipe, and the outbound
-/// stays valid JSON.
+/// A credential read back from a config edited by hand can hold a TOML escape, which the installer
+/// does not decode. The Surge policy line and the sing-box outbound then both name the config in
+/// its place rather than print a value that is not the credential, on a terminal and on a pipe, and
+/// the outbound stays valid JSON.
 #[test]
 fn a_toml_escape_in_the_config_is_not_copied_into_the_report() {
     if !python3_on_path("a_toml_escape_in_the_config_is_not_copied_into_the_report") {

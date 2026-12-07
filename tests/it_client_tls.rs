@@ -1,9 +1,8 @@
 //! The client side of the TLS provider against the real server (D139).
 //!
-//! A client endpoint runs on `tls::client_config`, pinned to the test
-//! server's certificate, and the existing test client runs HTTP/3 over it. So
-//! the handshake runs through the server's whole path, the socket gate
-//! included, with this crate's TLS on both ends.
+//! A client endpoint runs on `tls::client_config`, pinned to the test server's certificate, and the
+//! existing test client runs HTTP/3 over it. So the handshake runs through the server's whole path,
+//! the socket gate included, with this crate's TLS on both ends.
 
 mod common;
 
@@ -11,8 +10,7 @@ use common::{H3Client, TestServer, echoes, open_tcp_tunnel, spawn_echo_target};
 use volto::quicapi;
 use volto::tls::{ClientSettings, client_config};
 
-/// One TCP CONNECT tunnel through a client on the new provider moves bytes
-/// both ways.
+/// One TCP CONNECT tunnel through a client on the new provider moves bytes both ways.
 #[tokio::test]
 async fn a_client_on_the_provider_runs_a_tcp_tunnel() {
     let server = TestServer::start().await;

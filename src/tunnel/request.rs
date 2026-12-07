@@ -14,8 +14,8 @@ pub(crate) enum Route<'a> {
     ConnectUdp,
     /// CONNECT with a `:protocol` this proxy does not implement.
     ///
-    /// Borrowed from the request, so the name logged and refused is the token
-    /// the client actually sent rather than one of a fixed few.
+    /// Borrowed from the request, so the name logged and refused is the token the client actually
+    /// sent rather than one of a fixed few.
     UnsupportedProtocol(&'a str),
     /// Not a CONNECT request at all. This server is a proxy, not an origin.
     NotConnect,
@@ -23,8 +23,8 @@ pub(crate) enum Route<'a> {
 
 /// Classifies a request by method and `:protocol`.
 ///
-/// The pseudo-header is read straight off the [`Request`], as the tunnels read
-/// every other field of one (D78).
+/// The pseudo-header is read straight off the [`Request`], as the tunnels read every other field of
+/// one (D78).
 pub(crate) fn route(req: &Request) -> Route<'_> {
     if req.method != Method::Connect {
         return Route::NotConnect;
@@ -39,22 +39,20 @@ pub(crate) fn route(req: &Request) -> Route<'_> {
 
 /// The field, if any, that makes `req` malformed under RFC 9114 §4.2.
 ///
-/// RFC 9114 §4.2's rule is that "any message containing connection-specific
-/// fields MUST be treated as malformed". It is quoted in full in the HTTP/3
-/// layer's request decoder (behind [`crate::h3api::Resolver::resolve`]), where
-/// the `Connection` field itself is refused at decode time. The fields RFC 9110
-/// §7.6.1 names as connection-specific beyond `Connection` itself are judged
-/// here rather than in the codec so that the answer can be a 400 instead of a
-/// reset: RFC 9114 §4.1.2 lets a server "send an HTTP response indicating the
-/// error prior to closing or resetting the stream", and a client is told more
-/// by a status than by `H3_MESSAGE_ERROR`.
+/// RFC 9114 §4.2's rule is that "any message containing connection-specific fields MUST be treated
+/// as malformed". It is quoted in full in the HTTP/3 layer's request decoder (behind
+/// [`crate::h3api::Resolver::resolve`]), where the `Connection` field itself is refused at decode
+/// time. The fields RFC 9110 §7.6.1 names as connection-specific beyond `Connection` itself are
+/// judged here rather than in the codec so that the answer can be a 400 instead of a reset: RFC
+/// 9114 §4.1.2 lets a server "send an HTTP response indicating the error prior to closing or
+/// resetting the stream", and a client is told more by a status than by `H3_MESSAGE_ERROR`.
 ///
 /// Named one at a time so the log says which field was the problem.
 ///
-/// Hidden, and public for the reason `gate::judgement` is (D83): the `request`
-/// fuzz target is outside this crate and has to be able to hand every request
-/// `build_request` accepts to the judgement a real one gets. It is not an entry
-/// point of its own; the request path calls this same function.
+/// Hidden, and public for the reason `gate::judgement` is (D83): the `request` fuzz target is
+/// outside this crate and has to be able to hand every request `build_request` accepts to the
+/// judgement a real one gets. It is not an entry point of its own; the request path calls this same
+/// function.
 #[doc(hidden)]
 pub fn connection_specific_field(req: &Request) -> Option<&'static str> {
     CONNECTION_SPECIFIC_FIELDS
@@ -66,40 +64,37 @@ pub fn connection_specific_field(req: &Request) -> Option<&'static str> {
 
 /// The two names of [`CONNECTION_SPECIFIC_FIELDS`] this module does not judge.
 ///
-/// `connection` is refused by the HTTP/3 layer's request decoder, as the doc
-/// of [`connection_specific_field`] says. The other is `te`, which RFC 9114
-/// §4.2 exempts when it says `trailers` and nothing else. That sentence is
-/// quoted in the same decoder, where the value is checked and where the answer
-/// is the reset a malformed field section gets. So `te` is not judged here, and
-/// its place in this list is the exemption rather than an oversight. The four
-/// names left are judged here.
+/// `connection` is refused by the HTTP/3 layer's request decoder, as the doc of
+/// [`connection_specific_field`] says. The other is `te`, which RFC 9114 §4.2 exempts when it says
+/// `trailers` and nothing else. That sentence is quoted in the same decoder, where the value is
+/// checked and where the answer is the reset a malformed field section gets. So `te` is not judged
+/// here, and its place in this list is the exemption rather than an oversight. The four names left
+/// are judged here.
 const JUDGED_BY_THE_DECODER: [&str; 2] = ["connection", "te"];
 
 /// Reads a port the way RFC 3986 §3.2.3 spells one, as the number it names.
 ///
-/// That section: "The port subcomponent of authority is designated by an
-/// optional port number in decimal following the host and delimited from it by a
-/// single colon (":") character", with the grammar
+/// That section: "The port subcomponent of authority is designated by an optional port number in
+/// decimal following the host and delimited from it by a single colon (":") character", with the
+/// grammar
 ///
 /// ```text
 /// port        = *DIGIT
 /// ```
 ///
-/// Stricter than `u16::from_str` and the grammar, so that a port has one
-/// spelling, as RFC 9110 §9.3.6 asks a server to "reject a CONNECT request
-/// that targets an empty or invalid port number". Two spellings are refused:
+/// Stricter than `u16::from_str` and the grammar, so that a port has one spelling, as RFC 9110
+/// §9.3.6 asks a server to "reject a CONNECT request that targets an empty or invalid port number".
+/// Two spellings are refused:
 ///
-/// * A sign, which `u16::from_str` takes and the grammar does not.
-///   Without the digit check `example.com:+443` and
-///   `/.well-known/masque/udp/example.com/+443/` would be dialled as 443.
-/// * A leading zero, which `*DIGIT` allows. `example.com:0443` and
-///   `example.com:000443` would be dialled as 443. Refusing them is our rule,
-///   not the grammar's.
+/// * A sign, which `u16::from_str` takes and the grammar does not. Without the digit check
+///   `example.com:+443` and `/.well-known/masque/udp/example.com/+443/` would be dialled as 443.
+/// * A leading zero, which `*DIGIT` allows. `example.com:0443` and `example.com:000443` would be
+///   dialled as 443. Refusing them is our rule, not the grammar's.
 ///
-/// The empty string and zero are refused as well, which is not what `*DIGIT`
-/// says on its own. RFC 9298 §3 requires `target_port` to "represent an
-/// integer between 1 and 65535 inclusive" and RFC 9110 §9.3.6 names an empty
-/// port beside an invalid one. Zero alone is that refusal, not a leading zero.
+/// The empty string and zero are refused as well, which is not what `*DIGIT` says on its own. RFC
+/// 9298 §3 requires `target_port` to "represent an integer between 1 and 65535 inclusive" and RFC
+/// 9110 §9.3.6 names an empty port beside an invalid one. Zero alone is that refusal, not a leading
+/// zero.
 pub(crate) fn parse_port(text: &str) -> Result<u16, &'static str> {
     if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("invalid port");
@@ -116,11 +111,10 @@ pub(crate) fn parse_port(text: &str) -> Result<u16, &'static str> {
 
 /// Judges a host the way both routes must, and gives back the host to dial.
 ///
-/// `host` is what the route has cut out of its own syntax: the part of a
-/// CONNECT authority before the port, brackets included, or the template's
-/// `target_host` once its percent-encoding is decoded. Both routes call this
-/// and nothing else on the host, so one host gets one answer whichever route
-/// names it. `tunnel::request::tests::both_routes_give_one_host_shape_one_answer`
+/// `host` is what the route has cut out of its own syntax: the part of a CONNECT authority before
+/// the port, brackets included, or the template's `target_host` once its percent-encoding is
+/// decoded. Both routes call this and nothing else on the host, so one host gets one answer
+/// whichever route names it. `tunnel::request::tests::both_routes_give_one_host_shape_one_answer`
 /// holds the two to that, shape by shape.
 ///
 /// The grammar is RFC 3986 §3.2.2's for an authority:
@@ -133,48 +127,42 @@ pub(crate) fn parse_port(text: &str) -> Result<u16, &'static str> {
 /// reg-name    = *( unreserved / pct-encoded / sub-delims )
 /// ```
 ///
-/// and RFC 9298 §3's for the template, which drops the brackets and keeps the
-/// other two: "target_host = IPv6address / IPv4address / reg-name". What
-/// follows from the two:
+/// and RFC 9298 §3's for the template, which drops the brackets and keeps the other two:
+/// "target_host = IPv6address / IPv4address / reg-name". What follows from the two:
 ///
-/// * **Brackets hold an IPv6 address and nothing else.** RFC 3986 §3.2.2:
-///   "This is the only place where square bracket characters are allowed in
-///   the URI syntax." A bracketed reg-name or IPv4 address is in neither
-///   grammar. IPvFuture is in the first, and the same section says what to do
-///   with it: an application that does not know the version flag "should
-///   return an appropriate error for "address mechanism not supported"". The
-///   template has no brackets at all. The bracketed form is accepted there
-///   around an IPv6 address all the same, as in an authority; that tolerance
-///   is ours.
-/// * **A colon is an IPv6 address.** The authority route has already refused
-///   one outside brackets, where it cannot be told from the port's. The
-///   template route writes an IPv6 literal bare: "if "target_host" contains an
-///   IPv6 literal, the colons (":") MUST be percent-encoded" (RFC 9298 §3).
-///   A decoded host with a colon that is not an IPv6 address, such as
-///   `example.com:80`, is in none of the three rules.
-/// * **No zone index.** RFC 9298 §3: "Note that IPv6 scoped addressing zone
-///   identifiers are not supported." RFC 3986 §3.2.2 says the same of its
-///   grammar: "This syntax does not support IPv6 scoped addressing zone
-///   identifiers." A scope names an interface on the client's side, which
-///   means nothing on the proxy's. `Ipv6Addr` parses no zone, and the rule
-///   below refuses the "%" of one written outside the address.
+/// * **Brackets hold an IPv6 address and nothing else.** RFC 3986 §3.2.2: "This is the only place
+///   where square bracket characters are allowed in the URI syntax." A bracketed reg-name or IPv4
+///   address is in neither grammar. IPvFuture is in the first, and the same section says what to do
+///   with it: an application that does not know the version flag "should return an appropriate
+///   error for "address mechanism not supported"". The template has no brackets at all. The
+///   bracketed form is accepted there around an IPv6 address all the same, as in an authority; that
+///   tolerance is ours.
+/// * **A colon is an IPv6 address.** The authority route has already refused one outside brackets,
+///   where it cannot be told from the port's. The template route writes an IPv6 literal bare: "if
+///   "target_host" contains an IPv6 literal, the colons (":") MUST be percent-encoded" (RFC 9298
+///   §3). A decoded host with a colon that is not an IPv6 address, such as `example.com:80`, is in
+///   none of the three rules.
+/// * **No zone index.** RFC 9298 §3: "Note that IPv6 scoped addressing zone identifiers are not
+///   supported." RFC 3986 §3.2.2 says the same of its grammar: "This syntax does not support IPv6
+///   scoped addressing zone identifiers." A scope names an interface on the client's side, which
+///   means nothing on the proxy's. `Ipv6Addr` parses no zone, and the rule below refuses the "%" of
+///   one written outside the address.
 /// * **A reg-name is ASCII from two sets**, RFC 3986 §2.3's
 ///   `unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"` and §2.2's
-///   `sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="`.
-///   That rule also covers an IPv4 address, whose digits and dots are in the
-///   first set. The grammar's third member, `pct-encoded`, is refused: this is
-///   our rule. The authority route does not decode, and the template route
-///   decodes once, as RFC 9298 §3.1 asks ("decodes their percent-encoding").
-///   Neither RFC says what a "%" still in the host after that stands for, so
-///   both routes refuse it rather than guess.
+///   `sub-delims = "!" / "$" / "&" / "'" / "(" / ")" / "*" / "+" / "," / ";" / "="`. That rule also
+///   covers an IPv4 address, whose digits and dots are in the first set. The grammar's third
+///   member, `pct-encoded`, is refused: this is our rule. The authority route does not decode, and
+///   the template route decodes once, as RFC 9298 §3.1 asks ("decodes their percent-encoding").
+///   Neither RFC says what a "%" still in the host after that stands for, so both routes refuse it
+///   rather than guess.
 ///
-/// A trailing dot is a reg-name character and stays: RFC 3986 §3.2.2 says the
-/// rightmost label of a fully qualified name "may be followed by a single "."".
-/// What the name resolves to, and whether that address may be reached, is
-/// the resolver's and the destination policy's question, not this one.
+/// A trailing dot is a reg-name character and stays: RFC 3986 §3.2.2 says the rightmost label of a
+/// fully qualified name "may be followed by a single "."". What the name resolves to, and whether
+/// that address may be reached, is the resolver's and the destination policy's question, not this
+/// one.
 ///
-/// The refusal is a reason for the debug line; each route answers it with the
-/// 400 it gives every other malformed target.
+/// The refusal is a reason for the debug line; each route answers it with the 400 it gives every
+/// other malformed target.
 pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
     let (literal, bracketed) = match host
         .strip_prefix('[')
@@ -265,14 +253,13 @@ mod tests {
         }
     }
 
-    /// Every host shape, spelled once for each route, gets one answer from both
-    /// parsers: the same host to dial, or a refusal from each.
+    /// Every host shape, spelled once for each route, gets one answer from both parsers: the same
+    /// host to dial, or a refusal from each.
     ///
-    /// The routes spell a host differently, so each row gives both spellings:
-    /// a CONNECT authority writes an IPv6 literal in brackets (RFC 3986
-    /// §3.2.2), and the template writes it bare with its colons escaped
-    /// (RFC 9298 §3). The template's percent-encoding is its own syntax, so
-    /// the template spelling of a shape is the CONNECT host encoded once.
+    /// The routes spell a host differently, so each row gives both spellings: a CONNECT authority
+    /// writes an IPv6 literal in brackets (RFC 3986 §3.2.2), and the template writes it bare with
+    /// its colons escaped (RFC 9298 §3). The template's percent-encoding is its own syntax, so the
+    /// template spelling of a shape is the CONNECT host encoded once.
     #[test]
     fn both_routes_give_one_host_shape_one_answer() {
         // (shape, CONNECT authority, template `target_host`, host dialled)

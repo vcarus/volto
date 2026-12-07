@@ -28,13 +28,11 @@ fn v6() -> Option<Family> {
 // The stagger and the budget
 // -----------------------------------------------------------------------
 //
-// When each address of one list starts, which attempt wins, how many are
-// in flight, the spare slots they hold, and the one budget the whole walk
-// draws on.
+// When each address of one list starts, which attempt wins, how many are in flight, the spare slots
+// they hold, and the one budget the whole walk draws on.
 
-/// An address that has not answered after [`CONNECT_ATTEMPT_DELAY`]
-/// is joined by the next one, not given up on. The next one answers
-/// and wins, and the silent one is dropped at that moment.
+/// An address that has not answered after [`CONNECT_ATTEMPT_DELAY`] is joined by the next one, not
+/// given up on. The next one answers and wins, and the silent one is dropped at that moment.
 #[tokio::test(start_paused = true)]
 async fn a_silent_address_is_joined_by_the_next_after_the_delay() {
     let lab = new_lab();
@@ -62,9 +60,8 @@ async fn a_silent_address_is_joined_by_the_next_after_the_delay() {
     assert_eq!(lab.now(), ms(250));
 }
 
-/// A failure starts the next address at once, whether the attempt
-/// that failed was alone or beside another: the delay is the longest
-/// an address waits for its turn, not the shortest.
+/// A failure starts the next address at once, whether the attempt that failed was alone or beside
+/// another: the delay is the longest an address waits for its turn, not the shortest.
 #[tokio::test(start_paused = true)]
 async fn a_failure_starts_the_next_address_at_once() {
     // Alone: the first address refuses as it is dialled.
@@ -84,8 +81,8 @@ async fn a_failure_starts_the_next_address_at_once() {
         vec![(at("192.0.2.1"), ms(0)), (at("192.0.2.2"), ms(0))]
     );
 
-    // Beside another: the second address refuses 50 ms after it
-    // started, while the first is still silent.
+    // Beside another: the second address refuses 50 ms after it started, while the first is still
+    // silent.
     let lab = new_lab();
     let walk = lab
         .walk(
@@ -109,8 +106,8 @@ async fn a_failure_starts_the_next_address_at_once() {
     );
 }
 
-/// An address that answers inside the delay is the only one started,
-/// up to the last millisecond before the delay ends.
+/// An address that answers inside the delay is the only one started, up to the last millisecond
+/// before the delay ends.
 #[tokio::test(start_paused = true)]
 async fn an_address_that_answers_inside_the_delay_is_the_only_one_started() {
     for after in [ms(100), CONNECT_ATTEMPT_DELAY - ms(1)] {
@@ -128,9 +125,8 @@ async fn an_address_that_answers_inside_the_delay_is_the_only_one_started() {
     }
 }
 
-/// The first attempt to answer wins. A later attempt that would have
-/// answered 100 ms after it started is dropped when the first one
-/// answers, before it does.
+/// The first attempt to answer wins. A later attempt that would have answered 100 ms after it
+/// started is dropped when the first one answers, before it does.
 #[tokio::test(start_paused = true)]
 async fn the_first_attempt_to_answer_wins() {
     let lab = new_lab();
@@ -157,11 +153,9 @@ async fn the_first_attempt_to_answer_wins() {
     assert_eq!(lab.now(), ms(300));
 }
 
-/// No more than [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in flight. A
-/// walk on which none answers ends on the deadline, with a timeout
-/// that names the most recent address started, which is the one the
-/// client has waited on for the shortest time, and every attempt in
-/// flight is dropped then.
+/// No more than [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in flight. A walk on which none answers
+/// ends on the deadline, with a timeout that names the most recent address started, which is the
+/// one the client has waited on for the shortest time, and every attempt in flight is dropped then.
 #[tokio::test(start_paused = true)]
 async fn at_most_four_attempts_are_in_flight() {
     let lab = new_lab();
@@ -201,8 +195,7 @@ async fn at_most_four_attempts_are_in_flight() {
     );
 }
 
-/// With four in flight, the next address starts when one of them
-/// fails, at that moment.
+/// With four in flight, the next address starts when one of them fails, at that moment.
 #[tokio::test(start_paused = true)]
 async fn a_failure_among_four_in_flight_starts_the_fifth_at_once() {
     let lab = new_lab();
@@ -243,9 +236,8 @@ async fn a_failure_among_four_in_flight_starts_the_fifth_at_once() {
     assert_eq!(failure.next_hop, Some(at("192.0.2.5")));
 }
 
-/// Without a spare slot no attempt starts beside another. The next
-/// address starts when the attempt in flight fails, and the walk
-/// asks for a slot again at each further delay, so a slot that
+/// Without a spare slot no attempt starts beside another. The next address starts when the attempt
+/// in flight fails, and the walk asks for a slot again at each further delay, so a slot that
 /// another tunnel gives back is used at the next delay after.
 #[tokio::test(start_paused = true)]
 async fn without_a_spare_slot_no_attempt_starts_beside_another() {
@@ -282,15 +274,12 @@ async fn without_a_spare_slot_no_attempt_starts_beside_another() {
     assert_eq!(lab.spares.held(), 0);
 }
 
-/// The slot of an attempt that has just failed serves the address
-/// that starts in its place, so that address starts at the failure
-/// even when the source has no other slot to grant.
+/// The slot of an attempt that has just failed serves the address that starts in its place, so that
+/// address starts at the failure even when the source has no other slot to grant.
 ///
-/// One slot in all. The second address takes it at 250 ms and refuses
-/// at 300 ms, with the first still silent. The third starts at
-/// 300 ms on the slot the walk already holds. Asking the source
-/// again would be refused, and the third would wait for the next
-/// delay, 550 ms.
+/// One slot in all. The second address takes it at 250 ms and refuses at 300 ms, with the first
+/// still silent. The third starts at 300 ms on the slot the walk already holds. Asking the source
+/// again would be refused, and the third would wait for the next delay, 550 ms.
 #[tokio::test(start_paused = true)]
 async fn a_failed_attempts_slot_serves_the_address_that_replaces_it() {
     let lab = new_lab();
@@ -321,9 +310,8 @@ async fn a_failed_attempts_slot_serves_the_address_that_replaces_it() {
     assert_eq!(lab.spares.held(), 0);
 }
 
-/// Every attempt beyond the first in flight holds one spare slot,
-/// and every slot is given back when the walk ends: on success, on
-/// failure, and when the walk's future is dropped half way.
+/// Every attempt beyond the first in flight holds one spare slot, and every slot is given back when
+/// the walk ends: on success, on failure, and when the walk's future is dropped half way.
 #[tokio::test(start_paused = true)]
 async fn every_spare_slot_is_given_back_when_the_walk_ends() {
     let three = ["192.0.2.1", "192.0.2.2", "192.0.2.3"];
@@ -342,8 +330,7 @@ async fn every_spare_slot_is_given_back_when_the_walk_ends() {
     assert_eq!(reached(&walk), at("192.0.2.3"));
     assert_eq!((lab.spares.most(), lab.spares.held()), (2, 0), "success");
 
-    // Failure: each refuses 600 ms after it started, so all three are
-    // in flight from 500 to 600 ms.
+    // Failure: each refuses 600 ms after it started, so all three are in flight from 500 to 600 ms.
     let lab = new_lab();
     let walk = lab
         .walk(&three, Some(ms(10_000)), |_| Dial::Refuses(ms(600)))
@@ -426,8 +413,8 @@ fn address(literal: &str) -> SocketAddr {
     literal.parse().expect("socket address")
 }
 
-/// The walk `tcp::establish` makes, with the connect step supplied
-/// by the test so the budget can be held against one that never completes.
+/// The walk `tcp::establish` makes, with the connect step supplied by the test so the budget can be
+/// held against one that never completes.
 async fn connect_any_with<C, F>(
     addresses: &[SocketAddr],
     budget: Option<Duration>,
@@ -440,14 +427,13 @@ where
     crate::tunnel::first_reachable(addresses, budget, connect, "test").await
 }
 
-/// A target that black-holes SYNs is the case the budget exists for: the
-/// operating system would keep retrying for around two minutes, and the
-/// tunnel slot and file descriptor are held for all of it.
+/// A target that black-holes SYNs is the case the budget exists for: the operating system would
+/// keep retrying for around two minutes, and the tunnel slot and file descriptor are held for all
+/// of it.
 ///
-/// On a paused clock, so the deadline is asserted rather than approximated:
-/// the budget is the shipped default, the whole of it is spent without a
-/// real second passing, and both sides of it are pinned: nothing one
-/// millisecond short, the timeout on the millisecond itself.
+/// On a paused clock, so the deadline is asserted rather than approximated: the budget is the
+/// shipped default, the whole of it is spent without a real second passing, and both sides of it
+/// are pinned: nothing one millisecond short, the timeout on the millisecond itself.
 #[tokio::test(start_paused = true)]
 async fn the_connect_budget_bounds_a_target_that_never_answers() {
     let addresses = [address("192.0.2.1:443")];
@@ -472,18 +458,16 @@ async fn the_connect_budget_bounds_a_target_that_never_answers() {
         .expect_err("a connect that never answers must not succeed");
 
     assert_eq!(failure.error.kind(), io::ErrorKind::TimedOut);
-    // The hop named is the one still in flight, which is the one the client
-    // is waiting on.
+    // The hop named is the one still in flight, which is the one the client is waiting on.
     assert_eq!(failure.next_hop, Some(addresses[0]));
 }
 
-/// One budget for the whole list, not one per address: several unreachable
-/// addresses must not multiply the wait by their number.
+/// One budget for the whole list, not one per address: several unreachable addresses must not
+/// multiply the wait by their number.
 ///
-/// The first address fails after a quarter of the budget, and the second,
-/// started beside it after the delay, never answers. The walk ends at the
-/// budget; one budget each would end at 1.25 times it. On a paused clock
-/// that is not a margin to leave room for but an exact edge: nothing at one
+/// The first address fails after a quarter of the budget, and the second, started beside it after
+/// the delay, never answers. The walk ends at the budget; one budget each would end at 1.25 times
+/// it. On a paused clock that is not a margin to leave room for but an exact edge: nothing at one
 /// millisecond short, the answer already there at the budget.
 #[tokio::test(start_paused = true)]
 async fn every_address_draws_on_the_same_budget() {
@@ -521,17 +505,14 @@ async fn every_address_draws_on_the_same_budget() {
     );
 }
 
-/// Attempts in flight beside each other never stretch the walk past the
-/// budget: a budget shorter than the stagger means fewer addresses are
-/// started, and the walk still ends on the budget.
+/// Attempts in flight beside each other never stretch the walk past the budget: a budget shorter
+/// than the stagger means fewer addresses are started, and the walk still ends on the budget.
 ///
-/// Eight addresses that never answer. At 500 ms the deadline comes at the
-/// moment the third would start, and the deadline is checked first, so two
-/// are started. At two seconds, at the shipped default and at ten seconds
-/// four are started, at 0, 250, 500 and 750 ms, and no more, because
-/// [`crate::tunnel::MAX_ATTEMPTS_IN_FLIGHT`] are then in flight. The paused
-/// clock moves only to the next timer, so the time the walk took is
-/// exact: the budget, to the nanosecond.
+/// Eight addresses that never answer. At 500 ms the deadline comes at the moment the third would
+/// start, and the deadline is checked first, so two are started. At two seconds, at the shipped
+/// default and at ten seconds four are started, at 0, 250, 500 and 750 ms, and no more, because
+/// [`crate::tunnel::MAX_ATTEMPTS_IN_FLIGHT`] are then in flight. The paused clock moves only to the
+/// next timer, so the time the walk took is exact: the budget, to the nanosecond.
 #[tokio::test(start_paused = true)]
 async fn attempts_in_flight_together_never_extend_the_budget() {
     let addresses: Vec<SocketAddr> = (1..=8)
@@ -563,15 +544,14 @@ async fn attempts_in_flight_together_never_extend_the_budget() {
     }
 }
 
-/// The budget is a deadline, so a clock that jumps clean past it lands on
-/// the same answer as a clock that walked there.
+/// The budget is a deadline, so a clock that jumps clean past it lands on the same answer as a
+/// clock that walked there.
 ///
-/// This is the shape a paused VM resumes in, and it is the shape production
-/// meets on a live migration: `Instant::now()` is hours ahead of where the
-/// deadline was armed, and every timer in the process fires in the same
-/// instant. What the connect loop must not do is read one jump as several
-/// expiries, one per address left in the list, and either name a hop that
-/// was never dialled or walk the rest of the list on a budget long gone.
+/// This is the shape a paused VM resumes in, and it is the shape production meets on a live
+/// migration: `Instant::now()` is hours ahead of where the deadline was armed, and every timer in
+/// the process fires in the same instant. What the connect loop must not do is read one jump as
+/// several expiries, one per address left in the list, and either name a hop that was never dialled
+/// or walk the rest of the list on a budget long gone.
 #[tokio::test(start_paused = true)]
 async fn a_clock_that_jumps_hours_expires_the_budget_exactly_once() {
     let addresses = [
@@ -611,8 +591,7 @@ async fn a_clock_that_jumps_hours_expires_the_budget_exactly_once() {
     );
 }
 
-/// With the budget disabled every address is tried, and the last failure is
-/// what travels out.
+/// With the budget disabled every address is tried, and the last failure is what travels out.
 #[tokio::test]
 async fn a_disabled_budget_tries_every_address() {
     let addresses = [address("192.0.2.1:443"), address("192.0.2.2:443")];
@@ -647,15 +626,14 @@ async fn an_empty_address_list_names_no_hop() {
     assert_eq!(failure.next_hop, None);
 }
 
-/// The attempt that did not win is dropped, and dropping it closes its
-/// socket, with nothing written on it.
+/// The attempt that did not win is dropped, and dropping it closes its socket, with nothing written
+/// on it.
 ///
-/// Two real loopback listeners on the real clock. A wrapper around
-/// `TcpStream::connect` holds the dial to the first: its handshake is done
-/// in the kernel, and the walk is not told, so to the walk it is an
-/// attempt that has not answered. The walk starts the second address after
-/// the delay and connects to it. The first listener then accepts the
-/// connection the kernel completed and reads end of stream from it.
+/// Two real loopback listeners on the real clock. A wrapper around `TcpStream::connect` holds the
+/// dial to the first: its handshake is done in the kernel, and the walk is not told, so to the walk
+/// it is an attempt that has not answered. The walk starts the second address after the delay and
+/// connects to it. The first listener then accepts the connection the kernel completed and reads
+/// end of stream from it.
 #[tokio::test]
 async fn the_attempt_that_did_not_win_is_closed() {
     use tokio::io::AsyncReadExt;
@@ -710,13 +688,12 @@ async fn the_attempt_that_did_not_win_is_closed() {
 // The other family
 // -----------------------------------------------------------------------
 //
-// The other family's lookup behind the first addresses, through
-// `Lab::tcp`, which runs the tunnels' own resolution before the walk: when
-// it is waited for, when its addresses join the list, and what a lookup
-// that gives nothing leaves.
+// The other family's lookup behind the first addresses, through `Lab::tcp`, which runs the tunnels'
+// own resolution before the walk: when it is waited for, when its addresses join the list, and what
+// a lookup that gives nothing leaves.
 
-/// Row 1: a name with both families whose preferred address connects
-/// waits for the preferred answer and not for the other one.
+/// Row 1: a name with both families whose preferred address connects waits for the preferred answer
+/// and not for the other one.
 #[tokio::test(start_paused = true)]
 async fn both_families_the_preferred_one_connects_without_the_other_answer() {
     let lab = Lab::new(
@@ -738,8 +715,8 @@ async fn both_families_the_preferred_one_connects_without_the_other_answer() {
     assert_eq!(lab.now(), ms(15), "the tunnel waited for the AAAA answer");
 }
 
-/// Row 2: a name with the preferred family only waits for that
-/// family's answer, however long the other takes to say it has none.
+/// Row 2: a name with the preferred family only waits for that family's answer, however long the
+/// other takes to say it has none.
 #[tokio::test(start_paused = true)]
 async fn the_preferred_family_only_waits_for_the_preferred_answer() {
     let lab = Lab::new(
@@ -760,9 +737,8 @@ async fn the_preferred_family_only_waits_for_the_preferred_answer() {
     assert_eq!(resolve, ms(10));
 }
 
-/// Row 3: a name with the other family only is dialled on that
-/// family once it answers. Both lookups ran at once, so the wait is
-/// the longer of the two and not their sum.
+/// Row 3: a name with the other family only is dialled on that family once it answers. Both lookups
+/// ran at once, so the wait is the longer of the two and not their sum.
 #[tokio::test(start_paused = true)]
 async fn the_other_family_only_is_dialled_once_it_answers() {
     let lab = Lab::new(
@@ -783,9 +759,8 @@ async fn the_other_family_only_is_dialled_once_it_answers() {
     assert_eq!(resolve, ms(50));
 }
 
-/// Added row: with the shared allowance used up the other family's
-/// lookup is not started beside the preferred one, and a name with
-/// only the other family still resolves, one lookup later.
+/// Added row: with the shared allowance used up the other family's lookup is not started beside the
+/// preferred one, and a name with only the other family still resolves, one lookup later.
 #[tokio::test(start_paused = true)]
 async fn without_a_spare_slot_a_name_with_only_the_other_family_still_resolves() {
     let lab = Lab::new(
@@ -807,13 +782,12 @@ async fn without_a_spare_slot_a_name_with_only_the_other_family_still_resolves()
     assert_eq!(resolve, ms(50));
 }
 
-/// Row 4: a lookup already running is waited for beside the first
-/// attempt, and when it answers while the first of two preferred
-/// addresses is in flight, its addresses join the list and start as
-/// if both families had been one list from the start (D128).
+/// Row 4: a lookup already running is waited for beside the first attempt, and when it answers
+/// while the first of two preferred addresses is in flight, its addresses join the list and start
+/// as if both families had been one list from the start (D128).
 ///
-/// The reference is [`first_reachable`] over the four addresses known
-/// from the start, on the same paused clock.
+/// The reference is [`first_reachable`] over the four addresses known from the start, on the same
+/// paused clock.
 #[tokio::test(start_paused = true)]
 async fn a_running_lookup_that_answers_beside_an_attempt_joins_one_list() {
     let budget = Some(ms(12_000));
@@ -857,9 +831,8 @@ async fn a_running_lookup_that_answers_beside_an_attempt_joins_one_list() {
     assert_eq!((resolve, walk.waited), (ms(0), ms(0)));
 }
 
-/// Row 4 without a spare lookup slot: the other family's lookup is
-/// started, on a slot taken the normal way, once every preferred
-/// address has been started, and not before. Its addresses start
+/// Row 4 without a spare lookup slot: the other family's lookup is started, on a slot taken the
+/// normal way, once every preferred address has been started, and not before. Its addresses start
 /// when it answers, the delay since the last start having passed.
 #[tokio::test(start_paused = true)]
 async fn a_lookup_never_started_is_asked_once_every_preferred_address_has_started() {
@@ -891,9 +864,8 @@ async fn a_lookup_never_started_is_asked_once_every_preferred_address_has_starte
     assert_eq!(walk.waited, ms(0));
 }
 
-/// A lookup that was never started, behind a single preferred
-/// address that never answers, is started beside that address at
-/// once. Its address starts at the later of the delay after the
+/// A lookup that was never started, behind a single preferred address that never answers, is
+/// started beside that address at once. Its address starts at the later of the delay after the
 /// first start and the moment the lookup answers.
 #[tokio::test(start_paused = true)]
 async fn a_lookup_never_started_is_asked_beside_the_only_address() {
@@ -925,15 +897,12 @@ async fn a_lookup_never_started_is_asked_beside_the_only_address() {
     }
 }
 
-/// The other family's answer starts nothing while
-/// [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in flight, although the
-/// delay since the last start has long passed.
+/// The other family's answer starts nothing while [`MAX_ATTEMPTS_IN_FLIGHT`] attempts are in
+/// flight, although the delay since the last start has long passed.
 ///
-/// Four preferred addresses that never answer are in flight from
-/// 750 ms. The other family's lookup, running since resolution,
-/// answers at 2 s. Its address joins the list and is not started:
-/// the bound holds at every moment the walk looks, not only when the
-/// delay ends.
+/// Four preferred addresses that never answer are in flight from 750 ms. The other family's lookup,
+/// running since resolution, answers at 2 s. Its address joins the list and is not started: the
+/// bound holds at every moment the walk looks, not only when the delay ends.
 #[tokio::test(start_paused = true)]
 async fn the_other_familys_answer_starts_nothing_beside_four_in_flight() {
     let lab = Lab::new(
@@ -965,9 +934,8 @@ async fn the_other_familys_answer_starts_nothing_beside_four_in_flight() {
     assert_eq!(failure.next_hop, Some(at("192.0.2.4")));
 }
 
-/// `waited` is the time the walk spent on the other family's lookup
-/// with no attempt in flight, and no other time. The lookup runs
-/// beside both preferred attempts, from 0 to 400 ms, and that is not
+/// `waited` is the time the walk spent on the other family's lookup with no attempt in flight, and
+/// no other time. The lookup runs beside both preferred attempts, from 0 to 400 ms, and that is not
 /// counted; it fails at 2 s, 1.6 s after the last attempt failed.
 #[tokio::test(start_paused = true)]
 async fn waited_counts_only_the_lookup_with_nothing_in_flight() {
@@ -1002,9 +970,8 @@ async fn waited_counts_only_the_lookup_with_nothing_in_flight() {
     );
 }
 
-/// Row 4 when the other family gives nothing: a lookup that fails,
-/// or one that runs out of the budget, adds no address, and the
-/// tunnel reports its last connect failure. The time spent waiting
+/// Row 4 when the other family gives nothing: a lookup that fails, or one that runs out of the
+/// budget, adds no address, and the tunnel reports its last connect failure. The time spent waiting
 /// for that lookup alone is lookup time.
 #[tokio::test(start_paused = true)]
 async fn a_second_lookup_that_gives_nothing_leaves_the_last_connect_failure() {
@@ -1040,14 +1007,12 @@ async fn a_second_lookup_that_gives_nothing_leaves_the_last_connect_failure() {
 // The addresses that did not answer (D134)
 // -----------------------------------------------------------------------
 //
-// Which attempts the walk reports as silent, how the addresses the table
-// remembers are ordered and how long the next address waits behind one.
-// The table's own rules are tested in `slow.rs`.
+// Which attempts the walk reports as silent, how the addresses the table remembers are ordered and
+// how long the next address waits behind one. The table's own rules are tested in `slow.rs`.
 
-/// An address that was overtaken after [`CONNECT_ATTEMPT_DELAY`] is
-/// remembered, and the next walk over the same target tries it after
-/// the target's other address. That walk connects at once, without
-/// waiting the delay on the address that did not answer (D134).
+/// An address that was overtaken after [`CONNECT_ATTEMPT_DELAY`] is remembered, and the next walk
+/// over the same target tries it after the target's other address. That walk connects at once,
+/// without waiting the delay on the address that did not answer (D134).
 #[tokio::test(start_paused = true)]
 async fn an_address_overtaken_after_the_delay_is_tried_last_by_the_next_walk() {
     let lab = new_lab();
@@ -1083,13 +1048,11 @@ async fn an_address_overtaken_after_the_delay_is_tried_last_by_the_next_walk() {
     assert_eq!(lab.now(), ms(250), "the second walk waited for nothing");
 }
 
-/// An attempt that failed costs no wait, and one overtaken less than
-/// [`CONNECT_ATTEMPT_DELAY`] after it started had not had the time to
-/// answer, so neither is remembered (D134).
+/// An attempt that failed costs no wait, and one overtaken less than [`CONNECT_ATTEMPT_DELAY`]
+/// after it started had not had the time to answer, so neither is remembered (D134).
 ///
-/// The first address refuses at 100 ms, so the second starts then and
-/// answers at 400 ms. The third starts at 350 ms and is overtaken
-/// 50 ms later.
+/// The first address refuses at 100 ms, so the second starts then and answers at 400 ms. The third
+/// starts at 350 ms and is overtaken 50 ms later.
 #[tokio::test(start_paused = true)]
 async fn an_address_that_failed_or_was_overtaken_inside_the_delay_is_not_remembered() {
     let lab = new_lab();
@@ -1118,13 +1081,13 @@ async fn an_address_that_failed_or_was_overtaken_inside_the_delay_is_not_remembe
     assert_eq!(lab.slow.len(), 0);
 }
 
-/// An address in flight for at least [`CONNECT_ATTEMPT_DELAY`] when the
-/// budget ends is remembered, and the next walk tries it last. One
-/// started less than the delay before the budget ended is not (D134).
+/// An address in flight for at least [`CONNECT_ATTEMPT_DELAY`] when the budget ends is remembered,
+/// and the next walk tries it last. One started less than the delay before the budget ended is not
+/// (D134).
 #[tokio::test(start_paused = true)]
 async fn an_address_in_flight_when_the_budget_ends_is_remembered() {
-    // The second address starts at 250 ms and is in flight for exactly
-    // the delay when the budget ends at 500 ms.
+    // The second address starts at 250 ms and is in flight for exactly the delay when the budget
+    // ends at 500 ms.
     let lab = new_lab();
     let exact = lab
         .walk(&["192.0.2.1", "192.0.2.2"], Some(ms(500)), |_| Dial::Silent)
@@ -1132,8 +1095,7 @@ async fn an_address_in_flight_when_the_budget_ends_is_remembered() {
     assert_eq!(failure(&exact).error.kind(), std::io::ErrorKind::TimedOut);
     assert_eq!(exact.silent, vec![at("192.0.2.1"), at("192.0.2.2")]);
 
-    // The third starts at 500 ms and is in flight for 150 ms when the
-    // budget ends at 650 ms.
+    // The third starts at 500 ms and is in flight for 150 ms when the budget ends at 650 ms.
     let lab = new_lab();
     let three = ["192.0.2.1", "192.0.2.2", "192.0.2.3"];
     let first = lab.walk(&three, Some(ms(650)), |_| Dial::Silent).await;
@@ -1153,9 +1115,8 @@ async fn an_address_in_flight_when_the_budget_ends_is_remembered() {
     assert_eq!(lab.dialled()[3..], [(at("192.0.2.3"), ms(650))]);
 }
 
-/// A target whose only address is remembered is dialled at once, as if
-/// nothing were remembered: the memory only orders, and skips nothing
-/// (D134).
+/// A target whose only address is remembered is dialled at once, as if nothing were remembered: the
+/// memory only orders, and skips nothing (D134).
 #[tokio::test(start_paused = true)]
 async fn a_target_whose_only_address_is_remembered_is_dialled_at_once() {
     let lab = new_lab();
@@ -1174,9 +1135,8 @@ async fn a_target_whose_only_address_is_remembered_is_dialled_at_once() {
     assert_eq!(lab.now(), ms(1_000));
 }
 
-/// With every address remembered, the walk keeps resolution order, and
-/// each attempt on a remembered address makes the next address wait
-/// [`REMEMBERED_ATTEMPT_DELAY`] and not the full delay (D134).
+/// With every address remembered, the walk keeps resolution order, and each attempt on a remembered
+/// address makes the next address wait [`REMEMBERED_ATTEMPT_DELAY`] and not the full delay (D134).
 #[tokio::test(start_paused = true)]
 async fn every_address_remembered_keeps_resolution_order() {
     let lab = new_lab();
@@ -1207,16 +1167,14 @@ async fn every_address_remembered_keeps_resolution_order() {
     );
 }
 
-/// A target whose one preferred address is remembered, with a working
-/// address in the other family: the remembered address still starts
-/// first, because it is the only one known then, and the other family's
-/// address starts [`REMEMBERED_ATTEMPT_DELAY`] after it and not
-/// [`CONNECT_ATTEMPT_DELAY`] after it (D134).
+/// A target whose one preferred address is remembered, with a working address in the other family:
+/// the remembered address still starts first, because it is the only one known then, and the other
+/// family's address starts [`REMEMBERED_ATTEMPT_DELAY`] after it and not [`CONNECT_ATTEMPT_DELAY`]
+/// after it (D134).
 ///
-/// The other family answers at 20 ms, inside the shorter delay, so the
-/// delay and not the lookup decides when its address starts. The
-/// remembered address was in flight for 130 ms when the other answered,
-/// which is under the full delay, so its entry keeps its time.
+/// The other family answers at 20 ms, inside the shorter delay, so the delay and not the lookup
+/// decides when its address starts. The remembered address was in flight for 130 ms when the other
+/// answered, which is under the full delay, so its entry keeps its time.
 #[tokio::test(start_paused = true)]
 async fn the_address_after_a_remembered_one_waits_the_shorter_delay() {
     let lab = Lab::new(
@@ -1252,8 +1210,8 @@ async fn the_address_after_a_remembered_one_waits_the_shorter_delay() {
     );
 }
 
-/// An address that is not remembered keeps the full delay behind it,
-/// whatever the address that follows it is (D134).
+/// An address that is not remembered keeps the full delay behind it, whatever the address that
+/// follows it is (D134).
 #[tokio::test(start_paused = true)]
 async fn the_address_after_one_not_remembered_waits_the_full_delay() {
     let lab = new_lab();
@@ -1279,16 +1237,14 @@ async fn the_address_after_one_not_remembered_waits_the_full_delay() {
     );
 }
 
-/// The other family's addresses join by the same rule: every address
-/// not started yet is ordered again, so a remembered address of the
-/// preferred family waits behind the other family's addresses that are
-/// not remembered. An address already started does not move (D134).
+/// The other family's addresses join by the same rule: every address not started yet is ordered
+/// again, so a remembered address of the preferred family waits behind the other family's addresses
+/// that are not remembered. An address already started does not move (D134).
 ///
-/// `192.0.2.2` and `2001:db8::1` are remembered. The first preferred
-/// address starts at once. The other family answers at 100 ms, beside
-/// it, and the three not started are ordered `2001:db8::2`,
-/// `192.0.2.2`, `2001:db8::1`. The last starts 100 ms after the
-/// remembered address before it, and the others a full delay apart.
+/// `192.0.2.2` and `2001:db8::1` are remembered. The first preferred address starts at once. The
+/// other family answers at 100 ms, beside it, and the three not started are ordered `2001:db8::2`,
+/// `192.0.2.2`, `2001:db8::1`. The last starts 100 ms after the remembered address before it, and
+/// the others a full delay apart.
 #[tokio::test(start_paused = true)]
 async fn the_later_familys_addresses_are_ordered_by_the_same_rule() {
     let lab = Lab::new(
@@ -1323,10 +1279,9 @@ async fn the_later_familys_addresses_are_ordered_by_the_same_rule() {
     );
 }
 
-/// An address moved behind another is reported once per walk, although
-/// the list is ordered again when the other family joins. One already
-/// behind every address that is not remembered is not moved, and is
-/// reported only when an address that joins comes ahead of it (D134).
+/// An address moved behind another is reported once per walk, although the list is ordered again
+/// when the other family joins. One already behind every address that is not remembered is not
+/// moved, and is reported only when an address that joins comes ahead of it (D134).
 #[test]
 fn each_moved_address_is_reported_once_per_walk() {
     let remembered = |address: SocketAddr| {

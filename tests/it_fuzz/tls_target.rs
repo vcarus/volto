@@ -6,23 +6,20 @@ use super::*;
 // The fuzz target `tls`
 // ---------------------------------------------------------------------------
 //
-// Modes 3 and 7 of `fuzz/fuzz_targets/tls.rs` flip bytes in an ECH
-// ClientHello a rustls client wrote for the server's own key, so that the
-// mutations reach libssl's ECH decryption. Their premise is that the
-// unchanged ClientHello's ECH is accepted: if it were not, the modes would
-// fuzz the outer ClientHello alone and no oracle there would notice. The tests
-// below drive `ProbeSession` as the target does, from a fixture built the way
-// the target builds its own, and hold that premise.
+// Modes 3 and 7 of `fuzz/fuzz_targets/tls.rs` flip bytes in an ECH ClientHello a rustls client
+// wrote for the server's own key, so that the mutations reach libssl's ECH decryption. Their
+// premise is that the unchanged ClientHello's ECH is accepted: if it were not, the modes would fuzz
+// the outer ClientHello alone and no oracle there would notice. The tests below drive
+// `ProbeSession` as the target does, from a fixture built the way the target builds its own, and
+// hold that premise.
 
 use common::Offer;
 use volto::tls::{EchKey, ProbeSession, ServerConfig, probe_server_config};
 
-/// The transport parameters the target gives both ends: `max_idle_timeout`
-/// of 0, a valid list.
+/// The transport parameters the target gives both ends: `max_idle_timeout` of 0, a valid list.
 const TLS_PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
 
-/// A server configuration with a fresh ECH key, as the target's, and that
-/// key's ECHConfigList.
+/// A server configuration with a fresh ECH key, as the target's, and that key's ECHConfigList.
 fn ech_probe_server() -> (Arc<ServerConfig>, Vec<u8>) {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("a self-signed certificate");
@@ -36,8 +33,8 @@ fn ech_probe_server() -> (Arc<ServerConfig>, Vec<u8>) {
     (config, key.config_list())
 }
 
-/// A rustls QUIC client offering `offer` with the key exchange `groups`, or
-/// the provider's own list with `None`.
+/// A rustls QUIC client offering `offer` with the key exchange `groups`, or the provider's own list
+/// with `None`.
 fn tls_client(
     offer: &Offer,
     groups: Option<&[&'static dyn rustls::crypto::SupportedKxGroup]>,
@@ -59,10 +56,9 @@ fn client_flight(client: &mut rustls::quic::ClientConnection) -> Vec<u8> {
     bytes
 }
 
-/// Mode 3's premise: an ECH ClientHello for the server's key moves a session
-/// to Handshake with ECH accepted. A ClientHello without ECH, on the same
-/// server, moves it there with ECH not accepted, which says the accessor
-/// reads the session.
+/// Mode 3's premise: an ECH ClientHello for the server's key moves a session to Handshake with ECH
+/// accepted. A ClientHello without ECH, on the same server, moves it there with ECH not accepted,
+/// which says the accessor reads the session.
 #[test]
 fn the_tls_target_s_ech_client_hello_is_accepted() {
     let (config, list) = ech_probe_server();
@@ -76,9 +72,9 @@ fn the_tls_target_s_ech_client_hello_is_accepted() {
     }
 }
 
-/// Mode 7's premise: a first ECH ClientHello that draws a HelloRetryRequest,
-/// X25519 alone with its share, then X25519MLKEM768, and the client's second
-/// ClientHello after it, move the session to Handshake with ECH accepted.
+/// Mode 7's premise: a first ECH ClientHello that draws a HelloRetryRequest, X25519 alone with its
+/// share, then X25519MLKEM768, and the client's second ClientHello after it, move the session to
+/// Handshake with ECH accepted.
 #[test]
 fn the_tls_target_s_ech_client_hello_after_a_retry_is_accepted() {
     let (config, list) = ech_probe_server();

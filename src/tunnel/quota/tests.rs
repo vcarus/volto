@@ -42,18 +42,16 @@ async fn waiting_for_idle_resolves_when_the_last_slot_goes() {
 
 /// Watching for idle must not *take* the budget it is watching.
 ///
-/// `crate::conn::handle` polls `wait_until_idle` for the whole of a GOAWAY
-/// drain, while requests below the GOAWAY identifier are still being
-/// dispatched. A wait that took `acquire_many(limit)` would be handed every
-/// free permit up front by the fair semaphore, and every request would be
+/// `crate::conn::handle` polls `wait_until_idle` for the whole of a GOAWAY drain, while requests
+/// below the GOAWAY identifier are still being dispatched. A wait that took `acquire_many(limit)`
+/// would be handed every free permit up front by the fair semaphore, and every request would be
 /// refused until the drain ended; [`Quota`] has the argument.
 #[tokio::test]
 async fn waiting_for_idle_neither_spends_the_budget_nor_miscounts_it() {
     let quota = Quota::new(4);
     let held = quota.acquire().expect("first slot");
 
-    // Parked, exactly as the drain parks it: polled inside a `select!` that
-    // it loses.
+    // Parked, exactly as the drain parks it: polled inside a `select!` that it loses.
     let mut waiting = std::pin::pin!(quota.wait_until_idle());
     tokio::select! {
         () = &mut waiting => panic!("one tunnel is still live"),
@@ -73,9 +71,8 @@ async fn waiting_for_idle_neither_spends_the_budget_nor_miscounts_it() {
         .expect("the wait resolves once the last slot goes");
 }
 
-/// The drain's own shape: the wait is rebuilt and dropped on every pass of
-/// a `select!`, and a slot released while it is not parked must still be
-/// noticed.
+/// The drain's own shape: the wait is rebuilt and dropped on every pass of a `select!`, and a slot
+/// released while it is not parked must still be noticed.
 #[tokio::test]
 async fn the_idle_wait_survives_being_cancelled_repeatedly() {
     let quota = Arc::new(Quota::new(4));
@@ -83,9 +80,8 @@ async fn the_idle_wait_survives_being_cancelled_repeatedly() {
 
     let mut slots = slots.into_iter();
     for _ in 0..3 {
-        // One pass of the loop: build the wait, lose the race, drop it --
-        // and release a slot in between, which is the notification most
-        // easily lost.
+        // One pass of the loop: build the wait, lose the race, drop it -- and release a slot in
+        // between, which is the notification most easily lost.
         tokio::select! {
             () = quota.wait_until_idle() => panic!("tunnels are still live"),
             () = tokio::time::sleep(Duration::from_millis(10)) => {}
@@ -101,13 +97,12 @@ async fn the_idle_wait_survives_being_cancelled_repeatedly() {
 
 /// A request that has been accepted and holds no slot yet is still work.
 ///
-/// The whole of the gap `Pending` closes: a request stream is accepted the
-/// moment the peer opens it, and does not reach [`Quota::acquire`] until its
-/// headers have arrived and its credentials have been checked. Between those
-/// two points `live()` is zero while the connection has committed to serving
-/// something, and after a GOAWAY that something is a request the peer was
-/// told "might have been processed" (RFC 9114 §5.2). A drain reading
-/// `live()` alone would close the connection on it.
+/// The whole of the gap `Pending` closes: a request stream is accepted the moment the peer opens
+/// it, and does not reach [`Quota::acquire`] until its headers have arrived and its credentials
+/// have been checked. Between those two points `live()` is zero while the connection has committed
+/// to serving something, and after a GOAWAY that something is a request the peer was told "might
+/// have been processed" (RFC 9114 §5.2). A drain reading `live()` alone would close the connection
+/// on it.
 #[tokio::test]
 async fn a_request_that_has_not_taken_a_slot_still_holds_the_drain() {
     let quota = Quota::new(4);
@@ -122,8 +117,8 @@ async fn a_request_that_has_not_taken_a_slot_still_holds_the_drain() {
         () = tokio::time::sleep(Duration::from_millis(20)) => {}
     }
 
-    // The request reaches the quota, runs, and gives its slot back: still
-    // not idle, because the task itself has not finished.
+    // The request reaches the quota, runs, and gives its slot back: still not idle, because the
+    // task itself has not finished.
     let slot = quota.acquire().expect("a slot for the accepted request");
     assert_eq!(quota.live(), 1);
     drop(slot);
@@ -141,9 +136,9 @@ async fn a_request_that_has_not_taken_a_slot_still_holds_the_drain() {
 
 /// Entering costs no slot, so the tunnel budget is unchanged by it.
 ///
-/// `Pending` rations nothing (it only records that a request exists), and
-/// a version of it that spent a permit would refuse tunnels a connection is
-/// entitled to, the same shape as the wait [`Quota`]'s doc rules out.
+/// `Pending` rations nothing (it only records that a request exists), and a version of it that
+/// spent a permit would refuse tunnels a connection is entitled to, the same shape as the wait
+/// [`Quota`]'s doc rules out.
 #[test]
 fn an_accepted_request_does_not_spend_the_tunnel_budget() {
     let quota = Quota::new(2);

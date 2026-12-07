@@ -52,10 +52,9 @@ fn a_reading_counts_the_packets_sent_while_the_probe_held_its_window() {
     assert_eq!(b.ppm(), 200_000, "the reading is closed");
 }
 
-/// One probe entered at `t` after a round trip of 100 ms in which
-/// `before` bytes arrived, and held for 200 ms from 10 ms after it, in
-/// which `acked` bytes arrived and `lost` were lost; closed two smoothed
-/// RTTs after it ended, with readings of 120 kB. Returns what `close` did.
+/// One probe entered at `t` after a round trip of 100 ms in which `before` bytes arrived, and held
+/// for 200 ms from 10 ms after it, in which `acked` bytes arrived and `lost` were lost; closed two
+/// smoothed RTTs after it ended, with readings of 120 kB. Returns what `close` did.
 fn probe_after(b: &mut BaseLoss, t: Instant, before: u64, acked: u64, lost: u64) -> Closed {
     b.enter(t, ms(100));
     b.on_ack(t - ms(50), before);
@@ -66,8 +65,8 @@ fn probe_after(b: &mut BaseLoss, t: Instant, before: u64, acked: u64, lost: u64)
     b.close(t + ms(410), SRTT, 120_000)
 }
 
-/// [`probe_after`] with as much arriving before the probe as in it, which
-/// is half the rate: a ratio of 0.5.
+/// [`probe_after`] with as much arriving before the probe as in it, which is half the rate: a ratio
+/// of 0.5.
 fn probe(b: &mut BaseLoss, t: Instant, acked: u64, lost: u64) -> Closed {
     probe_after(b, t, acked, acked, lost)
 }
@@ -105,8 +104,8 @@ fn a_reading_is_kept_only_when_what_arrived_fell_with_what_was_sent() {
     );
 }
 
-/// One probe as in [`probe_after`], with `before_lost` bytes lost of the
-/// round trip before it as well.
+/// One probe as in [`probe_after`], with `before_lost` bytes lost of the round trip before it as
+/// well.
 fn probe_sent(b: &mut BaseLoss, t: Instant, before: (u64, u64), acked: u64, lost: u64) -> Closed {
     b.enter(t, ms(100));
     b.on_ack(t - ms(50), before.0);
@@ -124,8 +123,8 @@ fn a_probe_that_lowered_the_sending_but_not_the_arrivals_clears_the_base_loss() 
     let mut b = BaseLoss::default();
     assert!(b.push(200_000));
     b.carry = (30_000, 3_000);
-    // Before: 1 MB/s arrived of 1.25 MB/s sent. In the probe: 0.95 MB/s
-    // arrived of 1 MB/s sent, a sending ratio of 0.8.
+    // Before: 1 MB/s arrived of 1.25 MB/s sent. In the probe: 0.95 MB/s arrived of 1 MB/s sent, a
+    // sending ratio of 0.8.
     assert_eq!(
         probe_sent(&mut b, t0, (100_000, 25_000), 190_000, 10_000),
         Closed::Unverified {
@@ -219,8 +218,8 @@ fn a_short_reading_is_carried_and_completes_at_the_next_probe() {
     assert_eq!(b.carry, (0, 0), "the carry starts again");
 }
 
-/// The debug line of a reading prints its outcome, so this is what tells a
-/// reader what one probe read when an earlier, lower reading is in force.
+/// The debug line of a reading prints its outcome, so this is what tells a reader what one probe
+/// read when an earlier, lower reading is in force.
 #[test]
 fn a_kept_reading_reports_its_own_share_and_not_the_base_loss_in_force() {
     let t0 = Instant::now();

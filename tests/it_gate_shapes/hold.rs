@@ -2,14 +2,12 @@
 
 use super::*;
 
-/// The gate's policy with `key` alone, the name list `names` and
-/// `require_ech`.
+/// The gate's policy with `key` alone, the name list `names` and `require_ech`.
 fn hold_policy(key: &Arc<EchKey>, names: &[&str], require_ech: bool) -> Policy {
     keys_policy(EchKeySet::new(key.clone()), names, require_ech)
 }
 
-/// The gate's policy with the key set `keys`, the name list `names` and
-/// `require_ech`.
+/// The gate's policy with the key set `keys`, the name list `names` and `require_ech`.
 fn keys_policy(keys: EchKeySet, names: &[&str], require_ech: bool) -> Policy {
     let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
     Policy::new(Names::new(&names), Some(Arc::new(keys)), require_ech)
@@ -22,12 +20,11 @@ fn rotation(current: &Arc<EchKey>, previous: &Arc<EchKey>) -> EchKeySet {
         .expect("the two keys have different config_ids")
 }
 
-/// Feeds `datagrams` to `screening` from `peer`, all at `after`, and returns
-/// what became of each and every drop on the way.
+/// Feeds `datagrams` to `screening` from `peer`, all at `after`, and returns what became of each
+/// and every drop on the way.
 ///
-/// After every datagram the hold's byte count is checked against the bytes it
-/// holds, summed again from its contents, so every test that feeds the hold
-/// also checks that the count has not drifted.
+/// After every datagram the hold's byte count is checked against the bytes it holds, summed again
+/// from its contents, so every test that feeds the hold also checks that the count has not drifted.
 #[track_caller]
 fn feed(
     screening: &mut Screening,
@@ -50,9 +47,8 @@ fn feed(
     (screened, drops)
 }
 
-/// Asserts that feeding `datagrams` holds every one but the last, which
-/// releases them all, in arrival order, with nothing dropped and nothing left
-/// held.
+/// Asserts that feeding `datagrams` holds every one but the last, which releases them all, in
+/// arrival order, with nothing dropped and nothing left held.
 #[track_caller]
 fn released_whole(screening: &mut Screening, peer: SocketAddr, datagrams: &[Vec<u8>], what: &str) {
     let (screened, drops) = feed(screening, Duration::ZERO, peer, datagrams);
@@ -76,8 +72,7 @@ fn released_whole(screening: &mut Screening, peer: SocketAddr, datagrams: &[Vec<
     assert_eq!(screening.held_bytes(), 0, "{what}: no byte left held");
 }
 
-/// Asserts that feeding `datagrams` drops their flight for `why` and releases
-/// nothing.
+/// Asserts that feeding `datagrams` drops their flight for `why` and releases nothing.
 #[track_caller]
 fn dropped_whole(
     screening: &mut Screening,
@@ -97,12 +92,10 @@ fn dropped_whole(
     assert_eq!(screening.flights(), 0, "{what}: nothing left held");
 }
 
-/// An ECH first flight is held until its ClientHello is whole and then
-/// released in the order it arrived, however it is laid out: in one packet,
-/// two, three, in order or not, with a duplicate, or with both of its packets
-/// in one datagram. The outer name, the public name, is off the list and is
-/// not looked at; `require_ech` is on and changes nothing for a flight whose
-/// ECH opens.
+/// An ECH first flight is held until its ClientHello is whole and then released in the order it
+/// arrived, however it is laid out: in one packet, two, three, in order or not, with a duplicate,
+/// or with both of its packets in one datagram. The outer name, the public name, is off the list
+/// and is not looked at; `require_ech` is on and changes nothing for a flight whose ECH opens.
 #[test]
 fn an_ech_flight_is_held_until_its_client_hello_is_whole_and_released_in_order() {
     let crypto = nameless_crypto();
@@ -159,17 +152,15 @@ fn an_ech_flight_is_held_until_its_client_hello_is_whole_and_released_in_order()
     }
 }
 
-// What the hold reads behind a datagram's first packet is what quinn-proto
-// 0.11.19 reads there. `Connection::handle_coalesced` decodes every packet
-// left in the datagram, with no connection ID check, and opens every Initial
-// among them under the connection's Initial keys; a packet it cannot open is
-// skipped and the next one read. Its CRYPTO bytes reach libssl like the first
-// packet's. So a ClientHello in such a packet that the hold did not read is
-// one libssl parses without the gate having judged it (D115 item 4).
+// What the hold reads behind a datagram's first packet is what quinn-proto 0.11.19 reads there.
+// `Connection::handle_coalesced` decodes every packet left in the datagram, with no connection ID
+// check, and opens every Initial among them under the connection's Initial keys; a packet it cannot
+// open is skipped and the next one read. Its CRYPTO bytes reach libssl like the first packet's. So
+// a ClientHello in such a packet that the hold did not read is one libssl parses without the gate
+// having judged it (D115 item 4).
 
-/// A first Initial of PING and PADDING, `length` bytes long, addressed to and
-/// keyed by [`CLIENT_CID`]: the packet a datagram opens with when it hides
-/// its ClientHello behind it.
+/// A first Initial of PING and PADDING, `length` bytes long, addressed to and keyed
+/// by [`CLIENT_CID`]: the packet a datagram opens with when it hides its ClientHello behind it.
 fn ping_initial(crypto: &dyn quicapi::crypto::ServerConfig, length: usize) -> Vec<u8> {
     let shape = Shape {
         packet_length: length,
@@ -178,10 +169,9 @@ fn ping_initial(crypto: &dyn quicapi::crypto::ServerConfig, length: usize) -> Ve
     shaped_initial(crypto, &shape, &[0x01])
 }
 
-/// A version 1 long-header packet whose first byte is `first`, addressed to
-/// [`CLIENT_CID`] from the default Source Connection ID, with a Length field
-/// that covers `length` bytes of a payload nobody sealed. For a Handshake or
-/// a 0-RTT packet, which carry no token.
+/// A version 1 long-header packet whose first byte is `first`, addressed to [`CLIENT_CID`] from the
+/// default Source Connection ID, with a Length field that covers `length` bytes of a payload nobody
+/// sealed. For a Handshake or a 0-RTT packet, which carry no token.
 fn unkeyed_long_packet(first: u8, length: usize) -> Vec<u8> {
     let shape = Shape::default();
     let mut packet = vec![first];
@@ -195,9 +185,9 @@ fn unkeyed_long_packet(first: u8, length: usize) -> Vec<u8> {
     packet
 }
 
-/// An ECH first flight for [`CLIENT_CID`] that opens under `key`, in two
-/// datagrams numbered from 2, so that it follows a datagram whose packets
-/// were numbered 0 and 1 the way a client numbers its packets.
+/// An ECH first flight for [`CLIENT_CID`] that opens under `key`, in two datagrams numbered from 2,
+/// so that it follows a datagram whose packets were numbered 0 and 1 the way a client numbers its
+/// packets.
 fn ech_flight_after(crypto: &dyn quicapi::crypto::ServerConfig, key: &EchKey) -> Vec<Vec<u8>> {
     let hello = rustls_hello(&Offer::Ech(key.config_list()), &surge_groups(), "localhost");
     let run = hello.len().div_ceil(2);
@@ -217,8 +207,8 @@ fn ech_flight_after(crypto: &dyn quicapi::crypto::ServerConfig, key: &EchKey) ->
 /// What became of each datagram fed, every drop, and what was released.
 type Fed = (Vec<Screened>, Vec<(SocketAddr, Dropped)>, Vec<Vec<u8>>);
 
-/// Feeds `datagrams` from one address under `require_ech` and returns what
-/// became of each, every drop, and what was released.
+/// Feeds `datagrams` from one address under `require_ech` and returns what became of each, every
+/// drop, and what was released.
 fn screened_with_require_ech(key: &Arc<EchKey>, datagrams: &[Vec<u8>]) -> Fed {
     let mut screening = Screening::new(hold_policy(key, &["localhost"], true));
     let (screened, drops) = feed(&mut screening, Duration::ZERO, from(1), datagrams);
@@ -230,16 +220,15 @@ fn screened_with_require_ech(key: &Arc<EchKey>, datagrams: &[Vec<u8>]) -> Fed {
     (screened, drops, released)
 }
 
-/// An Initial coalesced behind a first flight's first packet with another
-/// Destination Connection ID, but sealed under the first packet's keys, drops
-/// its datagram and the flight that datagram began.
+/// An Initial coalesced behind a first flight's first packet with another Destination Connection
+/// ID, but sealed under the first packet's keys, drops its datagram and the flight that datagram
+/// began.
 ///
-/// quinn-proto reads that packet under the connection's keys, so its
-/// ClientHello, which carries no ECH, would be the first one libssl parses,
-/// and the ECH flight that completes the hold later would only be released
-/// with it. RFC 9000 §12.2: "Senders MUST NOT coalesce QUIC packets with
-/// different connection IDs into a single UDP datagram." So no client sends
-/// this datagram, and dropping it costs nothing.
+/// quinn-proto reads that packet under the connection's keys, so its ClientHello, which carries no
+/// ECH, would be the first one libssl parses, and the ECH flight that completes the hold later
+/// would only be released with it. RFC 9000 §12.2: "Senders MUST NOT coalesce QUIC packets with
+/// different connection IDs into a single UDP datagram." So no client sends this datagram, and
+/// dropping it costs nothing.
 #[test]
 fn an_initial_of_another_connection_id_coalesced_into_a_first_flight_drops_it() {
     let crypto = nameless_crypto();
@@ -275,14 +264,13 @@ fn an_initial_of_another_connection_id_coalesced_into_a_first_flight_drops_it() 
     assert_eq!(held_fragments(&first), None);
 }
 
-/// An Initial coalesced behind a Handshake or a 0-RTT packet, which itself is
-/// behind the first packet, is read by the hold.
+/// An Initial coalesced behind a Handshake or a 0-RTT packet, which itself is behind the first
+/// packet, is read by the hold.
 ///
-/// quinn-proto skips a Handshake or 0-RTT packet it has no keys for by its
-/// Length field and reads the Initial after it, so the ClientHello there,
-/// which carries no ECH, is what the flight is judged by: under `require_ech`
-/// the datagram is dropped at once, and the ECH flight that would have
-/// completed the hold is released on its own.
+/// quinn-proto skips a Handshake or 0-RTT packet it has no keys for by its Length field and reads
+/// the Initial after it, so the ClientHello there, which carries no ECH, is what the flight is
+/// judged by: under `require_ech` the datagram is dropped at once, and the ECH flight that would
+/// have completed the hold is released on its own.
 #[test]
 fn an_initial_coalesced_behind_a_handshake_or_0rtt_packet_is_read() {
     let crypto = nameless_crypto();
@@ -319,16 +307,14 @@ fn an_initial_coalesced_behind_a_handshake_or_0rtt_packet_is_read() {
     }
 }
 
-/// An Initial behind the first packet, with the first packet's connection ID,
-/// that does not open under the number its Packet Number field holds but
-/// does open under the number quinn-proto expands that field to, drops its
-/// datagram and the flight that datagram began.
+/// An Initial behind the first packet, with the first packet's connection ID, that does not open
+/// under the number its Packet Number field holds but does open under the number quinn-proto
+/// expands that field to, drops its datagram and the flight that datagram began.
 ///
-/// The gate takes the truncated packet number as the whole one. quinn-proto
-/// expands a later packet's number from the largest it has received
-/// (`decrypt_packet_body`, `expand(rx_packet + 1)`), so after a first packet
-/// numbered 200 a one-byte field of 10 is packet 266, which is the number
-/// this packet is sealed under. quinn opens it and reads its ClientHello,
+/// The gate takes the truncated packet number as the whole one. quinn-proto expands a later
+/// packet's number from the largest it has received (`decrypt_packet_body`,
+/// `expand(rx_packet + 1)`), so after a first packet numbered 200 a one-byte field of 10 is packet
+/// 266, which is the number this packet is sealed under. quinn opens it and reads its ClientHello,
 /// which carries no ECH.
 #[test]
 fn a_coalesced_initial_sealed_under_an_expanded_packet_number_drops_it() {
@@ -364,11 +350,10 @@ fn a_coalesced_initial_sealed_under_an_expanded_packet_number_drops_it() {
     assert_eq!(held_fragments(&first), None);
 }
 
-/// The hold stops reading a datagram where quinn-proto stops decoding it, so
-/// an Initial behind any of these is not read by either: a short header, a
-/// Retry and a Version Negotiation packet have no Length field and run to the
-/// end of the datagram, a long header of another version is a decode error,
-/// and so is an Initial whose Length runs past the datagram.
+/// The hold stops reading a datagram where quinn-proto stops decoding it, so an Initial behind any
+/// of these is not read by either: a short header, a Retry and a Version Negotiation packet have no
+/// Length field and run to the end of the datagram, a long header of another version is a decode
+/// error, and so is an Initial whose Length runs past the datagram.
 #[test]
 fn the_hold_stops_reading_a_datagram_where_quinn_stops() {
     let crypto = nameless_crypto();
@@ -403,32 +388,29 @@ fn the_hold_stops_reading_a_datagram_where_quinn_stops() {
     );
 }
 
-/// One way to make a packet of a three-piece flight one that quinn-proto
-/// does not read as the hold reads it.
+/// One way to make a packet of a three-piece flight one that quinn-proto does not read as the hold
+/// reads it.
 #[derive(Clone, Copy)]
 struct Unlike {
     what: &'static str,
     /// The pieces it applies to.
     pieces: &'static [usize],
-    /// Changes the shapes so that the packet of the piece given is the one
-    /// quinn reads otherwise.
+    /// Changes the shapes so that the packet of the piece given is the one quinn reads otherwise.
     edit: fn(&mut [Shape; 3], usize),
 }
 
-/// Source Connection IDs: `process_decrypted_packet` discards an Initial
-/// whose Source Connection ID is not the first packet's, so its CRYPTO bytes,
-/// which the hold read, never reach libssl. The changed packet opens a later
-/// datagram or is coalesced behind another packet, by layout.
+/// Source Connection IDs: `process_decrypted_packet` discards an Initial whose Source Connection ID
+/// is not the first packet's, so its CRYPTO bytes, which the hold read, never reach libssl. The
+/// changed packet opens a later datagram or is coalesced behind another packet, by layout.
 const ANOTHER_SOURCE_ID: [Unlike; 1] = [Unlike {
     what: "another Source Connection ID",
     pieces: &[1, 2],
     edit: |shapes, piece| shapes[piece].scid = vec![0xdd; 8],
 }];
 
-/// Tokens: `handle_packet` discards an Initial whose token is not the first
-/// packet's, in either direction. RFC 9000 §8.1.3: "The client MUST include
-/// the token in all Initial packets it sends, unless a Retry replaces the
-/// token with a newer one."
+/// Tokens: `handle_packet` discards an Initial whose token is not the first packet's, in either
+/// direction. RFC 9000 §8.1.3: "The client MUST include the token in all Initial packets it sends,
+/// unless a Retry replaces the token with a newer one."
 const ANOTHER_TOKEN: [Unlike; 2] = [
     Unlike {
         what: "a token the first packet did not carry",
@@ -448,14 +430,12 @@ const ANOTHER_TOKEN: [Unlike; 2] = [
     },
 ];
 
-/// Packet numbers. quinn discards a number its duplicate window has recorded
-/// and one more than 128 below the largest it recorded, and opens a packet
-/// under the number it expands from the largest one read, so a packet sealed
-/// under the truncated number does not open for it. A repeat of the first
-/// packet's number quinn reads again, because it never records that one; the
-/// hold drops it too, by a rule of its own. RFC 9000 §12.3: "A QUIC endpoint
-/// MUST NOT reuse a packet number within the same packet number space in one
-/// connection."
+/// Packet numbers. quinn discards a number its duplicate window has recorded and one more than 128
+/// below the largest it recorded, and opens a packet under the number it expands from the largest
+/// one read, so a packet sealed under the truncated number does not open for it. A repeat of the
+/// first packet's number quinn reads again, because it never records that one; the hold drops it
+/// too, by a rule of its own. RFC 9000 §12.3: "A QUIC endpoint MUST NOT reuse a packet number
+/// within the same packet number space in one connection."
 const BAD_NUMBERS: [Unlike; 3] = [
     Unlike {
         what: "the number of the packet before it",
@@ -483,19 +463,18 @@ const BAD_NUMBERS: [Unlike; 3] = [
     },
 ];
 
-/// Reserved Bits: quinn's endpoint drops a first datagram whose first packet
-/// has them set, and a connection closes over any later packet that has.
-/// RFC 9000 §17.2: "An endpoint MUST treat receipt of a packet that has a
-/// non-zero value for these bits after removing both packet and header
-/// protection as a connection error of type PROTOCOL_VIOLATION."
+/// Reserved Bits: quinn's endpoint drops a first datagram whose first packet has them set, and a
+/// connection closes over any later packet that has. RFC 9000 §17.2: "An endpoint MUST treat
+/// receipt of a packet that has a non-zero value for these bits after removing both packet and
+/// header protection as a connection error of type PROTOCOL_VIOLATION."
 const RESERVED_BITS: [Unlike; 1] = [Unlike {
     what: "Reserved Bits set",
     pieces: &[0, 1, 2],
     edit: |shapes, piece| shapes[piece].reserved = 0x08,
 }];
 
-/// Asserts that, in every layout, an ECH flight with one packet changed by
-/// each of `cases` is dropped for `Dropped::Unmatched` and releases nothing.
+/// Asserts that, in every layout, an ECH flight with one packet changed by each of `cases` is
+/// dropped for `Dropped::Unmatched` and releases nothing.
 #[track_caller]
 fn unlike_flights_are_dropped(cases: &[Unlike]) {
     let crypto = nameless_crypto();
@@ -523,14 +502,12 @@ fn unlike_flights_are_dropped(cases: &[Unlike]) {
     }
 }
 
-/// No flight is released whose ClientHello the hold assembled from a packet
-/// quinn-proto would not read as the hold reads it, whichever packet it is
-/// and however the packets are put into datagrams. The same flights with
-/// nothing changed are released, so each drop is the changed packet's doing.
-/// The changes are the four rules of `read_alike`, one list each: another
-/// Source Connection ID, another token, a packet number quinn would not
-/// accept, and Reserved Bits set. A failure names the change, the packet and
-/// the layout.
+/// No flight is released whose ClientHello the hold assembled from a packet quinn-proto would not
+/// read as the hold reads it, whichever packet it is and however the packets are put into
+/// datagrams. The same flights with nothing changed are released, so each drop is the changed
+/// packet's doing. The changes are the four rules of `read_alike`, one list each: another Source
+/// Connection ID, another token, a packet number quinn would not accept, and Reserved Bits set. A
+/// failure names the change, the packet and the layout.
 #[test]
 fn no_flight_is_released_with_a_packet_quinn_reads_otherwise() {
     let crypto = nameless_crypto();
@@ -559,17 +536,15 @@ fn no_flight_is_released_with_a_packet_quinn_reads_otherwise() {
     unlike_flights_are_dropped(&every);
 }
 
-/// A datagram of a held flight that arrives again, byte for byte, as a
-/// network may duplicate it, is read again with the same result: it is held
-/// beside the first copy and released with the flight, and the flight is not
-/// dropped for the packet numbers the copy repeats. That holds for a copy
-/// right behind the first and for one that arrives after a later datagram of
-/// the flight, since the hold compares an arrival with every datagram it
-/// holds.
+/// A datagram of a held flight that arrives again, byte for byte, as a network may duplicate it, is
+/// read again with the same result: it is held beside the first copy and released with the flight,
+/// and the flight is not dropped for the packet numbers the copy repeats. That holds for a copy
+/// right behind the first and for one that arrives after a later datagram of the flight, since the
+/// hold compares an arrival with every datagram it holds.
 ///
-/// quinn-proto discards the copy's packets as duplicates, or reads one of
-/// them again, the first packet's, whose number it does not record; either
-/// way the bytes it reads are those it read from the first copy.
+/// quinn-proto discards the copy's packets as duplicates, or reads one of them again, the first
+/// packet's, whose number it does not record; either way the bytes it reads are those it read from
+/// the first copy.
 #[test]
 fn a_datagram_that_arrives_twice_is_read_with_the_same_result() {
     let crypto = nameless_crypto();
@@ -611,9 +586,8 @@ fn a_datagram_that_arrives_twice_is_read_with_the_same_result() {
     );
 }
 
-/// Asserts that a three-piece ECH flight whose packets have `shapes` is held
-/// and released whole in every layout, with `edit` applied to each datagram
-/// after it is built.
+/// Asserts that a three-piece ECH flight whose packets have `shapes` is held and released whole in
+/// every layout, with `edit` applied to each datagram after it is built.
 #[track_caller]
 fn released_in_every_layout(shapes: &[Shape; 3], edit: fn(&mut Vec<u8>), what: &str) {
     let crypto = nameless_crypto();
@@ -632,11 +606,10 @@ fn released_in_every_layout(shapes: &[Shape; 3], edit: fn(&mut Vec<u8>), what: &
     }
 }
 
-/// A later packet numbered below the flight's first is read as quinn reads
-/// it. After a first packet numbered 255, quinn expands a one-byte field of
-/// 200 from 256, and the number closest to 256 that ends in that byte is 200
-/// itself, which is what the packet is sealed under; 201 after it the same.
-/// So quinn reads every packet, and the flight is released.
+/// A later packet numbered below the flight's first is read as quinn reads it. After a first packet
+/// numbered 255, quinn expands a one-byte field of 200 from 256, and the number closest to 256 that
+/// ends in that byte is 200 itself, which is what the packet is sealed under; 201 after it the
+/// same. So quinn reads every packet, and the flight is released.
 #[test]
 fn a_later_packet_numbered_below_the_first_is_read_as_quinn_expands_it() {
     let mut shapes = three_shapes();
@@ -646,9 +619,9 @@ fn a_later_packet_numbered_below_the_first_is_read_as_quinn_expands_it() {
     released_in_every_layout(&shapes, |_| {}, "packets numbered 255, 200 and 201");
 }
 
-/// Zero bytes after the last packet of each datagram, as aioquic pads its
-/// datagrams, leave a held flight as it was: quinn-proto reads them as a
-/// short header and stops there, and so does the hold.
+/// Zero bytes after the last packet of each datagram, as aioquic pads its datagrams, leave a held
+/// flight as it was: quinn-proto reads them as a short header and stops there, and so does the
+/// hold.
 #[test]
 fn zero_bytes_after_the_last_packet_of_a_held_flight_change_nothing() {
     released_in_every_layout(
@@ -658,10 +631,9 @@ fn zero_bytes_after_the_last_packet_of_a_held_flight_change_nothing() {
     );
 }
 
-/// The later packets of a held flight may carry their numbers in three or
-/// four bytes, as the first one may. With numbers 200, 5 and 6 the length
-/// decides what quinn reads: a one-byte 5 after 200 expands to 261, and a
-/// longer field holds 5 itself, which is what the packet is sealed under.
+/// The later packets of a held flight may carry their numbers in three or four bytes, as the first
+/// one may. With numbers 200, 5 and 6 the length decides what quinn reads: a one-byte 5 after 200
+/// expands to 261, and a longer field holds 5 itself, which is what the packet is sealed under.
 #[test]
 fn packet_numbers_of_three_and_four_bytes_are_read_as_quinn_reads_them() {
     for number_length in [3, 4] {
@@ -680,10 +652,9 @@ fn packet_numbers_of_three_and_four_bytes_are_read_as_quinn_reads_them() {
     }
 }
 
-/// The flight after a Retry: the same ClientHello, so the same `enc`, from
-/// the same address, but addressed to the connection ID the Retry chose,
-/// carrying its token, and keyed by that connection ID (RFC 9001 §5.2), so
-/// every byte of every packet differs from the first flight's.
+/// The flight after a Retry: the same ClientHello, so the same `enc`, from the same address, but
+/// addressed to the connection ID the Retry chose, carrying its token, and keyed by that connection
+/// ID (RFC 9001 §5.2), so every byte of every packet differs from the first flight's.
 #[test]
 fn the_flight_after_a_retry_is_admitted() {
     let crypto = nameless_crypto();
@@ -704,11 +675,10 @@ fn the_flight_after_a_retry_is_admitted() {
     assert_eq!(screening.replay_entries(), 1, "one ClientHello, one entry");
 }
 
-/// The same flight from another address is a copy of somebody else's, and is
-/// dropped; the copy cannot be told from the original by anything but where
-/// it came from. A client that sends its first flight again, after a loss or
-/// because the server's answer was lost, keeps its ClientHello and so its HPKE
-/// `enc`, from the same address, and is admitted again, with one entry in the
+/// The same flight from another address is a copy of somebody else's, and is dropped; the copy
+/// cannot be told from the original by anything but where it came from. A client that sends its
+/// first flight again, after a loss or because the server's answer was lost, keeps its ClientHello
+/// and so its HPKE `enc`, from the same address, and is admitted again, with one entry in the
 /// replay record for both.
 #[test]
 fn the_same_ech_from_another_address_is_a_replay() {
@@ -745,15 +715,15 @@ fn the_same_ech_from_another_address_is_a_replay() {
 struct Row {
     what: &'static str,
     hello: Vec<u8>,
-    /// The name list, and what becomes of the flight with `require_ech` off
-    /// and on: `None` admitted, `Some` dropped for that reason.
+    /// The name list, and what becomes of the flight with `require_ech` off and on: `None`
+    /// admitted, `Some` dropped for that reason.
     names: &'static [&'static str],
     off: Option<Dropped>,
     on: Option<Dropped>,
 }
 
-/// Every row of the rule table, with `require_ech` off and on. A dropped
-/// flight releases nothing, which on the socket is a flight quinn never sees.
+/// Every row of the rule table, with `require_ech` off and on. A dropped flight releases nothing,
+/// which on the socket is a flight quinn never sees.
 #[test]
 fn every_row_of_the_rule_table_is_what_the_hold_does() {
     let crypto = nameless_crypto();
@@ -858,13 +828,12 @@ fn every_row_of_the_rule_table_is_what_the_hold_does() {
     }
 }
 
-/// The two drops of the hold that are outside the rule table, each beside the
-/// same flight without its defect, which is released.
+/// The two drops of the hold that are outside the rule table, each beside the same flight without
+/// its defect, which is released.
 ///
-/// A packet carrying a frame no Initial may carry: a STREAM frame, which
-/// RFC 9000 §12.4 Table 3 marks `__01`, 0-RTT and 1-RTT only, beside the
-/// CRYPTO frame of a whole ClientHello. And a whole ClientHello whose
-/// extension block's length runs one byte past the end of the message.
+/// A packet carrying a frame no Initial may carry: a STREAM frame, which RFC 9000 §12.4 Table 3
+/// marks `__01`, 0-RTT and 1-RTT only, beside the CRYPTO frame of a whole ClientHello. And a whole
+/// ClientHello whose extension block's length runs one byte past the end of the message.
 #[test]
 fn a_frame_no_initial_may_carry_or_an_unreadable_extension_block_drops_the_flight() {
     let crypto = nameless_crypto();
@@ -917,11 +886,10 @@ fn a_frame_no_initial_may_carry_or_an_unreadable_extension_block_drops_the_fligh
     );
 }
 
-/// A flight whose ClientHello never completes is held for its lifetime and
-/// then dropped, and nothing of it is ever released. That covers the first
-/// packet of a flight whose second is lost, and the three shapes that draw an
-/// acknowledgement from the stateless gate (an Initial with a PING alone, half
-/// a ClientHello, a CRYPTO frame past offset 0), which with a key are silent.
+/// A flight whose ClientHello never completes is held for its lifetime and then dropped, and
+/// nothing of it is ever released. That covers the first packet of a flight whose second is lost,
+/// and the three shapes that draw an acknowledgement from the stateless gate (an Initial with a
+/// PING alone, half a ClientHello, a CRYPTO frame past offset 0), which with a key are silent.
 #[test]
 fn a_flight_that_never_completes_is_dropped_when_its_time_is_up() {
     let crypto = nameless_crypto();
@@ -954,8 +922,7 @@ fn a_flight_that_never_completes_is_dropped_when_its_time_is_up() {
         assert_eq!(screened, vec![Screened::Held], "{what}");
         assert!(drops.is_empty(), "{what}");
 
-        // Just inside the lifetime, another flight's packet changes nothing
-        // for this one.
+        // Just inside the lifetime, another flight's packet changes nothing for this one.
         let inside = HOLD_LIFETIME - Duration::from_millis(1);
         let other = initial(&*crypto, &[0x99; 8], &[0x01]);
         let (_, drops) = feed(
@@ -973,8 +940,8 @@ fn a_flight_that_never_completes_is_dropped_when_its_time_is_up() {
         assert!(screening.released().is_empty(), "{what}: nothing released");
     }
 
-    // The missing second packet, arriving after its flight was dropped, starts
-    // a flight of its own that has no beginning and is never released.
+    // The missing second packet, arriving after its flight was dropped, starts a flight of its own
+    // that has no beginning and is never released.
     let mut screening = Screening::new(hold_policy(&key, &[], false));
     feed(&mut screening, Duration::ZERO, from(1), &flight[..1]);
     let (screened, _) = feed(&mut screening, HOLD_LIFETIME, from(1), &flight[1..]);
@@ -982,8 +949,8 @@ fn a_flight_that_never_completes_is_dropped_when_its_time_is_up() {
     assert!(screening.released().is_empty());
 }
 
-/// With the table full, a new flight evicts the oldest one, which is dropped,
-/// and the new flight completes as it would have.
+/// With the table full, a new flight evicts the oldest one, which is dropped, and the new flight
+/// completes as it would have.
 #[test]
 fn a_full_hold_evicts_its_oldest_flight() {
     let crypto = nameless_crypto();
@@ -1022,9 +989,9 @@ fn a_full_hold_evicts_its_oldest_flight() {
     assert!(screening.released().is_empty());
 }
 
-/// Two packets of one flight that carry different bytes at one offset drop
-/// the flight: the ClientHello judged has to be the one quinn would hand
-/// libssl, and with two versions of a byte there is no such ClientHello.
+/// Two packets of one flight that carry different bytes at one offset drop the flight: the
+/// ClientHello judged has to be the one quinn would hand libssl, and with two versions of a byte
+/// there is no such ClientHello.
 #[test]
 fn fragments_that_disagree_drop_the_flight() {
     let crypto = nameless_crypto();
@@ -1051,18 +1018,16 @@ fn fragments_that_disagree_drop_the_flight() {
     );
 }
 
-/// One packet whose own fragments cannot all join the stream drops its flight,
-/// and the hold's byte count ends where it started.
+/// One packet whose own fragments cannot all join the stream drops its flight, and the hold's byte
+/// count ends where it started.
 ///
-/// Two shapes, each sent once into an empty hold and once beside a held flight
-/// from another address. Two CRYPTO frames at offset 0 that disagree reach
-/// `Hold::write`, where the first fragment has grown the stream before the
-/// second is refused, so the count has to give that growth back. An
-/// underflow of the count in the empty hold would panic under `poll_recv`. A
-/// fragment that fits followed by an empty CRYPTO frame at an offset past
-/// `HOLD_HELLO_BYTES` is dropped before anything is written, because the
-/// limit is checked on every fragment ahead of the write; it is kept as a
-/// check that this early drop leaves the count alone too.
+/// Two shapes, each sent once into an empty hold and once beside a held flight from another
+/// address. Two CRYPTO frames at offset 0 that disagree reach `Hold::write`, where the first
+/// fragment has grown the stream before the second is refused, so the count has to give that growth
+/// back. An underflow of the count in the empty hold would panic under `poll_recv`. A fragment that
+/// fits followed by an empty CRYPTO frame at an offset past `HOLD_HELLO_BYTES` is dropped before
+/// anything is written, because the limit is checked on every fragment ahead of the write; it is
+/// kept as a check that this early drop leaves the count alone too.
 #[test]
 fn a_packet_whose_own_fragments_disagree_drops_its_flight_and_every_byte_of_it() {
     let crypto = nameless_crypto();
@@ -1124,11 +1089,10 @@ fn a_packet_whose_own_fragments_disagree_drops_its_flight_and_every_byte_of_it()
 
 /// The hold's bounds, by value.
 ///
-/// Every other hold test reads these constants from the code they bound, so
-/// they stay green whatever the values are. These are what an unauthenticated
-/// peer can make the server keep, in time, in flights and in bytes, so a change
-/// to any of them has to be a deliberate edit of this test, with its reason in
-/// the commit.
+/// Every other hold test reads these constants from the code they bound, so they stay green
+/// whatever the values are. These are what an unauthenticated peer can make the server keep, in
+/// time, in flights and in bytes, so a change to any of them has to be a deliberate edit of this
+/// test, with its reason in the commit.
 #[test]
 fn the_hold_bounds_are_the_values_they_are_documented_as() {
     assert_eq!(HOLD_LIFETIME, Duration::from_secs(8));
@@ -1139,23 +1103,21 @@ fn the_hold_bounds_are_the_values_they_are_documented_as() {
     assert_eq!(REPLAY_ENTRIES, 1 << 20);
 }
 
-/// Whatever is sent, the hold stays inside its bounds: no more flights than
-/// the table holds, a flight that grows past its own budget dropped, and a
-/// ClientHello longer than libssl reads dropped as soon as its length says
-/// so.
+/// Whatever is sent, the hold stays inside its bounds: no more flights than the table holds, a
+/// flight that grows past its own budget dropped, and a ClientHello longer than libssl reads
+/// dropped as soon as its length says so.
 ///
-/// Nothing here completes, so no released datagram waits, and the held flights
-/// alone cannot pass `HOLD_TOTAL_BYTES`, which is `HOLD_FLIGHTS` flights of
-/// `HOLD_FLIGHT_BYTES`. The byte bound is reached in
-/// `released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights`.
+/// Nothing here completes, so no released datagram waits, and the held flights alone cannot pass
+/// `HOLD_TOTAL_BYTES`, which is `HOLD_FLIGHTS` flights of `HOLD_FLIGHT_BYTES`. The byte bound is
+/// reached in `released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights`.
 #[test]
 fn the_hold_stays_inside_its_bounds_under_a_flood() {
     let crypto = nameless_crypto();
     let key = ech_key(7);
     let mut screening = Screening::new(hold_policy(&key, &[], false));
 
-    // A ClientHello header claiming just under 16 KiB, so the flight waits
-    // for the rest of it, and then runs of its body.
+    // A ClientHello header claiming just under 16 KiB, so the flight waits for the rest of it, and
+    // then runs of its body.
     let mut header = vec![CLIENT_HELLO, 0x00, 0x3f, 0xf0];
     header.extend_from_slice(&[0x03, 0x03]);
     let body = vec![0x5a; 1400];
@@ -1178,8 +1140,8 @@ fn the_hold_stays_inside_its_bounds_under_a_flood() {
         );
     };
 
-    // One flight sent its header and then the same run again and again:
-    // nothing new for the stream, 1500 more bytes of datagram each time.
+    // One flight sent its header and then the same run again and again: nothing new for the stream,
+    // 1500 more bytes of datagram each time.
     let opening = packet(&[0x21; 8], 0, &crypto_frame_at(0, &header));
     let again = packet(&[0x21; 8], 1, &crypto_frame_at(header.len(), &body));
     feed(&mut screening, Duration::ZERO, from(1), &[opening]);
@@ -1192,10 +1154,9 @@ fn the_hold_stays_inside_its_bounds_under_a_flood() {
             break;
         }
     }
-    // Round `r` would make the flight count its opening datagram, `r + 1`
-    // runs and the stream up to the end of the run, which counts its length
-    // and a bitmap of one bit per byte in 64-bit words. The drop comes at the
-    // first round past the budget.
+    // Round `r` would make the flight count its opening datagram, `r + 1` runs and the stream up to
+    // the end of the run, which counts its length and a bitmap of one bit per byte in 64-bit words.
+    // The drop comes at the first round past the budget.
     let end = header.len() + body.len();
     let stream = end + end.div_ceil(64) * 8;
     let expected = (HOLD_FLIGHT_BYTES - stream) / again.len() - 1;
@@ -1229,8 +1190,8 @@ fn the_hold_stays_inside_its_bounds_under_a_flood() {
         "nothing in it was a ClientHello"
     );
 
-    // A ClientHello whose length is past what libssl reads is dropped at once,
-    // and so is a CRYPTO frame that reaches past it.
+    // A ClientHello whose length is past what libssl reads is dropped at once, and so is a CRYPTO
+    // frame that reaches past it.
     let mut screening = Screening::new(hold_policy(&key, &[], false));
     let long = [CLIENT_HELLO, 0x00, 0x40, 0x00];
     const { assert!(HOLD_HELLO_BYTES < 0x4000 + 4) };
@@ -1256,22 +1217,19 @@ fn the_hold_stays_inside_its_bounds_under_a_flood() {
     );
 }
 
-/// Released datagrams count against `HOLD_TOTAL_BYTES` until the next receive
-/// call hands them to quinn. With the bound nearly spent by them, a flight that
-/// grows evicts the oldest flights ahead of it, one at a time, until it fits,
-/// and a flight with none ahead of it left to evict is dropped itself. The
-/// released datagrams are never evicted, and the count never passes the
-/// bound.
+/// Released datagrams count against `HOLD_TOTAL_BYTES` until the next receive call hands them to
+/// quinn. With the bound nearly spent by them, a flight that grows evicts the oldest flights ahead
+/// of it, one at a time, until it fits, and a flight with none ahead of it left to evict is dropped
+/// itself. The released datagrams are never evicted, and the count never passes the bound.
 ///
-/// On the socket the released queue fills within one receive batch, since
-/// `screen_one` runs for every datagram of the batch before `deliver` takes
-/// the queue.
+/// On the socket the released queue fills within one receive batch, since `screen_one` runs for
+/// every datagram of the batch before `deliver` takes the queue.
 #[test]
 fn released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights() {
     let crypto = nameless_crypto();
     let key = ech_key(7);
-    // No list and no `require_ech`, so a whole ClientHello without ECH is
-    // admitted and released at once.
+    // No list and no `require_ech`, so a whole ClientHello without ECH is admitted and released at
+    // once.
     let mut screening = Screening::new(hold_policy(&key, &[], false));
     let admitted = initial(
         &*crypto,
@@ -1292,8 +1250,7 @@ fn released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights() {
         outcome
     };
 
-    // Admitted flights nobody takes, until less than three datagrams of room
-    // is left.
+    // Admitted flights nobody takes, until less than three datagrams of room is left.
     let mut waiting = 0;
     while screening.held_bytes() + 3 * step <= HOLD_TOTAL_BYTES {
         assert_eq!(
@@ -1313,8 +1270,8 @@ fn released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights() {
             (Screened::Held, Vec::new())
         );
     }
-    // A third flight has no room, and the oldest makes way for it, though the
-    // table has room for sixty-one more.
+    // A third flight has no room, and the oldest makes way for it, though the table has room for
+    // sixty-one more.
     assert_eq!(
         receive(&mut screening, from(4), &ping(0x63)),
         (Screened::Held, vec![(from(2), Dropped::Evicted)])
@@ -1333,8 +1290,7 @@ fn released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights() {
     );
     assert_eq!(screening.flights(), 0);
 
-    // Every released datagram is still there, in order, and taking them
-    // empties the hold.
+    // Every released datagram is still there, in order, and taking them empties the hold.
     let released = screening.released();
     assert_eq!(released.len(), waiting);
     assert!(
@@ -1345,11 +1301,10 @@ fn released_datagrams_that_wait_make_the_hold_evict_its_oldest_flights() {
     assert_eq!(screening.held_bytes(), 0);
 }
 
-/// No reload empties the replay record: not one that keeps the key, not one
-/// to a key that was not accepted before, and not one that brings a removed
-/// key back, after which a flight recorded under it is still a replay. A
-/// policy without a key empties the hold. `a_rotation_keeps_the_replay_record`
-/// covers a reload that keeps the old key as the previous one.
+/// No reload empties the replay record: not one that keeps the key, not one to a key that was not
+/// accepted before, and not one that brings a removed key back, after which a flight recorded under
+/// it is still a replay. A policy without a key empties the hold.
+/// `a_rotation_keeps_the_replay_record` covers a reload that keeps the old key as the previous one.
 #[test]
 fn no_reload_empties_the_replay_record_and_no_key_empties_the_hold() {
     let crypto = nameless_crypto();
@@ -1407,11 +1362,10 @@ fn no_reload_empties_the_replay_record_and_no_key_empties_the_hold() {
     assert_eq!(screening.held_bytes(), 0);
 }
 
-/// During a rotation the gate opens an ECH extension with the key whose
-/// config_id it names. A flight under the previous key is admitted, as is one
-/// under the current key. A flight that names the previous key's config_id and
-/// was sealed to another key is dropped, and so is one that names neither
-/// config_id. With `require_ech` off and on.
+/// During a rotation the gate opens an ECH extension with the key whose config_id it names. A
+/// flight under the previous key is admitted, as is one under the current key. A flight that names
+/// the previous key's config_id and was sealed to another key is dropped, and so is one that names
+/// neither config_id. With `require_ech` off and on.
 #[test]
 fn during_a_rotation_ech_is_opened_with_the_key_its_config_id_names() {
     let crypto = nameless_crypto();
@@ -1468,9 +1422,8 @@ fn during_a_rotation_ech_is_opened_with_the_key_its_config_id_names() {
     }
 }
 
-/// A flight under the previous key, sent again from another address, is a
-/// replay and is dropped, as it is under the current key; from its own
-/// address it is admitted again.
+/// A flight under the previous key, sent again from another address, is a replay and is dropped, as
+/// it is under the current key; from its own address it is admitted again.
 #[test]
 fn the_same_ech_under_the_previous_key_from_another_address_is_a_replay() {
     let crypto = nameless_crypto();
@@ -1504,12 +1457,10 @@ fn the_same_ech_under_the_previous_key_from_another_address_is_a_replay() {
     assert_eq!(screening.replay_entries(), 1, "one ClientHello, one entry");
 }
 
-/// The usual rotation, where the old current key becomes the previous key,
-/// keeps the replay record: an `enc` recorded under the old key before the
-/// reload is still a replay from another address after it, and its own
-/// address is still admitted. The reload reads the old key from its file
-/// again, as a real reload does. A reload that then removes the previous key
-/// keeps the record too.
+/// The usual rotation, where the old current key becomes the previous key, keeps the replay record:
+/// an `enc` recorded under the old key before the reload is still a replay from another address
+/// after it, and its own address is still admitted. The reload reads the old key from its file
+/// again, as a real reload does. A reload that then removes the previous key keeps the record too.
 #[test]
 fn a_rotation_keeps_the_replay_record() {
     let crypto = nameless_crypto();
@@ -1573,10 +1524,9 @@ fn a_rotation_keeps_the_replay_record() {
     );
 }
 
-/// After a reload that removes the previous key, its list gets silence: a
-/// flight under it is dropped, including one whose first packet was held
-/// before the reload and whose second arrived after it, because the hold
-/// judges a flight under the policy in force when it completes.
+/// After a reload that removes the previous key, its list gets silence: a flight under it is
+/// dropped, including one whose first packet was held before the reload and whose second arrived
+/// after it, because the hold judges a flight under the policy in force when it completes.
 #[test]
 fn after_a_reload_that_removes_the_previous_key_its_list_gets_silence() {
     let crypto = nameless_crypto();
@@ -1612,8 +1562,8 @@ fn after_a_reload_that_removes_the_previous_key_its_list_gets_silence() {
     );
 }
 
-/// Without an ECH key the gate keeps no state: a first packet is judged on its
-/// own and passed or refused, exactly as `judgement` judges it.
+/// Without an ECH key the gate keeps no state: a first packet is judged on its own and passed or
+/// refused, exactly as `judgement` judges it.
 #[test]
 fn without_an_ech_key_the_gate_holds_nothing() {
     let crypto = nameless_crypto();

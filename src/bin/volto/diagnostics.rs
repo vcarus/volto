@@ -1,5 +1,4 @@
-//! What `--check-config` and `--diagnostics` print, before any runtime or
-//! subscriber exists.
+//! What `--check-config` and `--diagnostics` print, before any runtime or subscriber exists.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -8,12 +7,11 @@ use volto::config::Config;
 
 /// Runs `write` on a locked stdout and drops the error it returns.
 ///
-/// A report's reader can go before the report is written, as
-/// `volto --diagnostics | head -n 3` does. A Rust binary ignores `SIGPIPE`, so
-/// the next write fails with a broken pipe, and `println!` panics on that:
-/// status 101 and a panic message where the command promises its own status.
-/// Here the first failed write ends the report, and the command keeps the
-/// status it has without the output, since nobody reads the rest.
+/// A report's reader can go before the report is written, as `volto --diagnostics | head -n 3`
+/// does. A Rust binary ignores `SIGPIPE`, so the next write fails with a broken pipe, and
+/// `println!` panics on that: status 101 and a panic message where the command promises its own
+/// status. Here the first failed write ends the report, and the command keeps the status it has
+/// without the output, since nobody reads the rest.
 pub(super) fn to_stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
     let _ = write(&mut io::stdout().lock());
 }
@@ -25,31 +23,27 @@ pub(super) fn to_stderr(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) {
 
 /// Says that the file loaded, and repeats what starting on it would warn about.
 ///
-/// Reached only when [`Config::load`] has already succeeded. The failure is
-/// the `?` in `start`, which prints the error the service would print at
-/// startup on the same file, the answer `script/deploy.sh` relies on (D93, D94).
+/// Reached only when [`Config::load`] has already succeeded. The failure is the `?` in `start`,
+/// which prints the error the service would print at startup on the same file, the answer
+/// `script/deploy.sh` relies on (D93, D94).
 ///
-/// What it therefore covers is exactly what `Config::load` covers: the TOML
-/// itself, every table's refusal of a key it does not know, and every range and
-/// cross-field rule in `Config::validate`, the certificate and key existing as
-/// files and the leaf certificate, when the file reads as PEM, being one the
-/// server's TLS takes included. What it does not cover is left to startup:
-/// whether the port is free, a certificate file that does not read as PEM,
-/// whether the private key parses and matches the certificate, and whether
-/// `RLIMIT_NOFILE` (a property of the unit, not of the file) leaves room for the
-/// configured quotas. `docs/configuration.md` says so to the operator.
+/// What it therefore covers is exactly what `Config::load` covers: the TOML itself, every table's
+/// refusal of a key it does not know, and every range and cross-field rule in `Config::validate`,
+/// the certificate and key existing as files and the leaf certificate, when the file reads as PEM,
+/// being one the server's TLS takes included. What it does not cover is left to startup: whether
+/// the port is free, a certificate file that does not read as PEM, whether the private key parses
+/// and matches the certificate, and whether `RLIMIT_NOFILE` (a property of the unit, not of the
+/// file) leaves room for the configured quotas. `docs/configuration.md` says so to the operator.
 ///
-/// One thing outside the file is judged: `RUST_LOG`, when it is set in this
-/// process's environment, by the rule startup holds it to. A value that would
-/// stop the start fails the check with startup's message (the `?` in
-/// `start`); one that startup would ignore in favour of `log.level` is
-/// `rust_log_ignored`, reported here as a warning. `script/deploy.sh` runs the
-/// check with the service unit's own `RUST_LOG` for that reason.
+/// One thing outside the file is judged: `RUST_LOG`, when it is set in this process's environment,
+/// by the rule startup holds it to. A value that would stop the start fails the check with
+/// startup's message (the `?` in `start`); one that startup would ignore in favour of `log.level`
+/// is `rust_log_ignored`, reported here as a warning. `script/deploy.sh` runs the check with the
+/// service unit's own `RUST_LOG` for that reason.
 ///
-/// The warnings go to stderr and leave the status alone. They are the ones the
-/// service logs at startup on the same file, and none of them describes a
-/// configuration that fails to start, so making them fatal here would refuse to
-/// deploy a host that runs perfectly well.
+/// The warnings go to stderr and leave the status alone. They are the ones the service logs at
+/// startup on the same file, and none of them describes a configuration that fails to start, so
+/// making them fatal here would refuse to deploy a host that runs perfectly well.
 pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored: Option<&str>) {
     to_stderr(|err| {
         for warning in config.warnings() {
@@ -76,8 +70,8 @@ pub(super) fn report_config_check(path: &Path, config: &Config, rust_log_ignored
 
 /// Prints the support bundle `--diagnostics` promises.
 ///
-/// The version, the file as this binary parsed it, the descriptor limits, the
-/// UDP buffer sysctls and the kernel, in one paste.
+/// The version, the file as this binary parsed it, the descriptor limits, the UDP buffer sysctls
+/// and the kernel, in one paste.
 ///
 /// What it deliberately does not do bounds the trust it needs. Nothing is bound,
 /// connected or resolved, no journal is read, and nothing goes through
@@ -106,8 +100,8 @@ fn write_diagnostics(out: &mut dyn Write, path: &Path, config: &Config) -> io::R
     writeln!(out)?;
     writeln!(out, "[auth]\n{:#?}", config.auth)?;
     writeln!(out)?;
-    // After serde's defaults, so these are the values the server would run on
-    // and not the subset the file happens to name.
+    // After serde's defaults, so these are the values the server would run on and not the subset
+    // the file happens to name.
     writeln!(out, "[limits]\n{:#?}", config.limits)?;
     writeln!(out)?;
     writeln!(out, "[security]\n{:#?}", config.security)?;
@@ -152,11 +146,10 @@ fn or_unlimited(limit: Option<u64>) -> String {
 
 /// The four `net.core` values `docs/deployment.md` tells an operator to look at.
 ///
-/// Read as files rather than by shelling out to `sysctl`, so the bundle does not
-/// depend on a binary being installed, and only on Linux: these keys do not
-/// exist on the macOS development host, where the equivalent ceiling is
-/// `kern.ipc.maxsockbuf` and the two are not comparable enough to print side by
-/// side.
+/// Read as files rather than by shelling out to `sysctl`, so the bundle does not depend on a binary
+/// being installed, and only on Linux: these keys do not exist on the macOS development host, where
+/// the equivalent ceiling is `kern.ipc.maxsockbuf` and the two are not comparable enough to print
+/// side by side.
 #[cfg(target_os = "linux")]
 fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
     for key in ["rmem_default", "rmem_max", "wmem_default", "wmem_max"] {
@@ -180,20 +173,18 @@ fn write_udp_buffer_sysctls(out: &mut dyn Write) -> io::Result<()> {
 
 /// The descriptor limits of the running volto service, if one is running.
 ///
-/// The two `getrlimit` lines above are this process's own, usually an SSH
-/// shell's, which can differ from the unit's `LimitNOFILE`. The service's
-/// figure is in `/proc/<pid>/limits`, so it is read here.
+/// The two `getrlimit` lines above are this process's own, usually an SSH shell's, which can differ
+/// from the unit's `LimitNOFILE`. The service's figure is in `/proc/<pid>/limits`, so it is read
+/// here.
 ///
-/// The pid is found by walking `/proc`, with no process run and no assumption
-/// about the unit's name. A process counts as this service when its `comm` is
-/// `volto`, or when its `exe` link resolves to this binary. Both tests are
-/// needed: `comm` is only a name, and the `exe` link is unreadable without
-/// ptrace rights over the target and reads `(deleted)` once the deploy script
-/// has replaced the file. Neither is proof, so every match is printed with its
-/// pid.
+/// The pid is found by walking `/proc`, with no process run and no assumption about the unit's
+/// name. A process counts as this service when its `comm` is `volto`, or when its `exe` link
+/// resolves to this binary. Both tests are needed: `comm` is only a name, and the `exe` link is
+/// unreadable without ptrace rights over the target and reads `(deleted)` once the deploy script
+/// has replaced the file. Neither is proof, so every match is printed with its pid.
 ///
-/// Nothing here can fail the run: every read that fails is reported as a line
-/// of its own. The error returned is a failed write to `out`.
+/// Nothing here can fail the run: every read that fails is reported as a line of its own. The error
+/// returned is a failed write to `out`.
 #[cfg(target_os = "linux")]
 fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
     let entries = match std::fs::read_dir("/proc") {
@@ -207,10 +198,9 @@ fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
     };
 
     let own_pid = std::process::id();
-    // `None` when this binary's own path cannot be read, which leaves `comm` as
-    // the only test rather than matching every process against nothing.
-    // `/proc/self/exe` is what `current_exe` reads on Linux, so the comparison
-    // is link target against link target.
+    // `None` when this binary's own path cannot be read, which leaves `comm` as the only test
+    // rather than matching every process against nothing. `/proc/self/exe` is what `current_exe`
+    // reads on Linux, so the comparison is link target against link target.
     let own_exe = std::env::current_exe().ok();
 
     let mut pids: Vec<u32> = Vec::new();
@@ -280,8 +270,8 @@ fn write_service_fd_limits(out: &mut dyn Write) -> io::Result<()> {
     )
 }
 
-/// The kernel's name, release and machine, the three words `uname -srm`
-/// prints, read with the system call so that no `uname` program is needed.
+/// The kernel's name, release and machine, the three words `uname -srm` prints, read with the
+/// system call so that no `uname` program is needed.
 fn uname() -> String {
     let uts = rustix::system::uname();
     format!(

@@ -1,29 +1,27 @@
 //! Reading a traffic shape profile, and turning it into a plan.
 //!
-//! The profile is what `tests/replay/shape_extract.py` distils out of a
-//! production log: distributions, not events. This module reads one, samples
-//! from it with a seeded generator, and produces the schedule `it_replay` then
-//! drives -- when each connection starts, how long it works, how it ends, and
-//! what its tunnels look like.
+//! The profile is what `tests/replay/shape_extract.py` distils out of a production log:
+//! distributions, not events. This module reads one, samples from it with a seeded generator, and
+//! produces the schedule `it_replay` then drives -- when each connection starts, how long it works,
+//! how it ends, and what its tunnels look like.
 //!
 //! # Why the JSON reader is here
 //!
-//! `volto` has no JSON dependency and this harness does not justify adding one:
-//! it reads one file, written by a script in this same directory, whose shape it
-//! knows. The reader below is the subset that file uses. The same argument the
-//! tree already makes for its hand-rolled varints and its hand-rolled Base64.
+//! `volto` has no JSON dependency and this harness does not justify adding one: it reads one file,
+//! written by a script in this same directory, whose shape it knows. The reader below is the subset
+//! that file uses. The same argument the tree already makes for its hand-rolled varints and its
+//! hand-rolled Base64.
 //!
 //! # What the sampler is
 //!
-//! A histogram in the profile is a list of `[lower bound, count]` pairs. A
-//! sample picks a bucket in proportion to its count, then a value uniformly
-//! inside it. That reproduces the shape of a distribution -- including its tail,
-//! which is where every interesting connection in this data lives -- without
-//! storing the values themselves, and it is stable under a seed, so a run that
+//! A histogram in the profile is a list of `[lower bound, count]` pairs. A sample picks a bucket in
+//! proportion to its count, then a value uniformly inside it. That reproduces the shape of a
+//! distribution -- including its tail, which is where every interesting connection in this data
+//! lives -- without storing the values themselves, and it is stable under a seed, so a run that
 //! finds something can be run again.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the capture arithmetic is over numbers this module counted itself.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the capture
+// arithmetic is over numbers this module counted itself.
 #![allow(clippy::as_conversions)]
 
 use std::collections::BTreeMap;
@@ -66,9 +64,8 @@ impl Json {
 
     /// The value at a slash-separated path, panicking with the path if absent.
     ///
-    /// Panicking rather than returning an error on purpose: a profile missing a
-    /// field the planner needs is a broken input, and the useful report is
-    /// which field, not a chain of `?`.
+    /// Panicking rather than returning an error on purpose: a profile missing a field the planner
+    /// needs is a broken input, and the useful report is which field, not a chain of `?`.
     #[track_caller]
     pub fn at(&self, path: &str) -> &Json {
         self.maybe(path)
@@ -77,9 +74,9 @@ impl Json {
 
     /// [`Self::at`] for a path a profile is allowed not to have.
     ///
-    /// The extractor leaves out what it could not measure -- a capture with no
-    /// restart bursts has no burst-size histogram -- rather than writing an
-    /// empty one, so a reader has to be able to ask.
+    /// The extractor leaves out what it could not measure -- a capture with no restart bursts has
+    /// no burst-size histogram -- rather than writing an empty one, so a reader has to be able to
+    /// ask.
     pub fn maybe(&self, path: &str) -> Option<&Json> {
         let mut here = self;
         for step in path.split('/') {
@@ -265,9 +262,8 @@ impl Parser<'_> {
                                 .map_err(|_| "a \\u escape that is not hex".to_owned())?;
                             let point = u32::from_str_radix(text, 16)
                                 .map_err(|_| "a \\u escape that is not hex".to_owned())?;
-                            // Only the basic plane: a profile carries ASCII, and
-                            // a surrogate pair here would be a sign the file is
-                            // not one.
+                            // Only the basic plane: a profile carries ASCII, and a surrogate pair
+                            // here would be a sign the file is not one.
                             out.push(
                                 char::from_u32(point)
                                     .ok_or_else(|| "a \\u escape outside the BMP".to_owned())?,
@@ -278,8 +274,8 @@ impl Parser<'_> {
                     }
                 }
                 other => {
-                    // The input is already `&str`, so a multi-byte sequence is
-                    // valid UTF-8 by construction; copy it through unchanged.
+                    // The input is already `&str`, so a multi-byte sequence is valid UTF-8 by
+                    // construction; copy it through unchanged.
                     let start = self.at - 1;
                     let mut end = self.at;
                     if other >= 0x80 {
@@ -320,16 +316,15 @@ impl Parser<'_> {
 
 /// SplitMix64: a seeded generator with no dependency and no surprises.
 ///
-/// Every number this harness needs comes from here, so a run is completely
-/// determined by its seed: the same seed replays the same connections in the
-/// same order with the same targets. That is the difference between a load test
-/// and a reproducible experiment.
+/// Every number this harness needs comes from here, so a run is completely determined by its seed:
+/// the same seed replays the same connections in the same order with the same targets. That is the
+/// difference between a load test and a reproducible experiment.
 pub struct Rng(u64);
 
 impl Rng {
     pub fn new(seed: u64) -> Self {
-        // Any seed works, including zero: the constant below is added before
-        // the first mix, so the sequence never starts from a fixed point.
+        // Any seed works, including zero: the constant below is added before the first mix, so the
+        // sequence never starts from a fixed point.
         Self(seed)
     }
 
@@ -343,8 +338,8 @@ impl Rng {
 
     /// A value in `[0, 1)`.
     pub fn unit(&mut self) -> f64 {
-        // 53 bits: the mantissa of an f64, so every value is representable and
-        // the spacing is uniform.
+        // 53 bits: the mantissa of an f64, so every value is representable and the spacing is
+        // uniform.
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
     }
 
@@ -392,9 +387,9 @@ impl Histogram {
 
     /// Reads the `buckets` list of a summary, or an empty distribution.
     ///
-    /// `empty_value` is what an empty distribution samples: a quantity the
-    /// capture never recorded (a release too old to log it) should not stop a
-    /// replay, it should fall back to something stated.
+    /// `empty_value` is what an empty distribution samples: a quantity the capture never recorded
+    /// (a release too old to log it) should not stop a replay, it should fall back to something
+    /// stated.
     pub fn read(summary: &Json, empty_value: f64) -> Self {
         let max = summary.get("max").and_then(Json::as_f64).unwrap_or(0.0);
         let mut cumulative = Vec::new();
@@ -483,17 +478,16 @@ impl Choice {
 
 /// How a connection's tunnels spread over distinct targets.
 ///
-/// Built from the profile's rarefaction curve -- "after n tunnels, a connection
-/// had touched this many distinct targets on average". The curve is turned into
-/// a probability that the *next* tunnel goes somewhere new, which is all a
-/// generator needs: `p_new(n) = distinct(n + 1) - distinct(n)`, interpolated
-/// between the measured points and extrapolated past the last one by holding
-/// the final slope.
+/// Built from the profile's rarefaction curve -- "after n tunnels, a connection had touched this
+/// many distinct targets on average". The curve is turned into a probability that the *next* tunnel
+/// goes somewhere new, which is all a generator needs: `p_new(n) = distinct(n + 1) - distinct(n)`,
+/// interpolated between the measured points and extrapolated past the last one by holding the final
+/// slope.
 pub struct FanOut {
     /// `(n, mean distinct)`, ascending in n.
     curve: Vec<(f64, f64)>,
-    /// Share of tunnels the single most popular target takes, used to bias
-    /// reuse towards a few targets rather than spreading it evenly.
+    /// Share of tunnels the single most popular target takes, used to bias reuse towards a few
+    /// targets rather than spreading it evenly.
     top_share: f64,
 }
 
@@ -537,9 +531,9 @@ impl FanOut {
                 return y0 + (y1 - y0) * (n - x0) / (x1 - x0);
             }
         }
-        // Past the measured range, hold the last slope rather than flatten: a
-        // connection that keeps going keeps finding new targets, just slowly.
-        // A curve of one point has only the slope from the origin to it.
+        // Past the measured range, hold the last slope rather than flatten: a connection that keeps
+        // going keeps finding new targets, just slowly. A curve of one point has only the slope
+        // from the origin to it.
         let (x1, y1) = self.curve[self.curve.len() - 1];
         let (x0, y0) = self
             .curve
@@ -559,11 +553,10 @@ impl FanOut {
 
     /// Which already-used target to go back to.
     ///
-    /// Weighted towards the first few a connection touched, because that is what
-    /// the popularity table says production looks like: one target takes about a
-    /// seventh of all tunnels and ten take two thirds. A uniform pick would give
-    /// every target the same rate and make the replay's target set look like a
-    /// scan rather than like someone browsing.
+    /// Weighted towards the first few a connection touched, because that is what the popularity
+    /// table says production looks like: one target takes about a seventh of all tunnels and ten
+    /// take two thirds. A uniform pick would give every target the same rate and make the replay's
+    /// target set look like a scan rather than like someone browsing.
     pub fn revisit(&self, used: usize, rng: &mut Rng) -> usize {
         if used <= 1 {
             return 0;
@@ -571,8 +564,8 @@ impl FanOut {
         if rng.chance(self.top_share.clamp(0.0, 0.9)) {
             return 0;
         }
-        // Otherwise a square-biased pick: still tilted towards the earlier
-        // entries, without collapsing onto them.
+        // Otherwise a square-biased pick: still tilted towards the earlier entries, without
+        // collapsing onto them.
         let draw = rng.unit() * rng.unit();
         ((draw * used as f64) as usize).min(used - 1)
     }
@@ -585,18 +578,17 @@ impl FanOut {
 /// How a replayed connection is meant to end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
-    /// The client stops using the connection and says nothing: the server's
-    /// idle timer reclaims it. What Surge does on a network switch or app exit.
+    /// The client stops using the connection and says nothing: the server's idle timer reclaims it.
+    /// What Surge does on a network switch or app exit.
     Idle,
-    /// A clean application close with code 0, which is what Surge sends when it
-    /// closes a connection on purpose.
+    /// A clean application close with code 0, which is what Surge sends when it closes a connection
+    /// on purpose.
     PeerClose,
-    /// An application close with H3_GENERAL_PROTOCOL_ERROR: the peer reporting
-    /// that this server broke the protocol.
+    /// An application close with H3_GENERAL_PROTOCOL_ERROR: the peer reporting that this server
+    /// broke the protocol.
     ProtocolViolation,
-    /// Left open to be ended by the server's shutdown at the end of the run. Its
-    /// client sends a keep-alive under the lab idle timeout, so the server's
-    /// idle timer does not end it first.
+    /// Left open to be ended by the server's shutdown at the end of the run. Its client sends a
+    /// keep-alive under the lab idle timeout, so the server's idle timer does not end it first.
     Outlive,
 }
 
@@ -609,8 +601,8 @@ pub enum TunnelKind {
     TcpLiteral,
     /// CONNECT-UDP, then datagram round trips.
     Udp,
-    /// A target every address of which is the unspecified one: accepted and
-    /// closed on the spot (D49).
+    /// A target every address of which is the unspecified one: accepted and closed on the spot
+    /// (D49).
     Blackhole,
 }
 
@@ -619,11 +611,10 @@ pub enum TunnelKind {
 pub struct TunnelPlan {
     /// Milliseconds after this connection opened.
     ///
-    /// An offset rather than a gap, so that a compressed gap shorter than the
-    /// runtime's timer resolution costs nothing: two tunnels whose production
-    /// spacing compresses below a millisecond land on the same offset and go
-    /// out back to back, instead of each being rounded up to a millisecond and
-    /// stretching the connection to several times its length.
+    /// An offset rather than a gap, so that a compressed gap shorter than the runtime's timer
+    /// resolution costs nothing: two tunnels whose production spacing compresses below a
+    /// millisecond land on the same offset and go out back to back, instead of each being rounded
+    /// up to a millisecond and stretching the connection to several times its length.
     pub at_ms: u64,
     pub kind: TunnelKind,
     /// Index into the connection's own target list, so repeats are repeats.
@@ -641,8 +632,8 @@ pub struct ConnectionPlan {
     pub active_ms: u64,
     pub ending: Ending,
     pub tunnels: Vec<TunnelPlan>,
-    /// Whether this connection is one of a restart burst, and so aborts a
-    /// predecessor mid-transfer when it starts.
+    /// Whether this connection is one of a restart burst, and so aborts a predecessor mid-transfer
+    /// when it starts.
     pub in_burst: bool,
 }
 
@@ -653,23 +644,22 @@ pub struct Scaling {
     pub wall_seconds: u64,
     /// How much production time one second of the run stands for.
     pub compression: f64,
-    /// The idle timeout in force when the capture was taken, in seconds.
-    /// Subtracted from an idle-ended connection's lifetime, because that
-    /// lifetime includes the whole wait for the timer that ended it.
+    /// The idle timeout in force when the capture was taken, in seconds. Subtracted from an
+    /// idle-ended connection's lifetime, because that lifetime includes the whole wait for the
+    /// timer that ended it.
     ///
-    /// The *effective* one, not the configured one: RFC 9000 §10.1 makes it the
-    /// minimum of what the two endpoints advertise, and the client advertises
-    /// less than this server does (see `DEFAULT_MAX_IDLE_TIMEOUT`).
+    /// The *effective* one, not the configured one: RFC 9000 §10.1 makes it the minimum of what the
+    /// two endpoints advertise, and the client advertises less than this server does (see
+    /// `DEFAULT_MAX_IDLE_TIMEOUT`).
     pub production_idle_seconds: u64,
     /// Largest transfer a single tunnel is asked for.
     pub max_transfer: u32,
     /// Most tunnels one connection is asked for.
     pub max_tunnels: u64,
-    /// Longest silence a replayed connection may be planned to have, in wall
-    /// milliseconds.
+    /// Longest silence a replayed connection may be planned to have, in wall milliseconds.
     ///
-    /// The gap is shortened instead of the connection being allowed to die in
-    /// a way production's would not. Below the idle timeout, and counted.
+    /// The gap is shortened instead of the connection being allowed to die in a way production's
+    /// would not. Below the idle timeout, and counted.
     pub max_gap_ms: u64,
 }
 
@@ -680,8 +670,8 @@ pub struct Compromises {
     pub tunnel_counts_capped: u64,
     /// Tunnels whose sampled byte count was above `max_transfer`.
     pub transfers_capped: u64,
-    /// Tunnels whose compressed spacing rounded down to nothing, so they go out
-    /// together instead of at their own moment.
+    /// Tunnels whose compressed spacing rounded down to nothing, so they go out together instead of
+    /// at their own moment.
     pub spacings_collapsed: u64,
     /// Gaps shortened to keep the connection under the lab's idle timeout.
     pub gaps_shortened: u64,
@@ -700,11 +690,10 @@ pub struct Plan {
 
 /// One row of the profile's `(outcome, lifetime, tunnels)` contingency table.
 ///
-/// Drawing a connection's ending, lifetime and tunnel count from one row rather
-/// than from three separate distributions is what keeps the plan inside the
-/// space production actually occupies: an idle close never lands on a
-/// forty-millisecond connection, and ten thousand tunnels never land inside a
-/// one-second window, because no production connection did either.
+/// Drawing a connection's ending, lifetime and tunnel count from one row rather than from three
+/// separate distributions is what keeps the plan inside the space production actually occupies: an
+/// idle close never lands on a forty-millisecond connection, and ten thousand tunnels never land
+/// inside a one-second window, because no production connection did either.
 struct JointRow {
     outcome: String,
     lifetime_low: f64,
@@ -768,20 +757,19 @@ impl JointTable {
 
 /// The ending a replayed connection is given for an outcome in the profile.
 ///
-/// One arm per name `shape_extract.py` can write (its `OUTCOMES`), and no
-/// default: a name with no arm stops the plan, because a default would replay
-/// an event it does not know as some other event. `shape_extract_test.py`
-/// checks that the arms cover `OUTCOMES`.
+/// One arm per name `shape_extract.py` can write (its `OUTCOMES`), and no default: a name with no
+/// arm stops the plan, because a default would replay an event it does not know as some other
+/// event. `shape_extract_test.py` checks that the arms cover `OUTCOMES`.
 ///
-/// * `server_shutdown` and `drained` are both a connection open when the
-///   server went down, so both are left open for the run's own shutdown.
-/// * `peer_error` is the peer closing with a code the plan does not send; a
-///   clean close is the nearest the replay may send.
-/// * `server_violation` and `other_error` are endings the replay cannot make
-///   the server produce; the client closes cleanly instead.
-/// * `evicted` and `unrecorded` are a client that went quiet as far as the
-///   replay can tell: an evicted connection never authenticated, which the
-///   replay's client always does, and an unrecorded one has no reason at all.
+/// * `server_shutdown` and `drained` are both a connection open when the server went down, so both
+///   are left open for the run's own shutdown.
+/// * `peer_error` is the peer closing with a code the plan does not send; a clean close is the
+///   nearest the replay may send.
+/// * `server_violation` and `other_error` are endings the replay cannot make the server produce;
+///   the client closes cleanly instead.
+/// * `evicted` and `unrecorded` are a client that went quiet as far as the replay can tell: an
+///   evicted connection never authenticated, which the replay's client always does, and an
+///   unrecorded one has no reason at all.
 fn ending_of(outcome: &str) -> Ending {
     match outcome {
         "protocol_violation" => Ending::ProtocolViolation,
@@ -805,27 +793,24 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
     let spacing = Histogram::read(profile.at("tunnels/spacing_within_connection/gap"), 1_000.0);
     let transfer = Histogram::read(profile.at("tunnels/transport_bytes_per_tunnel"), 4_096.0);
 
-    // The spacing distribution is pooled over every connection in the capture,
-    // so its mean is the mean over all of them and not the rate of any one. A
-    // connection carrying a thousand tunnels in two hundred seconds is spacing
-    // them a fifth of a second apart, and drawing its gaps from a pool whose
-    // mean is five seconds would need it to run for fifteen hours: the tunnels
-    // fall off the end of its window and the replay ends up with a fraction of
-    // the volume it planned.
+    // The spacing distribution is pooled over every connection in the capture, so its mean is the
+    // mean over all of them and not the rate of any one. A connection carrying a thousand tunnels
+    // in two hundred seconds is spacing them a fifth of a second apart, and drawing its gaps from a
+    // pool whose mean is five seconds would need it to run for fifteen hours: the tunnels fall off
+    // the end of its window and the replay ends up with a fraction of the volume it planned.
     //
-    // So each connection's gaps are the pooled *shape* rescaled to its own
-    // rate: burstiness -- the spread between a gap and the next -- is the
-    // capture's, and the mean is this connection's working time divided by its
-    // tunnel count, which the joint table gives together and correctly.
+    // So each connection's gaps are the pooled *shape* rescaled to its own rate: burstiness -- the
+    // spread between a gap and the next -- is the capture's, and the mean is this connection's
+    // working time divided by its tunnel count, which the joint table gives together and correctly.
     let pooled_gap_mean = profile
         .maybe("tunnels/spacing_within_connection/gap/mean")
         .and_then(Json::as_f64)
         .filter(|mean| *mean > 0.0)
         .unwrap_or(1.0);
 
-    // The preferred source for a connection's ending, lifetime and tunnel
-    // count. The three marginals above stay as the fallback for a capture whose
-    // releases were too old to log a tunnel count, where the table is empty.
+    // The preferred source for a connection's ending, lifetime and tunnel count. The three
+    // marginals above stay as the fallback for a capture whose releases were too old to log a
+    // tunnel count, where the table is empty.
     let table = JointTable::read(profile);
     let outcomes = Choice::new(profile.number_map("connections/outcome_share"));
     let fanout = FanOut::read(profile);
@@ -834,8 +819,8 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
     let blackhole_share = profile.number("tunnels/blackhole_share_of_attempts");
     let literal_share = profile.number("tunnels/literal_share_of_attempts");
 
-    // A restart burst per this many connections, and how big one is. Both come
-    // straight out of the profile; a capture with no bursts produces none.
+    // A restart burst per this many connections, and how big one is. Both come straight out of the
+    // profile; a capture with no bursts produces none.
     let burst_count = profile.number("restarts/client_bursts/bursts");
     let connection_count = profile.number("connections/count");
     let burst_chance = if connection_count > 0.0 {
@@ -856,8 +841,8 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
         if burst_left > 0 {
             burst_left -= 1;
         } else if rng.chance(burst_chance) {
-            // A burst is several connections arriving at once: the first is
-            // this one, the rest follow immediately.
+            // A burst is several connections arriving at once: the first is this one, the rest
+            // follow immediately.
             burst_left = burst_size.sample_u64(&mut rng).saturating_sub(1).min(31);
         }
 
@@ -877,13 +862,12 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
             ),
         };
 
-        // A production lifetime is established-to-closed. For a connection the
-        // idle timer ended, that includes the whole wait for the timer, which
-        // the replay serves with its own much shorter one -- so the wait is
-        // taken off before the compression, leaving the part the client was
-        // actually working. A floor of one production second under it, because
-        // a connection that opened a tunnel was working for *some* time and the
-        // bucket it was drawn from may sit below the timeout.
+        // A production lifetime is established-to-closed. For a connection the idle timer ended,
+        // that includes the whole wait for the timer, which the replay serves with its own much
+        // shorter one -- so the wait is taken off before the compression, leaving the part the
+        // client was actually working. A floor of one production second under it, because a
+        // connection that opened a tunnel was working for *some* time and the bucket it was drawn
+        // from may sit below the timeout.
         let working = if ending == Ending::Idle {
             (sampled_lifetime - (scaling.production_idle_seconds * 1000) as f64).max(1000.0)
         } else {
@@ -898,15 +882,15 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
             wanted
         };
 
-        // This connection's own mean gap, in production milliseconds, and the
-        // factor that rescales a pooled sample onto it.
+        // This connection's own mean gap, in production milliseconds, and the factor that rescales
+        // a pooled sample onto it.
         let gap_scale = (working / tunnel_count as f64) / pooled_gap_mean;
 
         let mut tunnels = Vec::new();
         let mut targets = 0usize;
-        // Kept as a float and only rounded at the end, so that a run of gaps
-        // each below a millisecond still adds up to the milliseconds they are
-        // worth instead of being lost or rounded up one by one.
+        // Kept as a float and only rounded at the end, so that a run of gaps each below a
+        // millisecond still adds up to the milliseconds they are worth instead of being lost or
+        // rounded up one by one.
         let mut offset_ms = 0.0f64;
         let mut previous_at = 0u64;
         for index in 0..tunnel_count {
@@ -963,15 +947,13 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
             });
         }
 
-        // The same bound as a gap, applied to the silence after the last
-        // tunnel. A production connection often has a long quiet tail before
-        // whatever ends it -- the keep-alive carries it through, and the
-        // closing line's lifetime includes all of it. The replay has no
-        // keep-alive to carry it, so planning that tail plans something the lab
-        // cannot execute: the connection would be reclaimed in the middle of it
-        // and the run would report a lifetime shorter than it planned without
-        // saying why. Planned to what the lab can actually hold instead, and
-        // counted, so a lab lifetime is always "the working part, plus one idle
+        // The same bound as a gap, applied to the silence after the last tunnel. A production
+        // connection often has a long quiet tail before whatever ends it -- the keep-alive carries
+        // it through, and the closing line's lifetime includes all of it. The replay has no
+        // keep-alive to carry it, so planning that tail plans something the lab cannot execute: the
+        // connection would be reclaimed in the middle of it and the run would report a lifetime
+        // shorter than it planned without saying why. Planned to what the lab can actually hold
+        // instead, and counted, so a lab lifetime is always "the working part, plus one idle
         // timeout" rather than something in between.
         let last_at = tunnels.last().map_or(0, |tunnel| tunnel.at_ms);
         let holdable = last_at.saturating_add(scaling.max_gap_ms);
@@ -988,8 +970,8 @@ pub fn plan(profile: &Json, scaling: Scaling, seed: u64) -> Plan {
             in_burst,
         });
 
-        // Inside a burst the next connection follows at once; otherwise the
-        // profile's own arrival gap decides.
+        // Inside a burst the next connection follows at once; otherwise the profile's own arrival
+        // gap decides.
         now_ms += if burst_left > 0 {
             rng.range(1.0, 25.0).round()
         } else {
@@ -1039,8 +1021,8 @@ mod tests {
                 low += 1;
             }
         }
-        // Three quarters of the mass is in the first bucket; a generator that
-        // ignored the counts would land near half.
+        // Three quarters of the mass is in the first bucket; a generator that ignored the counts
+        // would land near half.
         assert!(
             (1300..1700).contains(&low),
             "{low} of 2000 in the low bucket"
@@ -1058,11 +1040,10 @@ mod tests {
 
     /// A joint row is drawn whole, and every value comes out of that row.
     ///
-    /// The point of the table is that the three quantities belong together, so
-    /// the test that matters is not the marginal frequency of any one of them
-    /// but that a lifetime is never paired with a tunnel count from a different
-    /// row -- which is exactly the pairing three independent samplers would
-    /// produce.
+    /// The point of the table is that the three quantities belong together, so the test that
+    /// matters is not the marginal frequency of any one of them but that a lifetime is never paired
+    /// with a tunnel count from a different row -- which is exactly the pairing three independent
+    /// samplers would produce.
     #[test]
     fn a_joint_draw_keeps_its_row_together() {
         let profile = Json::parse(
@@ -1099,18 +1080,18 @@ mod tests {
 
     /// A profile with no joint table at all falls back on the marginals.
     ///
-    /// The path a capture takes when its releases predate the tunnel count on
-    /// the closing line: there is nothing to build a contingency from, and the
-    /// planner has to go back to sampling the three quantities separately. Worth
-    /// pinning because it is the branch a modern capture never reaches.
+    /// The path a capture takes when its releases predate the tunnel count on the closing line:
+    /// there is nothing to build a contingency from, and the planner has to go back to sampling the
+    /// three quantities separately. Worth pinning because it is the branch a modern capture never
+    /// reaches.
     #[test]
     fn an_absent_joint_table_is_not_an_error() {
         let table = JointTable::read(&Json::parse(r#"{"connections": {}}"#).expect("json"));
         assert!(table.draw(&mut Rng::new(3)).is_none());
     }
 
-    /// Every outcome `close_outcome` in shape_extract.py can return, with the
-    /// ending each is replayed as.
+    /// Every outcome `close_outcome` in shape_extract.py can return, with the ending each is
+    /// replayed as.
     #[test]
     fn every_outcome_the_extractor_names_has_its_ending() {
         let expected = [
@@ -1130,16 +1111,16 @@ mod tests {
         }
     }
 
-    /// The INFO line's own name for the grace cut is not an outcome: the
-    /// extractor files it as `server_shutdown`, and the planner refuses it.
+    /// The INFO line's own name for the grace cut is not an outcome: the extractor files it as
+    /// `server_shutdown`, and the planner refuses it.
     #[test]
     #[should_panic(expected = "has no ending for")]
     fn a_name_the_extractor_does_not_write_stops_the_plan() {
         ending_of("grace_expired");
     }
 
-    /// A small capture can leave a fan-out curve of one point, and past that
-    /// point the slope is the one from the origin to it.
+    /// A small capture can leave a fan-out curve of one point, and past that point the slope is the
+    /// one from the origin to it.
     #[test]
     fn a_fan_out_curve_of_one_point_extrapolates_from_the_origin() {
         let profile = Json::parse(r#"{"tunnels": {"fanout": {"curve": [[4, 2]]}, "popularity": {"share_of_tunnels": {}}}}"#).expect("json");

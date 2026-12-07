@@ -1,10 +1,9 @@
 //! `bauta`'s TCP path, against the real server.
 //!
-//! Each test starts a server, writes a `bauta` configuration file pinned to
-//! the server's certificate, and runs the client's SOCKS5 listener in the
-//! test's runtime. A test speaks SOCKS5 to the listener, as Surge does. The
-//! server is volto's own, so these tests check that the two ends agree; they
-//! do not check the client against an independent server.
+//! Each test starts a server, writes a `bauta` configuration file pinned to the server's
+//! certificate, and runs the client's SOCKS5 listener in the test's runtime. A test speaks SOCKS5
+//! to the listener, as Surge does. The server is volto's own, so these tests check that the two
+//! ends agree; they do not check the client against an independent server.
 
 mod common;
 
@@ -31,16 +30,16 @@ use volto::h3api::{Connection, Fields, Status};
 /// The SOCKS5 reply code for success.
 const SUCCEEDED: u8 = 0;
 
-/// Opens a SOCKS5 connection through `proxy` to `host`:`port`, a domain name,
-/// and returns the socket and the reply code.
+/// Opens a SOCKS5 connection through `proxy` to `host`:`port`, a domain name, and returns the
+/// socket and the reply code.
 async fn socks5_connect(proxy: SocketAddr, host: &str, port: u16) -> (TcpStream, u8) {
     let mut socket = greet(proxy).await;
     let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).expect("a short name")];
     request.extend_from_slice(host.as_bytes());
     request.extend_from_slice(&port.to_be_bytes());
     socket.write_all(&request).await.expect("send the request");
-    // Without a connection the reply waits for a handshake, which may take
-    // all of bauta's ten seconds when the server does not answer.
+    // Without a connection the reply waits for a handshake, which may take all of bauta's ten
+    // seconds when the server does not answer.
     let mut reply = [0; 10];
     tokio::time::timeout(TIMEOUT * 2, socket.read_exact(&mut reply))
         .await
@@ -89,8 +88,7 @@ async fn finish(socket: &mut TcpStream) {
     assert!(rest.is_empty(), "nothing after the echo: {rest:?}");
 }
 
-/// A tunnel carries bytes both ways, and the client's EOF ends it cleanly,
-/// on each datapath.
+/// A tunnel carries bytes both ways, and the client's EOF ends it cleanly, on each datapath.
 #[tokio::test]
 async fn a_tunnel_carries_bytes_both_ways_and_ends_cleanly() {
     let server = TestServer::start().await;
@@ -106,9 +104,8 @@ async fn a_tunnel_carries_bytes_both_ways_and_ends_cleanly() {
     }
 }
 
-/// A server with an `obfuscation_key` and a `bauta` with the same key carry a
-/// tunnel on each datapath, while a plain client on the same port carries one
-/// at the same time.
+/// A server with an `obfuscation_key` and a `bauta` with the same key carry a tunnel on each
+/// datapath, while a plain client on the same port carries one at the same time.
 #[tokio::test]
 async fn a_masked_bauta_and_a_plain_client_share_the_port() {
     let server =
@@ -135,9 +132,9 @@ async fn a_masked_bauta_and_a_plain_client_share_the_port() {
     }
 }
 
-/// A `bauta` whose key the server does not share gets no connection: one
-/// with another key, and one with a key in front of a server without one.
-/// A `bauta` without a key is served by a server with one.
+/// A `bauta` whose key the server does not share gets no connection: one with another key, and one
+/// with a key in front of a server without one. A `bauta` without a key is served by a server with
+/// one.
 #[tokio::test]
 async fn only_matching_keys_connect_and_no_key_is_served_as_before() {
     let masked =
@@ -167,9 +164,9 @@ async fn only_matching_keys_connect_and_no_key_is_served_as_before() {
 
 /// With a connection open, the SOCKS5 answer does not wait for the server.
 ///
-/// The server answers in RFC 9114 order, after its connect to the target, and
-/// this target refuses, so the server answers 502 and never 200. The SOCKS5
-/// client still reads success first, and the refusal reaches it as a reset.
+/// The server answers in RFC 9114 order, after its connect to the target, and this target refuses,
+/// so the server answers 502 and never 200. The SOCKS5 client still reads success first, and the
+/// refusal reaches it as a reset.
 #[tokio::test]
 async fn the_answer_comes_before_the_servers_response() {
     let server = TestServer::start_with(&format!("[limits]\n{RFC_ORDER}{ALLOW_PRIVATE}")).await;
@@ -231,8 +228,8 @@ async fn an_unreachable_server_is_a_socks5_failure() {
     assert_ne!(reply, SUCCEEDED);
 }
 
-/// A stand-in for `surge-cli` in `dir` that runs `body`, after it has written
-/// its arguments to the file `asked` beside it. Returns its path.
+/// A stand-in for `surge-cli` in `dir` that runs `body`, after it has written its arguments to the
+/// file `asked` beside it. Returns its path.
 #[cfg(target_os = "macos")]
 fn surge_cli(dir: &TempDir, body: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
@@ -245,9 +242,8 @@ fn surge_cli(dir: &TempDir, body: &str) -> std::path::PathBuf {
     path
 }
 
-/// The configuration of a `bauta` in front of `server` that names it
-/// `example.com` and asks the program at `cli` about it, on `datapath`, or on
-/// the run's datapath for `None`.
+/// The configuration of a `bauta` in front of `server` that names it `example.com` and asks the
+/// program at `cli` about it, on `datapath`, or on the run's datapath for `None`.
 #[cfg(target_os = "macos")]
 fn named_config(server: &TestServer, cli: &Path, datapath: Option<&str>) -> String {
     let text = match datapath {
@@ -269,13 +265,12 @@ fn named_config(server: &TestServer, cli: &Path, datapath: Option<&str>) -> Stri
     )
 }
 
-/// With a host name as the server's address, the client asks Surge's program
-/// for the name's address and for the primary interface, binds to that
-/// interface, and its line says what it used, on each datapath.
+/// With a host name as the server's address, the client asks Surge's program for the name's address
+/// and for the primary interface, binds to that interface, and its line says what it used, on each
+/// datapath.
 ///
-/// The script answers `127.0.0.1` and `lo0`. The name is `example.com`, which
-/// is not where the test server is, so a tunnel works only if the client used
-/// the answer.
+/// The script answers `127.0.0.1` and `lo0`. The name is `example.com`, which is not where the test
+/// server is, so a tunnel works only if the client used the answer.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_host_name_is_reached_at_the_address_surge_gives() {
@@ -320,8 +315,8 @@ esac"#,
     }
 }
 
-/// A program that fails, or that is not there, fails the attempt, and the
-/// client's line gives the reason.
+/// A program that fails, or that is not there, fails the attempt, and the client's line gives the
+/// reason.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_failing_surge_is_the_reason_the_client_gives() {
@@ -382,12 +377,11 @@ async fn a_restarted_server_is_reached_on_a_new_connection() {
     assert_eq!(echo(&mut socket, b"after").await, b"after");
 }
 
-/// After GOAWAY the open tunnel goes on, and a new request waits for a new
-/// connection.
+/// After GOAWAY the open tunnel goes on, and a new request waits for a new connection.
 ///
-/// The server stops taking connections once it has sent GOAWAY, so the new
-/// request's handshake is answered only by the server started after the old
-/// one has drained. Its SOCKS5 answer arrives then, and its tunnel works.
+/// The server stops taking connections once it has sent GOAWAY, so the new request's handshake is
+/// answered only by the server started after the old one has drained. Its SOCKS5 answer arrives
+/// then, and its tunnel works.
 #[tokio::test]
 async fn after_goaway_a_new_request_goes_to_a_new_connection() {
     let log = common::SharedBuffer::shared("volto=debug");
@@ -406,8 +400,8 @@ async fn after_goaway_a_new_request_goes_to_a_new_connection() {
         b"two",
         "the old tunnel goes on"
     );
-    // The client's line says the connection takes no new request, so the
-    // request below cannot be sent on it.
+    // The client's line says the connection takes no new request, so the request below cannot be
+    // sent on it.
     log.wait_for_line(
         mark,
         &[
@@ -434,13 +428,13 @@ async fn after_goaway_a_new_request_goes_to_a_new_connection() {
     assert_eq!(echo(&mut socket, b"three").await, b"three");
 }
 
-/// After a GOAWAY, the client closes the connection once no tunnel holds it,
-/// even when no request follows.
+/// After a GOAWAY, the client closes the connection once no tunnel holds it, even when no request
+/// follows.
 ///
-/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, not
-/// [`TestServer`]. volto closes a connection itself once its last tunnel has
-/// ended after GOAWAY, so only a server that waits shows whether the client
-/// closes. This one answers the one request 502, sends GOAWAY and waits.
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, not [`TestServer`]. volto
+/// closes a connection itself once its last tunnel has ended after GOAWAY, so only a server that
+/// waits shows whether the client closes. This one answers the one request 502, sends GOAWAY and
+/// waits.
 #[tokio::test]
 async fn after_goaway_the_client_closes_the_connection_no_tunnel_holds() {
     let (endpoint, ca) = common::h3_server_endpoint();
@@ -531,12 +525,11 @@ async fn a_stopped_client_ends_its_run() {
         .expect("the run did not panic");
 }
 
-/// A tunnel cut off in the middle of a transfer by the client's stop ends as
-/// a reset at both ends, never as a clean end.
+/// A tunnel cut off in the middle of a transfer by the client's stop ends as a reset at both ends,
+/// never as a clean end.
 ///
-/// The target sends the start of a response and then reads, and reports how
-/// its read ended. The local socket has read that start when the client
-/// stops.
+/// The target sends the start of a response and then reads, and reports how its read ended. The
+/// local socket has read that start when the client stops.
 #[tokio::test]
 async fn a_stop_in_the_middle_of_a_transfer_resets_both_ends() {
     let server = TestServer::start().await;
@@ -585,8 +578,7 @@ fn run_bauta(args: &[&str]) -> std::process::Output {
         .expect("run bauta")
 }
 
-/// `--check-config` accepts a good file and refuses a bad one, and opens no
-/// socket either way.
+/// `--check-config` accepts a good file and refuses a bad one, and opens no socket either way.
 #[tokio::test]
 async fn check_config_accepts_a_good_file_and_refuses_a_bad_one() {
     let server = TestServer::start().await;
@@ -612,9 +604,8 @@ async fn check_config_accepts_a_good_file_and_refuses_a_bad_one() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("not a loopback address"));
 }
 
-/// Runs the `bauta` binary with `args`, with one of its output streams a pipe
-/// whose reading end is already closed, so every write to it fails with a
-/// broken pipe, and the other stream captured.
+/// Runs the `bauta` binary with `args`, with one of its output streams a pipe whose reading end is
+/// already closed, so every write to it fails with a broken pipe, and the other stream captured.
 fn run_bauta_with_a_closed(stream: &str, args: &[&str]) -> std::process::Output {
     use std::process::Stdio;
 
@@ -634,13 +625,12 @@ fn run_bauta_with_a_closed(stream: &str, args: &[&str]) -> std::process::Output 
         .expect("wait for bauta")
 }
 
-/// `--check-config` whose reader has gone stops with its normal status and
-/// without a panic, and a refused file exits 1 whatever stderr is.
+/// `--check-config` whose reader has gone stops with its normal status and without a panic, and a
+/// refused file exits 1 whatever stderr is.
 ///
-/// `println!` and `eprintln!` panic when the write fails, and a Rust binary
-/// ignores `SIGPIPE`, so a closed pipe is a failed write and not a signal. The
-/// file is readable by others, so the check writes a warning to stderr as well
-/// as its answer to stdout.
+/// `println!` and `eprintln!` panic when the write fails, and a Rust binary ignores `SIGPIPE`, so a
+/// closed pipe is a failed write and not a signal. The file is readable by others, so the check
+/// writes a warning to stderr as well as its answer to stdout.
 #[cfg(unix)]
 #[test]
 fn check_config_ends_without_a_panic_when_its_reader_has_gone() {
@@ -677,8 +667,8 @@ fn check_config_ends_without_a_panic_when_its_reader_has_gone() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
-/// A configuration for a server at a loopback port nothing serves, with a
-/// fingerprint no certificate has, for a test that never reaches the server.
+/// A configuration for a server at a loopback port nothing serves, with a fingerprint no
+/// certificate has, for a test that never reaches the server.
 fn serverless_config_text() -> String {
     format!(
         "[server]\n\
@@ -696,12 +686,11 @@ fn serverless_config_text() -> String {
     )
 }
 
-/// The client's own lines survive a filter that keeps only the `volto`
-/// target: a configuration warning, the listening line and the stop line.
+/// The client's own lines survive a filter that keeps only the `volto` target: a configuration
+/// warning, the listening line and the stop line.
 ///
-/// The filter rule refuses only filters that turn the `volto` target off, so
-/// these lines must be under it. The interop judge finds the SOCKS5 port in
-/// the listening line.
+/// The filter rule refuses only filters that turn the `volto` target off, so these lines must be
+/// under it. The interop judge finds the SOCKS5 port in the listening line.
 #[cfg(unix)]
 #[test]
 fn the_clients_own_lines_survive_a_volto_only_filter() {
@@ -726,8 +715,7 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
             .spawn()
             .expect("start bauta"),
     );
-    // Read on a thread, so that a missing line is a failure after TIMEOUT
-    // and not a wait for ever.
+    // Read on a thread, so that a missing line is a failure after TIMEOUT and not a wait for ever.
     let stdout = child.0.stdout.take().expect("stdout is piped");
     let (lines, read) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

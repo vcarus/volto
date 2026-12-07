@@ -9,21 +9,20 @@ use super::{SEEDS, V4_EPISODES};
 use crate::congestion::INITIAL_WINDOW;
 use crate::congestion::min_rtt::MIN_RTT_LIFETIME;
 
-/// The connection window Surge advertises, 16 MiB. A run without a rate
-/// limit ends when the window reaches it.
+/// The connection window Surge advertises, 16 MiB. A run without a rate limit ends when the window
+/// reaches it.
 const CLIENT_WINDOW: u64 = 16 * 1024 * 1024;
 
-/// S1 to S3 (V2): paths that drop a quarter to a third of the packets, with no
-/// rate limit, for 20 s.
+/// S1 to S3 (V2): paths that drop a quarter to a third of the packets, with no rate limit, for 20
+/// s.
 ///
-/// Before, the first congestion event ends the startup, the cap is at its
-/// floor for most of the run, and the send rate is within 10 percent of the
-/// recorded one. After, the startup ends at the same event, and having lost
-/// more than 5 percent it starts the first probe at once. Every run after
-/// keeps a base-loss reading. A run whose reading is kept within 2 s reaches
-/// [`CLIENT_WINDOW`] within 20 s. A probe at the floor on a path with a long
-/// RTT counts under 100 packets, so its reading can come later, and for such
-/// a run the window is printed and not asserted.
+/// Before, the first congestion event ends the startup, the cap is at its floor for most of the
+/// run, and the send rate is within 10 percent of the recorded one. After, the startup ends at the
+/// same event, and having lost more than 5 percent it starts the first probe at once. Every run
+/// after keeps a base-loss reading. A run whose reading is kept within 2 s reaches
+/// [`CLIENT_WINDOW`] within 20 s. A probe at the floor on a path with a long RTT counts under 100
+/// packets, so its reading can come later, and for such a run the window is printed and not
+/// asserted.
 #[test]
 fn paths_that_drop_a_quarter_to_a_third_without_a_limit() {
     for (name, rtt_ms, drop_share, recorded) in [
@@ -61,17 +60,15 @@ fn paths_that_drop_a_quarter_to_a_third_without_a_limit() {
     }
 }
 
-/// P1: a handshake of four flights of three packets that loses the last
-/// packet of each of its first two flights, on a path that drops 0.24 at
-/// 151 ms (the lab trace), 0.23 at 85 ms or 0.30 at 250 ms. Two congestion
-/// events in a row, the second in an interval without growth, end the
-/// startup before any bulk data is acknowledged, on a dozen packets; one
-/// lost packet does not, because the first interval that runs the test
-/// always grows from zero.
+/// P1: a handshake of four flights of three packets that loses the last packet of each of its first
+/// two flights, on a path that drops 0.24 at 151 ms (the lab trace), 0.23 at 85 ms or 0.30 at 250
+/// ms. Two congestion events in a row, the second in an interval without growth, end the startup
+/// before any bulk data is acknowledged, on a dozen packets; one lost packet does not, because the
+/// first interval that runs the test always grows from zero.
 ///
-/// Before, the startup ends in the handshake. After, it runs until it has
-/// counted 100 packets, past the handshake, and the base loss acts within
-/// 5 s. Before's bound is zero, so its base loss never acts.
+/// Before, the startup ends in the handshake. After, it runs until it has counted 100 packets, past
+/// the handshake, and the base loss acts within 5 s. Before's bound is zero, so its base loss never
+/// acts.
 #[test]
 fn a_handshake_that_loses_packets_does_not_end_the_startup() {
     for (name, rtt_ms, drop_share) in [("P1a", 151, 0.24), ("P1b", 85, 0.23), ("P1c", 250, 0.30)] {
@@ -104,9 +101,8 @@ fn a_handshake_that_loses_packets_does_not_end_the_startup() {
     }
 }
 
-/// V3: a policer of 191.5 Mbit/s at 55 ms with a bucket of 0.25, 1 and 4 MB
-/// and no other loss. Both deliver at least 98 percent of the policer's rate.
-/// Without random drop the seed changes nothing.
+/// V3: a policer of 191.5 Mbit/s at 55 ms with a bucket of 0.25, 1 and 4 MB and no other loss. Both
+/// deliver at least 98 percent of the policer's rate. Without random drop the seed changes nothing.
 #[test]
 fn a_policer_at_191_mbit_s_and_55_ms() {
     for depth in [0.25e6, 1e6, 4e6] {
@@ -119,9 +115,8 @@ fn a_policer_at_191_mbit_s_and_55_ms() {
     }
 }
 
-/// S8 with the steady gain pinned at 1.05 and at 1.25, on the controller as
-/// it was before the base loss. Asserts per seed that 1.05 delivers under 60
-/// percent of what 1.25 does.
+/// S8 with the steady gain pinned at 1.05 and at 1.25, on the controller as it was before the base
+/// loss. Asserts per seed that 1.05 delivers under 60 percent of what 1.25 does.
 #[test]
 fn a_short_queue_with_2_percent_dropped_at_a_pinned_gain() {
     for seed in SEEDS {
@@ -138,11 +133,10 @@ fn a_short_queue_with_2_percent_dropped_at_a_pinned_gain() {
     }
 }
 
-/// Behind a slow policer on a path that drops nothing, the first sample of the
-/// startup already loses, because the initial window is paced above the
-/// path's rate. Asserts that the base loss stays zero and that sent over
-/// delivered is within 0.02 of the controller before the base loss, over
-/// 30 s from the start.
+/// Behind a slow policer on a path that drops nothing, the first sample of the startup already
+/// loses, because the initial window is paced above the path's rate. Asserts that the base loss
+/// stays zero and that sent over delivered is within 0.02 of the controller before the base loss,
+/// over 30 s from the start.
 #[test]
 fn slow_policers_on_paths_without_base_loss_read_none() {
     for (name, rtt_ms, mbps) in [
@@ -170,9 +164,9 @@ fn slow_policers_on_paths_without_base_loss_read_none() {
     }
 }
 
-/// On a clean policer the base loss is zero during the first startup, so the
-/// startup ends as it did before the base loss was read. Asserts that its lost
-/// bytes and the time it ends are the same as before, exactly.
+/// On a clean policer the base loss is zero during the first startup, so the startup ends as it did
+/// before the base loss was read. Asserts that its lost bytes and the time it ends are the same as
+/// before, exactly.
 #[test]
 fn a_clean_policer_ends_the_first_startup_as_before() {
     for (rtt_ms, mbps, depth) in [(55, 191.5, 1e6), (60, 30.0, 20e3), (200, 10.0, 20e3)] {
@@ -191,18 +185,16 @@ fn a_clean_policer_ends_the_first_startup_as_before() {
     }
 }
 
-/// Behind a policer whose burst allowance is several times what it passes in a
-/// round trip, the startup measures several times the token rate, and the
-/// estimate keeps that sample for ten intervals. A probe at half of such an
-/// estimate is above the path's rate and reads its own loss. Asserts, over 30
-/// s from the start, that a reading closed and that every reading kept is
-/// under 0.02.
+/// Behind a policer whose burst allowance is several times what it passes in a round trip, the
+/// startup measures several times the token rate, and the estimate keeps that sample for ten
+/// intervals. A probe at half of such an estimate is above the path's rate and reads its own loss.
+/// Asserts, over 30 s from the start, that a reading closed and that every reading kept is under
+/// 0.02.
 ///
-/// Sent over delivered is not asserted. Each probe behind such a policer lets
-/// the bucket fill while it holds half the window, and the window overshoots
-/// when it opens again, before the base loss as after. The early probe adds
-/// one such episode, which in `line_sim` raised sent over delivered over 30 s
-/// by up to 0.03 behind 30 Mbit/s and once by 0.09 behind 60 Mbit/s.
+/// Sent over delivered is not asserted. Each probe behind such a policer lets the bucket fill while
+/// it holds half the window, and the window overshoots when it opens again, before the base loss as
+/// after. The early probe adds one such episode, which in `line_sim` raised sent over delivered
+/// over 30 s by up to 0.03 behind 30 Mbit/s and once by 0.09 behind 60 Mbit/s.
 #[test]
 fn a_policer_with_a_large_burst_allowance_reads_no_base_loss() {
     for mbps in [30.0, 60.0] {
@@ -226,8 +218,8 @@ fn a_policer_with_a_large_burst_allowance_reads_no_base_loss() {
     }
 }
 
-/// A recorded sequence is read from its starting point, each byte holds for
-/// the stretch, and the sequence starts again at its end.
+/// A recorded sequence is read from its starting point, each byte holds for the stretch, and the
+/// sequence starts again at its end.
 #[test]
 fn a_recorded_sequence_is_read_in_order_and_starts_again() {
     let fates = |sc: Scenario, count: usize| -> Vec<bool> {
@@ -258,9 +250,9 @@ fn a_recorded_sequence_is_read_in_order_and_starts_again() {
     );
 }
 
-/// A sender that a client window holds under the path's rate loses exactly
-/// what the recorded sequence drops: a quarter of its packets when the
-/// sequence drops every fourth, whatever the stretch.
+/// A sender that a client window holds under the path's rate loses exactly what the recorded
+/// sequence drops: a quarter of its packets when the sequence drops every fourth, whatever the
+/// stretch.
 #[test]
 fn a_held_sender_loses_what_the_recorded_sequence_drops() {
     for stretch in [1, 3] {
@@ -279,21 +271,19 @@ fn a_held_sender_loses_what_the_recorded_sequence_drops() {
     }
 }
 
-/// A clean path whose acknowledgements reach the sender in clumps, here 50 ms
-/// apart on a round trip of 65 ms, holds the sender at its floor, and the
-/// record at close shows it: most of the time the window held the
-/// sender was spent at the floor without loss, on a connection that had
-/// delivered several times what the floor carries. With acknowledgements
-/// every 2 ms the same path spends no time at the floor.
+/// A clean path whose acknowledgements reach the sender in clumps, here 50 ms apart on a round trip
+/// of 65 ms, holds the sender at its floor, and the record at close shows it: most of the time the
+/// window held the sender was spent at the floor without loss, on a connection that had delivered
+/// several times what the floor carries. With acknowledgements every 2 ms the same path spends no
+/// time at the floor.
 ///
-/// The first half asserts what the controller does today, which is a fault
-/// and not a rule: the window is sized by the minimum RTT, and a packet stays
-/// in it for as long as it is in flight. When that is repaired, the first half
-/// changes.
+/// The first half asserts what the controller does today, which is a fault and not a rule: the
+/// window is sized by the minimum RTT, and a packet stays in it for as long as it is in flight.
+/// When that is repaired, the first half changes.
 #[test]
 fn acknowledgements_in_clumps_hold_the_sender_at_the_floor_and_the_record_shows_it() {
-    // What the floor sends on this path when a window turns over once per
-    // round trip, in bytes per second.
+    // What the floor sends on this path when a window turns over once per round trip, in bytes per
+    // second.
     let floor_rate = INITIAL_WINDOW * 1000 / 65;
     for seed in SEEDS {
         let mut sc = Scenario::new(65, 0.0, seed).policer(150.0, 1e6);
@@ -319,9 +309,9 @@ fn acknowledgements_in_clumps_hold_the_sender_at_the_floor_and_the_record_shows_
             "seed {seed}: delivered {}",
             r.delivered
         );
-        // The cause, as the record reads it: the window took more minimum
-        // RTTs to deliver its own size than the steady gain of 1.25 allows,
-        // and part of that is the time the acknowledged bytes were in flight.
+        // The cause, as the record reads it: the window took more minimum RTTs to deliver its own
+        // size than the steady gain of 1.25 allows, and part of that is the time the acknowledged
+        // bytes were in flight.
         let (turnover, flight) = (r.record.turnover_permille(), r.record.flight_permille());
         println!("clumps seed {seed}: turnover {turnover:?} in flight {flight:?}");
         assert!(turnover >= Some(1300), "seed {seed}: turnover {turnover:?}");
@@ -357,15 +347,14 @@ fn acknowledgements_in_clumps_hold_the_sender_at_the_floor_and_the_record_shows_
     }
 }
 
-/// What the sender of [`idle_gap`] has to deliver after the idle span: 20 MB,
-/// several windows on every line it runs.
+/// What the sender of [`idle_gap`] has to deliver after the idle span: 20 MB, several windows on
+/// every line it runs.
 const RESUMED_TRANSFER: u64 = 20_000_000;
 
-/// A bulk transfer of 10 s, an idle span of `gap` seconds, and a second bulk
-/// transfer of 20 s on the same connection, at 85 ms behind a policer of
-/// 200 Mbit/s and 1 MB that drops `drop_share`. The means are those of the
-/// last 10 s. With `rtt_after_ms` the path's RTT is that from 12 s on, inside
-/// the idle span.
+/// A bulk transfer of 10 s, an idle span of `gap` seconds, and a second bulk transfer of 20 s on
+/// the same connection, at 85 ms behind a policer of 200 Mbit/s and 1 MB that drops `drop_share`.
+/// The means are those of the last 10 s. With `rtt_after_ms` the path's RTT is that from 12 s on,
+/// inside the idle span.
 fn idle_gap(gap: u64, drop_share: f64, rtt_after_ms: Option<u64>, seed: u64) -> Scenario {
     let mut sc = Scenario::new(85, drop_share, seed).policer(200.0, 1e6);
     sc.seconds = 30 + gap;
@@ -423,9 +412,8 @@ fn print_resumed(name: &str, sc: &Scenario, r: &Report) {
     );
 }
 
-/// A connection that is idle for 5 s or 15 s between two bulk transfers, on
-/// a clean line, on lines that drop 0.15 and 0.23, and with the RTT raised
-/// from 85 to 150 ms during the idle span.
+/// A connection that is idle for 5 s or 15 s between two bulk transfers, on a clean line, on lines
+/// that drop 0.15 and 0.23, and with the RTT raised from 85 to 150 ms during the idle span.
 #[test]
 fn an_idle_gap_between_two_transfers() {
     for gap in [5, 15] {
@@ -453,9 +441,8 @@ fn an_idle_gap_between_two_transfers() {
                     "{name} seed {seed}: the last 10 s delivered {:.1} of {carried:.1}",
                     r.delivered_end
                 );
-                // Over the minimum RTT's lifetime, the first ACK after the
-                // gap starts a probe, and the probe takes a raised RTT at
-                // once.
+                // Over the minimum RTT's lifetime, the first ACK after the gap starts a probe, and
+                // the probe takes a raised RTT at once.
                 let resumed = to_f64(10 + gap);
                 if gap > MIN_RTT_LIFETIME.as_secs() {
                     assert!(

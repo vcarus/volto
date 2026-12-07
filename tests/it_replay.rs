@@ -2,50 +2,43 @@
 //!
 //! # The gap this closes
 //!
-//! Every other binary in this suite drives the server the way a script drives
-//! it: open a tunnel, use it, close it, assert. Production drives it the way an
-//! application does -- dozens of connections at once, hundreds of tunnels on
-//! each, targets that repeat, a client that vanishes mid-transfer and comes back
-//! with a new connection a second later, and a link with 80-95 ms of round trip
-//! under all of it. A whole class of question has therefore only ever been
-//! askable of production, and the standing example is a protocol-violation
-//! investigation that was closed as "not reproducible in the lab" when the lab
-//! was never shaped like the thing it was trying to reproduce.
+//! Every other binary in this suite drives the server the way a script drives it: open a tunnel,
+//! use it, close it, assert. Production drives it the way an application does -- dozens of
+//! connections at once, hundreds of tunnels on each, targets that repeat, a client that vanishes
+//! mid-transfer and comes back with a new connection a second later, and a link with 80-95 ms of
+//! round trip under all of it. A whole class of question has therefore only ever been askable of
+//! production, and the standing example is a protocol-violation investigation that was closed as
+//! "not reproducible in the lab" when the lab was never shaped like the thing it was trying to
+//! reproduce.
 //!
-//! This binary takes a shape profile -- what `tests/replay/shape_extract.py`
-//! distils out of the server's own log -- and drives a lab server with it:
-//! connections arriving on the measured interarrival distribution, living for
-//! measured lifetimes, carrying measured numbers of tunnels at measured
-//! spacings, split between TCP and UDP in the measured proportion, going to a
-//! target set with the measured fan-out, ending in the measured mix of idle
-//! timeouts, clean closes and protocol violations, and restarting in bursts
-//! that abort whatever was in flight.
+//! This binary takes a shape profile -- what `tests/replay/shape_extract.py` distils out of the
+//! server's own log -- and drives a lab server with it: connections arriving on the measured
+//! interarrival distribution, living for measured lifetimes, carrying measured numbers of tunnels
+//! at measured spacings, split between TCP and UDP in the measured proportion, going to a target
+//! set with the measured fan-out, ending in the measured mix of idle timeouts, clean closes and
+//! protocol violations, and restarting in bursts that abort whatever was in flight.
 //!
 //! # What the run is worth, and what it is not
 //!
 //! What it reproduces:
 //!
-//! * **Arrival and departure structure.** Interarrival, lifetime, concurrency
-//!   and the close-reason mix all come from the capture.
-//! * **Tunnel structure.** Count per connection, spacing, TCP/UDP split,
-//!   address-literal share (which decides whether a request costs a name
-//!   lookup at all -- D90), blackholed share, and fan-out over distinct
-//!   targets.
-//! * **Asynchrony.** Tunnels overlap, connections overlap, and restart bursts
-//!   kill live connections with transfers still running.
-//! * **The server's own accounting.** The lab server writes the same log lines
-//!   production does, so the same extractor reads both and the two profiles are
-//!   comparable field by field.
+//! * **Arrival and departure structure.** Interarrival, lifetime, concurrency and the close-reason
+//!   mix all come from the capture.
+//! * **Tunnel structure.** Count per connection, spacing, TCP/UDP split, address-literal share
+//!   (which decides whether a request costs a name lookup at all -- D90), blackholed share, and
+//!   fan-out over distinct targets.
+//! * **Asynchrony.** Tunnels overlap, connections overlap, and restart bursts kill live connections
+//!   with transfers still running.
+//! * **The server's own accounting.** The lab server writes the same log lines production does, so
+//!   the same extractor reads both and the two profiles are comparable field by field.
 //!
 //! What it cannot reproduce, and no amount of tuning here will:
 //!
-//! * **The path -- unless one is injected.** By default everything is loopback:
-//!   sub-millisecond RTT against production's 80-95 ms, and no loss at all
-//!   against a link whose p90 connection loses 13% of its packets. Congestion
-//!   control, MTU discovery and the loss-driven half of the server's behaviour
-//!   are then not under test at all. `initial_rtt_ms` is set to the production
-//!   value so the server's own timers start where production's do, which is as
-//!   close as loopback gets.
+//! * **The path -- unless one is injected.** By default everything is loopback: sub-millisecond RTT
+//!   against production's 80-95 ms, and no loss at all against a link whose p90 connection loses
+//!   13% of its packets. Congestion control, MTU discovery and the loss-driven half of the server's
+//!   behaviour are then not under test at all. `initial_rtt_ms` is set to the production value so
+//!   the server's own timers start where production's do, which is as close as loopback gets.
 //!
 //!   `VOLTO_REPLAY_NETEM` removes that limit where the host allows it: on Linux
 //!   with `CAP_NET_ADMIN` it puts a real qdisc on the QUIC four-tuple -- 90 ms
@@ -103,30 +96,27 @@
 //! | `VOLTO_REPLAY_LOG` | a temp file | where the server's own log is written |
 //! | `VOLTO_REPLAY_NETEM` | `off` | the path to put the connection on: `off`, a preset (`clean`, `steady`, `spike`, `severe`) or a spec such as `spike,rtt=80,downloss=20` |
 //!
-//! The run prints the log's path. Feeding that file back through
-//! `shape_extract.py` produces a lab profile in the same schema as the
-//! production one, which is what makes the comparison a comparison rather than
-//! two lists of numbers.
+//! The run prints the log's path. Feeding that file back through `shape_extract.py` produces a lab
+//! profile in the same schema as the production one, which is what makes the comparison a
+//! comparison rather than two lists of numbers.
 //!
 //! # What is asserted
 //!
-//! Almost nothing, on purpose: this is a measurement, and a measurement that
-//! fails the build when production shifts is worse than no measurement. The
-//! assertions that are here are the ones a replay is uniquely able to make,
-//! and none of them is about a rate:
+//! Almost nothing, on purpose: this is a measurement, and a measurement that fails the build when
+//! production shifts is worse than no measurement. The assertions that are here are the ones a
+//! replay is uniquely able to make, and none of them is about a rate:
 //!
 //! * **No close this server decided on.** The plan closes some connections with
-//!   H3_GENERAL_PROTOCOL_ERROR on purpose, because production does. A close the
-//!   *server* decided on is different in kind: it means it found fault with a
-//!   client that commits no offence, and that is exactly the signal this
-//!   harness exists to catch. A close the peer decided on with a code the plan
-//!   never sends fails too, as the harness misreporting what it drove, and so
-//!   does a transport error either end found in the other: every transport
-//!   ending but a stateless reset, which the harness's own endpoint churn causes.
-//! * **No dropped datagrams.** Every UDP session's datagrams must reach it. A
-//!   datagram for a Quarter Stream ID no session claims, or one a full queue
-//!   could not take, shows up here. A Quarter-Stream-ID mix-up in the server's
-//!   answers does not, and the cross-talk check below is what catches it.
+//!   H3_GENERAL_PROTOCOL_ERROR on purpose, because production does. A close the *server* decided on
+//!   is different in kind: it means it found fault with a client that commits no offence, and that
+//!   is exactly the signal this harness exists to catch. A close the peer decided on with a code
+//!   the plan never sends fails too, as the harness misreporting what it drove, and so does a
+//!   transport error either end found in the other: every transport ending but a stateless reset,
+//!   which the harness's own endpoint churn causes.
+//! * **No dropped datagrams.** Every UDP session's datagrams must reach it. A datagram for a
+//!   Quarter Stream ID no session claims, or one a full queue could not take, shows up here. A
+//!   Quarter-Stream-ID mix-up in the server's answers does not, and the cross-talk check below is
+//!   what catches it.
 //!
 //!   The path relaxes this assertion, to the shape the path can cause and no
 //!   further. A session sends its next packet only
@@ -144,8 +134,8 @@
 //!   session left waiting for an answer is the server's doing. This is the
 //!   other assertion the path relaxes: a shaped run is not held to it.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the capture arithmetic is over numbers this file counted itself.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the capture
+// arithmetic is over numbers this file counted itself.
 #![allow(clippy::as_conversions)]
 
 mod common;
@@ -175,45 +165,40 @@ use shape::Json;
 
 /// The credentials the replayed client presents on every request.
 ///
-/// Production authenticates every CONNECT, so a replay that skipped it would
-/// leave out a field decode and a constant-time comparison per tunnel.
+/// Production authenticates every CONNECT, so a replay that skipped it would leave out a field
+/// decode and a constant-time comparison per tunnel.
 const USER: &str = "replay";
 const PASSWORD: &str = "replay-password";
 
-/// How long one request may take to be answered before the tunnel is written
-/// off. Generous: this is loopback, and the interesting case is a request that
-/// is never answered at all.
+/// How long one request may take to be answered before the tunnel is written off. Generous: this is
+/// loopback, and the interesting case is a request that is never answered at all.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a connection may take to be established before it is written off.
 ///
-/// The same bound the rest of the harness uses, and on a shaped path it is
-/// reached: at the severe tier's 42% per-packet loss a QUIC handshake needs
-/// several flights that mostly do not arrive, and the server has meanwhile given
-/// up on it at its own `max_idle_timeout`. What matters is that reaching it is a
-/// *result* -- one counted handshake that did not happen -- rather than the end
-/// of the run.
+/// The same bound the rest of the harness uses, and on a shaped path it is reached: at the severe
+/// tier's 42% per-packet loss a QUIC handshake needs several flights that mostly do not arrive, and
+/// the server has meanwhile given up on it at its own `max_idle_timeout`. What matters is that
+/// reaching it is a *result* -- one counted handshake that did not happen -- rather than the end of
+/// the run.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The lab server's `max_connections`, written into its config rather than
-/// left to the default so that [`CONNECTION_CEILING_SHARE`] has something to be
-/// a share *of*. The value is the program default, which is what the captured
-/// hosts run.
+/// The lab server's `max_connections`, written into its config rather than left to the default so
+/// that [`CONNECTION_CEILING_SHARE`] has something to be a share *of*. The value is the program
+/// default, which is what the captured hosts run.
 const LAB_MAX_CONNECTIONS: usize = 256;
 
 /// How much of the server's own connection limit this harness will occupy.
 ///
-/// A guard rail, not a shaper. At the cap the server does two correct things --
-/// it evicts the oldest connection that has never authenticated (D76) and
-/// refuses what it cannot make room for -- and a run that reached them would be
-/// measuring its own scheduling rather than the path: the numbers would carry a
-/// population of connections that never ran, and the log would carry closes that
-/// look like the server finding fault. So the harness stops short of the cap by
-/// a quarter, which is far above anything the plan asks for (its own peak
-/// concurrency is in the low tens) and so never binds on a path that can execute
-/// the plan. When it does bind the run says so, in `arrivals that waited` and
-/// `never started`, and those two numbers are the signal that a tier's shortfall
-/// is the harness's and not the server's.
+/// A guard rail, not a shaper. At the cap the server does two correct things -- it evicts the
+/// oldest connection that has never authenticated (D76) and refuses what it cannot make room for --
+/// and a run that reached them would be measuring its own scheduling rather than the path: the
+/// numbers would carry a population of connections that never ran, and the log would carry closes
+/// that look like the server finding fault. So the harness stops short of the cap by a quarter,
+/// which is far above anything the plan asks for (its own peak concurrency is in the low tens) and
+/// so never binds on a path that can execute the plan. When it does bind the run says so, in
+/// `arrivals that waited` and `never started`, and those two numbers are the signal that a tier's
+/// shortfall is the harness's and not the server's.
 const CONNECTION_CEILING_SHARE: (usize, usize) = (3, 4);
 
 /// How long a transfer may take.
@@ -242,9 +227,8 @@ struct Settings {
 
 /// The variable `name` parsed, or `fallback` when it is unset.
 ///
-/// A value that is set and does not parse stops the run with the variable's
-/// name: `VOLTO_REPLAY_SECONDS=3O` is a typing error, not a request for the
-/// default.
+/// A value that is set and does not parse stops the run with the variable's name:
+/// `VOLTO_REPLAY_SECONDS=3O` is a typing error, not a request for the default.
 fn env_or<T: std::str::FromStr>(name: &str, fallback: T) -> T {
     match std::env::var(name) {
         Ok(value) => value
@@ -284,16 +268,14 @@ impl Settings {
 
     /// The lab server's configuration.
     ///
-    /// The MTU and initial-RTT keys are the values the captured hosts ran with
-    /// when the profiles were taken, so the server's own timers and packet sizes
-    /// start where production's did. `mtu_upper_bound = 1464` is what
-    /// `script/config.example.toml` shipped up to v1.1.1; the example and the
-    /// hosts have since moved to 1436 (D81), and the profiles were not
-    /// recaptured, so the harness keeps the value they were taken under.
-    /// Everything else is the program default, which is what those hosts use --
-    /// including `max_connections`, spelled out here rather than left implicit
-    /// only because [`CONNECTION_CEILING_SHARE`] is a share of it and a default
-    /// that moved would silently move the harness's own ceiling with it.
+    /// The MTU and initial-RTT keys are the values the captured hosts ran with when the profiles
+    /// were taken, so the server's own timers and packet sizes start where production's did.
+    /// `mtu_upper_bound = 1464` is what `script/config.example.toml` shipped up to v1.1.1; the
+    /// example and the hosts have since moved to 1436 (D81), and the profiles were not recaptured,
+    /// so the harness keeps the value they were taken under. Everything else is the program
+    /// default, which is what those hosts use -- including `max_connections`, spelled out here
+    /// rather than left implicit only because [`CONNECTION_CEILING_SHARE`] is a share of it and a
+    /// default that moved would silently move the harness's own ceiling with it.
     fn config(&self) -> String {
         format!(
             "[auth]\n\
@@ -310,8 +292,8 @@ impl Settings {
              allow_private_networks = true\n",
             max_connections = LAB_MAX_CONNECTIONS,
             idle = self.idle_seconds,
-            // The production 180s scaled the same way everything else is, with
-            // the config's own floor of one second under it.
+            // The production 180s scaled the same way everything else is, with the config's own
+            // floor of one second under it.
             udp = ((180.0 / self.compression).round() as u64).max(1),
         )
     }
@@ -319,13 +301,11 @@ impl Settings {
 
 /// `shape_extract.py` still reads the log lines the server writes now.
 ///
-/// `tests/replay/shape_extract_test.py` holds the fixture lines and the checks.
-/// It is run from here so that `cargo test`, locally and in CI, runs it. `-I`
-/// keeps the environment and the working directory out of the interpreter's
-/// import path, and `-B` writes no bytecode into the checkout. When no
-/// `python3` is on `PATH` the test is skipped with the reason printed, except
-/// under CI (the `CI` variable set), where the run must have it and the test
-/// fails.
+/// `tests/replay/shape_extract_test.py` holds the fixture lines and the checks. It is run from here
+/// so that `cargo test`, locally and in CI, runs it. `-I` keeps the environment and the working
+/// directory out of the interpreter's import path, and `-B` writes no bytecode into the checkout.
+/// When no `python3` is on `PATH` the test is skipped with the reason printed, except under CI (the
+/// `CI` variable set), where the run must have it and the test fails.
 #[test]
 fn the_shape_extractor_reads_the_current_log_lines() {
     let script = concat!(
@@ -376,17 +356,16 @@ async fn production_shapes_are_replayed() {
     let scaling = shape::Scaling {
         wall_seconds: settings.wall_seconds,
         compression: settings.compression,
-        // The idle timeout that was in force when the capture was taken. The
-        // server configures 60 seconds and both captured hosts run that
-        // default, but RFC 9000 §10.1 makes the effective value the smaller of
-        // the two advertisements and the client advertises 30 -- so 30 is what
+        // The idle timeout that was in force when the capture was taken. The server configures 60
+        // seconds and both captured hosts run that default, but RFC 9000 §10.1 makes the effective
+        // value the smaller of the two advertisements and the client advertises 30 -- so 30 is what
         // an idle-ended connection in the capture actually waited out. See
         // `DEFAULT_MAX_IDLE_TIMEOUT` in `src/config/mod.rs`.
         production_idle_seconds: 30,
         max_transfer: settings.max_transfer,
         max_tunnels: settings.max_tunnels,
-        // Three quarters of the idle timeout: far enough under it that a gap
-        // planned to the millisecond cannot become a timeout in practice.
+        // Three quarters of the idle timeout: far enough under it that a gap planned to the
+        // millisecond cannot become a timeout in practice.
         max_gap_ms: (settings.idle_seconds * 1000) * 3 / 4,
     };
     let plan = shape::plan(&profile, scaling, settings.seed);
@@ -394,9 +373,8 @@ async fn production_shapes_are_replayed() {
     let buffer = SharedBuffer::shared("info");
     let server = Arc::new(TestServer::start_with(&settings.config()).await);
 
-    // After the server has a port and before any client has used it. The guard
-    // is held for the whole run and takes the qdisc tree down with it, including
-    // on the way out of a panic.
+    // After the server has a port and before any client has used it. The guard is held for the
+    // whole run and takes the qdisc tree down with it, including on the way out of a panic.
     let shaper = settings
         .netem
         .clone()
@@ -501,8 +479,8 @@ async fn production_shapes_are_replayed() {
         run_end,
         idle_release,
         outlive_release,
-        // A third of the lab idle timeout, so two keep-alives can go missing
-        // before the server's timer fires.
+        // A third of the lab idle timeout, so two keep-alives can go missing before the server's
+        // timer fires.
         keep_alive: Duration::from_millis(settings.idle_seconds * 1000 / 3),
     };
     let mut drivers = Vec::with_capacity(plan.connections.len());
@@ -516,19 +494,17 @@ async fn production_shapes_are_replayed() {
     }
     drop(run);
 
-    // Every driver returns once its connection has ended the way its plan said,
-    // which for an idle ending is after the server's timer has had time to fire.
+    // Every driver returns once its connection has ended the way its plan said, which for an idle
+    // ending is after the server's timer has had time to fire.
     join_all(drivers, true).await;
 
-    // Nothing is left driving. Wait one lab idle timeout and a second more
-    // past the last driver, or to `outlive_release` if that is later, so the
-    // server's idle timer has ended every connection whose plan ends in
-    // silence and the last closing lines are written. What is open then is the
-    // `Outlive` connections, which their keep-alive holds. Then take the server
-    // down. A connection still open is logged with `reason="drained"` when its
-    // drain completes inside the grace, and with `reason="grace_expired"` when
-    // the grace runs out first; an `Outlive` connection has no tunnel left, so
-    // its drain completes.
+    // Nothing is left driving. Wait one lab idle timeout and a second more past the last driver, or
+    // to `outlive_release` if that is later, so the server's idle timer has ended every connection
+    // whose plan ends in silence and the last closing lines are written. What is open then is the
+    // `Outlive` connections, which their keep-alive holds. Then take the server down. A connection
+    // still open is logged with `reason="drained"` when its drain completes inside the grace, and
+    // with `reason="grace_expired"` when the grace runs out first; an `Outlive` connection has no
+    // tunnel left, so its drain completes.
     let settled = Instant::now() + Duration::from_secs(settings.idle_seconds + 1);
     sleep_until(outlive_release.max(settled)).await;
     let mut server =
@@ -634,11 +610,10 @@ async fn production_shapes_are_replayed() {
         settings.log_path.display(),
     );
 
-    // What the path actually did, from both ends of it: the qdisc's own
-    // counters, and the numbers the server independently arrived at. They are
-    // printed together because either alone is easy to misread -- the qdisc
-    // counts what it was handed, the server counts what it concluded, and the
-    // two agreeing is the evidence that the run was shaped at all.
+    // What the path actually did, from both ends of it: the qdisc's own counters, and the numbers
+    // the server independently arrived at. They are printed together because either alone is easy
+    // to misread -- the qdisc counts what it was handed, the server counts what it concluded, and
+    // the two agreeing is the evidence that the run was shaped at all.
     let median_rtt = LabLog::median(&summary.rtt_ms);
     let median_mtu = LabLog::median(&summary.mtu);
     let loss_permille = 1000.0 * summary.lost_packets as f64 / summary.sent_packets.max(1) as f64;
@@ -661,11 +636,10 @@ async fn production_shapes_are_replayed() {
     if let Some(shaper) = &shaper {
         let (up, down) = shaper.counters();
 
-        // The independent measurement of the downlink, and the one to quote: the
-        // server counted what it sent and the kernel counted what came out the
-        // far side, with nothing in common between the two counters. The qdisc's
-        // own two numbers are in different units and cannot be divided -- see
-        // `netem::Counters` -- so they are printed as what they are.
+        // The independent measurement of the downlink, and the one to quote: the server counted
+        // what it sent and the kernel counted what came out the far side, with nothing in common
+        // between the two counters. The qdisc's own two numbers are in different units and cannot
+        // be divided -- see `netem::Counters` -- so they are printed as what they are.
         let downlink_lost = summary.sent_packets.saturating_sub(down.delivered);
         let downlink_loss = 100.0 * downlink_lost as f64 / summary.sent_packets.max(1) as f64;
         let batch = if down.loss_draws == 0 {
@@ -692,13 +666,12 @@ async fn production_shapes_are_replayed() {
             batch,
         );
 
-        // The whole run is worthless if the shaping was not live, and a qdisc
-        // that failed to attach fails silently as far as the sockets on it are
-        // concerned. So the run refuses to report a finding it cannot stand
-        // behind: the server must independently have measured a round trip in
-        // the neighbourhood of the one that was asked for, and the qdisc must
-        // have carried the traffic. Half the configured round trip is the
-        // threshold, which no loopback run has ever come near.
+        // The whole run is worthless if the shaping was not live, and a qdisc that failed to attach
+        // fails silently as far as the sockets on it are concerned. So the run refuses to report a
+        // finding it cannot stand behind: the server must independently have measured a round trip
+        // in the neighbourhood of the one that was asked for, and the qdisc must have carried the
+        // traffic. Half the configured round trip is the threshold, which no loopback run has ever
+        // come near.
         let floor = (shaper.spec().round_trip_ms() / 2.0) as u64;
         assert!(
             median_rtt >= floor,
@@ -713,15 +686,13 @@ async fn production_shapes_are_replayed() {
              the filters did not match the connection's four-tuple."
         );
 
-        // Delay and delivery do not show that the loss was applied: a qdisc
-        // built without its `loss` argument still delays and delivers. A tier
-        // that asks for loss has to show netem deleting something. The loss
-        // model draws once per packet the qdisc holds, and one packet can be a
-        // whole GSO batch (see `netem::Counters`), so the deletions to expect
-        // are counted in batches. Taking every batch as 128 segments, twice the
-        // UDP GSO limit Linux long had, underestimates them. Below 20 expected
-        // deletions a run may lose nothing by chance, and the check is skipped
-        // there rather than made flaky.
+        // Delay and delivery do not show that the loss was applied: a qdisc built without its
+        // `loss` argument still delays and delivers. A tier that asks for loss has to show netem
+        // deleting something. The loss model draws once per packet the qdisc holds, and one packet
+        // can be a whole GSO batch (see `netem::Counters`), so the deletions to expect are counted
+        // in batches. Taking every batch as 128 segments, twice the UDP GSO limit Linux long had,
+        // underestimates them. Below 20 expected deletions a run may lose nothing by chance, and
+        // the check is skipped there rather than made flaky.
         let asked = shaper.spec().down.loss_percent;
         let expected_deletions = summary.sent_packets as f64 / 128.0 * asked / 100.0;
         if expected_deletions >= 20.0 {
@@ -735,26 +706,23 @@ async fn production_shapes_are_replayed() {
         }
     }
 
-    // The assertions a replay is uniquely able to make. Everything above is a
-    // measurement and is printed rather than asserted; these are about the
-    // server having done something wrong under a load nothing else produces.
+    // The assertions a replay is uniquely able to make. Everything above is a measurement and is
+    // printed rather than asserted; these are about the server having done something wrong under a
+    // load nothing else produces.
     //
-    // Which end decided a close is the whole distinction here. A close this
-    // server decided on -- a protocol violation it detected in the client, or
-    // the authentication budget -- is news, because this client commits neither
-    // offence. A close the *peer* decided on with a code the plan never sends
-    // would be the harness lying about what it drove. A transport ending is
-    // news unless it is the stateless reset the harness's own churn causes:
-    // see `LabLog::transport_endings`.
+    // Which end decided a close is the whole distinction here. A close this server decided on -- a
+    // protocol violation it detected in the client, or the authentication budget -- is news,
+    // because this client commits neither offence. A close the *peer* decided on with a code the
+    // plan never sends would be the harness lying about what it drove. A transport ending is news
+    // unless it is the stateless reset the harness's own churn causes: see
+    // `LabLog::transport_endings`.
     //
-    // The floor under all three comes first, and it is here for the reason
-    // `it_log_lines` and `it_clock` keep theirs: everything below is satisfied
-    // by a `LabLog::default()`, so a log scan that has gone blind reports that
-    // the server did nothing wrong while measuring nothing at all. `read_log`
-    // recognises a line by three free-text substrings and `number` answers zero
-    // for a field it cannot find, so a reworded message or a changed field
-    // syntax is enough to empty it -- and `it_log_lines` does not notice,
-    // which is keyed by `log_id`.
+    // The floor under all three comes first, and it is here for the reason `it_log_lines` and
+    // `it_clock` keep theirs: everything below is satisfied by a `LabLog::default()`, so a log scan
+    // that has gone blind reports that the server did nothing wrong while measuring nothing at all.
+    // `read_log` recognises a line by three free-text substrings and `number` answers zero for a
+    // field it cannot find, so a reworded message or a changed field syntax is enough to empty it
+    // -- and `it_log_lines` does not notice, which is keyed by `log_id`.
     assert!(
         summary.established > 0 && summary.closed > 0,
         "the scan of {} found {} established and {} closed connections, which \
@@ -782,20 +750,18 @@ async fn production_shapes_are_replayed() {
         "a connection ended on a transport error one of its two ends found in the \
          other, which neither end of this run should give cause for"
     );
-    // Inbound datagram drops. A shaped lab reproduces them, and the shape is
-    // precise enough to bound.
-    // A CONNECT-UDP session here sends its next packet only once the last one
-    // has been answered, and gives up on the first answer that does not come
-    // back -- so a session gets at most one packet away after the server's own
-    // `udp_session_timeout` has reclaimed it, and at most one of its datagrams
-    // can arrive at a Quarter Stream ID nothing claims any more. One drop per
-    // session is therefore the whole of what a path can cause. A routing fault
-    // that drops datagrams in proportion to the datagrams sent rather than to
-    // the sessions opened stays caught. A Quarter-Stream-ID mix-up in the
-    // server's answers is the cross-talk check's to catch, below.
+    // Inbound datagram drops. A shaped lab reproduces them, and the shape is precise enough to
+    // bound. A CONNECT-UDP session here sends its next packet only once the last one has been
+    // answered, and gives up on the first answer that does not come back -- so a session gets at
+    // most one packet away after the server's own `udp_session_timeout` has reclaimed it, and at
+    // most one of its datagrams can arrive at a Quarter Stream ID nothing claims any more. One drop
+    // per session is therefore the whole of what a path can cause. A routing fault that drops
+    // datagrams in proportion to the datagrams sent rather than to the sessions opened stays
+    // caught. A Quarter-Stream-ID mix-up in the server's answers is the cross-talk check's to
+    // catch, below.
     //
-    // The relaxation is the shaping and nothing else: an unshaped run is still
-    // held to zero, and to no lost answer, since loopback loses none.
+    // The relaxation is the shaping and nothing else: an unshaped run is still held to zero, and to
+    // no lost answer, since loopback loses none.
     let udp_sessions = tally.udp_sessions.load(Ordering::Relaxed);
     match &shaper {
         None => assert_eq!(
@@ -819,9 +785,8 @@ async fn production_shapes_are_replayed() {
             "a CONNECT-UDP session waited out an answer that never came, on a path \
              that cannot lose one"
         );
-        // Every connection planned to outlive the run and still open at its
-        // end is the server's to end, and only those: the settle wait above
-        // has let every other one go.
+        // Every connection planned to outlive the run and still open at its end is the server's to
+        // end, and only those: the settle wait above has let every other one go.
         assert_eq!(
             summary.by_reason.get("drained").copied().unwrap_or(0),
             tally.outlived.load(Ordering::Relaxed),
@@ -831,8 +796,8 @@ async fn production_shapes_are_replayed() {
             tally.ended_outlive.load(Ordering::Relaxed),
         );
     }
-    // Both a tunnel handed another tunnel's bytes and an answer under an id no
-    // session of its connection claimed (`Router::route`).
+    // Both a tunnel handed another tunnel's bytes and an answer under an id no session of its
+    // connection claimed (`Router::route`).
     assert_eq!(
         tally.crosstalk.load(Ordering::Relaxed),
         0,

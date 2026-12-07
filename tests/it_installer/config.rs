@@ -1,5 +1,5 @@
-//! The generated configuration, `--print-config`, `--check-config` and the
-//! refusals of values the config cannot carry.
+//! The generated configuration, `--print-config`, `--check-config` and the refusals of values the
+//! config cannot carry.
 
 use super::*;
 
@@ -19,8 +19,8 @@ fn the_generated_configuration_is_valid() {
     assert_eq!(config.auth.users[0].username, "alice");
     assert_eq!(config.auth.users[0].password, "correct-horse-battery");
 
-    // And the result must be a configuration volto would actually start on. The
-    // certificate paths do not exist here, which is the only complaint allowed.
+    // And the result must be a configuration volto would actually start on. The certificate paths
+    // do not exist here, which is the only complaint allowed.
     let error = config
         .validate()
         .expect_err("the certificate does not exist in a checkout")
@@ -31,8 +31,8 @@ fn the_generated_configuration_is_valid() {
     );
 }
 
-/// The failure that would matter most: shipping a live config that still carries
-/// the example's placeholder password.
+/// The failure that would matter most: shipping a live config that still carries the example's
+/// placeholder password.
 #[test]
 fn the_placeholder_password_never_survives() {
     let text = generated_config(&[]);
@@ -42,8 +42,8 @@ fn the_placeholder_password_never_survives() {
         "the example placeholder password reached the generated config:\n{text}"
     );
 
-    // The installer's own refusal is the second layer. An example that still
-    // names the placeholder anywhere, a comment included, must be refused.
+    // The installer's own refusal is the second layer. An example that still names the placeholder
+    // anywhere, a comment included, must be refused.
     let root = scratch_tree("install", "placeholder", &[]);
     let script = plant_script_dir(&root, &format!("\n# {EXAMPLE_PLACEHOLDER_PASSWORD}\n"));
     let output = run_within_deadline(installer(&script).args(["--print-config", "-w", "hunter2"]));
@@ -79,8 +79,8 @@ fn generated_passwords_differ_between_runs() {
     );
 }
 
-/// The commented-out second user in the example must stay commented out: the
-/// substitution is anchored so it cannot turn a comment into a live credential.
+/// The commented-out second user in the example must stay commented out: the substitution is
+/// anchored so it cannot turn a comment into a live credential.
 #[test]
 fn the_example_comment_does_not_become_a_user() {
     let text = generated_config(&["-u", "bob", "-w", "hunter2"]);
@@ -97,10 +97,10 @@ fn the_example_comment_does_not_become_a_user() {
 
 /// The shipped config seeds the handshake timers for a long-haul path.
 ///
-/// Decision D43: an install derived from the example ships `initial_rtt_ms =
-/// 150`, sized for the ~60-100 ms paths a fronted deployment typically serves,
-/// while the compiled-in fallback stays RFC 9002's conservative 333. The pin is
-/// here because the installer derives every install from the example file.
+/// Decision D43: an install derived from the example ships `initial_rtt_ms = 150`, sized for the
+/// ~60-100 ms paths a fronted deployment typically serves, while the compiled-in fallback stays RFC
+/// 9002's conservative 333. The pin is here because the installer derives every install from the
+/// example file.
 #[test]
 fn the_shipped_config_seeds_a_long_haul_initial_rtt() {
     let config: Config = toml::from_str(&generated_config(&[])).expect("parses");
@@ -110,14 +110,13 @@ fn the_shipped_config_seeds_a_long_haul_initial_rtt() {
     assert_eq!(volto::config::DEFAULT_INITIAL_RTT_MS, 333);
 }
 
-/// Credentials full of characters that mean something to a regular expression,
-/// to `sed` or to a shell must reach the config unchanged.
+/// Credentials full of characters that mean something to a regular expression, to `sed` or to a
+/// shell must reach the config unchanged.
 ///
-/// The generated default is base64, so only an operator who chooses their own
-/// credentials ever exercises this, and every one of these characters is
-/// ordinary in a password. `generate_config` writes each value with `printf`
-/// as data, and `verify_config` must then find the line it just wrote as text,
-/// not as a pattern: `*` is the character that would break a pattern match.
+/// The generated default is base64, so only an operator who chooses their own credentials ever
+/// exercises this, and every one of these characters is ordinary in a password. `generate_config`
+/// writes each value with `printf` as data, and `verify_config` must then find the line it just
+/// wrote as text, not as a pattern: `*` is the character that would break a pattern match.
 #[test]
 fn credentials_with_metacharacters_reach_the_config_verbatim() {
     for (username, password) in [
@@ -144,14 +143,13 @@ fn credentials_with_metacharacters_reach_the_config_verbatim() {
     }
 }
 
-/// The characters a double-quoted TOML string cannot carry as written, and the
-/// usernames HTTP Basic cannot carry, must be refused by name.
+/// The characters a double-quoted TOML string cannot carry as written, and the usernames HTTP Basic
+/// cannot carry, must be refused by name.
 ///
-/// A `"` or a `\` in either value would write a config line that is not valid
-/// TOML, or one that means something else. A colon in a username cannot be told
-/// apart from the separator in an RFC 7617 credential, and an empty username
-/// names nobody. Each refusal must come from the check itself, on
-/// `--print-config` as on a real install.
+/// A `"` or a `\` in either value would write a config line that is not valid TOML, or one that
+/// means something else. A colon in a username cannot be told apart from the separator in an RFC
+/// 7617 credential, and an empty username names nobody. Each refusal must come from the check
+/// itself, on `--print-config` as on a real install.
 #[test]
 fn credentials_toml_or_http_basic_cannot_carry_are_refused() {
     for (argument, value, refusal) in [
@@ -174,10 +172,9 @@ fn credentials_toml_or_http_basic_cannot_carry_are_refused() {
     }
 }
 
-/// The Surge policy line carries the pair as `username=..., password=...` on
-/// one line, so a comma or any whitespace in either value cannot be expressed
-/// there. A value the policy line cannot carry would install a proxy Surge
-/// cannot reach with the credentials the installer just printed.
+/// The Surge policy line carries the pair as `username=..., password=...` on one line, so a comma
+/// or any whitespace in either value cannot be expressed there. A value the policy line cannot
+/// carry would install a proxy Surge cannot reach with the credentials the installer just printed.
 #[test]
 fn credentials_the_surge_policy_line_cannot_carry_are_refused() {
     for (argument, value) in [
@@ -196,9 +193,8 @@ fn credentials_the_surge_policy_line_cannot_carry_are_refused() {
     }
 }
 
-/// A port the install path would refuse must be refused before the print and
-/// check flags return, because those flags print or load the config that names
-/// it.
+/// A port the install path would refuse must be refused before the print and check flags return,
+/// because those flags print or load the config that names it.
 #[test]
 fn an_unusable_port_is_refused_before_the_print_and_check_flags() {
     let (ok, stdout, stderr) = print_config(&["-p", "99999"]);
@@ -225,11 +221,10 @@ fn an_unusable_port_is_refused_before_the_print_and_check_flags() {
     assert!(ok, "a usable port must still print a config: {stderr}");
 }
 
-/// The question this crate cannot answer for itself: parsing the generated text
-/// here proves *this* build reads it, and the host runs the binary the installer
-/// was handed. So the script asks that binary. This is the end-to-end shape of
-/// the answer: the generator, the shipped example and a real volto agree that
-/// what a first install writes is a file the service can start on.
+/// The question this crate cannot answer for itself: parsing the generated text here proves *this*
+/// build reads it, and the host runs the binary the installer was handed. So the script asks that
+/// binary. This is the end-to-end shape of the answer: the generator, the shipped example and a
+/// real volto agree that what a first install writes is a file the service can start on.
 #[test]
 fn the_generated_configuration_is_one_the_binary_can_load() {
     let root = install_root("accepts");
@@ -244,13 +239,12 @@ fn the_generated_configuration_is_one_the_binary_can_load() {
     );
 }
 
-/// The generated config is the shipped example with four values substituted,
-/// every table in it is `deny_unknown_fields`, and one key the binary does not
-/// know refuses the whole file rather than the key.
+/// The generated config is the shipped example with four values substituted, every table in it is
+/// `deny_unknown_fields`, and one key the binary does not know refuses the whole file rather than
+/// the key.
 ///
-/// The example is corrupted in a copy of the whole `script/` directory, not in
-/// the checkout: the installer resolves its siblings through `SCRIPT_DIR`, so
-/// they have to move together.
+/// The example is corrupted in a copy of the whole `script/` directory, not in the checkout: the
+/// installer resolves its siblings through `SCRIPT_DIR`, so they have to move together.
 #[test]
 fn an_example_the_binary_cannot_load_is_refused_in_the_binarys_own_words() {
     let root = install_root("refuses");
@@ -275,22 +269,21 @@ fn an_example_the_binary_cannot_load_is_refused_in_the_binarys_own_words() {
         "and the script must say what it did about it: {stderr}"
     );
 
-    // The check happens before anything is written, so a refusal leaves nothing
-    // for the "already exists, keeping it" branch to preserve on a later run.
+    // The check happens before anything is written, so a refusal leaves nothing for the "already
+    // exists, keeping it" branch to preserve on a later run.
     assert!(
         !root.join("etc/volto/config.toml").exists(),
         "a refused run must not leave a config behind"
     );
 }
 
-/// A binary that is not there must be refused with the flag that gets you out of
-/// it, not only with the advice to build one.
+/// A binary that is not there must be refused with the flag that gets you out of it, not only with
+/// the advice to build one.
 ///
-/// The default `./target/release/volto` is a checkout's path. Run out of an
-/// unpacked release tarball, the binary is `./volto` and the way out is
-/// `--binary ./volto`, so the message must name the flag.
-/// The same text guards the install path a few lines further down, which needs
-/// root and so cannot be reached from here; this covers the wording for both.
+/// The default `./target/release/volto` is a checkout's path. Run out of an unpacked release
+/// tarball, the binary is `./volto` and the way out is `--binary ./volto`, so the message must name
+/// the flag. The same text guards the install path a few lines further down, which needs root and
+/// so cannot be reached from here; this covers the wording for both.
 #[test]
 fn a_missing_binary_is_refused_with_the_flag_that_points_at_another_one() {
     let root = install_root("no-binary");
@@ -312,18 +305,15 @@ fn a_missing_binary_is_refused_with_the_flag_that_points_at_another_one() {
     );
 }
 
-/// The branch that decides whether the check may exist at all: a binary from
-/// before the flag.
+/// The branch that decides whether the check may exist at all: a binary from before the flag.
 ///
-/// Such a volto answers `--check-config` with clap's usage error, and reading
-/// that as "your configuration is broken" would turn every install with an older
-/// binary into a failure. So the flag is looked for by name in the binary's own
-/// `--help` before it is used, and a binary without it leaves the config
-/// unchecked.
+/// Such a volto answers `--check-config` with clap's usage error, and reading that as "your
+/// configuration is broken" would turn every install with an older binary into a failure. So the
+/// flag is looked for by name in the binary's own `--help` before it is used, and a binary without
+/// it leaves the config unchecked.
 ///
-/// The example carries the same unknown key as the test above, so a probe that
-/// silently stopped working would show up here as a refusal rather than as a
-/// quietly weaker check.
+/// The example carries the same unknown key as the test above, so a probe that silently stopped
+/// working would show up here as a refusal rather than as a quietly weaker check.
 #[test]
 fn a_binary_that_predates_the_flag_leaves_the_config_unchecked() {
     let root = install_root("too-old");
@@ -346,14 +336,13 @@ fn a_binary_that_predates_the_flag_leaves_the_config_unchecked() {
     );
 }
 
-/// Whether a user-id is short enough is volto's rule, not the installer's, and
-/// the installer spells the number out anyway so the refusal arrives before a
-/// certificate is generated. This is the only thing tying the two together.
+/// Whether a user-id is short enough is volto's rule, not the installer's, and the installer spells
+/// the number out anyway so the refusal arrives before a certificate is generated. This is the only
+/// thing tying the two together.
 ///
-/// `logfmt::MAX_TOKEN` is private to the crate, so the limit is asked of the
-/// server through `Config::validate` rather than repeated a fourth time. If it
-/// ever moves, the script keeps refusing at the old number and this fails,
-/// naming the literal to change.
+/// `logfmt::MAX_TOKEN` is private to the crate, so the limit is asked of the server through
+/// `Config::validate` rather than repeated a fourth time. If it ever moves, the script keeps
+/// refusing at the old number and this fails, naming the literal to change.
 #[test]
 fn the_username_limit_is_the_one_the_server_enforces() {
     let limit = longest_username_the_server_accepts();
@@ -378,8 +367,8 @@ fn the_username_limit_is_the_one_the_server_enforces() {
     );
 }
 
-/// The longest user-id `Config::validate` accepts, asked of the server rather
-/// than repeated from `logfmt::MAX_TOKEN`, which the test crate cannot see.
+/// The longest user-id `Config::validate` accepts, asked of the server rather than repeated from
+/// `logfmt::MAX_TOKEN`, which the test crate cannot see.
 fn longest_username_the_server_accepts() -> usize {
     (1..256)
         .take_while(|length| server_accepts_username(&"u".repeat(*length)))
@@ -388,9 +377,8 @@ fn longest_username_the_server_accepts() -> usize {
 
 /// Whether the server's user-id length rule lets `name` through.
 ///
-/// The certificate paths deliberately do not exist, and that complaint comes
-/// after the `[auth]` rules, so any error but the length one means the name got
-/// past the rule being probed.
+/// The certificate paths deliberately do not exist, and that complaint comes after the `[auth]`
+/// rules, so any error but the length one means the name got past the rule being probed.
 fn server_accepts_username(name: &str) -> bool {
     let text = format!(
         "[server]\n\

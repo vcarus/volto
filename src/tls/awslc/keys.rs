@@ -1,18 +1,15 @@
 //! QUIC packet protection from TLS traffic secrets (RFC 9001 §5).
 //!
-//! AWS-LC's QUIC interface hands over traffic secrets and the negotiated
-//! cipher, and leaves the packet protection to the caller. This module turns a
-//! secret into the four things quinn asks for: a packet key, a header
-//! protection key, the Initial keys of a connection ID, and the key update
-//! secret. It is safe code over aws-lc-rs, which is linked from the same AWS-LC
-//! build as libssl, and it uses the same AEAD and header protection primitives
-//! rustls's QUIC keys use.
+//! AWS-LC's QUIC interface hands over traffic secrets and the negotiated cipher, and leaves the
+//! packet protection to the caller. This module turns a secret into the four things quinn asks for:
+//! a packet key, a header protection key, the Initial keys of a connection ID, and the key update
+//! secret. It is safe code over aws-lc-rs, which is linked from the same AWS-LC build as libssl,
+//! and it uses the same AEAD and header protection primitives rustls's QUIC keys use.
 //!
-//! rustls cannot build a packet key from a secret it did not derive
-//! (`KeyBuilder`, `Secrets::new` and `AeadKey::with_length` are `pub(crate)`),
-//! and neither quinn nor rustls exports the Retry key, so every level's keys
-//! are made here, the Initial and Retry keys included. The unit tests below
-//! check every value against RFC 9001 Appendix A.
+//! rustls cannot build a packet key from a secret it did not derive (`KeyBuilder`, `Secrets::new`
+//! and `AeadKey::with_length` are `pub(crate)`), and neither quinn nor rustls exports the Retry
+//! key, so every level's keys are made here, the Initial and Retry keys included. The unit tests
+//! below check every value against RFC 9001 Appendix A.
 
 #![forbid(unsafe_code)]
 
@@ -76,10 +73,9 @@ impl Suite {
         }
     }
 
-    /// RFC 9001 §6.6, "For AEAD_AES_128_GCM and AEAD_AES_256_GCM, the
-    /// confidentiality limit is 2^23 encrypted packets", and "For
-    /// AEAD_CHACHA20_POLY1305, the confidentiality limit is greater than the
-    /// number of possible packets (2^62) and so can be disregarded."
+    /// RFC 9001 §6.6, "For AEAD_AES_128_GCM and AEAD_AES_256_GCM, the confidentiality limit is 2^23
+    /// encrypted packets", and "For AEAD_CHACHA20_POLY1305, the confidentiality limit is greater
+    /// than the number of possible packets (2^62) and so can be disregarded."
     fn confidentiality_limit(self) -> u64 {
         match self {
             Self::Aes128GcmSha256 | Self::Aes256GcmSha384 => 1 << 23,
@@ -87,9 +83,9 @@ impl Suite {
         }
     }
 
-    /// RFC 9001 §6.6, "For AEAD_AES_128_GCM and AEAD_AES_256_GCM, the
-    /// integrity limit is 2^52 invalid packets" and "For
-    /// AEAD_CHACHA20_POLY1305, the integrity limit is 2^36 invalid packets".
+    /// RFC 9001 §6.6, "For AEAD_AES_128_GCM and AEAD_AES_256_GCM, the integrity limit is 2^52
+    /// invalid packets" and "For AEAD_CHACHA20_POLY1305, the integrity limit is 2^36 invalid
+    /// packets".
     fn integrity_limit(self) -> u64 {
         match self {
             Self::Aes128GcmSha256 | Self::Aes256GcmSha384 => 1 << 52,
@@ -98,12 +94,11 @@ impl Suite {
     }
 }
 
-/// The longest key [`Suite::key_len`] gives, so a key is derived into a
-/// buffer on the stack.
+/// The longest key [`Suite::key_len`] gives, so a key is derived into a buffer on the stack.
 const MAX_KEY_LEN: usize = 32;
 
-/// QUIC versions this provider derives keys for, which are the ones quinn's
-/// own rustls provider accepts.
+/// QUIC versions this provider derives keys for, which are the ones quinn's own rustls provider
+/// accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Version {
     /// QUIC version 1 (RFC 9000).
@@ -113,9 +108,8 @@ pub(crate) enum Version {
 }
 
 impl Version {
-    /// The same mapping as quinn-proto's `interpret_version`
-    /// (`src/crypto/rustls.rs`), so this provider accepts exactly the versions
-    /// the rustls provider it replaces accepted.
+    /// The same mapping as quinn-proto's `interpret_version` (`src/crypto/rustls.rs`), so this
+    /// provider accepts exactly the versions the rustls provider it replaces accepted.
     pub(crate) fn from_wire(version: u32) -> Option<Self> {
         match version {
             0xff00_001d..=0xff00_0020 => Some(Self::Draft),
@@ -126,15 +120,13 @@ impl Version {
 
     fn initial_salt(self) -> &'static [u8; 20] {
         match self {
-            // RFC 9001 §5.2: "initial_salt =
-            // 0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a".
+            // RFC 9001 §5.2: "initial_salt = 0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a".
             Self::V1 => &[
                 0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8,
                 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
             ],
-            // Drafts 29 to 32 of the QUIC TLS document: the value of
-            // rustls's `quic::Version::V1Draft` `initial_salt`. Not an RFC, so
-            // not quoted.
+            // Drafts 29 to 32 of the QUIC TLS document: the value of rustls's
+            // `quic::Version::V1Draft` `initial_salt`. Not an RFC, so not quoted.
             Self::Draft => &[
                 0xaf, 0xbf, 0xec, 0x28, 0x99, 0x93, 0xd2, 0x4c, 0x9e, 0x97, 0x86, 0xf1, 0x9c, 0x61,
                 0x11, 0xe0, 0x43, 0x90, 0xa8, 0x99,
@@ -145,8 +137,8 @@ impl Version {
     fn retry_key_and_nonce(self) -> (&'static [u8; 16], &'static [u8; 12]) {
         match self {
             // RFC 9001 §5.8: "The secret key, K, is 128 bits equal to
-            // 0xbe0c690b9f66575a1d766b54e368c84e." and "The nonce, N, is 96
-            // bits equal to 0x461599d35d632bf2239825bb."
+            // 0xbe0c690b9f66575a1d766b54e368c84e." and "The nonce, N, is 96 bits equal to
+            // 0x461599d35d632bf2239825bb."
             Self::V1 => (
                 &[
                     0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3,
@@ -156,8 +148,8 @@ impl Version {
                     0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb,
                 ],
             ),
-            // quinn-proto's `RETRY_INTEGRITY_KEY_DRAFT` and
-            // `RETRY_INTEGRITY_NONCE_DRAFT` (`src/crypto/rustls.rs`).
+            // quinn-proto's `RETRY_INTEGRITY_KEY_DRAFT` and `RETRY_INTEGRITY_NONCE_DRAFT`
+            // (`src/crypto/rustls.rs`).
             Self::Draft => (
                 &[
                     0xcc, 0xce, 0x18, 0x7e, 0xd0, 0x9a, 0x09, 0xd0, 0x57, 0x28, 0x15, 0x5a, 0x6c,
@@ -180,8 +172,8 @@ impl hkdf::KeyType for Len {
     }
 }
 
-/// HKDF-Expand-Label from RFC 8446 §7.1 with an empty context, which is the
-/// only form RFC 9001 uses.
+/// HKDF-Expand-Label from RFC 8446 §7.1 with an empty context, which is the only form RFC 9001
+/// uses.
 fn expand_label(alg: hkdf::Algorithm, secret: &[u8], label: &[u8], out: &mut [u8]) {
     let prk = hkdf::Prk::new_less_safe(alg, secret);
     expand_label_prk(&prk, label, out);
@@ -189,8 +181,8 @@ fn expand_label(alg: hkdf::Algorithm, secret: &[u8], label: &[u8], out: &mut [u8
 
 fn expand_label_prk(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) {
     const PREFIX: &[u8] = b"tls13 ";
-    // Every caller in this module passes a fixed label and a length of at most
-    // 48 bytes, so both narrowings hold; a failure is a programming error.
+    // Every caller in this module passes a fixed label and a length of at most 48 bytes, so both
+    // narrowings hold; a failure is a programming error.
     let length = u16::try_from(out.len()).expect("HKDF output length fits a u16");
     let label_len = u8::try_from(PREFIX.len() + label.len()).expect("label fits a u8");
     let length = length.to_be_bytes();
@@ -202,9 +194,9 @@ fn expand_label_prk(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) {
 
 /// One direction's traffic secret, with the suite that derived it.
 ///
-/// The bytes are cleared when the value is dropped, so a secret that libssl
-/// handed over and quinn no longer needs does not stay in freed memory. It is
-/// not `Clone`, so a secret is not copied by accident.
+/// The bytes are cleared when the value is dropped, so a secret that libssl handed over and quinn
+/// no longer needs does not stay in freed memory. It is not `Clone`, so a secret is not copied by
+/// accident.
 pub(crate) struct Secret {
     pub(crate) suite: Suite,
     pub(crate) bytes: Zeroizing<Vec<u8>>,
@@ -247,8 +239,8 @@ impl Secret {
     }
 }
 
-/// quinn's `Keys` for one packet number space, from the local (write) and the
-/// remote (read) secret of that space.
+/// quinn's `Keys` for one packet number space, from the local (write) and the remote (read) secret
+/// of that space.
 pub(crate) fn keys(local: &Secret, remote: &Secret) -> Keys {
     Keys {
         header: KeyPair {
@@ -294,8 +286,8 @@ fn initial_secret(prk: &hkdf::Prk, label: &[u8]) -> Secret {
     }
 }
 
-/// The keys a client protects its Initial packets with: the half of the
-/// Initial keys a server reads with.
+/// The keys a client protects its Initial packets with: the half of the Initial keys a server reads
+/// with.
 pub(crate) struct ClientInitialKeys {
     pub(crate) header: Box<dyn HeaderKey>,
     pub(crate) packet: Box<dyn PacketKey>,
@@ -303,10 +295,9 @@ pub(crate) struct ClientInitialKeys {
 
 /// The client's Initial keys of `dst_cid`, without the server's.
 ///
-/// For the socket gate, which opens a client's Initial and sends nothing. The
-/// server's secret and its three keys are four of the nine HKDF operations
-/// [`initial_keys`] runs, and the gate pays for a derivation on every first
-/// packet, before any peer is known.
+/// For the socket gate, which opens a client's Initial and sends nothing. The server's secret and
+/// its three keys are four of the nine HKDF operations [`initial_keys`] runs, and the gate pays for
+/// a derivation on every first packet, before any peer is known.
 pub(crate) fn client_initial_keys(version: Version, dst_cid: &[u8]) -> ClientInitialKeys {
     let client = initial_secret(&initial_prk(version, dst_cid), b"client in");
     ClientInitialKeys {
@@ -328,8 +319,8 @@ pub(crate) fn initial_keys(version: Version, dst_cid: &[u8], side: Side) -> Keys
 pub(crate) fn retry_tag(version: Version, orig_dst_cid: &[u8], packet: &[u8]) -> [u8; 16] {
     let (key, nonce) = version.retry_key_and_nonce();
     let mut pseudo = Vec::with_capacity(1 + orig_dst_cid.len() + packet.len());
-    // A connection ID is at most 20 bytes (RFC 9000 §17.2), which quinn's
-    // `ConnectionId` enforces, so its length fits a byte.
+    // A connection ID is at most 20 bytes (RFC 9000 §17.2), which quinn's `ConnectionId` enforces,
+    // so its length fits a byte.
     pseudo.push(u8::try_from(orig_dst_cid.len()).expect("a connection ID is at most 20 bytes"));
     pseudo.extend_from_slice(orig_dst_cid);
     pseudo.extend_from_slice(packet);
@@ -351,20 +342,18 @@ pub(crate) fn retry_tag(version: Version, orig_dst_cid: &[u8], packet: &[u8]) ->
 /// A packet protection key: an AEAD key and the IV it is nonced from.
 struct AeadPacketKey {
     key: LessSafeKey,
-    /// A plain array rather than `Zeroizing`, unlike the key and the secrets.
-    /// RFC 9001 §5.3 uses the IV only to form each packet's nonce: "The
-    /// exclusive OR of the padded packet number and the IV forms the AEAD
-    /// nonce." The protection rests on the key; a nonce has to be unique, not
+    /// A plain array rather than `Zeroizing`, unlike the key and the secrets. RFC 9001 §5.3 uses
+    /// the IV only to form each packet's nonce: "The exclusive OR of the padded packet number and
+    /// the IV forms the AEAD nonce." The protection rests on the key; a nonce has to be unique, not
     /// secret, so the IV is not key material. Our own reading.
     iv: [u8; 12],
     suite: Suite,
 }
 
 impl AeadPacketKey {
-    /// RFC 9001 §5.3: "The 62 bits of the reconstructed QUIC packet number in
-    /// network byte order are left-padded with zeros to the size of the IV.
-    /// The exclusive OR of the padded packet number and the IV forms the AEAD
-    /// nonce."
+    /// RFC 9001 §5.3: "The 62 bits of the reconstructed QUIC packet number in network byte order
+    /// are left-padded with zeros to the size of the IV. The exclusive OR of the padded packet
+    /// number and the IV forms the AEAD nonce."
     fn nonce(&self, packet: u64) -> Nonce {
         let mut nonce = self.iv;
         for (byte, pn) in nonce[4..].iter_mut().zip(packet.to_be_bytes()) {
@@ -418,14 +407,13 @@ impl PacketKey for AeadPacketKey {
 struct AeadHeaderKey(aead::quic::HeaderProtectionKey);
 
 impl AeadHeaderKey {
-    /// Applies or removes the mask; the two differ only in when the packet
-    /// number length is read from the first byte.
+    /// Applies or removes the mask; the two differ only in when the packet number length is read
+    /// from the first byte.
     ///
-    /// Indexes `packet` up to `pn_offset + 4 + sample_size()` without a check.
-    /// Both callers make that length certain first: quinn-proto refuses a
-    /// shorter packet before it removes header protection (`decrypt_header`),
-    /// and the socket gate's `open_with` hands over a copy of exactly that
-    /// length.
+    /// Indexes `packet` up to `pn_offset + 4 + sample_size()` without a check. Both callers make
+    /// that length certain first: quinn-proto refuses a shorter packet before it removes header
+    /// protection (`decrypt_header`), and the socket gate's `open_with` hands over a copy of
+    /// exactly that length.
     fn xor_in_place(&self, pn_offset: usize, packet: &mut [u8], encrypting: bool) {
         let sample_at = pn_offset + 4;
         let sample_len = self.sample_size();
@@ -474,8 +462,7 @@ mod tests {
 
     const CID: &str = "8394c8f03e515708";
 
-    /// A.1: client_initial_secret and server_initial_secret, and the key, iv
-    /// and hp of each.
+    /// A.1: client_initial_secret and server_initial_secret, and the key, iv and hp of each.
     #[test]
     fn initial_secrets_and_keys_match_appendix_a1() {
         let (client, server) = initial_secrets(Version::V1, &hex(CID));
@@ -519,8 +506,8 @@ mod tests {
         );
     }
 
-    /// A.2, header protection: "sample = d1b1c98dd7689fb8ec11d242b123dc9b",
-    /// "mask = AES-ECB(hp, sample)[0..4] = 437b9aec36".
+    /// A.2, header protection: "sample = d1b1c98dd7689fb8ec11d242b123dc9b", "mask = AES-ECB(hp,
+    /// sample)[0..4] = 437b9aec36".
     #[test]
     fn client_initial_header_protection_matches_appendix_a2() {
         let (client, _) = initial_secrets(Version::V1, &hex(CID));
@@ -538,10 +525,9 @@ mod tests {
         assert_eq!(packet[..header.len()], header[..]);
     }
 
-    /// A.2: the whole client Initial, sealed with the client's Initial keys,
-    /// which is how `gate::sealed_initial` seals a client's packet, and opened
-    /// again with the same keys, which is how the socket gate opens one
-    /// (`tls::client_initial_keys` is this call).
+    /// A.2: the whole client Initial, sealed with the client's Initial keys, which is how
+    /// `gate::sealed_initial` seals a client's packet, and opened again with the same keys, which
+    /// is how the socket gate opens one (`tls::client_initial_keys` is this call).
     #[test]
     fn client_initial_packet_matches_appendix_a2() {
         let keys = client_initial_keys(Version::V1, &hex(CID));
@@ -617,8 +603,8 @@ mod tests {
         assert_eq!(&body[..], &payload[..]);
     }
 
-    /// A.3: the whole server Initial, sealed with the server Initial keys
-    /// through the trait objects quinn calls.
+    /// A.3: the whole server Initial, sealed with the server Initial keys through the trait objects
+    /// quinn calls.
     #[test]
     fn server_initial_packet_matches_appendix_a3() {
         let keys = initial_keys(Version::V1, &hex(CID), Side::Server);
@@ -662,8 +648,8 @@ mod tests {
         assert_eq!(&body[..], &payload[..]);
     }
 
-    /// A.4: "ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f
-    /// 0f2496ba", whose last 16 bytes are the tag over the rest.
+    /// A.4: "ff000000010008f067a5502a4262b574 6f6b656e04a265ba2eff4d829058fb3f 0f2496ba", whose
+    /// last 16 bytes are the tag over the rest.
     #[test]
     fn retry_tag_matches_appendix_a4() {
         let retry =
@@ -672,8 +658,8 @@ mod tests {
         assert_eq!(retry_tag(Version::V1, &hex(CID), body)[..], tag[..]);
     }
 
-    /// A.5: the ChaCha20-Poly1305 short header packet, and the "quic ku"
-    /// secret, which is the key update this provider performs.
+    /// A.5: the ChaCha20-Poly1305 short header packet, and the "quic ku" secret, which is the key
+    /// update this provider performs.
     #[test]
     fn chacha20_short_header_and_key_update_match_appendix_a5() {
         let secret = Secret {

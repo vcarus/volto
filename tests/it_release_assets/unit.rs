@@ -8,20 +8,18 @@ use super::*;
 
 /// The unit must let libc resolution open every address family it may need.
 ///
-/// `RestrictAddressFamilies=AF_INET AF_INET6` covered the sockets volto opens
-/// itself and nothing else. The own-address check is one of those: it binds an
-/// AF_INET or AF_INET6 socket and needs neither extra family. Every build also
-/// sends READY=1 and WATCHDOG=1 on an AF_UNIX datagram socket, so a unit
-/// without AF_UNIX fails every start at `TimeoutStartSec`. In a glibc build
-/// getaddrinfo resolves through NSS modules, and on a host whose nsswitch.conf
-/// names `resolve` or `myhostname` those modules open AF_UNIX and AF_NETLINK
-/// sockets. A denied family can fail the lookup and the tunnel with it. The
-/// static musl release binary has no NSS, but one unit serves both builds. The
-/// unit is the only place that restriction is expressed.
+/// `RestrictAddressFamilies=AF_INET AF_INET6` covered the sockets volto opens itself and nothing
+/// else. The own-address check is one of those: it binds an AF_INET or AF_INET6 socket and needs
+/// neither extra family. Every build also sends READY=1 and WATCHDOG=1 on an AF_UNIX datagram
+/// socket, so a unit without AF_UNIX fails every start at `TimeoutStartSec`. In a glibc build
+/// getaddrinfo resolves through NSS modules, and on a host whose nsswitch.conf names `resolve` or
+/// `myhostname` those modules open AF_UNIX and AF_NETLINK sockets. A denied family can fail the
+/// lookup and the tunnel with it. The static musl release binary has no NSS, but one unit serves
+/// both builds. The unit is the only place that restriction is expressed.
 #[test]
 fn the_unit_allows_the_address_families_name_resolution_needs() {
-    // systemd applies a later `RestrictAddressFamilies=` line on top of the
-    // first, so there is exactly one.
+    // systemd applies a later `RestrictAddressFamilies=` line on top of the first, so there is
+    // exactly one.
     let directives = unit_directives();
     let lines: Vec<&str> = directives
         .iter()
@@ -39,8 +37,8 @@ fn the_unit_allows_the_address_families_name_resolution_needs() {
              allows {families:?}"
         );
     }
-    // And nothing else: each further family is one more kind of socket the
-    // sandbox lets a compromised server open.
+    // And nothing else: each further family is one more kind of socket the sandbox lets a
+    // compromised server open.
     let mut allowed = families.clone();
     allowed.sort_unstable();
     assert_eq!(
@@ -51,8 +49,8 @@ fn the_unit_allows_the_address_families_name_resolution_needs() {
     );
 }
 
-/// The directives `script/masque.service` sets, one `Key=value` per entry, from
-/// the lines that are not comments.
+/// The directives `script/masque.service` sets, one `Key=value` per entry, from the lines that are
+/// not comments.
 fn unit_directives() -> Vec<String> {
     read_text(&repo_root().join("script/masque.service"))
         .lines()
@@ -62,21 +60,19 @@ fn unit_directives() -> Vec<String> {
         .collect()
 }
 
-/// The unit carries the hardening the binary tolerates and none of the
-/// directives that break it; the reason for each directive is beside it in
-/// `script/masque.service`.
+/// The unit carries the hardening the binary tolerates and none of the directives that break it;
+/// the reason for each directive is beside it in `script/masque.service`.
 #[test]
 fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
     let directives = unit_directives();
 
-    // systemd keeps the last assignment of a single-valued key, so each of
-    // these is judged by its last line. The table is every single-valued
-    // directive of the unit's [Service] section that limits the server or
-    // decides how it is stopped; the sandbox lines are here one by one
-    // because nothing at run time fails when one of them goes.
+    // systemd keeps the last assignment of a single-valued key, so each of these is judged by its
+    // last line. The table is every single-valued directive of the unit's [Service] section that
+    // limits the server or decides how it is stopped; the sandbox lines are here one by one because
+    // nothing at run time fails when one of them goes.
     for (key, expected) in [
-        // Not `notify-reload`: it changes how `systemctl reload` reaches the
-        // server, and the server implements none of it (D124).
+        // Not `notify-reload`: it changes how `systemctl reload` reaches the server, and the server
+        // implements none of it (D124).
         ("Type", "notify"),
         ("TimeoutStartSec", "15"),
         ("WatchdogSec", "60"),
@@ -119,8 +115,8 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         );
     }
 
-    // A list-valued key accumulates its lines, and an empty assignment resets
-    // it, so each expected line is there and no reset is.
+    // A list-valued key accumulates its lines, and an empty assignment resets it, so each expected
+    // line is there and no reset is.
     for expected in [
         "AmbientCapabilities=CAP_NET_BIND_SERVICE",
         "CapabilityBoundingSet=CAP_NET_BIND_SERVICE",
@@ -148,11 +144,11 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         "PrivateNetwork=",
         "IPAddressDeny=",
         "SocketBindDeny=",
-        // `Type=notify` makes it `main`; `all` would let any process of the
-        // unit report readiness for the server.
+        // `Type=notify` makes it `main`; `all` would let any process of the unit report readiness
+        // for the server.
         "NotifyAccess=",
-        // A watchdog timeout is systemd's default SIGABRT, and whether it
-        // leaves a core file is the host's setting, not the unit's (D124).
+        // A watchdog timeout is systemd's default SIGABRT, and whether it leaves a core file is the
+        // host's setting, not the unit's (D124).
         "WatchdogSignal=",
         "LimitCORE=",
     ] {
@@ -162,10 +158,9 @@ fn the_unit_carries_the_safe_hardening_and_nothing_that_breaks_the_binary() {
         );
     }
 
-    // systemd takes the default action from the first `SystemCallFilter=`
-    // line. If that line is a `~` list, every call it does not name is
-    // allowed, and the `@system-service` line after it only removes names from
-    // the deny list: the filter is gone.
+    // systemd takes the default action from the first `SystemCallFilter=` line. If that line is a
+    // `~` list, every call it does not name is allowed, and the `@system-service` line after it
+    // only removes names from the deny list: the filter is gone.
     let filters: Vec<&String> = directives
         .iter()
         .filter(|line| line.starts_with("SystemCallFilter="))

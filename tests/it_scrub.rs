@@ -1,44 +1,37 @@
 //! The tracked tree must stay scrubbed.
 //!
-//! This repository is public, and the development notes it grew out of are not:
-//! they carry a private identity, a production topology, real addresses and
-//! ports, and prose in another script. `dev_docs/` is gitignored, but that only
-//! stops the obvious mistake. A quoted line pasted into a comment, a doc copied
-//! to `docs/`, or a commit made from the wrong file is irreversible once it is
-//! pushed (GitHub keeps caches and forks).
+//! This repository is public, and the development notes it grew out of are not: they carry a
+//! private identity, a production topology, real addresses and ports, and prose in another script.
+//! `dev_docs/` is gitignored, but that only stops the obvious mistake. A quoted line pasted into a
+//! comment, a doc copied to `docs/`, or a commit made from the wrong file is irreversible once it
+//! is pushed (GitHub keeps caches and forks).
 //!
-//! The gate scans what the next commit can carry: the working copy of every
-//! file git tracks or would add (`git ls-files --cached --others
-//! --exclude-standard`), and the staged copy of every file whose index entry
-//! differs from its working copy. Ignored files, `dev_docs/` and `CLAUDE.md`
-//! among them, are outside it. Two checks run over the path of each file as
-//! well as its contents:
+//! The gate scans what the next commit can carry: the working copy of every file git tracks or
+//! would add (`git ls-files --cached --others --exclude-standard`), and the staged copy of every
+//! file whose index entry differs from its working copy. Ignored files, `dev_docs/` and `CLAUDE.md`
+//! among them, are outside it. Two checks run over the path of each file as well as its contents:
 //!
-//! * CJK characters and the scripts written alongside them, which are
-//!   self-describing and can be spelled out here as escapes, so this file stays
-//!   clean of them itself. A file must be UTF-8, because text in a legacy CJK
-//!   encoding never is; the one exception is a file whose extension is on
-//!   [`BINARY_EXTENSIONS`].
-//! * A list of private literals, which cannot be written down in a public
-//!   repository at all. They come from outside the tree: `VOLTO_SCRUB_PATTERNS`
-//!   (`|`-separated, from a repository secret in CI) and, on the dev host, the
-//!   gitignored `dev_docs/scrub-patterns.txt`. They are searched for in the raw
-//!   bytes of every file, binary ones included, without regard to letter case.
-//!   A PNG may carry no compressed text chunk, whose bytes a search cannot see.
-//!   Matches are reported by file and line with the pattern *redacted*: CI logs
-//!   are public too.
+//! * CJK characters and the scripts written alongside them, which are self-describing and can be
+//!   spelled out here as escapes, so this file stays clean of them itself. A file must be UTF-8,
+//!   because text in a legacy CJK encoding never is; the one exception is a file whose extension is
+//!   on [`BINARY_EXTENSIONS`].
+//! * A list of private literals, which cannot be written down in a public repository at all. They
+//!   come from outside the tree: `VOLTO_SCRUB_PATTERNS` (`|`-separated, from a repository secret in
+//!   CI) and, on the dev host, the gitignored `dev_docs/scrub-patterns.txt`. They are searched for
+//!   in the raw bytes of every file, binary ones included, without regard to letter case. A PNG may
+//!   carry no compressed text chunk, whose bytes a search cannot see. Matches are reported by file
+//!   and line with the pattern *redacted*: CI logs are public too.
 //!
-//! The presence of `dev_docs/` marks the dev host, the one place where the gate
-//! runs before a push. There every way the gate could stop short fails the
-//! test: a missing or empty word list, a `git` that fails, a listing shorter
-//! than [`TRACKED_FLOOR`], or a listed file that cannot be read. A push to the
-//! canonical repository fails the same way, since the secret must be there.
-//! Anywhere else (a fork, a fork's or Dependabot's pull request) the word list does not
-//! exist, so the literal check is skipped and the CJK check still runs.
+//! The presence of `dev_docs/` marks the dev host, the one place where the gate runs before a push.
+//! There every way the gate could stop short fails the test: a missing or empty word list, a `git`
+//! that fails, a listing shorter than [`TRACKED_FLOOR`], or a listed file that cannot be read. A
+//! push to the canonical repository fails the same way, since the secret must be there. Anywhere
+//! else (a fork, a fork's or Dependabot's pull request) the word list does not exist, so the
+//! literal check is skipped and the CJK check still runs.
 //!
-//! Which of these ran is one line, written to the test's output and, when CI
-//! names a step summary in `GITHUB_STEP_SUMMARY`, appended to it, so a run
-//! that passed shows whether it checked the word list too.
+//! Which of these ran is one line, written to the test's output and, when CI names a step summary
+//! in `GITHUB_STEP_SUMMARY`, appended to it, so a run that passed shows whether it checked the word
+//! list too.
 
 #[path = "common/scripts.rs"]
 mod scripts;
@@ -55,15 +48,13 @@ use scripts::{Scratch, repo_root, scratch_tree};
 
 /// Ranges that no scanned file may contain.
 ///
-/// Hangul Jamo and its two extensions, the enclosed alphanumerics (the circled
-/// digits used as markers in notes), the whole CJK run from the radicals
-/// through the compatibility block (Kangxi radicals, ideographic description
-/// characters, symbols and punctuation, kana, Bopomofo and enclosed CJK forms
-/// are all inside it), the ideograph blocks and the compatibility ideographs,
-/// Hangul syllables, the vertical and compatibility forms, fullwidth and
-/// halfwidth forms, the enclosed ideographic supplement, and the ideographs of
-/// planes 2 and 3. So the check covers the scripts the notes are written in,
-/// their neighbours and their markers, not only Han characters.
+/// Hangul Jamo and its two extensions, the enclosed alphanumerics (the circled digits used as
+/// markers in notes), the whole CJK run from the radicals through the compatibility block (Kangxi
+/// radicals, ideographic description characters, symbols and punctuation, kana, Bopomofo and
+/// enclosed CJK forms are all inside it), the ideograph blocks and the compatibility ideographs,
+/// Hangul syllables, the vertical and compatibility forms, fullwidth and halfwidth forms, the
+/// enclosed ideographic supplement, and the ideographs of planes 2 and 3. So the check covers the
+/// scripts the notes are written in, their neighbours and their markers, not only Han characters.
 const CJK_RANGES: [(char, char); 13] = [
     ('\u{1100}', '\u{11ff}'),
     ('\u{2460}', '\u{24ff}'),
@@ -86,8 +77,8 @@ fn is_cjk(ch: char) -> bool {
         .any(|(first, last)| ch >= *first && ch <= *last)
 }
 
-/// One character of each block around the ideographs that the check covers,
-/// and two that it must not flag: a letter and the emoji variation selector.
+/// One character of each block around the ideographs that the check covers, and two that it must
+/// not flag: a letter and the emoji variation selector.
 #[test]
 fn the_cjk_ranges_cover_the_blocks_around_the_ideographs() {
     for ch in [
@@ -108,17 +99,16 @@ fn the_cjk_ranges_cover_the_blocks_around_the_ideographs() {
     }
 }
 
-/// The extensions of the files that are not text. Their contents are still
-/// searched for the private literals, as raw bytes; only the UTF-8 requirement
-/// and the CJK check of the contents skip them, because compressed data
-/// decodes into CJK characters by chance.
+/// The extensions of the files that are not text. Their contents are still searched for the private
+/// literals, as raw bytes; only the UTF-8 requirement and the CJK check of the contents skip them,
+/// because compressed data decodes into CJK characters by chance.
 const BINARY_EXTENSIONS: [&str; 1] = ["png"];
 
 /// Fewer listed files than this is a listing that went wrong, not a tree.
 const TRACKED_FLOOR: usize = 100;
 
-/// The id of the canonical repository on GitHub, which a rename or a transfer
-/// keeps and a fork does not share.
+/// The id of the canonical repository on GitHub, which a rename or a transfer keeps and a fork does
+/// not share.
 const CANONICAL_REPOSITORY_ID: &str = "1333836681";
 
 /// The word list on the dev host, a path `CLAUDE.md` fixes.
@@ -155,27 +145,25 @@ impl Gate<'_> {
     }
 }
 
-/// Whether this is GitHub Actions running a `push` in the repository that owns
-/// the secret.
+/// Whether this is GitHub Actions running a `push` in the repository that owns the secret.
 ///
-/// Only there is an empty pattern list a failure away from the dev host: a fork
-/// has no secret, and a pull request, Dependabot's included, runs without
-/// repository secrets by design, so both fall back to the CJK check alone.
+/// Only there is an empty pattern list a failure away from the dev host: a fork has no secret, and
+/// a pull request, Dependabot's included, runs without repository secrets by design, so both fall
+/// back to the CJK check alone.
 fn is_push_to_canonical_repository() -> bool {
     std::env::var("GITHUB_EVENT_NAME").as_deref() == Ok("push")
         && std::env::var("GITHUB_REPOSITORY_ID").as_deref() == Ok(CANONICAL_REPOSITORY_ID)
 }
 
-/// One file the next commit can carry: its path as git lists it, and each copy
-/// of its contents the commit could take.
+/// One file the next commit can carry: its path as git lists it, and each copy of its contents the
+/// commit could take.
 struct Listed {
-    /// The path as UTF-8, with anything invalid replaced, for messages and the
-    /// CJK check.
+    /// The path as UTF-8, with anything invalid replaced, for messages and the CJK check.
     path: String,
     /// The path's raw bytes, for the literal check.
     path_bytes: Vec<u8>,
-    /// The working copy and the staged copy, each with its label. Empty for a
-    /// directory, which is another repository's.
+    /// The working copy and the staged copy, each with its label. Empty for a directory, which is
+    /// another repository's.
     copies: Vec<(&'static str, Vec<u8>)>,
 }
 
@@ -223,8 +211,8 @@ fn paths_of(stdout: &[u8]) -> BTreeSet<Vec<u8>> {
         .collect()
 }
 
-/// What the next commit can carry, `Ok(None)` when the gate is skipped here,
-/// and `Err` when it cannot run where it must.
+/// What the next commit can carry, `Ok(None)` when the gate is skipped here, and `Err` when it
+/// cannot run where it must.
 fn listing(gate: &Gate) -> Result<Option<Vec<Listed>>, String> {
     let skip_or_fail = |reason: String| {
         if gate.must_run() {
@@ -262,8 +250,8 @@ fn listing(gate: &Gate) -> Result<Option<Vec<Listed>>, String> {
         let path = String::from_utf8_lossy(&path_bytes).into_owned();
         let on_disk = gate.root.join(&path);
         let mut copies = Vec::new();
-        // A symbolic link is committed as the text of its target, which is
-        // what is read here; `fs::read` would follow it.
+        // A symbolic link is committed as the text of its target, which is what is read here;
+        // `fs::read` would follow it.
         let working = match fs::symlink_metadata(&on_disk) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Ok(meta) if meta.is_dir() => Ok(None),
@@ -305,12 +293,10 @@ fn push_pattern(patterns: &mut Vec<String>, candidate: &str) {
     }
 }
 
-/// The literals to look for, from outside the tree, in lower case. Never
-/// printed anywhere.
+/// The literals to look for, from outside the tree, in lower case. Never printed anywhere.
 ///
-/// On the dev host the word list must exist and name at least one literal, and
-/// on a push to the canonical repository the secret must; anywhere else an
-/// empty list skips the literal check.
+/// On the dev host the word list must exist and name at least one literal, and on a push to the
+/// canonical repository the secret must; anywhere else an empty list skips the literal check.
 fn scrub_patterns(gate: &Gate) -> Result<Vec<String>, String> {
     let mut patterns: Vec<String> = Vec::new();
     if let Some(from_env) = &gate.env_patterns {
@@ -347,8 +333,8 @@ fn scrub_patterns(gate: &Gate) -> Result<Vec<String>, String> {
         .collect())
 }
 
-/// Where the literals came from: the variable when it names one, and the word
-/// list when this is the dev host.
+/// Where the literals came from: the variable when it names one, and the word list when this is the
+/// dev host.
 fn pattern_sources(gate: &Gate) -> Vec<&'static str> {
     let mut sources = Vec::new();
     let from_env = gate.env_patterns.as_deref().is_some_and(|value| {
@@ -365,11 +351,11 @@ fn pattern_sources(gate: &Gate) -> Vec<&'static str> {
     sources
 }
 
-/// One line that says which checks the gate ran here, and where the literals
-/// came from; never the literals or their number.
+/// One line that says which checks the gate ran here, and where the literals came from; never the
+/// literals or their number.
 ///
-/// `listed` is whether the tree could be listed, and `patterns` the number of
-/// literals [`scrub_patterns`] found.
+/// `listed` is whether the tree could be listed, and `patterns` the number of literals
+/// [`scrub_patterns`] found.
 fn mode_line(gate: &Gate, listed: bool, patterns: usize) -> String {
     if !listed {
         return "scrub gate: no check ran, because the tree could not be listed here".to_owned();
@@ -385,9 +371,9 @@ fn mode_line(gate: &Gate, listed: bool, patterns: usize) -> String {
 
 /// Appends `line` to the file `summary` names, when it names one.
 ///
-/// CI names the job's step summary in `GITHUB_STEP_SUMMARY`. GitHub shows that
-/// file on the run's page, and a passing test's own output is captured and
-/// shown nowhere, so this is where a reader sees which checks ran.
+/// CI names the job's step summary in `GITHUB_STEP_SUMMARY`. GitHub shows that file on the run's
+/// page, and a passing test's own output is captured and shown nowhere, so this is where a reader
+/// sees which checks ran.
 fn append_step_summary(summary: Option<&std::ffi::OsStr>, line: &str) {
     use std::io::Write as _;
 
@@ -403,8 +389,8 @@ fn append_step_summary(summary: Option<&std::ffi::OsStr>, line: &str) {
         .unwrap_or_else(|error| panic!("the step summary {path:?} cannot be written: {error}"));
 }
 
-/// Every CJK character in a path or in the text of a file, and every file that
-/// is neither UTF-8 nor binary by its extension.
+/// Every CJK character in a path or in the text of a file, and every file that is neither UTF-8 nor
+/// binary by its extension.
 fn cjk_violations(files: &[Listed]) -> Vec<String> {
     let mut violations = Vec::new();
     for file in files {
@@ -449,8 +435,8 @@ fn cjk_violations(files: &[Listed]) -> Vec<String> {
     violations
 }
 
-/// Whether a PNG carries a chunk whose text is compressed: `zTXt`, or `iTXt`
-/// with its compression flag set. A byte search cannot see into either.
+/// Whether a PNG carries a chunk whose text is compressed: `zTXt`, or `iTXt` with its compression
+/// flag set. A byte search cannot see into either.
 fn png_has_compressed_text(bytes: &[u8]) -> bool {
     let mut at = 8;
     while let Some(header) = bytes.get(at..at + 8) {
@@ -475,12 +461,11 @@ fn png_has_compressed_text(bytes: &[u8]) -> bool {
     false
 }
 
-/// Every occurrence of one of `patterns` (already in lower case) in a path or
-/// in the bytes of a file, with the pattern redacted, and every PNG whose text
-/// the search cannot read.
+/// Every occurrence of one of `patterns` (already in lower case) in a path or in the bytes of a
+/// file, with the pattern redacted, and every PNG whose text the search cannot read.
 fn literal_violations(files: &[Listed], patterns: &[String]) -> Vec<String> {
-    // Redacted on purpose: this output can end up in a public CI log. The file
-    // and line are enough to find a match.
+    // Redacted on purpose: this output can end up in a public CI log. The file and line are enough
+    // to find a match.
     let redacted = |index: usize, pattern: &str| {
         format!("pattern #{}, len {}", index + 1, pattern.chars().count())
     };
@@ -498,8 +483,7 @@ fn literal_violations(files: &[Listed], patterns: &[String]) -> Vec<String> {
             }
         }
 
-        // A binary file has no lines, and the number is then only a way to
-        // find the match.
+        // A binary file has no lines, and the number is then only a way to find the match.
         for (label, bytes) in &file.copies {
             let name = file.name(label);
             if file.is_binary() && png_has_compressed_text(bytes) {
@@ -530,17 +514,15 @@ fn literal_violations(files: &[Listed], patterns: &[String]) -> Vec<String> {
     violations
 }
 
-/// A `go.sum` line without its checksum, when the line has the shape `go`
-/// writes, `<module> <version>[/go.mod] h1:<hash>` with the hash in base64 of
-/// 32 bytes. Any other line comes back whole.
+/// A `go.sum` line without its checksum, when the line has the shape `go` writes,
+/// `<module> <version>[/go.mod] h1:<hash>` with the hash in base64 of 32 bytes. Any other line
+/// comes back whole.
 ///
-/// The checksum is the one part of the tree that no person writes: `go mod
-/// tidy` copies it from the checksum database, and it is 43 characters of
-/// base64 with letter case dropped before the search. A short literal from the
-/// word list then matches inside a hash by chance (a three-letter one did, in
-/// the 520 lines of the sing-box module's go.sum), and no edit of ours can
-/// change the hash. The module path and the version stay searched, and so does
-/// every line of any other shape.
+/// The checksum is the one part of the tree that no person writes: `go mod tidy` copies it from the
+/// checksum database, and it is 43 characters of base64 with letter case dropped before the search.
+/// A short literal from the word list then matches inside a hash by chance (a three-letter one did,
+/// in the 520 lines of the sing-box module's go.sum), and no edit of ours can change the hash. The
+/// module path and the version stay searched, and so does every line of any other shape.
 fn without_go_sum_checksum(line: &[u8]) -> &[u8] {
     let Ok(text) = std::str::from_utf8(line) else {
         return line;
@@ -565,9 +547,8 @@ fn without_go_sum_checksum(line: &[u8]) -> &[u8] {
     }
 }
 
-/// `bytes` in lower case: every letter when they are UTF-8, the ASCII letters
-/// otherwise. A name written with a capital in a heading is the same private
-/// literal as the entry in the list.
+/// `bytes` in lower case: every letter when they are UTF-8, the ASCII letters otherwise. A name
+/// written with a capital in a heading is the same private literal as the entry in the list.
 fn lowered(bytes: &[u8]) -> Vec<u8> {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_lowercase().into_bytes(),
@@ -577,8 +558,8 @@ fn lowered(bytes: &[u8]) -> Vec<u8> {
 
 /// Whether the line `haystack` contains `needle`.
 ///
-/// A line that is UTF-8 is searched as text, which is much faster than a
-/// byte-by-byte scan over a tree this size; any other line is scanned.
+/// A line that is UTF-8 is searched as text, which is much faster than a byte-by-byte scan over a
+/// tree this size; any other line is scanned.
 fn contains(haystack: &[u8], needle: &str) -> bool {
     match std::str::from_utf8(haystack) {
         Ok(text) => text.contains(needle),
@@ -588,12 +569,11 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
     }
 }
 
-/// What the next commit of this checkout can carry, as [`listing`] reads it
-/// for the gate here, or `None` where the gate is skipped. Panics where the
-/// gate must run and cannot.
+/// What the next commit of this checkout can carry, as [`listing`] reads it for the gate here, or
+/// `None` where the gate is skipped. Panics where the gate must run and cannot.
 ///
-/// Listed once per run, and shared by the two tests that read this checkout,
-/// so its files are read once.
+/// Listed once per run, and shared by the two tests that read this checkout, so its files are read
+/// once.
 fn checkout_listing() -> Option<&'static [Listed]> {
     static LISTING: OnceLock<Result<Option<Vec<Listed>>, String>> = OnceLock::new();
     LISTING
@@ -603,8 +583,8 @@ fn checkout_listing() -> Option<&'static [Listed]> {
         .as_deref()
 }
 
-/// Public repository, English only: no CJK anywhere the next commit can carry,
-/// in a path or in a file, and no file in an encoding the check cannot read.
+/// Public repository, English only: no CJK anywhere the next commit can carry, in a path or in a
+/// file, and no file in an encoding the check cannot read.
 #[test]
 fn no_tracked_file_contains_cjk_characters() {
     let Some(files) = checkout_listing() else {
@@ -650,14 +630,12 @@ fn no_tracked_file_contains_a_private_literal() {
 /// A literal made up for the tests of the gate itself. It is in no word list.
 const MADE_UP_LITERAL: &str = "Quorbleflax";
 
-/// A scratch git repository in which `.gitignore` names `dev_docs/` and
-/// `ignored.txt`, as the real one names its private files, and `tracked.txt`
-/// is staged.
+/// A scratch git repository in which `.gitignore` names `dev_docs/` and `ignored.txt`, as the real
+/// one names its private files, and `tracked.txt` is staged.
 ///
-/// `--exclude-standard` also reads the excludes file of the user's global git
-/// configuration. The repository's own configuration names an empty file
-/// instead, so a global ignore of `*.md` or `*.png` cannot hide a file these
-/// tests plant.
+/// `--exclude-standard` also reads the excludes file of the user's global git configuration. The
+/// repository's own configuration names an empty file instead, so a global ignore of `*.md` or
+/// `*.png` cannot hide a file these tests plant.
 fn scratch_repository(name: &str) -> Scratch {
     let root = scratch_tree("scrub", name, &[]);
     git(&root, &["init", "-q"]).expect("git init must work in a scratch directory");
@@ -688,8 +666,8 @@ fn scratch_gate(root: &Path) -> Gate<'_> {
     }
 }
 
-/// The gate finds a literal in a file not yet added and in a file staged with
-/// it and then edited, and does not read an ignored file.
+/// The gate finds a literal in a file not yet added and in a file staged with it and then edited,
+/// and does not read an ignored file.
 #[test]
 fn the_gate_scans_what_the_next_commit_can_carry() {
     let root = scratch_repository("next-commit");
@@ -726,10 +704,9 @@ fn the_gate_scans_what_the_next_commit_can_carry() {
     );
 }
 
-/// In a `go.sum` the checksum of a line in go's shape is not searched, and
-/// everything else is: the module path and version of that line, a line of
-/// another shape in the same file, and the same line in a file of another
-/// name.
+/// In a `go.sum` the checksum of a line in go's shape is not searched, and everything else is: the
+/// module path and version of that line, a line of another shape in the same file, and the same
+/// line in a file of another name.
 #[test]
 fn a_go_sum_checksum_is_the_one_part_not_searched() {
     let root = scratch_repository("go-sum");
@@ -781,8 +758,8 @@ fn on_the_dev_host_the_gate_fails_rather_than_skips() {
     let empty = scrub_patterns(&gate).expect_err("a word list with no literal must fail");
     assert!(empty.contains("names no literal"), "{empty}");
 
-    // A file deleted from the working copy is not an error; its staged copy is
-    // what the next commit carries, and it is read.
+    // A file deleted from the working copy is not an error; its staged copy is what the next commit
+    // carries, and it is read.
     fs::write(root.join("deleted.txt"), "staged text\n").expect("write");
     git(&root, &["add", "deleted.txt"]).expect("git add");
     fs::remove_file(root.join("deleted.txt")).expect("delete the working copy");
@@ -822,8 +799,8 @@ fn on_the_dev_host_the_gate_fails_rather_than_skips() {
     assert!(few.contains("fewer than the 100"), "{few}");
 }
 
-/// Away from the dev host the word-list part is skipped and nothing fails for
-/// its absence, while the CJK check still runs and still finds a hit.
+/// Away from the dev host the word-list part is skipped and nothing fails for its absence, while
+/// the CJK check still runs and still finds a hit.
 #[test]
 fn away_from_the_dev_host_only_the_word_list_part_is_skipped() {
     let root = scratch_repository("no-dev-host");
@@ -843,9 +820,8 @@ fn away_from_the_dev_host_only_the_word_list_part_is_skipped() {
     );
 }
 
-/// The gate reads the bytes git stores: a symbolic link as the text of its
-/// target, a letter in any case, and a PNG's compressed text, which it cannot
-/// search and so refuses.
+/// The gate reads the bytes git stores: a symbolic link as the text of its target, a letter in any
+/// case, and a PNG's compressed text, which it cannot search and so refuses.
 #[test]
 fn the_gate_reads_what_git_would_publish() {
     let root = scratch_repository("published-bytes");
@@ -880,9 +856,8 @@ fn the_gate_reads_what_git_would_publish() {
     );
 }
 
-/// The mode line names the checks that ran and where the literals came from,
-/// and it is appended to the step summary when one is named and written
-/// nowhere when none is.
+/// The mode line names the checks that ran and where the literals came from, and it is appended to
+/// the step summary when one is named and written nowhere when none is.
 #[test]
 fn the_mode_line_says_which_checks_ran_and_reaches_the_step_summary() {
     let root = scratch_tree("scrub", "mode-line", &["dev_docs"]);

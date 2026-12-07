@@ -1,14 +1,12 @@
-//! What the release archive carries: every deployment asset, and only paths that
-//! exist.
+//! What the release archive carries: every deployment asset, and only paths that exist.
 
 use super::*;
 
-/// The `cp` commands of the `Package` step of the `build` job in
-/// `release.yml`, each as its list of words with quotes removed.
+/// The `cp` commands of the `Package` step of the `build` job in `release.yml`, each as its list of
+/// words with quotes removed.
 ///
-/// A `cp` in any other step or job is not read. A `cp` invocation may be
-/// spread over several lines with trailing backslashes, which [`yaml_code`]
-/// folds into one.
+/// A `cp` in any other step or job is not read. A `cp` invocation may be spread over several lines
+/// with trailing backslashes, which [`yaml_code`] folds into one.
 fn package_copies() -> Vec<Vec<String>> {
     let workflow = repo_root().join(".github/workflows/release.yml");
     let steps = job_steps("release.yml", "build");
@@ -41,14 +39,14 @@ fn package_copies() -> Vec<Vec<String>> {
     copies
 }
 
-/// Where the `Package` step puts the deployment assets, relative to the
-/// archive's directory: `deploy.sh` runs them from `$SRC/script/`.
+/// Where the `Package` step puts the deployment assets, relative to the archive's directory:
+/// `deploy.sh` runs them from `$SRC/script/`.
 const SCRIPT_DESTINATION: &str = "dist/${name}/script/";
 
 /// Every `script/…` path the release workflow copies into the tarball.
 ///
-/// Each `cp` line that names one must copy into [`SCRIPT_DESTINATION`], so a
-/// path counts only where it lands in the archive's `script/` directory.
+/// Each `cp` line that names one must copy into [`SCRIPT_DESTINATION`], so a path counts only where
+/// it lands in the archive's `script/` directory.
 fn packaged_paths() -> BTreeSet<String> {
     let mut packaged = BTreeSet::new();
     for copy in package_copies() {
@@ -76,11 +74,11 @@ fn packaged_paths() -> BTreeSet<String> {
     packaged
 }
 
-/// The files under `script/` that git ignores, such as the `.DS_Store` Finder
-/// writes on the dev host. None of them can reach a commit or the tarball.
+/// The files under `script/` that git ignores, such as the `.DS_Store` Finder writes on the dev
+/// host. None of them can reach a commit or the tarball.
 ///
-/// Empty when git cannot answer, which leaves the directory listing below as
-/// strict as it is without this.
+/// Empty when git cannot answer, which leaves the directory listing below as strict as it is
+/// without this.
 fn ignored_in_script_dir() -> BTreeSet<String> {
     let output = Command::new("git")
         .args([
@@ -105,11 +103,10 @@ fn ignored_in_script_dir() -> BTreeSet<String> {
     }
 }
 
-/// Every file under `script/`, subdirectories included, apart from the ones
-/// git ignores.
+/// Every file under `script/`, subdirectories included, apart from the ones git ignores.
 ///
-/// The directory is listed rather than `git ls-files`, so a new asset fails
-/// this test before it is ever added to the index.
+/// The directory is listed rather than `git ls-files`, so a new asset fails this test before it is
+/// ever added to the index.
 fn assets_on_disk() -> BTreeSet<String> {
     let root = repo_root();
     let ignored = ignored_in_script_dir();
@@ -167,16 +164,15 @@ fn every_packaged_path_still_exists() {
 
 /// The `docs/` directory has to reach the host as well.
 ///
-/// Not by name, because `release.yml` copies the directory whole and a new page
-/// needs no change there — but the copy itself is one line, and deleting it
-/// would put every `docs/…` pointer both scripts print back to naming a file
-/// that is not on the host.
+/// Not by name, because `release.yml` copies the directory whole and a new page needs no change
+/// there — but the copy itself is one line, and deleting it would put every `docs/…` pointer both
+/// scripts print back to naming a file that is not on the host.
 #[test]
 fn the_documentation_the_scripts_point_at_is_packaged() {
     let workflow = repo_root().join(".github/workflows/release.yml");
 
-    // The directory must land at the top of the archive, beside `script/`, which
-    // is where the scripts' relative `docs/…` pointers resolve.
+    // The directory must land at the top of the archive, beside `script/`, which is where the
+    // scripts' relative `docs/…` pointers resolve.
     let packages_docs = package_copies().iter().any(|copy| {
         copy[1..copy.len() - 1].iter().any(|word| word == "docs")
             && copy
@@ -193,11 +189,10 @@ fn the_documentation_the_scripts_point_at_is_packaged() {
         workflow.display()
     );
 
-    // Each page is asserted in the script that prints it. `deploy.sh` names the
-    // configuration page when it refuses a config from the future, and
-    // `install-selfsigned.sh` names the deployment page when it refuses the
-    // host it was run on. Comment lines are skipped, because both scripts also
-    // name pages in their header comments, which no operator sees.
+    // Each page is asserted in the script that prints it. `deploy.sh` names the configuration page
+    // when it refuses a config from the future, and `install-selfsigned.sh` names the deployment
+    // page when it refuses the host it was run on. Comment lines are skipped, because both scripts
+    // also name pages in their header comments, which no operator sees.
     for (script, page) in [
         ("script/deploy.sh", "docs/configuration.md"),
         ("script/install-selfsigned.sh", "docs/deployment.md"),

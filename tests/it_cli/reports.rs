@@ -1,19 +1,16 @@
-//! `--help`, `--check-config` and `--diagnostics`: what the binary reports
-//! and how it exits.
+//! `--help`, `--check-config` and `--diagnostics`: what the binary reports and how it exits.
 
 use super::*;
 
-/// The capability probe `script/deploy.sh` uses to tell a binary that can check
-/// a configuration from one that predates the flag.
+/// The capability probe `script/deploy.sh` uses to tell a binary that can check a configuration
+/// from one that predates the flag.
 ///
-/// It reads `--help` rather than trying the flag and interpreting the failure,
-/// so this string is a contract between the two files: rename the flag and the
-/// deploy script silently falls back to the advisory it had before, on every
-/// host, without a test failing anywhere else.
+/// It reads `--help` rather than trying the flag and interpreting the failure, so this string is a
+/// contract between the two files: rename the flag and the deploy script silently falls back to the
+/// advisory it had before, on every host, without a test failing anywhere else.
 ///
-/// The same `--help` is written for an operator: a doc comment's later
-/// paragraphs are part of the long help clap prints, so none of them may be
-/// about clap.
+/// The same `--help` is written for an operator: a doc comment's later paragraphs are part of the
+/// long help clap prints, so none of them may be about clap.
 #[test]
 fn the_help_advertises_the_probed_flag_and_says_nothing_about_how_it_is_built() {
     let output = run(&["--help"]);
@@ -31,10 +28,10 @@ fn the_help_advertises_the_probed_flag_and_says_nothing_about_how_it_is_built() 
 
 /// The everyday answer: the file loads, one line says so, nothing is started.
 ///
-/// The port in the file is one this test is already holding, which is what
-/// makes "nothing is started" an assertion rather than a claim — a run that
-/// bound the listener would fail with the address in use. The directory is
-/// checked afterwards for good measure: a check that writes is not a check.
+/// The port in the file is one this test is already holding, which is what makes "nothing is
+/// started" an assertion rather than a claim — a run that bound the listener would fail with the
+/// address in use. The directory is checked afterwards for good measure: a check that writes is not
+/// a check.
 #[test]
 fn a_configuration_that_loads_is_reported_without_binding_anything() {
     let dir = config_dir("valid");
@@ -84,13 +81,12 @@ fn a_configuration_that_loads_is_reported_without_binding_anything() {
 
 /// The rollback case, which is the reason the flag exists.
 ///
-/// A key from a later release is refused whole, and the refusal has to carry the
-/// one thing the operator can act on, the position.
+/// A key from a later release is refused whole, and the refusal has to carry the one thing the
+/// operator can act on, the position.
 ///
-/// The password sits three lines above the offending key, and the parser's
-/// message names neither line's contents, so the assertion on the secret here
-/// cannot fail on its own. The redaction is tested where the error is on the
-/// credential line itself, by
+/// The password sits three lines above the offending key, and the parser's message names neither
+/// line's contents, so the assertion on the secret here cannot fail on its own. The redaction is
+/// tested where the error is on the credential line itself, by
 /// `a_malformed_credential_line_is_refused_without_the_secret`.
 #[test]
 fn a_key_from_the_future_is_refused_with_its_position_and_no_secret() {
@@ -115,8 +111,8 @@ fn a_key_from_the_future_is_refused_with_its_position_and_no_secret() {
         stderr.contains("unknown field"),
         "the refusal must say what kind of mistake it is: {stderr}"
     );
-    // Computed from the file rather than written down, so the assertion stays
-    // exact when the fixture above grows a line.
+    // Computed from the file rather than written down, so the assertion stays exact when the
+    // fixture above grows a line.
     let offending = fs::read_to_string(&path)
         .expect("the config must be readable")
         .lines()
@@ -134,13 +130,12 @@ fn a_key_from_the_future_is_refused_with_its_position_and_no_secret() {
     );
 }
 
-/// A parse error on the line that holds the password is reported without the
-/// password.
+/// A parse error on the line that holds the password is reported without the password.
 ///
-/// The `users` entry is a string where a table belongs, so the error is on the
-/// credential line. The `toml` crate's own rendering of that error prints the
-/// line, and serde's message quotes the value it refused, so either route would
-/// put [`SECRET`] on stderr and into the journal on every restart.
+/// The `users` entry is a string where a table belongs, so the error is on the credential line. The
+/// `toml` crate's own rendering of that error prints the line, and serde's message quotes the value
+/// it refused, so either route would put [`SECRET`] on stderr and into the journal on every
+/// restart.
 #[test]
 fn a_malformed_credential_line_is_refused_without_the_secret() {
     let dir = config_dir("malformed-credential");
@@ -177,24 +172,22 @@ fn a_malformed_credential_line_is_refused_without_the_secret() {
     );
 }
 
-/// The check has to be the same judgement the service makes, or it is worth
-/// nothing: a file it accepts must start, and a file it refuses must not.
+/// The check has to be the same judgement the service makes, or it is worth nothing: a file it
+/// accepts must start, and a file it refuses must not.
 ///
-/// The refusal direction is the one a test can take all the way, since it costs
-/// no socket: the configuration is loaded before anything is bound, so the
-/// process is gone by the time a listener would exist. The acceptance direction
-/// is covered by every other integration test in this tree, which builds its
-/// server through the same `Config::load`.
+/// The refusal direction is the one a test can take all the way, since it costs no socket: the
+/// configuration is loaded before anything is bound, so the process is gone by the time a listener
+/// would exist. The acceptance direction is covered by every other integration test in this tree,
+/// which builds its server through the same `Config::load`.
 ///
-/// If startup ever accepted the file, the server would run until killed, so the
-/// start is bounded by a timeout. The file listens on a port this test holds, so
-/// such a server fails to bind and says something other than the check.
+/// If startup ever accepted the file, the server would run until killed, so the start is bounded by
+/// a timeout. The file listens on a port this test holds, so such a server fails to bind and says
+/// something other than the check.
 #[test]
 fn the_check_refuses_exactly_what_the_server_refuses_to_start_on() {
     let dir = config_dir("agreement");
 
-    // Held for the duration of the run, so a server that got as far as binding
-    // could not.
+    // Held for the duration of the run, so a server that got as far as binding could not.
     let taken = std::net::UdpSocket::bind("127.0.0.1:0").expect("an ephemeral port must be free");
     let listen = taken
         .local_addr()
@@ -222,8 +215,8 @@ fn the_check_refuses_exactly_what_the_server_refuses_to_start_on() {
     );
 }
 
-/// Validation, not only parsing: a key this binary knows can still hold a value
-/// it refuses, and that failure is a startup failure like any other.
+/// Validation, not only parsing: a key this binary knows can still hold a value it refuses, and
+/// that failure is a startup failure like any other.
 #[test]
 fn a_value_out_of_range_is_refused_by_the_name_of_its_key() {
     let dir = config_dir("out-of-range");
@@ -257,12 +250,11 @@ fn a_missing_file_is_refused_by_name() {
 
 /// The reason a start failed reaches the journal at priority err.
 ///
-/// journald files a line without a `<N>` prefix at the unit's `SyslogLevel=`,
-/// which is info, so `journalctl -p warning` would show systemd's exit lines and
-/// not the cause. Two failures are run: a missing file, which fails before any
-/// subscriber exists, and a certificate that does not parse, which fails in
-/// `Server::bind` after the subscriber is installed. Outside the journal the
-/// output is what the standard library prints for an error returned from `main`.
+/// journald files a line without a `<N>` prefix at the unit's `SyslogLevel=`, which is info, so
+/// `journalctl -p warning` would show systemd's exit lines and not the cause. Two failures are run:
+/// a missing file, which fails before any subscriber exists, and a certificate that does not parse,
+/// which fails in `Server::bind` after the subscriber is installed. Outside the journal the output
+/// is what the standard library prints for an error returned from `main`.
 #[test]
 fn a_failed_start_is_filed_as_an_error_in_the_journal() {
     let dir = config_dir("journal-priority");
@@ -305,13 +297,13 @@ fn a_failed_start_is_filed_as_an_error_in_the_journal() {
     }
 }
 
-/// A log filter that would turn this server's own lines off stops the start,
-/// from the environment as from the file, so the startup warnings (the
-/// open-proxy warning among them) cannot be switched off without an error.
+/// A log filter that would turn this server's own lines off stops the start, from the environment
+/// as from the file, so the startup warnings (the open-proxy warning among them) cannot be switched
+/// off without an error.
 ///
-/// The planted certificate does not parse, so a start that gets past the log
-/// filter fails later, in `Server::bind`, for a reason that does not name
-/// `RUST_LOG`. That is what tells the refusal from a start that went on.
+/// The planted certificate does not parse, so a start that gets past the log filter fails later, in
+/// `Server::bind`, for a reason that does not name `RUST_LOG`. That is what tells the refusal from
+/// a start that went on.
 #[test]
 fn a_log_filter_that_silences_the_server_stops_the_start() {
     let dir = config_dir("silenced-log");
@@ -337,8 +329,8 @@ fn a_log_filter_that_silences_the_server_stops_the_start() {
         );
     }
 
-    // Another crate turned off beside a level is legal: the start goes on and
-    // fails at the certificate.
+    // Another crate turned off beside a level is legal: the start goes on and fails at the
+    // certificate.
     let output = run_expecting_exit_in(&args, &[("RUST_LOG", "info,quinn=off")], limit);
     let stderr = stderr_of(&output);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -358,13 +350,12 @@ fn a_log_filter_that_silences_the_server_stops_the_start() {
     }
 }
 
-/// `--check-config` judges `RUST_LOG` when it is set, by the function startup
-/// installs the filter with, so a value that would stop the start fails the
-/// check with startup's message (F3-M2). `script/deploy.sh` runs the check with
-/// the service unit's `RUST_LOG` to see exactly this.
+/// `--check-config` judges `RUST_LOG` when it is set, by the function startup installs the filter
+/// with, so a value that would stop the start fails the check with startup's message (F3-M2).
+/// `script/deploy.sh` runs the check with the service unit's `RUST_LOG` to see exactly this.
 ///
-/// A value startup would ignore in favour of `log.level` is a warning and
-/// leaves the status alone, as it leaves the start alone.
+/// A value startup would ignore in favour of `log.level` is a warning and leaves the status alone,
+/// as it leaves the start alone.
 #[test]
 fn the_check_judges_rust_log_by_the_rule_startup_applies() {
     let dir = config_dir("check-rust-log");
@@ -414,16 +405,15 @@ fn the_check_judges_rust_log_by_the_rule_startup_applies() {
     );
 }
 
-/// A `SIGHUP` that arrives while the server is still starting is a reload, not
-/// the end of the process.
+/// A `SIGHUP` that arrives while the server is still starting is a reload, not the end of the
+/// process.
 ///
 /// A legal configuration that deserves a word still passes.
 ///
-/// The warnings are the ones `Config::warnings` already produces at startup;
-/// what this pins is that they go to stderr and leave the exit status alone. A
-/// check that failed on "authentication is off" would refuse to deploy a
-/// configuration the service runs quite happily, and one that swallowed the
-/// warning would be a quieter place to hide it than the journal.
+/// The warnings are the ones `Config::warnings` already produces at startup; what this pins is that
+/// they go to stderr and leave the exit status alone. A check that failed on "authentication is
+/// off" would refuse to deploy a configuration the service runs quite happily, and one that
+/// swallowed the warning would be a quieter place to hide it than the journal.
 #[test]
 fn a_warning_is_reported_without_failing_the_check() {
     let dir = config_dir("warned");
@@ -451,8 +441,8 @@ fn a_warning_is_reported_without_failing_the_check() {
     );
 }
 
-/// A configuration file every local user can read is reported by the check,
-/// without failing it; the group-readable mode an install gives it is not.
+/// A configuration file every local user can read is reported by the check, without failing it; the
+/// group-readable mode an install gives it is not.
 #[test]
 fn a_file_readable_by_others_is_reported_by_the_check() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -474,13 +464,12 @@ fn a_file_readable_by_others_is_reported_by_the_check() {
 
 /// The support bundle prints what an issue needs and not what it must not carry.
 ///
-/// The password is the assertion that matters. `--diagnostics` prints the whole
-/// parsed configuration, which is exactly the shape that leaks a secret if the
-/// redaction is not reached, and the operator this flag is written for is being
-/// asked to paste the output somewhere public. [`SECRET`] is distinctive enough
-/// that finding it anywhere in either stream is proof, and the run is over a
-/// port this test already holds, so a bundle that bound the listener would fail
-/// with the address in use rather than pass quietly.
+/// The password is the assertion that matters. `--diagnostics` prints the whole parsed
+/// configuration, which is exactly the shape that leaks a secret if the redaction is not reached,
+/// and the operator this flag is written for is being asked to paste the output somewhere public.
+/// [`SECRET`] is distinctive enough that finding it anywhere in either stream is proof, and the run
+/// is over a port this test already holds, so a bundle that bound the listener would fail with the
+/// address in use rather than pass quietly.
 #[test]
 fn the_support_bundle_names_the_version_and_redacts_the_password() {
     let dir = config_dir("diagnostics");
@@ -540,8 +529,8 @@ fn the_support_bundle_names_the_version_and_redacts_the_password() {
         );
     }
 
-    // The descriptor limits are read with `getrlimit` on the process running
-    // the command, which from an SSH shell is that shell and not the service.
+    // The descriptor limits are read with `getrlimit` on the process running the command, which
+    // from an SSH shell is that shell and not the service.
     assert!(
         stdout.contains("not the service's"),
         "the bundle must say whose descriptor limits those two lines are: {stdout}"
@@ -552,10 +541,10 @@ fn the_support_bundle_names_the_version_and_redacts_the_password() {
     );
 }
 
-/// The bundle's operating system line is the three words `uname -srm` prints,
-/// read without a `uname` program: a minimal container has none on its `PATH`,
-/// and the run below has an empty one. The words it is compared with come from
-/// the `uname` on the test's own `PATH`, so the test needs one there.
+/// The bundle's operating system line is the three words `uname -srm` prints, read without a
+/// `uname` program: a minimal container has none on its `PATH`, and the run below has an empty one.
+/// The words it is compared with come from the `uname` on the test's own `PATH`, so the test needs
+/// one there.
 #[test]
 fn the_support_bundle_reads_the_kernel_without_a_uname_program() {
     let dir = config_dir("diagnostics-uname");
@@ -582,12 +571,12 @@ fn the_support_bundle_reads_the_kernel_without_a_uname_program() {
     assert_eq!(line, String::from_utf8_lossy(&uname.stdout).trim());
 }
 
-/// A support bundle whose reader stops after the first line, as
-/// `volto --diagnostics | head -n 1` does, ends without a panic.
+/// A support bundle whose reader stops after the first line, as `volto --diagnostics | head -n 1`
+/// does, ends without a panic.
 ///
-/// Whether the bundle is still being written when the reader goes depends on
-/// timing, so this case can pass on a binary that panics. The test after it
-/// closes the pipe before the first write, which does not depend on timing.
+/// Whether the bundle is still being written when the reader goes depends on timing, so this case
+/// can pass on a binary that panics. The test after it closes the pipe before the first write,
+/// which does not depend on timing.
 #[test]
 fn a_bundle_whose_reader_stops_early_ends_without_a_panic() {
     use std::io::{BufRead as _, BufReader};
@@ -619,9 +608,8 @@ fn a_bundle_whose_reader_stops_early_ends_without_a_panic() {
     );
 }
 
-/// Runs the binary with one of its output streams a pipe whose reading end is
-/// already closed, so every write to it fails with a broken pipe, and the
-/// other stream captured.
+/// Runs the binary with one of its output streams a pipe whose reading end is already closed, so
+/// every write to it fails with a broken pipe, and the other stream captured.
 fn run_with_a_closed(stream: &str, args: &[&str]) -> Output {
     let (reader, writer) = std::io::pipe().expect("a pipe");
     drop(reader);
@@ -642,11 +630,11 @@ fn run_with_a_closed(stream: &str, args: &[&str]) -> Output {
         .expect("the child must be waitable")
 }
 
-/// A reporting command whose reader has gone stops with its normal status and
-/// without a panic, and a failed start exits 1 whatever stderr is.
+/// A reporting command whose reader has gone stops with its normal status and without a panic, and
+/// a failed start exits 1 whatever stderr is.
 ///
-/// `println!` and `eprint!` panic when the write fails, and a Rust binary
-/// ignores `SIGPIPE`, so a closed pipe is a failed write and not a signal.
+/// `println!` and `eprint!` panic when the write fails, and a Rust binary ignores `SIGPIPE`, so a
+/// closed pipe is a failed write and not a signal.
 #[test]
 fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
     let dir = config_dir("reader-gone");
@@ -682,8 +670,8 @@ fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
         );
     }
 
-    // The check writes its warnings to stderr, and `ech-keygen` the file it
-    // wrote. Neither is the command's answer, so neither changes the status.
+    // The check writes its warnings to stderr, and `ech-keygen` the file it wrote. Neither is the
+    // command's answer, so neither changes the status.
     let warned_dir = config_dir("reader-gone-warned");
     let warned = write_config(
         &warned_dir,
@@ -710,8 +698,8 @@ fn the_reports_end_without_a_panic_when_their_reader_has_gone() {
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
 
-/// The two flags answer different questions, so a command line naming both is
-/// refused rather than resolved by a precedence nobody would remember.
+/// The two flags answer different questions, so a command line naming both is refused rather than
+/// resolved by a precedence nobody would remember.
 #[test]
 fn the_two_reporting_flags_refuse_to_be_combined() {
     let dir = config_dir("both-flags");
@@ -740,12 +728,10 @@ fn the_two_reporting_flags_refuse_to_be_combined() {
 
 /// The distinction `script/deploy.sh` must never blur.
 ///
-/// An argument the binary does not know is clap's failure, reported in clap's
-/// words and with clap's exit status; a key the binary does not know is ours,
-/// reported in the parser's words with exit 1. An older volto meeting
-/// `--check-config` produces the first, and reading it as the second would
-/// abandon a perfectly good rollback for a configuration error that does not
-/// exist.
+/// An argument the binary does not know is clap's failure, reported in clap's words and with clap's
+/// exit status; a key the binary does not know is ours, reported in the parser's words with exit 1.
+/// An older volto meeting `--check-config` produces the first, and reading it as the second would
+/// abandon a perfectly good rollback for a configuration error that does not exist.
 #[test]
 fn an_unknown_argument_fails_differently_from_an_unknown_key() {
     let dir = config_dir("unknown-argument");

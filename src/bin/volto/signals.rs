@@ -1,5 +1,5 @@
-//! The signal streams, and the tasks that turn `SIGHUP` into a reload and
-//! `SIGTERM` or `SIGINT` into a graceful shutdown.
+//! The signal streams, and the tasks that turn `SIGHUP` into a reload and `SIGTERM` or `SIGINT`
+//! into a graceful shutdown.
 
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -14,9 +14,8 @@ use volto::subscriber::LogFilter;
 
 /// The signal streams [`run`] creates before it does anything else.
 ///
-/// Each one is the result of creating it, because the reason a stream could not
-/// be created is logged by the task that would have used it, and no subscriber
-/// exists yet when they are created.
+/// Each one is the result of creating it, because the reason a stream could not be created is
+/// logged by the task that would have used it, and no subscriber exists yet when they are created.
 ///
 /// [`run`]: crate::run
 #[cfg(unix)]
@@ -45,24 +44,22 @@ impl Signals {
 
 /// Reloads the configuration on every `SIGHUP`, for as long as the process runs.
 ///
-/// The contract is that a bad configuration is a no-op, not an outage: on any
-/// failure the error is logged and the running configuration stays in force. This
-/// matters because the usual sender of this signal is unattended (a
-/// `certbot --deploy-hook` after a renewal), and a proxy that exited on a
-/// half-written certificate file would turn a routine renewal into downtime.
+/// The contract is that a bad configuration is a no-op, not an outage: on any failure the error is
+/// logged and the running configuration stays in force. This matters because the usual sender of
+/// this signal is unattended (a `certbot --deploy-hook` after a renewal), and a proxy that exited
+/// on a half-written certificate file would turn a routine renewal into downtime.
 ///
-/// Only new connections pick up the change; existing ones keep the configuration
-/// they were accepted with. For a certificate that is the only sane reading (the
-/// old one is still valid for the session that negotiated it), and for credentials
-/// it means a revoked user keeps their current tunnels until they reconnect.
+/// Only new connections pick up the change; existing ones keep the configuration they were accepted
+/// with. For a certificate that is the only sane reading (the old one is still valid for the
+/// session that negotiated it), and for credentials it means a revoked user keeps their current
+/// tunnels until they reconnect.
 ///
-/// The reload runs on the blocking pool: it reads and parses files, and on a
-/// one-worker runtime an inline parse would stop every packet and timer.
+/// The reload runs on the blocking pool: it reads and parses files, and on a one-worker runtime an
+/// inline parse would stop every packet and timer.
 ///
-/// `log.level` is applied here, after a reload that succeeded and only then,
-/// because the subscriber is this binary's and the library does not know it;
-/// see [`LogFilter::apply`]. A reload that failed leaves the filter as it was,
-/// as it leaves the rest of the running configuration.
+/// `log.level` is applied here, after a reload that succeeded and only then, because the subscriber
+/// is this binary's and the library does not know it; see [`LogFilter::apply`]. A reload that
+/// failed leaves the filter as it was, as it leaves the rest of the running configuration.
 #[cfg(unix)]
 pub(super) async fn watch_for_reload(
     hangup: std::io::Result<tokio::signal::unix::Signal>,
@@ -95,17 +92,16 @@ pub(super) async fn watch_for_reload(
 
         match result {
             Ok(Ok(config)) => log_filter.apply(&config.log.level),
-            // `{error:#}` prints the whole anyhow chain, which is where the
-            // specific offending field ends up.
+            // `{error:#}` prints the whole anyhow chain, which is where the specific offending
+            // field ends up.
             Ok(Err(error)) => error!(
                 log_id = "k977pzqe",
                 error = format!("{error:#}"),
                 "configuration reload failed; the running configuration is unchanged"
             ),
-            // The blocking task panicked. Unlike a refused reload, a panic can
-            // leave the swap half-applied, so this does not claim the running
-            // configuration is unchanged; its own id lets an operator tell the
-            // two failures apart in the journal.
+            // The blocking task panicked. Unlike a refused reload, a panic can leave the swap
+            // half-applied, so this does not claim the running configuration is unchanged; its own
+            // id lets an operator tell the two failures apart in the journal.
             Err(error) => error!(
                 log_id = "r7m2xq4p",
                 %error,
@@ -118,12 +114,12 @@ pub(super) async fn watch_for_reload(
 
 /// Turns a termination signal into a graceful shutdown.
 ///
-/// SIGTERM is what a service manager sends (systemd's `stop`, a container
-/// runtime's `docker stop`), SIGINT is Ctrl-C in a terminal. Both mean the same
-/// thing here: stop taking new work, let the existing tunnels finish, then exit.
+/// SIGTERM is what a service manager sends (systemd's `stop`, a container runtime's `docker stop`),
+/// SIGINT is Ctrl-C in a terminal. Both mean the same thing here: stop taking new work, let the
+/// existing tunnels finish, then exit.
 ///
-/// A second signal is not special-cased into an immediate exit: the grace period
-/// already bounds the wait, and an operator in a hurry has SIGKILL.
+/// A second signal is not special-cased into an immediate exit: the grace period already bounds the
+/// wait, and an operator in a hurry has SIGKILL.
 pub(super) async fn watch_for_signals(
     #[cfg(unix)] terminate: std::io::Result<tokio::signal::unix::Signal>,
     #[cfg(unix)] interrupt: std::io::Result<tokio::signal::unix::Signal>,
@@ -131,10 +127,9 @@ pub(super) async fn watch_for_signals(
 ) {
     #[cfg(unix)]
     {
-        // A stream that could not be created is reported, and the watcher goes
-        // on with the other one. Giving up on both would leave a signal whose
-        // handler is installed waiting in a stream nobody reads, so the process
-        // could not be stopped gracefully at all.
+        // A stream that could not be created is reported, and the watcher goes on with the other
+        // one. Giving up on both would leave a signal whose handler is installed waiting in a
+        // stream nobody reads, so the process could not be stopped gracefully at all.
         let terminate = terminate
             .inspect_err(|error| {
                 warn!(log_id = "kuce6ga8", %error, "could not install the SIGTERM handler");
@@ -169,8 +164,8 @@ pub(super) async fn watch_for_signals(
     trigger.fire();
 }
 
-/// The name of the first of `SIGTERM` and `SIGINT` to arrive, among the streams
-/// that exist, or `None` at once when neither does.
+/// The name of the first of `SIGTERM` and `SIGINT` to arrive, among the streams that exist, or
+/// `None` at once when neither does.
 #[cfg(unix)]
 async fn first_termination(
     mut terminate: Option<tokio::signal::unix::Signal>,
@@ -203,8 +198,8 @@ mod tests {
 
     /// A `SIGINT` stream that could not be created leaves `SIGTERM` watched.
     ///
-    /// The signal is raised in this test process, which is safe because the
-    /// `SIGTERM` stream exists first, so tokio's handler takes it.
+    /// The signal is raised in this test process, which is safe because the `SIGTERM` stream exists
+    /// first, so tokio's handler takes it.
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_is_still_awaited_without_a_sigint_stream() {
@@ -213,8 +208,7 @@ mod tests {
 
         let terminate = signal(SignalKind::terminate()).expect("a SIGTERM stream");
         let waiting = tokio::spawn(first_termination(Some(terminate), None));
-        // Before any signal the wait is still on: a stream is waited on, not
-        // taken as having fired.
+        // Before any signal the wait is still on: a stream is waited on, not taken as having fired.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             !waiting.is_finished(),

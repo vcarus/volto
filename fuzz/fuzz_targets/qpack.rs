@@ -1,13 +1,12 @@
 //! Two modes on the field-section decoder, chosen by the first byte.
 //!
-//! Even inputs: arbitrary bytes through [`qpack::decode`] at fuzzer-chosen
-//! section-size budgets, small ones included so the size-limit refusals get
-//! exercised, not just the parse errors.
+//! Even inputs: arbitrary bytes through [`qpack::decode`] at fuzzer-chosen section-size budgets,
+//! small ones included so the size-limit refusals get exercised, not just the parse errors.
 //!
-//! Odd inputs: a round trip. The remaining bytes are cut into name/value
-//! pairs, encoded with [`qpack::encode`] and decoded back; the result must be
-//! the same fields in the same order. The encoder never sets the Huffman bit
-//! and matches the static table byte-exactly, so equality is exact.
+//! Odd inputs: a round trip. The remaining bytes are cut into name/value pairs, encoded with
+//! [`qpack::encode`] and decoded back; the result must be the same fields in the same order. The
+//! encoder never sets the Huffman bit and matches the static table byte-exactly, so equality is
+//! exact.
 
 #![no_main]
 

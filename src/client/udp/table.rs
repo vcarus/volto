@@ -1,13 +1,11 @@
-//! The flows of one association: which target has a flow, which was refused,
-//! and when each was last used.
+//! The flows of one association: which target has a flow, which was refused, and when each was last
+//! used.
 //!
-//! The table holds the sending end of each flow's queue, and the flow's
-//! permit from the link. A flow ends when its entry leaves the table: the
-//! queue then closes, and the flow sees that. The permit goes back to the
-//! link at the same moment.
+//! The table holds the sending end of each flow's queue, and the flow's permit from the link. A
+//! flow ends when its entry leaves the table: the queue then closes, and the flow sees that. The
+//! permit goes back to the link at the same moment.
 //!
-//! The table also keeps the association's one timer for the entries'
-//! expiries.
+//! The table also keeps the association's one timer for the entries' expiries.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -23,24 +21,20 @@ use super::FLOW_TIMEOUT;
 use super::flow::Outcome;
 use crate::client::socks5::Address;
 
-/// The most targets one association keeps in its table, refused ones
-/// included.
+/// The most targets one association keeps in its table, refused ones included.
 ///
-/// The link's bound, [`crate::client::MAX_UDP_FLOWS`], counts open flows only.
-/// A refused target holds no flow, so this bound is what limits the memory
-/// refused targets take. 256 is twice the link's bound, so an association
-/// can hold every flow the link allows and as many refused targets.
+/// The link's bound, [`crate::client::MAX_UDP_FLOWS`], counts open flows only. A refused target
+/// holds no flow, so this bound is what limits the memory refused targets take. 256 is twice the
+/// link's bound, so an association can hold every flow the link allows and as many refused targets.
 const MAX_ENTRIES: usize = 256;
 
-/// How long a target stays refused after a failure that may pass: a status
-/// other than 2xx or 4xx, such as the 502, 503 or 504 a server sends for a
-/// resolver that timed out or a network it cannot reach, or a request that
-/// got no response.
+/// How long a target stays refused after a failure that may pass: a status other than 2xx or 4xx,
+/// such as the 502, 503 or 504 a server sends for a resolver that timed out or a network it cannot
+/// reach, or a request that got no response.
 ///
-/// Our choice. Datagrams to such a target then open at most one request every
-/// 5 s, where without a wait each datagram would open one. A failure that has
-/// passed costs at most 5 s more, which is within the time a resolver waits
-/// before it repeats a query.
+/// Our choice. Datagrams to such a target then open at most one request every 5 s, where without a
+/// wait each datagram would open one. A failure that has passed costs at most 5 s more, which is
+/// within the time a resolver waits before it repeats a query.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 
 /// The flows of one association.
@@ -54,21 +48,18 @@ pub(super) struct Table {
 
 /// The table's one timer, kept for the table's life.
 ///
-/// A timer made for each wait enters tokio's timer wheel when the wait finds
-/// nothing, and leaves it when a datagram arrives. That is once per datagram
-/// in each direction. A kept timer enters the wheel when it is set.
+/// A timer made for each wait enters tokio's timer wheel when the wait finds nothing, and leaves it
+/// when a datagram arrives. That is once per datagram in each direction. A kept timer enters the
+/// wheel when it is set.
 ///
-/// Our rule: while the table holds an entry, the timer fires no later than
-/// the earliest expiry in it. A payload only moves an expiry later, so it
-/// leaves the timer alone. The timer then fires early, [`Table::expire`]
-/// takes out nothing, and the timer is set to the earliest expiry. That is
-/// one reset per timeout of traffic, not one per payload. Only a new entry
-/// and the end of a flow can bring an expiry earlier, and each sets the timer
-/// again when it does.
+/// Our rule: while the table holds an entry, the timer fires no later than the earliest expiry in
+/// it. A payload only moves an expiry later, so it leaves the timer alone. The timer then fires
+/// early, [`Table::expire`] takes out nothing, and the timer is set to the earliest expiry. That is
+/// one reset per timeout of traffic, not one per payload. Only a new entry and the end of a flow
+/// can bring an expiry earlier, and each sets the timer again when it does.
 struct Timer {
     sleep: Pin<Box<Sleep>>,
-    /// Whether `sleep` is set. It is unset only while the table is empty,
-    /// which has no expiry.
+    /// Whether `sleep` is set. It is unset only while the table is empty, which has no expiry.
     armed: bool,
 }
 
@@ -101,11 +92,9 @@ impl Timer {
 
 /// One target in the table.
 struct Entry {
-    /// Tells this flow's end apart from the end of an earlier flow to the
-    /// same target.
+    /// Tells this flow's end apart from the end of an earlier flow to the same target.
     id: u64,
-    /// When a payload last crossed the flow in either direction, or when the
-    /// target was refused.
+    /// When a payload last crossed the flow in either direction, or when the target was refused.
     used: Instant,
     state: State,
 }
@@ -114,8 +103,8 @@ struct Entry {
 enum State {
     /// The flow's queue, and its permit from the link.
     Open(mpsc::Sender<Bytes>, OwnedSemaphorePermit),
-    /// The server refused the target, or the request failed. Payloads are
-    /// dropped until the time given.
+    /// The server refused the target, or the request failed. Payloads are dropped until the time
+    /// given.
     Refused(Instant),
 }
 
@@ -145,8 +134,8 @@ pub(super) enum Delivery {
 impl Table {
     /// Puts `payload` in the queue of the flow for `target`.
     ///
-    /// A flow that has ended but whose end has not been recorded yet counts
-    /// as no flow, so the payload can open the next one.
+    /// A flow that has ended but whose end has not been recorded yet counts as no flow, so the
+    /// payload can open the next one.
     pub(super) fn deliver(&mut self, target: &Address, payload: Bytes, now: Instant) -> Delivery {
         let Some(entry) = self.entries.get_mut(target) else {
             return Delivery::NoFlow(payload);
@@ -189,15 +178,15 @@ impl Table {
             used: now,
             state: State::Open(queue, permit),
         };
-        // This sets the timer only when it is unset. Every entry already in
-        // the table expires no later than this one.
+        // This sets the timer only when it is unset. Every entry already in the table expires no
+        // later than this one.
         self.timer.by(entry.expiry());
         self.entries.insert(target, entry);
         id
     }
 
-    /// Ends the open flow used the longest time ago, and returns its permit
-    /// for a new flow. `None` when no flow is open.
+    /// Ends the open flow used the longest time ago, and returns its permit for a new flow. `None`
+    /// when no flow is open.
     pub(super) fn end_oldest_flow(&mut self) -> Option<OwnedSemaphorePermit> {
         let oldest = self.oldest(true)?;
         match self.entries.remove(&oldest)?.state {
@@ -206,8 +195,8 @@ impl Table {
         }
     }
 
-    /// The target whose entry was used the longest time ago, among the open
-    /// flows only when `open_only`.
+    /// The target whose entry was used the longest time ago, among the open flows only when
+    /// `open_only`.
     fn oldest(&self, open_only: bool) -> Option<Arc<Address>> {
         self.entries
             .iter()
@@ -225,11 +214,10 @@ impl Table {
 
     /// Records the end of flow `id` to `target`, which ended with `outcome`.
     ///
-    /// A target refused with [`Outcome::Refused`] stays in the table for
-    /// [`FLOW_TIMEOUT`], and one that ended with [`Outcome::Failed`] for
-    /// [`RETRY_AFTER`], so it is not asked again for every payload. After
-    /// [`Outcome::Ended`] the entry leaves at once. A flow that has already
-    /// left the table, or been followed by another, changes nothing.
+    /// A target refused with [`Outcome::Refused`] stays in the table for [`FLOW_TIMEOUT`], and one
+    /// that ended with [`Outcome::Failed`] for [`RETRY_AFTER`], so it is not asked again for every
+    /// payload. After [`Outcome::Ended`] the entry leaves at once. A flow that has already left the
+    /// table, or been followed by another, changes nothing.
     pub(super) fn ended(&mut self, target: &Address, id: u64, outcome: Outcome, now: Instant) {
         let Some(entry) = self.entries.get_mut(target).filter(|entry| entry.id == id) else {
             return;
@@ -244,8 +232,7 @@ impl Table {
         };
         entry.state = State::Refused(now + hold);
         entry.used = now;
-        // A failure held for `RETRY_AFTER` can expire before the time the
-        // timer is set for.
+        // A failure held for `RETRY_AFTER` can expire before the time the timer is set for.
         self.timer.by(entry.expiry());
     }
 
@@ -254,9 +241,8 @@ impl Table {
         self.entries.values().map(Entry::expiry).min()
     }
 
-    /// Waits until the timer fires, which is when an entry may have expired.
-    /// A table that has become empty fires once more at most, and then waits
-    /// for ever.
+    /// Waits until the timer fires, which is when an entry may have expired. A table that has
+    /// become empty fires once more at most, and then waits for ever.
     ///
     /// It is cancel safe: the timer is the table's, not the wait's.
     pub(super) async fn due(&mut self) {
@@ -267,8 +253,8 @@ impl Table {
         }
     }
 
-    /// Takes out every entry whose time has passed, which ends its flow, and
-    /// sets the timer to the earliest expiry left.
+    /// Takes out every entry whose time has passed, which ends its flow, and sets the timer to the
+    /// earliest expiry left.
     pub(super) fn expire(&mut self, now: Instant) {
         self.entries.retain(|_, entry| now < entry.expiry());
         self.timer.set(self.next_expiry());

@@ -1,12 +1,11 @@
 //! Request routing, the per-connection context, and the tunnel implementations.
 //!
-//! Each concern of this module's own is a file, and its items are re-exported
-//! from here so that `tunnel::admit_target` and `tunnel::Context` stay the paths
-//! the rest of the crate uses:
+//! Each concern of this module's own is a file, and its items are re-exported from here so that
+//! `tunnel::admit_target` and `tunnel::Context` stay the paths the rest of the crate uses:
 //!
 //! * `request`: how a request is routed, and the host and port rules of both routes.
-//! * `context`: the per-connection context, its configuration generation, its failed setups and
-//!   its authentication failure buckets.
+//! * `context`: the per-connection context, its configuration generation, its failed setups and its
+//!   authentication failure buckets.
 //! * `resolve`: a target's name resolution, under its budget and family preference.
 //! * `walk`: the staggered walk over a target's addresses (D128).
 //! * `slow`: the process's table of target addresses that recently did not answer (D134).
@@ -59,18 +58,17 @@ pub(crate) use walk::{
 #[cfg(test)]
 pub(crate) use lab::poll_once;
 
-/// The `ended` tokens that the close lines of both tunnel kinds print,
-/// `tcp tunnel closed` and `udp session closed`, spelled once.
+/// The `ended` tokens that the close lines of both tunnel kinds print, `tcp tunnel closed` and
+/// `udp session closed`, spelled once.
 ///
-/// A UDP session has endings a TCP tunnel does not (`idle_timeout`,
-/// `unanswered_budget`, `malformed`), and those stay with it.
+/// A UDP session has endings a TCP tunnel does not (`idle_timeout`, `unanswered_budget`,
+/// `malformed`), and those stay with it.
 pub(crate) mod ended {
     /// A peer ended the tunnel cleanly.
     pub(crate) const FINISHED: &str = "finished";
     /// The target's socket failed.
     pub(crate) const TARGET_ERROR: &str = "target_error";
-    /// The client abandoned the request stream, or the connection under it
-    /// ended.
+    /// The client abandoned the request stream, or the connection under it ended.
     pub(crate) const CLIENT_ABORT: &str = "client_abort";
     /// Neither peer ended the tunnel: its task was ended from outside.
     pub(crate) const CUT: &str = "cut";
@@ -78,8 +76,8 @@ pub(crate) mod ended {
 
 /// Runs `work` and returns what it gave with the time it took.
 ///
-/// On tokio's clock, like every budget in this module, so a test on a paused
-/// clock reads the time exactly.
+/// On tokio's clock, like every budget in this module, so a test on a paused clock reads the time
+/// exactly.
 pub(crate) async fn timed<F: std::future::Future>(work: F) -> (F::Output, Duration) {
     let started = tokio::time::Instant::now();
     let output = work.await;
@@ -90,8 +88,8 @@ pub(crate) async fn timed<F: std::future::Future>(work: F) -> (F::Output, Durati
 mod tests {
     use super::*;
 
-    /// The time a tunnel line reports for a step is the time the step took, and
-    /// nothing before or after it.
+    /// The time a tunnel line reports for a step is the time the step took, and nothing before or
+    /// after it.
     #[tokio::test(start_paused = true)]
     async fn a_timed_step_reads_the_time_the_step_took() {
         tokio::time::advance(Duration::from_millis(7)).await;

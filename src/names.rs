@@ -1,17 +1,16 @@
-//! Host names: the list both SNI gates accept, and the rule for a string that
-//! is a DNS host name.
+//! Host names: the list both SNI gates accept, and the rule for a string that is a DNS host name.
 //!
-//! The socket gate ([`crate::gate`]), the ClientHello callback of the server's
-//! TLS (`tls::awslc`), the `expected_sni` check in `config::validate` and the
-//! certificate coverage warning (`tls::names_not_covered`) all judge the same
-//! configured names, so the rules they share are written here once.
+//! The socket gate ([`crate::gate`]), the ClientHello callback of the server's TLS (`tls::awslc`),
+//! the `expected_sni` check in `config::validate` and the certificate coverage warning
+//! (`tls::names_not_covered`) all judge the same configured names, so the rules they share are
+//! written here once.
 
 use rustls_pki_types::DnsName;
 
 /// The hosts a handshake may name, compared the way a name is compared.
 ///
-/// Held without the root dot and compared ignoring ASCII case, so that the
-/// dot is removed once at load rather than once per Initial packet.
+/// Held without the root dot and compared ignoring ASCII case, so that the dot is removed once at
+/// load rather than once per Initial packet.
 #[derive(Debug)]
 pub struct Names {
     names: Vec<String>,
@@ -35,10 +34,9 @@ impl Names {
 
     /// Whether `name` is one of them.
     ///
-    /// DNS names are case-insensitive and a trailing dot is the same name
-    /// spelled absolutely, so the case is ignored and the dot is removed on
-    /// each side, the held side at load. Nothing else is: no wildcards, no
-    /// suffix matching. A name that is not on the list is not this server's.
+    /// DNS names are case-insensitive and a trailing dot is the same name spelled absolutely, so
+    /// the case is ignored and the dot is removed on each side, the held side at load. Nothing else
+    /// is: no wildcards, no suffix matching. A name that is not on the list is not this server's.
     pub(crate) fn accepts(&self, name: &str) -> bool {
         let name = root_relative(name);
         self.names
@@ -46,34 +44,30 @@ impl Names {
             .any(|held| held.eq_ignore_ascii_case(name))
     }
 
-    /// Whether `name`, as a ClientHello carried it, is one of them: a name
-    /// that is not UTF-8 is on no list, and any other is judged by
-    /// [`Names::accepts`]. The rule both of the gate's judgements apply to a
-    /// `server_name`.
+    /// Whether `name`, as a ClientHello carried it, is one of them: a name that is not UTF-8 is on
+    /// no list, and any other is judged by [`Names::accepts`]. The rule both of the gate's
+    /// judgements apply to a `server_name`.
     pub(crate) fn accepts_bytes(&self, name: &[u8]) -> bool {
         std::str::from_utf8(name).is_ok_and(|text| self.accepts(text))
     }
 }
 
-/// `name` without its trailing root dot, which is the same name spelled
-/// relative to the root.
+/// `name` without its trailing root dot, which is the same name spelled relative to the root.
 ///
-/// One dot and no more, because a second dot is an empty label rather than a
-/// spelling of the root, and `Config::validate` refuses those. Its four
-/// callers must agree: if one removed every trailing dot, `host.tw..` would be
-/// held by the gate as a name no ClientHello can carry (RFC 6066 §3: "without
-/// a trailing dot") and judged covered by the certificate, so the D106
-/// warning would not fire.
+/// One dot and no more, because a second dot is an empty label rather than a spelling of the root,
+/// and `Config::validate` refuses those. Its four callers must agree: if one removed every trailing
+/// dot, `host.tw..` would be held by the gate as a name no ClientHello can carry (RFC 6066 §3:
+/// "without a trailing dot") and judged covered by the certificate, so the D106 warning would not
+/// fire.
 pub(crate) fn root_relative(name: &str) -> &str {
     name.trim_suffix('.')
 }
 
 /// `name` as a DNS host name by the rustls-pki-types rules, or `None`.
 ///
-/// The second SNI gate reads a client's name through this, and the
-/// `expected_sni` check refuses an entry this refuses, so a configured name and
-/// a name a client sends are judged by one rule. One trailing dot is accepted
-/// and left out of the result; an IP literal is not a DNS name.
+/// The second SNI gate reads a client's name through this, and the `expected_sni` check refuses an
+/// entry this refuses, so a configured name and a name a client sends are judged by one rule. One
+/// trailing dot is accepted and left out of the result; an IP literal is not a DNS name.
 pub(crate) fn host_name(name: &str) -> Option<DnsName<'_>> {
     DnsName::try_from(name).ok()
 }
@@ -94,8 +88,8 @@ mod tests {
         assert!(!names.accepts(""));
     }
 
-    /// A name as a ClientHello carried it is judged as text, and a name that
-    /// is not UTF-8 is on no list.
+    /// A name as a ClientHello carried it is judged as text, and a name that is not UTF-8 is on no
+    /// list.
     #[test]
     fn a_name_in_bytes_is_judged_as_the_same_text() {
         let names = Names::new(&["example.com".to_owned()]);
@@ -107,9 +101,8 @@ mod tests {
 
     /// One dot and no more, which is what makes the four callers agree.
     ///
-    /// `trim_end_matches('.')` would answer `host.tw` for the last two of
-    /// these, and a certificate check and a ClientHello match would then run
-    /// on different strings.
+    /// `trim_end_matches('.')` would answer `host.tw` for the last two of these, and a certificate
+    /// check and a ClientHello match would then run on different strings.
     #[test]
     fn only_one_trailing_dot_is_the_root() {
         assert_eq!(root_relative("host.tw"), "host.tw");
@@ -118,14 +111,14 @@ mod tests {
         assert_eq!(root_relative("host.tw..."), "host.tw..");
         assert_eq!(root_relative("."), "");
         assert_eq!(root_relative(""), "");
-        // Nothing else about the name is touched: not the case, not a leading
-        // dot, not an inner one.
+        // Nothing else about the name is touched: not the case, not a leading dot, not an inner
+        // one.
         assert_eq!(root_relative(".Host.TW"), ".Host.TW");
     }
 
-    /// The host-name rule at its edges, as the second SNI gate and the
-    /// `expected_sni` check both apply it. A second trailing dot is an empty
-    /// label, not the root, so `host_name` must not strip a dot itself.
+    /// The host-name rule at its edges, as the second SNI gate and the `expected_sni` check both
+    /// apply it. A second trailing dot is an empty label, not the root, so `host_name` must not
+    /// strip a dot itself.
     #[test]
     fn a_host_name_is_judged_by_the_dns_name_rules() {
         let long = format!("{}.example", "a".repeat(63));

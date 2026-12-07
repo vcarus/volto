@@ -1,24 +1,21 @@
 //! Two modes on the D106 SNI gate, chosen by the first byte.
 //!
-//! This is the parser that runs first and trusts least: it reads a UDP datagram
-//! before quinn has seen it, before a handshake has begun and therefore before
-//! anything has authenticated, on bytes whose sender chose every one of them. A
-//! panic here is a packet that stops the server.
+//! This is the parser that runs first and trusts least: it reads a UDP datagram before quinn has
+//! seen it, before a handshake has begun and therefore before anything has authenticated, on bytes
+//! whose sender chose every one of them. A panic here is a packet that stops the server.
 //!
-//! Even inputs: a whole datagram through [`gate::judgement`]: the long header,
-//! the Initial packet protection under the keys the datagram's own Destination
-//! Connection ID derives, the frame walk that assembles the offset-0 CRYPTO
-//! stream, and the ClientHello reader on the far side of it.
+//! Even inputs: a whole datagram through [`gate::judgement`]: the long header, the Initial packet
+//! protection under the keys the datagram's own Destination Connection ID derives, the frame walk
+//! that assembles the offset-0 CRYPTO stream, and the ClientHello reader on the far side of it.
 //!
-//! Odd inputs: CRYPTO bytes straight into [`gate::first_flight`]. The only way
-//! to reach the ClientHello reader through a datagram is to spell an Initial
-//! packet that authenticates, which a fuzzer cannot do by luck; the seed corpus
-//! carries a few real ones, and this mode is what actually explores the TLS
-//! parsing behind them.
+//! Odd inputs: CRYPTO bytes straight into [`gate::first_flight`]. The only way to reach the
+//! ClientHello reader through a datagram is to spell an Initial packet that authenticates, which a
+//! fuzzer cannot do by luck; the seed corpus carries a few real ones, and this mode is what
+//! actually explores the TLS parsing behind them.
 //!
-//! The seeds are written by a test in `tests/it_gate_shapes/seeds.rs`, so `cargo
-//! test` refreshes `fuzz/corpus/gate/` and the mode byte in front of each seed
-//! is kept in step with the two constants below.
+//! The seeds are written by a test in `tests/it_gate_shapes/seeds.rs`, so `cargo test` refreshes
+//! `fuzz/corpus/gate/` and the mode byte in front of each seed is kept in step with the two
+//! constants below.
 
 #![no_main]
 
@@ -36,8 +33,7 @@ const LONG_PACKET_TYPE: u8 = 0x30;
 /// The smallest UDP payload a server judges an Initial in (RFC 9000 §14.1).
 const MIN_INITIAL_DATAGRAM: usize = 1200;
 
-/// The shortest Destination Connection ID a client's first Initial may carry
-/// (RFC 9000 §7.2).
+/// The shortest Destination Connection ID a client's first Initial may carry (RFC 9000 §7.2).
 const MIN_CLIENT_CONNECTION_ID: usize = 8;
 
 /// The TLS `client_hello` handshake message type (RFC 8446 §4).
@@ -45,10 +41,10 @@ const CLIENT_HELLO: u8 = 1;
 
 /// The lists a datagram may be judged against, chosen by the mode byte.
 ///
-/// `localhost` is the name the seed corpus asks for, so the first two hold it
-/// and the third does not: under the third, every seed that names a host is a
-/// refusal for its name. An empty list is not here, because an empty list is
-/// the gate switched off and `poll_recv` never calls the judgement path at all.
+/// `localhost` is the name the seed corpus asks for, so the first two hold it and the third does
+/// not: under the third, every seed that names a host is a refusal for its name. An empty list is
+/// not here, because an empty list is the gate switched off and `poll_recv` never calls the
+/// judgement path at all.
 const NAMES: [&[&str]; 3] = [
     &["localhost"],
     &["localhost", "other.example"],
@@ -65,9 +61,8 @@ static LISTS: LazyLock<[Names; 3]> = LazyLock::new(|| {
 
 /// Longest a refused name may print as, which `logfmt::bounded_bytes` caps.
 ///
-/// The same bound `fuzz_targets/auth.rs` asserts: a peer-chosen token reaches
-/// a log line through `escaped_bytes`, and a `server_name` may be 65535 bytes
-/// long.
+/// The same bound `fuzz_targets/auth.rs` asserts: a peer-chosen token reaches a log line through
+/// `escaped_bytes`, and a `server_name` may be 65535 bytes long.
 const MAX_BOUNDED: usize = 256;
 
 fuzz_target!(|data: &[u8]| {
@@ -86,13 +81,12 @@ fuzz_target!(|data: &[u8]| {
 
 /// Every datagram whose verdict the gate's own documentation states.
 ///
-/// `list` is the plain text `names` was built from, so a refusal for a name can
-/// be judged against the list without going through [`Names::accepts`].
+/// `list` is the plain text `names` was built from, so a refusal for a name can be judged against
+/// the list without going through [`Names::accepts`].
 fn judge_a_datagram(datagram: &[u8], names: &Names, list: &[&str]) {
-    // A verdict is a function of the bytes and the list, and of nothing else:
-    // the gate keeps no state between datagrams. Judged once here. The seed
-    // corpus test judges each seed twice, which pins that without paying two
-    // decryptions per fuzz iteration.
+    // A verdict is a function of the bytes and the list, and of nothing else: the gate keeps no
+    // state between datagrams. Judged once here. The seed corpus test judges each seed twice, which
+    // pins that without paying two decryptions per fuzz iteration.
     let verdict = gate::judgement(datagram, names);
 
     let long_header = datagram
@@ -105,9 +99,9 @@ fn judge_a_datagram(datagram: &[u8], names: &Names, list: &[&str]) {
         .get(1..5)
         .map(|bytes| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
 
-    // The shapes the module documentation promises to pass. Everything here is
-    // a packet quinn drops without a word, so refusing one would be the gate
-    // costing a legitimate peer something for nothing.
+    // The shapes the module documentation promises to pass. Everything here is a packet quinn drops
+    // without a word, so refusing one would be the gate costing a legitimate peer something for
+    // nothing.
     let passes = !long_header
         || version.is_none()
         || (version == Some(1) && !initial)
@@ -120,9 +114,9 @@ fn judge_a_datagram(datagram: &[u8], names: &Names, list: &[&str]) {
         );
     }
 
-    // The one shape the gate refuses on the header alone, and the departure from
-    // RFC 9000 §5.2.2 that D106 is about: a Version Negotiation packet is a
-    // reply, and a reply is what a scan came for.
+    // The one shape the gate refuses on the header alone, and the departure from RFC 9000 §5.2.2
+    // that D106 is about: a Version Negotiation packet is a reply, and a reply is what a scan came
+    // for.
     if let Some(named) = version
         && long_header
         && named != 1
@@ -141,11 +135,9 @@ fn judge_a_datagram(datagram: &[u8], names: &Names, list: &[&str]) {
             assert_eq!(Some(*refused), version, "the version that was refused");
             assert_ne!(*refused, 1, "version 1 is the one we speak");
         }
-        // The seven that need a v1 Initial in a datagram large enough for a
-        // server to look at. Six of them are decided behind the packet
-        // protection, which is only reachable by opening the packet; the
-        // seventh, the connection ID length, is decided on such a packet's
-        // header.
+        // The seven that need a v1 Initial in a datagram large enough for a server to look at. Six
+        // of them are decided behind the packet protection, which is only reachable by opening the
+        // packet; the seventh, the connection ID length, is decided on such a packet's header.
         Verdict::Refuse(refusal) => {
             assert!(
                 long_header
@@ -156,18 +148,17 @@ fn judge_a_datagram(datagram: &[u8], names: &Names, list: &[&str]) {
             );
             match refusal {
                 Refusal::OtherName(name) => {
-                    // The refusal carries the peer's bytes raw, so the bound is
-                    // asked of the rendering the log line builds from them,
-                    // which is where `escaped_bytes` is applied.
+                    // The refusal carries the peer's bytes raw, so the bound is asked of the
+                    // rendering the log line builds from them, which is where `escaped_bytes` is
+                    // applied.
                     assert!(
                         volto::logfmt::escaped_bytes(name).len() < MAX_BOUNDED,
                         "an unbounded name reached a log"
                     );
                     names_outside_the_list_are_refused(datagram, name, list);
                 }
-                // Decided on the header, ahead of the decryption: the length
-                // it names is the length byte the datagram carries, and it is
-                // under the floor RFC 9000 §7.2 sets.
+                // Decided on the header, ahead of the decryption: the length it names is the length
+                // byte the datagram carries, and it is under the floor RFC 9000 §7.2 sets.
                 Refusal::ShortConnectionId(length) => {
                     assert_eq!(
                         Some(*length),
@@ -187,14 +178,13 @@ fn judge_a_datagram(datagram: &[u8], names: &Names, list: &[&str]) {
     refusing_needs_the_keys_this_datagram_carries(datagram, names, &verdict);
 }
 
-/// The gate's purpose, in both directions: a name refused is not on the list,
-/// and the same datagram passes once its name is.
+/// The gate's purpose, in both directions: a name refused is not on the list, and the same datagram
+/// passes once its name is.
 ///
-/// The first half reads the list as text, with the one normalisation the gate
-/// documents (ASCII case, one trailing root dot), so it does not rest on
-/// [`Names::accepts`]. The second half judges the datagram again against a list
-/// that holds exactly the refused name. A name that is not UTF-8 cannot be on
-/// any list, so only the bound above applies to it.
+/// The first half reads the list as text, with the one normalisation the gate documents (ASCII
+/// case, one trailing root dot), so it does not rest on [`Names::accepts`]. The second half judges
+/// the datagram again against a list that holds exactly the refused name. A name that is not UTF-8
+/// cannot be on any list, so only the bound above applies to it.
 fn names_outside_the_list_are_refused(datagram: &[u8], name: &[u8], list: &[&str]) {
     let Ok(text) = std::str::from_utf8(name) else {
         return;
@@ -213,18 +203,17 @@ fn names_outside_the_list_are_refused(datagram: &[u8], name: &[u8], list: &[&str
     );
 }
 
-/// Only a packet the gate could open may be refused for what was behind its
-/// packet protection, which is the ClientHello.
+/// Only a packet the gate could open may be refused for what was behind its packet protection,
+/// which is the ClientHello.
 ///
-/// The keys are derived from the Destination Connection ID in the datagram
-/// itself, so changing that field must turn any such refusal into a pass. A
-/// packet keyed by something the gate cannot see is exactly the shape of every
-/// client Initial after the server has answered (RFC 9000 §7.2, RFC 9001 §5.2),
-/// and refusing those would cost every admitted handshake a probe timeout.
+/// The keys are derived from the Destination Connection ID in the datagram itself, so changing that
+/// field must turn any such refusal into a pass. A packet keyed by something the gate cannot see is
+/// exactly the shape of every client Initial after the server has answered (RFC 9000 §7.2, RFC 9001
+/// §5.2), and refusing those would cost every admitted handshake a probe timeout.
 ///
-/// `Refusal::ShortConnectionId` is not in this set. It is read off the header
-/// ahead of the decryption, the way quinn reads its own, so rotating a byte of
-/// the connection ID leaves both the length it names and the refusal.
+/// `Refusal::ShortConnectionId` is not in this set. It is read off the header ahead of the
+/// decryption, the way quinn reads its own, so rotating a byte of the connection ID leaves both the
+/// length it names and the refusal.
 fn refusing_needs_the_keys_this_datagram_carries(
     datagram: &[u8],
     names: &Names,
@@ -245,8 +234,8 @@ fn refusing_needs_the_keys_this_datagram_carries(
         return;
     }
 
-    // Reachable only through a header the gate parsed and opened, so the
-    // connection ID is at least eight bytes and byte 6 is its first.
+    // Reachable only through a header the gate parsed and opened, so the connection ID is at least
+    // eight bytes and byte 6 is its first.
     let mut rotated = datagram.to_vec();
     rotated[6] ^= 0x01;
     assert_eq!(
@@ -280,8 +269,8 @@ fn read_a_first_flight(crypto: &[u8]) {
     }
 
     if let FirstFlight::Named(name) = &read {
-        // The name is read out of the message rather than composed: the type
-        // byte and the three length bytes are in front of it at the very least.
+        // The name is read out of the message rather than composed: the type byte and the three
+        // length bytes are in front of it at the very least.
         assert!(
             name.len() + 4 <= crypto.len(),
             "a name longer than the bytes it came from"
@@ -293,11 +282,10 @@ fn read_a_first_flight(crypto: &[u8]) {
 
 /// The fail-open rule, judged against a length read here rather than there.
 ///
-/// A ClientHello may be spread over several Initial packets, and the gate is
-/// only allowed to name a flight it has all of: every cut before the declared
-/// end of the message must read as [`FirstFlight::Truncated`], and no cut at or
-/// after it may. This reads the 24-bit length itself so that the oracle is not
-/// the code under test.
+/// A ClientHello may be spread over several Initial packets, and the gate is only allowed to name a
+/// flight it has all of: every cut before the declared end of the message must read as
+/// [`FirstFlight::Truncated`], and no cut at or after it may. This reads the 24-bit length itself
+/// so that the oracle is not the code under test.
 fn fail_open_before_the_message_is_whole(crypto: &[u8], read: &FirstFlight<'_>) {
     if crypto.first() != Some(&CLIENT_HELLO) {
         return;
@@ -326,8 +314,8 @@ fn fail_open_before_the_message_is_whole(crypto: &[u8], read: &FirstFlight<'_>) 
         "a whole ClientHello was read as an unfinished one"
     );
 
-    // Any strict prefix of the message is unfinished, whatever field the cut
-    // lands in. A handful rather than all of them: this runs on every input.
+    // Any strict prefix of the message is unfinished, whatever field the cut lands in. A handful
+    // rather than all of them: this runs on every input.
     for cut in [4, end / 2, end - 1] {
         if cut >= end {
             continue;

@@ -1,20 +1,17 @@
-//! The TLS bytes this server reads for itself: a ClientHello and the
-//! `encrypted_client_hello` extension in it.
+//! The TLS bytes this server reads for itself: a ClientHello and the `encrypted_client_hello`
+//! extension in it.
 //!
-//! libssl parses every ClientHello it is handed, and it is the parser that
-//! decides a handshake. Three places read the same bytes first, without
-//! libssl: the socket gate ([`crate::gate`]), which judges a first flight
-//! before quinn has seen it; the TLS provider (`tls::awslc`), which reads the
-//! outer ClientHello for one debug line; and the tests, which find and alter
-//! extensions in ClientHellos a real client wrote. They share this one module,
-//! so that a field read one way in the gate cannot be read another way in the
-//! provider. The ECHConfig reader in `tls::awslc` uses `Reader` from here as
-//! well.
+//! libssl parses every ClientHello it is handed, and it is the parser that decides a handshake.
+//! Three places read the same bytes first, without libssl: the socket gate ([`crate::gate`]), which
+//! judges a first flight before quinn has seen it; the TLS provider (`tls::awslc`), which reads the
+//! outer ClientHello for one debug line; and the tests, which find and alter extensions in
+//! ClientHellos a real client wrote. They share this one module, so that a field read one way in
+//! the gate cannot be read another way in the provider. The ECHConfig reader in `tls::awslc` uses
+//! `Reader` from here as well.
 //!
-//! Every function takes a borrowed slice and answers with an `Option` or an
-//! enum, and every read is bounds-checked: all of these bytes are chosen by a
-//! peer that has not authenticated. Nothing here allocates, except the
-//! test helper `extensions`, which builds its list in a `Vec`.
+//! Every function takes a borrowed slice and answers with an `Option` or an enum, and every read is
+//! bounds-checked: all of these bytes are chosen by a peer that has not authenticated. Nothing here
+//! allocates, except the test helper `extensions`, which builds its list in a `Vec`.
 
 #![forbid(unsafe_code)]
 
@@ -23,36 +20,34 @@ use std::ops::Range;
 /// The TLS `client_hello` handshake message type (RFC 8446 §4).
 pub(crate) const CLIENT_HELLO: u8 = 1;
 
-/// The most Initial-level CRYPTO bytes libssl takes, so the longest
-/// ClientHello it reads.
+/// The most Initial-level CRYPTO bytes libssl takes, so the longest ClientHello it reads.
 ///
-/// libssl's own limit for that level (`SSL_quic_max_handshake_flight_len`,
-/// 16384 at `ssl_encryption_initial`): `SSL_provide_quic_data` refuses a flight
-/// that would grow past it, so nothing past it can be a ClientHello libssl
-/// reads. The gate's hold reassembles no more than this, and the TLS provider
-/// keeps no more than this for reading the outer ClientHello.
+/// libssl's own limit for that level (`SSL_quic_max_handshake_flight_len`, 16384 at
+/// `ssl_encryption_initial`): `SSL_provide_quic_data` refuses a flight that would grow past it, so
+/// nothing past it can be a ClientHello libssl reads. The gate's hold reassembles no more than
+/// this, and the TLS provider keeps no more than this for reading the outer ClientHello.
 pub(crate) const MAX_INITIAL_FLIGHT: usize = 16 * 1024;
 
 /// The `server_name` extension type. RFC 6066 §1.1: "server_name(0)".
 pub(crate) const EXT_SERVER_NAME: u16 = 0;
 
-/// The `encrypted_client_hello` extension type. RFC 9849 §5:
-/// "encrypted_client_hello(0xfe0d), (65535)".
+/// The `encrypted_client_hello` extension type. RFC 9849 §5: "encrypted_client_hello(0xfe0d),
+/// (65535)".
 pub(crate) const EXT_ECH: u16 = 0xfe0d;
 
 /// The `host_name` NameType of a `server_name` entry (RFC 6066 §3).
 const HOST_NAME: u8 = 0;
 
-/// The outer variant of `ECHClientHelloType`. RFC 9849 §5: "enum { outer(0),
-/// inner(1) } ECHClientHelloType;".
+/// The outer variant of `ECHClientHelloType`. RFC 9849 §5: "enum { outer(0), inner(1) }
+/// ECHClientHelloType;".
 const ECH_OUTER: u8 = 0;
 
 /// A cursor over bytes that never panics and never wraps.
 ///
-/// TLS structures are length-prefixed all the way down and every one of those
-/// lengths is peer-chosen, so each read is an `Option` and a `None` propagates.
-/// [`Reader::position`] says how far into the original slice the cursor is,
-/// which is how `walk_extensions` reports where each extension's data lies.
+/// TLS structures are length-prefixed all the way down and every one of those lengths is
+/// peer-chosen, so each read is an `Option` and a `None` propagates. [`Reader::position`] says how
+/// far into the original slice the cursor is, which is how `walk_extensions` reports where each
+/// extension's data lies.
 #[derive(Debug, Clone)]
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
@@ -116,8 +111,7 @@ impl<'a> Reader<'a> {
 /// How far a run of handshake bytes is from being a ClientHello.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Message<'a> {
-    /// Not enough bytes yet to say, or a ClientHello whose declared length
-    /// has not all arrived.
+    /// Not enough bytes yet to say, or a ClientHello whose declared length has not all arrived.
     Incomplete,
     /// The first handshake message is something other than a ClientHello.
     NotAClientHello,
@@ -127,9 +121,9 @@ pub(crate) enum Message<'a> {
 
 /// Reads the first handshake message out of the start of a CRYPTO stream.
 ///
-/// Only the declared length decides whether the message is whole, so a cut
-/// anywhere before its last byte is [`Message::Incomplete`], whichever field it
-/// lands in. Bytes after the message are not looked at.
+/// Only the declared length decides whether the message is whole, so a cut anywhere before its last
+/// byte is [`Message::Incomplete`], whichever field it lands in. Bytes after the message are not
+/// looked at.
 pub(crate) fn client_hello(handshake: &[u8]) -> Message<'_> {
     let mut reader = Reader::new(handshake);
     let Some(kind) = reader.u8() else {
@@ -164,20 +158,19 @@ pub enum FirstFlight<'a> {
     NotAClientHello,
     /// A whole ClientHello with no `server_name` extension.
     Anonymous,
-    /// The host name it asked for, as it arrived, borrowed out of the CRYPTO
-    /// bytes it was read from.
+    /// The host name it asked for, as it arrived, borrowed out of the CRYPTO bytes it was read
+    /// from.
     Named(&'a [u8]),
 }
 
 /// Reads the `server_name` a first flight asks for.
 ///
-/// The one judgement that has to be made carefully is between "no name" and
-/// "not all here": a ClientHello may be spread over several Initial packets,
-/// and refusing one because its extensions had not arrived would turn a large
-/// first flight into an unreachable server. So every read that runs off the end
-/// of the message *length* is [`FirstFlight::Truncated`], and only a message
-/// whose declared length is entirely present can be [`FirstFlight::Anonymous`].
-/// A whole message that does not parse names nobody.
+/// The one judgement that has to be made carefully is between "no name" and "not all here": a
+/// ClientHello may be spread over several Initial packets, and refusing one because its extensions
+/// had not arrived would turn a large first flight into an unreachable server. So every read that
+/// runs off the end of the message *length* is [`FirstFlight::Truncated`], and only a message whose
+/// declared length is entirely present can be [`FirstFlight::Anonymous`]. A whole message that does
+/// not parse names nobody.
 pub fn first_flight(crypto: &[u8]) -> FirstFlight<'_> {
     match client_hello(crypto) {
         Message::Incomplete => FirstFlight::Truncated,
@@ -189,14 +182,12 @@ pub fn first_flight(crypto: &[u8]) -> FirstFlight<'_> {
     }
 }
 
-/// The extension block of a ClientHello body, with the position in `body` at
-/// which it starts.
+/// The extension block of a ClientHello body, with the position in `body` at which it starts.
 ///
-/// The fields ahead of it are skipped by their own length prefixes, which is
-/// the layout of RFC 8446 §4.1.2: `legacy_version`, `random`,
-/// `legacy_session_id`, `cipher_suites`, `legacy_compression_methods`, then
-/// `extensions`. A ClientHello that ends before the block has none, and is
-/// `None` here.
+/// The fields ahead of it are skipped by their own length prefixes, which is the layout of RFC 8446
+/// §4.1.2: `legacy_version`, `random`, `legacy_session_id`, `cipher_suites`,
+/// `legacy_compression_methods`, then `extensions`. A ClientHello that ends before the block has
+/// none, and is `None` here.
 fn extension_block(body: &[u8]) -> Option<(usize, &[u8])> {
     let mut reader = Reader::new(body);
     reader.take(2)?; // legacy_version
@@ -211,9 +202,8 @@ fn extension_block(body: &[u8]) -> Option<(usize, &[u8])> {
 
 /// The data of the first extension of `kind` in a ClientHello body.
 ///
-/// The block is walked from the front and the walk stops at the first match,
-/// so an extension is found even when what follows it in the block is
-/// malformed. That is how libssl looks one up too
+/// The block is walked from the front and the walk stops at the first match, so an extension is
+/// found even when what follows it in the block is malformed. That is how libssl looks one up too
 /// (`ssl_client_hello_get_extension`), once it has checked the whole message.
 fn find_extension(body: &[u8], kind: u16) -> Option<&[u8]> {
     let (_, block) = extension_block(body)?;
@@ -228,9 +218,9 @@ fn find_extension(body: &[u8], kind: u16) -> Option<&[u8]> {
     None
 }
 
-/// Every extension in a ClientHello body: its type and the byte range of its
-/// data within `body`, under the framing rule of [`walk_extensions`]. For the
-/// tests, which find and alter extensions in ClientHellos a real client wrote.
+/// Every extension in a ClientHello body: its type and the byte range of its data within `body`,
+/// under the framing rule of [`walk_extensions`]. For the tests, which find and alter extensions in
+/// ClientHellos a real client wrote.
 #[cfg(test)]
 pub(crate) fn extensions(body: &[u8]) -> Option<Vec<(u16, Range<usize>)>> {
     let mut out = Vec::new();
@@ -238,24 +228,20 @@ pub(crate) fn extensions(body: &[u8]) -> Option<Vec<(u16, Range<usize>)>> {
     Some(out)
 }
 
-/// Calls `visit` with the type and data range of every extension in `body`,
-/// in order. The one walk [`ech`] and the tests make, so the two cannot judge
-/// the framing differently.
+/// Calls `visit` with the type and data range of every extension in `body`, in order. The one walk
+/// [`ech`] and the tests make, so the two cannot judge the framing differently.
 ///
-/// Stricter than the lookup [`server_name`] makes: the block has to end exactly where the
-/// body does and every extension in it has to parse, which is what libssl
-/// requires of a ClientHello before it reads any extension
-/// (`ssl_parse_client_hello_with_trailing_data` and the `CBS_len(&cbs) != 0`
+/// Stricter than the lookup [`server_name`] makes: the block has to end exactly where the body does
+/// and every extension in it has to parse, which is what libssl requires of a ClientHello before it
+/// reads any extension (`ssl_parse_client_hello_with_trailing_data` and the `CBS_len(&cbs) != 0`
 /// test after it).
 ///
-/// `None` is a block that is absent or whose framing does not parse. That is
-/// not the same set as the ClientHellos libssl refuses, in either direction.
-/// libssl reads a ClientHello that ends after `legacy_compression_methods` as
-/// one without extensions, and this returns `None` for it. libssl refuses a
-/// ClientHello that repeats an extension type (`tls1_check_duplicate_extensions`),
-/// and this visits both entries. Neither ClientHello can complete a QUIC
-/// handshake: the first carries no `supported_versions` and no transport
-/// parameters, and libssl refuses the second.
+/// `None` is a block that is absent or whose framing does not parse. That is not the same set as
+/// the ClientHellos libssl refuses, in either direction. libssl reads a ClientHello that ends after
+/// `legacy_compression_methods` as one without extensions, and this returns `None` for it. libssl
+/// refuses a ClientHello that repeats an extension type (`tls1_check_duplicate_extensions`), and
+/// this visits both entries. Neither ClientHello can complete a QUIC handshake: the first carries
+/// no `supported_versions` and no transport parameters, and libssl refuses the second.
 fn walk_extensions(body: &[u8], mut visit: impl FnMut(u16, Range<usize>)) -> Option<()> {
     let (start, block) = extension_block(body)?;
     if start.checked_add(block.len())? != body.len() {
@@ -274,9 +260,9 @@ fn walk_extensions(body: &[u8], mut visit: impl FnMut(u16, Range<usize>)) -> Opt
 
 /// The `host_name` of a ClientHello body's `server_name` extension, as sent.
 ///
-/// The first `host_name` entry, since RFC 6066 §3 allows one: "The
-/// ServerNameList MUST NOT contain more than one name of the same name_type."
-/// Entries of other types ahead of it are skipped by their own length.
+/// The first `host_name` entry, since RFC 6066 §3 allows one: "The ServerNameList MUST NOT contain
+/// more than one name of the same name_type." Entries of other types ahead of it are skipped by
+/// their own length.
 pub fn server_name(body: &[u8]) -> Option<&[u8]> {
     let extension = find_extension(body, EXT_SERVER_NAME)?;
     let mut reader = Reader::new(extension);
@@ -293,8 +279,7 @@ pub fn server_name(body: &[u8]) -> Option<&[u8]> {
     None
 }
 
-/// The fields of an outer `encrypted_client_hello` extension, as RFC 9849 §5
-/// lays them out:
+/// The fields of an outer `encrypted_client_hello` extension, as RFC 9849 §5 lays them out:
 ///
 /// ```text
 /// struct {
@@ -311,9 +296,8 @@ pub fn server_name(body: &[u8]) -> Option<&[u8]> {
 /// } ECHClientHello;
 /// ```
 ///
-/// `enc` and `payload` are ranges into the ClientHello body the extension was
-/// read from, because the HPKE associated data is that body with the payload
-/// zeroed in place (RFC 9849 §5.2).
+/// `enc` and `payload` are ranges into the ClientHello body the extension was read from, because
+/// the HPKE associated data is that body with the payload zeroed in place (RFC 9849 §5.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EchOuter {
     /// The HPKE KDF of `cipher_suite`.
@@ -335,18 +319,16 @@ pub enum Ech {
     Absent,
     /// An outer extension that parses.
     Outer(EchOuter),
-    /// An `encrypted_client_hello` extension that is not a well-formed outer
-    /// one: the inner variant, an unknown type, or fields that do not fit.
+    /// An `encrypted_client_hello` extension that is not a well-formed outer one: the inner
+    /// variant, an unknown type, or fields that do not fit.
     Malformed,
 }
 
-/// What `body`'s `encrypted_client_hello` extension is, or `None` when the
-/// ClientHello's extension block is absent or its framing does not parse
-/// (`walk_extensions`).
+/// What `body`'s `encrypted_client_hello` extension is, or `None` when the ClientHello's extension
+/// block is absent or its framing does not parse (`walk_extensions`).
 ///
-/// libssl ignores an extension of the inner type in a ClientHello it reads as
-/// the outer one and alerts on an outer one it cannot parse
-/// (`decrypt_ech` in `handshake_server.cc`); both are
+/// libssl ignores an extension of the inner type in a ClientHello it reads as the outer one and
+/// alerts on an outer one it cannot parse (`decrypt_ech` in `handshake_server.cc`); both are
 /// [`Ech::Malformed`] here, because neither is an extension a key can open.
 pub fn ech(body: &[u8]) -> Option<Ech> {
     let mut first = None;
@@ -361,8 +343,7 @@ pub fn ech(body: &[u8]) -> Option<Ech> {
     Some(ech_fields(body, range).map_or(Ech::Malformed, Ech::Outer))
 }
 
-/// The outer ECH extension of a ClientHello body, if it carries one that
-/// parses.
+/// The outer ECH extension of a ClientHello body, if it carries one that parses.
 pub fn ech_outer(body: &[u8]) -> Option<EchOuter> {
     match ech(body)? {
         Ech::Outer(outer) => Some(outer),
@@ -386,8 +367,8 @@ fn ech_fields(body: &[u8], range: Range<usize>) -> Option<EchOuter> {
     let payload_length = usize::from(reader.u16()?);
     let payload_at = range.start.checked_add(reader.position())?;
     reader.take(payload_length)?;
-    // RFC 9849 §5 gives the payload a floor of one byte, and nothing may
-    // follow it: libssl refuses the extension otherwise (`CBS_len(&body) != 0`).
+    // RFC 9849 §5 gives the payload a floor of one byte, and nothing may follow it: libssl refuses
+    // the extension otherwise (`CBS_len(&body) != 0`).
     if payload_length == 0 || !reader.is_empty() {
         return None;
     }
@@ -480,9 +461,9 @@ mod tests {
 
     /// The fail-open branch: a first flight larger than one Initial packet.
     ///
-    /// Every prefix that stops before the message is complete has to read as
-    /// truncated, whichever field the cut lands in. That is what stops a large
-    /// ClientHello from being refused for a name it had not got to yet.
+    /// Every prefix that stops before the message is complete has to read as truncated, whichever
+    /// field the cut lands in. That is what stops a large ClientHello from being refused for a name
+    /// it had not got to yet.
     #[test]
     fn a_client_hello_cut_short_is_truncated_not_anonymous() {
         let hello = client_hello_message(&sni_extension("proxy.example"));
@@ -500,8 +481,8 @@ mod tests {
         assert_eq!(first_flight(&hello), FirstFlight::Named(b"proxy.example"));
     }
 
-    /// A cut inside the *extensions* is the case the design argument is about,
-    /// and it is only truncated because the message length said so.
+    /// A cut inside the *extensions* is the case the design argument is about, and it is only
+    /// truncated because the message length said so.
     #[test]
     fn extensions_cut_before_the_server_name_fail_open() {
         let mut extensions = vec![0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
@@ -520,9 +501,8 @@ mod tests {
         assert_eq!(client_hello(&[0x02]), Message::NotAClientHello);
     }
 
-    /// A `server_name` list whose declared lengths do not fit its own extension
-    /// is malformed rather than truncated: the message length already said the
-    /// whole ClientHello was here.
+    /// A `server_name` list whose declared lengths do not fit its own extension is malformed rather
+    /// than truncated: the message length already said the whole ClientHello was here.
     #[test]
     fn a_malformed_server_name_extension_names_nobody() {
         let mut extension = EXT_SERVER_NAME.to_be_bytes().to_vec();
@@ -533,8 +513,8 @@ mod tests {
         assert_eq!(first_flight(&hello), FirstFlight::Anonymous);
     }
 
-    /// The ClientHello inside the CRYPTO frame of RFC 9001 Appendix A.2, which
-    /// asks for `example.com`.
+    /// The ClientHello inside the CRYPTO frame of RFC 9001 Appendix A.2, which asks for
+    /// `example.com`.
     #[test]
     fn reads_the_server_name_of_the_rfc_9001_client_hello() {
         // The frame as the RFC prints it: type 0x06, offset 0, length 0x40f1.
@@ -574,10 +554,9 @@ mod tests {
         assert!(body[all[1].1.clone()].ends_with(b"a.example"));
     }
 
-    /// A block that does not end where the body does, or an extension that
-    /// runs past the block, is a ClientHello libssl refuses, and so is one
-    /// that `extensions` refuses; the lenient lookup the gate's name reading
-    /// uses still finds what comes first.
+    /// A block that does not end where the body does, or an extension that runs past the block, is
+    /// a ClientHello libssl refuses, and so is one that `extensions` refuses; the lenient lookup
+    /// the gate's name reading uses still finds what comes first.
     #[test]
     fn trailing_bytes_or_a_cut_extension_make_the_whole_list_unreadable() {
         let mut hello = client_hello_message(&sni_extension("a.example"));
@@ -591,8 +570,8 @@ mod tests {
         assert_eq!(server_name(body), Some(&b"a.example"[..]));
     }
 
-    /// The outer ECH extension is read field by field, with the two ranges
-    /// pointing at the bytes they name.
+    /// The outer ECH extension is read field by field, with the two ranges pointing at the bytes
+    /// they name.
     #[test]
     fn an_outer_ech_extension_is_read_with_its_enc_and_payload() {
         let mut block = sni_extension("public.example");
@@ -610,9 +589,8 @@ mod tests {
         assert_eq!(ech_outer(body), Some(outer));
     }
 
-    /// Each way an ECH extension can fail to be an outer one is `Malformed`,
-    /// not `Absent`: the extension is there, and a gate must not mistake it
-    /// for a ClientHello without one.
+    /// Each way an ECH extension can fail to be an outer one is `Malformed`, not `Absent`: the
+    /// extension is there, and a gate must not mistake it for a ClientHello without one.
     #[test]
     fn an_ech_extension_that_is_not_a_whole_outer_one_is_malformed() {
         let inner = extension(EXT_ECH, &[0x01]);
@@ -637,8 +615,7 @@ mod tests {
         }
     }
 
-    /// The reader is total over arbitrary bytes, and so is everything built on
-    /// it.
+    /// The reader is total over arbitrary bytes, and so is everything built on it.
     #[test]
     fn every_reader_is_total_over_arbitrary_bytes() {
         for seed in 0u16..=255 {

@@ -39,17 +39,15 @@ pub(super) struct Second {
 
 /// The sender, the path and the controller.
 ///
-/// The sender is quinn-proto 0.11.19 reduced to what moves the controller.
-/// Left out: the handshake unless [`Scenario::handshake`] models it (the run
-/// starts with the RTT estimator holding one sample of the path's RTT, as
-/// after a handshake), the peer's flow control except
-/// [`Scenario::client_window`], the sender's `send_window`, ACK-only packets,
-/// persistent congestion (which [`Bbr`] ignores), ECN, MTU discovery, the peer's ACK
-/// delay (reported as zero), and loss or reordering of ACKs. Timers fire at
-/// their exact time. The probe timeout is quinn's in its simplest form: when
-/// no loss timer is set, it fires the smoothed RTT plus four RTT variations
-/// plus the peer's 25 ms ACK delay after the last packet sent, doubled per
-/// timeout in a row, and lets two packets out past the window and the pacer.
+/// The sender is quinn-proto 0.11.19 reduced to what moves the controller. Left out: the handshake
+/// unless [`Scenario::handshake`] models it (the run starts with the RTT estimator holding one
+/// sample of the path's RTT, as after a handshake), the peer's flow control except
+/// [`Scenario::client_window`], the sender's `send_window`, ACK-only packets, persistent congestion
+/// (which [`Bbr`] ignores), ECN, MTU discovery, the peer's ACK delay (reported as zero), and loss
+/// or reordering of ACKs. Timers fire at their exact time. The probe timeout is quinn's in its
+/// simplest form: when no loss timer is set, it fires the smoothed RTT plus four RTT variations
+/// plus the peer's 25 ms ACK delay after the last packet sent, doubled per timeout in a row, and
+/// lets two packets out past the window and the pacer.
 pub(super) struct Sim {
     pub(super) sc: Scenario,
     pub(super) c: Bbr,
@@ -63,8 +61,8 @@ pub(super) struct Sim {
 pub(super) struct Sender {
     pub(super) pacer: Pacer,
     pub(super) rtt: Rtt,
-    /// Delivered packets not yet acknowledged, in packet-number order, with
-    /// the time their ACK reaches the sender.
+    /// Delivered packets not yet acknowledged, in packet-number order, with the time their ACK
+    /// reaches the sender.
     pub(super) pending: VecDeque<(Packet, u64)>,
     /// Dropped packets not yet declared lost, in packet-number order.
     pub(super) holes: VecDeque<Packet>,
@@ -154,8 +152,7 @@ impl Sim {
         self.t0 + Duration::from_nanos(ns)
     }
 
-    /// Adds the controller's state from the clock to `to` to the per-second
-    /// integrals.
+    /// Adds the controller's state from the clock to `to` to the per-second integrals.
     fn advance(&mut self, to: u64) {
         let window = self.c.window();
         let estimate = to_f64(self.c.rate.max().unwrap_or(0)) * 8.0 / 1e6;
@@ -197,8 +194,8 @@ impl Sim {
         (now >= nanos(from) && now < nanos(until)).then(|| nanos(until))
     }
 
-    /// When the ACK of a packet that reaches the sender at `back` is handled:
-    /// at the next multiple of the batch time, plus that batch's offset.
+    /// When the ACK of a packet that reaches the sender at `back` is handled: at the next multiple
+    /// of the batch time, plus that batch's offset.
     fn batch_time(&self, back: u64) -> u64 {
         let batch = nanos(self.sc.ack_batch);
         let index = back.div_ceil(batch);
@@ -211,21 +208,20 @@ impl Sim {
         index * batch + offset
     }
 
-    /// quinn's `Connection::poll_transmit` for a sender that always has data:
-    /// a packet goes out while in-flight data plus the packet is under the
-    /// window and the pacer does not ask for a delay. A packet the probe
-    /// timeout lets out skips the window check and the pacer, as quinn-proto
-    /// 0.11.19 does: in `Connection::poll_transmit` both checks sit inside
-    /// `loss_probes == 0`, although a comment there says that loss probes
-    /// should be paced. It still takes the pacer's tokens.
+    /// quinn's `Connection::poll_transmit` for a sender that always has data: a packet goes out
+    /// while in-flight data plus the packet is under the window and the pacer does not ask for a
+    /// delay. A packet the probe timeout lets out skips the window check and the pacer, as
+    /// quinn-proto 0.11.19 does: in `Connection::poll_transmit` both checks sit inside
+    /// `loss_probes == 0`, although a comment there says that loss probes should be paced. It still
+    /// takes the pacer's tokens.
     fn transmit(&mut self, now: u64) {
         self.sender.pacing_at = None;
         let size = u64::from(self.sc.packet);
         loop {
             let window = self.c.window();
             let probe = self.sender.pto_packets > 0;
-            // quinn finds no stream data to send before it checks the window,
-            // and reports that as app-limited.
+            // quinn finds no stream data to send before it checks the window, and reports that as
+            // app-limited.
             if let Some(h) = self.sc.handshake
                 && now < nanos(h.bulk)
             {
@@ -286,8 +282,7 @@ impl Sim {
                 *count += 1;
             }
             self.sender.in_flight += size;
-            // quinn calls it once per datagram batch, after the batch's
-            // packets count as in flight.
+            // quinn calls it once per datagram batch, after the batch's packets count as in flight.
             self.c.on_sent(self.at(now), size, packet.number);
             self.sender.last_sent = now;
             if let Some(s) = self.obs.second(now) {
@@ -349,8 +344,8 @@ impl Sim {
         }
     }
 
-    /// The share of the delivered packets sent in the minimum RTT before `now`
-    /// that were acknowledged before `now`, when a probe is entered at `now`.
+    /// The share of the delivered packets sent in the minimum RTT before `now` that were
+    /// acknowledged before `now`, when a probe is entered at `now`.
     fn missed_at_entry(&self, now: u64) -> f64 {
         let span = self.c.min_rtt.map_or(0, |(min, _)| nanos(min));
         let from = now.saturating_sub(span);
@@ -371,12 +366,10 @@ impl Sim {
             / to_f64(u64::try_from(acked + waiting).unwrap_or(0)).max(1.0)
     }
 
-    /// quinn's `Connection::on_ack_received` for the ACKs that have reached
-    /// the sender by `now`. `on_packet_acked` calls `Controller::on_ack` per
-    /// packet with the RTT estimator as it was before the frame. Then come
-    /// `Controller::on_end_acks`, with in-flight data after the acknowledged
-    /// packets and before the lost ones, the RTT update, and
-    /// `detect_lost_packets`.
+    /// quinn's `Connection::on_ack_received` for the ACKs that have reached the sender by `now`.
+    /// `on_packet_acked` calls `Controller::on_ack` per packet with the RTT estimator as it was
+    /// before the frame. Then come `Controller::on_end_acks`, with in-flight data after the
+    /// acknowledged packets and before the lost ones, the RTT update, and `detect_lost_packets`.
     pub(super) fn ack_batch(&mut self, now: u64) {
         let at = self.at(now);
         let srtt = self.sender.rtt.get();
@@ -447,13 +440,11 @@ impl Sim {
         );
     }
 
-    /// quinn's `Connection::detect_lost_packets`: a packet numbered below the
-    /// largest acknowledged one is lost when it is old enough or, under a
-    /// packet threshold, far enough behind. All lost bytes of one pass go to
-    /// one `Controller::on_congestion_event`, with the send time of the newest
-    /// lost packet. The oldest packet that is not lost yet sets the loss
-    /// timer, which quinn's `on_loss_detection_timeout` serves with another
-    /// pass.
+    /// quinn's `Connection::detect_lost_packets`: a packet numbered below the largest acknowledged
+    /// one is lost when it is old enough or, under a packet threshold, far enough behind. All lost
+    /// bytes of one pass go to one `Controller::on_congestion_event`, with the send time of the
+    /// newest lost packet. The oldest packet that is not lost yet sets the loss timer, which
+    /// quinn's `on_loss_detection_timeout` serves with another pass.
     fn detect_lost(&mut self, now: u64) {
         let Some(largest) = self.sender.largest_acked else {
             return;
@@ -511,8 +502,8 @@ impl Sim {
         )
     }
 
-    /// Notes what changed in the controller at `now`: the end of the first
-    /// startup, a new base-loss reading, and the start of an outage.
+    /// Notes what changed in the controller at `now`: the end of the first startup, a new base-loss
+    /// reading, and the start of an outage.
     fn observe(&mut self, now: u64) {
         if self.obs.startup_end.is_none() && self.c.startup.ended {
             self.obs.startup_end = Some(now);

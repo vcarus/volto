@@ -4,13 +4,11 @@ use super::*;
 // The receive block
 // -----------------------------------------------------------------------
 //
-// A pair of connected loopback sockets (`socket_pair`) stands in for a
-// session's target socket and the target. The socket is driven the way the
-// session drives it (`deliver`).
+// A pair of connected loopback sockets (`socket_pair`) stands in for a session's target socket and
+// the target. The socket is driven the way the session drives it (`deliver`).
 
-/// Payload bytes that differ from packet to packet and within one.
-/// `landed` puts the payload where a receive would, behind the room, on
-/// a block with capsule room as on one without.
+/// Payload bytes that differ from packet to packet and within one. `landed` puts the payload where
+/// a receive would, behind the room, on a block with capsule room as on one without.
 #[test]
 fn a_landed_payload_is_the_packet_in_hand() {
     for mut packets in [PacketBlock::new(0x40), PacketBlock::with_capsule_room(0x40)] {
@@ -25,11 +23,11 @@ fn payload(seed: usize, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Two packets in a row are cut from one block, one right behind the
-/// other, and each is the datagram `encode_udp_payload` would have built.
+/// Two packets in a row are cut from one block, one right behind the other, and each is the
+/// datagram `encode_udp_payload` would have built.
 ///
-/// The Quarter Stream IDs are the edges of the one- and two-byte varints,
-/// so the prefix is written at both lengths a real session uses.
+/// The Quarter Stream IDs are the edges of the one- and two-byte varints, so the prefix is written
+/// at both lengths a real session uses.
 #[tokio::test]
 async fn consecutive_packets_come_out_of_one_block() {
     for quarter_stream_id in [0, 0x3f, 0x40, 0x3fff] {
@@ -62,8 +60,8 @@ async fn consecutive_packets_come_out_of_one_block() {
 
 /// A packet that is dropped gives its bytes to the next one.
 ///
-/// The oversize drop never cuts the packet off the block, so the next
-/// packet is received over it rather than behind it.
+/// The oversize drop never cuts the packet off the block, so the next packet is received over it
+/// rather than behind it.
 #[tokio::test]
 async fn a_dropped_packet_leaves_its_bytes_to_the_next() {
     let (ours, target) = socket_pair().await;
@@ -81,13 +79,12 @@ async fn a_dropped_packet_leaves_its_bytes_to_the_next() {
     assert_eq!(packets.take(), datagram::encode_udp_payload(9, &kept));
 }
 
-/// A receive that finds nothing leaves the prefix in place, and the next
-/// receive does not write it again.
+/// A receive that finds nothing leaves the prefix in place, and the next receive does not write it
+/// again.
 ///
-/// The session's wait can end in the socket being ready with nothing to
-/// read, or in another source winning the `select!`; either way the
-/// prepared window is kept, and a second prefix in front of it would put
-/// the payload two bytes late.
+/// The session's wait can end in the socket being ready with nothing to read, or in another source
+/// winning the `select!`; either way the prepared window is kept, and a second prefix in front of
+/// it would put the payload two bytes late.
 #[tokio::test]
 async fn a_receive_that_finds_nothing_keeps_one_prefix() {
     let (ours, target) = socket_pair().await;
@@ -101,13 +98,13 @@ async fn a_receive_that_finds_nothing_keeps_one_prefix() {
     assert_eq!(packets.take(), datagram::encode_udp_payload(0x40, &sent));
 }
 
-/// The window a packet is received into is not filled again: only the
-/// prefix is written in front of it.
+/// The window a packet is received into is not filled again: only the prefix is written in front of
+/// it.
 ///
-/// The block is zero-filled once, when it is allocated. After the first
-/// packet is cut off, the test marks the rest of the block, and the window
-/// of the second packet must still carry the mark behind the packet. A fill
-/// per packet, of the window or of anything around it, overwrites the mark.
+/// The block is zero-filled once, when it is allocated. After the first packet is cut off, the test
+/// marks the rest of the block, and the window of the second packet must still carry the mark
+/// behind the packet. A fill per packet, of the window or of anything around it, overwrites the
+/// mark.
 #[tokio::test]
 async fn a_window_is_not_filled_per_packet() {
     const MARK: u8 = 0xa5;
@@ -136,11 +133,11 @@ async fn a_window_is_not_filled_per_packet() {
     );
 }
 
-/// A packet longer than the window arrives whole, through the overflow, and
-/// the packet after it is back in the block.
+/// A packet longer than the window arrives whole, through the overflow, and the packet after it is
+/// back in the block.
 ///
-/// 8000 bytes stays under the 9216-byte datagram limit macOS applies by
-/// default, so the test runs on both hosts.
+/// 8000 bytes stays under the 9216-byte datagram limit macOS applies by default, so the test runs
+/// on both hosts.
 #[tokio::test]
 async fn a_packet_longer_than_the_window_arrives_whole() {
     let (ours, target) = socket_pair().await;
@@ -159,13 +156,12 @@ async fn a_packet_longer_than_the_window_arrives_whole() {
     assert_eq!(packets.take(), datagram::encode_udp_payload(5, &short));
 }
 
-/// A packet sent as a capsule is cut off the block with both headers
-/// written in front of it, and is not copied.
+/// A packet sent as a capsule is cut off the block with both headers written in front of it, and is
+/// not copied.
 ///
-/// The frame is what `Writer::send_data_in_place` takes: the DATA header
-/// room, then the capsule `capsule::encode_datagram` would build. The
-/// lengths are the edges of the one- and two-byte Capsule Length, and one
-/// packet longer than the window, which is copied once on its way in and
+/// The frame is what `Writer::send_data_in_place` takes: the DATA header room, then the capsule
+/// `capsule::encode_datagram` would build. The lengths are the edges of the one- and two-byte
+/// Capsule Length, and one packet longer than the window, which is copied once on its way in and
 /// not again. A QUIC datagram after them comes out of the same block.
 #[tokio::test]
 async fn a_capsule_is_cut_from_the_block() {
@@ -206,8 +202,8 @@ async fn a_capsule_is_cut_from_the_block() {
     );
 }
 
-/// A block with room for the datagram prefix only still sends a capsule
-/// correctly, from a copy, and keeps the packet's bytes for the next one.
+/// A block with room for the datagram prefix only still sends a capsule correctly, from a copy, and
+/// keeps the packet's bytes for the next one.
 ///
 /// No session asks this of such a block; see `Session::run`.
 #[tokio::test]
@@ -232,8 +228,7 @@ async fn a_capsule_from_a_block_without_room_is_copied() {
         "the packet after the copied one landed somewhere other than where it was"
     );
 
-    // A packet longer than the window is copied into the frame too, and
-    // its first copy is let go.
+    // A packet longer than the window is copied into the frame too, and its first copy is let go.
     let long = payload(5, 8000);
     deliver(&mut packets, &ours, &target, &long).await;
     let frame = packets.take_capsule();
@@ -247,9 +242,9 @@ async fn a_capsule_from_a_block_without_room_is_copied() {
     );
 }
 
-/// A packet dropped without being sent leaves no packet in hand: the copy of
-/// one longer than the window is freed, and its length goes with it, so the
-/// length is within the window whenever no copy is held.
+/// A packet dropped without being sent leaves no packet in hand: the copy of one longer than the
+/// window is freed, and its length goes with it, so the length is within the window whenever no
+/// copy is held.
 #[tokio::test]
 async fn a_discarded_packet_leaves_nothing_in_hand() {
     let (ours, target) = socket_pair().await;
@@ -278,8 +273,8 @@ async fn a_discarded_packet_leaves_nothing_in_hand() {
     assert_eq!(packets.payload(), &next[..]);
 }
 
-/// The window and the overflow together hold the largest UDP payload, and
-/// the window holds every packet the datagram path can carry.
+/// The window and the overflow together hold the largest UDP payload, and the window holds every
+/// packet the datagram path can carry.
 #[test]
 fn a_receive_is_offered_a_whole_udp_payload() {
     let overflow = OVERFLOW.with_borrow(|overflow| overflow.len());
@@ -293,20 +288,18 @@ fn a_receive_is_offered_a_whole_udp_payload() {
     assert!(packets.block.len() >= 9 + RECV_WINDOW);
 }
 
-/// Small packets fill a block before it is replaced, so what a session
-/// pins is bounded by the bytes it sent rather than by how small its
-/// packets are.
+/// Small packets fill a block before it is replaced, so what a session pins is bounded by the bytes
+/// it sent rather than by how small its packets are.
 ///
-/// Every piece is held for the whole run, the way quinn holds a queued
-/// datagram, so a `reserve` cannot quietly take a block back. Blocks are
-/// counted by the pointer jumping.
+/// Every piece is held for the whole run, the way quinn holds a queued datagram, so a `reserve`
+/// cannot quietly take a block back. Blocks are counted by the pointer jumping.
 #[tokio::test]
 async fn a_block_carries_what_its_arithmetic_says() {
     const PACKET: usize = 100;
     const PACKETS: usize = 2000;
-    /// What a block must carry before it may be replaced: 16384 less the
-    /// largest prefix and the window. Spelled out rather than derived, so
-    /// that a change to either constant has to change this as well.
+    /// What a block must carry before it may be replaced: 16384 less the largest prefix and the
+    /// window. Spelled out rather than derived, so that a change to either constant has to change
+    /// this as well.
     const CARRIED: usize = 14327;
 
     let (ours, target) = socket_pair().await;

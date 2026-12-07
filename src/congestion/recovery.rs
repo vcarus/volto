@@ -1,19 +1,16 @@
 //! The recovery window after a loss.
 //!
-//! A loss holds in-flight data for one round trip, by BBR's packet
-//! conservation. The form here is ours, and it has the effect of the recovery
-//! window of quinn's BBR. quinn reports a loss after the ACK batch that found
-//! it, so the rule acts at the next batch. That batch sets a recovery window
-//! of in-flight data plus the bytes it acknowledged, and never less than
-//! [`MIN_WINDOW_PACKETS`] packets. Each later batch takes the bytes lost since
-//! the previous one off the recovery window. Once a packet sent after the
-//! recovery began has been acknowledged, each batch also adds the bytes it
-//! acknowledged. In-flight data plus the bytes the batch acknowledged stays
-//! the recovery window's lower bound. The recovery ends at the first batch
-//! without a loss that acknowledges a packet sent after the last batch with
-//! one. The recovery window limits the window only after the startup has
-//! ended, as quinn's BBR applies its own only outside its Startup. An ECN mark
-//! loses no bytes and starts no recovery.
+//! A loss holds in-flight data for one round trip, by BBR's packet conservation. The form here is
+//! ours, and it has the effect of the recovery window of quinn's BBR. quinn reports a loss after
+//! the ACK batch that found it, so the rule acts at the next batch. That batch sets a recovery
+//! window of in-flight data plus the bytes it acknowledged, and never less than
+//! [`MIN_WINDOW_PACKETS`] packets. Each later batch takes the bytes lost since the previous one off
+//! the recovery window. Once a packet sent after the recovery began has been acknowledged, each
+//! batch also adds the bytes it acknowledged. In-flight data plus the bytes the batch acknowledged
+//! stays the recovery window's lower bound. The recovery ends at the first batch without a loss
+//! that acknowledges a packet sent after the last batch with one. The recovery window limits the
+//! window only after the startup has ended, as quinn's BBR applies its own only outside its
+//! Startup. An ECN mark loses no bytes and starts no recovery.
 
 use std::time::Instant;
 
@@ -24,17 +21,16 @@ use super::{Bbr, MIN_WINDOW_PACKETS};
 pub(super) struct Recovery {
     /// The most in-flight data the recovery allows.
     pub(super) window: u64,
-    /// The end of the ACK batch that began the recovery. Once a packet sent
-    /// after it has been acknowledged, the window grows by the bytes
-    /// acknowledged.
+    /// The end of the ACK batch that began the recovery. Once a packet sent after it has been
+    /// acknowledged, the window grows by the bytes acknowledged.
     began: Instant,
     /// The end of the last ACK batch that had a loss.
     last_loss: Instant,
 }
 
 impl Bbr {
-    /// Applies the losses and acknowledgements of the ACK batch that has just
-    /// ended to the recovery window. Returns whether the recovery changed.
+    /// Applies the losses and acknowledgements of the ACK batch that has just ended to the recovery
+    /// window. Returns whether the recovery changed.
     pub(super) fn update_recovery(&mut self, now: Instant, in_flight: u64) -> bool {
         let lost = std::mem::take(&mut self.lost);
         let acked = std::mem::take(&mut self.acked);
@@ -78,16 +74,15 @@ mod tests {
     use crate::congestion::test_support::{BANDWIDTH, MIN_RTT, SRTT, ack, estimated, ms, starting};
     use crate::quicapi::congestion::Controller;
 
-    /// The recovery rule of the module documentation, batch by batch. The
-    /// recovery begins at t1 + 5 ms, and the last loss is reported to the batch
-    /// at t1 + 20 ms.
+    /// The recovery rule of the module documentation, batch by batch. The recovery begins at t1 + 5
+    /// ms, and the last loss is reported to the batch at t1 + 20 ms.
     #[test]
     fn a_loss_holds_in_flight_data_for_a_round_trip_and_then_lets_it_grow() {
         let t0 = Instant::now();
         let mut c = estimated(t0);
         let t1 = t0 + ms(1_000);
-        // An ACK of `bytes` at t1 + `at` ms, of packets sent at t1 + `sent` ms,
-        // then the end of the batch with `in_flight` bytes still in flight.
+        // An ACK of `bytes` at t1 + `at` ms, of packets sent at t1 + `sent` ms, then the end of the
+        // batch with `in_flight` bytes still in flight.
         let batch = |c: &mut Bbr, at: u64, sent: i64, bytes: u64, in_flight: u64| {
             let now = t1 + ms(at);
             let sent = if sent < 0 {
@@ -153,8 +148,8 @@ mod tests {
         assert_eq!(c.window(), 1_125_000);
     }
 
-    /// A recovery that begins during the startup does not lower the window
-    /// until the startup has ended, and then it does at once.
+    /// A recovery that begins during the startup does not lower the window until the startup has
+    /// ended, and then it does at once.
     #[test]
     fn a_recovery_limits_the_window_only_after_the_startup() {
         let t0 = Instant::now();
@@ -172,9 +167,9 @@ mod tests {
             "the slow-start limit, 240 kB plus 10 kB acknowledged, not the recovery window"
         );
 
-        // The first interval grows the estimate from nothing; the second has a
-        // congestion event and no growth, and with it the startup has counted
-        // 133.6 kB, over 100 packets, so it ends the startup.
+        // The first interval grows the estimate from nothing; the second has a congestion event and
+        // no growth, and with it the startup has counted 133.6 kB, over 100 packets, so it ends the
+        // startup.
         for _ in 0..2 {
             c.on_congestion_event(t, t - MIN_RTT, false, 1200);
             t += SRTT;

@@ -1,15 +1,13 @@
 //! What `bauta` asks Surge when the server's address is a host name.
 //!
-//! `bauta` resolves no name itself. Surge already resolves the name for its
-//! own policies, and on the same machine its command line program answers
-//! without a password. So each connection attempt runs that program twice and
-//! keeps nothing: `dns lookup` for the name's addresses, then `dump summary`
-//! for the primary interface of the chosen address's family.
+//! `bauta` resolves no name itself. Surge already resolves the name for its own policies, and on
+//! the same machine its command line program answers without a password. So each connection attempt
+//! runs that program twice and keeps nothing: `dns lookup` for the name's addresses, then
+//! `dump summary` for the primary interface of the chosen address's family.
 //!
-//! Both answers are read in the program's text form, which needs no JSON
-//! parser, and only the text form of `dump summary` names a primary interface
-//! for each family. Text that does not read as expected is an error that says
-//! what was expected.
+//! Both answers are read in the program's text form, which needs no JSON parser, and only the text
+//! form of `dump summary` names a primary interface for each family. Text that does not read as
+//! expected is an error that says what was expected.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -26,11 +24,10 @@ pub(super) struct Route {
     pub(super) interface: String,
 }
 
-/// Asks the program at `cli` for the address of `name` and for the interface
-/// to reach it through.
+/// Asks the program at `cli` for the address of `name` and for the interface to reach it through.
 ///
-/// The address is the first IPv4 one, or the first IPv6 one when there is no
-/// IPv4 one. That order is ours, chosen because it is predictable.
+/// The address is the first IPv4 one, or the first IPv6 one when there is no IPv4 one. That order
+/// is ours, chosen because it is predictable.
 pub(super) async fn route(cli: &Path, name: &str) -> Result<Route> {
     let lookup = run(cli, &["dns", "lookup", name]).await?;
     let address =
@@ -42,8 +39,8 @@ pub(super) async fn route(cli: &Path, name: &str) -> Result<Route> {
 
 /// Runs the program at `cli` with `args` and returns what it printed.
 ///
-/// The child is killed when the returned future is dropped, which is what
-/// happens when the attempt's deadline passes.
+/// The child is killed when the returned future is dropped, which is what happens when the
+/// attempt's deadline passes.
 async fn run(cli: &Path, args: &[&str]) -> Result<String> {
     let command = format!("{} {}", cli.display(), args.join(" "));
     let output = tokio::process::Command::new(cli)
@@ -63,8 +60,8 @@ async fn run(cli: &Path, args: &[&str]) -> Result<String> {
         .with_context(|| format!("`{command}` printed text that is not UTF-8"))
 }
 
-/// The address `bauta` connects to, from what `dns lookup` printed, or `None`
-/// when Surge listed no address.
+/// The address `bauta` connects to, from what `dns lookup` printed, or `None` when Surge listed no
+/// address.
 fn first_address(text: &str) -> Result<Option<IpAddr>> {
     let v4 = addresses::<Ipv4Addr>(text, "A")?;
     let v6 = addresses::<Ipv6Addr>(text, "AAAA")?;
@@ -74,8 +71,7 @@ fn first_address(text: &str) -> Result<Option<IpAddr>> {
         .or(v6.first().map(|&a| a.into())))
 }
 
-/// The addresses on the line `record: `, which lists them separated by `, `,
-/// or says `(none)`.
+/// The addresses on the line `record: `, which lists them separated by `, `, or says `(none)`.
 fn addresses<T: FromStr>(text: &str, record: &str) -> Result<Vec<T>> {
     let label = format!("{record}: ");
     let list = text
@@ -116,8 +112,8 @@ fn primary_interface(text: &str, ipv6: bool) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// `dns lookup` of a name with two IPv4 addresses, as Surge printed it on
-    /// 2026-12-04, with documentation addresses.
+    /// `dns lookup` of a name with two IPv4 addresses, as Surge printed it on 2026-12-04, with
+    /// documentation addresses.
     const TWO_V4: &str = "Domain: example.com\n\
                           A: 192.0.2.10, 192.0.2.11\n\
                           AAAA: (none)\n\
@@ -126,8 +122,8 @@ mod tests {
                           Duration: 93.19 ms\n\
                           Expires in: 300.0 s\n";
 
-    /// `dump summary` as Surge printed it on 2026-12-04, cut to its first
-    /// section, with documentation addresses.
+    /// `dump summary` as Surge printed it on 2026-12-04, cut to its first section, with
+    /// documentation addresses.
     const SUMMARY: &str = "Available interfaces:\n\
                            \n\
                            Network Configuration:\n  \
@@ -151,8 +147,8 @@ mod tests {
         );
     }
 
-    /// Not seen from Surge, whose answers held no IPv6 address on the dev
-    /// host: the `AAAA` line is taken to list addresses as the `A` line does.
+    /// Not seen from Surge, whose answers held no IPv6 address on the dev host: the `AAAA` line is
+    /// taken to list addresses as the `A` line does.
     #[test]
     fn an_ipv6_address_is_taken_only_without_an_ipv4_one() {
         let both = TWO_V4.replace("AAAA: (none)", "AAAA: 2001:db8::10, 2001:db8::11");
@@ -167,8 +163,8 @@ mod tests {
         );
     }
 
-    /// Surge answers a name it has no address for with a failure on stderr,
-    /// so `(none)` on both lines is a case the reader still handles.
+    /// Surge answers a name it has no address for with a failure on stderr, so `(none)` on both
+    /// lines is a case the reader still handles.
     #[test]
     fn no_address_is_none() {
         let none = TWO_V4.replace("A: 192.0.2.10, 192.0.2.11", "A: (none)");

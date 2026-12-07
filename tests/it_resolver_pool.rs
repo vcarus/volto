@@ -1,26 +1,23 @@
 //! The resolver as the adversary: a name that never resolves, in bulk.
 //!
-//! `tokio::net::lookup_host` hands a name to `getaddrinfo` on the runtime's
-//! blocking pool, and that call cannot be cancelled. `[limits] connect_timeout`
-//! bounds the *answer* a client gets, not the thread the lookup is on: the
-//! thread stays in the resolver until the stub gives up on its own, tens of
-//! seconds later. The pool is process-wide, so without a budget one client's
-//! black-holed names park threads that every other connection's lookups need —
-//! including names that never needed the resolver at all (D90).
+//! `tokio::net::lookup_host` hands a name to `getaddrinfo` on the runtime's blocking pool, and that
+//! call cannot be cancelled. `[limits] connect_timeout` bounds the *answer* a client gets, not the
+//! thread the lookup is on: the thread stays in the resolver until the stub gives up on its own,
+//! tens of seconds later. The pool is process-wide, so without a budget one client's black-holed
+//! names park threads that every other connection's lookups need — including names that never
+//! needed the resolver at all (D90).
 //!
 //! # How the fault is injected
 //!
-//! A UDP socket bound to `127.0.0.1:53` that reads nothing and answers nothing,
-//! plus an `/etc/resolv.conf` naming it with a [`RESOLVER_HANG`]-second timeout.
-//! A bound port is the point: with nothing listening the kernel answers ICMP
-//! port-unreachable and the stub fails fast, which is the opposite of the fault
-//! under test. Both are process- and host-wide, so this binary holds exactly one
-//! test, is `#[ignore]`d, and refuses to run outside a container it may modify —
-//! see [`BlackholeResolver`]. The binary is behind the `operator-runs` feature
-//! for the same reason, so `cargo test` does not build it at all; naming the
-//! target without the feature is an error rather than an empty pass (see the
-//! feature's comment in `Cargo.toml`). The run takes about [`RESOLVER_HANG`]
-//! seconds.
+//! A UDP socket bound to `127.0.0.1:53` that reads nothing and answers nothing, plus an
+//! `/etc/resolv.conf` naming it with a [`RESOLVER_HANG`]-second timeout. A bound port is the point:
+//! with nothing listening the kernel answers ICMP port-unreachable and the stub fails fast, which
+//! is the opposite of the fault under test. Both are process- and host-wide, so this binary holds
+//! exactly one test, is `#[ignore]`d, and refuses to run outside a container it may modify — see
+//! [`BlackholeResolver`]. The binary is behind the `operator-runs` feature for the same reason, so
+//! `cargo test` does not build it at all; naming the target without the feature is an error rather
+//! than an empty pass (see the feature's comment in `Cargo.toml`). The run takes about
+//! [`RESOLVER_HANG`] seconds.
 //!
 //! ```sh
 //! docker run --rm -v "$PWD":/w -w /w -e CARGO_TARGET_DIR=/tmp/target rust:1 \
@@ -29,37 +26,33 @@
 //!
 //! # What is pinned
 //!
-//! * **A connection always has a lookup slot.** Four connections park every
-//!   permit the shared allowance has ([`SHARED_LOOKUPS`] of them, each connection
-//!   taking its reserved one plus [`BURST_LOOKUPS`]), and a connection that
-//!   arrives after that still opens a tunnel — and carries bytes through it.
-//! * **Serial at worst means all of them, not the first of them.** The same
-//!   victim's [`CONCURRENT_VICTIM_LOOKUPS`] simultaneous lookups all resolve,
-//!   chaining through the one reserved slot as each frees it. A budget that
-//!   only checked the slot on arrival would answer the first and leave the
-//!   rest to their `connect_timeout` beside an idle slot.
-//! * **The name it opens needs no resolver.** The victim's target resolves from
-//!   `/etc/hosts`, so a refusal could only ever be about the *thread*, never
-//!   about DNS. That is what makes this a test of the budget rather than of the
-//!   resolver.
-//! * **A slot is held by the thread, not by the request.** [`WAVES`] of the same
-//!   flood are sent, one per `connect_timeout`, which is the whole attack: a
-//!   budget that released its permit when the client was answered would let each
-//!   wave park another [`SHARED_LOOKUPS`] threads on top of the last, and three
-//!   waves are more than the pool has. The waves after the first must find their
-//!   own connection's slots still held.
-//! * **The refusals are still refusals.** Every parked request is answered
-//!   `504 dns_timeout` on its `connect_timeout`, unchanged by the budget: what
-//!   the fix bounds is the resource, not the answer.
+//! * **A connection always has a lookup slot.** Four connections park every permit the shared
+//!   allowance has ([`SHARED_LOOKUPS`] of them, each connection taking its reserved one plus
+//!   [`BURST_LOOKUPS`]), and a connection that arrives after that still opens a tunnel — and
+//!   carries bytes through it.
+//! * **Serial at worst means all of them, not the first of them.** The same victim's
+//!   [`CONCURRENT_VICTIM_LOOKUPS`] simultaneous lookups all resolve, chaining through the one
+//!   reserved slot as each frees it. A budget that only checked the slot on arrival would answer
+//!   the first and leave the rest to their `connect_timeout` beside an idle slot.
+//! * **The name it opens needs no resolver.** The victim's target resolves from `/etc/hosts`, so a
+//!   refusal could only ever be about the *thread*, never about DNS. That is what makes this a test
+//!   of the budget rather than of the resolver.
+//! * **A slot is held by the thread, not by the request.** [`WAVES`] of the same flood are sent,
+//!   one per `connect_timeout`, which is the whole attack: a budget that released its permit when
+//!   the client was answered would let each wave park another [`SHARED_LOOKUPS`] threads on top of
+//!   the last, and three waves are more than the pool has. The waves after the first must find
+//!   their own connection's slots still held.
+//! * **The refusals are still refusals.** Every parked request is answered `504 dns_timeout` on its
+//!   `connect_timeout`, unchanged by the budget: what the fix bounds is the resource, not the
+//!   answer.
 //!
-//! The other half of the design — that the pool is sized to have a thread for
-//! every slot the budget can hand out — is arithmetic, and is asserted in
-//! `src/net/resolve/tests.rs`.
+//! The other half of the design — that the pool is sized to have a thread for every slot the budget
+//! can hand out — is arithmetic, and is asserted in `src/net/resolve/tests.rs`.
 
 #![cfg(target_os = "linux")]
-// A test binary, like its siblings: the widening casts below are between
-// counts the test itself chose, and the package-wide deny exists for the
-// parsers in `src/`. Linux-only, so a macOS clippy run never sees this file.
+// A test binary, like its siblings: the widening casts below are between counts the test itself
+// chose, and the package-wide deny exists for the parsers in `src/`. Linux-only, so a macOS clippy
+// run never sees this file.
 #![allow(clippy::as_conversions)]
 
 mod common;
@@ -77,9 +70,9 @@ use volto::net::{
 
 /// Seconds the injected resolver makes one lookup take.
 ///
-/// Long enough that every assertion below runs while the threads are still
-/// parked, short enough that the binary finishes. A stock `resolv.conf` is
-/// `timeout:5 attempts:2`, so this is the same order as the real thing.
+/// Long enough that every assertion below runs while the threads are still parked, short enough
+/// that the binary finishes. A stock `resolv.conf` is `timeout:5 attempts:2`, so this is the same
+/// order as the real thing.
 const RESOLVER_HANG: u64 = 15;
 
 /// The proxy's own resolution budget, in seconds.
@@ -90,17 +83,16 @@ const PACING: Duration = Duration::from_millis(500);
 
 /// Connections the attacker opens, and lookups it parks on each.
 ///
-/// One connection can hold its reserved slot plus [`BURST_LOOKUPS`] of the
-/// shared allowance, so this is what it takes to leave the allowance empty.
+/// One connection can hold its reserved slot plus [`BURST_LOOKUPS`] of the shared allowance, so
+/// this is what it takes to leave the allowance empty.
 const HOSTILE_CONNECTIONS: usize = SHARED_LOOKUPS.div_ceil(BURST_LOOKUPS);
 const HOSTILE_LOOKUPS: usize = BURST_LOOKUPS + 1;
 
 /// Floods sent, one per `connect_timeout`.
 ///
-/// Sized against the pool below: [`WAVES`] x the lookups one flood parks is
-/// comfortably more threads than the runtime has, so a budget that let a
-/// timed-out request give its slot back would have nothing left for the victim
-/// by the last wave.
+/// Sized against the pool below: [`WAVES`] x the lookups one flood parks is comfortably more
+/// threads than the runtime has, so a budget that let a timed-out request give its slot back would
+/// have nothing left for the victim by the last wave.
 const WAVES: usize = 3;
 
 /// Connections this run's server allows, and the number the pool is sized for.
@@ -108,31 +100,28 @@ const MAX_CONNECTIONS: u32 = 8;
 
 /// Blocking threads this run's pool has.
 ///
-/// Sized exactly as the binary sizes it (D90), for the `max_connections` this
-/// run's server is given: the point of the test is that the budget keeps the
-/// pool inside its own arithmetic, so borrowing a different number here would
-/// be testing a server nobody runs.
+/// Sized exactly as the binary sizes it (D90), for the `max_connections` this run's server is
+/// given: the point of the test is that the budget keeps the pool inside its own arithmetic, so
+/// borrowing a different number here would be testing a server nobody runs.
 const POOL: usize = blocking_pool_size(MAX_CONNECTIONS);
 
 /// Lookups the victim sends at once, all of which must resolve.
 ///
-/// More than its reserved slot admits at a time, which is the point: with the
-/// shared allowance parked they can only get through by taking that one slot
-/// in turn.
+/// More than its reserved slot admits at a time, which is the point: with the shared allowance
+/// parked they can only get through by taking that one slot in turn.
 const CONCURRENT_VICTIM_LOOKUPS: usize = 8;
 
 /// How long the victim's tunnel may take to open while the fault lasts.
 ///
-/// Its lookup is a `/etc/hosts` hit and its slot is reserved, so this is three
-/// orders of magnitude over what it costs — but well under [`RESOLVER_HANG`],
-/// which is what a failure of the guarantee would cost.
+/// Its lookup is a `/etc/hosts` hit and its slot is reserved, so this is three orders of magnitude
+/// over what it costs — but well under [`RESOLVER_HANG`], which is what a failure of the guarantee
+/// would cost.
 const VICTIM_BOUND: Duration = Duration::from_secs(3);
 
 /// The stub resolver, pointed at a socket that never answers.
 ///
-/// The original `/etc/resolv.conf` is restored by `Drop` rather than by a line
-/// at the end of the test: a panic in the middle would otherwise leave the host
-/// unable to resolve anything at all.
+/// The original `/etc/resolv.conf` is restored by `Drop` rather than by a line at the end of the
+/// test: a panic in the middle would otherwise leave the host unable to resolve anything at all.
 struct BlackholeResolver {
     saved: Vec<u8>,
     _socket: std::net::UdpSocket,
@@ -174,16 +163,15 @@ fn black_hole(nth: usize) -> String {
 #[test]
 #[ignore = "rewrites /etc/resolv.conf and binds 127.0.0.1:53; run it in a container"]
 fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
-    // The test only runs when asked for by name, so a run that cannot inject
-    // the fault fails: a pass would say the server was tested when it was not.
-    // The message names the cause, so it does not read as a bug in the server.
+    // The test only runs when asked for by name, so a run that cannot inject the fault fails: a
+    // pass would say the server was tested when it was not. The message names the cause, so it does
+    // not read as a bug in the server.
     let resolver = BlackholeResolver::install().unwrap_or_else(|reason| {
         panic!("cannot inject the fault, run this in a container: {reason}")
     });
 
-    // Built by hand for the same reason the binary does it (D90): the pool has
-    // to have a thread for every slot the budget can hand out, and that is a
-    // number the configuration decides.
+    // Built by hand for the same reason the binary does it (D90): the pool has to have a thread for
+    // every slot the budget can hand out, and that is a number the configuration decides.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .max_blocking_threads(POOL)
@@ -192,10 +180,9 @@ fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
         .expect("runtime");
 
     runtime.block_on(async {
-        // The self-check that makes every assertion below mean something: an
-        // injection that did not take would leave the server resolving every
-        // name happily, and the run would pass while testing nothing.
-        // Asked the way a tunnel asks under the default `ip_family_preference`:
+        // The self-check that makes every assertion below mean something: an injection that did not
+        // take would leave the server resolving every name happily, and the run would pass while
+        // testing nothing. Asked the way a tunnel asks under the default `ip_family_preference`:
         // one family, through the budgeted lookup.
         let resolver = ResolverBudget::new(MAX_CONNECTIONS).per_connection();
         let mut other = OtherFamily::new("self-check.example", 443, Family::Ipv6);
@@ -222,14 +209,14 @@ fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
         ))
         .await;
         let echo = spawn_echo_target().await;
-        // A name rather than a literal: a literal never reaches the resolver, so
-        // it would prove nothing about the pool. This one resolves without a
-        // query, which is what makes a refusal of it a refusal about threads.
+        // A name rather than a literal: a literal never reaches the resolver, so it would prove
+        // nothing about the pool. This one resolves without a query, which is what makes a refusal
+        // of it a refusal about threads.
         let target = format!("localhost:{}", echo.port());
 
-        // Every permit the shared allowance has, held by clients that will not
-        // get an answer for RESOLVER_HANG seconds -- and then the same flood
-        // again, once per `connect_timeout`, for as long as the attack lasts.
+        // Every permit the shared allowance has, held by clients that will not get an answer for
+        // RESOLVER_HANG seconds -- and then the same flood again, once per `connect_timeout`, for
+        // as long as the attack lasts.
         let mut hostile: Vec<(H3Client, Vec<_>)> = Vec::new();
         for _ in 0..HOSTILE_CONNECTIONS {
             hostile.push((H3Client::connect(&server).await, Vec::new()));
@@ -251,23 +238,23 @@ fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
                 }
             }
 
-            // Long enough for the wave to have been refused on its
-            // `connect_timeout`, which is the moment a budget tied to the
-            // request rather than to the thread would hand its slots back.
+            // Long enough for the wave to have been refused on its `connect_timeout`, which is the
+            // moment a budget tied to the request rather than to the thread would hand its slots
+            // back.
             if wave + 1 < WAVES {
                 tokio::time::sleep(Duration::from_secs(CONNECT_TIMEOUT) + PACING).await;
             }
         }
 
-        // The requests are sent; give the server the moment it needs to take a
-        // slot for each of them before asking whether any are left.
+        // The requests are sent; give the server the moment it needs to take a slot for each of
+        // them before asking whether any are left.
         tokio::time::sleep(PACING).await;
 
         // The guarantee, from a connection that arrived after the flood.
         let mut victim = H3Client::connect(&server).await;
         let start = Instant::now();
-        // `open_tcp_tunnel` asserts the 200 and prints any Proxy-Status, so a
-        // refusal names its reason.
+        // `open_tcp_tunnel` asserts the 200 and prints any Proxy-Status, so a refusal names its
+        // reason.
         let mut stream = tokio::time::timeout(VICTIM_BOUND, open_tcp_tunnel(&mut victim, &target))
             .await
             .unwrap_or_else(|_| {
@@ -278,9 +265,9 @@ fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
         // And it is a tunnel, not just a 200.
         echoes(&mut stream, b"still working").await;
 
-        // Serial at worst, from the same victim: every one of these parks
-        // behind the exhausted shared allowance, and every one of them must
-        // still open by chaining through the reserved slot.
+        // Serial at worst, from the same victim: every one of these parks behind the exhausted
+        // shared allowance, and every one of them must still open by chaining through the reserved
+        // slot.
         let mut concurrent = Vec::new();
         for _ in 0..CONCURRENT_VICTIM_LOOKUPS {
             concurrent.push(
@@ -309,8 +296,8 @@ fn a_connection_keeps_its_lookup_slot_while_the_pool_is_parked() {
             );
         }
 
-        // The refusals are unchanged: what the budget bounds is the thread, not
-        // the answer the client gets.
+        // The refusals are unchanged: what the budget bounds is the thread, not the answer the
+        // client gets.
         for (index, (_client, streams)) in hostile.iter_mut().enumerate() {
             for (nth, stream) in streams.iter_mut().enumerate() {
                 let response = tokio::time::timeout(

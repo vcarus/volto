@@ -1,22 +1,19 @@
-//! volto's own quinn crypto provider on AWS-LC's libssl (D115), for the server
-//! and for the client (D139).
+//! volto's own quinn crypto provider on AWS-LC's libssl (D115), for the server and for the client
+//! (D139).
 //!
-//! rustls has client-side ECH only, so the server runs its handshakes on
-//! libssl from the same `aws-lc-sys` build that backs aws-lc-rs, which
-//! quinn-proto and [`keys`] use. libssl runs the TLS 1.3 state machine and
-//! hands over traffic secrets per encryption level through BoringSSL's QUIC
-//! method table; [`keys`] turns those into quinn's packet and header keys.
-//! The [`server`] and [`session`] modules implement quinn-proto's
-//! `crypto::ServerConfig` and `crypto::Session` over it. The client side, in [`client`], implements
-//! `crypto::ClientConfig` and runs the same [`Session`] as a client, so a
-//! release build of either end compiles no rustls.
+//! rustls has client-side ECH only, so the server runs its handshakes on libssl from the same
+//! `aws-lc-sys` build that backs aws-lc-rs, which quinn-proto and [`keys`] use. libssl runs the TLS
+//! 1.3 state machine and hands over traffic secrets per encryption level through BoringSSL's QUIC
+//! method table; [`keys`] turns those into quinn's packet and header keys. The [`server`] and
+//! [`session`] modules implement quinn-proto's `crypto::ServerConfig` and `crypto::Session` over
+//! it. The client side, in [`client`], implements `crypto::ClientConfig` and runs the same
+//! [`Session`] as a client, so a release build of either end compiles no rustls.
 //!
-//! The D106 second SNI gate and the second line behind the socket gate's ECH
-//! rules (D115) are the ClientHello callback `server::judge_client_hello`.
+//! The D106 second SNI gate and the second line behind the socket gate's ECH rules (D115) are the
+//! ClientHello callback `server::judge_client_hello`.
 //!
-//! Every `unsafe` block here carries a `SAFETY:` comment naming what makes it
-//! sound, every `unsafe fn` a `# Safety` section, and `keys.rs`, which needs
-//! none, forbids it.
+//! Every `unsafe` block here carries a `SAFETY:` comment naming what makes it sound, every
+//! `unsafe fn` a `# Safety` section, and `keys.rs`, which needs none, forbids it.
 //!
 //! # Callbacks and the state they share
 //!
@@ -34,14 +31,13 @@
 //! `arg`. The certificate callback has no `arg`: the fingerprint it checks is
 //! copied into `Shared` when the session starts.
 //!
-//! An `Arc` rather than a `Box` holds each of the two, because a `Box` asserts
-//! unique ownership of what it points at, and a raw pointer into it that
-//! outlives a move of the `Box` is outside what Rust's aliasing rules allow.
-//! An `Arc` makes no such claim. Neither pointer is ever turned into a `&mut`.
+//! An `Arc` rather than a `Box` holds each of the two, because a `Box` asserts unique ownership of
+//! what it points at, and a raw pointer into it that outlives a move of the `Box` is outside what
+//! Rust's aliasing rules allow. An `Arc` makes no such claim. Neither pointer is ever turned into a
+//! `&mut`.
 //!
-//! A panic cannot unwind out of a callback: they are `extern "C"`, so a panic
-//! inside one aborts the process. None of them calls anything that panics on
-//! peer input.
+//! A panic cannot unwind out of a callback: they are `extern "C"`, so a panic inside one aborts the
+//! process. None of them calls anything that panics on peer input.
 
 mod client;
 mod ech;
@@ -73,40 +69,37 @@ pub(crate) use server::server_config;
 use session::{Level, Origin, Session, Shared, lock, shared, start};
 
 /// What a finished handshake reports to `quic::establish`, which downcasts
-/// `Session::handshake_data` to this type. A client session reports the same
-/// type.
+/// `Session::handshake_data` to this type. A client session reports the same type.
 #[derive(Debug)]
 pub(crate) struct HandshakeData {
     /// The negotiated ALPN identifier.
     pub(crate) protocol: Option<Vec<u8>>,
-    /// The SNI the client sent, if it is a DNS name (see `server_name`). The
-    /// inner ClientHello's name when ECH was accepted. On a client, the name
-    /// this client sent, which is the inner name when it offered ECH.
+    /// The SNI the client sent, if it is a DNS name (see `server_name`). The inner ClientHello's
+    /// name when ECH was accepted. On a client, the name this client sent, which is the inner name
+    /// when it offered ECH.
     pub(crate) server_name: Option<String>,
     /// Whether libssl accepted ECH on this handshake.
     pub(crate) ech_accepted: bool,
-    /// The name of the key exchange group the handshake used, as libssl
-    /// spells it (`X25519MLKEM768`), or `None` for a group it has no name for.
+    /// The name of the key exchange group the handshake used, as libssl spells it
+    /// (`X25519MLKEM768`), or `None` for a group it has no name for.
     pub(crate) group: Option<&'static str>,
 }
 
-/// The groups this server accepts: post-quantum key agreement and nothing
-/// else (D137). A client that offers none of them gets a `handshake_failure`
-/// alert from libssl, and no classical group is left to fall back to.
+/// The groups this server accepts: post-quantum key agreement and nothing else (D137). A client
+/// that offers none of them gets a `handshake_failure` alert from libssl, and no classical group is
+/// left to fall back to.
 ///
-/// The first three are the hybrids of RFC 10024, whose abstract reads: "This
-/// document defines three hybrid key agreement mechanisms for TLS 1.3 --
-/// X25519MLKEM768, SecP256r1MLKEM768, and SecP384r1MLKEM1024 -- that combine
-/// the post-quantum ML-KEM (Module-Lattice-Based Key Encapsulation Mechanism)
-/// with an ECDHE (Ephemeral Elliptic Curve Diffie-Hellman) exchange." The
-/// fourth is ML-KEM-1024 alone, the parameter set CNSA 2.0 names for key
-/// establishment. The values are RFC 10024 §7's and AWS-LC's `SSL_GROUP_*`.
+/// The first three are the hybrids of RFC 10024, whose abstract reads: "This document defines three
+/// hybrid key agreement mechanisms for TLS 1.3 -- X25519MLKEM768, SecP256r1MLKEM768, and
+/// SecP384r1MLKEM1024 -- that combine the post-quantum ML-KEM (Module-Lattice-Based Key
+/// Encapsulation Mechanism) with an ECDHE (Ephemeral Elliptic Curve Diffie-Hellman) exchange." The
+/// fourth is ML-KEM-1024 alone, the parameter set CNSA 2.0 names for key establishment. The values
+/// are RFC 10024 §7's and AWS-LC's `SSL_GROUP_*`.
 ///
-/// The order here decides nothing: libssl takes the first group in the
-/// client's `supported_groups` that is in this set (`tls1_get_shared_group`,
-/// which walks the client's list first unless
-/// `SSL_OP_CIPHER_SERVER_PREFERENCE` is set, and it is not), and asks for a
-/// new key share with a HelloRetryRequest when the client sent none for it.
+/// The order here decides nothing: libssl takes the first group in the client's `supported_groups`
+/// that is in this set (`tls1_get_shared_group`, which walks the client's list first unless
+/// `SSL_OP_CIPHER_SERVER_PREFERENCE` is set, and it is not), and asks for a new key share with a
+/// HelloRetryRequest when the client sent none for it.
 const GROUPS: [u16; 4] = [
     0x11ec, // X25519MLKEM768
     0x11ed, // SecP384r1MLKEM1024
@@ -129,24 +122,21 @@ const _: () = assert!(sys::SSL_OP_NO_TICKET == 0x4000);
 const ALERT_INTERNAL_ERROR: u8 = 80;
 const _: () = assert!(sys::SSL_AD_INTERNAL_ERROR == 80);
 /// The alert libssl's client sends when the server did not accept its ECH
-/// (`do_finish_client_handshake`), and in no other case. RFC 9849 §6.1.6: "If
-/// both authentication and the handshake complete successfully, the client
-/// MUST perform the processing described below and then abort the connection
-/// with an "ech_required" alert before sending any application data to the
-/// server."
+/// (`do_finish_client_handshake`), and in no other case. RFC 9849 §6.1.6: "If both authentication
+/// and the handshake complete successfully, the client MUST perform the processing described below
+/// and then abort the connection with an "ech_required" alert before sending any application data
+/// to the server."
 const ALERT_ECH_REQUIRED: u8 = 121;
 const _: () = assert!(sys::SSL_AD_ECH_REQUIRED == 121);
 const ALERT_UNRECOGNIZED_NAME: c_int = sys::SSL_AD_UNRECOGNIZED_NAME;
-/// The alert the second ECH line refuses with. RFC 8446 §6.2:
-/// "handshake_failure: Receipt of a "handshake_failure" alert message
-/// indicates that the sender was unable to negotiate an acceptable set of
-/// security parameters given the options available." Our choice: RFC 9849
-/// defines no alert for a server that will not go on without ECH, and this one
-/// says nothing about which parameter it was.
+/// The alert the second ECH line refuses with. RFC 8446 §6.2: "handshake_failure: Receipt of a
+/// "handshake_failure" alert message indicates that the sender was unable to negotiate an
+/// acceptable set of security parameters given the options available." Our choice: RFC 9849 defines
+/// no alert for a server that will not go on without ECH, and this one says nothing about which
+/// parameter it was.
 const ALERT_HANDSHAKE_FAILURE: c_int = sys::SSL_AD_HANDSHAKE_FAILURE;
 
-/// The QUIC error that carries the TLS alert `alert`, with `reason` as its
-/// text.
+/// The QUIC error that carries the TLS alert `alert`, with `reason` as its text.
 fn tls_error(alert: u8, reason: impl Into<String>) -> TransportError {
     TransportError {
         code: TransportErrorCode::crypto(alert),
@@ -155,20 +145,18 @@ fn tls_error(alert: u8, reason: impl Into<String>) -> TransportError {
     }
 }
 
-/// The ex_data slot on each SSL that holds its session's [`Shared`] address,
-/// once [`session_index`] has obtained it.
+/// The ex_data slot on each SSL that holds its session's [`Shared`] address, once [`session_index`]
+/// has obtained it.
 static SESSION_INDEX: OnceLock<c_int> = OnceLock::new();
 
 /// The index of the slot in [`SESSION_INDEX`], obtained on the first call.
 ///
-/// `SSL_get_ex_new_index` returns -1 when its allocation fails, and
-/// `SSL_set_ex_data` aborts the process on a negative index
-/// (`CRYPTO_set_ex_data`). So a failure is an error here, and it is not
-/// cached: the next call asks again. Three callers return the error. `start`
-/// returns it before any SSL is given the index, and every session is made
-/// through `start`. `Builder::build` and `client::ClientConfig::new` return
-/// it earlier, so that a configuration fails with the reason rather than
-/// every connection.
+/// `SSL_get_ex_new_index` returns -1 when its allocation fails, and `SSL_set_ex_data` aborts the
+/// process on a negative index (`CRYPTO_set_ex_data`). So a failure is an error here, and it is not
+/// cached: the next call asks again. Three callers return the error. `start` returns it before any
+/// SSL is given the index, and every session is made through `start`. `Builder::build` and
+/// `client::ClientConfig::new` return it earlier, so that a configuration fails with the reason
+/// rather than every connection.
 fn session_index() -> Result<c_int> {
     #[cfg(test)]
     if tests::EX_INDEX_FAILS.with(std::cell::Cell::get) {
@@ -177,14 +165,13 @@ fn session_index() -> Result<c_int> {
     if let Some(&index) = SESSION_INDEX.get() {
         return Ok(index);
     }
-    // SAFETY: no argument and no free callback: the slot holds a borrowed
-    // address that the session owns, so AWS-LC must not free it. Returns a
-    // fresh index, or -1 when it cannot.
+    // SAFETY: no argument and no free callback: the slot holds a borrowed address that the session
+    // owns, so AWS-LC must not free it. Returns a fresh index, or -1 when it cannot.
     let index = unsafe {
         sys::SSL_get_ex_new_index(0, std::ptr::null_mut(), std::ptr::null_mut(), None, None)
     };
-    // Two threads that race here each obtain an index and one of them goes
-    // unused, which costs one empty slot.
+    // Two threads that race here each obtain an index and one of them goes unused, which costs one
+    // empty slot.
     checked_index(index).map(|index| *SESSION_INDEX.get_or_init(|| index))
 }
 
@@ -198,11 +185,10 @@ fn checked_index(index: c_int) -> Result<c_int> {
     Ok(index)
 }
 
-/// The keys a QUIC v1 client protects its Initial packets with, derived from
-/// its Destination Connection ID (RFC 9001 §5.2), for the socket gate, which
-/// opens a first Initial with them before quinn sees it. The key code is the
-/// one every handshake of the server runs; the server's own half is left out,
-/// because the gate sends nothing.
+/// The keys a QUIC v1 client protects its Initial packets with, derived from its Destination
+/// Connection ID (RFC 9001 §5.2), for the socket gate, which opens a first Initial with them before
+/// quinn sees it. The key code is the one every handshake of the server runs; the server's own half
+/// is left out, because the gate sends nothing.
 pub(crate) fn client_initial_keys(dst_cid: &[u8]) -> ClientInitialKeys {
     keys::client_initial_keys(Version::V1, dst_cid)
 }

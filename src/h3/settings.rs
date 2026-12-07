@@ -1,6 +1,5 @@
-//! The SETTINGS frame's payload (RFC 9114 §7.2.4): the identifiers this
-//! module knows, the payloads the server and the client send, and the parser
-//! of the peer's.
+//! The SETTINGS frame's payload (RFC 9114 §7.2.4): the identifiers this module knows, the payloads
+//! the server and the client send, and the parser of the peer's.
 
 use std::collections::HashSet;
 
@@ -23,76 +22,68 @@ pub const SETTING_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
 /// `SETTINGS_H3_DATAGRAM` (RFC 9297 §2.1.1).
 pub const SETTING_H3_DATAGRAM: u64 = 0x33;
 
-/// Setting identifiers refused as reserved: 0x02 to 0x05, the identifiers
-/// HTTP/2 defined that have no HTTP/3 counterpart, which the MUST quoted where
-/// they are refused covers.
+/// Setting identifiers refused as reserved: 0x02 to 0x05, the identifiers HTTP/2 defined that have
+/// no HTTP/3 counterpart, which the MUST quoted where they are refused covers.
 ///
-/// RFC 9114 §11.2.2 also lists 0x00 as Reserved, but HTTP/2 never defined it,
-/// so that MUST does not reach it. It is left to §7.2.4's rule for an
-/// identifier this endpoint does not understand, and ignored.
+/// RFC 9114 §11.2.2 also lists 0x00 as Reserved, but HTTP/2 never defined it, so that MUST does not
+/// reach it. It is left to §7.2.4's rule for an identifier this endpoint does not understand, and
+/// ignored.
 const RESERVED_HTTP2_SETTINGS: [u64; 4] = [0x02, 0x03, 0x04, 0x05];
 
 /// The peer's SETTINGS, reduced to what this server acts on.
 ///
-/// Only one setting changes any behaviour here: RFC 9297 §2.1.1 forbids sending
-/// HTTP Datagrams until the peer has advertised support for them, and a
-/// CONNECT-UDP session falls back to capsules on the request stream until it
-/// has. Everything else is validated as the RFC requires and then dropped,
-/// because keeping a value nothing reads is how a setting silently stops being
-/// honoured.
+/// Only one setting changes any behaviour here: RFC 9297 §2.1.1 forbids sending HTTP Datagrams
+/// until the peer has advertised support for them, and a CONNECT-UDP session falls back to capsules
+/// on the request stream until it has. Everything else is validated as the RFC requires and then
+/// dropped, because keeping a value nothing reads is how a setting silently stops being honoured.
 ///
-/// One of the dropped values carries a SHOULD this server knowingly does not
-/// honour:
+/// One of the dropped values carries a SHOULD this server knowingly does not honour:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
 //# An implementation that has received this parameter SHOULD NOT send an
 //# HTTP message header that exceeds the indicated size, as the peer will
 //# likely refuse to process it.
 ///
-/// A peer's `SETTINGS_MAX_FIELD_SECTION_SIZE` is parsed, so that a malformed or
-/// duplicated one is still caught, and then dropped. Every response this server
-/// sends is a status line and at most two short fields, some 200 bytes by
-/// §4.2.2's own accounting. Honouring the SHOULD would mean carrying the value
-/// through the connection, the request and the response writer, and it would
-/// only affect a peer advertising a limit small enough to refuse a bare `407`.
-/// Such a peer cannot use this proxy anyway. Trimming fields to fit would also
-/// mean dropping either a `Proxy-Status` explanation or a `Proxy-Authenticate`
-/// challenge, and neither is better sent truncated than in full.
+/// A peer's `SETTINGS_MAX_FIELD_SECTION_SIZE` is parsed, so that a malformed or duplicated one is
+/// still caught, and then dropped. Every response this server sends is a status line and at most
+/// two short fields, some 200 bytes by §4.2.2's own accounting. Honouring the SHOULD would mean
+/// carrying the value through the connection, the request and the response writer, and it would
+/// only affect a peer advertising a limit small enough to refuse a bare `407`. Such a peer cannot
+/// use this proxy anyway. Trimming fields to fit would also mean dropping either a `Proxy-Status`
+/// explanation or a `Proxy-Authenticate` challenge, and neither is better sent truncated than in
+/// full.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Settings {
     /// `SETTINGS_H3_DATAGRAM = 1`.
     pub datagrams: bool,
-    /// The value of `SETTINGS_ENABLE_CONNECT_PROTOCOL` as it arrived, or 0 when
-    /// the setting was absent.
+    /// The value of `SETTINGS_ENABLE_CONNECT_PROTOCOL` as it arrived, or 0 when the setting was
+    /// absent.
     ///
-    /// Kept as the raw value because the two halves judge it differently. A
-    /// server ignores it, and `parse_settings` logs it when it is neither 0
-    /// nor 1. A client refuses such a value, in the reader of the control
-    /// stream (`super::control`).
+    /// Kept as the raw value because the two halves judge it differently. A server ignores it, and
+    /// `parse_settings` logs it when it is neither 0 nor 1. A client refuses such a value, in the
+    /// reader of the control stream (`super::control`).
     pub(crate) connect_protocol: u64,
 }
 
-/// Parses a SETTINGS payload (RFC 9114 §7.2.4) that an endpoint of `role`
-/// received.
+/// Parses a SETTINGS payload (RFC 9114 §7.2.4) that an endpoint of `role` received.
 ///
 /// At a server, RFC 9220 §3 gives `SETTINGS_ENABLE_CONNECT_PROTOCOL` the semantics it has in
-/// HTTP/2, where RFC 8441 §3 constrains the value ("The value of the parameter MUST be 0 or 1")
-/// but says of the direction a server receives it in:
+/// HTTP/2, where RFC 8441 §3 constrains the value ("The value of the parameter MUST be 0 or 1") but
+/// says of the direction a server receives it in:
 ///
 //= https://www.rfc-editor.org/rfc/rfc8441#section-3
 //# Receipt of this parameter by a server does not have any impact.
 ///
-/// So the setting has no meaning at a server, whatever its value. Nothing in RFC 9114 §7.2.4
-/// makes a malformed *value* of an otherwise ignored setting a connection error, and closing on
-/// one would drop tunnels over a field the server does not read. It is logged and ignored.
+/// So the setting has no meaning at a server, whatever its value. Nothing in RFC 9114 §7.2.4 makes
+/// a malformed *value* of an otherwise ignored setting a connection error, and closing on one would
+/// drop tunnels over a field the server does not read. It is logged and ignored.
 pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings, Violation> {
     let mut settings = Settings::default();
 
-    // A set rather than a list: the payload is bounded only by
-    // `MAX_BUFFERED_FRAME`, and 64 KiB holds some sixteen thousand distinct
-    // identifiers. A quadratic scan over them is work an unauthenticated peer
-    // could ask for on its control stream. A SETTINGS frame on a request stream
-    // is refused in `begin` from its header and never reaches this parser.
+    // A set rather than a list: the payload is bounded only by `MAX_BUFFERED_FRAME`, and 64 KiB
+    // holds some sixteen thousand distinct identifiers. A quadratic scan over them is work an
+    // unauthenticated peer could ask for on its control stream. A SETTINGS frame on a request
+    // stream is refused in `begin` from its header and never reaches this parser.
     let mut seen = HashSet::new();
 
     while !payload.is_empty() {
@@ -124,9 +115,9 @@ pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings,
             //# connection with error H3_SETTINGS_ERROR.
             SETTING_H3_DATAGRAM => settings.datagrams = boolean(identifier, value)?,
 
-            // Recorded as it arrived, for the client half, which refuses a
-            // value other than 0 or 1 (`super::control`). At a server a value
-            // other than 0 or 1 is logged and ignored; the doc above says why.
+            // Recorded as it arrived, for the client half, which refuses a value other than 0 or 1
+            // (`super::control`). At a server a value other than 0 or 1 is logged and ignored; the
+            // doc above says why.
             SETTING_ENABLE_CONNECT_PROTOCOL => {
                 if role == Role::Server && value > 1 {
                     tracing::debug!(
@@ -142,8 +133,8 @@ pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings,
             //# An implementation MUST ignore any parameter with an identifier it
             //# does not understand.
             //
-            // Everything else is ignored: an unknown identifier, a reserved
-            // one of the form 0x1f * N + 0x21 (§7.2.4.1), and 0x00.
+            // Everything else is ignored: an unknown identifier, a reserved one of the form 0x1f *
+            // N + 0x21 (§7.2.4.1), and 0x00.
             _ => {}
         }
     }
@@ -164,10 +155,9 @@ fn boolean(identifier: u64, value: u64) -> Result<bool, Violation> {
 
 /// A SETTINGS payload that ends in the middle of a pair.
 ///
-/// H3_FRAME_ERROR rather than H3_SETTINGS_ERROR: this is a frame whose payload
-/// does not hold the fields its length promised, which §7.1 answers for every
-/// frame type alike, before any of §7.2.4's rules about *which* settings are
-/// allowed can apply.
+/// H3_FRAME_ERROR rather than H3_SETTINGS_ERROR: this is a frame whose payload does not hold the
+/// fields its length promised, which §7.1 answers for every frame type alike, before any of
+/// §7.2.4's rules about *which* settings are allowed can apply.
 fn truncated_settings() -> Violation {
     //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
     //# A frame payload that contains additional bytes after the identified
@@ -177,24 +167,22 @@ fn truncated_settings() -> Violation {
     Violation::connection(Code::H3_FRAME_ERROR, "the SETTINGS payload ends mid-pair")
 }
 
-/// A SETTINGS payload whose identifiers or values break RFC 9114 §7.2.4's
-/// rules, as opposed to its layout.
+/// A SETTINGS payload whose identifiers or values break RFC 9114 §7.2.4's rules, as opposed to its
+/// layout.
 fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violation {
     Violation::connection(Code::H3_SETTINGS_ERROR, detail)
 }
 
 /// The SETTINGS frame an endpoint of `role` sends, payload only.
 ///
-/// Surge validates `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`
-/// and disconnects without them. The two QPACK settings are sent as zeroes on
-/// purpose: [`super::qpack`] says why they make a static-table-only decoder
-/// correct.
+/// Surge validates `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM` and disconnects
+/// without them. The two QPACK settings are sent as zeroes on purpose: [`super::qpack`] says why
+/// they make a static-table-only decoder correct.
 ///
 /// # The client's settings
 ///
-/// The client half sends the same settings less
-/// `SETTINGS_ENABLE_CONNECT_PROTOCOL`. Each of the others is sent for a reason
-/// that holds at a client too:
+/// The client half sends the same settings less `SETTINGS_ENABLE_CONNECT_PROTOCOL`. Each of the
+/// others is sent for a reason that holds at a client too:
 ///
 /// * The two QPACK settings are zero, which is their default:
 ///
@@ -214,8 +202,8 @@ fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violatio
 //# be conveyed as a number of bytes in the
 //# SETTINGS_MAX_FIELD_SECTION_SIZE parameter.
 ///
-/// * `SETTINGS_H3_DATAGRAM = 1`, because the client half routes inbound HTTP
-///   Datagrams through the same router as the server, and because:
+/// * `SETTINGS_H3_DATAGRAM = 1`, because the client half routes inbound HTTP Datagrams through the
+///   same router as the server, and because:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9297#section-2.1.1
 //# It is RECOMMENDED that implementations that support receiving HTTP/3
@@ -225,18 +213,17 @@ fn settings_error(detail: impl Into<std::borrow::Cow<'static, str>>) -> Violatio
 ///
 /// * The reserved identifier `GREASE` stays, for the reason given on it.
 ///
-/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` is left out. RFC 9220 §3 describes it as
-/// "a new HTTP/2 setting sent by a server to allow the client to use Extended
-/// CONNECT", and RFC 8441 §3 says what it means at the other end:
+/// `SETTINGS_ENABLE_CONNECT_PROTOCOL` is left out. RFC 9220 §3 describes it as "a new HTTP/2
+/// setting sent by a server to allow the client to use Extended CONNECT", and RFC 8441 §3 says what
+/// it means at the other end:
 ///
 //= https://www.rfc-editor.org/rfc/rfc8441#section-3
 //# Receipt of this parameter by a server does not have any impact.
 ///
 /// Not public: [`super::connection`] is the one caller.
 pub(super) fn settings_payload(role: Role) -> BytesMut {
-    /// One reserved identifier of the form 0x1f * N + 0x21, which RFC 9114
-    /// §7.2.4.1 says endpoints SHOULD send so that peers keep exercising the
-    /// rule that unknown identifiers are ignored.
+    /// One reserved identifier of the form 0x1f * N + 0x21, which RFC 9114 §7.2.4.1 says endpoints
+    /// SHOULD send so that peers keep exercising the rule that unknown identifiers are ignored.
     ///
     /// N is arbitrary.
     const GREASE: u64 = 0x1f * 8 + 0x21;
@@ -294,8 +281,8 @@ mod tests {
         assert_eq!(found.get(&SETTING_QPACK_BLOCKED_STREAMS), Some(&0));
     }
 
-    /// What this server sends must survive its own parser, reserved-identifier
-    /// and duplicate rules included.
+    /// What this server sends must survive its own parser, reserved-identifier and duplicate rules
+    /// included.
     #[test]
     fn our_own_settings_parse() {
         let parsed = parse_settings(Role::Server, &settings_payload(Role::Server)).expect("parses");
@@ -328,10 +315,9 @@ mod tests {
         assert!(parsed.datagrams);
     }
 
-    /// RFC 9114 §11.2.2 lists 0x00 as Reserved, but HTTP/2 never defined it,
-    /// so §7.2.4.1's MUST does not reach it and §7.2.4's MUST to ignore an
-    /// identifier not understood does. The client half reads a server's
-    /// SETTINGS with the same parser and ignores it too.
+    /// RFC 9114 §11.2.2 lists 0x00 as Reserved, but HTTP/2 never defined it, so §7.2.4.1's MUST
+    /// does not reach it and §7.2.4's MUST to ignore an identifier not understood does. The client
+    /// half reads a server's SETTINGS with the same parser and ignores it too.
     #[test]
     fn setting_identifier_zero_is_ignored() {
         for role in [Role::Server, Role::Client] {
@@ -361,8 +347,8 @@ mod tests {
         assert_eq!(error.code(), Code::H3_SETTINGS_ERROR);
     }
 
-    /// RFC 9297 §2.1.1 states the H3_DATAGRAM rule as a MUST on the receiver,
-    /// so a value outside {0, 1} ends the connection.
+    /// RFC 9297 §2.1.1 states the H3_DATAGRAM rule as a MUST on the receiver, so a value outside
+    /// {0, 1} ends the connection.
     #[test]
     fn a_datagram_setting_with_another_value_is_refused() {
         let error = parse_settings(Role::Server, &settings(&[(SETTING_H3_DATAGRAM, 2)]))
@@ -380,9 +366,8 @@ mod tests {
         );
     }
 
-    /// RFC 8441 §3: "Receipt of this parameter by a server does not have any
-    /// impact." A value it never defined is ignored with the rest of it, rather
-    /// than costing the peer its tunnels.
+    /// RFC 8441 §3: "Receipt of this parameter by a server does not have any impact." A value it
+    /// never defined is ignored with the rest of it, rather than costing the peer its tunnels.
     #[test]
     fn enable_connect_protocol_is_ignored_whatever_its_value_is() {
         for value in [0, 1, 2, crate::varint::VARINT_MAX] {
@@ -398,9 +383,9 @@ mod tests {
         }
     }
 
-    /// A server logs a value other than 0 or 1 under this module's target as
-    /// the parser reads it, so the line is written even when a later pair
-    /// gets the frame refused. A client writes no such line.
+    /// A server logs a value other than 0 or 1 under this module's target as the parser reads it,
+    /// so the line is written even when a later pair gets the frame refused. A client writes no
+    /// such line.
     #[test]
     fn a_server_logs_an_enable_connect_protocol_outside_0_and_1_as_it_parses() {
         const LINE: &str = "ignoring SETTINGS_ENABLE_CONNECT_PROTOCOL";
@@ -424,9 +409,8 @@ mod tests {
         assert!(!logged.contains(LINE), "{logged}");
     }
 
-    /// RFC 9114 §7.1 answers a payload that ends before its fields do, whatever
-    /// the frame type; §7.2.4's H3_SETTINGS_ERROR is for what the settings say,
-    /// not for a frame that was cut short.
+    /// RFC 9114 §7.1 answers a payload that ends before its fields do, whatever the frame type;
+    /// §7.2.4's H3_SETTINGS_ERROR is for what the settings say, not for a frame that was cut short.
     #[test]
     fn a_settings_payload_that_ends_mid_pair_is_a_frame_error() {
         let mut payload = settings(&[(SETTING_H3_DATAGRAM, 1)]);
@@ -440,8 +424,8 @@ mod tests {
         assert_eq!(error.code(), Code::H3_FRAME_ERROR);
     }
 
-    /// The parser is fed bytes from an unauthenticated peer, so it may reject
-    /// anything but must never panic.
+    /// The parser is fed bytes from an unauthenticated peer, so it may reject anything but must
+    /// never panic.
     #[test]
     fn arbitrary_bytes_never_panic_the_settings_parser() {
         proptest::proptest!(|(payload: Vec<u8>)| {

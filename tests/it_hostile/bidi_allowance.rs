@@ -4,13 +4,12 @@
 
 use super::*;
 
-/// `max_streams_bidi` is what stops a peer from opening request streams without
-/// end, and like the unidirectional allowance it is enforced by the peer's own
-/// stack.
+/// `max_streams_bidi` is what stops a peer from opening request streams without end, and like the
+/// unidirectional allowance it is enforced by the peer's own stack.
 ///
-/// Two is enough to show the shape. What matters is the second half: the streams
-/// already open are not disturbed by the peer asking for one too many, so a
-/// client that runs into its own allowance loses nothing it already had.
+/// Two is enough to show the shape. What matters is the second half: the streams already open are
+/// not disturbed by the peer asking for one too many, so a client that runs into its own allowance
+/// loses nothing it already had.
 #[tokio::test]
 async fn the_bidirectional_stream_limit_caps_what_one_peer_can_open() {
     let server =

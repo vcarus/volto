@@ -3,56 +3,49 @@
 //! The sequence the server implements (RFC 9114 §5.2):
 //!
 //! 1. stop accepting new QUIC connections;
-//! 2. send a GOAWAY on every live HTTP/3 connection, which tells the client to
-//!    take its new requests elsewhere while the ones in flight finish;
+//! 2. send a GOAWAY on every live HTTP/3 connection, which tells the client to take its new
+//!    requests elsewhere while the ones in flight finish;
 //! 3. wait for the tunnels to end on their own, up to `server.shutdown_grace`;
-//! 4. close the endpoint regardless, so a stuck tunnel cannot hold the process
-//!    open forever;
-//! 5. stop the runtime, waiting no longer than [`EXIT_SLACK`] for the
-//!    blocking tasks that are still running.
+//! 4. close the endpoint regardless, so a stuck tunnel cannot hold the process open forever;
+//! 5. stop the runtime, waiting no longer than [`EXIT_SLACK`] for the blocking tasks that are still
+//!    running.
 //!
-//! This module is mostly the signal: a one-way latch that many tasks can wait on
-//! and that never un-fires, so a task arriving late still observes it. Steps 1, 3
-//! and 4 live in [`crate::quic`]; step 2 lives in `crate::conn`; step 5 is
-//! [`stop_runtime`] here, called by the binary once the runtime's own work is
-//! done.
+//! This module is mostly the signal: a one-way latch that many tasks can wait on and that never
+//! un-fires, so a task arriving late still observes it. Steps 1, 3 and 4 live in [`crate::quic`];
+//! step 2 lives in `crate::conn`; step 5 is [`stop_runtime`] here, called by the binary once the
+//! runtime's own work is done.
 
 use std::time::Duration;
 
 use tokio::sync::watch;
 
-/// How long [`stop_runtime`] waits for the blocking tasks once the server has
-/// stopped.
+/// How long [`stop_runtime`] waits for the blocking tasks once the server has stopped.
 ///
-/// A fixed second rather than a fraction of the grace period, because what it
-/// covers is fixed work: the scheduling between the accept loop returning and
-/// the pool being told to stop, and a blocking task that was about to finish
-/// anyway.
+/// A fixed second rather than a fraction of the grace period, because what it covers is fixed work:
+/// the scheduling between the accept loop returning and the pool being told to stop, and a blocking
+/// task that was about to finish anyway.
 pub const EXIT_SLACK: Duration = Duration::from_secs(1);
 
-// The margin has to be one: at zero the pool would be told to stop at the
-// instant the drain ended, with nothing left for the scheduling between the
-// two (D90).
+// The margin has to be one: at zero the pool would be told to stop at the instant the drain ended,
+// with nothing left for the scheduling between the two (D90).
 const _: () = assert!(!EXIT_SLACK.is_zero());
 
-/// How long the endpoint waits after it closes every connection at step 4. In
-/// that time the task of each connection the close ended writes its closing
-/// line, and then the endpoint flushes its `CONNECTION_CLOSE` frames. With the
-/// grace period before it and [`EXIT_SLACK`] after it, this makes the exit
-/// bound: `shutdown_grace + CLOSE_FLUSH_TIMEOUT + EXIT_SLACK`.
+/// How long the endpoint waits after it closes every connection at step 4. In that time the task of
+/// each connection the close ended writes its closing line, and then the endpoint flushes its
+/// `CONNECTION_CLOSE` frames. With the grace period before it and [`EXIT_SLACK`] after it, this
+/// makes the exit bound: `shutdown_grace + CLOSE_FLUSH_TIMEOUT + EXIT_SLACK`.
 pub const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
-// Added to a grace period an operator may set to zero, and the drain that
-// precedes it may equally have nothing to wait for. At zero a shutdown would
-// leave the endpoint no time at all to put the CONNECTION_CLOSE it just wrote
-// on the wire.
+// Added to a grace period an operator may set to zero, and the drain that precedes it may equally
+// have nothing to wait for. At zero a shutdown would leave the endpoint no time at all to put the
+// CONNECTION_CLOSE it just wrote on the wire.
 const _: () = assert!(!CLOSE_FLUSH_TIMEOUT.is_zero());
 
-/// The runtime the binary serves on, with a blocking pool sized for
-/// `max_connections` ([`crate::net::blocking_pool_size`]).
+/// The runtime the binary serves on, with a blocking pool sized for `max_connections`
+/// ([`crate::net::blocking_pool_size`]).
 ///
-/// Built here, beside [`stop_runtime`], so the test of the exit bound runs on
-/// the same runtime the binary does.
+/// Built here, beside [`stop_runtime`], so the test of the exit bound runs on the same runtime the
+/// binary does.
 pub fn runtime(max_connections: u32) -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -62,28 +55,25 @@ pub fn runtime(max_connections: u32) -> std::io::Result<tokio::runtime::Runtime>
 
 /// Stops `runtime`, waiting at most [`EXIT_SLACK`] for its blocking tasks.
 ///
-/// The replacement for dropping the runtime, which tokio documents as blocking
-/// indefinitely for blocking tasks that have started. Name resolution runs
-/// `getaddrinfo` on the blocking pool and stays there until the stub resolver
-/// gives up, tens of seconds on a black-holed nameserver, and the client picks
-/// the name (D90).
+/// The replacement for dropping the runtime, which tokio documents as blocking indefinitely for
+/// blocking tasks that have started. Name resolution runs `getaddrinfo` on the blocking pool and
+/// stays there until the stub resolver gives up, tens of seconds on a black-holed nameserver, and
+/// the client picks the name (D90).
 ///
-/// The wait is the slack alone because nothing can read a blocking task's
-/// result once `Server::run` has returned. The endpoint is closed by the drain,
-/// or was lost, and the connection tasks that awaited a lookup were aborted
-/// when `run` dropped their `JoinSet`. The pool's other user, the `SIGHUP`
-/// reload, reads files into a configuration nothing serves from any more. A
-/// thread still inside the resolver is left running and the
-/// process exits with it: its permit is server state that dies with the
-/// process, and its answer is for a request that no longer exists.
+/// The wait is the slack alone because nothing can read a blocking task's result once `Server::run`
+/// has returned. The endpoint is closed by the drain, or was lost, and the connection tasks that
+/// awaited a lookup were aborted when `run` dropped their `JoinSet`. The pool's other user, the
+/// `SIGHUP` reload, reads files into a configuration nothing serves from any more. A thread still
+/// inside the resolver is left running and the process exits with it: its permit is server state
+/// that dies with the process, and its answer is for a request that no longer exists.
 pub fn stop_runtime(runtime: tokio::runtime::Runtime) {
     runtime.shutdown_timeout(EXIT_SLACK);
 }
 
 /// Fires the shutdown signal. Cheap to clone; any clone can fire it.
 ///
-/// A `watch::Sender` is itself a handle that clones, and the receivers' wait
-/// fails only when every clone is gone, so no `Arc` is needed around it.
+/// A `watch::Sender` is itself a handle that clones, and the receivers' wait fails only when every
+/// clone is gone, so no `Arc` is needed around it.
 #[derive(Clone)]
 pub struct Trigger {
     sender: watch::Sender<bool>,
@@ -104,8 +94,7 @@ pub(crate) fn channel() -> (Trigger, Shutdown) {
 impl Trigger {
     /// Starts the shutdown. Idempotent: a second signal changes nothing.
     pub fn fire(&self) {
-        // Fails only if every receiver is gone, in which case there is nobody
-        // left to shut down.
+        // Fails only if every receiver is gone, in which case there is nobody left to shut down.
         let _ = self.sender.send(true);
     }
 }
@@ -118,14 +107,12 @@ impl Shutdown {
 
     /// Resolves when shutdown begins, immediately if it already has.
     ///
-    /// Cancel-safe, so it can be a `select!` branch that loses the race any
-    /// number of times: the latch is sticky, unlike a oneshot that a lost race
-    /// would consume.
+    /// Cancel-safe, so it can be a `select!` branch that loses the race any number of times: the
+    /// latch is sticky, unlike a oneshot that a lost race would consume.
     pub(crate) async fn fired(&mut self) {
-        // `wait_for` checks the current value first, seen or not, and fails only
-        // when every trigger is gone and the last value was `false`: the signal
-        // can then never fire, so this waits forever rather than reporting a
-        // shutdown that was never asked for.
+        // `wait_for` checks the current value first, seen or not, and fails only when every trigger
+        // is gone and the last value was `false`: the signal can then never fire, so this waits
+        // forever rather than reporting a shutdown that was never asked for.
         if self.receiver.wait_for(|&fired| fired).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -161,9 +148,8 @@ pub(crate) mod tests {
         assert!(shutdown.is_fired());
     }
 
-    /// The latch is sticky: a waiter created after the fact must not block, which
-    /// is what makes the connection accept loop safe against the race between a
-    /// new connection and the signal.
+    /// The latch is sticky: a waiter created after the fact must not block, which is what makes the
+    /// connection accept loop safe against the race between a new connection and the signal.
     #[tokio::test]
     async fn a_late_waiter_sees_a_signal_that_already_fired() {
         let (trigger, shutdown) = channel();
@@ -225,13 +211,11 @@ pub(crate) mod tests {
         })
     }
 
-    /// The shipped unit lets the longest exit finish before systemd sends
-    /// SIGKILL.
+    /// The shipped unit lets the longest exit finish before systemd sends SIGKILL.
     ///
-    /// At the default grace, the exit is the drain (`shutdown_grace`), the close
-    /// flush (`CLOSE_FLUSH_TIMEOUT`) and then [`EXIT_SLACK`] for a lookup still
-    /// running on the blocking pool. `TimeoutStopSec` has to be above that sum,
-    /// not above the grace alone.
+    /// At the default grace, the exit is the drain (`shutdown_grace`), the close flush
+    /// (`CLOSE_FLUSH_TIMEOUT`) and then [`EXIT_SLACK`] for a lookup still running on the blocking
+    /// pool. `TimeoutStopSec` has to be above that sum, not above the grace alone.
     #[test]
     fn the_shipped_unit_waits_out_the_longest_exit() {
         let grace = Duration::from_secs(crate::config::DEFAULT_SHUTDOWN_GRACE);

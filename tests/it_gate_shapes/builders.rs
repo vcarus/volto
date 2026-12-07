@@ -1,5 +1,5 @@
-//! The packets, flights, keys and policies the tests of this binary build,
-//! shared by more than one of its modules.
+//! The packets, flights, keys and policies the tests of this binary build, shared by more than one
+//! of its modules.
 
 use super::*;
 
@@ -57,9 +57,9 @@ pub(crate) fn sni_extension(host: &str) -> Vec<u8> {
     extension(SERVER_NAME_EXTENSION, &list)
 }
 
-/// A ClientHello message with the fields a real client varies ahead of its
-/// extensions: the middlebox-compatibility `legacy_session_id` Chrome sends 32
-/// bytes of (RFC 8446 §4.1.2), and the cipher suites it offers.
+/// A ClientHello message with the fields a real client varies ahead of its extensions: the
+/// middlebox-compatibility `legacy_session_id` Chrome sends 32 bytes of (RFC 8446 §4.1.2), and the
+/// cipher suites it offers.
 pub(crate) fn client_hello_with(session_id: usize, ciphers: &[u16], extensions: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&[0x03, 0x03]); // legacy_version
@@ -109,12 +109,11 @@ pub(crate) struct Shape {
     pub(crate) dcid: Vec<u8>,
     /// What keys the packet, if not `dcid`.
     ///
-    /// `None` is a client's first packet, keyed by its own Destination
-    /// Connection ID (RFC 9001 §5.2) — and still so after a Retry, since the
-    /// keys are recomputed from the connection ID the Retry supplied. `Some` is
-    /// the shape of every client Initial after the server has answered: the
-    /// Destination Connection ID is now the server's, while the keys stay
-    /// those of the first packet (RFC 9000 §7.2).
+    /// `None` is a client's first packet, keyed by its own Destination Connection ID (RFC 9001
+    /// §5.2) — and still so after a Retry, since the keys are recomputed from the connection ID the
+    /// Retry supplied. `Some` is the shape of every client Initial after the server has answered:
+    /// the Destination Connection ID is now the server's, while the keys stay those of the first
+    /// packet (RFC 9000 §7.2).
     pub(crate) keyed_by: Option<Vec<u8>>,
     /// The Source Connection ID, which may be empty.
     pub(crate) scid: Vec<u8>,
@@ -130,8 +129,8 @@ pub(crate) struct Shape {
     /// `number`: one a receiver can only reach by expanding `number` from the
     /// numbers of the packets before it.
     pub(crate) sealed_as: Option<u64>,
-    /// The two Reserved Bits of the first byte (`0x0c`), which a sender sets
-    /// to 0 (RFC 9000 §17.2) and header protection hides.
+    /// The two Reserved Bits of the first byte (`0x0c`), which a sender sets to 0 (RFC 9000 §17.2)
+    /// and header protection hides.
     pub(crate) reserved: u8,
 }
 
@@ -218,13 +217,11 @@ pub(crate) fn initial(
     shaped_initial(crypto, &shape, frames)
 }
 
-/// A 1200-byte version-1 Initial addressed to `dcid` whose payload was never
-/// sealed.
+/// A 1200-byte version-1 Initial addressed to `dcid` whose payload was never sealed.
 ///
-/// Every other builder here encrypts what it makes, so this is the one shape
-/// that reaches the gate without authenticating under any key. The layout is a
-/// long header with the Initial type, an empty Source Connection ID, an empty
-/// token, a two-byte Length field, and filler to 1200 bytes.
+/// Every other builder here encrypts what it makes, so this is the one shape that reaches the gate
+/// without authenticating under any key. The layout is a long header with the Initial type, an
+/// empty Source Connection ID, an empty token, a two-byte Length field, and filler to 1200 bytes.
 pub(crate) fn unsealed_initial(dcid: &[u8]) -> Vec<u8> {
     let mut datagram = vec![0xc0];
     datagram.extend_from_slice(&QUIC_V1.to_be_bytes());
@@ -244,12 +241,12 @@ pub(crate) fn unsealed_initial(dcid: &[u8]) -> Vec<u8> {
     datagram
 }
 
-/// The filter of the one log subscriber this binary installs. The first
-/// caller of [`SharedBuffer::shared`] sets it, so every caller passes this.
+/// The filter of the one log subscriber this binary installs. The first caller of
+/// [`SharedBuffer::shared`] sets it, so every caller passes this.
 pub(crate) const LOG_FILTER: &str = "volto::tls=debug,volto::gate=debug";
 
-/// The length of the ClientHello a Surge beta sent on 2026-11-13, once it
-/// offered an ML-KEM key share (D101 addendum of that day).
+/// The length of the ClientHello a Surge beta sent on 2026-11-13, once it offered an ML-KEM key
+/// share (D101 addendum of that day).
 pub(crate) const LARGE_HELLO: usize = 1468;
 
 /// The length of each Initial packet that client sent.
@@ -257,9 +254,8 @@ pub(crate) const LARGE_FLIGHT_PACKET: usize = 1350;
 
 /// Where the CRYPTO stream of a large first flight is cut.
 ///
-/// Modelled on that capture and not copied from it: small pieces across the
-/// start of the message, a few large ones, and small ones again near the end,
-/// about thirty in all.
+/// Modelled on that capture and not copied from it: small pieces across the start of the message, a
+/// few large ones, and small ones again near the end, about thirty in all.
 pub(crate) const LARGE_FLIGHT_CUTS: [usize; 31] = [
     16, 32, 48, 56, 60, 64, 65, 67, 71, 78, 81, 82, 83, 84, 85, 92, 236, 381, 671, 961, 1251, 1278,
     1306, 1333, 1361, 1388, 1395, 1402, 1416, 1430, 1444,
@@ -270,8 +266,8 @@ pub(crate) const SECOND_PACKET_FROM: usize = 961;
 
 /// A ClientHello naming `host`, `length` bytes long.
 ///
-/// The length is made up by a `key_share` extension (51) of filler behind the
-/// `server_name`, which is where the size of a real one comes from.
+/// The length is made up by a `key_share` extension (51) of filler behind the `server_name`, which
+/// is where the size of a real one comes from.
 pub(crate) fn hello_of_length(host: &str, length: usize) -> Vec<u8> {
     let with_share = |share: usize| {
         let mut extensions = sni_extension(host);
@@ -297,8 +293,8 @@ pub(crate) fn fragments<'a>(hello: &'a [u8], cuts: &[usize]) -> Vec<(usize, &'a 
         .collect()
 }
 
-/// CRYPTO frames for `pieces` in a fixed order that is not offset order, with
-/// a PING after every third and PADDING after every fifth.
+/// CRYPTO frames for `pieces` in a fixed order that is not offset order, with a PING after every
+/// third and PADDING after every fifth.
 pub(crate) fn shuffled_frames(pieces: &[(usize, &[u8])]) -> Vec<u8> {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|index| (index * 11 + 5) % pieces.len().max(1));
@@ -319,9 +315,9 @@ pub(crate) fn shuffled_frames(pieces: &[(usize, &[u8])]) -> Vec<u8> {
 
 /// The two Initial packets of a first flight too large for one, naming `host`.
 ///
-/// `held_back` is a range of stream offsets whose pieces travel in the second
-/// packet although they belong before [`SECOND_PACKET_FROM`]. An empty range
-/// leaves the first packet with one contiguous run from offset 0.
+/// `held_back` is a range of stream offsets whose pieces travel in the second packet although they
+/// belong before [`SECOND_PACKET_FROM`]. An empty range leaves the first packet with one contiguous
+/// run from offset 0.
 pub(crate) fn large_first_flight(
     crypto: &dyn quicapi::crypto::ServerConfig,
     host: &str,
@@ -347,15 +343,13 @@ pub(crate) fn large_first_flight(
 // (e) The hold, with an ECH key (D115, batch 2)
 // ---------------------------------------------------------------------------
 //
-// With an ECH key configured the gate holds the first packets of a new
-// handshake until its ClientHello is whole, then releases every one of them
-// to quinn or drops them all. The seam tests below drive `Screening`, which
-// runs the receive path's own classification and hold under a clock the test
-// moves; the on-wire tests send the same flights at a real server and assert
-// that a dropped one draws nothing at all. The ClientHellos are written by
-// rustls, an independent TLS implementation with client-side ECH, so what is
-// judged is a real ClientHello and not one this binary spelled to agree with
-// the parser.
+// With an ECH key configured the gate holds the first packets of a new handshake until its
+// ClientHello is whole, then releases every one of them to quinn or drops them all. The seam tests
+// below drive `Screening`, which runs the receive path's own classification and hold under a clock
+// the test moves; the on-wire tests send the same flights at a real server and assert that a
+// dropped one draws nothing at all. The ClientHellos are written by rustls, an independent TLS
+// implementation with client-side ECH, so what is judged is a real ClientHello and not one this
+// binary spelled to agree with the parser.
 
 /// The public name every test ECH key carries.
 pub(crate) const PUBLIC_NAME: &str = "public.example";
@@ -365,8 +359,8 @@ pub(crate) fn ech_key(config_id: u8) -> Arc<EchKey> {
     Arc::new(EchKey::generate(PUBLIC_NAME, config_id, 0).expect("generate an ECH key"))
 }
 
-/// X25519MLKEM768 first, as Surge orders its groups. An ECH ClientHello with
-/// this share does not fit one Initial packet.
+/// X25519MLKEM768 first, as Surge orders its groups. An ECH ClientHello with this share does not
+/// fit one Initial packet.
 pub(crate) fn surge_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![
         kx_group::X25519MLKEM768,
@@ -375,25 +369,22 @@ pub(crate) fn surge_groups() -> Vec<&'static dyn SupportedKxGroup> {
     ]
 }
 
-/// X25519 alone, for a ClientHello that fits one Initial packet. The server
-/// accepts no such client (D137), so this is for what the gate reads and not
-/// for a handshake.
+/// X25519 alone, for a ClientHello that fits one Initial packet. The server accepts no such client
+/// (D137), so this is for what the gate reads and not for a handshake.
 pub(crate) fn small_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![kx_group::X25519]
 }
 
-/// The client's QUIC transport parameters: `initial_source_connection_id`
-/// (RFC 9000 §18.2, id 0x0f) and nothing else. quinn checks it against the
-/// Source Connection ID of the Initial header, so with it the server goes on
-/// with the handshake and answers.
+/// The client's QUIC transport parameters: `initial_source_connection_id` (RFC 9000 §18.2, id 0x0f)
+/// and nothing else. quinn checks it against the Source Connection ID of the Initial header, so
+/// with it the server goes on with the handshake and answers.
 pub(crate) fn client_parameters(scid: &[u8]) -> Vec<u8> {
     let mut parameters = vec![0x0f, u8::try_from(scid.len()).expect("a short id")];
     parameters.extend_from_slice(scid);
     parameters
 }
 
-/// The first CRYPTO bytes a rustls QUIC client writes, which is its
-/// ClientHello, asking for `name`.
+/// The first CRYPTO bytes a rustls QUIC client writes, which is its ClientHello, asking for `name`.
 pub(crate) fn rustls_hello(
     offer: &Offer,
     groups: &[&'static dyn SupportedKxGroup],
@@ -417,9 +408,8 @@ pub(crate) fn rustls_hello(
     hello
 }
 
-/// The Initial packets of a first flight carrying `hello` as `pieces`
-/// consecutive runs, one run to a packet, packet numbers from 0, addressed to
-/// and keyed by `dcid`, carrying `token`.
+/// The Initial packets of a first flight carrying `hello` as `pieces` consecutive runs, one run to
+/// a packet, packet numbers from 0, addressed to and keyed by `dcid`, carrying `token`.
 pub(crate) fn hold_flight(
     crypto: &dyn quicapi::crypto::ServerConfig,
     dcid: &[u8],
@@ -449,16 +439,14 @@ pub(crate) fn from(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-// The other half of the comparison: every Initial packet the hold reads in a
-// held flight is one quinn-proto 0.11.19 reads into the same connection. Where
-// quinn would skip a packet the hold read, or close the connection over it,
-// the hold drops the flight. Otherwise the ClientHello the hold judged is not
-// the one libssl is handed: quinn's CRYPTO stream would have a gap where that
-// packet's bytes were, and the next packet to fill it would be one nobody
-// judged.
+// The other half of the comparison: every Initial packet the hold reads in a held flight is one
+// quinn-proto 0.11.19 reads into the same connection. Where quinn would skip a packet the hold
+// read, or close the connection over it, the hold drops the flight. Otherwise the ClientHello the
+// hold judged is not the one libssl is handed: quinn's CRYPTO stream would have a gap where that
+// packet's bytes were, and the next packet to fill it would be one nobody judged.
 
-/// A first flight's ClientHello in three pieces, one packet each, numbered 0,
-/// 1 and 2, before an [`Unlike`] changes one of them.
+/// A first flight's ClientHello in three pieces, one packet each, numbered 0, 1 and 2, before an
+/// [`Unlike`] changes one of them.
 pub(crate) fn three_shapes() -> [Shape; 3] {
     [0, 1, 2].map(|number| Shape {
         number,
@@ -466,8 +454,8 @@ pub(crate) fn three_shapes() -> [Shape; 3] {
     })
 }
 
-/// The ways the three pieces may be put into datagrams: each alone, the first
-/// two together, the last two together, and all three in one.
+/// The ways the three pieces may be put into datagrams: each alone, the first two together, the
+/// last two together, and all three in one.
 pub(crate) const LAYOUTS: [&[&[usize]]; 4] = [
     &[&[0], &[1], &[2]],
     &[&[0, 1], &[2]],
@@ -475,10 +463,9 @@ pub(crate) const LAYOUTS: [&[&[usize]]; 4] = [
     &[&[0, 1, 2]],
 ];
 
-/// The datagrams of a first flight carrying `hello` as three consecutive runs,
-/// one to a packet of `shapes`, grouped into datagrams as `layout` says. A
-/// datagram of one packet is padded to 1200 bytes, and a datagram of several
-/// is at least 1200 bytes in all.
+/// The datagrams of a first flight carrying `hello` as three consecutive runs, one to a packet of
+/// `shapes`, grouped into datagrams as `layout` says. A datagram of one packet is padded to 1200
+/// bytes, and a datagram of several is at least 1200 bytes in all.
 pub(crate) fn three_piece_flight(
     crypto: &dyn quicapi::crypto::ServerConfig,
     hello: &[u8],
@@ -507,8 +494,7 @@ pub(crate) fn three_piece_flight(
         .collect()
 }
 
-/// The ClientHello `hello` with its ECH payload's last byte changed, which is
-/// inside the AEAD tag.
+/// The ClientHello `hello` with its ECH payload's last byte changed, which is inside the AEAD tag.
 pub(crate) fn damaged_ech(hello: &[u8]) -> Vec<u8> {
     let mut hello = hello.to_vec();
     let body = volto::hello::client_hello_body(&hello).expect("a whole ClientHello");
@@ -517,13 +503,13 @@ pub(crate) fn damaged_ech(hello: &[u8]) -> Vec<u8> {
     hello
 }
 
-// On the wire: a real server with an ECH key, a raw UDP socket, and the whole
-// of `PATIENCE` to prove that a dropped flight draws nothing. Every silence is
-// paired with an answer from the same server to a flight it admits, which is
-// what says the flights are well formed enough to be answered at all.
+// On the wire: a real server with an ECH key, a raw UDP socket, and the whole of `PATIENCE` to
+// prove that a dropped flight draws nothing. Every silence is paired with an answer from the same
+// server to a flight it admits, which is what says the flights are well formed enough to be
+// answered at all.
 
-/// A server with an ECH key, `require_ech` and the name list `names`, and the
-/// directory holding its key file, which has to outlive it.
+/// A server with an ECH key, `require_ech` and the name list `names`, and the directory holding its
+/// key file, which has to outlive it.
 pub(crate) async fn ech_server(
     key: &EchKey,
     require_ech: bool,

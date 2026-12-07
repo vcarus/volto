@@ -1,6 +1,6 @@
-//! The QUIC socket over one Network.framework flow ([`NwSocket`]): its send
-//! queue and receive ring, and the flow's state as its callbacks report it.
-//! It reports to the supervisor in `nw.rs`, which decides what to do.
+//! The QUIC socket over one Network.framework flow ([`NwSocket`]): its send queue and receive ring,
+//! and the flow's state as its callbacks report it. It reports to the supervisor in `nw.rs`, which
+//! decides what to do.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -19,42 +19,39 @@ use crate::quic::Target;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
-/// Datagrams quinn has handed over that no drain has taken yet. A drain runs
-/// soon after the first is queued, and quinn sends at most 20 datagrams per
-/// connection in one pass, so a full queue means the flow's queue has fallen
-/// behind, or the flow is not ready yet; quinn then waits for room.
+/// Datagrams quinn has handed over that no drain has taken yet. A drain runs soon after the first
+/// is queued, and quinn sends at most 20 datagrams per connection in one pass, so a full queue
+/// means the flow's queue has fallen behind, or the flow is not ready yet; quinn then waits for
+/// room.
 const SEND_QUEUE: usize = 256;
 
-/// Datagrams handed to the framework whose completion has not come. The
-/// framework queues sends without a bound, so this bound holds its queue near
-/// what the plain socket's 2 MiB send buffer holds (1024 of 1400 bytes).
+/// Datagrams handed to the framework whose completion has not come. The framework queues sends
+/// without a bound, so this bound holds its queue near what the plain socket's 2 MiB send buffer
+/// holds (1024 of 1400 bytes).
 const IN_FLIGHT: usize = 1024;
 
-/// Received datagrams quinn has not read yet, near what the plain socket's
-/// 2 MiB receive buffer holds (1024 of 1400 bytes).
+/// Received datagrams quinn has not read yet, near what the plain socket's 2 MiB receive buffer
+/// holds (1024 of 1400 bytes).
 const RECV_RING: usize = 1024;
 
-/// Receives kept posted. On loopback 16 and 32 cost the same CPU per datagram
-/// and 64 cost 4 % more.
+/// Receives kept posted. On loopback 16 and 32 cost the same CPU per datagram and 64 cost 4 % more.
 const RECEIVES: u32 = 32;
 
-// The two numbers below were chosen from what the first trials saw of the
-// framework. They are not measured optima.
+// The two numbers below were chosen from what the first trials saw of the framework. They are not
+// measured optima.
 
-/// Failed receives in a row, with no datagram between, that count as the flow
-/// failing: one or a few are a passing fault, and 32 say the flow no longer
-/// receives. The shim posts a failed receive again only after a datagram
-/// arrives, so at most [`RECEIVES`] fail in a row, and this must not be more.
+/// Failed receives in a row, with no datagram between, that count as the flow failing: one or a few
+/// are a passing fault, and 32 say the flow no longer receives. The shim posts a failed receive
+/// again only after a datagram arrives, so at most [`RECEIVES`] fail in a row, and this must not be
+/// more.
 const FAILED_RECEIVES: u32 = 32;
 const _: () = assert!(FAILED_RECEIVES <= RECEIVES);
 
-/// Drains in a row whose completion reports an error that count as the flow
-/// failing: one error is a lost datagram, and eight with no success between
-/// them are a path that no longer sends.
+/// Drains in a row whose completion reports an error that count as the flow failing: one error is a
+/// lost datagram, and eight with no success between them are a path that no longer sends.
 const FAILED_DRAINS: u32 = 8;
 
-/// A QUIC socket over one Network.framework flow to a target. Dropping it
-/// closes the flow.
+/// A QUIC socket over one Network.framework flow to a target. Dropping it closes the flow.
 pub(crate) struct NwSocket {
     pub(super) shared: Arc<Shared>,
     flow: Flow<Shared>,
@@ -206,8 +203,8 @@ pub(super) struct Shared {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        // A panic in a callback aborts the process, so a poisoned lock is taken
-        // as it is: every update behind it leaves the state consistent.
+        // A panic in a callback aborts the process, so a poisoned lock is taken as it is: every
+        // update behind it leaves the state consistent.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -217,8 +214,8 @@ impl Shared {
         }
     }
 
-    /// Settles the state after a callback changed it: reports, wakes the
-    /// writers, and returns whether to drain.
+    /// Settles the state after a callback changed it: reports, wakes the writers, and returns
+    /// whether to drain.
     fn settle(&self, change: impl FnOnce(&mut State) -> Option<Report>) -> bool {
         let (report, drain, writers) = {
             let mut state = self.lock();
@@ -288,8 +285,7 @@ impl Handler for Shared {
 enum Mode {
     /// The flow is ready: queue it and drain.
     Send,
-    /// The flow has not been ready yet, and is not waiting or failed: queue it
-    /// until it is.
+    /// The flow has not been ready yet, and is not waiting or failed: queue it until it is.
     Hold,
     /// The flow cannot carry it: drop it and count it.
     Drop,
@@ -360,9 +356,9 @@ impl State {
         }
     }
 
-    /// Takes one transmit for `remote` and returns whether to drain. A
-    /// transmit for another address, or one the flow cannot carry, is dropped
-    /// and counted. `WouldBlock` when the queue is full.
+    /// Takes one transmit for `remote` and returns whether to drain. A transmit for another
+    /// address, or one the flow cannot carry, is dropped and counted. `WouldBlock` when the queue
+    /// is full.
     fn queue(&mut self, remote: SocketAddr, transmit: &Transmit) -> io::Result<bool> {
         if transmit.destination != remote {
             self.counts.other_address += 1;
@@ -390,8 +386,8 @@ impl State {
         false
     }
 
-    /// One drain: the queued datagrams [`IN_FLIGHT`] leaves room for, and the
-    /// writers to wake if the queue now has room.
+    /// One drain: the queued datagrams [`IN_FLIGHT`] leaves room for, and the writers to wake if
+    /// the queue now has room.
     fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Waker>) {
         self.drain_scheduled = false;
         if self.mode() != Mode::Send {
@@ -411,9 +407,9 @@ impl State {
         (batch, writers)
     }
 
-    /// `count` datagrams of one drain completed. An error is counted, and is
-    /// never taken as the path working. A datagram too big for the path fails
-    /// alone, so it does not count towards [`FAILED_DRAINS`].
+    /// `count` datagrams of one drain completed. An error is counted, and is never taken as the
+    /// path working. A datagram too big for the path fails alone, so it does not count towards
+    /// [`FAILED_DRAINS`].
     fn sent(&mut self, count: usize, error: Option<Error>) -> Option<Report> {
         self.in_flight = self.in_flight.saturating_sub(count);
         match error {
@@ -442,8 +438,8 @@ impl State {
         (!self.failed && !mem::replace(&mut self.carried, true)).then_some(Report::Carried)
     }
 
-    /// Moves received datagrams into `bufs`, one each, and returns how many.
-    /// A datagram longer than its buffer is cut, and quinn drops it.
+    /// Moves received datagrams into `bufs`, one each, and returns how many. A datagram longer than
+    /// its buffer is cut, and quinn drops it.
     fn read(
         &mut self,
         from: SocketAddr,
@@ -469,9 +465,8 @@ impl State {
         count
     }
 
-    /// What the flow reported, and what the supervisor is to hear of it.
-    /// Takes one event of the flow, and returns what to report. A failed flow
-    /// reports nothing more.
+    /// What the flow reported, and what the supervisor is to hear of it. Takes one event of the
+    /// flow, and returns what to report. A failed flow reports nothing more.
     fn event(&mut self, event: Event) -> Option<Report> {
         if let Event::ReceiveError(_) = event {
             self.counts.receive_errors += 1;
@@ -514,8 +509,8 @@ impl State {
         (!mem::replace(&mut self.failed, true)).then_some(Report::Broken(why))
     }
 
-    /// Brings the queue in line with the mode: whether to drain, and the
-    /// writers to wake because the queue was dropped.
+    /// Brings the queue in line with the mode: whether to drain, and the writers to wake because
+    /// the queue was dropped.
     fn settle(&mut self) -> (bool, Vec<Waker>) {
         match self.mode() {
             Mode::Drop if !self.outbound.is_empty() => {
@@ -528,8 +523,7 @@ impl State {
         }
     }
 
-    /// Asks for a drain if none is pending, the flow can take more, and
-    /// something is queued.
+    /// Asks for a drain if none is pending, the flow can take more, and something is queued.
     fn ask_drain(&mut self) -> bool {
         let ask = self.mode() == Mode::Send
             && !self.drain_scheduled

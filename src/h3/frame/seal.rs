@@ -1,28 +1,26 @@
-//! Frames sealed in place: the room a caller leaves in front of a payload,
-//! and the header written into it.
+//! Frames sealed in place: the room a caller leaves in front of a payload, and the header written
+//! into it.
 
 use bytes::{Buf, Bytes, BytesMut};
 
 use super::{DATA, put_header};
 use crate::varint::{len_u64, varint_len};
 
-/// Bytes a caller leaves at the front of a buffer for `seal_data` to write a
-/// DATA frame header into.
+/// Bytes a caller leaves at the front of a buffer for `seal_data` to write a DATA frame header
+/// into.
 ///
-/// The type byte of DATA plus a 4-byte length varint, the longest one a
-/// payload below 2^30 bytes needs. Every buffer this server reads a tunnel's
-/// bytes into is far below that. `seal` uses the same room for HEADERS,
-/// whose type is one byte too.
+/// The type byte of DATA plus a 4-byte length varint, the longest one a payload below 2^30 bytes
+/// needs. Every buffer this server reads a tunnel's bytes into is far below that. `seal` uses the
+/// same room for HEADERS, whose type is one byte too.
 pub const DATA_HEADER_ROOM: usize = 5;
 
-/// Turns `block` into one DATA frame without moving its payload: `seal` for
-/// DATA.
+/// Turns `block` into one DATA frame without moving its payload: `seal` for DATA.
 ///
 /// # Panics
 ///
-/// If `block` holds no payload behind its room. A read of zero bytes is EOF,
-/// and this server never sends an empty DATA frame. Also if the payload is
-/// 2^30 bytes or more, which the room cannot describe.
+/// If `block` holds no payload behind its room. A read of zero bytes is EOF, and this server never
+/// sends an empty DATA frame. Also if the payload is 2^30 bytes or more, which the room cannot
+/// describe.
 pub(crate) fn seal_data(block: BytesMut) -> Bytes {
     assert!(
         block.len() > DATA_HEADER_ROOM,
@@ -33,18 +31,16 @@ pub(crate) fn seal_data(block: BytesMut) -> Bytes {
 
 /// Turns `block` into one frame of type `kind` without moving its payload.
 ///
-/// `block` is [`DATA_HEADER_ROOM`] bytes of room followed by the payload. The
-/// header is written right-aligned in the room, in the minimal encoding
-/// [`put_header`] uses, and the unused bytes in front of it (0 to 3 of them)
-/// are dropped from the returned piece. So the frame is one contiguous `Bytes`
-/// that still shares the block it was read into, and its bytes are exactly
-/// those of a header written separately and sent before the payload.
+/// `block` is [`DATA_HEADER_ROOM`] bytes of room followed by the payload. The header is written
+/// right-aligned in the room, in the minimal encoding [`put_header`] uses, and the unused bytes in
+/// front of it (0 to 3 of them) are dropped from the returned piece. So the frame is one contiguous
+/// `Bytes` that still shares the block it was read into, and its bytes are exactly those of a
+/// header written separately and sent before the payload.
 ///
 /// # Panics
 ///
-/// If `block` is shorter than its room, if `kind` does not fit one byte as a
-/// varint (DATA and HEADERS do), or if the payload is 2^30 bytes or more,
-/// which the room cannot describe.
+/// If `block` is shorter than its room, if `kind` does not fit one byte as a varint (DATA and
+/// HEADERS do), or if the payload is 2^30 bytes or more, which the room cannot describe.
 pub(in crate::h3) fn seal(kind: u64, mut block: BytesMut) -> Bytes {
     assert_eq!(varint_len(kind), 1, "frame type {kind:#x} is not one byte");
     let payload = block
@@ -71,20 +67,18 @@ pub(in crate::h3) fn seal(kind: u64, mut block: BytesMut) -> Bytes {
 
 #[cfg(test)]
 mod tests {
-    // Each conversion below is of a literal length or of a value below 251,
-    // so each is in range.
+    // Each conversion below is of a literal length or of a value below 251, so each is in range.
     #![allow(clippy::as_conversions)]
 
     use super::super::HEADERS;
     use super::*;
 
-    /// A sealed block is one piece of the buffer it was read into, and its
-    /// bytes are the frame `put_header` and the payload make together.
+    /// A sealed block is one piece of the buffer it was read into, and its bytes are the frame
+    /// `put_header` and the payload make together.
     ///
-    /// The lengths sit on each side of the varint boundaries (63 and 64,
-    /// 16383 and 16384), plus the largest payload a 64 KiB relay block holds
-    /// behind its room and one far past it. The pointer checks are what show
-    /// the payload was not copied: the frame starts inside the room, and its
+    /// The lengths sit on each side of the varint boundaries (63 and 64, 16383 and 16384), plus the
+    /// largest payload a 64 KiB relay block holds behind its room and one far past it. The pointer
+    /// checks are what show the payload was not copied: the frame starts inside the room, and its
     /// payload is still where the read put it.
     #[test]
     fn a_sealed_block_is_one_piece_with_the_minimal_header() {
@@ -122,8 +116,8 @@ mod tests {
         }
     }
 
-    /// A HEADERS block seals to the bytes `put_header` and the block make
-    /// together, as a DATA block does.
+    /// A HEADERS block seals to the bytes `put_header` and the block make together, as a DATA block
+    /// does.
     #[test]
     fn a_sealed_headers_block_has_the_minimal_header() {
         for length in [2usize, 63, 64, 16384] {
@@ -141,8 +135,8 @@ mod tests {
         }
     }
 
-    /// The room fits the header of any payload a 4-byte varint can describe,
-    /// which is every buffer this server reads into.
+    /// The room fits the header of any payload a 4-byte varint can describe, which is every buffer
+    /// this server reads into.
     #[test]
     fn the_room_fits_the_longest_header_a_block_needs() {
         assert_eq!(
@@ -151,8 +145,8 @@ mod tests {
         );
     }
 
-    /// A block with nothing behind its room is a read of zero bytes, which is
-    /// EOF and never a frame.
+    /// A block with nothing behind its room is a read of zero bytes, which is EOF and never a
+    /// frame.
     #[test]
     #[should_panic(expected = "empty DATA frame")]
     fn an_empty_block_is_never_sealed() {

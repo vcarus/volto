@@ -1,14 +1,13 @@
-//! Rules on the source: no citation of quinn-proto by line number, only the facade
-//! names quinn, and `unsafe` only in the libssl binding.
+//! Rules on the source: no citation of quinn-proto by line number, only the facade names quinn, and
+//! `unsafe` only in the libssl binding.
 
 use super::*;
 
 /// The quinn-proto source paths this crate's comments cite.
 ///
-/// A path alone marks a line as a citation, because a citation often names the
-/// crate on the line before. A path can also carry its line number after a
-/// colon, as in `src/connection/mod.rs:42`, so the colon form is checked
-/// against these paths rather than against the crate name.
+/// A path alone marks a line as a citation, because a citation often names the crate on the line
+/// before. A path can also carry its line number after a colon, as in `src/connection/mod.rs:42`,
+/// so the colon form is checked against these paths rather than against the crate name.
 const QUINN_PROTO_SOURCE_PATHS: [&str; 4] = [
     "src/congestion/",
     "src/connection/",
@@ -18,11 +17,10 @@ const QUINN_PROTO_SOURCE_PATHS: [&str; 4] = [
 
 /// Paths and names that mark a line of `src/` as a citation of quinn-proto.
 ///
-/// The crate name, then every source path above. A marker is matched against
-/// the text of a line, not against the path of the file being scanned, so
-/// `src/config/mod.rs` above is quinn-proto's file. This crate's own
-/// `src/config/` files are not marked by their path, and their comments speak of
-/// "line 7" in a TOML document.
+/// The crate name, then every source path above. A marker is matched against the text of a line,
+/// not against the path of the file being scanned, so `src/config/mod.rs` above is quinn-proto's
+/// file. This crate's own `src/config/` files are not marked by their path, and their comments
+/// speak of "line 7" in a TOML document.
 const QUINN_PROTO_MARKERS: [&str; 5] = [
     "quinn-proto",
     QUINN_PROTO_SOURCE_PATHS[0],
@@ -33,12 +31,11 @@ const QUINN_PROTO_MARKERS: [&str; 5] = [
 
 /// Whether `line` carries a line number.
 ///
-/// Three spellings: `line N` or `lines N to M`, where the word starts at a word
-/// boundary and is followed by a digit; a source path followed by a colon and
-/// digits, as in `src/connection/mod.rs:42`, where for a directory prefix the
-/// text before the colon is the file name and must contain no whitespace and a
-/// full file path may be followed by the colon directly; and a permalink's
-/// `#L` anchor followed by a digit.
+/// Three spellings: `line N` or `lines N to M`, where the word starts at a word boundary and is
+/// followed by a digit; a source path followed by a colon and digits, as in
+/// `src/connection/mod.rs:42`, where for a directory prefix the text before the colon is the file
+/// name and must contain no whitespace and a full file path may be followed by the colon directly;
+/// and a permalink's `#L` anchor followed by a digit.
 fn carries_a_line_number(line: &str) -> bool {
     let bytes = line.as_bytes();
     let word_form = line.match_indices("line").any(|(at, _)| {
@@ -77,8 +74,7 @@ fn carries_a_line_number_recognizes_each_spelling() {
     assert!(carries_a_line_number("see line 42"));
     assert!(carries_a_line_number("see lines 42 to 44"));
 
-    // The colon form, with a file name after a directory prefix and with a
-    // full file path.
+    // The colon form, with a file name after a directory prefix and with a full file path.
     assert!(carries_a_line_number(
         "quinn-proto src/connection/mod.rs:42"
     ));
@@ -111,18 +107,16 @@ fn carries_a_line_number_recognizes_each_spelling() {
 
 /// No comment in `src/` cites quinn-proto by line number.
 ///
-/// Asserted: no line of any `.rs` file under `src/` both names quinn-proto or
-/// one of the source paths in [`QUINN_PROTO_MARKERS`] and carries a line number,
-/// in any of the spellings [`carries_a_line_number`] recognizes. A citation
-/// names the file and the symbol instead: the function, method, constant or
-/// field.
+/// Asserted: no line of any `.rs` file under `src/` both names quinn-proto or one of the source
+/// paths in [`QUINN_PROTO_MARKERS`] and carries a line number, in any of the spellings
+/// [`carries_a_line_number`] recognizes. A citation names the file and the symbol instead: the
+/// function, method, constant or field.
 ///
-/// The check scans a three-line window, because a citation may be split over
-/// two comment lines: for every line that carries a marker it looks ahead for a
-/// line number, and for every line that carries a line number it looks back for
-/// a marker. The window is deliberately small so an unrelated comment within a
-/// few lines does not trip it; if a real source file has such an adjacent pair,
-/// name the symbol instead and do not weaken the lint.
+/// The check scans a three-line window, because a citation may be split over two comment lines: for
+/// every line that carries a marker it looks ahead for a line number, and for every line that
+/// carries a line number it looks back for a marker. The window is deliberately small so an
+/// unrelated comment within a few lines does not trip it; if a real source file has such an
+/// adjacent pair, name the symbol instead and do not weaken the lint.
 ///
 /// A line number goes stale on every quinn-proto bump and a symbol does not.
 #[test]
@@ -146,8 +140,8 @@ fn no_source_comment_cites_quinn_proto_by_line_number() {
                 .any(|marker| line.contains(marker));
             let carries_number = carries_a_line_number(line);
 
-            // The fast path: both on the same line. The insert guards against a
-            // pair already reported as a split from an earlier marker line.
+            // The fast path: both on the same line. The insert guards against a pair already
+            // reported as a split from an earlier marker line.
             if cites_quinn_proto && carries_number {
                 if reported.insert(index) {
                     offenders.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
@@ -173,8 +167,8 @@ fn no_source_comment_cites_quinn_proto_by_line_number() {
                 }
             }
 
-            // The same split seen from the other end: the number here, the
-            // marker within the previous three lines.
+            // The same split seen from the other end: the number here, the marker within the
+            // previous three lines.
             if carries_number {
                 let start = index.saturating_sub(3);
                 if let Some(marker) = (start..index)
@@ -205,15 +199,13 @@ fn no_source_comment_cites_quinn_proto_by_line_number() {
 /// The crates whose paths only the quinn facade writes.
 const QUINN_CRATES: [&str; 3] = ["quinn", "quinn_proto", "quinn_udp"];
 
-/// Whether a line of code names one of [`QUINN_CRATES`]: as the first segment
-/// of a path (`quinn::X`, `::quinn::X`), after `use` (`use quinn;`,
-/// `use ::quinn as q;`), after `extern crate`, or inside a `use` group
-/// (`use ::{quinn, ...}`).
+/// Whether a line of code names one of [`QUINN_CRATES`]: as the first segment of a path
+/// (`quinn::X`, `::quinn::X`), after `use` (`use quinn;`, `use ::quinn as q;`), after
+/// `extern crate`, or inside a `use` group (`use ::{quinn, ...}`).
 ///
-/// A name counts only as a whole identifier, so `myquinn::X` and
-/// `"volto=debug,quinn=info"` do not. The needles are built from the bare
-/// crate names when the function runs. This file is in the scan too, and so
-/// it holds none of them as a literal.
+/// A name counts only as a whole identifier, so `myquinn::X` and `"volto=debug,quinn=info"` do not.
+/// The needles are built from the bare crate names when the function runs. This file is in the scan
+/// too, and so it holds none of them as a literal.
 fn names_quinn(code: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     // Whether `text` ends with the word `word`.
@@ -254,9 +246,9 @@ fn is_use(code: &str) -> bool {
 /// The manifests whose dependencies the code of this checkout can name.
 const MANIFESTS: [&str; 3] = ["Cargo.toml", "fuzz/Cargo.toml", "nwflow/Cargo.toml"];
 
-/// The dependency lines of `manifest` (the TOML text) that take one of
-/// [`QUINN_CRATES`] under another name, with `package = "..."`. Code then
-/// names the crate by that other name, which [`names_quinn`] cannot see.
+/// The dependency lines of `manifest` (the TOML text) that take one of [`QUINN_CRATES`] under
+/// another name, with `package = "..."`. Code then names the crate by that other name, which
+/// [`names_quinn`] cannot see.
 fn renamed_quinn(manifest: &str) -> Vec<String> {
     manifest
         .lines()
@@ -362,25 +354,21 @@ fn renamed_quinn_reads_each_spelling() {
     }
 }
 
-/// Only `src/quicapi.rs` names quinn in code, and in the tests only
-/// `tests/common/` does (D129).
+/// Only `src/quicapi.rs` names quinn in code, and in the tests only `tests/common/` does (D129).
 ///
-/// The facade is the inventory of what the crate takes from quinn. It is only
-/// that if nothing else names quinn, so every `.rs` file under `src/`,
-/// `tests/`, `fuzz/fuzz_targets/` and `nwflow/`, and every `build.rs` in the
-/// checkout, is read here, its comments removed, and any remaining name of
-/// `quinn`, `quinn_proto` or `quinn_udp` in the forms [`names_quinn`] reads
-/// fails the test with its file and line. A `use` whose path starts on the
-/// next line is read as one line with it. No manifest takes one of the crates
-/// under another name, which code would then name unseen. Not held: a path a
-/// macro builds from pieces, such as `concat_idents!` or a `macro_rules!` that
+/// The facade is the inventory of what the crate takes from quinn. It is only that if nothing else
+/// names quinn, so every `.rs` file under `src/`, `tests/`, `fuzz/fuzz_targets/` and `nwflow/`, and
+/// every `build.rs` in the checkout, is read here, its comments removed, and any remaining name of
+/// `quinn`, `quinn_proto` or `quinn_udp` in the forms [`names_quinn`] reads fails the test with its
+/// file and line. A `use` whose path starts on the next line is read as one line with it. No
+/// manifest takes one of the crates under another name, which code would then name unseen. Not
+/// held: a path a macro builds from pieces, such as `concat_idents!` or a `macro_rules!` that
 /// pastes `$krate::`; no reader of text can see that name.
 ///
-/// `tests/common/` is exempt because quinn's rustls provider, which the test
-/// clients and the raw test servers run on, is a dev-dependency feature that
-/// the facade cannot re-export outside `cfg(test)`. The other test files take
-/// quinn's types from `volto::quicapi` and the rustls side from helpers in
-/// `tests/common/`.
+/// `tests/common/` is exempt because quinn's rustls provider, which the test clients and the raw
+/// test servers run on, is a dev-dependency feature that the facade cannot re-export outside
+/// `cfg(test)`. The other test files take quinn's types from `volto::quicapi` and the rustls side
+/// from helpers in `tests/common/`.
 #[test]
 fn only_the_facade_names_quinn() {
     const FACADE: &str = "src/quicapi.rs";
@@ -414,8 +402,7 @@ fn only_the_facade_names_quinn() {
             let Some(line) = line.as_deref().filter(|line| !line.trim().is_empty()) else {
                 continue;
             };
-            // A `use` spread over lines: the line that completes the name is
-            // the one reported.
+            // A `use` spread over lines: the line that completes the name is the one reported.
             let named = names_quinn(line)
                 || (!names_quinn(&previous) && names_quinn(&format!("{previous} {line}")));
             previous = line.trim().to_owned();
@@ -453,18 +440,16 @@ fn has_unsafe_keyword(code: &str) -> bool {
     })
 }
 
-/// `unsafe` in `src/` is confined to the libssl binding, and each use of it
-/// says why it is sound.
+/// `unsafe` in `src/` is confined to the libssl binding, and each use of it says why it is sound.
 ///
-/// `src/lib.rs` carries `#![deny(unsafe_code)]` rather than `forbid`, because
-/// the server's TLS (D115) is a binding to AWS-LC's libssl that needs `unsafe`,
-/// and `forbid` cannot be lifted for one module. What `forbid` gave by itself is
-/// asserted here instead: `bin/volto/main.rs`, the binary's root, still forbids
-/// it, `lib.rs` denies it, the one `allow(unsafe_code)` in `src/` is the one on
-/// `mod awslc` in `src/tls.rs`, and no file outside `src/tls/awslc/` writes the
-/// keyword. Inside that directory every `unsafe` block and `unsafe impl` has a
-/// `SAFETY:` comment above it, among the lines of the same statement, and every
-/// `unsafe fn` a `# Safety` section in its doc comment.
+/// `src/lib.rs` carries `#![deny(unsafe_code)]` rather than `forbid`, because the server's TLS
+/// (D115) is a binding to AWS-LC's libssl that needs `unsafe`, and `forbid` cannot be lifted for
+/// one module. What `forbid` gave by itself is asserted here instead: `bin/volto/main.rs`, the
+/// binary's root, still forbids it, `lib.rs` denies it, the one `allow(unsafe_code)` in `src/` is
+/// the one on `mod awslc` in `src/tls.rs`, and no file outside `src/tls/awslc/` writes the keyword.
+/// Inside that directory every `unsafe` block and `unsafe impl` has a `SAFETY:` comment above it,
+/// among the lines of the same statement, and every `unsafe fn` a `# Safety` section in its doc
+/// comment.
 #[test]
 fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
     let root = source_root();
@@ -502,8 +487,8 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
                     })
                     .any(|l| l.contains("# Safety"))
             } else {
-                // Up through the lines of the same statement to the comment
-                // above it: stop at a line whose code ends one.
+                // Up through the lines of the same statement to the comment above it: stop at a
+                // line whose code ends one.
                 let mut found = false;
                 for back in (0..index).rev().take(20) {
                     if raw[back].trim_start().starts_with("//") {

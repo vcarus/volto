@@ -1,35 +1,32 @@
 //! Huffman *encoding* for the test client (RFC 7541 Appendix B).
 //!
-//! The server only ever decodes: `src/h3/qpack.rs` writes every string literal
-//! with `H = 0`, so without this encoder nothing in `cargo test` reaches
-//! `src/h3/huffman.rs` from the wire, while Surge Huffman-codes every request.
-//! This module is the missing half, and it lives here rather than in the
-//! server because the server has no use for it.
+//! The server only ever decodes: `src/h3/qpack.rs` writes every string literal with `H = 0`, so
+//! without this encoder nothing in `cargo test` reaches `src/h3/huffman.rs` from the wire, while
+//! Surge Huffman-codes every request. This module is the missing half, and it lives here rather
+//! than in the server because the server has no use for it.
 //!
 //! # Why the table is copied rather than imported
 //!
-//! [`CODES`] is a second transcription of RFC 7541 Appendix B, independent of
-//! the one in `src/h3/huffman.rs`. That is the point: `it_huffman` round-trips
-//! every symbol of this table through the server's decoder, so the two
-//! transcriptions have to agree with each other *and* with the RFC. Deriving
-//! this table from the server's would make that check vacuous -- a mistyped
-//! entry would encode and decode to itself and nothing would notice.
+//! [`CODES`] is a second transcription of RFC 7541 Appendix B, independent of the one in
+//! `src/h3/huffman.rs`. That is the point: `it_huffman` round-trips every symbol of this table
+//! through the server's decoder, so the two transcriptions have to agree with each other *and* with
+//! the RFC. Deriving this table from the server's would make that check vacuous -- a mistyped entry
+//! would encode and decode to itself and nothing would notice.
 //!
-//! QPACK borrows the code unchanged: RFC 9204 §4.1.2 says "the Huffman table
-//! from Appendix B of \[RFC7541\] is used without modification".
+//! QPACK borrows the code unchanged: RFC 9204 §4.1.2 says "the Huffman table from Appendix B of
+//! \[RFC7541\] is used without modification".
 
 #![allow(dead_code)]
 // Each integration test binary uses a subset of this.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: an encoder mirroring the decoder under test, bit for bit.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: an encoder
+// mirroring the decoder under test, bit for bit.
 #![allow(clippy::as_conversions)]
 
-/// RFC 7541 Appendix B: `(code, code length in bits)` for symbols 0..=255,
-/// then EOS at index 256.
+/// RFC 7541 Appendix B: `(code, code length in bits)` for symbols 0..=255, then EOS at index 256.
 ///
-/// The codes are aligned to the least significant bit, as the appendix's "code
-/// as hex" column gives them.
+/// The codes are aligned to the least significant bit, as the appendix's "code as hex" column gives
+/// them.
 #[rustfmt::skip]
 pub const CODES: [(u32, u8); 257] = [
     (0x1ff8, 13),     (0x7fffd8, 23),   (0xfffffe2, 28),  (0xfffffe3, 28),
@@ -101,26 +98,25 @@ pub const CODES: [(u32, u8); 257] = [
 
 /// The EOS symbol's index in [`CODES`].
 ///
-/// Never emitted by [`encode`]: RFC 7541 §5.2 says "A Huffman-encoded string
-/// literal containing the EOS symbol MUST be treated as a decoding error", so a
-/// literal that carries it is a bug in the encoder, not a test case. The entry
-/// is kept because the padding rule below is defined in terms of its code.
+/// Never emitted by [`encode`]: RFC 7541 §5.2 says "A Huffman-encoded string literal containing the
+/// EOS symbol MUST be treated as a decoding error", so a literal that carries it is a bug in the
+/// encoder, not a test case. The entry is kept because the padding rule below is defined in terms
+/// of its code.
 pub const EOS: usize = 256;
 
 /// Huffman-encodes a string literal.
 ///
-/// The final byte is padded as RFC 7541 §5.2 requires: "As the Huffman-encoded
-/// data doesn't always end at an octet boundary, some padding is inserted after
-/// it, up to the next octet boundary. To prevent this padding from being
-/// misinterpreted as part of the string literal, the most significant bits of
-/// the code corresponding to the EOS (end-of-string) symbol are used." Those
+/// The final byte is padded as RFC 7541 §5.2 requires: "As the Huffman-encoded data doesn't always
+/// end at an octet boundary, some padding is inserted after it, up to the next octet boundary. To
+/// prevent this padding from being misinterpreted as part of the string literal, the most
+/// significant bits of the code corresponding to the EOS (end-of-string) symbol are used." Those
 /// bits are all ones, which is why the padding below is simply that.
 pub fn encode(input: &[u8]) -> Vec<u8> {
     // A capacity hint: most field-line symbols code in eight bits or fewer.
     let mut out = Vec::with_capacity(input.len() + 1);
 
-    // The bits written so far that do not yet fill a byte. Thirty bits of code
-    // on top of at most seven left over needs 37, so `u64` is the natural size.
+    // The bits written so far that do not yet fill a byte. Thirty bits of code on top of at most
+    // seven left over needs 37, so `u64` is the natural size.
     let mut acc = 0u64;
     let mut bits = 0u32;
 

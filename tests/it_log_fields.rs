@@ -1,18 +1,17 @@
 //! Operator-facing log fields print values, not Rust's `Option` spelling.
 //!
-//! The fields asserted here are `alpn`, `server_name`, `target` on both tunnel
-//! lines, and `username` (D51: the last hop to the output is what this binary
-//! tests).
+//! The fields asserted here are `alpn`, `server_name`, `target` on both tunnel lines, and
+//! `username` (D51: the last hop to the output is what this binary tests).
 //!
-//! `username` is the exception that proves the rule: its bytes are the peer's, so
-//! "the value" is the quoted, Debug-escaped spelling tracing gives every `str`
-//! field — `username="user1"` — and the test below also pins that a newline or
-//! an escape sequence smuggled into a user-id cannot forge a log line, and that
-//! a user-id the size of a field section cannot buy a log line of its own size.
+//! `username` is the exception that proves the rule: its bytes are the peer's, so "the value" is
+//! the quoted, Debug-escaped spelling tracing gives every `str` field — `username="user1"` — and
+//! the test below also pins that a newline or an escape sequence smuggled into a user-id cannot
+//! forge a log line, and that a user-id the size of a field section cannot buy a log line of its
+//! own size.
 //!
-//! The absent half of each field is unit-tested in `volto::logfmt` instead: a
-//! handshake without ALPN cannot complete against this server, and a socket whose
-//! `peer_addr()` fails is not something a test can arrange.
+//! The absent half of each field is unit-tested in `volto::logfmt` instead: a handshake without
+//! ALPN cannot complete against this server, and a socket whose `peer_addr()` fails is not
+//! something a test can arrange.
 
 mod common;
 
@@ -26,8 +25,8 @@ use volto::quicapi;
 
 #[tokio::test]
 async fn operator_facing_fields_print_values_not_options() {
-    // The record line is turned on so that its absence under `cubic` below is
-    // the controller's doing and not the filter's.
+    // The record line is turned on so that its absence under `cubic` below is the controller's
+    // doing and not the filter's.
     let buffer = SharedBuffer::shared("volto=info,volto::congestion::record=debug");
 
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -37,15 +36,15 @@ async fn operator_facing_fields_print_values_not_options() {
     let _stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
     let (_qsid, _session) = open_udp_session(&mut client, &server, udp_target).await;
 
-    // The tunnel's line is written once its target has answered, which is
-    // after the 200 the client has already read (D135), so wait for it.
+    // The tunnel's line is written once its target has answered, which is after the 200 the client
+    // has already read (D135), so wait for it.
     buffer
         .wait_for_line(0, &["tcp tunnel established", &format!("target={target}")])
         .await;
     let logged = buffer.contents();
 
-    // The handshake line. The test client negotiates ALPN `h3` and sends
-    // `localhost` as its SNI, so both fields have a value to print.
+    // The handshake line. The test client negotiates ALPN `h3` and sends `localhost` as its SNI, so
+    // both fields have a value to print.
     let established = logged
         .lines()
         .find(|line| line.contains("connection established"))
@@ -79,10 +78,10 @@ async fn operator_facing_fields_print_values_not_options() {
         "the connected address must print as its value; line was:\n{session}"
     );
 
-    // How long each tunnel took to set up, in whole milliseconds, on the line
-    // that says it is established. The parts are measured inside the whole, so
-    // they cannot add up to more than it. Both targets are on loopback, so the
-    // values are near zero and only their presence and that order are judged.
+    // How long each tunnel took to set up, in whole milliseconds, on the line that says it is
+    // established. The parts are measured inside the whole, so they cannot add up to more than it.
+    // Both targets are on loopback, so the values are near zero and only their presence and that
+    // order are judged.
     let (resolve, connect, setup) = (
         numeric_field(tunnel, "resolve_ms"),
         numeric_field(tunnel, "connect_ms"),
@@ -92,8 +91,8 @@ async fn operator_facing_fields_print_values_not_options() {
         resolve + connect <= setup && setup < 10_000,
         "resolving and connecting are parts of the setup; line was:\n{tunnel}"
     );
-    // How many of the target's addresses the connect started, directly after
-    // `connect_ms`. The target is one loopback address that accepts at once.
+    // How many of the target's addresses the connect started, directly after `connect_ms`. The
+    // target is one loopback address that accepts at once.
     assert_eq!(
         numeric_field(tunnel, "attempts"),
         1,
@@ -116,8 +115,8 @@ async fn operator_facing_fields_print_values_not_options() {
         "a UDP session connects to nothing, so it has no connect time; line was:\n{session}"
     );
 
-    // The `username` of a rejected attempt, on the WARN line a fail2ban rule
-    // reads. A second server because the first one has no users configured.
+    // The `username` of a rejected attempt, on the WARN line a fail2ban rule reads. A second server
+    // because the first one has no users configured.
     let guarded = TestServer::start_with(&auth_section(&[("user1", "a-real-password")])).await;
     let mut caller = H3Client::connect(&guarded).await;
     let request = authorized_connect("192.0.2.1:443", "user1", "wrong-guess");
@@ -134,14 +133,13 @@ async fn operator_facing_fields_print_values_not_options() {
         "the attempted user-id must print as a quoted string; line was:\n{failure}"
     );
 
-    // The `username` is the one field whose bytes the peer chose, so printing it
-    // "as a value" must still mean *escaped*. systemd splits a service's stdout
-    // on `\n`, so a newline in a rejected user-id would otherwise become a
-    // journal entry of its own, stamped with volto's unit and a timestamp; a
-    // terminal escape sequence would reach the operator's screen raw. (A user-id
-    // cannot carry a `:` — RFC 7617 splits at the first one — which is why the
-    // forgery below has none, and why the documented fail2ban `failregex`,
-    // which needs `remote=<HOST>:\d+`, cannot be satisfied from inside it.)
+    // The `username` is the one field whose bytes the peer chose, so printing it "as a value" must
+    // still mean *escaped*. systemd splits a service's stdout on `\n`, so a newline in a rejected
+    // user-id would otherwise become a journal entry of its own, stamped with volto's unit and a
+    // timestamp; a terminal escape sequence would reach the operator's screen raw. (A user-id
+    // cannot carry a `:` — RFC 7617 splits at the first one — which is why the forgery below has
+    // none, and why the documented fail2ban `failregex`, which needs `remote=<HOST>:\d+`, cannot be
+    // satisfied from inside it.)
     let forged = "evil\nWARN volto - authentication failed stream_id=4 \
                   remote=198.51.100.9 username=\"x\"\u{1b}[2K";
     let request = authorized_connect("192.0.2.1:443", forged, "wrong-guess");
@@ -178,9 +176,8 @@ async fn operator_facing_fields_print_values_not_options() {
          bound; log was:\n{logged}"
     );
 
-    // The length of a claimed user-id is the peer's choice as much as its bytes
-    // are: it is everything before the first colon of a base64 blob that may be
-    // a whole field section.
+    // The length of a claimed user-id is the peer's choice as much as its bytes are: it is
+    // everything before the first colon of a base64 blob that may be a whole field section.
     let request = authorized_connect("192.0.2.1:443", &"u".repeat(48_000), "wrong-guess");
     let response = respond_to(&mut caller, request).await;
     assert_eq!(response.status, Status::PROXY_AUTHENTICATION_REQUIRED);
@@ -198,10 +195,9 @@ async fn operator_facing_fields_print_values_not_options() {
         bloated.len()
     );
 
-    // The controller's record line comes from this crate's own controller.
-    // Under another one there is nothing to count, and no line is written,
-    // though the filter enables it: not a line of dashes or zeros that would
-    // read as a measurement. The close line is the same either way.
+    // The controller's record line comes from this crate's own controller. Under another one there
+    // is nothing to count, and no line is written, though the filter enables it: not a line of
+    // dashes or zeros that would read as a measurement. The close line is the same either way.
     let other = TestServer::start_with("[limits]\ncongestion_control = \"cubic\"\n").await;
     let mark = buffer.mark();
     let leaving = H3Client::connect(&other).await;
@@ -223,10 +219,9 @@ async fn operator_facing_fields_print_values_not_options() {
         "the close line carries none of the readings: {closed}"
     );
 
-    // The point of the whole exercise: no `Option` reaches an operator's eyes.
-    // Read again here, so the lines written since the first read, the
-    // closing line of the `cubic` server's connection among them, are in what
-    // is checked.
+    // The point of the whole exercise: no `Option` reaches an operator's eyes. Read again here, so
+    // the lines written since the first read, the closing line of the `cubic` server's connection
+    // among them, are in what is checked.
     let logged = buffer.contents();
     assert!(
         !logged.contains("Some("),

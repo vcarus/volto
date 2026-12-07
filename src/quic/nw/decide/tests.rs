@@ -121,10 +121,9 @@ fn a_ready_candidate_on_another_path_takes_over_a_working_flow() {
     }
 }
 
-/// Stage 3, ruling 2: a candidate opened because the current flow was not
-/// usable takes over when it is ready, in whichever order the candidate's
-/// ready state and the current flow's recovery come. The rebind is what makes
-/// quinn send at once after an outage.
+/// Stage 3, ruling 2: a candidate opened because the current flow was not usable takes over when it
+/// is ready, in whichever order the candidate's ready state and the current flow's recovery come.
+/// The rebind is what makes quinn send at once after an outage.
 #[test]
 fn a_candidate_for_trouble_takes_over_whether_or_not_the_current_flow_recovered() {
     let troubles: [(Event, fn() -> Report); 2] = [
@@ -154,8 +153,8 @@ fn a_candidate_for_trouble_takes_over_whether_or_not_the_current_flow_recovered(
     }
 }
 
-/// Stage 3, ruling 2: when both reasons applied while a candidate was open,
-/// the trouble decides, even on the current flow's interface and address.
+/// Stage 3, ruling 2: when both reasons applied while a candidate was open, the trouble decides,
+/// even on the current flow's interface and address.
 #[test]
 fn a_better_path_candidate_that_saw_trouble_takes_over() {
     let (mut decide, now) = working();
@@ -217,8 +216,8 @@ fn after_a_candidate_fails_the_next_waits_one_to_eight_seconds() {
     }
 }
 
-/// Ruling 6: the doubled wait belongs to one episode. Once nothing wants a
-/// candidate, the next failure waits 1 s again.
+/// Ruling 6: the doubled wait belongs to one episode. Once nothing wants a candidate, the next
+/// failure waits 1 s again.
 #[test]
 fn the_retry_wait_starts_again_at_one_second_after_an_episode_ends() {
     let (mut decide, mut now) = working();
@@ -245,9 +244,9 @@ fn the_retry_wait_starts_again_at_one_second_after_an_episode_ends() {
     assert_eq!(decide.next_tick(), Some(now + RETRY_FIRST));
 }
 
-/// Stage 3b: after a flow fails that has received no datagram, the next flow
-/// opens only after the retry wait, whether the failed flow was the current
-/// one or a candidate. After one that has received a datagram, at once.
+/// Stage 3b: after a flow fails that has received no datagram, the next flow opens only after the
+/// retry wait, whether the failed flow was the current one or a candidate. After one that has
+/// received a datagram, at once.
 #[test]
 fn the_next_flow_waits_after_a_failure_with_no_datagram_and_not_after_one() {
     let (mut decide, now) = working();
@@ -267,8 +266,8 @@ fn the_next_flow_waits_after_a_failure_with_no_datagram_and_not_after_one() {
     assert!(opened(&actions).is_some(), "{actions:?}");
 }
 
-/// Stage 3b: flows that are ready and fail at once, as on an address that is
-/// going away, reach the fallback no sooner than 15 s after the first failure.
+/// Stage 3b: flows that are ready and fail at once, as on an address that is going away, reach the
+/// fallback no sooner than 15 s after the first failure.
 #[test]
 fn five_failed_flows_in_a_row_take_at_least_15_s() {
     let (mut decide, start) = working();

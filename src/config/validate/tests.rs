@@ -6,8 +6,8 @@ use crate::config::Limits;
 use crate::config::tests::{any_limits, around, assert_valid_apart_from_certs, config_with, parse};
 use crate::quicapi::IdleTimeout;
 
-/// Asserts that `body` is refused by [`Config::validate`], that the refusal
-/// names `key`, and returns the whole message.
+/// Asserts that `body` is refused by [`Config::validate`], that the refusal names `key`, and
+/// returns the whole message.
 fn rejected(body: &str, key: &str) -> String {
     let message = parse(body)
         .validate()
@@ -17,8 +17,8 @@ fn rejected(body: &str, key: &str) -> String {
     message
 }
 
-/// `require_ech` without a key would drop every client, so it is refused,
-/// naming both keys; off, or with a key, it is not.
+/// `require_ech` without a key would drop every client, so it is refused, naming both keys; off, or
+/// with a key, it is not.
 #[test]
 fn require_ech_without_an_ech_key_is_refused() {
     let message = rejected("[security]\nrequire_ech = true", "security.require_ech");
@@ -31,8 +31,8 @@ fn require_ech_without_an_ech_key_is_refused() {
     );
 }
 
-/// A previous ECH key without a current one is refused, naming both keys;
-/// beside a current key it is not.
+/// A previous ECH key without a current one is refused, naming both keys; beside a current key it
+/// is not.
 #[test]
 fn a_previous_ech_key_without_a_current_one_is_refused() {
     let message = rejected(
@@ -79,8 +79,8 @@ fn malformed_users_are_rejected_with_their_index() {
         rejected(body, expected);
     }
 
-    // The duplicate branch names both entries and echoes neither name, the
-    // same rule the over-long branch beside it follows.
+    // The duplicate branch names both entries and echoes neither name, the same rule the over-long
+    // branch beside it follows.
     let duplicate = rejected(
         r#"[auth]
                users = [
@@ -98,8 +98,7 @@ fn malformed_users_are_rejected_with_their_index() {
 
 /// A user-id longer than a log line carries whole is refused at load.
 ///
-/// The limit is exactly the log format's, and the message must name it
-/// without echoing the user-id.
+/// The limit is exactly the log format's, and the message must name it without echoing the user-id.
 #[test]
 fn an_over_long_username_is_rejected_without_echoing_it() {
     let username = "u".repeat(crate::logfmt::MAX_TOKEN + 1);
@@ -118,8 +117,8 @@ fn an_over_long_username_is_rejected_without_echoing_it() {
         "the name itself must not be echoed: {rendered}"
     );
 
-    // The limit itself is legal, so the rejection is of what is past it
-    // rather than of a length that merely approaches it.
+    // The limit itself is legal, so the rejection is of what is past it rather than of a length
+    // that merely approaches it.
     let cfg = parse(&format!(
         "[auth]\nusers = [{{ username = \"{}\", password = \"p\" }}]",
         "u".repeat(crate::logfmt::MAX_TOKEN)
@@ -127,8 +126,8 @@ fn an_over_long_username_is_rejected_without_echoing_it() {
     assert_valid_apart_from_certs(&cfg, "a user-id exactly at the log bound");
 }
 
-/// Zero disables the connect budget rather than meaning "give up at once",
-/// which is the same shape `keep_alive_interval = 0` has.
+/// Zero disables the connect budget rather than meaning "give up at once", which is the same shape
+/// `keep_alive_interval = 0` has.
 #[test]
 fn a_zero_connect_timeout_disables_the_budget() {
     let cfg = parse("[limits]\nconnect_timeout = 0");
@@ -145,8 +144,8 @@ fn a_zero_connect_timeout_disables_the_budget() {
     );
 }
 
-/// The rule that exists because of the relay: a keep-alive at or above half the
-/// idle timeout cannot survive losing a single packet.
+/// The rule that exists because of the relay: a keep-alive at or above half the idle timeout cannot
+/// survive losing a single packet.
 #[test]
 fn a_keep_alive_at_or_above_half_the_idle_timeout_is_rejected() {
     // Exactly half, and above it.
@@ -170,9 +169,9 @@ fn a_keep_alive_at_or_above_half_the_idle_timeout_is_rejected() {
 
 /// The ratio check must survive the interval it is checking (D86).
 ///
-/// TOML integers deserialize across the whole of the target type, so every
-/// `u64` here is something an operator can write in the file, `u64::MAX`
-/// included, and doubling one above `u64::MAX / 2` overflows.
+/// TOML integers deserialize across the whole of the target type, so every `u64` here is something
+/// an operator can write in the file, `u64::MAX` included, and doubling one above `u64::MAX / 2`
+/// overflows.
 #[test]
 fn an_overflowing_keep_alive_interval_is_rejected_rather_than_panicking() {
     for keepalive in [u64::MAX, u64::MAX - 1, u64::MAX / 2 + 1, 1u64 << 63] {
@@ -183,10 +182,9 @@ fn an_overflowing_keep_alive_interval_is_rejected_rather_than_panicking() {
     }
 }
 
-/// A ceiling below the start describes a search that cannot happen, and the
-/// operator meant *something*, so the mistake is reported rather than
-/// silently reduced to "no discovery". Equal is fine: it pins the search's
-/// destination to its start, which is a coherent (if pointless) request.
+/// A ceiling below the start describes a search that cannot happen, and the operator meant
+/// *something*, so the mistake is reported rather than silently reduced to "no discovery". Equal is
+/// fine: it pins the search's destination to its start, which is a coherent (if pointless) request.
 #[test]
 fn an_mtu_upper_bound_below_the_initial_mtu_is_rejected() {
     let msg = rejected(
@@ -198,9 +196,8 @@ fn an_mtu_upper_bound_below_the_initial_mtu_is_rejected() {
     for body in [
         "[limits]\ninitial_mtu = 1350\nmtu_upper_bound = 1350",
         "[limits]\nmtu_upper_bound = 1452",
-        // The example shipped 1464 from v0.4.5 to v1.1.1, so a host installed
-        // from it carries that value, and an upgrade must still load it. The
-        // ceiling is the IPv4 Ethernet limit.
+        // The example shipped 1464 from v0.4.5 to v1.1.1, so a host installed from it carries that
+        // value, and an upgrade must still load it. The ceiling is the IPv4 Ethernet limit.
         "[limits]\nmtu_upper_bound = 1464",
         "[limits]\nmtu_upper_bound = 1472",
     ] {
@@ -208,8 +205,8 @@ fn an_mtu_upper_bound_below_the_initial_mtu_is_rejected() {
     }
 }
 
-/// A file that sets only `initial_mtu`, above the default ceiling, still
-/// loads: an absent ceiling follows `initial_mtu` up.
+/// A file that sets only `initial_mtu`, above the default ceiling, still loads: an absent ceiling
+/// follows `initial_mtu` up.
 #[test]
 fn an_initial_mtu_above_the_default_ceiling_loads_without_a_ceiling() {
     let cfg = parse("[limits]\ninitial_mtu = 1452");
@@ -218,8 +215,8 @@ fn an_initial_mtu_above_the_default_ceiling_loads_without_a_ceiling() {
     assert_eq!(cfg.limits.mtu_upper_bound(), 1452);
 }
 
-/// The same pair with the ceiling written out is still the operator's
-/// mistake, and is still reported: the exemption is for an absent key only.
+/// The same pair with the ceiling written out is still the operator's mistake, and is still
+/// reported: the exemption is for an absent key only.
 #[test]
 fn an_explicit_default_ceiling_below_the_initial_mtu_is_rejected() {
     let msg = rejected(
@@ -229,12 +226,11 @@ fn an_explicit_default_ceiling_below_the_initial_mtu_is_rejected() {
     assert!(msg.contains("initial_mtu"), "{msg}");
 }
 
-/// The positive half of D86: the largest legal configuration is one every
-/// deadline in this server can actually be built from.
+/// The positive half of D86: the largest legal configuration is one every deadline in this server
+/// can actually be built from.
 ///
-/// The largest legal values must still build every deadline; `Duration` and
-/// `Instant` arithmetic panics on overflow, so a ceiling raised too far fails
-/// here.
+/// The largest legal values must still build every deadline; `Duration` and `Instant` arithmetic
+/// panics on overflow, so a ceiling raised too far fails here.
 #[test]
 fn every_deadline_can_be_built_from_the_largest_legal_configuration() {
     let cfg = parse(&format!(
@@ -248,18 +244,17 @@ fn every_deadline_can_be_built_from_the_largest_legal_configuration() {
 
     let now = tokio::time::Instant::now();
 
-    // `crate::conn`: D76's absolute deadline, the idle timeout times
-    // `SILENCE_FACTOR`.
+    // `crate::conn`: D76's absolute deadline, the idle timeout times `SILENCE_FACTOR`.
     let silence = cfg.limits.max_idle_timeout() * crate::conn::SILENCE_FACTOR;
     let deadline = now + silence;
     assert!(deadline > now, "the D76 deadline did not move forward");
 
-    // `crate::tunnel::udp`: the session deadline, armed at setup and pushed
-    // out by every packet that crosses.
+    // `crate::tunnel::udp`: the session deadline, armed at setup and pushed out by every packet
+    // that crosses.
     assert!(now + cfg.limits.udp_session_timeout() > now);
 
-    // `crate::tunnel::tcp`: the connect budget, and the same budget spent a
-    // second time on the address list -- one request can hold both.
+    // `crate::tunnel::tcp`: the connect budget, and the same budget spent a second time on the
+    // address list -- one request can hold both.
     let connect = cfg.limits.connect_timeout().expect("the ceiling is not 0");
     assert!(now + connect + connect > now);
 
@@ -270,9 +265,8 @@ fn every_deadline_can_be_built_from_the_largest_legal_configuration() {
         "the ceiling is past what a QUIC idle timeout can carry"
     );
 
-    // And the whole of it together, which is what a single unauthenticated
-    // connection can spend: one idle timeout for the QUIC handshake, one for
-    // the HTTP/3 handshake, then D76's two.
+    // And the whole of it together, which is what a single unauthenticated connection can spend:
+    // one idle timeout for the QUIC handshake, one for the HTTP/3 handshake, then D76's two.
     let lifetime = cfg.limits.max_idle_timeout() * 2 + silence;
     assert!(
         now + lifetime > now,
@@ -280,8 +274,8 @@ fn every_deadline_can_be_built_from_the_largest_legal_configuration() {
     );
 }
 
-/// Both ends of the grace range are read as that many seconds: zero closes
-/// everything at once, and the ceiling is a legal drain.
+/// Both ends of the grace range are read as that many seconds: zero closes everything at once, and
+/// the ceiling is a legal drain.
 #[test]
 fn the_shutdown_grace_is_read_as_seconds() {
     for grace in [0, MAX_SHUTDOWN_GRACE] {
@@ -301,8 +295,8 @@ fn port_zero_cannot_be_denied() {
     );
 }
 
-/// A list of names parses, and the trailing dot a client may or may not send
-/// is accepted on the configuration side too.
+/// A list of names parses, and the trailing dot a client may or may not send is accepted on the
+/// configuration side too.
 #[test]
 fn expected_sni_accepts_the_names_a_client_hello_can_carry() {
     let cfg = parse(
@@ -311,10 +305,9 @@ fn expected_sni_accepts_the_names_a_client_hello_can_carry() {
     assert_eq!(cfg.security.expected_sni.len(), 3);
     assert_valid_apart_from_certs(&cfg, "a list of expected SNI names");
 
-    // Names the TLS layer's `DnsName` accepts, at the edges of its rules:
-    // `_` anywhere in a label, an inner `-`, a 63-byte label, an all-digit
-    // label that is not the last, and a last label that starts like a hex
-    // number but is not one.
+    // Names the TLS layer's `DnsName` accepts, at the edges of its rules: `_` anywhere in a label,
+    // an inner `-`, a 63-byte label, an all-digit label that is not the last, and a last label that
+    // starts like a hex number but is not one.
     let label = "a".repeat(63);
     for name in [
         "_acme.example",
@@ -333,18 +326,17 @@ fn expected_sni_accepts_the_names_a_client_hello_can_carry() {
     }
 }
 
-/// Every rejection names the entry, because a gate misconfigured this way
-/// fails silently by design: the server starts and no client can open it.
+/// Every rejection names the entry, because a gate misconfigured this way fails silently by design:
+/// the server starts and no client can open it.
 #[test]
 fn expected_sni_rejects_names_no_client_hello_could_carry() {
     let long_label = format!("\"{}.example\"", "a".repeat(64));
     for (entry, wanted) in [
         ("\"\"", "is empty"),
         ("\".\"", "is empty"),
-        // One trailing dot spells the root and is accepted above; a second
-        // is an empty label, and the gate would hold the name in a form no
-        // ClientHello can carry while the certificate check read it as the
-        // name without either dot. Refused here instead (D106).
+        // One trailing dot spells the root and is accepted above; a second is an empty label, and
+        // the gate would hold the name in a form no ClientHello can carry while the certificate
+        // check read it as the name without either dot. Refused here instead (D106).
         ("\"host.tw..\"", "empty label"),
         ("\"host..\"", "empty label"),
         ("\"host..tw\"", "empty label"),
@@ -352,17 +344,15 @@ fn expected_sni_rejects_names_no_client_hello_could_carry() {
         ("\"*.example\"", "wildcard"),
         ("\"proxy example\"", "contains"),
         ("\"[2001:db8::1]\"", "contains"),
-        // RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted
-        // in "HostName"." The dotted-quad passes the character class, so it
-        // needs the rule of its own; the IPv6 forms are refused by the class
-        // and are here to say that the rule covers them too.
+        // RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted in "HostName"." The
+        // dotted-quad passes the character class, so it needs the rule of its own; the IPv6 forms
+        // are refused by the class and are here to say that the rule covers them too.
         ("\"192.0.2.1\"", "IP address literal"),
         ("\"192.0.2.1.\"", "IP address literal"),
         ("\"2001:db8::1\"", "contains"),
         ("\"::1\"", "contains"),
-        // What the TLS layer's `DnsName` refuses and the checks above do
-        // not: such a name never reaches the second SNI gate as a name, so
-        // the gate admits no client for it.
+        // What the TLS layer's `DnsName` refuses and the checks above do not: such a name never
+        // reaches the second SNI gate as a name, so the gate admits no client for it.
         ("\"proxy-.example\"", "not a DNS host name"),
         ("\"-proxy.example\"", "not a DNS host name"),
         ("\"host.123\"", "not a DNS host name"),
@@ -384,13 +374,11 @@ fn expected_sni_rejects_names_no_client_hello_could_carry() {
     );
 }
 
-/// The length rule's own boundary, which the case above only reaches from
-/// the far side.
+/// The length rule's own boundary, which the case above only reaches from the far side.
 ///
-/// [`MAX_EXPECTED_SNI`] bytes in labels of at most 63 is the longest name a
-/// ClientHello can carry, so it has to be accepted; one more byte has to be
-/// refused, and the refusal has to print both the length it got and the
-/// limit, because that pair is what tells an operator whether the entry is a
+/// [`MAX_EXPECTED_SNI`] bytes in labels of at most 63 is the longest name a ClientHello can carry,
+/// so it has to be accepted; one more byte has to be refused, and the refusal has to print both the
+/// length it got and the limit, because that pair is what tells an operator whether the entry is a
 /// typo or a name no client could ever send.
 #[test]
 fn the_longest_expected_sni_is_accepted_and_one_byte_more_is_not() {
@@ -415,13 +403,12 @@ fn the_longest_expected_sni_is_accepted_and_one_byte_more_is_not() {
     );
 }
 
-/// Every range in the configuration, end by end: each end is accepted, the
-/// integer past it is refused in the one shared wording, naming the key and
-/// both ends. Each row also names values inside the range that must load,
-/// and values far outside it that must be refused the same way.
+/// Every range in the configuration, end by end: each end is accepted, the integer past it is
+/// refused in the one shared wording, naming the key and both ends. Each row also names values
+/// inside the range that must load, and values far outside it that must be refused the same way.
 ///
-/// The ranges are written out here rather than read from the table in
-/// `validate_limits`, so a row that moved is caught rather than followed.
+/// The ranges are written out here rather than read from the table in `validate_limits`, so a row
+/// that moved is caught rather than followed.
 #[test]
 fn every_range_accepts_its_ends_and_refuses_one_past_each() {
     /// One range, as the file sees it.
@@ -479,8 +466,7 @@ fn every_range_accepts_its_ends_and_refuses_one_past_each() {
             outside: &[70_000],
             companion: "",
         },
-        // The credit is paid in one go by a connection's first
-        // authenticated request (D86).
+        // The credit is paid in one go by a connection's first authenticated request (D86).
         Range {
             table: "[limits]",
             key: "max_streams_bidi",
@@ -500,8 +486,8 @@ fn every_range_accepts_its_ends_and_refuses_one_past_each() {
             outside: &[4000],
             companion: "keep_alive_interval = 0",
         },
-        // 1500 is the number the mistake reaches for: an Ethernet frame's
-        // 1500 bytes is an IP packet, and this is a UDP payload size.
+        // 1500 is the number the mistake reaches for: an Ethernet frame's 1500 bytes is an IP
+        // packet, and this is a UDP payload size.
         Range {
             table: "[limits]",
             key: "initial_mtu",
@@ -559,8 +545,8 @@ fn every_range_accepts_its_ends_and_refuses_one_past_each() {
             high,
             ..
         } = range;
-        // `parse` opens the body inside `[server]`, so a `[server]` key
-        // goes in bare. The companion goes with the lower end and below.
+        // `parse` opens the body inside `[server]`, so a `[server]` key goes in bare. The companion
+        // goes with the lower end and below.
         let body = |value: u64| {
             let header = if table == "[server]" { "" } else { table };
             let companion = if value <= low { range.companion } else { "" };
@@ -588,9 +574,9 @@ fn empty_alpn_is_rejected() {
     rejected("alpn = []", "server.alpn");
 }
 
-/// An ALPN identifier is length-prefixed with a single byte, so 255 bytes is
-/// the longest one the wire format can count -- and the longest is legal.
-/// The first identifier that cannot be sent at all is the one after it.
+/// An ALPN identifier is length-prefixed with a single byte, so 255 bytes is the longest one the
+/// wire format can count -- and the longest is legal. The first identifier that cannot be sent at
+/// all is the one after it.
 #[test]
 fn an_alpn_identifier_is_capped_at_what_its_length_prefix_can_count() {
     let cfg = parse(&format!("alpn = [\"{}\"]", "h".repeat(255)));
@@ -623,27 +609,24 @@ fn missing_cert_file_is_reported_with_the_path() {
 proptest! {
     /// Property 1: validation answers. It never panics (D86).
     ///
-    /// Every integer here is reachable from the file — TOML deserializes
-    /// across the whole of each target type — so a `u64` that breaks the
-    /// arithmetic *inside* `validate` is an operator's typo turning startup
-    /// into an abort, and a `SIGHUP` into one on a running server. The
-    /// property is weak on purpose: `Ok` or `Err`, but a third
-    /// outcome is not allowed to exist.
+    /// Every integer here is reachable from the file — TOML deserializes across the whole of each
+    /// target type — so a `u64` that breaks the arithmetic *inside* `validate` is an operator's
+    /// typo turning startup into an abort, and a `SIGHUP` into one on a running server. The
+    /// property is weak on purpose: `Ok` or `Err`, but a third outcome is not allowed to exist.
     #[test]
     fn validation_of_any_limits_answers_rather_than_panicking(limits in any_limits()) {
         let config = config_with(limits);
         let _ = config.validate();
-        // The warnings run over the same values, and are rendered on the
-        // startup path right after validation.
+        // The warnings run over the same values, and are rendered on the startup path right after
+        // validation.
         let _ = config.warnings();
     }
 
     /// The rewritten keep-alive comparison is the doubling it replaced.
     ///
-    /// Same accept/reject boundary for every pair of integers, computed in
-    /// arithmetic wide enough to hold the product the check no longer takes
-    /// (D86). The idle timeout is generated inside its own range so that
-    /// this is the only check that can object.
+    /// Same accept/reject boundary for every pair of integers, computed in arithmetic wide enough
+    /// to hold the product the check no longer takes (D86). The idle timeout is generated inside
+    /// its own range so that this is the only check that can object.
     #[test]
     fn the_keep_alive_ratio_keeps_the_boundary_its_doubling_had(
         max_idle_timeout in 1..=MAX_IDLE_TIMEOUT_CEILING,

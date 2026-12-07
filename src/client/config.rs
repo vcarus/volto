@@ -1,8 +1,7 @@
 //! The configuration file of `bauta`.
 //!
-//! The file is TOML in five tables, and every table refuses a key it does not
-//! know, as the server's file does. `[surge]` and `[log]` may be left out; the
-//! other three are required.
+//! The file is TOML in five tables, and every table refuses a key it does not know, as the server's
+//! file does. `[surge]` and `[log]` may be left out; the other three are required.
 //!
 //! ```toml
 //! [server]
@@ -27,9 +26,8 @@
 //! level = "info"
 //! ```
 //!
-//! Loading also builds the TLS configuration, so a file whose ECHConfigList
-//! cannot work is refused by `--check-config` and not by the first
-//! connection.
+//! Loading also builds the TLS configuration, so a file whose ECHConfigList cannot work is refused
+//! by `--check-config` and not by the first connection.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -71,8 +69,8 @@ struct Server {
     address: String,
     /// The name sent as SNI.
     sni: String,
-    /// The SHA-256 fingerprint of the server's certificate, as `openssl x509
-    /// -noout -fingerprint -sha256` prints it, with or without the colons.
+    /// The SHA-256 fingerprint of the server's certificate, as
+    /// `openssl x509 -noout -fingerprint -sha256` prints it, with or without the colons.
     certificate_sha256: String,
     /// The base64 ECHConfigList that `volto ech-config` prints, or none.
     #[serde(default)]
@@ -100,8 +98,7 @@ struct Socks5 {
     listen: SocketAddr,
 }
 
-/// `[surge]`: how `bauta` asks Surge about a server address that is a host
-/// name.
+/// `[surge]`: how `bauta` asks Surge about a server address that is a host name.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Surge {
@@ -136,9 +133,8 @@ impl Default for Log {
 pub(crate) enum Address {
     /// An IP address and a port, used as they are.
     Ip(SocketAddr),
-    /// A host name and a port. Every connection attempt asks Surge, through
-    /// the program at `cli`, for the name's address and for the interface to
-    /// send through.
+    /// A host name and a port. Every connection attempt asks Surge, through the program at `cli`,
+    /// for the name's address and for the interface to send through.
     Name {
         name: String,
         port: u16,
@@ -174,15 +170,14 @@ pub struct Config {
     pub(crate) server: Address,
     /// The name the client sends as SNI.
     pub(crate) sni: String,
-    /// The client's TLS: the certificate pin, ALPN `h3`, and ECH when the file
-    /// gives an ECHConfigList.
+    /// The client's TLS: the certificate pin, ALPN `h3`, and ECH when the file gives an
+    /// ECHConfigList.
     pub(crate) tls: quicapi::ClientConfig,
     /// What carries the packets to the server.
     pub(crate) datapath: Datapath,
     /// The key that masks every datagram to and from the server, or none.
     pub(crate) obfuscation_key: Option<ObfuscationKey>,
-    /// The fields every CONNECT carries: `proxy-authorization` with the
-    /// credentials.
+    /// The fields every CONNECT carries: `proxy-authorization` with the credentials.
     pub(crate) credentials: Fields,
     /// The SOCKS5 listener's address, a loopback one.
     pub(crate) listen: SocketAddr,
@@ -242,8 +237,8 @@ impl Config {
                 .context("server.ech_config is not base64")?;
             settings.ech_config_list = Some(list.to_vec());
         }
-        // The error of `client_config` names the part that failed, such as the
-        // ECHConfigList, so the context names only the table.
+        // The error of `client_config` names the part that failed, such as the ECHConfigList, so
+        // the context names only the table.
         let tls = crate::tls::client_config(settings)
             .context("the TLS configuration cannot be built from [server]")?;
         ensure!(
@@ -279,8 +274,8 @@ impl Config {
     }
 }
 
-/// `server.address` as an IP address and a port, or as a host name and a
-/// port. A host name takes the program of `surge` with it.
+/// `server.address` as an IP address and a port, or as a host name and a port. A host name takes
+/// the program of `surge` with it.
 fn parse_address(text: &str, surge: Surge) -> Result<Address> {
     if let Ok(address) = text.parse() {
         return Ok(Address::Ip(address));
@@ -307,14 +302,14 @@ fn parse_address(text: &str, surge: Surge) -> Result<Address> {
     })
 }
 
-/// The 32 bytes of a fingerprint written as 64 hexadecimal digits, in either
-/// case, either without separators or with a colon between each pair.
+/// The 32 bytes of a fingerprint written as 64 hexadecimal digits, in either case, either without
+/// separators or with a colon between each pair.
 fn parse_fingerprint(text: &str) -> Option<[u8; 32]> {
     let pairs: Vec<&str> = if text.contains(':') {
         text.split(':').collect()
     } else {
-        // `get` returns `None` for an odd length and inside a multi-byte
-        // character, where slicing would panic.
+        // `get` returns `None` for an odd length and inside a multi-byte character, where slicing
+        // would panic.
         (0..text.len())
             .step_by(2)
             .map(|start| text.get(start..start + 2))
@@ -353,8 +348,7 @@ mod tests {
     const FINGERPRINT: &str = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:\
                                00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
 
-    /// A file with every key, with `ech_config` set to `ech`, and `extra`
-    /// appended.
+    /// A file with every key, with `ech_config` set to `ech`, and `extra` appended.
     fn file(ech: &str, extra: &str) -> String {
         format!(
             "[server]\n\
@@ -622,8 +616,8 @@ mod tests {
         assert!(!refusal(&text).contains("s3cret"));
     }
 
-    /// The warning names each secret the file holds: the password always,
-    /// and the obfuscation key when it is set.
+    /// The warning names each secret the file holds: the password always, and the obfuscation key
+    /// when it is set.
     #[cfg(unix)]
     #[test]
     fn a_file_others_can_read_is_warned_about() {

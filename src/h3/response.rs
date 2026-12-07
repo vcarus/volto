@@ -1,9 +1,8 @@
-//! Response validation for the client half: a decoded field section turned
-//! into a status and its fields, or the reason it is malformed (RFC 9114
-//! §4.1.2).
+//! Response validation for the client half: a decoded field section turned into a status and its
+//! fields, or the reason it is malformed (RFC 9114 §4.1.2).
 //!
-//! Pure functions with no QUIC stream, called by `super::client`. The
-//! request-side twin is [`super::request`].
+//! Pure functions with no QUIC stream, called by `super::client`. The request-side twin is
+//! [`super::request`].
 
 use std::borrow::Cow;
 
@@ -12,8 +11,8 @@ use super::message::{CONNECTION_SPECIFIC_FIELDS, Fields, Status};
 use super::qpack::Field;
 use super::request::{owned_field_name, owned_field_value};
 
-/// Turns a decoded field section into a response status and its fields, or
-/// says why it is malformed.
+/// Turns a decoded field section into a response status and its fields, or says why it is
+/// malformed.
 ///
 /// Every refusal is a stream error of type H3_MESSAGE_ERROR:
 ///
@@ -21,8 +20,8 @@ use super::request::{owned_field_name, owned_field_value};
 //# Malformed requests or responses that are
 //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
 ///
-/// An interim response (1xx) is returned like a final one. The caller reads
-/// the status and passes over the interim ones.
+/// An interim response (1xx) is returned like a final one. The caller reads the status and passes
+/// over the interim ones.
 ///
 /// A status of 600 to 999 is accepted although RFC 9110 §15 calls it invalid, because the same
 /// section says how a client reads it:
@@ -63,9 +62,8 @@ pub fn build_response(section: Vec<Field>) -> Result<(Status, Fields), Violation
         //# sections.  Endpoints MUST treat a request or response that contains
         //# undefined or invalid pseudo-header fields as malformed.
         //
-        // `:status` is the only pseudo-header field RFC 9114 §4.3.2 defines
-        // for a response, so every other name is refused here: a request's
-        // and an undefined one alike.
+        // `:status` is the only pseudo-header field RFC 9114 §4.3.2 defines for a response, so
+        // every other name is refused here: a request's and an undefined one alike.
         if &name[..] != b":status" {
             return Err(malformed(
                 "a pseudo-header field other than :status in a response",
@@ -86,9 +84,9 @@ pub fn build_response(section: Vec<Field>) -> Result<(Status, Fields), Violation
     //# response is malformed (see Section 4.1.2).
     let status = status.ok_or_else(|| malformed("a response without :status"))?;
 
-    // Three digits with a non-zero first one, 100 to 999, which is what
-    // `Status::parse` accepts. Any other value is one of §4.1.2's "invalid
-    // values for pseudo-header fields". The doc above says why 600 to 999 pass.
+    // Three digits with a non-zero first one, 100 to 999, which is what `Status::parse` accepts.
+    // Any other value is one of §4.1.2's "invalid values for pseudo-header fields". The doc above
+    // says why 600 to 999 pass.
     let status = Status::parse(&status).ok_or_else(|| malformed("an invalid :status"))?;
 
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.5
@@ -96,11 +94,10 @@ pub fn build_response(section: Vec<Field>) -> Result<(Status, Fields), Violation
     //# [HTTP]) or the 101 (Switching Protocols) informational status code
     //# (Section 15.2.2 of [HTTP]).
     //
-    // The section names no error for a 101 that arrives anyway. Our rule is
-    // to treat it as malformed: it is a status with no meaning in HTTP/3, so
-    // it is an invalid value for `:status` under §4.1.2. Passing over it as
-    // an interim response would let a server that meant to switch protocols
-    // carry on as if it had not.
+    // The section names no error for a 101 that arrives anyway. Our rule is to treat it as
+    // malformed: it is a status with no meaning in HTTP/3, so it is an invalid value for `:status`
+    // under §4.1.2. Passing over it as an interim response would let a server that meant to switch
+    // protocols carry on as if it had not.
     if status.as_str() == "101" {
         return Err(malformed("a 101, which HTTP/3 does not support"));
     }
@@ -128,8 +125,8 @@ fn add_field(
     let value = owned_field_value(value)
         .ok_or_else(|| malformed("a field value with a forbidden character"))?;
 
-    // Every name of [`CONNECTION_SPECIFIC_FIELDS`]. RFC 9114 §4.2 makes any
-    // of them in a message malformed:
+    // Every name of [`CONNECTION_SPECIFIC_FIELDS`]. RFC 9114 §4.2 makes any of them in a message
+    // malformed:
     //
     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2
     //# An endpoint MUST NOT generate
@@ -137,13 +134,12 @@ fn add_field(
     //# message containing connection-specific fields MUST be treated as
     //# malformed.
     //
-    // RFC 9114 §4.2 lets TE appear only in a request ("which MAY be present
-    // in an HTTP/3 request header"), so in a response it is refused like the
-    // others.
+    // RFC 9114 §4.2 lets TE appear only in a request ("which MAY be present in an HTTP/3 request
+    // header"), so in a response it is refused like the others.
     //
-    // The server half refuses only `connection` at this layer and judges the
-    // rest in `crate::tunnel`, where it can answer with a status. A client
-    // has no status to send back, so the whole list is judged here.
+    // The server half refuses only `connection` at this layer and judges the rest in
+    // `crate::tunnel`, where it can answer with a status. A client has no status to send back, so
+    // the whole list is judged here.
     if CONNECTION_SPECIFIC_FIELDS.contains(&&*name) {
         return Err(malformed("a connection-specific field in a response"));
     }
@@ -288,8 +284,8 @@ mod tests {
         }
     }
 
-    /// An interim response is a response like any other here: the caller
-    /// passes it over once it has been read.
+    /// An interim response is a response like any other here: the caller passes it over once it has
+    /// been read.
     #[test]
     fn an_interim_response_is_read() {
         let (status, _) = judge(&[(b":status", b"100")]).expect("a 100");

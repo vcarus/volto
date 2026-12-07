@@ -1,5 +1,5 @@
-//! The manifests and cargo configuration: no patch of quinn-proto, the lockfiles,
-//! the MSRV, the release profile and the dependencies the release compiles.
+//! The manifests and cargo configuration: no patch of quinn-proto, the lockfiles, the MSRV, the
+//! release profile and the dependencies the release compiles.
 
 use super::*;
 
@@ -7,8 +7,7 @@ use super::*;
 // quinn-proto comes from the registry
 // ---------------------------------------------------------------------------
 
-/// The `[[package]]` block a lockfile records for `package`, its header line
-/// excluded.
+/// The `[[package]]` block a lockfile records for `package`, its header line excluded.
 fn locked_package(lockfile: &Path, package: &str) -> String {
     let text = read_text(lockfile);
     let needle = format!("name = \"{package}\"\n");
@@ -22,9 +21,9 @@ fn locked_package(lockfile: &Path, package: &str) -> String {
         .join("\n")
 }
 
-/// Whether a line of TOML opens a `patch` table or sets a dotted `patch.` key,
-/// in any of the spellings TOML allows: `[patch.crates-io]`,
-/// `[patch.crates-io.<crate>]`, `[ patch."crates-io" ]`, `patch.crates-io.x = …`.
+/// Whether a line of TOML opens a `patch` table or sets a dotted `patch.` key, in any of the
+/// spellings TOML allows: `[patch.crates-io]`, `[patch.crates-io.<crate>]`,
+/// `[ patch."crates-io" ]`, `patch.crates-io.x = …`.
 fn opens_a_patch_table(line: &str) -> bool {
     let bare: String = line
         .chars()
@@ -33,10 +32,9 @@ fn opens_a_patch_table(line: &str) -> bool {
     bare.starts_with("[patch") || bare.starts_with("patch.")
 }
 
-/// Whether a line of a cargo configuration file replaces where crates come
-/// from: a `[source]` table or dotted `source.` key (which `replace-with`
-/// belongs to), or `paths = [...]`, which overrides a dependency with a local
-/// checkout.
+/// Whether a line of a cargo configuration file replaces where crates come from: a `[source]` table
+/// or dotted `source.` key (which `replace-with` belongs to), or `paths = [...]`, which overrides a
+/// dependency with a local checkout.
 fn replaces_a_source(line: &str) -> bool {
     let bare: String = line
         .chars()
@@ -48,10 +46,9 @@ fn replaces_a_source(line: &str) -> bool {
         || bare.starts_with("paths=")
 }
 
-/// The words of a shell or YAML code line that passes `--config` to cargo:
-/// a line that runs `cargo` (the word, or a path ending in `/cargo`) or sets
-/// an action's `args:`, and carries a word that starts with `--config`. Such a
-/// flag can carry a `patch` or a `source` table on the command line.
+/// The words of a shell or YAML code line that passes `--config` to cargo: a line that runs `cargo`
+/// (the word, or a path ending in `/cargo`) or sets an action's `args:`, and carries a word that
+/// starts with `--config`. Such a flag can carry a `patch` or a `source` table on the command line.
 fn cargo_config_flag(line: &str) -> bool {
     let words: Vec<String> = line
         .split_whitespace()
@@ -103,9 +100,8 @@ fn the_source_and_config_readers_read_every_spelling() {
     }
 }
 
-/// The code lines of every workflow, every composite action and every
-/// tracked shell script, the scripts with comment lines dropped and
-/// continuation lines folded as [`yaml_code`] does.
+/// The code lines of every workflow, every composite action and every tracked shell script, the
+/// scripts with comment lines dropped and continuation lines folded as [`yaml_code`] does.
 fn command_lines() -> Vec<(String, String)> {
     let root = repo_root();
     let mut lines = Vec::new();
@@ -160,31 +156,27 @@ fn command_lines() -> Vec<(String, String)> {
 
 /// quinn-proto is an ordinary registry dependency in both workspaces.
 ///
-/// Asserted: no `patch` table, in any spelling [`opens_a_patch_table`] reads,
-/// in `Cargo.toml`, `fuzz/Cargo.toml` or a cargo configuration file either
-/// workspace reads (`config.toml` or the older `config`); no source
-/// replacement or `paths` override in such a file ([`replaces_a_source`]); no
-/// `--config` on a cargo command line in a workflow, a composite action or a
-/// tracked shell script ([`cargo_config_flag`]); no lockfile entry in either
-/// workspace comes from git; and
-/// the `quinn-proto` entry in each lockfile names the crates.io registry as its
+/// Asserted: no `patch` table, in any spelling [`opens_a_patch_table`] reads, in `Cargo.toml`,
+/// `fuzz/Cargo.toml` or a cargo configuration file either workspace reads (`config.toml` or the
+/// older `config`); no source replacement or `paths` override in such a file
+/// ([`replaces_a_source`]); no `--config` on a cargo command line in a workflow, a composite action
+/// or a tracked shell script ([`cargo_config_flag`]); no lockfile entry in either workspace comes
+/// from git; and the `quinn-proto` entry in each lockfile names the crates.io registry as its
 /// source and carries a `checksum`. D60 records why the stanza went.
 ///
-/// Without this, a patch put back in either manifest costs two things and
-/// announces neither. Dependabot proposes no bump for a git revision, so
-/// quinn-proto stops being watched; and the advisory check (cargo-deny) skips a
-/// lockfile entry whose source is not the default registry, so an advisory
-/// filed against the version that entry records is never reported. Both are
-/// absences, and a green CI run looks exactly the same either way.
+/// Without this, a patch put back in either manifest costs two things and announces neither.
+/// Dependabot proposes no bump for a git revision, so quinn-proto stops being watched; and the
+/// advisory check (cargo-deny) skips a lockfile entry whose source is not the default registry, so
+/// an advisory filed against the version that entry records is never reported. Both are absences,
+/// and a green CI run looks exactly the same either way.
 #[test]
 fn quinn_proto_is_an_unpatched_registry_dependency() {
     const REGISTRY: &str = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
 
     let root = repo_root();
 
-    // Cargo reads `[patch]` from a configuration file as well as from a
-    // manifest, under either of its two names. The two manifests must exist;
-    // a configuration file is read when it is there.
+    // Cargo reads `[patch]` from a configuration file as well as from a manifest, under either of
+    // its two names. The two manifests must exist; a configuration file is read when it is there.
     let configs: Vec<&str> = [
         ".cargo/config.toml",
         ".cargo/config",
@@ -214,9 +206,8 @@ fn quinn_proto_is_an_unpatched_registry_dependency() {
         );
     }
 
-    // A configuration file can also swap the registry for another source, or
-    // put a local checkout in place of a dependency, and the lockfile still
-    // names crates.io.
+    // A configuration file can also swap the registry for another source, or put a local checkout
+    // in place of a dependency, and the lockfile still names crates.io.
     for file in &configs {
         let path = root.join(file);
         let replacements: Vec<String> = read_text(&path)
@@ -299,10 +290,9 @@ fn package_version(manifest: &Path) -> String {
         .to_owned()
 }
 
-/// `fuzz/Cargo.lock` names the root crate as a path dependency, version
-/// included, and the `fuzz` job in ci.yml checks that workspace with
-/// `--locked`. A release bump that touches only the root manifest therefore
-/// fails CI on the fuzz job with "cannot update the lock file"; this pins the
+/// `fuzz/Cargo.lock` names the root crate as a path dependency, version included, and the `fuzz`
+/// job in ci.yml checks that workspace with `--locked`. A release bump that touches only the root
+/// manifest therefore fails CI on the fuzz job with "cannot update the lock file"; this pins the
 /// two together where a bump is made.
 #[test]
 fn the_fuzz_lockfile_records_the_current_crate_version() {
@@ -321,9 +311,9 @@ fn the_fuzz_lockfile_records_the_current_crate_version() {
 // The release build compiles one TLS implementation
 // ---------------------------------------------------------------------------
 
-/// The dependency tables of `manifest` that a release build compiles:
-/// `[dependencies]`, `[build-dependencies]` and their `[target.<cfg>.…]`
-/// forms, each with the name it is reported under.
+/// The dependency tables of `manifest` that a release build compiles: `[dependencies]`,
+/// `[build-dependencies]` and their `[target.<cfg>.…]` forms, each with the name it is reported
+/// under.
 fn compiled_dependency_tables(manifest: &toml::Table) -> Vec<(String, &toml::Table)> {
     const KINDS: [&str; 2] = ["dependencies", "build-dependencies"];
     let mut tables: Vec<(String, &toml::Table)> = KINDS
@@ -344,19 +334,16 @@ fn compiled_dependency_tables(manifest: &toml::Table) -> Vec<(String, &toml::Tab
     tables
 }
 
-/// The release binary is built from one TLS implementation, AWS-LC's libssl
-/// through volto's own provider in `src/tls/awslc/` (D115). rustls is a
-/// dev-dependency, for the test clients alone.
+/// The release binary is built from one TLS implementation, AWS-LC's libssl through volto's own
+/// provider in `src/tls/awslc/` (D115). rustls is a dev-dependency, for the test clients alone.
 ///
-/// Every test build compiles rustls, so no other test notices when a release
-/// build starts to compile it again. Three manifest changes would do that: an
-/// entry for rustls in a table a release build compiles, under its own name or
-/// renamed; a quinn or quinn-proto entry that turns on a rustls feature, which
-/// is any `rustls-*` feature, `platform-verifier`, or quinn's default features;
-/// and a package feature that names rustls. This reads the root manifest for
-/// each of the three. A rustls reached through some other new dependency is not
-/// seen here; `cargo tree -e normal -i rustls --target all` prints nothing
-/// while none is.
+/// Every test build compiles rustls, so no other test notices when a release build starts to
+/// compile it again. Three manifest changes would do that: an entry for rustls in a table a release
+/// build compiles, under its own name or renamed; a quinn or quinn-proto entry that turns on a
+/// rustls feature, which is any `rustls-*` feature, `platform-verifier`, or quinn's default
+/// features; and a package feature that names rustls. This reads the root manifest for each of the
+/// three. A rustls reached through some other new dependency is not seen here;
+/// `cargo tree -e normal -i rustls --target all` prints nothing while none is.
 #[test]
 fn the_release_build_compiles_no_rustls() {
     let path = repo_root().join("Cargo.toml");
@@ -431,8 +418,8 @@ fn the_release_build_compiles_no_rustls() {
 // One MSRV
 // ---------------------------------------------------------------------------
 
-/// The files that state the MSRV besides `Cargo.toml`, each with the number of
-/// statements of it this test finds there today.
+/// The files that state the MSRV besides `Cargo.toml`, each with the number of statements of it
+/// this test finds there today.
 const MSRV_COPIES: [(&str, usize); 4] = [
     ("fuzz/Cargo.toml", 1),
     ("README.md", 1),
@@ -440,8 +427,8 @@ const MSRV_COPIES: [(&str, usize); 4] = [
     (".github/workflows/ci.yml", 3),
 ];
 
-/// What precedes a toolchain version where these files state the MSRV: the
-/// manifest key, the workflow's pin, the prose, and the README badge.
+/// What precedes a toolchain version where these files state the MSRV: the manifest key, the
+/// workflow's pin, the prose, and the README badge.
 const MSRV_MARKERS: [&str; 4] = ["rust-version = \"", "MSRV: \"", "Rust ", "rust-"];
 
 /// Every version `text` states after one of [`MSRV_MARKERS`].
@@ -463,11 +450,10 @@ fn stated_versions(text: &str) -> Vec<String> {
     found
 }
 
-/// The manifests, the MSRV job and the prose state the same MSRV as
-/// `Cargo.toml`'s `rust-version`.
+/// The manifests, the MSRV job and the prose state the same MSRV as `Cargo.toml`'s `rust-version`.
 ///
-/// The `msrv` job in `ci.yml` compares its own pin with `Cargo.toml` and
-/// nothing else, so the fuzz manifest and the prose are held here.
+/// The `msrv` job in `ci.yml` compares its own pin with `Cargo.toml` and nothing else, so the fuzz
+/// manifest and the prose are held here.
 #[test]
 fn every_copy_of_the_msrv_is_the_one_cargo_toml_declares() {
     let root = repo_root();
@@ -518,11 +504,11 @@ fn opens_a_patch_table_reads_every_spelling() {
     }
 }
 
-/// The value `key` is set to inside the TOML table `header` of `manifest`, with
-/// whitespace and quotes removed, or `None` when the table or the key is absent.
+/// The value `key` is set to inside the TOML table `header` of `manifest`, with whitespace and
+/// quotes removed, or `None` when the table or the key is absent.
 ///
-/// The table runs from its header line to the next line that opens a table.
-/// Comment lines are skipped, so a commented-out setting does not count.
+/// The table runs from its header line to the next line that opens a table. Comment lines are
+/// skipped, so a commented-out setting does not count.
 fn table_setting(manifest: &str, header: &str, key: &str) -> Option<String> {
     let bare = |line: &str| -> String {
         line.chars()
@@ -543,11 +529,10 @@ fn table_setting(manifest: &str, header: &str, key: &str) -> Option<String> {
 
 /// The released binary panics on integer overflow in volto's own code.
 ///
-/// Debug builds check overflow already, so every test run passes whether or not
-/// the release profile does; only this assertion notices the setting going
-/// away. Without it, an unsigned subtraction that underflows in a release build
-/// wraps silently, and a bound computed from it turns into a very large number
-/// that lets its check pass. The reasoning is in the comment above the table in
+/// Debug builds check overflow already, so every test run passes whether or not the release profile
+/// does; only this assertion notices the setting going away. Without it, an unsigned subtraction
+/// that underflows in a release build wraps silently, and a bound computed from it turns into a
+/// very large number that lets its check pass. The reasoning is in the comment above the table in
 /// `Cargo.toml`.
 #[test]
 fn the_release_profile_checks_overflow_in_this_crate() {
@@ -568,12 +553,11 @@ fn the_release_profile_checks_overflow_in_this_crate() {
 
 /// The package table that turns overflow checks on also says `strip = true`.
 ///
-/// With a `[profile.release.package.volto]` table, cargo passes volto's own
-/// units `-C strip=debuginfo` unless the table repeats the setting, and the
-/// binary is linked as one of those units, so it keeps its symbol table. No
-/// test run links a release binary; the strip check of the release build
-/// ([`the_release_build_checks_that_the_binary_is_stripped`]) is the only other
-/// thing that notices, and only on a pull request that runs cross.yml.
+/// With a `[profile.release.package.volto]` table, cargo passes volto's own units
+/// `-C strip=debuginfo` unless the table repeats the setting, and the binary is linked as one of
+/// those units, so it keeps its symbol table. No test run links a release binary; the strip check
+/// of the release build ([`the_release_build_checks_that_the_binary_is_stripped`]) is the only
+/// other thing that notices, and only on a pull request that runs cross.yml.
 #[test]
 fn the_package_table_repeats_the_strip_setting() {
     let manifest = read_text(&repo_root().join("Cargo.toml"));

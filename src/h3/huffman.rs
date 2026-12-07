@@ -1,36 +1,34 @@
 //! Huffman decoding for QPACK string literals (RFC 7541 Appendix B).
 //!
-//! QPACK borrows HPACK's Huffman code unchanged (RFC 9204 §4.1.2: "the Huffman
-//! table from Appendix B of \[RFC7541\] is used without modification"), so the
-//! table below is RFC 7541 Appendix B verbatim: one `(code, bit length)` pair
-//! per symbol, in symbol order, plus the EOS symbol at index 256.
+//! QPACK borrows HPACK's Huffman code unchanged (RFC 9204 §4.1.2: "the Huffman table from Appendix
+//! B of \[RFC7541\] is used without modification"), so the table below is RFC 7541 Appendix B
+//! verbatim: one `(code, bit length)` pair per symbol, in symbol order, plus the EOS symbol at
+//! index 256.
 //!
-//! Only decoding lives here. This server never Huffman-encodes: RFC 9204 §4.1.2
-//! leaves the choice to the encoder, a response of a few field lines saves a
-//! handful of bytes at best, and not encoding removes a whole error path from
-//! the send side.
+//! Only decoding lives here. This server never Huffman-encodes: RFC 9204 §4.1.2 leaves the choice
+//! to the encoder, a response of a few field lines saves a handful of bytes at best, and not
+//! encoding removes a whole error path from the send side.
 //!
-//! The code is *canonical*: within each length the codes are consecutive and
-//! assigned in increasing symbol order. That is why the decoder below is two
-//! small arrays rather than a tree. The unit tests re-derive that property from
-//! the table, so a mistyped entry fails the tests rather than a request.
+//! The code is *canonical*: within each length the codes are consecutive and assigned in increasing
+//! symbol order. That is why the decoder below is two small arrays rather than a tree. The unit
+//! tests re-derive that property from the table, so a mistyped entry fails the tests rather than a
+//! request.
 
 use std::sync::OnceLock;
 
 use super::error::{Code, Violation};
 
-/// Longest code in the table, in bits; a `usize` because every use of it is an
-/// array bound or an index.
+/// Longest code in the table, in bits; a `usize` because every use of it is an array bound or an
+/// index.
 const MAX_CODE_BITS: usize = 30;
 
 /// The EOS symbol's index in [`CODES`].
 ///
-/// RFC 7541 §5.2: "A Huffman-encoded string literal containing the EOS symbol
-/// MUST be treated as a decoding error", so it is never produced as output.
+/// RFC 7541 §5.2: "A Huffman-encoded string literal containing the EOS symbol MUST be treated as a
+/// decoding error", so it is never produced as output.
 const EOS: u16 = 256;
 
-/// RFC 7541 Appendix B: `(code, code length in bits)` for symbols 0..=255,
-/// then EOS.
+/// RFC 7541 Appendix B: `(code, code length in bits)` for symbols 0..=255, then EOS.
 #[rustfmt::skip]
 const CODES: [(u32, u8); 257] = [
     (0x1ff8, 13),     (0x7fffd8, 23),   (0xfffffe2, 28),  (0xfffffe3, 28),
@@ -102,10 +100,9 @@ const CODES: [(u32, u8); 257] = [
 
 /// The tables a canonical Huffman code needs to be decoded bit by bit.
 ///
-/// `count[n]` is how many symbols have an `n`-bit code, `first_code[n]` the
-/// smallest of them, and `first_index[n]` where that run starts in `symbols`.
-/// Decoding is then: shift a bit in, and check whether the accumulated value
-/// falls inside the run for the current length.
+/// `count[n]` is how many symbols have an `n`-bit code, `first_code[n]` the smallest of them, and
+/// `first_index[n]` where that run starts in `symbols`. Decoding is then: shift a bit in, and check
+/// whether the accumulated value falls inside the run for the current length.
 struct Table {
     count: [u16; MAX_CODE_BITS + 1],
     first_code: [u32; MAX_CODE_BITS + 1],
@@ -134,12 +131,12 @@ fn table() -> &'static Table {
             index += count[bits];
         }
 
-        // Within a length the codes are consecutive and ordered by symbol, so
-        // walking the symbols in order fills each run left to right.
+        // Within a length the codes are consecutive and ordered by symbol, so walking the symbols
+        // in order fills each run left to right.
         let mut symbols = [0u16; CODES.len()];
         let mut next = first_index;
-        // Counted in `u16` rather than through `enumerate`, because a symbol is
-        // what `symbols` holds and the table is 257 entries long.
+        // Counted in `u16` rather than through `enumerate`, because a symbol is what `symbols`
+        // holds and the table is 257 entries long.
         for (symbol, (_, bits)) in (0u16..).zip(CODES.iter()) {
             let slot = &mut next[usize::from(*bits)];
             symbols[usize::from(*slot)] = symbol;
@@ -161,10 +158,10 @@ fn table() -> &'static Table {
 pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
     let table = table();
 
-    // A Huffman code is at least five bits, so this never under-reserves and
-    // the loop below never grows the vector. The decoded length is not known
-    // without a second pass over the bits, so the spare capacity is left for
-    // `FieldValue::from_vec` and the field name conversion to shrink away.
+    // A Huffman code is at least five bits, so this never under-reserves and the loop below never
+    // grows the vector. The decoded length is not known without a second pass over the bits, so the
+    // spare capacity is left for `FieldValue::from_vec` and the field name conversion to shrink
+    // away.
     let mut out = Vec::with_capacity(encoded.len() * 8 / 5 + 1);
 
     // The bits seen since the last complete symbol, and how many there are.
@@ -176,12 +173,11 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
             code = (code << 1) | u32::from((byte >> shift) & 1);
             bits += 1;
 
-            // A guard that no input reaches. The code lengths in `CODES` meet
-            // the Kraft equality exactly, so the code is complete: every run
-            // of `MAX_CODE_BITS` bits starts with exactly one code, and `bits`
-            // goes back to 0 at each one. It stays because the tables below are
-            // indexed by `bits`, and an error is a better answer than a panic
-            // if `CODES` were ever edited.
+            // A guard that no input reaches. The code lengths in `CODES` meet the Kraft equality
+            // exactly, so the code is complete: every run of `MAX_CODE_BITS` bits starts with
+            // exactly one code, and `bits` goes back to 0 at each one. It stays because the tables
+            // below are indexed by `bits`, and an error is a better answer than a panic if `CODES`
+            // were ever edited.
             if bits > MAX_CODE_BITS {
                 return Err(failed("no Huffman code matches these bits"));
             }
@@ -192,16 +188,16 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
                 _ => continue,
             };
 
-            // The guard above put `offset` below `count[bits]`, and the counts
-            // sum to the 257 entries of `CODES`, so this index is one of them.
+            // The guard above put `offset` below `count[bits]`, and the counts sum to the 257
+            // entries of `CODES`, so this index is one of them.
             #[allow(clippy::as_conversions)]
             let symbol = table.symbols[usize::from(table.first_index[bits]) + offset as usize];
             if symbol == EOS {
                 // RFC 7541 §5.2: EOS inside a literal is a decoding error.
                 return Err(failed("the EOS symbol appeared in a string literal"));
             }
-            // Every symbol below `EOS` is a byte, and `EOS` is the only entry
-            // of `CODES` past 255; the line above refused it.
+            // Every symbol below `EOS` is a byte, and `EOS` is the only entry of `CODES` past 255;
+            // the line above refused it.
             #[allow(clippy::as_conversions)]
             out.push(symbol as u8);
 
@@ -210,11 +206,10 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
         }
     }
 
-    // RFC 7541 §5.2: the padding is "the most significant bits of the code
-    // corresponding to the EOS (end-of-string) symbol", i.e. all ones, and "A
-    // padding strictly longer than 7 bits MUST be treated as a decoding
-    // error". Padding that is not all ones is the start of a symbol that never
-    // finished.
+    // RFC 7541 §5.2: the padding is "the most significant bits of the code corresponding to the EOS
+    // (end-of-string) symbol", i.e. all ones, and "A padding strictly longer than 7 bits MUST be
+    // treated as a decoding error". Padding that is not all ones is the start of a symbol that
+    // never finished.
     if bits >= 8 {
         return Err(failed("Huffman padding is longer than seven bits"));
     }
@@ -225,8 +220,8 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<u8>, Violation> {
     Ok(out)
 }
 
-/// The one error this module produces: a stream error, not a connection one,
-/// by our own rule; `stream_error` in [`super::qpack`] states the reason.
+/// The one error this module produces: a stream error, not a connection one, by our own rule;
+/// `stream_error` in [`super::qpack`] states the reason.
 fn failed(detail: &'static str) -> Violation {
     Violation::stream(Code::QPACK_DECOMPRESSION_FAILED, detail)
 }
@@ -243,9 +238,9 @@ mod tests {
             .collect()
     }
 
-    /// The code is complete: the code lengths meet the Kraft equality, so
-    /// the sum of 2^-length over every entry is exactly 1. That is what makes
-    /// the "no code matches" guard in `decode` unreachable.
+    /// The code is complete: the code lengths meet the Kraft equality, so the sum of 2^-length over
+    /// every entry is exactly 1. That is what makes the "no code matches" guard in `decode`
+    /// unreachable.
     #[test]
     fn the_code_lengths_meet_the_kraft_equality() {
         let sum: u64 = CODES
@@ -255,9 +250,9 @@ mod tests {
         assert_eq!(sum, 1u64 << MAX_CODE_BITS);
     }
 
-    /// The table is only usable if it really is a canonical prefix code, and a
-    /// single mistyped entry would break that. Re-deriving the codes from the
-    /// lengths alone and comparing is a complete check of both.
+    /// The table is only usable if it really is a canonical prefix code, and a single mistyped
+    /// entry would break that. Re-deriving the codes from the lengths alone and comparing is a
+    /// complete check of both.
     #[test]
     fn the_table_is_a_canonical_prefix_code() {
         let table = table();
@@ -290,8 +285,8 @@ mod tests {
         assert_eq!(CODES[usize::from(EOS)], (0x3fffffff, 30));
     }
 
-    /// The literals of RFC 7541 Appendix C.4, which are the ones a real client
-    /// sends: a host name, a cache directive, and a custom name/value pair.
+    /// The literals of RFC 7541 Appendix C.4, which are the ones a real client sends: a host name,
+    /// a cache directive, and a custom name/value pair.
     #[test]
     fn the_rfc_7541_appendix_c4_examples_decode() {
         for (encoded, expected) in [
@@ -309,8 +304,8 @@ mod tests {
         assert_eq!(decode(&[]).expect("decodes"), b"");
     }
 
-    /// RFC 7541 §5.2: padding must be the leading bits of EOS, so a zero bit in
-    /// it is a decoding error rather than a symbol that happens to fit.
+    /// RFC 7541 §5.2: padding must be the leading bits of EOS, so a zero bit in it is a decoding
+    /// error rather than a symbol that happens to fit.
     #[test]
     fn padding_that_is_not_all_ones_is_rejected() {
         // "0" is 00000 (5 bits); padding the byte with zeros leaves 000.
@@ -334,9 +329,9 @@ mod tests {
         assert!(decode(&[0xff; 5]).is_err());
     }
 
-    /// Every failure carries QPACK_DECOMPRESSION_FAILED and ends the stream
-    /// rather than the connection. That is the class this server chose, and
-    /// the one RFC 9204 §7.4 states for the only such failure it does classify.
+    /// Every failure carries QPACK_DECOMPRESSION_FAILED and ends the stream rather than the
+    /// connection. That is the class this server chose, and the one RFC 9204 §7.4 states for the
+    /// only such failure it does classify.
     #[test]
     fn every_failure_is_a_qpack_stream_error() {
         for input in [vec![0u8], vec![0xff; 5], vec![0b0000_0111, 0xff]] {

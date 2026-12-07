@@ -4,14 +4,14 @@ fn redact(value: &str) -> String {
     redact_credentials(&FieldValue::parse(value.as_bytes()).expect("field value"))
 }
 
-/// The redaction above and the acceptance in [`auth`] read the same list,
-/// so a field accepted for credentials is never printed.
+/// The redaction above and the acceptance in [`auth`] read the same list, so a field accepted for
+/// credentials is never printed.
 #[test]
 fn both_credential_headers_are_recognised() {
     assert!(auth::is_credential_field("proxy-authorization"));
     assert!(auth::is_credential_field("authorization"));
-    // The wire name is lowercase (RFC 9114 §4.2); the match does not lean
-    // on that having been enforced elsewhere.
+    // The wire name is lowercase (RFC 9114 §4.2); the match does not lean on that having been
+    // enforced elsewhere.
     assert!(auth::is_credential_field("Proxy-Authorization"));
     assert!(auth::is_credential_field("AUTHORIZATION"));
     assert!(!auth::is_credential_field("user-agent"));
@@ -49,17 +49,16 @@ fn no_credential_material_survives_redaction() {
     }
 }
 
-/// A value with no scheme at all is redacted whole: there is nothing to keep,
-/// and the bytes may well be a credential sent the wrong way round.
+/// A value with no scheme at all is redacted whole: there is nothing to keep, and the bytes may
+/// well be a credential sent the wrong way round.
 #[test]
 fn a_schemeless_value_is_redacted_whole() {
     assert_eq!(redact("dXNlcjE6czNjcmV0"), "<redacted 16 bytes>");
     assert_eq!(redact(""), "<redacted 0 bytes>");
 }
 
-/// The scheme is attacker-controlled, so it cannot be echoed unconditionally:
-/// this is what stops an unauthenticated peer writing arbitrary text, or a
-/// forged log line, into the log through it.
+/// The scheme is attacker-controlled, so it cannot be echoed unconditionally: this is what stops an
+/// unauthenticated peer writing arbitrary text, or a forged log line, into the log through it.
 #[test]
 fn an_untrustworthy_scheme_is_not_echoed() {
     let long = "S".repeat(17);
@@ -88,8 +87,7 @@ fn request_with(fields: &[(&str, &str)]) -> Request {
     request
 }
 
-/// A request with nothing wrong in its message is left to the later phases,
-/// credentials and all.
+/// A request with nothing wrong in its message is left to the later phases, credentials and all.
 #[test]
 fn an_ordinary_message_is_not_refused() {
     assert_eq!(refused_as_a_message(&request_with(&[])), None);
@@ -120,8 +118,7 @@ fn a_connection_specific_field_is_refused_by_name() {
     }
 }
 
-/// A third credential value is refused, and counted, whichever name it
-/// repeats.
+/// A third credential value is refused, and counted, whichever name it repeats.
 #[test]
 fn more_credential_values_than_allowed_are_refused() {
     let three = request_with(&[
@@ -135,8 +132,7 @@ fn more_credential_values_than_allowed_are_refused() {
     );
 }
 
-/// The field check is judged first, so a request failing both is refused
-/// for the field.
+/// The field check is judged first, so a request failing both is refused for the field.
 #[test]
 fn the_field_check_comes_before_the_credential_count() {
     let both = request_with(&[
@@ -151,10 +147,9 @@ fn the_field_check_comes_before_the_credential_count() {
     );
 }
 
-/// The request dump runs before the credentials check, so a peer that has
-/// not authenticated chooses how long its `:path` and `:method` are. Both
-/// are cut to what [`bounded`] keeps, like every other peer token a log line
-/// carries.
+/// The request dump runs before the credentials check, so a peer that has not authenticated chooses
+/// how long its `:path` and `:method` are. Both are cut to what [`bounded`] keeps, like every other
+/// peer token a log line carries.
 #[test]
 fn the_request_dump_bounds_the_peer_path_and_method() {
     let long_path = format!("/{}", "p".repeat(4096));
@@ -176,8 +171,8 @@ fn the_request_dump_bounds_the_peer_path_and_method() {
     );
 }
 
-/// The rest of the dump is the peer's too: `:authority`, `:scheme` and
-/// every header name and value are cut to what [`bounded`] keeps.
+/// The rest of the dump is the peer's too: `:authority`, `:scheme` and every header name and value
+/// are cut to what [`bounded`] keeps.
 #[test]
 fn the_request_dump_bounds_the_authority_scheme_and_headers() {
     let long_authority = format!("{}:443", "a".repeat(4096));
@@ -224,15 +219,14 @@ fn a_non_utf8_value_is_redacted_whole() {
 /// How long any one step of the connection tests below may take.
 const PROMPTLY: Duration = Duration::from_secs(10);
 
-/// The client's half of a test connection: its QUIC connection, and the
-/// HTTP/3 client on it.
+/// The client's half of a test connection: its QUIC connection, and the HTTP/3 client on it.
 struct Client {
     quic: quicapi::Connection,
     h3: h3api::ClientConnection,
 }
 
-/// Both HTTP/3 halves over one loopback connection, and the context the
-/// server's accept loop would build for its half.
+/// Both HTTP/3 halves over one loopback connection, and the context the server's accept loop would
+/// build for its half.
 async fn connected() -> (Client, h3api::Connection, Context) {
     let (quic, server) = crate::quic::tests::default_loopback_pair().await;
     let idle = Duration::from_secs(3);
@@ -284,9 +278,8 @@ async fn until_closed(context: &Context) {
         .expect("the connection closes");
 }
 
-/// A GOAWAY written on a connection the peer has already closed returns the
-/// peer's close, so the closing line grades what really ended it rather than
-/// reporting a drain.
+/// A GOAWAY written on a connection the peer has already closed returns the peer's close, so the
+/// closing line grades what really ended it rather than reporting a drain.
 #[tokio::test]
 async fn a_goaway_on_a_connection_the_peer_closed_returns_the_close() {
     let (client, mut connection, context) = connected().await;
@@ -305,9 +298,9 @@ async fn a_goaway_on_a_connection_the_peer_closed_returns_the_close() {
     );
 }
 
-/// A GOAWAY written on a connection this server closed for a recorded
-/// reason returns that reason: here the close for too many authentication
-/// failures, which a request task makes while the accept loop is elsewhere.
+/// A GOAWAY written on a connection this server closed for a recorded reason returns that reason:
+/// here the close for too many authentication failures, which a request task makes while the accept
+/// loop is elsewhere.
 #[tokio::test]
 async fn a_goaway_on_a_connection_closed_for_a_recorded_reason_returns_it() {
     let (client, mut connection, context) = connected().await;
@@ -338,17 +331,14 @@ async fn a_goaway_on_a_connection_closed_for_a_recorded_reason_returns_it() {
     );
 }
 
-/// When the shutdown finds a connection the peer has already closed, the
-/// accept loop returns the peer's close, so the closing line grades it as the
-/// close and not as a drain.
+/// When the shutdown finds a connection the peer has already closed, the accept loop returns the
+/// peer's close, so the closing line grades it as the close and not as a drain.
 ///
-/// The accept loop's shutdown arm is polled first, so the order is fixed by
-/// when the loop is polled. The loop is polled until the server's three
-/// unidirectional streams have reached the client, which is the last thing
-/// its HTTP/3 handshake writes, and then left parked while the client closes
-/// the connection with code 42. The shutdown fires once the server has seen
-/// the close, and the next poll takes the shutdown arm, whose GOAWAY write
-/// meets the close.
+/// The accept loop's shutdown arm is polled first, so the order is fixed by when the loop is
+/// polled. The loop is polled until the server's three unidirectional streams have reached the
+/// client, which is the last thing its HTTP/3 handshake writes, and then left parked while the
+/// client closes the connection with code 42. The shutdown fires once the server has seen the
+/// close, and the next poll takes the shutdown arm, whose GOAWAY write meets the close.
 #[tokio::test]
 async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
@@ -364,8 +354,8 @@ async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
     );
     let mut handled = std::pin::pin!(handled);
 
-    // The client's control stream and an empty SETTINGS frame, so the server
-    // reads an ordinary peer.
+    // The client's control stream and an empty SETTINGS frame, so the server reads an ordinary
+    // peer.
     let mut control = client
         .open_uni()
         .await

@@ -1,8 +1,8 @@
 //! Graceful shutdown (RFC 9114 §5.2 GOAWAY plus a bounded grace period).
 //!
-//! The property under test is not "the process exits" but "it exits without
-//! cutting anyone off": a tunnel that is mid-transfer when SIGTERM arrives must
-//! be allowed to finish, while new work is turned away immediately.
+//! The property under test is not "the process exits" but "it exits without cutting anyone off": a
+//! tunnel that is mid-transfer when SIGTERM arrives must be allowed to finish, while new work is
+//! turned away immediately.
 
 mod common;
 
@@ -16,19 +16,19 @@ use common::{
 };
 use volto::quicapi;
 
-/// The distance between consecutive client-initiated bidirectional stream ids
-/// (RFC 9000 §2.1), and so between one request and the next.
+/// The distance between consecutive client-initiated bidirectional stream ids (RFC 9000 §2.1), and
+/// so between one request and the next.
 const REQUEST_STREAM_STEP: u64 = 4;
 
-/// How long a server whose drain has nothing left to wait for may take to
-/// stop: far below the 300 s grace the tests that use it configure.
+/// How long a server whose drain has nothing left to wait for may take to stop: far below the 300 s
+/// grace the tests that use it configure.
 const PROMPT_STOP: Duration = Duration::from_secs(15);
 
-/// A tunnel that is in use when the signal arrives keeps working, the server
-/// waits for it rather than dropping it, and the drain ends when it ends.
+/// A tunnel that is in use when the signal arrives keeps working, the server waits for it rather
+/// than dropping it, and the drain ends when it ends.
 ///
-/// The grace period is 300 s and the stop is allowed 15 s, so a drain that
-/// waited out the grace instead of noticing the last tunnel end fails here.
+/// The grace period is 300 s and the stop is allowed 15 s, so a drain that waited out the grace
+/// instead of noticing the last tunnel end fails here.
 #[tokio::test]
 async fn an_established_tunnel_survives_goaway_and_finishes() {
     let mut server =
@@ -42,8 +42,8 @@ async fn an_established_tunnel_survives_goaway_and_finishes() {
 
     server.shutdown();
 
-    // The GOAWAY does not touch this tunnel: it must still carry data in both
-    // directions afterwards.
+    // The GOAWAY does not touch this tunnel: it must still carry data in both directions
+    // afterwards.
     echoes(&mut stream, b"after!").await;
 
     // Once the client is done, the server finishes its side and stops.
@@ -52,8 +52,7 @@ async fn an_established_tunnel_survives_goaway_and_finishes() {
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
-/// A UDP session is drained on the same terms as a TCP tunnel, and ends the
-/// drain the same way.
+/// A UDP session is drained on the same terms as a TCP tunnel, and ends the drain the same way.
 #[tokio::test]
 async fn an_established_udp_session_survives_goaway() {
     let mut server =
@@ -65,8 +64,8 @@ async fn an_established_udp_session_survives_goaway() {
 
     server.shutdown();
 
-    // Datagrams still flow: they do not go through the request stream at all, so
-    // this is a genuinely separate path from the TCP case above.
+    // Datagrams still flow: they do not go through the request stream at all, so this is a
+    // genuinely separate path from the TCP case above.
     let echoed = udp_round_trip(&client, qsid, b"still here").await;
     assert_eq!(
         &echoed[..],
@@ -79,31 +78,30 @@ async fn an_established_udp_session_survives_goaway() {
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
-/// The GOAWAY names the first request the server will not serve, and a stream
-/// opened past it is rejected on the wire.
+/// The GOAWAY names the first request the server will not serve, and a stream opened past it is
+/// rejected on the wire.
 ///
-/// Raw QUIC streams rather than the test client, because that client refuses
-/// to open a request once it has seen a GOAWAY. Everything asserted here is the
-/// server's: the identifier it chose, and the two error codes it puts on the
-/// stream.
+/// Raw QUIC streams rather than the test client, because that client refuses to open a request once
+/// it has seen a GOAWAY. Everything asserted here is the server's: the identifier it chose, and the
+/// two error codes it puts on the stream.
 ///
-/// RFC 9114 §5.2: "Requests or pushes with the indicated identifier or greater
-/// are rejected (Section 4.1.1) by the sender of the GOAWAY."
+/// RFC 9114 §5.2: "Requests or pushes with the indicated identifier or greater are rejected
+/// (Section 4.1.1) by the sender of the GOAWAY."
 #[tokio::test]
 async fn a_request_stream_past_the_goaway_identifier_is_rejected() {
     let mut server = TestServer::start().await;
     let target = spawn_echo_target().await;
     let mut client = H3Client::connect(&server).await;
 
-    // One tunnel, so the connection has something to drain and stays open while
-    // the rejection below is asserted.
+    // One tunnel, so the connection has something to drain and stays open while the rejection below
+    // is asserted.
     let mut held = open_tcp_tunnel(&mut client, &target.to_string()).await;
     let last_accepted = held.id();
 
     server.shutdown();
 
-    // The identifier is four past the last request the server accepted: that
-    // request is untouched, and everything from the next stream on is refused.
+    // The identifier is four past the last request the server accepted: that request is untouched,
+    // and everything from the next stream on is refused.
     let identifier = client.await_goaway().await;
     assert_eq!(
         identifier,
@@ -111,8 +109,8 @@ async fn a_request_stream_past_the_goaway_identifier_is_rejected() {
         "the GOAWAY must name the first request the server will not serve"
     );
 
-    // A request stream at the identifier, carrying a CONNECT the server would
-    // otherwise have served -- the same target the tunnel above is using.
+    // A request stream at the identifier, carrying a CONNECT the server would otherwise have served
+    // -- the same target the tunnel above is using.
     let (mut send, mut recv) = client
         .quic
         .open_bi()
@@ -143,8 +141,8 @@ async fn a_request_stream_past_the_goaway_identifier_is_rejected() {
         other => panic!("expected the response side to be reset, got {other:?}"),
     }
 
-    // And the request side is stopped rather than read, so the client is not
-    // left writing a body nobody will look at.
+    // And the request side is stopped rather than read, so the client is not left writing a body
+    // nobody will look at.
     let stopped = tokio::time::timeout(TIMEOUT, send.stopped())
         .await
         .expect("the server stopped the request side")
@@ -155,28 +153,26 @@ async fn a_request_stream_past_the_goaway_identifier_is_rejected() {
         "expected STOP_SENDING with H3_REQUEST_REJECTED (0x10b)"
     );
 
-    // Rejecting a late request does not disturb the tunnel that was already
-    // open, which is the whole reason a GOAWAY has an identifier at all.
+    // Rejecting a late request does not disturb the tunnel that was already open, which is the
+    // whole reason a GOAWAY has an identifier at all.
     echoes(&mut held, b"alive").await;
 
     close_and_drain(&mut held).await;
     server.wait_until_stopped(STOP_TIMEOUT).await;
 }
 
-/// A request the GOAWAY promised to serve is still served once its headers
-/// arrive.
+/// A request the GOAWAY promised to serve is still served once its headers arrive.
 ///
-/// RFC 9114 §5.2 makes the identifier the *first* request that will not be
-/// served, so everything below it was accepted and must be carried out. The
-/// interesting one is a request accepted before the signal whose HEADERS frame
-/// only completes after it: it reaches the dispatch path while the connection is
-/// already draining, which is the one moment the tunnel quota is asked for a
-/// slot mid-drain.
+/// RFC 9114 §5.2 makes the identifier the *first* request that will not be served, so everything
+/// below it was accepted and must be carried out. The interesting one is a request accepted before
+/// the signal whose HEADERS frame only completes after it: it reaches the dispatch path while the
+/// connection is already draining, which is the one moment the tunnel quota is asked for a slot
+/// mid-drain.
 ///
-/// No sleeps anywhere: quinn hands remote streams to the application in
-/// ascending id order, and receiving a frame for one stream implicitly opens
-/// every lower-numbered one (RFC 9000 §3.2), so the server answering the *later*
-/// stream is proof it accepted the earlier, half-written one first.
+/// No sleeps anywhere: quinn hands remote streams to the application in ascending id order, and
+/// receiving a frame for one stream implicitly opens every lower-numbered one (RFC 9000 §3.2), so
+/// the server answering the *later* stream is proof it accepted the earlier, half-written one
+/// first.
 #[tokio::test]
 async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
     use common::rawstream::{read_frame, status_of};
@@ -188,9 +184,9 @@ async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
     // Something to drain, so the GOAWAY finds a connection mid-work.
     let held = open_tcp_tunnel(&mut client, &target.to_string()).await;
 
-    // The request under test, opened now and completed later: the HEADERS frame
-    // type byte alone, which is enough for the server to accept the stream and
-    // not enough for it to read a request off it.
+    // The request under test, opened now and completed later: the HEADERS frame type byte alone,
+    // which is enough for the server to accept the stream and not enough for it to read a request
+    // off it.
     let request = common::rawstream::connect_headers_frame(&target.to_string());
     let (mut late_send, mut late_recv) = client
         .quic
@@ -203,8 +199,8 @@ async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
         .await
         .expect("send the HEADERS frame type");
 
-    // A later stream, written whole: the server's answer to it is what proves
-    // the half-written stream above was accepted first.
+    // A later stream, written whole: the server's answer to it is what proves the half-written
+    // stream above was accepted first.
     let (mut probe_send, mut probe_recv) = client
         .quic
         .open_bi()
@@ -245,8 +241,7 @@ async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
         "a request below the GOAWAY identifier must still get its tunnel"
     );
 
-    // And it is a working tunnel, not just a 200: the drain must not have left
-    // it half-built.
+    // And it is a working tunnel, not just a 200: the drain must not have left it half-built.
     late_send
         .write_all(&frame_data(b"late"))
         .await
@@ -262,42 +257,39 @@ async fn a_request_below_the_goaway_identifier_is_served_during_the_drain() {
 
 /// The same promise, with no tunnel open to keep the connection alive for it.
 ///
-/// [`a_request_below_the_goaway_identifier_is_served_during_the_drain`] holds a
-/// tunnel open throughout. This test is about the interleaving without one: a
-/// request stream is accepted the instant the peer opens it, and does not take a
-/// tunnel slot until its headers have arrived and its credentials have been
-/// checked, so between those two points it is a request the server has committed
-/// to and the tunnel count cannot see. A drain that watches only the tunnel count
-/// reads "nothing left to do" and closes the connection out from under it.
+/// [`a_request_below_the_goaway_identifier_is_served_during_the_drain`] holds a tunnel open
+/// throughout. This test is about the interleaving without one: a request stream is accepted the
+/// instant the peer opens it, and does not take a tunnel slot until its headers have arrived and
+/// its credentials have been checked, so between those two points it is a request the server has
+/// committed to and the tunnel count cannot see. A drain that watches only the tunnel count reads
+/// "nothing left to do" and closes the connection out from under it.
 ///
-/// The order that breaks it is the last tunnel ending while such a request is
-/// still being read — which is not exotic at all, since a client that has been
-/// told to take its new work elsewhere is closing its tunnels precisely then.
+/// The order that breaks it is the last tunnel ending while such a request is still being read —
+/// which is not exotic at all, since a client that has been told to take its new work elsewhere is
+/// closing its tunnels precisely then.
 ///
-/// The ordering is established without sleeps, exactly as in the test above, and
-/// the request that establishes it is one the server answers *without* taking a
-/// tunnel slot: a connection-specific field is refused with 400 before the quota
-/// is asked for anything (RFC 9110 §7.6.1, judged by `tunnel::route`'s caller).
-/// So when the GOAWAY goes out this connection has accepted three requests and
-/// holds exactly one tunnel — the one the test then closes.
+/// The ordering is established without sleeps, exactly as in the test above, and the request that
+/// establishes it is one the server answers *without* taking a tunnel slot: a connection-specific
+/// field is refused with 400 before the quota is asked for anything (RFC 9110 §7.6.1, judged by
+/// `tunnel::route`'s caller). So when the GOAWAY goes out this connection has accepted three
+/// requests and holds exactly one tunnel — the one the test then closes.
 #[tokio::test]
 async fn a_promised_request_outlives_the_last_tunnel_on_the_connection() {
     use common::rawstream::{headers_frame, read_frame, status_of};
 
-    // Long enough that what this test measures is the drain rather than the
-    // grace period, and short enough to stay inside `STOP_TIMEOUT`.
+    // Long enough that what this test measures is the drain rather than the grace period, and short
+    // enough to stay inside `STOP_TIMEOUT`.
     let mut server = TestServer::start_with(&format!("shutdown_grace = 15\n{ALLOW_PRIVATE}")).await;
     let target = spawn_echo_target().await;
     let authority = target.to_string();
     let mut client = H3Client::connect(&server).await;
 
-    // The only tunnel on the connection, and so the whole of what a
-    // tunnel-counting drain can see.
+    // The only tunnel on the connection, and so the whole of what a tunnel-counting drain can see.
     let mut held = open_tcp_tunnel(&mut client, &authority).await;
 
-    // The request under test, opened now and completed later: the HEADERS frame
-    // type byte alone, which is enough for the server to accept the stream and
-    // not enough for it to read a request off it.
+    // The request under test, opened now and completed later: the HEADERS frame type byte alone,
+    // which is enough for the server to accept the stream and not enough for it to read a request
+    // off it.
     let request = connect_headers_frame(&authority);
     let (mut late_send, mut late_recv) = client
         .quic
@@ -310,8 +302,8 @@ async fn a_promised_request_outlives_the_last_tunnel_on_the_connection() {
         .await
         .expect("send the HEADERS frame type");
 
-    // The ordering probe: a request the server answers in full and for which it
-    // never takes a tunnel slot, so the tunnel count is still one afterwards.
+    // The ordering probe: a request the server answers in full and for which it never takes a
+    // tunnel slot, so the tunnel count is still one afterwards.
     let refused = headers_frame([
         (b":method".as_slice(), b"CONNECT".as_slice()),
         (b":authority", authority.as_bytes()),
@@ -348,14 +340,13 @@ async fn a_promised_request_outlives_the_last_tunnel_on_the_connection() {
          so this test is no longer about a promised request"
     );
 
-    // The last tunnel goes. What is left on the connection is one request the
-    // GOAWAY promised to serve and no tunnel slot anywhere.
+    // The last tunnel goes. What is left on the connection is one request the GOAWAY promised to
+    // serve and no tunnel slot anywhere.
     close_and_drain(&mut held).await;
 
-    // The drain must still be waiting. Two seconds is three orders of magnitude
-    // over the microseconds a connection with nothing left to do takes to close
-    // itself on loopback, so a failure here is the drain having decided it was
-    // finished rather than a slow machine.
+    // The drain must still be waiting. Two seconds is three orders of magnitude over the
+    // microseconds a connection with nothing left to do takes to close itself on loopback, so a
+    // failure here is the drain having decided it was finished rather than a slow machine.
     let closed = tokio::time::timeout(Duration::from_secs(2), client.quic.closed()).await;
     assert!(
         closed.is_err(),
@@ -393,8 +384,8 @@ fn frame_data(payload: &[u8]) -> Vec<u8> {
     common::rawstream::frame(0x00, payload)
 }
 
-/// A client that never closes its tunnel must not be able to hold the process
-/// open: the grace period expires and the endpoint closes anyway.
+/// A client that never closes its tunnel must not be able to hold the process open: the grace
+/// period expires and the endpoint closes anyway.
 #[tokio::test]
 async fn the_grace_period_bounds_the_wait() {
     let mut server = TestServer::start_with(&format!("shutdown_grace = 1\n{ALLOW_PRIVATE}")).await;
@@ -412,17 +403,15 @@ async fn the_grace_period_bounds_the_wait() {
     let started = std::time::Instant::now();
     server.shutdown();
 
-    // The server stops on its own, one second later, without the tunnel ever
-    // being closed by the client.
+    // The server stops on its own, one second later, without the tunnel ever being closed by the
+    // client.
     server.wait_until_stopped(STOP_TIMEOUT).await;
 
-    // Timed, because `STOP_TIMEOUT` is twenty seconds and any stop under it
-    // would otherwise pass -- including one that ignored `shutdown_grace`
-    // altogether. Four seconds is comfortably over the configured one plus the
-    // endpoint's close flush, and comfortably under the five-second default
-    // this guards against creeping back in, which is the regression its
-    // neighbour `a_zero_grace_period_closes_everything_at_once` names on the
-    // other side of the same rule.
+    // Timed, because `STOP_TIMEOUT` is twenty seconds and any stop under it would otherwise pass --
+    // including one that ignored `shutdown_grace` altogether. Four seconds is comfortably over the
+    // configured one plus the endpoint's close flush, and comfortably under the five-second default
+    // this guards against creeping back in, which is the regression its neighbour
+    // `a_zero_grace_period_closes_everything_at_once` names on the other side of the same rule.
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(4),
@@ -430,8 +419,8 @@ async fn the_grace_period_bounds_the_wait() {
          client never closes; stopping took {elapsed:?}"
     );
 
-    // And the client is told, rather than left to time out: the endpoint sends
-    // CONNECTION_CLOSE on the way out.
+    // And the client is told, rather than left to time out: the endpoint sends CONNECTION_CLOSE on
+    // the way out.
     tokio::time::timeout(TIMEOUT, client.quic.closed())
         .await
         .expect("the client learns the connection is closed");
@@ -439,12 +428,11 @@ async fn the_grace_period_bounds_the_wait() {
 
 /// `shutdown_grace = 0` is the documented "close everything at once".
 ///
-/// The other side of [`the_grace_period_bounds_the_wait`]: that one proves the
-/// grace period is an upper bound on the wait, this one that it is the whole of
-/// it. The tunnel below is held open and in use, so a drain that waited for
-/// anything at all would still be waiting -- the endpoint's own close flush is
-/// then all that stands between the signal and the process ending, and it is
-/// bounded at one second.
+/// The other side of [`the_grace_period_bounds_the_wait`]: that one proves the grace period is an
+/// upper bound on the wait, this one that it is the whole of it. The tunnel below is held open and
+/// in use, so a drain that waited for anything at all would still be waiting -- the endpoint's own
+/// close flush is then all that stands between the signal and the process ending, and it is bounded
+/// at one second.
 #[tokio::test]
 async fn a_zero_grace_period_closes_everything_at_once() {
     let mut server = TestServer::start_with(&format!("shutdown_grace = 0\n{ALLOW_PRIVATE}")).await;
@@ -481,13 +469,13 @@ async fn an_idle_server_stops_promptly() {
     let _client = H3Client::connect(&server).await;
 
     server.shutdown();
-    // Far below the 300s grace period, which would otherwise be an upper bound
-    // on how long an idle process takes to stop.
+    // Far below the 300s grace period, which would otherwise be an upper bound on how long an idle
+    // process takes to stop.
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
-/// Shutdown before anything ever connects has to work too — the case a failed
-/// deployment hits when it starts and stops the service in quick succession.
+/// Shutdown before anything ever connects has to work too — the case a failed deployment hits when
+/// it starts and stops the service in quick succession.
 #[tokio::test]
 async fn a_server_with_no_connections_stops() {
     let mut server = TestServer::start_with("shutdown_grace = 300\n").await;
@@ -497,23 +485,21 @@ async fn a_server_with_no_connections_stops() {
 
 /// A peer that will not take the GOAWAY must not cost the whole grace period.
 ///
-/// The exact twin of [`an_idle_server_stops_promptly`] above: one connection,
-/// no tunnels, nothing to drain, a grace period nobody should ever reach. The
-/// only difference is the client's flow-control window, which is set to exactly
-/// the 19 bytes of the server's own control preface — so the HTTP/3 handshake
-/// fits and the GOAWAY behind it does not — and the fact that this client never
-/// reads that stream, so the window never reopens.
+/// The exact twin of [`an_idle_server_stops_promptly`] above: one connection, no tunnels, nothing
+/// to drain, a grace period nobody should ever reach. The only difference is the client's
+/// flow-control window, which is set to exactly the 19 bytes of the server's own control preface —
+/// so the HTTP/3 handshake fits and the GOAWAY behind it does not — and the fact that this client
+/// never reads that stream, so the window never reopens.
 ///
-/// The GOAWAY write is a `select!` arm of the connection's accept loop, so a
-/// write parked on the peer's flow control parks the loop with it: the drain
-/// that would have noticed "no tunnels left, this connection is finished" is
-/// never polled again, and the whole process waits out `shutdown_grace` for one
-/// peer that is under no obligation to read anything. Every other write in this
-/// server that depends on the peer taking it is bounded by one idle timeout
+/// The GOAWAY write is a `select!` arm of the connection's accept loop, so a write parked on the
+/// peer's flow control parks the loop with it: the drain that would have noticed "no tunnels left,
+/// this connection is finished" is never polled again, and the whole process waits out
+/// `shutdown_grace` for one peer that is under no obligation to read anything. Every other write in
+/// this server that depends on the peer taking it is bounded by one idle timeout
 /// (`h3api::Stream::respond_within`); this one is too.
 ///
-/// The connection's closing line grades the ending as a drain: the GOAWAY was
-/// given up on, and the connection had nothing left to serve.
+/// The connection's closing line grades the ending as a drain: the GOAWAY was given up on, and the
+/// connection had nothing left to serve.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
     let buffer = common::SharedBuffer::shared(FILTER);
@@ -523,9 +509,9 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
     ))
     .await;
 
-    // 19 bytes is the server's control preface exactly. The keep-alive is what
-    // makes this a test of the application's own deadline: with it, the QUIC
-    // idle timeout can never be the thing that ends the connection.
+    // 19 bytes is the server's control preface exactly. The keep-alive is what makes this a test of
+    // the application's own deadline: with it, the QUIC idle timeout can never be the thing that
+    // ends the connection.
     let mut transport = quicapi::TransportConfig::default();
     transport.stream_receive_window(19u32.into());
     transport.keep_alive_interval(Some(Duration::from_millis(100)));
@@ -535,11 +521,10 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
         .await
         .expect("handshake");
 
-    // A control stream of our own (its type, then an empty SETTINGS), so the
-    // server sees an ordinary HTTP/3 peer rather than one it could refuse for
-    // something else. Written by hand because this peer must never read the
-    // server's control stream, and `H3Client` reads it for the life of the
-    // connection.
+    // A control stream of our own (its type, then an empty SETTINGS), so the server sees an
+    // ordinary HTTP/3 peer rather than one it could refuse for something else. Written by hand
+    // because this peer must never read the server's control stream, and `H3Client` reads it for
+    // the life of the connection.
     let mut control = quic
         .open_uni()
         .await
@@ -551,9 +536,9 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
         .await
         .expect("write the client control preface");
 
-    // The server's control stream arriving means its preface has been sent.
-    // It is accepted and never read, so the window stays shut; dropping it
-    // would stop the stream and fail the GOAWAY write at once.
+    // The server's control stream arriving means its preface has been sent. It is accepted and
+    // never read, so the window stays shut; dropping it would stop the stream and fail the GOAWAY
+    // write at once.
     let _server_control = tokio::time::timeout(TIMEOUT, quic.accept_uni())
         .await
         .expect("the server opens its control stream")
@@ -565,8 +550,8 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
     server.shutdown();
     server.wait_until_stopped(STOP_TIMEOUT).await;
 
-    // One idle timeout for the GOAWAY write and the endpoint's close flush come
-    // to about two seconds. Five is above that and far below the 300 s grace.
+    // One idle timeout for the GOAWAY write and the endpoint's close flush come to about two
+    // seconds. Five is above that and far below the 300 s grace.
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(5),
@@ -583,30 +568,26 @@ async fn a_peer_that_will_not_take_a_goaway_does_not_hold_up_shutdown() {
     );
 }
 
-/// A name lookup parked on the blocking pool does not hold the process past the
-/// shutdown bound.
+/// A name lookup parked on the blocking pool does not hold the process past the shutdown bound.
 ///
-/// The mechanism this is about is not the accept loop's, which the cases above
-/// cover, but the exit that follows it. Name resolution runs `getaddrinfo` on
-/// the runtime's blocking pool and cannot be cancelled, so a thread stays there
-/// until the stub resolver gives up, tens of seconds where a nameserver answers
-/// nothing (D90). tokio documents dropping a runtime as blocking indefinitely
-/// for blocking tasks that have started, so a plain drop would make the exit as
-/// long as the slowest lookup a client asked for, and `script/masque.service`
-/// turns anything past `TimeoutStopSec` into a
-/// SIGKILL.
+/// The mechanism this is about is not the accept loop's, which the cases above cover, but the exit
+/// that follows it. Name resolution runs `getaddrinfo` on the runtime's blocking pool and cannot be
+/// cancelled, so a thread stays there until the stub resolver gives up, tens of seconds where a
+/// nameserver answers nothing (D90). tokio documents dropping a runtime as blocking indefinitely
+/// for blocking tasks that have started, so a plain drop would make the exit as long as the slowest
+/// lookup a client asked for, and `script/masque.service` turns anything past `TimeoutStopSec` into
+/// a SIGKILL.
 ///
-/// What is asserted is [`volto::shutdown::stop_runtime`], the call the binary
-/// makes after `block_on` returns, against a blocking task standing in for the
-/// resolver: it is spawned the same way, it has genuinely started before the
-/// signal, and it outlasts the bound by a wide margin. The stand-in is a sleep
-/// rather than a real black-holed lookup because a lookup's duration is the host
-/// resolver's to decide and differs between macOS and Linux, while what is under
-/// test is the wait, not the resolver.
+/// What is asserted is [`volto::shutdown::stop_runtime`], the call the binary makes after
+/// `block_on` returns, against a blocking task standing in for the resolver: it is spawned the same
+/// way, it has genuinely started before the signal, and it outlasts the bound by a wide margin. The
+/// stand-in is a sleep rather than a real black-holed lookup because a lookup's duration is the
+/// host resolver's to decide and differs between macOS and Linux, while what is under test is the
+/// wait, not the resolver.
 ///
 /// The wait measured is the one after the server has stopped, which is
-/// `volto::shutdown::EXIT_SLACK` whatever the grace period. The grace period is
-/// zero so the drain before it is short.
+/// `volto::shutdown::EXIT_SLACK` whatever the grace period. The grace period is zero so the drain
+/// before it is short.
 #[test]
 fn a_parked_name_lookup_does_not_hold_the_exit_past_the_bound() {
     /// How long the stand-in for `getaddrinfo` stays on its thread.
@@ -629,8 +610,8 @@ fn a_parked_name_lookup_does_not_hold_the_exit_past_the_bound() {
         let mut server =
             TestServer::start_with(&format!("shutdown_grace = 0\n{ALLOW_PRIVATE}")).await;
 
-        // Started, not merely spawned: tokio waits only for blocking tasks that
-        // have begun running, so a task still in the queue would prove nothing.
+        // Started, not merely spawned: tokio waits only for blocking tasks that have begun running,
+        // so a task still in the queue would prove nothing.
         let (started, has_started) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _ = started.send(());
@@ -656,13 +637,12 @@ fn a_parked_name_lookup_does_not_hold_the_exit_past_the_bound() {
 /// The filter of the tests here that read the server's lines: the shipped one.
 const FILTER: &str = "volto=info";
 
-/// A violation that ends a draining connection, and with it the connection's
-/// last tunnel, is reported as the violation it is and not as a drain.
+/// A violation that ends a draining connection, and with it the connection's last tunnel, is
+/// reported as the violation it is and not as a drain.
 ///
-/// The close wakes two arms of the connection's accept loop at once: the
-/// accept, which returns the violation, and the wait for the last tunnel,
-/// which the close ends. Whichever the loop takes decides the closing line.
-/// Several connections are driven, because the two wake-ups race.
+/// The close wakes two arms of the connection's accept loop at once: the accept, which returns the
+/// violation, and the wait for the last tunnel, which the close ends. Whichever the loop takes
+/// decides the closing line. Several connections are driven, because the two wake-ups race.
 #[tokio::test]
 async fn a_violation_during_the_drain_is_not_reported_as_a_drain() {
     let buffer = common::SharedBuffer::shared(FILTER);
@@ -679,8 +659,8 @@ async fn a_violation_during_the_drain_is_not_reported_as_a_drain() {
         server.shutdown();
         client.await_goaway().await;
 
-        // Only a server may open a push stream (RFC 9114 §6.2.2), so the
-        // stream type is the whole offence.
+        // Only a server may open a push stream (RFC 9114 §6.2.2), so the stream type is the whole
+        // offence.
         let _push =
             common::rawstream::open_uni_stream(&client.quic, common::rawstream::STREAM_PUSH, &[])
                 .await;
@@ -696,8 +676,8 @@ async fn a_violation_during_the_drain_is_not_reported_as_a_drain() {
     }
 }
 
-/// D127: the two lines a draining connection writes carry its `remote`, the
-/// GOAWAY going out and the last tunnel ending.
+/// D127: the two lines a draining connection writes carry its `remote`, the GOAWAY going out and
+/// the last tunnel ending.
 #[tokio::test]
 async fn the_drain_lines_carry_the_remote() {
     let buffer = common::SharedBuffer::shared(FILTER);
@@ -731,13 +711,12 @@ async fn the_drain_lines_carry_the_remote() {
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
-/// A connection still open when the grace period ends is closed by the
-/// server, and its closing line says so: one line, at INFO, with a reason of
-/// its own rather than an error or a drain.
+/// A connection still open when the grace period ends is closed by the server, and its closing line
+/// says so: one line, at INFO, with a reason of its own rather than an error or a drain.
 ///
-/// The grace is 2 s, which no other test in this binary uses. The line that
-/// says the grace expired names no server, and the log buffer is shared by
-/// every test here, so `grace_secs=2` is what makes that line this server's.
+/// The grace is 2 s, which no other test in this binary uses. The line that says the grace expired
+/// names no server, and the log buffer is shared by every test here, so `grace_secs=2` is what
+/// makes that line this server's.
 #[tokio::test]
 async fn a_connection_cut_when_the_grace_ends_is_logged_once_as_cut() {
     let buffer = common::SharedBuffer::shared(FILTER);

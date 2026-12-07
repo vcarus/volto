@@ -1,10 +1,9 @@
 //! The server must advertise extended CONNECT and HTTP Datagrams.
 //!
-//! Surge validates the server's SETTINGS frame during connection setup and
-//! disconnects if either capability is missing, so this is asserted on the wire
-//! rather than through the server's own configuration: the test reads the
-//! server's HTTP/3 control stream as a raw QUIC stream and decodes the SETTINGS
-//! frame itself.
+//! Surge validates the server's SETTINGS frame during connection setup and disconnects if either
+//! capability is missing, so this is asserted on the wire rather than through the server's own
+//! configuration: the test reads the server's HTTP/3 control stream as a raw QUIC stream and
+//! decodes the SETTINGS frame itself.
 
 mod common;
 
@@ -33,11 +32,11 @@ use volto::varint;
 /// The value the server must advertise, matching `h3api::MAX_FIELD_SECTION_SIZE`.
 const EXPECTED_MAX_FIELD_SECTION_SIZE: u64 = 64 * 1024;
 
-/// The server's SETTINGS carry extended CONNECT, HTTP Datagrams and a
-/// header-size limit, and the limit is a real one.
+/// The server's SETTINGS carry extended CONNECT, HTTP Datagrams and a header-size limit, and the
+/// limit is a real one.
 ///
-/// Advertise no limit and an unauthenticated peer's header block is buffered
-/// and decoded in full before the server can look at it.
+/// Advertise no limit and an unauthenticated peer's header block is buffered and decoded in full
+/// before the server can look at it.
 #[tokio::test]
 async fn server_advertises_extended_connect_datagrams_and_a_header_limit() {
     let server = TestServer::start().await;
@@ -67,16 +66,14 @@ async fn server_advertises_extended_connect_datagrams_and_a_header_limit() {
     assert_eq!(advertised, EXPECTED_MAX_FIELD_SECTION_SIZE, "{settings:?}");
 }
 
-/// A client that respects SETTINGS never sends an oversized field section, so
-/// this asserts what happens to the one that does not.
+/// A client that respects SETTINGS never sends an oversized field section, so this asserts what
+/// happens to the one that does not.
 ///
-/// Driven on a raw QUIC stream on purpose: the shared test client checks the
-/// advertised limit before it sends, and a test that stopped there would be
-/// asserting the client's arithmetic rather than the server's answer. What the
-/// server owes the peer is RFC 9114 §4.2.2's — "A server that receives a larger
-/// header section than it is willing to handle can send an HTTP 431 (Request
-/// Header Fields Too Large) status code" — followed by declining to read the
-/// rest of it.
+/// Driven on a raw QUIC stream on purpose: the shared test client checks the advertised limit
+/// before it sends, and a test that stopped there would be asserting the client's arithmetic rather
+/// than the server's answer. What the server owes the peer is RFC 9114 §4.2.2's — "A server that
+/// receives a larger header section than it is willing to handle can send an HTTP 431 (Request
+/// Header Fields Too Large) status code" — followed by declining to read the rest of it.
 #[tokio::test]
 async fn an_oversized_header_section_is_refused() {
     let server = TestServer::start().await;
@@ -84,8 +81,8 @@ async fn an_oversized_header_section_is_refused() {
 
     let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
 
-    // Twice the advertised limit, declared in the frame header: the server
-    // refuses it from the length alone, so the payload never has to be sent.
+    // Twice the advertised limit, declared in the frame header: the server refuses it from the
+    // length alone, so the payload never has to be sent.
     let mut frame = BytesMut::new();
     varint::put_varint(&mut frame, FRAME_HEADERS);
     varint::put_varint(&mut frame, 2 * EXPECTED_MAX_FIELD_SECTION_SIZE);
@@ -118,17 +115,16 @@ async fn an_oversized_header_section_is_refused() {
         "the peer must be told which rule its request broke"
     );
 
-    // The connection survives it: one oversized request is a stream-level
-    // problem, not a reason to drop everything else on the connection.
+    // The connection survives it: one oversized request is a stream-level problem, not a reason to
+    // drop everything else on the connection.
     still_serving(&connection).await;
 }
 
-/// The shared test client refuses an oversized field section on its first
-/// request, before it can have read the server's SETTINGS.
+/// The shared test client refuses an oversized field section on its first request, before it can
+/// have read the server's SETTINGS.
 ///
-/// A harness check: the client starts from the limit this server advertises,
-/// so a test's first request is judged as its later ones are, and an
-/// oversized one never reaches the server.
+/// A harness check: the client starts from the limit this server advertises, so a test's first
+/// request is judged as its later ones are, and an oversized one never reaches the server.
 #[tokio::test]
 async fn the_test_client_refuses_an_oversized_first_request() {
     let server = TestServer::start().await;
@@ -158,13 +154,12 @@ async fn server_negotiates_the_h3_alpn() {
     );
 }
 
-/// A server whose `alpn` list has no `h3` serves a client that offers one of
-/// the listed identifiers, and refuses a client that offers `h3` alone.
+/// A server whose `alpn` list has no `h3` serves a client that offers one of the listed
+/// identifiers, and refuses a client that offers `h3` alone.
 ///
-/// ALPN is compared byte for byte during the handshake, and nothing after it
-/// reads which identifier was chosen: the connection carries HTTP/3 under
-/// either name. So the startup warning for such a list is about clients left
-/// at `h3`, and the first half here is why it cannot say "every client".
+/// ALPN is compared byte for byte during the handshake, and nothing after it reads which identifier
+/// was chosen: the connection carries HTTP/3 under either name. So the startup warning for such a
+/// list is about clients left at `h3`, and the first half here is why it cannot say "every client".
 #[tokio::test]
 async fn a_server_without_h3_in_its_alpn_list_serves_only_a_client_offering_a_listed_identifier() {
     const LISTED: &str = "volto-test";
@@ -180,8 +175,8 @@ async fn a_server_without_h3_in_its_alpn_list_serves_only_a_client_offering_a_li
     let mut tunnel = open_tcp_tunnel(&mut client, &target.to_string()).await;
     echoes(&mut tunnel, b"HTTP/3 under another ALPN identifier").await;
 
-    // no_application_protocol is TLS alert 120 (RFC 7301, section 3.2), which
-    // QUIC carries as the transport error 0x0100 + 120 (RFC 9001, section 4.8).
+    // no_application_protocol is TLS alert 120 (RFC 7301, section 3.2), which QUIC carries as the
+    // transport error 0x0100 + 120 (RFC 9001, section 4.8).
     let left_at_h3 = client_endpoint(&server.ca, &["h3"]);
     match finish_connect(&left_at_h3, server.addr).await {
         Err(quicapi::ConnectionError::ConnectionClosed(close)) => assert_eq!(
@@ -195,8 +190,8 @@ async fn a_server_without_h3_in_its_alpn_list_serves_only_a_client_offering_a_li
 
 /// The QUIC transport parameter behind HTTP Datagrams must be advertised too.
 ///
-/// `max_datagram_size` reports what the *peer* is willing to receive, so a
-/// `Some` here means the server sent `max_datagram_frame_size`.
+/// `max_datagram_size` reports what the *peer* is willing to receive, so a `Some` here means the
+/// server sent `max_datagram_frame_size`.
 #[tokio::test]
 async fn server_advertises_max_datagram_frame_size() {
     let server = TestServer::start().await;
@@ -208,29 +203,27 @@ async fn server_advertises_max_datagram_frame_size() {
     );
 }
 
-/// The control stream must *open* with SETTINGS — a frame the server skips is
-/// still a frame, and so is one that carries nothing.
+/// The control stream must *open* with SETTINGS — a frame the server skips is still a frame, and so
+/// is one that carries nothing.
 ///
-/// These are the two a greasing peer is most likely to send first, and neither
-/// leaves a payload for the control-stream rules to judge.
+/// These are the two a greasing peer is most likely to send first, and neither leaves a payload for
+/// the control-stream rules to judge.
 #[tokio::test]
 async fn a_frame_before_settings_ends_the_connection() {
     const GREASE: u64 = rawstream::grease_type(4);
 
     for (name, first) in [
         ("a grease frame", rawstream::frame(GREASE, b"skip me")),
-        // Empty on purpose: the decoder's "no bytes yet" state and an empty
-        // frame are the same `remaining == 0`, and telling them apart is what
-        // makes this case reportable at all.
+        // Empty on purpose: the decoder's "no bytes yet" state and an empty frame are the same
+        // `remaining == 0`, and telling them apart is what makes this case reportable at all.
         ("an empty DATA frame", rawstream::frame(FRAME_DATA, b"")),
     ] {
         let server = TestServer::start().await;
         let (_endpoint, connection) = connect_quic(&server).await;
 
         let mut control = first;
-        // A perfectly good SETTINGS frame, second. The rule is about order, and
-        // sending nothing after the offending frame would leave the server
-        // waiting rather than deciding.
+        // A perfectly good SETTINGS frame, second. The rule is about order, and sending nothing
+        // after the offending frame would leave the server waiting rather than deciding.
         control.extend_from_slice(&datagram_settings());
         let _control = open_uni_stream(&connection, STREAM_CONTROL, &control).await;
 
@@ -275,25 +268,24 @@ fn parse_settings(payload: &[u8]) -> HashMap<u64, u64> {
 // The peer's SETTINGS, arriving after the first request
 // ---------------------------------------------------------------------------
 
-/// A CONNECT-UDP session opened before the peer's SETTINGS were processed must
-/// still move onto QUIC datagrams once they arrive.
+/// A CONNECT-UDP session opened before the peer's SETTINGS were processed must still move onto QUIC
+/// datagrams once they arrive.
 ///
-/// The regression this guards against is a datagram flag each session
-/// sampled rather than shared, which left a session opened before the peer's
-/// SETTINGS on the capsule fallback for the life of the connection.
+/// The regression this guards against is a datagram flag each session sampled rather than shared,
+/// which left a session opened before the peer's SETTINGS on the capsule fallback for the life of
+/// the connection.
 ///
-/// The shared test client cannot produce that ordering: it sends SETTINGS as
-/// part of connection setup, before any request can be made. So the client here
-/// is raw quinn with a hand-encoded HEADERS frame, and the ordering is the whole
-/// point — request first, control stream second.
+/// The shared test client cannot produce that ordering: it sends SETTINGS as part of connection
+/// setup, before any request can be made. So the client here is raw quinn with a hand-encoded
+/// HEADERS frame, and the ordering is the whole point — request first, control stream second.
 #[tokio::test]
 async fn a_session_opened_before_the_peer_settings_moves_onto_datagrams() {
     let server = TestServer::start().await;
     let target = spawn_udp_echo_target().await;
     let (_endpoint, connection) = connect_quic(&server).await;
 
-    // A CONNECT-UDP request on a bare QUIC connection: no control stream, so the
-    // server has no peer settings to read and cannot know datagrams are allowed.
+    // A CONNECT-UDP request on a bare QUIC connection: no control stream, so the server has no peer
+    // settings to read and cannot know datagrams are allowed.
     let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
     let quarter_stream_id = datagram::quarter_stream_id(u64::from(send.id()));
     send.write_all(&connect_udp_headers_frame(
@@ -304,17 +296,17 @@ async fn a_session_opened_before_the_peer_settings_moves_onto_datagrams() {
     .await
     .expect("send the CONNECT-UDP request");
 
-    // The response proves the session is established *now*, i.e. before anything
-    // below sends SETTINGS. Without this the request and the settings could be
-    // processed together and the ordering under test would never happen.
+    // The response proves the session is established *now*, i.e. before anything below sends
+    // SETTINGS. Without this the request and the settings could be processed together and the
+    // ordering under test would never happen.
     let (frame_type, _) = read_frame(&mut recv).await;
     assert_eq!(
         frame_type, FRAME_HEADERS,
         "the server must answer the request with a HEADERS frame"
     );
 
-    // And with datagrams not known to be allowed, the reply travels as a capsule
-    // on the request stream — the fallback this test is about escaping.
+    // And with datagrams not known to be allowed, the reply travels as a capsule on the request
+    // stream — the fallback this test is about escaping.
     send_udp_payload(&connection, quarter_stream_id, b"before settings");
 
     let (frame_type, payload) = read_frame(&mut recv).await;
@@ -327,14 +319,13 @@ async fn a_session_opened_before_the_peer_settings_moves_onto_datagrams() {
     let capsule = common::next_udp_payload(&mut decoder).expect("a whole DATAGRAM capsule");
     assert_eq!(&capsule[..], b"before settings");
 
-    // Only now does the peer say datagrams are allowed. The control stream is
-    // kept open for the rest of the test: closing it is H3_CLOSED_CRITICAL_STREAM.
+    // Only now does the peer say datagrams are allowed. The control stream is kept open for the
+    // rest of the test: closing it is H3_CLOSED_CRITICAL_STREAM.
     let _control = open_uni_stream(&connection, STREAM_CONTROL, &datagram_settings()).await;
 
-    // From here the reply must arrive as a QUIC datagram. Retried rather than
-    // slept on: the SETTINGS frame and this datagram are in flight at the same
-    // time, so which side of the flip a single packet lands on is a race, while
-    // *never* flipping is the bug.
+    // From here the reply must arrive as a QUIC datagram. Retried rather than slept on: the
+    // SETTINGS frame and this datagram are in flight at the same time, so which side of the flip a
+    // single packet lands on is a race, while *never* flipping is the bug.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         assert!(
@@ -365,13 +356,12 @@ fn datagram_settings() -> Vec<u8> {
     rawstream::settings_frame(&[(SETTINGS_H3_DATAGRAM, 1)])
 }
 
-/// A CONNECT-UDP session is not set up while the peer's SETTINGS can still be
-/// expected and have not been read (D119).
+/// A CONNECT-UDP session is not set up while the peer's SETTINGS can still be expected and have not
+/// been read (D119).
 ///
-/// The peer here sends none, so only the bound ends the wait. The server's
-/// clock for the bound starts when its own handshake is over, which is after
-/// this client began to connect. A response that arrives less than the bound
-/// after `started` was therefore sent before the bound had passed.
+/// The peer here sends none, so only the bound ends the wait. The server's clock for the bound
+/// starts when its own handshake is over, which is after this client began to connect. A response
+/// that arrives less than the bound after `started` was therefore sent before the bound had passed.
 #[tokio::test]
 async fn a_session_waits_for_the_peer_settings_until_the_bound() {
     let server = TestServer::start().await;
@@ -399,11 +389,10 @@ async fn a_session_waits_for_the_peer_settings_until_the_bound() {
         "the session was set up {answered:?} after the client began to connect, with no \
          SETTINGS read and the bound of {PEER_SETTINGS_WAIT:?} not yet passed"
     );
-    // And not long after it: the bound ends the wait, so a session is not left
-    // waiting for SETTINGS that never come. Twice the bound and half a second
-    // fails a wait of four times the bound, not of two. Twenty runs on the dev
-    // host, with the load average between 20 and 55, answered 10 to 32 ms after
-    // the bound, handshake included.
+    // And not long after it: the bound ends the wait, so a session is not left waiting for SETTINGS
+    // that never come. Twice the bound and half a second fails a wait of four times the bound, not
+    // of two. Twenty runs on the dev host, with the load average between 20 and 55, answered 10 to
+    // 32 ms after the bound, handshake included.
     assert!(
         answered < PEER_SETTINGS_WAIT * 2 + Duration::from_millis(500),
         "the session was set up only {answered:?} after the client began to connect, \
@@ -411,39 +400,36 @@ async fn a_session_waits_for_the_peer_settings_until_the_bound() {
     );
 }
 
-/// How often [`a_session_set_up_once_the_settings_are_read_answers_on_datagrams`]
-/// tries for a response that arrived before the bound could have passed.
+/// How often [`a_session_set_up_once_the_settings_are_read_answers_on_datagrams`] tries for a
+/// response that arrived before the bound could have passed.
 const SETTINGS_ATTEMPTS: usize = 20;
 
-/// How long that test waits for the target to stay silent before it sends the
-/// SETTINGS. A server that does not wait relays the datagram about 11 ms after
-/// the connect on the dev host. The window is under a third of
-/// [`PEER_SETTINGS_WAIT`], so the SETTINGS and the answer have the rest of the
+/// How long that test waits for the target to stay silent before it sends the SETTINGS. A server
+/// that does not wait relays the datagram about 11 ms after the connect on the dev host. The window
+/// is under a third of [`PEER_SETTINGS_WAIT`], so the SETTINGS and the answer have the rest of the
 /// bound.
 const UNSET_WINDOW: Duration = Duration::from_millis(100);
 
-/// SETTINGS that are read within the bound end the wait, and the session is on
-/// QUIC datagrams from its first packet (D119).
+/// SETTINGS that are read within the bound end the wait, and the session is on QUIC datagrams from
+/// its first packet (D119).
 ///
-/// The request and a datagram for it go out first, and the SETTINGS only after
-/// [`UNSET_WINDOW`] in which the target must hear nothing: a server that sets
-/// the session up without waiting relays the datagram at once. A target that
-/// reports each packet it receives tells the two apart without a fixed sleep.
+/// The request and a datagram for it go out first, and the SETTINGS only after [`UNSET_WINDOW`] in
+/// which the target must hear nothing: a server that sets the session up without waiting relays the
+/// datagram at once. A target that reports each packet it receives tells the two apart without a
+/// fixed sleep.
 ///
-/// An attempt counts only when the response arrived less than the bound after
-/// the client's handshake ended: only then is it certain that the SETTINGS
-/// ended the wait and the bound did not. The server's clock for the bound
-/// starts when its own handshake ends, which is after the client's, so the
-/// client's clock reads less than the server's. A machine that stalls for
-/// longer makes an attempt prove nothing, and the next one runs on a new
-/// connection.
+/// An attempt counts only when the response arrived less than the bound after the client's
+/// handshake ended: only then is it certain that the SETTINGS ended the wait and the bound did not.
+/// The server's clock for the bound starts when its own handshake ends, which is after the
+/// client's, so the client's clock reads less than the server's. A machine that stalls for longer
+/// makes an attempt prove nothing, and the next one runs on a new connection.
 #[tokio::test]
 async fn a_session_set_up_once_the_settings_are_read_answers_on_datagrams() {
     let server = TestServer::start().await;
 
     for _ in 0..SETTINGS_ATTEMPTS {
-        // A target of its own per attempt, so a packet relayed late on an
-        // earlier connection is not counted against this one.
+        // A target of its own per attempt, so a packet relayed late on an earlier connection is not
+        // counted against this one.
         let (heard, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
         let target = spawn_udp_target(move |packet| {
             let _ = heard.send(());
@@ -464,8 +450,8 @@ async fn a_session_set_up_once_the_settings_are_read_answers_on_datagrams() {
         .expect("send the CONNECT-UDP request");
         send_udp_payload(&connection, quarter_stream_id, b"ahead of the settings");
 
-        // D119 itself: with no SETTINGS read and the bound not passed, the
-        // session does not exist, so nothing reaches the target.
+        // D119 itself: with no SETTINGS read and the bound not passed, the session does not exist,
+        // so nothing reaches the target.
         if tokio::time::timeout(UNSET_WINDOW, arrivals.recv())
             .await
             .is_ok()
@@ -514,25 +500,23 @@ async fn a_session_set_up_once_the_settings_are_read_answers_on_datagrams() {
     );
 }
 
-/// A peer that says `SETTINGS_H3_DATAGRAM = 1` but never told QUIC how large a
-/// DATAGRAM frame it accepts still gets its packets.
+/// A peer that says `SETTINGS_H3_DATAGRAM = 1` but never told QUIC how large a DATAGRAM frame it
+/// accepts still gets its packets.
 ///
-/// The two halves of the datagram path are negotiated separately: the HTTP/3
-/// setting (RFC 9297 §2.1.1) and the `max_datagram_frame_size` transport
-/// parameter (RFC 9221 §3). A peer that sends the first without the second is
-/// contradicting itself, and neither RFC makes that an error — so the session
-/// has to fall back to the capsule stream, which is the channel that exists.
-/// Reading the missing parameter as a limit of zero instead made every reply
-/// "too large" and the session a silent no-op.
+/// The two halves of the datagram path are negotiated separately: the HTTP/3 setting (RFC 9297
+/// §2.1.1) and the `max_datagram_frame_size` transport parameter (RFC 9221 §3). A peer that sends
+/// the first without the second is contradicting itself, and neither RFC makes that an error — so
+/// the session has to fall back to the capsule stream, which is the channel that exists. Reading
+/// the missing parameter as a limit of zero instead made every reply "too large" and the session a
+/// silent no-op.
 ///
-/// The client here can still *send* QUIC datagrams, because the server
-/// advertised the parameter; it is only the direction towards the client that
-/// has no datagram path. The exchange is repeated so that it spans the moment
-/// the server reads the client's SETTINGS: before that moment the fallback was
-/// already correct, and it is the packets after it that used to disappear.
+/// The client here can still *send* QUIC datagrams, because the server advertised the parameter; it
+/// is only the direction towards the client that has no datagram path. The exchange is repeated so
+/// that it spans the moment the server reads the client's SETTINGS: before that moment the fallback
+/// was already correct, and it is the packets after it that used to disappear.
 ///
-/// Five rounds, because nothing on the wire tells the states before and after
-/// the server reads the SETTINGS apart.
+/// Five rounds, because nothing on the wire tells the states before and after the server reads the
+/// SETTINGS apart.
 #[tokio::test]
 async fn a_peer_without_max_datagram_frame_size_is_answered_with_capsules() {
     let server = TestServer::start().await;
@@ -544,10 +528,9 @@ async fn a_peer_without_max_datagram_frame_size_is_answered_with_capsules() {
     let connection = finish_connect(&endpoint, server.addr)
         .await
         .expect("handshake");
-    // quinn ties the two directions together, so this client can neither
-    // receive QUIC datagrams nor send them, and everything travels as capsules.
-    // What the server sees is the part that matters: SETTINGS_H3_DATAGRAM = 1
-    // and no `max_datagram_frame_size` to send one with.
+    // quinn ties the two directions together, so this client can neither receive QUIC datagrams nor
+    // send them, and everything travels as capsules. What the server sees is the part that matters:
+    // SETTINGS_H3_DATAGRAM = 1 and no `max_datagram_frame_size` to send one with.
 
     // The contradiction, on the control stream: datagrams are welcome.
     let _control = open_uni_stream(&connection, STREAM_CONTROL, &datagram_settings()).await;

@@ -26,8 +26,8 @@ pub(super) struct Report {
     pub(super) floor_share: f64,
     /// The mean steady gain in per mille.
     pub(super) gain: f64,
-    /// The share of the time the recovery window is below the window the cap
-    /// would give, after the startup has ended.
+    /// The share of the time the recovery window is below the window the cap would give, after the
+    /// startup has ended.
     pub(super) recovery_binding: f64,
     /// The mean base loss the controller uses.
     pub(super) base: f64,
@@ -43,23 +43,21 @@ pub(super) struct Report {
     pub(super) startup_end: Option<f64>,
     /// The estimate when the first startup ended, in Mbit/s.
     pub(super) startup_end_estimate: f64,
-    /// Each base-loss reading the controller kept: when, in seconds, and the
-    /// share.
+    /// Each base-loss reading the controller kept: when, in seconds, and the share.
     pub(super) readings: Vec<(f64, f64)>,
     /// When each probe started, in seconds.
     pub(super) probes: Vec<f64>,
-    /// How many packets were sent while each probe held its window, which
-    /// are the packets its reading counts.
+    /// How many packets were sent while each probe held its window, which are the packets its
+    /// reading counts.
     pub(super) probe_packets: Vec<u64>,
-    /// The estimate in Mbit/s when each probe started, and the share of the
-    /// packets sent in the round trip before it that had been acknowledged
-    /// before it was entered, which its reading cannot count.
+    /// The estimate in Mbit/s when each probe started, and the share of the packets sent in the
+    /// round trip before it that had been acknowledged before it was entered, which its reading
+    /// cannot count.
     pub(super) probe_starts: Vec<(f64, f64)>,
     /// When each reading closed, in seconds, and what became of it.
     pub(super) closes: Vec<(f64, String)>,
-    /// Each change of the minimum RTT: when, in seconds, the new value in
-    /// milliseconds, and whether it was lowered rather than renewed by an
-    /// equal sample or taken by a probe.
+    /// Each change of the minimum RTT: when, in seconds, the new value in milliseconds, and whether
+    /// it was lowered rather than renewed by an equal sample or taken by a probe.
     pub(super) min_rtt_changes: Vec<(f64, f64, bool)>,
     /// Whether the run stopped before the measurement span.
     span_empty: bool,
@@ -67,16 +65,16 @@ pub(super) struct Report {
     pub(super) stopped: Option<f64>,
     /// When `Scenario::transfer` bytes had arrived, in seconds.
     pub(super) transferred: Option<f64>,
-    /// With [`Scenario::idle`], the megabytes that arrived in the first 1, 2
-    /// and 5 s after the idle span ended.
+    /// With [`Scenario::idle`], the megabytes that arrived in the first 1, 2 and 5 s after the idle
+    /// span ended.
     pub(super) resumed: [f64; 3],
-    /// How long after the idle span ended `Scenario::resumed_transfer` bytes
-    /// had arrived, in seconds.
+    /// How long after the idle span ended `Scenario::resumed_transfer` bytes had arrived, in
+    /// seconds.
     pub(super) resumed_transfer: Option<f64>,
     /// How many times the probe timeout fired.
     pub(super) timeouts: u32,
-    /// The share of 100 ms spans with packets sent in which the path's drop
-    /// stages dropped none, and the mean packets an episode dropped.
+    /// The share of 100 ms spans with packets sent in which the path's drop stages dropped none,
+    /// and the mean packets an episode dropped.
     pub(super) clean_spans: f64,
     pub(super) per_episode: f64,
     /// Packets sent and packets the drop stages dropped, per 100 ms.
@@ -86,10 +84,9 @@ pub(super) struct Report {
     pub(super) record: Record,
 }
 
-/// The loss the drop stages caused, as the production captures were read:
-/// the mean, the lowest and highest mean of 8 s stages, the share of 200 ms
-/// windows (two 100 ms bins) that lost 5, 10 and 17 percent or more, and the
-/// share of pairs of windows 0.6 s apart whose lower one lost 5 and 10
+/// The loss the drop stages caused, as the production captures were read: the mean, the lowest and
+/// highest mean of 8 s stages, the share of 200 ms windows (two 100 ms bins) that lost 5, 10 and 17
+/// percent or more, and the share of pairs of windows 0.6 s apart whose lower one lost 5 and 10
 /// percent or more. Bins in which nothing was sent are left out.
 fn window_stats(spans: &[(u32, u32)]) -> String {
     let share = |(sent, dropped): (u32, u32)| f64::from(dropped) / f64::from(sent.max(1));
@@ -276,8 +273,7 @@ impl Sim {
     }
 }
 
-/// Runs `sc` and prints its summary, and its per-second series when
-/// `series` is set.
+/// Runs `sc` and prints its summary, and its per-second series when `series` is set.
 pub(super) fn run(name: &str, sc: Scenario, series: bool) -> Report {
     let r = Sim::new(sc).run();
     let mode = if sc.before { "before" } else { "after" };
@@ -441,12 +437,11 @@ pub(super) struct Observations {
     /// The latest time no probe was in progress.
     pub(super) probe_seen: u64,
     pub(super) stopped: Option<u64>,
-    /// Bytes that have arrived at the receiver, and when they first reached
-    /// `Scenario::transfer`.
+    /// Bytes that have arrived at the receiver, and when they first reached `Scenario::transfer`.
     pub(super) arrived: u64,
     pub(super) transferred: Option<u64>,
-    /// Bytes that have arrived after the idle span, in all and in its first
-    /// 1, 2 and 5 s, and when they first reached `Scenario::resumed_transfer`.
+    /// Bytes that have arrived after the idle span, in all and in its first 1, 2 and 5 s, and when
+    /// they first reached `Scenario::resumed_transfer`.
     pub(super) resumed_arrived: u64,
     pub(super) resumed: [u64; 3],
     pub(super) resumed_transferred: Option<u64>,

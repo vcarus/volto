@@ -1,20 +1,18 @@
 //! D58: which address family a dual-stack target name is tried on first.
 //!
-//! Asserted from outside the proxy, in the only way that is observable there:
-//! two targets listening on the *same port*, one on `127.0.0.1` and one on
-//! `::1`, and a CONNECT to `localhost` on that port. Whichever target answers is
-//! the family the proxy chose, so the assertion is on-wire behaviour rather than
-//! on the ordering helper the tunnels happen to call.
+//! Asserted from outside the proxy, in the only way that is observable there: two targets listening
+//! on the *same port*, one on `127.0.0.1` and one on `::1`, and a CONNECT to `localhost` on that
+//! port. Whichever target answers is the family the proxy chose, so the assertion is on-wire
+//! behaviour rather than on the ordering helper the tunnels happen to call.
 //!
-//! The environment decides whether this is testable at all: `localhost` must
-//! resolve to both families and `::1` must be bindable. Both hold on the macOS
-//! development host, which must stay green, so a missing premise fails there,
-//! and it fails under `CI=true` as well. Elsewhere, on a Linux host that has
-//! neither, the tests skip with a reason.
+//! The environment decides whether this is testable at all: `localhost` must resolve to both
+//! families and `::1` must be bindable. Both hold on the macOS development host, which must stay
+//! green, so a missing premise fails there, and it fails under `CI=true` as well. Elsewhere, on a
+//! Linux host that has neither, the tests skip with a reason.
 //!
-//! Both halves of each test are discriminating on any resolver: the server asks
-//! for the preferred family first, one family at a time (`net::Family`), so the
-//! order `getaddrinfo` would have given decides nothing.
+//! Both halves of each test are discriminating on any resolver: the server asks for the preferred
+//! family first, one family at a time (`net::Family`), so the order `getaddrinfo` would have given
+//! decides nothing.
 
 mod common;
 
@@ -35,14 +33,14 @@ const IPV6_FIRST: &str = "[limits]\nip_family_preference = \"ipv6\"\n";
 const V4_TAG: &[u8] = b"v4";
 const V6_TAG: &[u8] = b"v6";
 
-/// How many ephemeral ports to try before giving up on finding one that is free
-/// on both loopback addresses.
+/// How many ephemeral ports to try before giving up on finding one that is free on both loopback
+/// addresses.
 const PORT_ATTEMPTS: usize = 32;
 
 /// Whether `localhost` resolves to both families on this host.
 ///
-/// The whole premise of these tests: with only one family behind the name there
-/// is no choice for the preference to make.
+/// The whole premise of these tests: with only one family behind the name there is no choice for
+/// the preference to make.
 async fn localhost_is_dual_stack() -> bool {
     let Ok(addresses) = tokio::net::lookup_host(("localhost", 443)).await else {
         return false;
@@ -53,8 +51,8 @@ async fn localhost_is_dual_stack() -> bool {
 
 /// A pair of TCP listeners on the same port, one per loopback family.
 ///
-/// `None` means this host cannot host the experiment — either `::1` is not
-/// bindable, or every ephemeral port tried was already taken on the IPv6 side.
+/// `None` means this host cannot host the experiment — either `::1` is not bindable, or every
+/// ephemeral port tried was already taken on the IPv6 side.
 async fn dual_stack_tcp_listeners() -> Option<(TcpListener, TcpListener, u16)> {
     if TcpListener::bind("[::1]:0").await.is_err() {
         return None;
@@ -94,8 +92,8 @@ fn announce_tcp(listener: TcpListener, tag: &'static [u8]) {
         if socket.write_all(tag).await.is_err() {
             return;
         }
-        // Held open so the proxy does not see an EOF that could be
-        // mistaken for the target being unusable.
+        // Held open so the proxy does not see an EOF that could be mistaken for the target being
+        // unusable.
         let mut buf = [0u8; 64];
         loop {
             match socket.read(&mut buf).await {
@@ -113,8 +111,8 @@ fn announce_udp(socket: UdpSocket, tag: &'static [u8]) {
 
 /// CONNECTs to `localhost:port` through `server` and returns the target's tag.
 ///
-/// A synchronous function returning a future, so that a failure names the
-/// calling test's line (D66). So is the one below.
+/// A synchronous function returning a future, so that a failure names the calling test's line
+/// (D66). So is the one below.
 #[track_caller]
 fn tag_through_tcp_tunnel(server: &TestServer, port: u16) -> impl Future<Output = Vec<u8>> + '_ {
     let caller = Location::caller();
@@ -144,10 +142,9 @@ fn tag_through_udp_tunnel(server: &TestServer, port: u16) -> impl Future<Output 
 
 /// Reports that this host cannot run `test`, and fails on macOS and in CI.
 ///
-/// One message per reason, so a failure or a skip says which premise was
-/// missing. These two tests are the only wire-level coverage
-/// `ip_family_preference` has, and a skip prints only under `--nocapture`, so
-/// on the platform that must stay green, and on a CI runner (`CI=true`, which
+/// One message per reason, so a failure or a skip says which premise was missing. These two tests
+/// are the only wire-level coverage `ip_family_preference` has, and a skip prints only under
+/// `--nocapture`, so on the platform that must stay green, and on a CI runner (`CI=true`, which
 /// GitHub Actions sets), a missing premise is a failure rather than a skip.
 fn skip_or_fail(test: &str, dual_stack: bool) {
     let reason = if dual_stack {
@@ -166,8 +163,8 @@ fn skip_or_fail(test: &str, dual_stack: bool) {
     eprintln!("skipping {test}: {reason}");
 }
 
-/// The TCP tunnel walks the resolved list in order, so the preference decides
-/// which family is dialled first and — both targets being up — which answers.
+/// The TCP tunnel walks the resolved list in order, so the preference decides which family is
+/// dialled first and — both targets being up — which answers.
 #[tokio::test]
 async fn connect_dials_the_preferred_family_first() {
     let dual_stack = localhost_is_dual_stack().await;
@@ -185,8 +182,8 @@ async fn connect_dials_the_preferred_family_first() {
     announce_tcp(v4, V4_TAG);
     announce_tcp(v6, V6_TAG);
 
-    // The default is IPv4-first, which is *not* what RFC 6724 would have ordered
-    // for a dual-stack name.
+    // The default is IPv4-first, which is *not* what RFC 6724 would have ordered for a dual-stack
+    // name.
     let server = TestServer::start().await;
     assert_eq!(
         tag_through_tcp_tunnel(&server, port).await,
@@ -203,9 +200,9 @@ async fn connect_dials_the_preferred_family_first() {
     );
 }
 
-/// The CONNECT-UDP path has no failover at all — the socket is connected to the
-/// first address with a route — so on that path the ordering is the whole
-/// decision, which makes this the more important of the two.
+/// The CONNECT-UDP path has no failover at all — the socket is connected to the first address with
+/// a route — so on that path the ordering is the whole decision, which makes this the more
+/// important of the two.
 #[tokio::test]
 async fn connect_udp_binds_a_socket_to_the_preferred_family() {
     let dual_stack = localhost_is_dual_stack().await;

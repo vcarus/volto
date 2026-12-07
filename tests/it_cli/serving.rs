@@ -1,23 +1,19 @@
-//! A server that runs: its readiness and keep-alives, the signals it takes,
-//! and its reloads.
+//! A server that runs: its readiness and keep-alives, the signals it takes, and its reloads.
 
 use super::*;
 
 /// A loopback UDP address for a server that a test starts as a child process.
 ///
-/// The child binds the port itself, so the test cannot hold it, and the test
-/// has to know it beforehand to write it into the configuration. A port the
-/// kernel handed out for port 0 and the test let go of can be handed out
-/// again before the child binds it, because every socket bound to port 0 on
-/// the host draws from the same range, the sockets of this binary's other
-/// tests among them. The child then fails to start and its test waits for a
-/// server that is not there. Seen once in a full run: `READY=1` had not come
-/// after 20 s.
+/// The child binds the port itself, so the test cannot hold it, and the test has to know it
+/// beforehand to write it into the configuration. A port the kernel handed out for port 0 and the
+/// test let go of can be handed out again before the child binds it, because every socket bound to
+/// port 0 on the host draws from the same range, the sockets of this binary's other tests among
+/// them. The child then fails to start and its test waits for a server that is not there. Seen once
+/// in a full run: `READY=1` had not come after 20 s.
 ///
-/// So the port is taken from below the range a bind to port 0 draws from on
-/// both platforms (49152 and up on macOS, 32768 and up on Linux). Each call
-/// takes the next port of the span, counted from an offset the process id
-/// gives, and passes over one that something else holds.
+/// So the port is taken from below the range a bind to port 0 draws from on both platforms (49152
+/// and up on macOS, 32768 and up on Linux). Each call takes the next port of the span, counted from
+/// an offset the process id gives, and passes over one that something else holds.
 fn a_port_for_a_child() -> std::net::SocketAddr {
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -40,12 +36,11 @@ fn a_port_for_a_child() -> std::net::SocketAddr {
     );
 }
 
-/// A volto serving a real certificate on a loopback port of its own, with
-/// its stdout read line by line.
+/// A volto serving a real certificate on a loopback port of its own, with its stdout read line by
+/// line.
 ///
-/// `JOURNAL_STREAM`, `RUST_LOG` and the three variables of the notification
-/// protocol are removed before `env` is set, so the run depends on none of
-/// the test runner's own.
+/// `JOURNAL_STREAM`, `RUST_LOG` and the three variables of the notification protocol are removed
+/// before `env` is set, so the run depends on none of the test runner's own.
 struct Serving {
     child: Reaped,
     lines: std::sync::mpsc::Receiver<String>,
@@ -55,10 +50,9 @@ struct Serving {
 }
 
 impl Serving {
-    /// Starts the binary on a configuration written into `dir`, with `body`
-    /// appended to it and stdin and both output streams piped and nothing
-    /// reading or writing them yet. Returns the child, the address it listens
-    /// on and its certificate.
+    /// Starts the binary on a configuration written into `dir`, with `body` appended to it and
+    /// stdin and both output streams piped and nothing reading or writing them yet. Returns the
+    /// child, the address it listens on and its certificate.
     fn spawn(
         dir: &Path,
         body: &str,
@@ -114,8 +108,7 @@ impl Serving {
         }
     }
 
-    /// Reads stdout until a line contains `needle`, failing on an exit or
-    /// after 20 s.
+    /// Reads stdout until a line contains `needle`, failing on an exit or after 20 s.
     #[track_caller]
     fn wait_for(&mut self, needle: &str) {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -141,15 +134,14 @@ impl Serving {
         }
     }
 
-    /// Stops the server with `SIGTERM` and returns its exit status with
-    /// every stdout line it wrote.
+    /// Stops the server with `SIGTERM` and returns its exit status with every stdout line it wrote.
     fn stop(mut self) -> (std::process::ExitStatus, Vec<String>, String) {
         use rustix::process::{Pid, Signal, kill_process};
 
         kill_process(Pid::from_child(&self.child.0), Signal::TERM)
             .expect("SIGTERM must be deliverable");
-        // Read to the pipe's end, which the exit closes, before the wait, so
-        // that a child with a full pipe is not waited for while it waits.
+        // Read to the pipe's end, which the exit closes, before the wait, so that a child with a
+        // full pipe is not waited for while it waits.
         let mut stderr = Vec::new();
         if let Some(mut pipe) = self.child.0.stderr.take() {
             use std::io::Read as _;
@@ -167,8 +159,8 @@ impl Serving {
     }
 }
 
-/// The lines of `pipe`, sent one at a time by a thread that reads it until it
-/// closes or nobody receives.
+/// The lines of `pipe`, sent one at a time by a thread that reads it until it closes or nobody
+/// receives.
 fn lines_of(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
     use std::io::{BufRead, BufReader};
 
@@ -184,8 +176,8 @@ fn lines_of(pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Recei
     lines
 }
 
-/// A child that is killed and reaped when this is dropped, so that a test
-/// which fails before it stops its server leaves no process behind.
+/// A child that is killed and reaped when this is dropped, so that a test which fails before it
+/// stops its server leaves no process behind.
 struct Reaped(std::process::Child);
 
 impl Drop for Reaped {
@@ -195,17 +187,16 @@ impl Drop for Reaped {
     }
 }
 
-/// A server that can write neither its log nor a complaint about it still
-/// starts, and still stops on `SIGTERM`.
+/// A server that can write neither its log nor a complaint about it still starts, and still stops
+/// on `SIGTERM`.
 ///
-/// The test closes the reading ends of the server's stdout and stderr, so every
-/// write to either fails with a broken pipe. tracing-subscriber's default is to
-/// report a log line it could not write with `eprintln!`, and `eprintln!`
-/// panics when stderr cannot be written. The server turns that report off
-/// (`log_internal_errors(false)`), so a broken pipe costs the line and nothing
-/// else. `READY=1` on a notification socket is how the test knows the server is
-/// up without reading its output, and the second keep-alive after it is how
-/// the test knows the startup line has been written.
+/// The test closes the reading ends of the server's stdout and stderr, so every write to either
+/// fails with a broken pipe. tracing-subscriber's default is to report a log line it could not
+/// write with `eprintln!`, and `eprintln!` panics when stderr cannot be written. The server turns
+/// that report off (`log_internal_errors(false)`), so a broken pipe costs the line and nothing
+/// else. `READY=1` on a notification socket is how the test knows the server is up without reading
+/// its output, and the second keep-alive after it is how the test knows the startup line has been
+/// written.
 #[test]
 fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
     use std::os::unix::net::UnixDatagram;
@@ -234,10 +225,9 @@ fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
         .recv(&mut buf)
         .expect("READY=1 must arrive within 20 s from a server that cannot write its log");
     assert_eq!(&buf[..len], b"READY=1");
-    // The accept loop writes its startup line, the first write after
-    // `READY=1` that has to fail without a panic, before it awaits anything.
-    // `with_keep_alive` polls it and the keep-alive in one future, and the
-    // keep-alive sends its first `WATCHDOG=1` on its first poll, so a second
+    // The accept loop writes its startup line, the first write after `READY=1` that has to fail
+    // without a panic, before it awaits anything. `with_keep_alive` polls it and the keep-alive in
+    // one future, and the keep-alive sends its first `WATCHDOG=1` on its first poll, so a second
     // one is sent only after the accept loop has been polled.
     for keep_alive in 1..=2 {
         let len = receiver
@@ -264,13 +254,13 @@ fn a_server_that_cannot_write_its_log_still_starts_and_stops() {
     );
 }
 
-/// Under `Type=notify` the server says `READY=1` once its listener is bound,
-/// and not before, and under `WatchdogSec=` keep-alives follow.
+/// Under `Type=notify` the server says `READY=1` once its listener is bound, and not before, and
+/// under `WatchdogSec=` keep-alives follow.
 ///
-/// The test owns the notification socket, as systemd does. When the message
-/// arrives the test tries to bind the server's port itself, and that bind has
-/// to fail: the server's socket already holds it. `WATCHDOG_USEC` is 200 ms, so
-/// a keep-alive is due every 100 ms, and at least two have to arrive.
+/// The test owns the notification socket, as systemd does. When the message arrives the test tries
+/// to bind the server's port itself, and that bind has to fail: the server's socket already holds
+/// it. `WATCHDOG_USEC` is 200 ms, so a keep-alive is due every 100 ms, and at least two have to
+/// arrive.
 #[test]
 fn readiness_is_sent_once_the_listener_is_bound_and_keep_alives_follow() {
     use std::os::unix::net::UnixDatagram;
@@ -316,8 +306,8 @@ fn readiness_is_sent_once_the_listener_is_bound_and_keep_alives_follow() {
     );
 }
 
-/// A notification socket nobody listens on is one WARN line, and the server
-/// starts and serves without notifications.
+/// A notification socket nobody listens on is one WARN line, and the server starts and serves
+/// without notifications.
 #[test]
 fn a_notification_socket_nobody_listens_on_is_one_warning_and_no_outage() {
     let dir = scratch_tree("cli", "notify-absent", &[]);
@@ -344,10 +334,10 @@ fn a_notification_socket_nobody_listens_on_is_one_warning_and_no_outage() {
 
     let (status, lines, stderr) = serving.stop();
     assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
-    // Only the lines of `volto::systemd`, by the target the formatter prints,
-    // are counted, at every level the shipped filter keeps. Startup has WARN
-    // lines of its own that depend on the host, such as a socket buffer the
-    // kernel capped, which a Linux runner at its default `rmem_max` writes.
+    // Only the lines of `volto::systemd`, by the target the formatter prints, are counted, at every
+    // level the shipped filter keeps. Startup has WARN lines of its own that depend on the host,
+    // such as a socket buffer the kernel capped, which a Linux runner at its default `rmem_max`
+    // writes.
     let warnings: Vec<&String> = lines
         .iter()
         .filter(|line| {
@@ -370,15 +360,14 @@ fn a_notification_socket_nobody_listens_on_is_one_warning_and_no_outage() {
     );
 }
 
-/// A filter that hides WARN for this server still lets the configuration
-/// warnings reach the operator: they are written to stderr as well, once each.
+/// A filter that hides WARN for this server still lets the configuration warnings reach the
+/// operator: they are written to stderr as well, once each.
 ///
-/// `log.level = "error"` is an accepted value, and the configuration warnings
-/// are WARN lines, so without the copy a server whose file switches
-/// authentication off would start with no line about it. The copy carries the
-/// warning priority when journald reads stderr. Where the filter shows WARN,
-/// stderr stays empty and the warning is the log line alone. `READY=1` comes
-/// after the warnings, so the server is stopped only once they are written.
+/// `log.level = "error"` is an accepted value, and the configuration warnings are WARN lines, so
+/// without the copy a server whose file switches authentication off would start with no line about
+/// it. The copy carries the warning priority when journald reads stderr. Where the filter shows
+/// WARN, stderr stays empty and the warning is the log line alone. `READY=1` comes after the
+/// warnings, so the server is stopped only once they are written.
 #[test]
 fn a_filter_that_hides_warnings_does_not_hide_the_configuration_warnings() {
     use std::os::unix::net::UnixDatagram;
@@ -439,16 +428,14 @@ fn a_filter_that_hides_warnings_does_not_hide_the_configuration_warnings() {
     }
 }
 
-/// A reload's configuration warnings reach stderr as well when the filter in
-/// force hides WARN at the target the reload logs from.
+/// A reload's configuration warnings reach stderr as well when the filter in force hides WARN at
+/// the target the reload logs from.
 ///
-/// The filter in force is the one before the reload: a reloaded `log.level`
-/// is applied only after the reload's own lines are written, and this file
-/// keeps the level anyway. A reload that
-/// empties `[auth] users` makes the server an open proxy, and under
-/// `log.level = "error"` its warning would otherwise be written nowhere.
-/// `warn,volto::quic=error` shows WARN at startup and hides it at the reload's
-/// target. The test reads stderr until the copy arrives.
+/// The filter in force is the one before the reload: a reloaded `log.level` is applied only after
+/// the reload's own lines are written, and this file keeps the level anyway. A reload that empties
+/// `[auth] users` makes the server an open proxy, and under `log.level = "error"` its warning would
+/// otherwise be written nowhere. `warn,volto::quic=error` shows WARN at startup and hides it at the
+/// reload's target. The test reads stderr until the copy arrives.
 #[test]
 fn a_filter_that_hides_warnings_does_not_hide_a_reloads_configuration_warnings() {
     use std::os::unix::net::UnixDatagram;
@@ -529,8 +516,8 @@ fn a_filter_that_hides_warnings_does_not_hide_a_reloads_configuration_warnings()
     }
 }
 
-/// Rewrites the configuration [`Serving::spawn`] wrote into `dir`, with
-/// `listen` and `[log] level` given.
+/// Rewrites the configuration [`Serving::spawn`] wrote into `dir`, with `listen` and `[log] level`
+/// given.
 fn rewrite_serving_config(dir: &Path, listen: &str, level: &str) {
     write_private(
         &dir.join("config.toml"),
@@ -546,10 +533,10 @@ fn rewrite_serving_config(dir: &Path, listen: &str, level: &str) {
 
 /// A reload applies a changed `log.level` to the server that is running.
 ///
-/// The server starts at `info`, and a reload lowers it to `warn`. The next
-/// reload shows that the new filter is in force: its INFO line `received
-/// SIGHUP` is not written, while the WARN its changed `server.listen` draws is.
-/// A reload back to `info` writes the INFO line that reports the change.
+/// The server starts at `info`, and a reload lowers it to `warn`. The next reload shows that the
+/// new filter is in force: its INFO line `received SIGHUP` is not written, while the WARN its
+/// changed `server.listen` draws is. A reload back to `info` writes the INFO line that reports the
+/// change.
 #[test]
 fn a_reload_applies_a_changed_log_level() {
     use rustix::process::{Pid, Signal, kill_process};
@@ -588,15 +575,13 @@ fn a_reload_applies_a_changed_log_level() {
     assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
 }
 
-/// A `RUST_LOG` that chose the filter at startup keeps it across a reload that
-/// changes `log.level`, and the change is reported once.
+/// A `RUST_LOG` that chose the filter at startup keeps it across a reload that changes `log.level`,
+/// and the change is reported once.
 ///
-/// The first reload writes the WARN, and a second reload of the same file does
-/// not repeat it. A third reload is sent only so that its INFO line `received
-/// SIGHUP`, written after the second reload has applied its level, marks the
-/// end of what the second one wrote. That line is also what shows that INFO
-/// lines are still written under `RUST_LOG=info` after the file asked for
-/// `warn`.
+/// The first reload writes the WARN, and a second reload of the same file does not repeat it. A
+/// third reload is sent only so that its INFO line `received SIGHUP`, written after the second
+/// reload has applied its level, marks the end of what the second one wrote. That line is also what
+/// shows that INFO lines are still written under `RUST_LOG=info` after the file asked for `warn`.
 #[test]
 fn a_rust_log_keeps_its_filter_when_a_reload_changes_the_level() {
     use rustix::process::{Pid, Signal, kill_process};
@@ -640,25 +625,21 @@ fn a_rust_log_keeps_its_filter_when_a_reload_changes_the_level() {
     assert!(status.success(), "{status} {stderr}\n{}", lines.join("\n"));
 }
 
-/// Under `Type=notify` the unit is active only once the server has sent
-/// `READY=1`, which is after the handler exists. A `SIGHUP` sent by other means,
-/// such as `kill` or a renewal hook that does not go through systemd, can still
-/// arrive earlier. Until a handler is installed
-/// the signal's default action ends the process, and systemd does not restart a
-/// service that died by `SIGHUP` unless the unit says so. The startup warnings
-/// are written before `Server::bind`. The handler has to exist by then, so the
-/// signal sent at a warning line must come back as a reload, and the process
-/// must still stop cleanly on `SIGTERM`.
+/// Under `Type=notify` the unit is active only once the server has sent `READY=1`, which is after
+/// the handler exists. A `SIGHUP` sent by other means, such as `kill` or a renewal hook that does
+/// not go through systemd, can still arrive earlier. Until a handler is installed the signal's
+/// default action ends the process, and systemd does not restart a service that died by `SIGHUP`
+/// unless the unit says so. The startup warnings are written before `Server::bind`. The handler has
+/// to exist by then, so the signal sent at a warning line must come back as a reload, and the
+/// process must still stop cleanly on `SIGTERM`.
 ///
-/// Without help the window between the warning line and `Server::bind` lasts
-/// microseconds, and the signal sent here reaches the process only after the
-/// line has crossed a pipe, a reader thread and a channel; a handler created
-/// inside that window would pass. So a debug build run with
-/// `VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS` waits for a line on stdin after the
-/// warnings, the signal is sent during that wait, and the line is written
-/// after it. A release build has no such wait (`cfg(debug_assertions)` in
-/// `src/bin/volto/main.rs`), so under `cargo test --release` this catches
-/// only a handler created after `Server::bind`.
+/// Without help the window between the warning line and `Server::bind` lasts microseconds, and the
+/// signal sent here reaches the process only after the line has crossed a pipe, a reader thread and
+/// a channel; a handler created inside that window would pass. So a debug build run with
+/// `VOLTO_DEBUG_PAUSE_AFTER_THE_WARNINGS` waits for a line on stdin after the warnings, the signal
+/// is sent during that wait, and the line is written after it. A release build has no such wait
+/// (`cfg(debug_assertions)` in `src/bin/volto/main.rs`), so under `cargo test --release` this
+/// catches only a handler created after `Server::bind`.
 #[test]
 fn a_sighup_during_startup_is_taken_as_a_reload() {
     use std::io::Write;
@@ -666,8 +647,7 @@ fn a_sighup_during_startup_is_taken_as_a_reload() {
     use rustix::process::{Pid, Signal, kill_process};
 
     let dir = scratch_tree("cli", "early-sighup", &[]);
-    // A keep-alive of 0 draws a startup warning, so there is a line to send
-    // the signal at.
+    // A keep-alive of 0 draws a startup warning, so there is a line to send the signal at.
     let mut serving = Serving::start(
         &dir,
         "\n[limits]\nkeep_alive_interval = 0\n",
@@ -680,9 +660,8 @@ fn a_sighup_during_startup_is_taken_as_a_reload() {
     let mut stdin = serving.child.0.stdin.take().expect("stdin is piped");
 
     serving.wait_for("limits.keep_alive_interval = 0");
-    // The process is now waiting for this line, before `Server::bind`. A
-    // signal whose action is still the default ends it at once, before the
-    // line can be read.
+    // The process is now waiting for this line, before `Server::bind`. A signal whose action is
+    // still the default ends it at once, before the line can be read.
     kill_process(pid, Signal::HUP).expect("SIGHUP must be deliverable");
     writeln!(stdin, "go").expect("the paused process must read its stdin");
     serving.wait_for("received SIGHUP");

@@ -1,27 +1,24 @@
 //! Two modes on HTTP Basic authentication, chosen by the first byte.
 //!
-//! The credentials field is the one attacker-shaped byte string this server
-//! reads *before* anything has authenticated, and it goes through three
-//! hand-written passes: the scheme split, the RFC 4648 base64 decoder that
-//! `auth.rs` owns rather than depends on, and the user-id/password split at the
+//! The credentials field is the one attacker-shaped byte string this server reads *before* anything
+//! has authenticated, and it goes through three hand-written passes: the scheme split, the RFC 4648
+//! base64 decoder that `auth.rs` owns rather than depends on, and the user-id/password split at the
 //! first colon. What comes out of the last one reaches a log line, bounded by
 //! [`logfmt::bounded_bytes`], which cuts a byte string on a character boundary.
 //!
-//! Even inputs: arbitrary field values against an arbitrary set of configured
-//! users. Both field names are used, since either may carry credentials (D3).
+//! Even inputs: arbitrary field values against an arbitrary set of configured users. Both field
+//! names are used, since either may carry credentials (D3).
 //!
-//! Odd inputs: a round trip. Up to two users are cut from the input and
-//! configured. The first user's own credentials are offered back as
-//! `Basic <base64>` encoded here, so the accept path, and the constant-time
-//! comparison on it, is reached rather than left to a fuzzer that would have
-//! to spell valid base64 by luck. When there are two, the first user's name is
-//! also offered with the second user's password, which must pass only if some
-//! configured user holds that exact pair.
+//! Odd inputs: a round trip. Up to two users are cut from the input and configured. The first
+//! user's own credentials are offered back as `Basic <base64>` encoded here, so the accept path,
+//! and the constant-time comparison on it, is reached rather than left to a fuzzer that would have
+//! to spell valid base64 by luck. When there are two, the first user's name is also offered with
+//! the second user's password, which must pass only if some configured user holds that exact pair.
 //!
-//! Both modes also feed the raw input to [`logfmt::bounded`] and
-//! [`logfmt::bounded_bytes`] directly. A rejected user-id reaches them on its
-//! own, but only through a base64 decode, so a long or oddly-cut one is far
-//! cheaper to reach from here than through the credential the peer sends.
+//! Both modes also feed the raw input to [`logfmt::bounded`] and [`logfmt::bounded_bytes`]
+//! directly. A rejected user-id reaches them on its own, but only through a base64 decode, so a
+//! long or oddly-cut one is far cheaper to reach from here than through the credential the peer
+//! sends.
 
 #![no_main]
 
@@ -33,23 +30,21 @@ use volto::logfmt;
 
 /// Longest user-id or password cut out of the input.
 ///
-/// `config` refuses a user-id longer than `logfmt::MAX_TOKEN`, so a longer one
-/// is not a configuration this server would have started with.
+/// `config` refuses a user-id longer than `logfmt::MAX_TOKEN`, so a longer one is not a
+/// configuration this server would have started with.
 const MAX_SECRET: usize = 32;
 
 /// Most credential fields one request built here may carry.
 ///
-/// More than [`MAX_CREDENTIAL_VALUES`], which is all a request reaching this
-/// server may carry: `conn` refuses the rest with 400 before any value is tried
-/// (D76). The extra values are kept because they cost
-/// nothing and they drive the scheme split and the base64 decoder, which is what
+/// More than [`MAX_CREDENTIAL_VALUES`], which is all a request reaching this server may carry:
+/// `conn` refuses the rest with 400 before any value is tried (D76). The extra values are kept
+/// because they cost nothing and they drive the scheme split and the base64 decoder, which is what
 /// this target is for.
 const MAX_VALUES: usize = 8;
 
-/// Longest a bounded token may print as: at most 32 bytes of head
-/// (`logfmt::MAX_TOKEN`, which is private to the crate), each of which may
-/// decode to a three-byte replacement character, plus the suffix naming the
-/// original length.
+/// Longest a bounded token may print as: at most 32 bytes of head (`logfmt::MAX_TOKEN`, which is
+/// private to the crate), each of which may decode to a three-byte replacement character, plus the
+/// suffix naming the original length.
 const MAX_BOUNDED: usize = 256;
 
 fuzz_target!(|data: &[u8]| {
@@ -102,10 +97,10 @@ fuzz_target!(|data: &[u8]| {
 
     let verdict = authenticator.authenticate(&fields);
 
-    // A pass names a user that was configured, never one assembled out of the
-    // request: mixing one user's name with another's password must not pass.
-    // So a pass needs an offered user-id and password that are, together, one
-    // configured user's pair, and that user's name is the one returned.
+    // A pass names a user that was configured, never one assembled out of the request: mixing one
+    // user's name with another's password must not pass. So a pass needs an offered user-id and
+    // password that are, together, one configured user's pair, and that user's name is the one
+    // returned.
     if let Ok(Some(username)) = verdict {
         let offered = offered_pairs(&fields);
         assert!(
@@ -126,8 +121,8 @@ fuzz_target!(|data: &[u8]| {
         );
     }
     if let Err(denials) = &verdict {
-        // One refusal per credential value tried and refused, which is the unit
-        // the failure budget charges, and never more than the request offered.
+        // One refusal per credential value tried and refused, which is the unit the failure budget
+        // charges, and never more than the request offered.
         assert!(
             denials.charged() <= fields.len().max(1),
             "more failures charged than credential values offered"
@@ -144,8 +139,8 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // The same request twice is the same answer: nothing here may depend on
-    // state carried between requests.
+    // The same request twice is the same answer: nothing here may depend on state carried between
+    // requests.
     assert_eq!(
         authenticator.authenticate(&fields),
         verdict,
@@ -153,15 +148,15 @@ fuzz_target!(|data: &[u8]| {
     );
 });
 
-/// The credentials a configured user offers must be accepted, and one user's
-/// name with another user's password must not be.
+/// The credentials a configured user offers must be accepted, and one user's name with another
+/// user's password must not be.
 fn round_trip(input: &[u8]) {
     let (users, _) = cut_users(input, 2);
     let Some(user) = users.first() else {
         return;
     };
-    // RFC 7617 §2 forbids a colon in a user-id; one that carries a colon would
-    // split somewhere else and is a configuration `config` refuses.
+    // RFC 7617 §2 forbids a colon in a user-id; one that carries a colon would split somewhere else
+    // and is a configuration `config` refuses.
     if user.username.contains(':') {
         return;
     }
@@ -206,11 +201,10 @@ fn basic(username: &str, password: &str) -> Fields {
 
 /// Every user-id and password pair the credential fields of `fields` offer.
 ///
-/// Decoded here rather than through `auth.rs`, so a pass is judged by a reader
-/// that is not the one under test. It is more lenient than the server's: it
-/// ignores the base64 framing rules the server enforces, and keeps every value
-/// whose scheme is `Basic`. For any value the server accepts it produces the
-/// same pair, so a pass the server grants always has its pair in this list.
+/// Decoded here rather than through `auth.rs`, so a pass is judged by a reader that is not the one
+/// under test. It is more lenient than the server's: it ignores the base64 framing rules the server
+/// enforces, and keeps every value whose scheme is `Basic`. For any value the server accepts it
+/// produces the same pair, so a pass the server grants always has its pair in this list.
 fn offered_pairs(fields: &Fields) -> Vec<(Vec<u8>, Vec<u8>)> {
     fields
         .iter()
@@ -227,9 +221,8 @@ fn offered_pairs(fields: &Fields) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-/// Standard base64 (RFC 4648 §4) without its framing rules: the alphabet is
-/// read up to the first `=` or the first byte outside it, and every whole
-/// octet of the bits read so far is kept.
+/// Standard base64 (RFC 4648 §4) without its framing rules: the alphabet is read up to the first
+/// `=` or the first byte outside it, and every whole octet of the bits read so far is kept.
 fn decode_base64_leniently(token: &str) -> Vec<u8> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -269,9 +262,8 @@ fn cut_users(mut input: &[u8], count: usize) -> (Vec<User>, &[u8]) {
     (users, input)
 }
 
-/// One length-prefixed secret. Configured credentials are text, so bytes that
-/// are not UTF-8 end the list rather than being coerced into something the
-/// config file could not have held.
+/// One length-prefixed secret. Configured credentials are text, so bytes that are not UTF-8 end the
+/// list rather than being coerced into something the config file could not have held.
 fn cut_secret(input: &[u8]) -> Option<(String, &[u8])> {
     let (&length, rest) = input.split_first()?;
     let length = usize::from(length) % (MAX_SECRET + 1);
@@ -283,8 +275,8 @@ fn authenticator(users: Vec<User>) -> Authenticator {
     Authenticator::new(&Auth { users })
 }
 
-/// Standard base64 (RFC 4648 §4), written here so the round trip is judged by
-/// an encoder that is not the decoder under test.
+/// Standard base64 (RFC 4648 §4), written here so the round trip is judged by an encoder that is
+/// not the decoder under test.
 fn encode_base64(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

@@ -1,5 +1,5 @@
-//! The seed corpora of the fuzz targets `gate` and `hold`, sections (c) and
-//! (f), written with the verdicts and outcomes they were built for.
+//! The seed corpora of the fuzz targets `gate` and `hold`, sections (c) and (f), written with the
+//! verdicts and outcomes they were built for.
 
 use super::*;
 
@@ -9,20 +9,16 @@ use super::*;
 
 /// Writes the seed corpus for `fuzz/fuzz_targets/gate.rs`, and pins it.
 ///
-/// A fuzzer cannot spell an Initial packet that authenticates, so without seeds
-/// the target would explore the header parser and nothing behind it. These are
-/// whole datagrams, covering every branch the judgement can end on and the
-/// first-flight shapes a ClientHello split across packets takes, and bare
-/// CRYPTO bytes for the ClientHello reader, written where `cargo fuzz run gate`
-/// looks for them.
-/// `fuzz/corpus/` is machine-local and gitignored (D83), so this runs with
-/// every `cargo test` rather than leaving the corpus to a step somebody has to
-/// remember; each file carries the target's mode byte in front of the bytes
-/// under test.
+/// A fuzzer cannot spell an Initial packet that authenticates, so without seeds the target would
+/// explore the header parser and nothing behind it. These are whole datagrams, covering every
+/// branch the judgement can end on and the first-flight shapes a ClientHello split across packets
+/// takes, and bare CRYPTO bytes for the ClientHello reader, written where `cargo fuzz run gate`
+/// looks for them. `fuzz/corpus/` is machine-local and gitignored (D83), so this runs with every
+/// `cargo test` rather than leaving the corpus to a step somebody has to remember; each file
+/// carries the target's mode byte in front of the bytes under test.
 ///
-/// The assertions are the other half of it. They pin what each seed is a seed
-/// *for*, so a verdict that moves is a red test rather than a corpus that
-/// quietly stops covering anything.
+/// The assertions are the other half of it. They pin what each seed is a seed *for*, so a verdict
+/// that moves is a red test rather than a corpus that quietly stops covering anything.
 #[test]
 fn the_fuzz_seed_corpus_is_written_with_the_verdicts_it_was_built_for() {
     /// The target's mode byte for a whole datagram.
@@ -38,8 +34,8 @@ fn the_fuzz_seed_corpus_is_written_with_the_verdicts_it_was_built_for() {
     let stranger = named_hello("other.example");
     let anonymous = client_hello(&[]);
     let cut = ours[..ours.len() - 4].to_vec();
-    // An acknowledgement of the server's Initial, keyed by the client's first
-    // packet, which the gate passes.
+    // An acknowledgement of the server's Initial, keyed by the client's first packet, which the
+    // gate passes.
     let ack = [0x02, 0x00, 0x00, 0x00, 0x00];
     let later = Shape {
         dcid: SERVER_CID.to_vec(),
@@ -143,10 +139,10 @@ fn the_fuzz_seed_corpus_is_written_with_the_verdicts_it_was_built_for() {
 // (f) The seed corpus of `fuzz/fuzz_targets/hold.rs`
 // ---------------------------------------------------------------------------
 
-/// The record header bit that makes a record's body frames to seal, in the
-/// format `volto::gate::HoldInput` reads. Written out here rather than taken
-/// from the reader, so that the seeds below are written by a second
-/// implementation of the format and read by the one the target uses.
+/// The record header bit that makes a record's body frames to seal, in the format
+/// `volto::gate::HoldInput` reads. Written out here rather than taken from the reader, so that the
+/// seeds below are written by a second implementation of the format and read by the one the target
+/// uses.
 const HOLD_FUZZ_SEALED: u8 = 0x04;
 
 /// What one record of a hold fuzz input carries.
@@ -155,10 +151,9 @@ enum Body {
     Raw(Vec<u8>),
     /// A reload to the policy this byte selects: a raw body of one byte.
     Reload(u8),
-    /// Frames to seal into a first Initial, addressed to the connection ID
-    /// `selector & 3` picks (0 is [`CLIENT_CID`]) with packet number
-    /// `selector >> 2`, and with the Source Connection ID, the token and the
-    /// Reserved Bits `shape` picks (0 is none of each, as
+    /// Frames to seal into a first Initial, addressed to the connection ID `selector & 3` picks (0
+    /// is [`CLIENT_CID`]) with packet number `selector >> 2`, and with the Source Connection ID,
+    /// the token and the Reserved Bits `shape` picks (0 is none of each, as
     /// `volto::gate::sealed_initial` seals).
     Sealed {
         selector: u8,
@@ -167,8 +162,8 @@ enum Body {
     },
 }
 
-/// One record of a hold fuzz input: the source address index, the time that
-/// passes before it in 100 ms steps, and its body.
+/// One record of a hold fuzz input: the source address index, the time that passes before it in 100
+/// ms steps, and its body.
 struct Record {
     source: u8,
     steps: u8,
@@ -204,10 +199,9 @@ fn hold_input(policy: u8, records: &[Record]) -> Vec<u8> {
     input
 }
 
-/// Runs a hold fuzz input through `volto::gate::HoldInput`, the reader the
-/// target uses, with the target's current key `key` and previous key
-/// `previous`, and returns what became of its last datagram and the flights
-/// it dropped, checking the byte count against the hold's contents and the
+/// Runs a hold fuzz input through `volto::gate::HoldInput`, the reader the target uses, with the
+/// target's current key `key` and previous key `previous`, and returns what became of its last
+/// datagram and the flights it dropped, checking the byte count against the hold's contents and the
 /// byte bound after every step as the target does.
 fn run_hold_input(
     key: &Arc<EchKey>,
@@ -234,24 +228,21 @@ fn run_hold_input(
     last
 }
 
-/// Writes the seed corpus for `fuzz/fuzz_targets/hold.rs`, and pins what each
-/// seed was built to reach.
+/// Writes the seed corpus for `fuzz/fuzz_targets/hold.rs`, and pins what each seed was built to
+/// reach.
 ///
-/// The target cannot spell an ECH extension that opens, so without these it
-/// would never reach the HPKE check, the replay record or a release. Each seed
-/// is a whole input, read here by `volto::gate::HoldInput` under
-/// `volto::gate::hold_input_key` and `volto::gate::hold_input_previous_key`,
-/// the reader and the keys the target uses; the assertion is the outcome of
-/// its last record. Bit 2 of the policy byte puts the previous key beside the
-/// current one, and the `previous-` seeds carry ECH under it, with and without
-/// that bit. The `sealed-` seeds carry the same flights as frames for the
-/// target to seal, which is how the fuzzer edits what the hold reads rather
-/// than ciphertext. The `unlike-` and `sealed-unlike-` seeds carry flights
-/// that break one rule of the hold's `read_alike` each, as raw and as sealed
-/// records. The `coalesced-` seeds carry, behind a first Initial, a long
-/// header that neither the gate nor quinn reads. Every seed also runs through
-/// the target's own body, so its oracles hold for each. It runs with every
-/// `cargo test`, as the gate corpus does.
+/// The target cannot spell an ECH extension that opens, so without these it would never reach the
+/// HPKE check, the replay record or a release. Each seed is a whole input, read here by
+/// `volto::gate::HoldInput` under `volto::gate::hold_input_key` and
+/// `volto::gate::hold_input_previous_key`, the reader and the keys the target uses; the assertion
+/// is the outcome of its last record. Bit 2 of the policy byte puts the previous key beside the
+/// current one, and the `previous-` seeds carry ECH under it, with and without that bit. The
+/// `sealed-` seeds carry the same flights as frames for the target to seal, which is how the fuzzer
+/// edits what the hold reads rather than ciphertext. The `unlike-` and `sealed-unlike-` seeds carry
+/// flights that break one rule of the hold's `read_alike` each, as raw and as sealed records. The
+/// `coalesced-` seeds carry, behind a first Initial, a long header that neither the gate nor quinn
+/// reads. Every seed also runs through the target's own body, so its oracles hold for each. It runs
+/// with every `cargo test`, as the gate corpus does.
 #[test]
 fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let crypto = nameless_crypto();
@@ -283,15 +274,15 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
         steps: 0,
         body: Body::Reload(policy),
     };
-    // An empty datagram, which never reaches the hold: a record that only
-    // moves the clock, 100 ms a step.
+    // An empty datagram, which never reaches the hold: a record that only moves the clock, 100 ms a
+    // step.
     let pause = |steps: u8| Record {
         source: 0,
         steps,
         body: Body::Raw(Vec::new()),
     };
-    // `hello` in two packets of one CRYPTO frame each, as frames to seal, to
-    // the first connection ID with packet numbers 0 and 1.
+    // `hello` in two packets of one CRYPTO frame each, as frames to seal, to the first connection
+    // ID with packet numbers 0 and 1.
     let sealed_two = |source: u8, hello: &[u8]| -> Vec<Record> {
         let run = hello.len().div_ceil(2);
         hello
@@ -308,8 +299,8 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             })
             .collect()
     };
-    // A ClientHello that fits one packet, as two CRYPTO frames of that one
-    // packet: the layout a disagreement inside one packet is made from.
+    // A ClientHello that fits one packet, as two CRYPTO frames of that one packet: the layout a
+    // disagreement inside one packet is made from.
     let mut two_frames = crypto_frame_at(0, &small[..small.len() / 2]);
     two_frames.extend_from_slice(&crypto_frame_at(small.len() / 2, &small[small.len() / 2..]));
     let mut replayed = sealed_two(0, &ours);
@@ -446,9 +437,9 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             hold_input(0x04, &older_replayed),
             Screened::Dropped,
         ),
-        // Reloads. 0x0c is the rotation: the previous key becomes the
-        // current one and the old current one stays beside it. 0x08 then
-        // removes the old current key, and 0x10 removes every key.
+        // Reloads. 0x0c is the rotation: the previous key becomes the current one and the old
+        // current one stays beside it. 0x08 then removes the old current key, and 0x10 removes
+        // every key.
         (
             "reload-rotation-between-two-packets",
             hold_input(
@@ -519,9 +510,8 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             Screened::Held,
         ),
     ];
-    // Flights that break one rule of the hold's `read_alike` each, as raw
-    // records, under `require_ech` with the current key, which the fuzzer can
-    // splice into others.
+    // Flights that break one rule of the hold's `read_alike` each, as raw records, under
+    // `require_ech` with the current key, which the fuzzer can splice into others.
     let unlike = |edit: fn(&mut [Shape; 3])| {
         let mut shapes = three_shapes();
         edit(&mut shapes);
@@ -554,14 +544,12 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             Screened::Dropped,
         ),
     ]);
-    // The same rules as sealed records, under `require_ech` with the current
-    // key: `ours` in two packets whose shape bytes are `first` and `second`.
-    // The shape byte picks the Source Connection ID (bits 0 and 1), the token
-    // (bits 2 and 3) and the Reserved Bits (bits 4 and 5), as
-    // `volto::gate::HoldInput` reads it; written out here, as the record
-    // format is. A flight whose packets share a Source Connection ID and a
-    // token is released; one whose second packet changes either, or sets a
-    // Reserved Bit, is dropped.
+    // The same rules as sealed records, under `require_ech` with the current key: `ours` in two
+    // packets whose shape bytes are `first` and `second`. The shape byte picks the Source
+    // Connection ID (bits 0 and 1), the token (bits 2 and 3) and the Reserved Bits (bits 4 and 5),
+    // as `volto::gate::HoldInput` reads it; written out here, as the record format is. A flight
+    // whose packets share a Source Connection ID and a token is released; one whose second packet
+    // changes either, or sets a Reserved Bit, is dropped.
     let sealed_shapes = |first: u8, second: u8| {
         let mut records = sealed_two(0, &ours);
         for (record, shape) in records.iter_mut().zip([first, second]) {
@@ -593,12 +581,11 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
             Screened::Dropped,
         ),
     ]);
-    // Flights whose first datagram carries, behind its Initial, a long header
-    // with a connection ID one byte longer than the 20 QUIC version 1 allows.
-    // The gate's walk stops at that header, as quinn-proto's decode does, so
-    // the flights are released, and the oracle must read nothing behind it
-    // either. In the second, an Initial of another connection ID follows a
-    // Handshake packet with such a Source Connection ID.
+    // Flights whose first datagram carries, behind its Initial, a long header with a connection ID
+    // one byte longer than the 20 QUIC version 1 allows. The gate's walk stops at that header, as
+    // quinn-proto's decode does, so the flights are released, and the oracle must read nothing
+    // behind it either. In the second, an Initial of another connection ID follows a Handshake
+    // packet with such a Source Connection ID.
     let wide = [0xcc; MAX_CONNECTION_ID + 1];
     let long_header = |first: u8, dcid: &[u8], scid: &[u8]| {
         let mut packet = vec![first];
@@ -642,8 +629,8 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/corpus/hold");
     std::fs::create_dir_all(&directory).expect("a corpus directory to write seeds into");
     for (name, input, outcome) in seeds {
-        // The target's own body first, so that an oracle it holds is what
-        // fails for a seed the hold mishandles.
+        // The target's own body first, so that an oracle it holds is what fails for a seed the hold
+        // mishandles.
         hold_target::run(&input);
         assert_eq!(
             run_hold_input(&key, &previous, &input).0,
@@ -653,12 +640,11 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
         std::fs::write(directory.join(name), &input).expect("a seed file");
     }
 
-    // Released datagrams that wait (bit 5 of the policy byte) until the hold
-    // has to evict for its byte bound. A sealed PING is six bytes of input
-    // and a datagram of 1200, which is what lets an input of about 26 KB fill
-    // 4 MiB. Each admitted flight is fifty PINGs and a whole ClientHello
-    // without ECH, which the empty list of policy 0x20 admits; then flight A
-    // sends two PINGs and flight B sends PINGs until one more does not fit.
+    // Released datagrams that wait (bit 5 of the policy byte) until the hold has to evict for its
+    // byte bound. A sealed PING is six bytes of input and a datagram of 1200, which is what lets an
+    // input of about 26 KB fill 4 MiB. Each admitted flight is fifty PINGs and a whole ClientHello
+    // without ECH, which the empty list of policy 0x20 admits; then flight A sends two PINGs and
+    // flight B sends PINGs until one more does not fit.
     let sealed = |source: u8, frames: Vec<u8>| Record {
         source,
         steps: 0,
@@ -674,10 +660,9 @@ fn the_hold_fuzz_seed_corpus_is_written_with_the_outcomes_it_was_built_for() {
     let room = HOLD_TOTAL_BYTES - flights * per_flight;
     let b_fits = room / MIN_INITIAL_DATAGRAM - 2;
     let mut records = Vec::new();
-    // The fifty PINGs are one datagram, packet 0, sent fifty times, which the
-    // hold reads again each time with the same result. The ClientHello is
-    // packet 1: under packet 0, with other bytes, it would be a packet quinn
-    // discards as a duplicate.
+    // The fifty PINGs are one datagram, packet 0, sent fifty times, which the hold reads again each
+    // time with the same result. The ClientHello is packet 1: under packet 0, with other bytes, it
+    // would be a packet quinn discards as a duplicate.
     for _ in 0..flights {
         records.extend((0..50).map(|_| ping(0)));
         records.push(Record {

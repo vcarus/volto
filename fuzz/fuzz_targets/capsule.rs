@@ -1,14 +1,13 @@
 //! Two modes on the RFC 9297 capsule decoder, chosen by the first byte.
 //!
-//! Even inputs: arbitrary bytes pushed in varying chunks and read with
-//! `next_capsule`; an error ends the stream, as `handle_stream_chunk` in
-//! `src/tunnel/udp/session.rs` ends it. The tunnel reads with
-//! `next_udp_capsule`, which is `next_capsule` with RFC 9298 §5's length rule
-//! for a Context ID 0 payload added. That rule is not driven here.
+//! Even inputs: arbitrary bytes pushed in varying chunks and read with `next_capsule`; an error
+//! ends the stream, as `handle_stream_chunk` in `src/tunnel/udp/session.rs` ends it. The tunnel
+//! reads with `next_udp_capsule`, which is `next_capsule` with RFC 9298 §5's length rule for a
+//! Context ID 0 payload added. That rule is not driven here.
 //!
-//! Odd inputs: a round trip. A context id and payload are cut from the input,
-//! encoded with [`capsule::encode_datagram`], pushed in two arbitrary halves,
-//! and the decoder must yield that one capsule and sit at a boundary after.
+//! Odd inputs: a round trip. A context id and payload are cut from the input, encoded with
+//! [`capsule::encode_datagram`], pushed in two arbitrary halves, and the decoder must yield that
+//! one capsule and sit at a boundary after.
 
 #![no_main]
 
@@ -53,8 +52,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let context_id = u64::from_le_bytes(id_bytes.try_into().unwrap()) % (VARINT_MAX + 1);
     let payload = &rest[8..];
-    // A value past the decoder's bound is refused by design, so it is no round
-    // trip to check.
+    // A value past the decoder's bound is refused by design, so it is no round trip to check.
     if u64::try_from(varint_len(context_id) + payload.len()).unwrap() > MAX_DATAGRAM_CAPSULE_VALUE {
         return;
     }
@@ -67,8 +65,8 @@ fuzz_target!(|data: &[u8]| {
     // Feeding half a capsule must never error, only ask for more.
     match decoder.next_capsule() {
         Ok(None) => {}
-        // A capsule already? Only possible when the split covered the whole
-        // encoding, and then nothing may be left over.
+        // A capsule already? Only possible when the split covered the whole encoding, and then
+        // nothing may be left over.
         Ok(Some(_)) => {
             assert_eq!(split, encoded.len(), "a capsule appeared before its bytes");
             assert!(decoder.at_capsule_boundary());

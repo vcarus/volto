@@ -1,13 +1,12 @@
-//! The supervisor's decisions: a plain state that takes the flows' reports and
-//! the time, and returns what the supervisor is to do.
+//! The supervisor's decisions: a plain state that takes the flows' reports and the time, and
+//! returns what the supervisor is to do.
 //!
-//! There is one current flow, the one under the endpoint, and at most one
-//! candidate. A candidate is wanted while the current flow is failed, waiting
-//! or not viable, or after the framework's better-path flag of the current
-//! flow changes to true. A ready candidate takes over if the current flow was
-//! not usable at any time while it was open, because the rebind is what makes
-//! quinn send at once after an outage; otherwise only if its path differs. A
-//! candidate ends by being ready, by failing, or by a retarget.
+//! There is one current flow, the one under the endpoint, and at most one candidate. A candidate is
+//! wanted while the current flow is failed, waiting or not viable, or after the framework's
+//! better-path flag of the current flow changes to true. A ready candidate takes over if the
+//! current flow was not usable at any time while it was open, because the rebind is what makes
+//! quinn send at once after an outage; otherwise only if its path differs. A candidate ends by
+//! being ready, by failing, or by a retarget.
 
 use std::time::{Duration, Instant};
 
@@ -15,25 +14,23 @@ use volto_nwflow::{Event, Path};
 
 use super::{FlowId, Report};
 
-// The four numbers below were chosen from what the first trials saw of the
-// framework. They are not measured optima.
+// The four numbers below were chosen from what the first trials saw of the framework. They are not
+// measured optima.
 
-/// How long a flow may go with neither a ready nor a waiting state before it
-/// counts as failed: the framework reported every state within 8 ms of opening
-/// a flow, so 3 s of silence is not a slow start.
+/// How long a flow may go with neither a ready nor a waiting state before it counts as failed: the
+/// framework reported every state within 8 ms of opening a flow, so 3 s of silence is not a slow
+/// start.
 pub(super) const SILENT: Duration = Duration::from_secs(3);
 
-/// The wait before the next flow after one fails that has received no
-/// datagram, current or candidate, doubled after each such failure up to
-/// [`RETRY_MAX`], so that a network that refuses every flow is asked again
-/// within seconds and not many times a second. The wait is back to 1 s once
-/// the current flow is usable and has received a datagram.
+/// The wait before the next flow after one fails that has received no datagram, current or
+/// candidate, doubled after each such failure up to [`RETRY_MAX`], so that a network that refuses
+/// every flow is asked again within seconds and not many times a second. The wait is back to 1 s
+/// once the current flow is usable and has received a datagram.
 pub(super) const RETRY_FIRST: Duration = Duration::from_secs(1);
 pub(super) const RETRY_MAX: Duration = Duration::from_secs(8);
 
-/// Flows that fail in a row, with no datagram received between, before the
-/// endpoint moves to the plain socket for good: with the waits above, five
-/// take at least 15 s.
+/// Flows that fail in a row, with no datagram received between, before the endpoint moves to the
+/// plain socket for good: with the waits above, five take at least 15 s.
 pub(super) const FAILED_FLOWS: u32 = 5;
 
 /// The id of the flow the endpoint is built on.
@@ -54,8 +51,8 @@ pub(super) enum Action {
         old: Option<Path>,
         new: Option<Path>,
     },
-    /// Have the current flow report its next datagram, so that a flow that
-    /// still carries ends the run of failed flows.
+    /// Have the current flow report its next datagram, so that a flow that still carries ends the
+    /// run of failed flows.
     Watch { id: FlowId },
     /// Move the endpoint to the plain socket for good.
     FallBack { failed: u32 },
@@ -64,8 +61,7 @@ pub(super) enum Action {
 /// One flow as the decisions see it.
 struct Flow {
     id: FlowId,
-    /// When the flow counts as failed if it has reported neither ready nor
-    /// waiting by then.
+    /// When the flow counts as failed if it has reported neither ready nor waiting by then.
     silent_until: Option<Instant>,
     ready: bool,
     waiting: bool,
@@ -118,8 +114,7 @@ pub(super) struct Decide {
     current: Flow,
     candidate: Option<Flow>,
     next_id: FlowId,
-    /// The current flow's better-path flag changed to true, and no candidate
-    /// has answered it yet.
+    /// The current flow's better-path flag changed to true, and no candidate has answered it yet.
     better_pending: bool,
     /// Flows failed since a flow last received a datagram.
     failed_in_row: u32,
@@ -220,8 +215,7 @@ impl Decide {
         actions
     }
 
-    /// Fails the flows that stayed silent too long, and opens the candidate a
-    /// retry wait held back.
+    /// Fails the flows that stayed silent too long, and opens the candidate a retry wait held back.
     pub(super) fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
         if self.fallen_back {
@@ -254,9 +248,8 @@ impl Decide {
         id
     }
 
-    /// The endpoint moved to flow `id`, opened at `now` to a new target, which
-    /// is now the current flow. The candidate goes to the old target, so it is
-    /// dropped.
+    /// The endpoint moved to flow `id`, opened at `now` to a new target, which is now the current
+    /// flow. The candidate goes to the old target, so it is dropped.
     pub(super) fn retarget(&mut self, id: FlowId, now: Instant) -> Option<Action> {
         self.current = Flow::new(id, now);
         self.better_pending = false;
@@ -341,9 +334,8 @@ impl Decide {
         }
     }
 
-    /// Counts one failed flow. After a flow that received a datagram the next
-    /// flow is opened at once, and after one that received none only after
-    /// the retry wait.
+    /// Counts one failed flow. After a flow that received a datagram the next flow is opened at
+    /// once, and after one that received none only after the retry wait.
     fn count_failure(&mut self, carried: bool, now: Instant) {
         self.failed_in_row += 1;
         if carried {

@@ -4,23 +4,21 @@
 
 use super::*;
 
-/// An unknown frame whose declared length never ends, sent first on the
-/// control stream, is refused from its header with H3_MISSING_SETTINGS.
+/// An unknown frame whose declared length never ends, sent first on the control stream, is refused
+/// from its header with H3_MISSING_SETTINGS.
 ///
-/// RFC 9114 §9 has the decoder discard an unknown frame's payload as it
-/// arrives, so a first-frame verdict that waited for the frame to end would
-/// never be reached, and a peer could keep its connection without ever sending
-/// SETTINGS. RFC 9114 §6.2.1's rule turns on the type alone, so the frame
-/// header decides it (`frame::misplaced`).
+/// RFC 9114 §9 has the decoder discard an unknown frame's payload as it arrives, so a first-frame
+/// verdict that waited for the frame to end would never be reached, and a peer could keep its
+/// connection without ever sending SETTINGS. RFC 9114 §6.2.1's rule turns on the type alone, so the
+/// frame header decides it (`frame::misplaced`).
 ///
-/// The first half is a peer that has not authenticated: the close is
-/// H3_MISSING_SETTINGS, not the H3_NO_ERROR of D76's deadline. The second half
-/// authenticates first and then opens its control stream the same way: the
-/// credentials do not lift the rule.
+/// The first half is a peer that has not authenticated: the close is H3_MISSING_SETTINGS, not the
+/// H3_NO_ERROR of D76's deadline. The second half authenticates first and then opens its control
+/// stream the same way: the credentials do not lift the rule.
 #[tokio::test]
 async fn an_unfinished_unknown_first_frame_is_refused_from_its_header() {
-    /// An unknown frame declaring the largest length a varint can carry
-    /// (2^62-1), of which one byte is sent.
+    /// An unknown frame declaring the largest length a varint can carry (2^62-1), of which one byte
+    /// is sent.
     fn endless_unknown_frame() -> Vec<u8> {
         let mut wire = BytesMut::new();
         varint::put_varint(&mut wire, GREASE);

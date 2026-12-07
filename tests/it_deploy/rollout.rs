@@ -1,24 +1,21 @@
-//! Runs of the real install path on a `Host`: the update, the swap and its
-//! rollback, the lock, and the first install.
+//! Runs of the real install path on a `Host`: the update, the swap and its rollback, the lock, and
+//! the first install.
 
 use super::*;
 
-/// A host on the old layout moves to root ownership on
-/// the next run of the script, and the run after that changes nothing.
+/// A host on the old layout moves to root ownership on the next run of the script, and the run
+/// after that changes nothing.
 ///
-/// In the old layout `/etc/volto` and its files belonged to the service user,
-/// and root later wrote, renamed and chowned by name inside it, so a process
-/// running as that user could point one of those names at a file of root's.
-/// The run here is the no-op one (the installed version is the release), which
-/// is what a timer run is on most days, so the migration cannot wait for an
-/// update. The planted files belong to this test's own user, which `id -u
-/// volto` is made to answer.
+/// In the old layout `/etc/volto` and its files belonged to the service user, and root later wrote,
+/// renamed and chowned by name inside it, so a process running as that user could point one of
+/// those names at a file of root's. The run here is the no-op one (the installed version is the
+/// release), which is what a timer run is on most days, so the migration cannot wait for an update.
+/// The planted files belong to this test's own user, which `id -u volto` is made to answer.
 ///
-/// A symbolic link and a file with a second name elsewhere are left alone, and
-/// the files they point at keep their mode: `chmod` follows a link. The
-/// stand-in `chown` changes nothing on disk, so the second run makes `id -u
-/// volto` answer another uid, which is what a real host looks like after the
-/// first: nothing in the directory belongs to the service user any more.
+/// A symbolic link and a file with a second name elsewhere are left alone, and the files they point
+/// at keep their mode: `chmod` follows a link. The stand-in `chown` changes nothing on disk, so the
+/// second run makes `id -u volto` answer another uid, which is what a real host looks like after
+/// the first: nothing in the directory belongs to the service user any more.
 #[test]
 fn an_old_layout_moves_to_root_ownership_on_the_next_run_and_stays_there() {
     use std::os::unix::fs::MetadataExt as _;
@@ -119,14 +116,13 @@ fn an_old_layout_moves_to_root_ownership_on_the_next_run_and_stays_there() {
     );
 }
 
-/// The end-to-end harness reaches the end of an update, and an unsigned
-/// release leaves the installed copy of this script as it was.
+/// The end-to-end harness reaches the end of an update, and an unsigned release leaves the
+/// installed copy of this script as it was.
 ///
-/// A release from before signing carries a copy of `deploy.sh` that verifies
-/// nothing. Installing that copy as the one the timer runs would end signature
-/// checking on this host for every later run. The decision rests on
-/// `RELEASE_IS_SIGNED`, which only a verified signature sets, so its default
-/// is what this run reads.
+/// A release from before signing carries a copy of `deploy.sh` that verifies nothing. Installing
+/// that copy as the one the timer runs would end signature checking on this host for every later
+/// run. The decision rests on `RELEASE_IS_SIGNED`, which only a verified signature sets, so its
+/// default is what this run reads.
 #[test]
 fn an_unsigned_release_does_not_replace_the_installed_script() {
     let host = Host::new("unsigned", Service::ComesUp);
@@ -154,8 +150,8 @@ fn an_unsigned_release_does_not_replace_the_installed_script() {
         "the run must say it kept its own copy: {stdout}"
     );
 
-    // The rest of the update happened, so the run above went through the
-    // download, the swap and the timer rather than stopping early.
+    // The rest of the update happened, so the run above went through the download, the swap and the
+    // timer rather than stopping early.
     assert_eq!(
         fs::read_to_string(host.bin()).ok(),
         Some(candidate),
@@ -174,12 +170,10 @@ fn an_unsigned_release_does_not_replace_the_installed_script() {
     );
 }
 
-/// The archive is chosen by `uname -m`: `aarch64` and `arm64` take the
-/// aarch64 build, and a machine with no build is refused before the first
-/// download.
+/// The archive is chosen by `uname -m`: `aarch64` and `arm64` take the aarch64 build, and a machine
+/// with no build is refused before the first download.
 ///
-/// The `Host` stand-in reports x86_64 everywhere else, so this is the test of
-/// the other arms.
+/// The `Host` stand-in reports x86_64 everywhere else, so this is the test of the other arms.
 #[test]
 fn the_archive_is_the_one_built_for_the_hosts_machine() {
     for machine in ["aarch64", "arm64"] {
@@ -240,12 +234,11 @@ fn the_archive_is_the_one_built_for_the_hosts_machine() {
     );
 }
 
-/// A signed release replaces the installed copy of this script with the copy
-/// the release carries.
+/// A signed release replaces the installed copy of this script with the copy the release carries.
 ///
-/// The run is of a copy of `script/deploy.sh` that trusts a key made for the
-/// test; `Host::script_trusting` changes only the key's value. The unsigned
-/// side is `an_unsigned_release_does_not_replace_the_installed_script`.
+/// The run is of a copy of `script/deploy.sh` that trusts a key made for the test;
+/// `Host::script_trusting` changes only the key's value. The unsigned side is
+/// `an_unsigned_release_does_not_replace_the_installed_script`.
 #[test]
 fn a_signed_release_replaces_the_installed_script() {
     let host = Host::new("signed-self", Service::ComesUp);
@@ -288,13 +281,12 @@ fn a_signed_release_replaces_the_installed_script() {
     );
 }
 
-/// The install path trusts the key the script carries, and verifies the
-/// download before it unpacks it.
+/// The install path trusts the key the script carries, and verifies the download before it unpacks
+/// it.
 ///
-/// `VOLTO_DEPLOY_SIGNER` names the key that really signed this release, and the
-/// run is refused all the same: the variable replaces the key for
-/// `--verify-signature` alone. A release whose archive does not match its
-/// listed digest is refused too. In neither run is the archive unpacked.
+/// `VOLTO_DEPLOY_SIGNER` names the key that really signed this release, and the run is refused all
+/// the same: the variable replaces the key for `--verify-signature` alone. A release whose archive
+/// does not match its listed digest is refused too. In neither run is the archive unpacked.
 #[test]
 fn the_install_path_trusts_only_its_own_key_and_verifies_before_it_unpacks() {
     let host = Host::new("environment-signer", Service::ComesUp);
@@ -339,19 +331,18 @@ fn the_install_path_trusts_only_its_own_key_and_verifies_before_it_unpacks() {
     );
 }
 
-/// A failure inside the swap window puts the previous binary and unit back,
-/// reloads systemd and starts the service.
+/// A failure inside the swap window puts the previous binary and unit back, reloads systemd and
+/// starts the service.
 ///
-/// `put_back start` is armed as an ERR trap once both `.prev` copies exist.
-/// Here the restart fails after the new binary and unit are in place, which
-/// leaves the old files as the only ones that can serve. Without the trap,
-/// `set -e` ends the run with the new files installed and the service down.
+/// `put_back start` is armed as an ERR trap once both `.prev` copies exist. Here the restart fails
+/// after the new binary and unit are in place, which leaves the old files as the only ones that can
+/// serve. Without the trap, `set -e` ends the run with the new files installed and the service
+/// down.
 ///
-/// `start` does nothing to an active unit and starts an inactive one, so after
-/// a failure before the restart the old process keeps its tunnels, where a
-/// `restart` would drop them. `daemon-reload` comes first, or systemd starts
-/// the service under the unit it parsed last, the one being rolled back. The
-/// files are read back, so a copy in the wrong direction is caught.
+/// `start` does nothing to an active unit and starts an inactive one, so after a failure before the
+/// restart the old process keeps its tunnels, where a `restart` would drop them. `daemon-reload`
+/// comes first, or systemd starts the service under the unit it parsed last, the one being rolled
+/// back. The files are read back, so a copy in the wrong direction is caught.
 #[test]
 fn a_failure_inside_the_swap_window_restores_both_files() {
     let host = Host::new("swap-window", Service::RestartFails);
@@ -391,13 +382,11 @@ fn a_failure_inside_the_swap_window_restores_both_files() {
     );
 }
 
-/// A release that is not running three seconds after its restart is rolled
-/// back: the previous binary and unit go back, systemd reloads, and the
-/// service restarts on them.
+/// A release that is not running three seconds after its restart is rolled back: the previous
+/// binary and unit go back, systemd reloads, and the service restarts on them.
 ///
-/// This is the branch after the health check, where the ERR trap is not what
-/// acts: `systemctl is-active` is the condition of an `if`, so its failure
-/// fires no trap.
+/// This is the branch after the health check, where the ERR trap is not what acts:
+/// `systemctl is-active` is the condition of an `if`, so its failure fires no trap.
 #[test]
 fn a_release_that_does_not_stay_up_is_rolled_back() {
     let host = Host::new("health-check", Service::DiesAfterRestart);
@@ -436,23 +425,20 @@ fn a_release_that_does_not_stay_up_is_rolled_back() {
     );
 }
 
-/// A signal inside the swap window rolls the update back as a failure there
-/// does, and the run still ends through its cleanup.
+/// A signal inside the swap window rolls the update back as a failure there does, and the run still
+/// ends through its cleanup.
 ///
-/// A Ctrl-C under `sudo volto-deploy`, the SIGHUP that sudo relays when an SSH
-/// session drops, and the SIGTERM that systemd sends when it stops the timer's
-/// service all reach the script. Without the signal traps, a signal after the
-/// binary was moved would end the run through the EXIT trap, which restores
-/// nothing, and leave the new release installed with no health check.
+/// A Ctrl-C under `sudo volto-deploy`, the SIGHUP that sudo relays when an SSH session drops, and
+/// the SIGTERM that systemd sends when it stops the timer's service all reach the script. Without
+/// the signal traps, a signal after the binary was moved would end the run through the EXIT trap,
+/// which restores nothing, and leave the new release installed with no health check.
 ///
-/// Before the restart is issued the old process still serves, so the rollback
-/// starts the service, which leaves an active unit alone. Once the restart is
-/// issued, systemd finishes it without the script, and the process it brings up
-/// may be the new release, so the rollback restarts the service on the restored
-/// files. The stand-in signals the rollback's own restart as well, and the
-/// rollback must finish all the same. The exit status is the rollback's own,
-/// not a death by the signal, and `TMPDIR` is empty afterwards, so the EXIT
-/// trap ran.
+/// Before the restart is issued the old process still serves, so the rollback starts the service,
+/// which leaves an active unit alone. Once the restart is issued, systemd finishes it without the
+/// script, and the process it brings up may be the new release, so the rollback restarts the
+/// service on the restored files. The stand-in signals the rollback's own restart as well, and the
+/// rollback must finish all the same. The exit status is the rollback's own, not a death by the
+/// signal, and `TMPDIR` is empty afterwards, so the EXIT trap ran.
 #[test]
 fn a_signal_inside_the_swap_window_rolls_the_update_back() {
     const BEFORE: &str = "daemon-reload\ndaemon-reload\nstart volto\n";
@@ -514,13 +500,13 @@ fn a_signal_inside_the_swap_window_rolls_the_update_back() {
     }
 }
 
-/// The real update path asks the downloaded binary whether it can load this
-/// host's config, and a "no" stops the run before anything on the host moves.
+/// The real update path asks the downloaded binary whether it can load this host's config, and a
+/// "no" stops the run before anything on the host moves.
 ///
-/// The dry-run tests above reach the same check through the dry run's own call
-/// of `check_config_with`. This is the call the real path makes after the
-/// archive is unpacked and before the `.prev` copies, which is the D93 guard
-/// against a downgrade that cannot read the config it inherits.
+/// The dry-run tests above reach the same check through the dry run's own call of
+/// `check_config_with`. This is the call the real path makes after the archive is unpacked and
+/// before the `.prev` copies, which is the D93 guard against a downgrade that cannot read the
+/// config it inherits.
 #[test]
 fn the_real_update_path_refuses_a_release_that_cannot_load_the_config() {
     let host = Host::new("config-check", Service::ComesUp);
@@ -564,11 +550,11 @@ fn the_real_update_path_refuses_a_release_that_cannot_load_the_config() {
     );
 }
 
-/// A release whose binary runs but predates `--check-config` is installed as
-/// before, unchecked, with the note that says so.
+/// A release whose binary runs but predates `--check-config` is installed as before, unchecked,
+/// with the note that says so.
 ///
-/// Its `--help` exits 0 and names no such flag, as clap's does. Refusing it
-/// would refuse every rollback to a release older than the flag.
+/// Its `--help` exits 0 and names no such flag, as clap's does. Refusing it would refuse every
+/// rollback to a release older than the flag.
 #[test]
 fn a_release_that_predates_the_flag_is_installed_unchecked() {
     let host = Host::new("predates-flag", Service::ComesUp);
@@ -596,13 +582,12 @@ fn a_release_that_predates_the_flag_is_installed_unchecked() {
     );
 }
 
-/// A release whose binary this host cannot execute is refused before anything
-/// is swapped, and the run says that it cannot be executed.
+/// A release whose binary this host cannot execute is refused before anything is swapped, and the
+/// run says that it cannot be executed.
 ///
-/// The shell answers such a file with 126 (the kernel refuses its format, as
-/// it does a binary of another architecture) or 127. Read as a volto that
-/// predates `--check-config`, it was installed, failed its restart and was
-/// rolled back, with the service down in between.
+/// The shell answers such a file with 126 (the kernel refuses its format, as it does a binary of
+/// another architecture) or 127. Read as a volto that predates `--check-config`, it was installed,
+/// failed its restart and was rolled back, with the service down in between.
 #[test]
 fn a_release_this_host_cannot_execute_is_refused_before_the_swap() {
     for (name, candidate) in [
@@ -659,13 +644,12 @@ fn a_release_this_host_cannot_execute_is_refused_before_the_swap() {
     }
 }
 
-/// The update check runs with the `RUST_LOG` the service unit sets, so a value
-/// the new release refuses at startup stops the update before the swap, with
-/// the old binary still running.
+/// The update check runs with the `RUST_LOG` the service unit sets, so a value the new release
+/// refuses at startup stops the update before the swap, with the old binary still running.
 ///
-/// In the script's own environment the check would pass, and the new binary
-/// would be swapped in, refuse to start and be rolled back on every timer run. The unit's value reaches the check from `Environment=` and from
-/// an `EnvironmentFile=`, whose assignment overrides `Environment=` as
+/// In the script's own environment the check would pass, and the new binary would be swapped in,
+/// refuse to start and be rolled back on every timer run. The unit's value reaches the check from
+/// `Environment=` and from an `EnvironmentFile=`, whose assignment overrides `Environment=` as
 /// systemd's does.
 #[test]
 fn a_unit_rust_log_the_release_refuses_stops_the_update_before_the_swap() {
@@ -740,11 +724,10 @@ fn a_unit_rust_log_the_release_refuses_stops_the_update_before_the_swap() {
     }
 }
 
-/// A unit `RUST_LOG` the release accepts, or none, lets the update go on, and
-/// the check sees the unit's value and never the script's own: the shell that
-/// runs the script here sets the refused `RUST_LOG=quinn=debug`. A value
-/// systemd had to quote is not read; the check then runs without it and the
-/// run says so.
+/// A unit `RUST_LOG` the release accepts, or none, lets the update go on, and the check sees the
+/// unit's value and never the script's own: the shell that runs the script here sets the refused
+/// `RUST_LOG=quinn=debug`. A value systemd had to quote is not read; the check then runs without it
+/// and the run says so.
 #[test]
 fn a_unit_rust_log_the_release_accepts_or_none_lets_the_update_proceed() {
     for (name, environment, checked) in [
@@ -766,8 +749,8 @@ fn a_unit_rust_log_the_release_accepts_or_none_lets_the_update_proceed() {
         let candidate = host.publish(UNSIGNED_TAG, Candidate::RefusesASilencingRustLog);
         host.set_unit_environment(environment);
 
-        // The script's own environment sets the value the release refuses, as
-        // an operator's shell may.
+        // The script's own environment sets the value the release refuses, as an operator's shell
+        // may.
         let output = host.run_command(
             host.command()
                 .args(["--allow-unsigned", "--tag", UNSIGNED_TAG])
@@ -798,10 +781,10 @@ fn a_unit_rust_log_the_release_accepts_or_none_lets_the_update_proceed() {
     }
 }
 
-/// A host with no config takes the first-install path on the real run, even
-/// with a binary in place: the config is what says an install exists. The
-/// bundled installer is run with the release's binary, the relocated root and
-/// the first-install arguments, and the update path's swap never happens.
+/// A host with no config takes the first-install path on the real run, even with a binary in place:
+/// the config is what says an install exists. The bundled installer is run with the release's
+/// binary, the relocated root and the first-install arguments, and the update path's swap never
+/// happens.
 #[test]
 fn a_host_without_a_config_runs_the_bundled_installer() {
     let host = Host::new("first-install", Service::ComesUp);
@@ -850,12 +833,11 @@ fn a_host_without_a_config_runs_the_bundled_installer() {
     );
 }
 
-/// A `.prev` left by an earlier update is never restored as if it were the
-/// release this run replaced.
+/// A `.prev` left by an earlier update is never restored as if it were the release this run
+/// replaced.
 ///
-/// On a host with a deleted unit or no executable binary, an older run's
-/// `.prev` would otherwise be restored by both rollback paths, taking the host
-/// back past the release it was running.
+/// On a host with a deleted unit or no executable binary, an older run's `.prev` would otherwise be
+/// restored by both rollback paths, taking the host back past the release it was running.
 #[test]
 fn a_stale_prev_from_an_earlier_update_is_never_restored() {
     // The unit was deleted; the ERR path restores the binary only.
@@ -925,15 +907,14 @@ fn a_stale_prev_from_an_earlier_update_is_never_restored() {
     );
 }
 
-/// The binary, the unit and the two timer units are replaced by a rename, on
-/// the update and on the rollback, so no name ever holds a partial copy.
+/// The binary, the unit and the two timer units are replaced by a rename, on the update and on the
+/// rollback, so no name ever holds a partial copy.
 ///
-/// `install` writes under the name it is given. Over `/usr/local/bin/volto`
-/// that would leave the name missing or partial until it finished, which a
-/// restart under `Restart=on-failure` in that moment would execute. A unit
-/// written straight to its name by a full `/etc` or a crash in mid-write would
-/// be parsed truncated at `daemon-reload`. The stand-in `install` and `mv`
-/// record their arguments and run the host's own.
+/// `install` writes under the name it is given. Over `/usr/local/bin/volto` that would leave the
+/// name missing or partial until it finished, which a restart under `Restart=on-failure` in that
+/// moment would execute. A unit written straight to its name by a full `/etc` or a crash in
+/// mid-write would be parsed truncated at `daemon-reload`. The stand-in `install` and `mv` record
+/// their arguments and run the host's own.
 #[test]
 fn the_binary_the_unit_and_the_timer_units_are_replaced_by_a_rename() {
     let (real_install, real_mv) = (real_tool("install"), real_tool("mv"));
@@ -981,8 +962,7 @@ fn the_binary_the_unit_and_the_timer_units_are_replaced_by_a_rename() {
                 "{name}: nothing may be installed straight over {path}: {installs}"
             );
         }
-        // The rollback renames the binary and the unit a second time, back to
-        // the previous ones.
+        // The rollback renames the binary and the unit a second time, back to the previous ones.
         let rollback = name == "atomic-unit-rollback";
         let times = if rollback { 2 } else { 1 };
         let mut renamed = vec![(bin, times), (unit, times)];
@@ -1022,13 +1002,11 @@ fn the_binary_the_unit_and_the_timer_units_are_replaced_by_a_rename() {
     }
 }
 
-/// A work directory on a `noexec` filesystem is named as the cause, before
-/// anything is downloaded.
+/// A work directory on a `noexec` filesystem is named as the cause, before anything is downloaded.
 ///
-/// Linux reports a file on such a mount as not executable, so `[ -x ]` on the
-/// unpacked binary fails and the run would otherwise say the archive held no
-/// binary. The
-/// stand-in `findmnt` reports the mount the way util-linux prints it.
+/// Linux reports a file on such a mount as not executable, so `[ -x ]` on the unpacked binary fails
+/// and the run would otherwise say the archive held no binary. The stand-in `findmnt` reports the
+/// mount the way util-linux prints it.
 #[test]
 fn a_noexec_work_directory_is_named_as_the_cause() {
     let host = Host::new("noexec", Service::ComesUp);
@@ -1057,8 +1035,7 @@ echo rw,nosuid,nodev,noexec,relatime
     );
 }
 
-/// A binary that is in the archive and cannot be executed is not reported as
-/// missing.
+/// A binary that is in the archive and cannot be executed is not reported as missing.
 #[test]
 fn an_unexecutable_binary_is_not_reported_as_missing() {
     let host = Host::new("unexecutable", Service::ComesUp);
@@ -1084,9 +1061,9 @@ fn an_unexecutable_binary_is_not_reported_as_missing() {
 
 /// A run that finds the lock held stops before it does anything.
 ///
-/// systemd starts no second `volto-deploy.service`, but `sudo volto-deploy`
-/// runs outside that service, and two runs inside the same few seconds would
-/// copy each other's new binary into `.prev`.
+/// systemd starts no second `volto-deploy.service`, but `sudo volto-deploy` runs outside that
+/// service, and two runs inside the same few seconds would copy each other's new binary into
+/// `.prev`.
 #[test]
 fn a_run_stops_when_another_run_holds_the_lock() {
     let host = Host::new("lock-held", Service::ComesUp);
@@ -1120,11 +1097,11 @@ fn a_run_stops_when_another_run_holds_the_lock() {
     assert!(output.status.success(), "{}", stderr_of(&output));
 }
 
-/// Where `flock` is missing, a directory holding the pid of the run that made
-/// it is the lock, and a directory whose run is gone is taken over.
+/// Where `flock` is missing, a directory holding the pid of the run that made it is the lock, and a
+/// directory whose run is gone is taken over.
 ///
-/// The function runs with a `PATH` of its own that has no `flock`, which is the
-/// only way to reach this branch on a host that has one.
+/// The function runs with a `PATH` of its own that has no `flock`, which is the only way to reach
+/// this branch on a host that has one.
 #[test]
 fn without_flock_a_directory_with_a_live_pid_is_the_lock() {
     let dir = scratch_tree("deploy", "lock-fallback", &["tools", "run"]);
@@ -1183,9 +1160,8 @@ fn without_flock_a_directory_with_a_live_pid_is_the_lock() {
     let takeover = dir.join("run/volto-deploy.lock.takeover");
     assert!(!takeover.exists(), "a takeover releases its own lock");
 
-    // A stale lock that another run is taking over: refused, and left to
-    // that run. Two runs that found the same dead pid could both
-    // remove and re-create the directory, and both go on.
+    // A stale lock that another run is taking over: refused, and left to that run. Two runs that
+    // found the same dead pid could both remove and re-create the directory, and both go on.
     fs::write(held.join("pid"), format!("{gone_pid}\n")).expect("plant a dead pid");
     fs::create_dir(&takeover).expect("plant a takeover in progress");
     let output = acquire();
@@ -1206,11 +1182,11 @@ fn without_flock_a_directory_with_a_live_pid_is_the_lock() {
     );
 }
 
-/// The first-install password reaches the bundled installer in its
-/// environment and not on its command line.
+/// The first-install password reaches the bundled installer in its environment and not on its
+/// command line.
 ///
-/// An argument sits in `/proc/<pid>/cmdline`, readable by every local user, for
-/// the whole installer run.
+/// An argument sits in `/proc/<pid>/cmdline`, readable by every local user, for the whole installer
+/// run.
 #[test]
 fn the_first_install_password_reaches_the_installer_outside_its_arguments() {
     const SECRET: &str = "argv-canary-d3p|&";
@@ -1241,16 +1217,15 @@ fn the_first_install_password_reaches_the_installer_outside_its_arguments() {
     );
 }
 
-/// A run that looked the latest release up, the way the timer does, refuses a
-/// release older than the installed one before it downloads anything.
+/// A run that looked the latest release up, the way the timer does, refuses a release older than
+/// the installed one before it downloads anything.
 ///
-/// The run is the real one: the stand-in `curl` answers the lookup with an
-/// older tag, and the planted binary reports a newer version. Three more hosts
-/// show what arms the refusal and what it can order. One whose latest release
-/// is newer goes on to the download, so the refusal is what stopped the first.
-/// One told `--tag v1.3.5` goes on to the download too, since a rollback named
-/// at the host is not refused. One whose latest release is not three numbers
-/// is refused before the download, since the refusal cannot order it.
+/// The run is the real one: the stand-in `curl` answers the lookup with an older tag, and the
+/// planted binary reports a newer version. Three more hosts show what arms the refusal and what it
+/// can order. One whose latest release is newer goes on to the download, so the refusal is what
+/// stopped the first. One told `--tag v1.3.5` goes on to the download too, since a rollback named
+/// at the host is not refused. One whose latest release is not three numbers is refused before the
+/// download, since the refusal cannot order it.
 #[test]
 fn a_looked_up_release_older_than_the_install_is_refused_before_the_download() {
     let host = Host::new("latest-older", Service::ComesUp);

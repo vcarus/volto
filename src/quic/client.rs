@@ -1,5 +1,5 @@
-//! The client's endpoint and what carries its datagrams: a plain UDP socket,
-//! or Network.framework flows on macOS, each masked when the client masks.
+//! The client's endpoint and what carries its datagrams: a plain UDP socket, or Network.framework
+//! flows on macOS, each masked when the client masks.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -14,17 +14,14 @@ use super::socket::SocketBuffers;
 use super::{obfuscation, transport};
 use crate::quicapi;
 
-/// A QUIC client endpoint for a server at `server`, or for a server named by
-/// a host name when it is `None`, with the client's transport parameters and
-/// `tls`, whose packets `datapath` carries.
+/// A QUIC client endpoint for a server at `server`, or for a server named by a host name when it is
+/// `None`, with the client's transport parameters and `tls`, whose packets `datapath` carries.
 ///
-/// It starts on a [`client_socket`] of `server`'s family, IPv4 for a name, on
-/// no interface. It has no SNI gate, which is the server's. Without
-/// `obfuscation` the endpoint configuration is quinn's default: the reason the
-/// server's differs is the server's (`cid`). With it, every socket under the
-/// endpoint is masked, the configuration is the one
-/// `obfuscation::Keys::client_endpoint_config` gives, and the connection ID of
-/// a first Initial is the one `obfuscation::Keys::first_ids` makes.
+/// It starts on a [`client_socket`] of `server`'s family, IPv4 for a name, on no interface. It has
+/// no SNI gate, which is the server's. Without `obfuscation` the endpoint configuration is quinn's
+/// default: the reason the server's differs is the server's (`cid`). With it, every socket under
+/// the endpoint is masked, the configuration is the one `obfuscation::Keys::client_endpoint_config`
+/// gives, and the connection ID of a first Initial is the one `obfuscation::Keys::first_ids` makes.
 pub(crate) fn client_endpoint(
     server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
@@ -66,17 +63,14 @@ pub(crate) fn client_endpoint(
     })
 }
 
-/// The one place that puts a socket under the client's endpoint, masked by
-/// `obfuscation` when `[server] obfuscation_key` is set, and as it is
-/// otherwise.
+/// The one place that puts a socket under the client's endpoint, masked by `obfuscation` when
+/// `[server] obfuscation_key` is set, and as it is otherwise.
 ///
-/// Every socket the endpoint takes comes through it: the first one, the new
-/// socket of a retarget ([`rebind_socket`]), each Network.framework flow and
-/// the socket of the fallback (`nw`). Without the key it changes nothing that
-/// quinn would do: `Endpoint::new` and `Endpoint::rebind` are
-/// `runtime.wrap_udp_socket` followed by `new_with_abstract_socket` and
-/// `rebind_abstract` (quinn 0.11.12 `src/endpoint.rs`), and this is the same
-/// runtime the endpoint runs on.
+/// Every socket the endpoint takes comes through it: the first one, the new socket of a retarget
+/// ([`rebind_socket`]), each Network.framework flow and the socket of the fallback (`nw`). Without
+/// the key it changes nothing that quinn would do: `Endpoint::new` and `Endpoint::rebind` are
+/// `runtime.wrap_udp_socket` followed by `new_with_abstract_socket` and `rebind_abstract` (quinn
+/// 0.11.12 `src/endpoint.rs`), and this is the same runtime the endpoint runs on.
 #[derive(Clone)]
 pub(crate) struct ClientSockets {
     runtime: Arc<dyn quicapi::Runtime>,
@@ -102,8 +96,7 @@ impl ClientSockets {
         }
     }
 
-    /// A new [`client_socket`] bound as `binding` says, on the runtime, masked
-    /// if the client masks.
+    /// A new [`client_socket`] bound as `binding` says, on the runtime, masked if the client masks.
     pub(super) fn open(&self, binding: Binding) -> Result<Arc<dyn quicapi::AsyncUdpSocket>> {
         let socket = client_socket(binding.ipv6, binding.interface)?;
         Ok(self.wrap(self.runtime.wrap_udp_socket(socket)?))
@@ -132,8 +125,8 @@ impl fmt::Display for Datapath {
     }
 }
 
-/// Where the client endpoint's packets go: the server's address, and the
-/// interface they are held to, if any.
+/// Where the client endpoint's packets go: the server's address, and the interface they are held
+/// to, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) remote: SocketAddr,
@@ -157,18 +150,16 @@ enum Carrier {
 }
 
 impl ClientEndpoint {
-    /// Has the endpoint's packets go to `target` from now on. The link calls
-    /// it before each connection attempt: with the address Surge gives for a
-    /// server named by a host name, and with the same address every time for
-    /// a server given as one, which moves nothing except after a fallback
-    /// that could not open its socket (`nw`).
+    /// Has the endpoint's packets go to `target` from now on. The link calls it before each
+    /// connection attempt: with the address Surge gives for a server named by a host name, and with
+    /// the same address every time for a server given as one, which moves nothing except after a
+    /// fallback that could not open its socket (`nw`).
     ///
-    /// A plain socket is replaced when `target` has another family or
-    /// interface, and a Network.framework flow when it has another address or
-    /// interface; quinn moves the open connections to the replacement. A new
-    /// flow drops every transmit not addressed to its own target, so after a
-    /// retarget to another server address a connection still open to the old
-    /// one carries nothing more on the Network.framework datapath.
+    /// A plain socket is replaced when `target` has another family or interface, and a
+    /// Network.framework flow when it has another address or interface; quinn moves the open
+    /// connections to the replacement. A new flow drops every transmit not addressed to its own
+    /// target, so after a retarget to another server address a connection still open to the old one
+    /// carries nothing more on the Network.framework datapath.
     pub(crate) async fn retarget(&self, target: Target) -> Result<()> {
         match &self.carrier {
             Carrier::Socket(bound) => {
@@ -185,8 +176,7 @@ impl ClientEndpoint {
         }
     }
 
-    /// What carries the endpoint's packets now: the socket after a fallback
-    /// from Network.framework.
+    /// What carries the endpoint's packets now: the socket after a fallback from Network.framework.
     pub(crate) fn datapath(&self) -> Datapath {
         match &self.carrier {
             Carrier::Socket(_) => Datapath::Socket,
@@ -221,8 +211,8 @@ impl Binding {
     }
 }
 
-/// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, through
-/// `sockets`, unless `bound` says its socket is one already.
+/// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, through `sockets`, unless
+/// `bound` says its socket is one already.
 pub(super) fn rebind_socket(
     endpoint: &quicapi::Endpoint,
     sockets: &ClientSockets,
@@ -238,12 +228,11 @@ pub(super) fn rebind_socket(
     Ok(())
 }
 
-/// A UDP socket for the client, on the wildcard address of IPv6 or of IPv4,
-/// asking for the buffer sizes the server's socket asks for by default (D56).
+/// A UDP socket for the client, on the wildcard address of IPv6 or of IPv4, asking for the buffer
+/// sizes the server's socket asks for by default (D56).
 ///
-/// With `interface`, the socket sends and receives through that interface
-/// alone (`IP_BOUND_IF` or `IPV6_BOUND_IF` on macOS), whatever the routing
-/// table says. An IPv6 socket takes IPv6 only.
+/// With `interface`, the socket sends and receives through that interface alone (`IP_BOUND_IF` or
+/// `IPV6_BOUND_IF` on macOS), whatever the routing table says. An IPv6 socket takes IPv6 only.
 fn client_socket(ipv6: bool, interface: Option<NonZeroU32>) -> Result<std::net::UdpSocket> {
     use socket2::{Domain, Socket, Type};
 
@@ -284,15 +273,15 @@ pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
         .with_context(|| format!("this host has no network interface called {name}"))
 }
 
-/// Never called: only macOS accepts a server address that is a host name,
-/// which is what an interface is looked up for.
+/// Never called: only macOS accepts a server address that is a host name, which is what an
+/// interface is looked up for.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
     anyhow::bail!("looking up the network interface {name} needs macOS")
 }
 
-/// The retarget of the plain datapath, and the socket it binds. macOS only,
-/// as a server named by a host name is.
+/// The retarget of the plain datapath, and the socket it binds. macOS only, as a server named by a
+/// host name is.
 #[cfg(all(test, target_os = "macos"))]
 mod plain_retarget {
     use super::*;
@@ -301,8 +290,8 @@ mod plain_retarget {
         interface_index(name).expect("an interface")
     }
 
-    /// An interface of this host other than `lo0`. Binding a socket to it
-    /// needs no address on it, and the test sends nothing.
+    /// An interface of this host other than `lo0`. Binding a socket to it needs no address on it,
+    /// and the test sends nothing.
     fn another_interface() -> NonZeroU32 {
         let lo0 = index("lo0").get();
         nix::net::if_::if_nameindex()
@@ -314,10 +303,9 @@ mod plain_retarget {
             .expect("a second interface")
     }
 
-    /// A new socket has a new local address: a new port, or the other family
-    /// for a change of family. So a local address that stays the same is a
-    /// socket that stayed. The server's address alone does not matter to a
-    /// plain socket.
+    /// A new socket has a new local address: a new port, or the other family for a change of
+    /// family. So a local address that stays the same is a socket that stayed. The server's address
+    /// alone does not matter to a plain socket.
     #[tokio::test]
     async fn the_socket_is_replaced_when_the_family_or_the_interface_changes() {
         let endpoint = ClientEndpoint {
@@ -359,8 +347,7 @@ mod plain_retarget {
         }
     }
 
-    /// The socket a retarget uses is bound to its interface, and one of IPv6
-    /// takes IPv6 only.
+    /// The socket a retarget uses is bound to its interface, and one of IPv6 takes IPv6 only.
     #[test]
     fn the_new_socket_is_bound_to_its_interface() {
         let lo0 = index("lo0");

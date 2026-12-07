@@ -70,22 +70,19 @@ fn verdicts(address: IpAddr) -> (bool, bool) {
     )
 }
 
-/// Every row of the table, at both of its edges and at the address just
-/// outside each edge.
+/// Every row of the table, at both of its edges and at the address just outside each edge.
 ///
-/// Inside a row: refused by default and allowed once private networks are,
-/// unless the address is one [`is_never_allowed`] claims first (`0.0.0.0` at
-/// the bottom of `0.0.0.0/8`, `::` at the bottom of `::/96`, the broadcast
-/// address at the top of `240.0.0.0/4`), in which case it is refused by both
-/// and the next address inward is held to the row instead. An address that
-/// carries an IPv4 address (Teredo, 6to4, NAT64) is judged as that address,
-/// so for it the row is not the rule and the test asserts that instead.
+/// Inside a row: refused by default and allowed once private networks are, unless the address is
+/// one [`is_never_allowed`] claims first (`0.0.0.0` at the bottom of `0.0.0.0/8`, `::` at the
+/// bottom of `::/96`, the broadcast address at the top of `240.0.0.0/4`), in which case it is
+/// refused by both and the next address inward is held to the row instead. An address that carries
+/// an IPv4 address (Teredo, 6to4, NAT64) is judged as that address, so for it the row is not the
+/// rule and the test asserts that instead.
 ///
-/// Just outside a row: outside the row itself, and then judged by what does
-/// cover it, if anything: another row, `is_never_allowed`, an embedded IPv4
-/// address, or nothing, in which case both policies allow it. That last case
-/// is what catches a check outside the table that claims more than the
-/// table says.
+/// Just outside a row: outside the row itself, and then judged by what does cover it, if anything:
+/// another row, `is_never_allowed`, an embedded IPv4 address, or nothing, in which case both
+/// policies allow it. That last case is what catches a check outside the table that claims more
+/// than the table says.
 #[test]
 fn every_row_is_refused_to_its_edges_and_no_further() {
     let covered = |address: IpAddr| PRIVATE_PREFIXES.iter().any(|row| row.net.contains(address));
@@ -143,8 +140,8 @@ fn every_row_is_refused_to_its_edges_and_no_further() {
     }
 }
 
-/// How `docs/configuration.md` and `script/config.example.toml` write a row:
-/// a bare address for a single-address row, `address/length` otherwise.
+/// How `docs/configuration.md` and `script/config.example.toml` write a row: a bare address for a
+/// single-address row, `address/length` otherwise.
 fn written(net: Net) -> String {
     match net {
         Net::V4(base, 32) => base.to_string(),
@@ -156,9 +153,8 @@ fn written(net: Net) -> String {
 
 /// Whether `text` names `token` as a whole address or prefix.
 ///
-/// A match inside a longer literal does not count: `::1` inside
-/// `::127.0.0.1`, or `::/96` inside `64:ff9b::/96`. A full stop after the
-/// token ends a sentence unless a digit follows it.
+/// A match inside a longer literal does not count: `::1` inside `::127.0.0.1`, or `::/96` inside
+/// `64:ff9b::/96`. A full stop after the token ends a sentence unless a digit follows it.
 fn names(text: &str, token: &str) -> bool {
     let literal = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '/';
     text.match_indices(token).any(|(at, _)| {
@@ -179,9 +175,9 @@ const RANGES_HEADING: &str = "### Ranges refused unless `allow_private_networks`
 
 /// The text that lists the refused ranges, in both places.
 ///
-/// In `docs/configuration.md` that is the section under [`RANGES_HEADING`],
-/// up to the next heading. In `script/config.example.toml` it is the comment
-/// block between `[security]` and the commented key.
+/// In `docs/configuration.md` that is the section under [`RANGES_HEADING`], up to the next heading.
+/// In `script/config.example.toml` it is the comment block between `[security]` and the commented
+/// key.
 fn private_networks_documentation() -> [(&'static str, String); 2] {
     let page = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -221,8 +217,7 @@ fn private_networks_documentation() -> [(&'static str, String); 2] {
     ]
 }
 
-/// Both places that list the refused ranges for the operator name every row
-/// of the table.
+/// Both places that list the refused ranges for the operator name every row of the table.
 #[test]
 fn the_docs_name_every_refused_prefix() {
     for (file, text) in private_networks_documentation() {
@@ -253,15 +248,14 @@ fn a_prefix_is_named_only_as_a_whole_literal() {
     assert!(!names("`110.0.0.0/8`", "10.0.0.0/8"));
 }
 
-/// Ordinary public addresses, and the stated neighbours the table test does
-/// not reach.
+/// Ordinary public addresses, and the stated neighbours the table test does not reach.
 const PUBLIC: &[&str] = &[
     "1.1.1.1",
     "8.8.8.8",
     "93.184.216.34",
-    // 224/4 through 239/8 is multicast and sits in NEVER, so the last public
-    // address below the reserved block 240.0.0.0/4 is the one at the top of
-    // 223/8. The table test sees only the multicast address just below it.
+    // 224/4 through 239/8 is multicast and sits in NEVER, so the last public address below the
+    // reserved block 240.0.0.0/4 is the one at the top of 223/8. The table test sees only the
+    // multicast address just below it.
     "223.255.255.255",
     "2001:4860:4860::8888",
     "2606:4700::1111",
@@ -290,8 +284,8 @@ fn public_addresses_are_allowed() {
     }
 }
 
-/// Multicast, broadcast and the unspecified address are amplification
-/// primitives, not destinations: no switch opens them.
+/// Multicast, broadcast and the unspecified address are amplification primitives, not destinations:
+/// no switch opens them.
 #[test]
 fn unroutable_and_multicast_addresses_are_never_allowed() {
     for allow_private in [false, true] {
@@ -325,8 +319,8 @@ fn ipv4_mapped_addresses_are_matched_as_ipv4() {
         );
     }
 
-    // A mapped *public* address is still allowed: normalization must not turn
-    // into a blanket ban on the mapped form.
+    // A mapped *public* address is still allowed: normalization must not turn into a blanket ban on
+    // the mapped form.
     assert!(strict.allows_address(ip("::ffff:8.8.8.8")));
 
     // And the mapped form follows the switch exactly like the bare form.
@@ -334,9 +328,9 @@ fn ipv4_mapped_addresses_are_matched_as_ipv4() {
     assert!(permissive.allows_address(ip("::ffff:127.0.0.1")));
 }
 
-/// `192.0.0.0/24` is refused whole, its two anycast service addresses
-/// (`192.0.0.9`, `192.0.0.10`) and the NAT64 discovery addresses included,
-/// and all of them still follow the switch. The row says why.
+/// `192.0.0.0/24` is refused whole, its two anycast service addresses (`192.0.0.9`, `192.0.0.10`)
+/// and the NAT64 discovery addresses included, and all of them still follow the switch. The row
+/// says why.
 #[test]
 fn the_protocol_anycast_addresses_stay_inside_the_ietf_block() {
     let strict = policy(false, &[]);
@@ -360,16 +354,15 @@ fn the_protocol_anycast_addresses_stay_inside_the_ietf_block() {
     }
 }
 
-/// NAT64, 6to4 and Teredo addresses are routes to an IPv4 address, so they
-/// are judged as that address and not as the global-looking IPv6 they are
-/// written as.
+/// NAT64, 6to4 and Teredo addresses are routes to an IPv4 address, so they are judged as that
+/// address and not as the global-looking IPv6 they are written as.
 #[test]
 fn transition_addresses_are_judged_by_the_ipv4_they_carry() {
     let strict = policy(false, &[]);
     let permissive = policy(true, &[]);
 
-    // Embedding something private: denied by default, reachable once private
-    // space is opened, exactly like the bare IPv4 address would be.
+    // Embedding something private: denied by default, reachable once private space is opened,
+    // exactly like the bare IPv4 address would be.
     for address in [
         "64:ff9b::7f00:1",          // NAT64 well-known prefix, 127.0.0.1
         "64:ff9b::a00:1",           // 10.0.0.1
@@ -388,8 +381,8 @@ fn transition_addresses_are_judged_by_the_ipv4_they_carry() {
         );
     }
 
-    // Embedding something public stays public: unwrapping must not become a
-    // blanket ban on the transition forms.
+    // Embedding something public stays public: unwrapping must not become a blanket ban on the
+    // transition forms.
     for address in [
         "64:ff9b::808:808",         // NAT64, 8.8.8.8
         "2002:808:808::",           // 6to4, 8.8.8.8
@@ -401,8 +394,8 @@ fn transition_addresses_are_judged_by_the_ipv4_they_carry() {
         );
     }
 
-    // And an embedded address that is never allowed stays never allowed, so
-    // the switch cannot open it.
+    // And an embedded address that is never allowed stays never allowed, so the switch cannot open
+    // it.
     for address in ["64:ff9b::", "2002::", "64:ff9b::e000:1"] {
         for policy in [&strict, &permissive] {
             assert!(
@@ -415,12 +408,11 @@ fn transition_addresses_are_judged_by_the_ipv4_they_carry() {
 
 /// The local-use NAT64 prefix is private as a whole, at every layout.
 ///
-/// RFC 8215 §5 forbids assuming where the IPv4 address sits inside
-/// `64:ff9b:1::/48`, so this proxy does not look for one. Each address below
-/// is a translation of 10.0.0.1 at one of the RFC 6052 §2.2 layouts that fit
-/// inside that /48, and in each of them the four octets a /48 reader takes
-/// spell a public address instead. Reading the layout would therefore let a
-/// private target past `allow_private_networks = false`.
+/// RFC 8215 §5 forbids assuming where the IPv4 address sits inside `64:ff9b:1::/48`, so this proxy
+/// does not look for one. Each address below is a translation of 10.0.0.1 at one of the RFC 6052
+/// §2.2 layouts that fit inside that /48, and in each of them the four octets a /48 reader takes
+/// spell a public address instead. Reading the layout would therefore let a private target past
+/// `allow_private_networks = false`.
 #[test]
 fn the_local_use_nat64_prefix_is_private_at_every_layout() {
     let strict = policy(false, &[]);
@@ -445,8 +437,8 @@ fn the_local_use_nat64_prefix_is_private_at_every_layout() {
 
 /// The extraction itself, address by address.
 ///
-/// The bucket assertions above would pass on a near-miss: 169.254.0.169 is
-/// as link-local as 169.254.169.254, so the exact value is asserted here.
+/// The bucket assertions above would pass on a near-miss: 169.254.0.169 is as link-local as
+/// 169.254.169.254, so the exact value is asserted here.
 #[test]
 fn the_embedded_ipv4_is_extracted_exactly() {
     for (address, expected) in [
@@ -468,9 +460,8 @@ fn the_embedded_ipv4_is_extracted_exactly() {
         );
     }
 
-    // Everything else carries nothing: the local-use prefix whose layout must
-    // not be guessed, the ranges that merely look adjacent, and the
-    // deprecated `::/96` form that must stay whole.
+    // Everything else carries nothing: the local-use prefix whose layout must not be guessed, the
+    // ranges that merely look adjacent, and the deprecated `::/96` form that must stay whole.
     for address in [
         "64:ff9b:1::1",              // the local-use prefix, read at no layout
         "64:ff9b:1:a9fe:a9:fe00::",  // the /48 layout, once read as 169.254.169.254
@@ -488,14 +479,13 @@ fn the_embedded_ipv4_is_extracted_exactly() {
     }
 }
 
-/// A Teredo address's *client* IPv4 is the inverted last 32 bits, and the
-/// bits in between are a server address this proxy never dials, so the
-/// verdict must come from the right half of the address.
+/// A Teredo address's *client* IPv4 is the inverted last 32 bits, and the bits in between are a
+/// server address this proxy never dials, so the verdict must come from the right half of the
+/// address.
 #[test]
 fn a_teredo_address_is_read_from_its_client_field() {
-    // 2001:0:<server>:<flags+port>:<client>. The server field here is a
-    // public address and the client field a private one; the verdict follows
-    // the client field.
+    // 2001:0:<server>:<flags+port>:<client>. The server field here is a public address and the
+    // client field a private one; the verdict follows the client field.
     let strict = policy(false, &[]);
     assert!(!strict.allows_address(ip("2001:0:808:808:0:0:f5ff:fffe")));
 
@@ -503,13 +493,12 @@ fn a_teredo_address_is_read_from_its_client_field() {
     assert!(strict.allows_address(ip("2001:0:a00:1:0:0:f7f7:f7f7")));
 }
 
-/// `2001::/23` is refused whole, the space between its allocations
-/// included, and the address on each side of it is not.
+/// `2001::/23` is refused whole, the space between its allocations included, and the address on
+/// each side of it is not.
 ///
-/// Every address below lies in the /23 outside Teredo and outside every
-/// allocation the registry lists there, so the /23 row is the only rule that
-/// refuses it. `2001:db8::/32` sits above the /23 and is refused by its own
-/// row.
+/// Every address below lies in the /23 outside Teredo and outside every allocation the registry
+/// lists there, so the /23 row is the only rule that refuses it. `2001:db8::/32` sits above the /23
+/// and is refused by its own row.
 #[test]
 fn the_whole_ietf_protocol_assignments_block_is_refused() {
     let strict = policy(false, &[]);
@@ -551,8 +540,8 @@ fn the_whole_ietf_protocol_assignments_block_is_refused() {
     );
 }
 
-/// Teredo, `2001::/32`, is judged by the IPv4 address it carries under both
-/// policies, although it lies inside the `2001::/23` row.
+/// Teredo, `2001::/32`, is judged by the IPv4 address it carries under both policies, although it
+/// lies inside the `2001::/23` row.
 #[test]
 fn teredo_follows_its_embedded_address_inside_the_ietf_block() {
     let strict = policy(false, &[]);
@@ -608,14 +597,13 @@ fn ipv4_compatible_addresses_are_denied_by_default() {
     }
 }
 
-/// The IPv4-translated form of RFC 2765 §2.1, `::ffff:0:a.b.c.d`, and the
-/// rest of `::/8` are private.
+/// The IPv4-translated form of RFC 2765 §2.1, `::ffff:0:a.b.c.d`, and the rest of `::/8` are
+/// private.
 ///
-/// The translated form is segments `[0, 0, 0, 0, 0xffff, 0, hi, lo]`:
-/// `to_canonical` leaves it alone because segment 4, not segment 5, is
-/// `0xffff`. It is refused whatever it carries, a public address included,
-/// and under the switch an address it carries that is never a destination
-/// stays refused, as for the forms `routed_form` unwraps.
+/// The translated form is segments `[0, 0, 0, 0, 0xffff, 0, hi, lo]`: `to_canonical` leaves it
+/// alone because segment 4, not segment 5, is `0xffff`. It is refused whatever it carries, a public
+/// address included, and under the switch an address it carries that is never a destination stays
+/// refused, as for the forms `routed_form` unwraps.
 #[test]
 fn the_translated_form_and_the_rest_of_the_reserved_block_are_private() {
     let strict = policy(false, &[]);
@@ -654,10 +642,9 @@ fn the_translated_form_and_the_rest_of_the_reserved_block_are_private() {
     }
 }
 
-/// An IPv4-compatible address (`::a.b.c.d`) is judged by the IPv4 address it
-/// carries for the never-allowed bucket, as the translated form is, and the
-/// rest of `::/96` keeps following the switch. `::1` stays loopback and is not
-/// read as `0.0.0.1` (D14), and `::` stays unspecified.
+/// An IPv4-compatible address (`::a.b.c.d`) is judged by the IPv4 address it carries for the
+/// never-allowed bucket, as the translated form is, and the rest of `::/96` keeps following the
+/// switch. `::1` stays loopback and is not read as `0.0.0.1` (D14), and `::` stays unspecified.
 #[test]
 fn the_compatible_form_carrying_a_never_allowed_address_is_refused() {
     let strict = policy(false, &[]);
@@ -689,12 +676,11 @@ fn the_compatible_form_carrying_a_never_allowed_address_is_refused() {
     }
 }
 
-/// Every block the IANA IPv6 address space registry lists as "Reserved by
-/// IETF" is private, and global unicast `2000::/3` outside the special
-/// rows is not.
+/// Every block the IANA IPv6 address space registry lists as "Reserved by IETF" is private, and
+/// global unicast `2000::/3` outside the special rows is not.
 ///
-/// One address per reserved block, chosen outside every more specific row,
-/// so the block's own row is the only rule that refuses it.
+/// One address per reserved block, chosen outside every more specific row, so the block's own row
+/// is the only rule that refuses it.
 #[test]
 fn the_ipv6_space_reserved_by_ietf_is_private() {
     let strict = policy(false, &[]);
@@ -741,9 +727,8 @@ fn the_ipv6_space_reserved_by_ietf_is_private() {
     }
 }
 
-/// These rows shadow neither the mapped form nor the well-known NAT64
-/// prefix, which both lie inside `::/8` and are judged by the IPv4 address
-/// they carry before the table is read.
+/// These rows shadow neither the mapped form nor the well-known NAT64 prefix, which both lie inside
+/// `::/8` and are judged by the IPv4 address they carry before the table is read.
 #[test]
 fn the_reserved_block_shadows_neither_the_mapped_form_nor_nat64() {
     let strict = policy(false, &[]);
@@ -784,10 +769,10 @@ fn denied_ports_are_refused() {
     assert!(policy.allows_port(80));
 }
 
-/// A device that sends all of its traffic through the tunnel sets its clock
-/// with an NTP query to port 123, so 123 has to work with a stock
-/// configuration. 53 has to work too: a client that resolves names through
-/// the tunnel sends its DNS queries there, and Surge's UDP relay test is one.
+/// A device that sends all of its traffic through the tunnel sets its clock with an NTP query to
+/// port 123, so 123 has to work with a stock configuration. 53 has to work too: a client that
+/// resolves names through the tunnel sends its DNS queries there, and Surge's UDP relay test is
+/// one.
 #[test]
 fn ports_53_and_123_are_allowed_with_the_default_deny_list() {
     let policy = Policy::new(&config::Security::default());
@@ -802,8 +787,8 @@ fn ports_53_and_123_are_allowed_with_the_default_deny_list() {
     assert!(!policy.allows_port(25));
 }
 
-/// A name that resolves to a mix keeps only what may be dialled: the reason
-/// resolution is explicit rather than left to `TcpStream::connect`.
+/// A name that resolves to a mix keeps only what may be dialled: the reason resolution is explicit
+/// rather than left to `TcpStream::connect`.
 #[test]
 fn filtering_keeps_the_dialable_addresses() {
     let policy = policy(false, &[]);
@@ -842,13 +827,13 @@ fn an_all_unspecified_answer_is_a_blackhole() {
         // IPv4-mapped: unspecified once canonicalized, like everywhere else.
         &["[::ffff:0.0.0.0]:443"][..],
         &["0.0.0.0:443", "[::]:443", "[::ffff:0.0.0.0]:443"][..],
-        // Transition forms of the unspecified address: the routed form is
-        // 0.0.0.0, so a DNS64 network's blocked answer arrives as an IPv6
-        // address that looks global and still routes to 0.0.0.0.
+        // Transition forms of the unspecified address: the routed form is 0.0.0.0, so a DNS64
+        // network's blocked answer arrives as an IPv6 address that looks global and still routes to
+        // 0.0.0.0.
         &["[64:ff9b::]:443"][..],
         &["[2002::]:443"][..],
-        // Teredo: the last 32 bits are the client address with every bit
-        // inverted, so all-ones there decodes to 0.0.0.0.
+        // Teredo: the last 32 bits are the client address with every bit inverted, so all-ones
+        // there decodes to 0.0.0.0.
         &["[2001::ffff:ffff]:443"][..],
     ] {
         assert!(
@@ -858,14 +843,13 @@ fn an_all_unspecified_answer_is_a_blackhole() {
     }
 }
 
-/// The half of the rule that keeps SSRF probes on the policy-refusal line:
-/// anything that is not *only* the unspecified address stays an ordinary
-/// policy refusal.
+/// The half of the rule that keeps SSRF probes on the policy-refusal line: anything that is not
+/// *only* the unspecified address stays an ordinary policy refusal.
 #[test]
 fn private_and_mixed_answers_are_not_blackholes() {
     for literals in [
-        // A private address alongside the blackhole is still a private
-        // address, and reaching for it is the thing worth reporting.
+        // A private address alongside the blackhole is still a private address, and reaching for it
+        // is the thing worth reporting.
         &["0.0.0.0:443", "10.0.0.1:443"][..],
         &["[::]:443", "[::1]:443"][..],
         // Pure loopback / RFC 1918 / link-local: refused, never quietly.
@@ -886,8 +870,8 @@ fn private_and_mixed_answers_are_not_blackholes() {
     }
 }
 
-/// Unreachable on the calling paths, but "nothing resolved" is not evidence
-/// of filtering, so it takes the loud branch.
+/// Unreachable on the calling paths, but "nothing resolved" is not evidence of filtering, so it
+/// takes the loud branch.
 #[test]
 fn no_addresses_is_not_a_blackhole() {
     assert!(!is_dns_blackhole(&[]));

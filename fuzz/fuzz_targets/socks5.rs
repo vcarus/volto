@@ -1,32 +1,26 @@
-//! The SOCKS5 wire format `bauta` reads from programs on loopback: the greeting
-//! and the request that open a connection, and the header of each datagram of
-//! a UDP association.
+//! The SOCKS5 wire format `bauta` reads from programs on loopback: the greeting and the request
+//! that open a connection, and the header of each datagram of a UDP association.
 //!
-//! The input is bytes a SOCKS5 client sends, read two ways. As a connection, it
-//! is a greeting and then a request on the bytes after the greeting, as
-//! `client::handshake` reads them. Both parsers start again from the first byte
-//! on every call, so each is given every prefix of its bytes, which is every
-//! way the reads can fall. As a datagram, it is a header and a payload.
+//! The input is bytes a SOCKS5 client sends, read two ways. As a connection, it is a greeting and
+//! then a request on the bytes after the greeting, as `client::handshake` reads them. Both parsers
+//! start again from the first byte on every call, so each is given every prefix of its bytes, which
+//! is every way the reads can fall. As a datagram, it is a header and a payload.
 //!
 //! The oracles beyond "no panic":
 //!
-//! * "Need more" is answered only while the greeting and the request together
-//!   are under `MAX_HANDSHAKE` bytes, so the handshake's buffer always has room
-//!   for the next read.
-//! * The first other answer comes at the byte that completes the message, so
-//!   a length is never more than the bytes given. Bytes after that never change
-//!   the answer, whether it accepts or refuses.
-//! * An address is written as it was read, from the address type to the port,
-//!   and a header written for it reads back as the same address and payload.
-//!   Only the two reserved bytes of a datagram can differ, because the parser
-//!   does not read them and the writer sets them to 0.
+//! * "Need more" is answered only while the greeting and the request together are under
+//!   `MAX_HANDSHAKE` bytes, so the handshake's buffer always has room for the next read.
+//! * The first other answer comes at the byte that completes the message, so a length is never more
+//!   than the bytes given. Bytes after that never change the answer, whether it accepts or refuses.
+//! * An address is written as it was read, from the address type to the port, and a header written
+//!   for it reads back as the same address and payload. Only the two reserved bytes of a datagram
+//!   can differ, because the parser does not read them and the writer sets them to 0.
 //! * A reply that names an IP address carries it as a header does.
 //! * A name is 1 to `MAX_DOMAIN` letters, digits, `-`, `.` and `_`.
 //!
-//! The writers are handed what the parsers give: `client::udp` writes the
-//! header of a datagram to the client for the target a datagram from it named,
-//! and a reply names an IP address, which a header names too. So writing back
-//! what was read covers every address the writers are handed.
+//! The writers are handed what the parsers give: `client::udp` writes the header of a datagram to
+//! the client for the target a datagram from it named, and a reply names an IP address, which a
+//! header names too. So writing back what was read covers every address the writers are handed.
 
 #![no_main]
 
@@ -58,11 +52,11 @@ fn handshake(data: &[u8]) {
     }
 }
 
-/// Gives `parse` every prefix of `bytes` and returns its first answer that is
-/// not "need more", or `None` when every prefix needs more.
+/// Gives `parse` every prefix of `bytes` and returns its first answer that is not "need more", or
+/// `None` when every prefix needs more.
 ///
-/// `before` is the count of handshake bytes already taken by earlier messages,
-/// and `length` is the length a complete message reports.
+/// `before` is the count of handshake bytes already taken by earlier messages, and `length` is the
+/// length a complete message reports.
 fn first_answer<T: Debug + PartialEq, E: Debug + PartialEq>(
     bytes: &[u8],
     before: usize,
@@ -118,8 +112,8 @@ fn datagram(data: &[u8]) {
     );
 }
 
-/// Holds what an address promises, given `read`, the bytes it was read from,
-/// and returns the datagram header written for it.
+/// Holds what an address promises, given `read`, the bytes it was read from, and returns the
+/// datagram header written for it.
 fn check(address: &Address, read: &[u8]) -> Vec<u8> {
     if let Host::Name(name) = &address.host {
         assert!(

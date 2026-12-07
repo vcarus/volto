@@ -1,64 +1,51 @@
 //! One server-side HTTP/3 connection: SETTINGS, the control stream, GOAWAY.
 //!
-//! The connection's state, the handshake and the handle every stream holds are
-//! shared with the client half (`super::client`) and live in `super::handle`.
-//! The two tasks that serve the peer's unidirectional streams and its
-//! datagrams are shared too, and live in `super::control`. The few places
-//! where a rule depends on which end this is read `Role` from the
-//! connection's shared state.
+//! The connection's state, the handshake and the handle every stream holds are shared with the
+//! client half (`super::client`) and live in `super::handle`. The two tasks that serve the peer's
+//! unidirectional streams and its datagrams are shared too, and live in `super::control`. The few
+//! places where a rule depends on which end this is read `Role` from the connection's shared state.
 //!
 //! # Shape
 //!
 //! A connection is four things:
 //!
-//! * the three unidirectional streams this endpoint opens and then holds open
-//!   for its lifetime: control, QPACK encoder, QPACK decoder;
-//! * a background task that serves the peer's unidirectional streams, its
-//!   control stream among them, and that watches this endpoint's three
-//!   streams for a STOP_SENDING;
+//! * the three unidirectional streams this endpoint opens and then holds open for its lifetime:
+//!   control, QPACK encoder, QPACK decoder;
+//! * a background task that serves the peer's unidirectional streams, its control stream among
+//!   them, and that watches this endpoint's three streams for a STOP_SENDING;
 //! * a background task that routes the peer's HTTP Datagrams;
 //! * [`Connection::accept`], which hands request streams to the caller.
 //!
-//! The first background task reads the peer's control stream on its own, so
-//! the flag the sessions hold (`Connection::peer_settings`) changes when
-//! SETTINGS is read.
+//! The first background task reads the peer's control stream on its own, so the flag the sessions
+//! hold (`Connection::peer_settings`) changes when SETTINGS is read.
 //!
-//! A request can still be served before that reader has run, although the
-//! peer sent its SETTINGS first: the request has a task of its own, and
-//! nothing orders the two. A CONNECT-UDP session set up in that window would
-//! send its first answers as capsules to a peer that asked for datagrams. So a
-//! session waits for the frame to be read before it is set up, within a bound
-//! that starts at the handshake (`PeerSettings::read`,
-//! [`PEER_SETTINGS_WAIT`], D119).
+//! A request can still be served before that reader has run, although the peer sent its SETTINGS
+//! first: the request has a task of its own, and nothing orders the two. A CONNECT-UDP session set
+//! up in that window would send its first answers as capsules to a peer that asked for datagrams.
+//! So a session waits for the frame to be read before it is set up, within a bound that starts at
+//! the handshake (`PeerSettings::read`, [`PEER_SETTINGS_WAIT`], D119).
 //!
 //! # HTTP Datagrams
 //!
-//! The second background task routes the peer's HTTP Datagrams (RFC 9297) in
-//! this layer, because what a datagram names is a request stream: the first
-//! varint of its payload is a Quarter Stream ID, which is a request stream's
-//! id divided by four. A session claims one by asking its stream for a
-//! [`DatagramReceiver`]
-//! ([`Stream::datagrams`](super::stream::Stream::datagrams)) and holds the
-//! claim for exactly as long as it holds the receiver. So a stream that ends,
-//! on any path, removes its routing entry, and no code has to deregister it
-//! (D79).
+//! The second background task routes the peer's HTTP Datagrams (RFC 9297) in this layer, because
+//! what a datagram names is a request stream: the first varint of its payload is a Quarter Stream
+//! ID, which is a request stream's id divided by four. A session claims one by asking its stream
+//! for a [`DatagramReceiver`] ([`Stream::datagrams`](super::stream::Stream::datagrams)) and holds
+//! the claim for exactly as long as it holds the receiver. So a stream that ends, on any path,
+//! removes its routing entry, and no code has to deregister it (D79).
 //!
-//! A datagram can arrive before its session has claimed it: a client may send
-//! the first payload in the same flight as the request, and the request still
-//! has to be decoded and authenticated. Such a datagram is held, a few per
-//! connection, and handed to the session if it claims its Quarter Stream ID
-//! within a fraction of a second ([`EARLY_DATAGRAMS`], [`EARLY_DATAGRAM_HOLD`],
-//! D114).
+//! A datagram can arrive before its session has claimed it: a client may send the first payload in
+//! the same flight as the request, and the request still has to be decoded and authenticated. Such
+//! a datagram is held, a few per connection, and handed to the session if it claims its Quarter
+//! Stream ID within a fraction of a second ([`EARLY_DATAGRAMS`], [`EARLY_DATAGRAM_HOLD`], D114).
 //!
 //! # How a connection error is signalled
 //!
-//! RFC 9114 §8 defines an HTTP/3 connection error as a QUIC CONNECTION_CLOSE
-//! carrying the HTTP/3 error code, which is what [`quinn::Connection::close`]
-//! sends. So there is no error to propagate between tasks, because closing the
-//! connection makes every operation on it fail on its own. Only the *reason*
-//! has to be passed on, because quinn replaces it with "closed locally". It is
-//! recorded when the connection is closed and read back by
-//! [`Connection::accept`].
+//! RFC 9114 §8 defines an HTTP/3 connection error as a QUIC CONNECTION_CLOSE carrying the HTTP/3
+//! error code, which is what [`quinn::Connection::close`] sends. So there is no error to propagate
+//! between tasks, because closing the connection makes every operation on it fail on its own. Only
+//! the *reason* has to be passed on, because quinn replaces it with "closed locally". It is
+//! recorded when the connection is closed and read back by [`Connection::accept`].
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -82,12 +69,12 @@ use super::varint;
 
 /// The distance between consecutive client-initiated bidirectional stream ids.
 ///
-/// RFC 9000 §2.1: the two least significant bits of a stream id encode its
-/// initiator and directionality, so each kind of stream is numbered in fours.
+/// RFC 9000 §2.1: the two least significant bits of a stream id encode its initiator and
+/// directionality, so each kind of stream is numbered in fours.
 const REQUEST_STREAM_STEP: u64 = 4;
 
-/// How long after the handshake a request that needs the peer's SETTINGS waits
-/// for them to be read (`PeerSettings::read`, D119).
+/// How long after the handshake a request that needs the peer's SETTINGS waits for them to be read
+/// (`PeerSettings::read`, D119).
 ///
 /// The wait is for a frame the peer has to send before anything else:
 ///
@@ -96,30 +83,26 @@ const REQUEST_STREAM_STEP: u64 = 4;
 //# the connection and send its SETTINGS frame as the first frame on this
 //# stream.
 ///
-/// So in the usual case the frame is already here, or in the same flight as
-/// the request, and the wait ends as soon as this endpoint's reader of the
-/// control stream has run. The bound is for the two other cases. A peer that
-/// sends no SETTINGS must not hold a request for good. And when the packet
-/// that carried the frame was lost, the request is served without it after
-/// the bound.
+/// So in the usual case the frame is already here, or in the same flight as the request, and the
+/// wait ends as soon as this endpoint's reader of the control stream has run. The bound is for the
+/// two other cases. A peer that sends no SETTINGS must not hold a request for good. And when the
+/// packet that carried the frame was lost, the request is served without it after the bound.
 ///
-/// The figure is our own choice. It is the one RFC 9002 §6.2.2 gives for a
-/// round trip that has not been measured, quoted on
-/// [`EARLY_DATAGRAM_HOLD`], which bounds the mirror case of a datagram that
-/// arrives ahead of its session.
+/// The figure is our own choice. It is the one RFC 9002 §6.2.2 gives for a round trip that has not
+/// been measured, quoted on [`EARLY_DATAGRAM_HOLD`], which bounds the mirror case of a datagram
+/// that arrives ahead of its session.
 ///
-/// The bound runs from the handshake and not from the request, because the
-/// beginning of the connection is when the frame is due. A request that
-/// arrives later than this after the handshake does not wait at all, so a
-/// peer that never sends SETTINGS pays the wait once per connection and not
-/// once per session.
+/// The bound runs from the handshake and not from the request, because the beginning of the
+/// connection is when the frame is due. A request that arrives later than this after the handshake
+/// does not wait at all, so a peer that never sends SETTINGS pays the wait once per connection and
+/// not once per session.
 pub const PEER_SETTINGS_WAIT: Duration = Duration::from_millis(333);
 
 /// An accepted HTTP/3 connection.
 pub struct Connection {
-    /// What both halves hold. Its control stream is kept for the GOAWAY that
-    /// ends the connection, and a request stops waiting for the peer's
-    /// SETTINGS [`PEER_SETTINGS_WAIT`] after [`Self::handshake`] began.
+    /// What both halves hold. Its control stream is kept for the GOAWAY that ends the connection,
+    /// and a request stops waiting for the peer's SETTINGS [`PEER_SETTINGS_WAIT`] after
+    /// [`Self::handshake`] began.
     core: Established,
     /// The highest request stream id handed to the caller.
     last_accepted: Option<u64>,
@@ -130,41 +113,38 @@ pub struct Connection {
 impl Connection {
     /// Performs the HTTP/3 handshake on an established QUIC connection.
     ///
-    /// The SETTINGS this sends are not a preference but a requirement: Surge
-    /// validates `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM`
-    /// during setup and disconnects if either is missing.
+    /// The SETTINGS this sends are not a preference but a requirement: Surge validates
+    /// `SETTINGS_ENABLE_CONNECT_PROTOCOL` and `SETTINGS_H3_DATAGRAM` during setup and disconnects
+    /// if either is missing.
     ///
-    /// The two QPACK streams are opened even though RFC 9204 §4.2 permits
-    /// omitting them ("An endpoint MAY avoid creating an encoder stream if it
-    /// will not be used"). Nothing is ever written to them. They are opened
-    /// because every deployed stack opens them, and this server exists to
-    /// interoperate with one particular client.
+    /// The two QPACK streams are opened even though RFC 9204 §4.2 permits omitting them ("An
+    /// endpoint MAY avoid creating an encoder stream if it will not be used"). Nothing is ever
+    /// written to them. They are opened because every deployed stack opens them, and this server
+    /// exists to interoperate with one particular client.
     ///
     /// # The deadline
     ///
-    /// `within` bounds all of that, because the peer decides whether three
-    /// unidirectional streams can be opened. Transport parameters that allow
-    /// fewer than three of them, or no data on them, would otherwise hold a
-    /// `max_connections` slot for as long as the peer keeps the socket open.
-    /// The caller passes one idle timeout; `Handle::idle` says why the QUIC
-    /// idle timeout alone does not end the wait.
+    /// `within` bounds all of that, because the peer decides whether three unidirectional streams
+    /// can be opened. Transport parameters that allow fewer than three of them, or no data on them,
+    /// would otherwise hold a `max_connections` slot for as long as the peer keeps the socket open.
+    /// The caller passes one idle timeout; `Handle::idle` says why the QUIC idle timeout alone does
+    /// not end the wait.
     ///
-    /// `dropped_datagrams` is where this connection counts every inbound HTTP
-    /// Datagram it drops rather than delivers. The caller supplies it and keeps
-    /// a clone, because the count is read for the connection's closing log
-    /// line, which is written after everything constructed here is gone.
+    /// `dropped_datagrams` is where this connection counts every inbound HTTP Datagram it drops
+    /// rather than delivers. The caller supplies it and keeps a clone, because the count is read
+    /// for the connection's closing log line, which is written after everything constructed here is
+    /// gone.
     ///
-    /// `send_window` is the send window the transport gave the connection.
-    /// It is the value the window returns to after an answer has been written
-    /// in the room above it (D136).
+    /// `send_window` is the send window the transport gave the connection. It is the value the
+    /// window returns to after an answer has been written in the room above it (D136).
     pub async fn handshake(
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
     ) -> Result<Self, ConnectionError> {
-        // The peer's SETTINGS are due from here on: its handshake was over
-        // before this endpoint's was.
+        // The peer's SETTINGS are due from here on: its handshake was over before this endpoint's
+        // was.
         let settings_wait_until = tokio::time::Instant::now() + PEER_SETTINGS_WAIT;
 
         let core = Established::start(
@@ -184,27 +164,26 @@ impl Connection {
         })
     }
 
-    /// A live view of the peer's SETTINGS: whether they allow HTTP Datagrams,
-    /// and whether they have been read yet.
+    /// A live view of the peer's SETTINGS: whether they allow HTTP Datagrams, and whether they have
+    /// been read yet.
     ///
-    /// A CONNECT-UDP session falls back to capsules on the request stream
-    /// while [`PeerSettings::datagrams`] is false. The view is handed out
-    /// rather than sampled, for the reason the module documentation gives.
+    /// A CONNECT-UDP session falls back to capsules on the request stream while
+    /// [`PeerSettings::datagrams`] is false. The view is handed out rather than sampled, for the
+    /// reason the module documentation gives.
     pub(crate) fn peer_settings(&self) -> PeerSettings {
         self.core.peer_settings()
     }
 
     /// Waits for the next request stream.
     ///
-    /// Cancel-safe: [`quinn::Connection::accept_bi`] leaves an unaccepted stream
-    /// queued, so a caller may poll this inside a `select!`.
+    /// Cancel-safe: [`quinn::Connection::accept_bi`] leaves an unaccepted stream queued, so a
+    /// caller may poll this inside a `select!`.
     ///
-    /// There is no "the peer will send no further requests" outcome. Only a
-    /// GOAWAY from the client could mean that, and it promises nothing about
-    /// the requests already in flight, so reporting it would invite the caller
-    /// to drop the connection and cut those requests off mid-tunnel. A
-    /// connection therefore ends when the peer closes it or the idle timeout
-    /// fires, both of which arrive here as `Err`.
+    /// There is no "the peer will send no further requests" outcome. Only a GOAWAY from the client
+    /// could mean that, and it promises nothing about the requests already in flight, so reporting
+    /// it would invite the caller to drop the connection and cut those requests off mid-tunnel. A
+    /// connection therefore ends when the peer closes it or the idle timeout fires, both of which
+    /// arrive here as `Err`.
     pub async fn accept(&mut self) -> Result<Resolver, ConnectionError> {
         loop {
             let (send, recv) = self
@@ -247,20 +226,18 @@ impl Connection {
 
     /// Starts a graceful shutdown by sending GOAWAY (RFC 9114 §5.2).
     ///
-    /// The identifier is the *first* request this connection will not serve:
-    /// four past the last one accepted, or zero if none was. So everything
-    /// already in flight is untouched and the client knows to take new work
-    /// elsewhere. Requests arriving past it are rejected in [`Self::accept`]
+    /// The identifier is the *first* request this connection will not serve: four past the last one
+    /// accepted, or zero if none was. So everything already in flight is untouched and the client
+    /// knows to take new work elsewhere. Requests arriving past it are rejected in [`Self::accept`]
     /// with H3_REQUEST_REJECTED, the code a client may safely retry on.
     ///
-    /// It awaits the GOAWAY write, which the peer's flow control on the
-    /// control stream can hold, so a caller bounds it. It is not cancel-safe:
-    /// the identifier is recorded before the write, so a cancelled call still
-    /// rejects later requests the peer may never have been told about, and may
-    /// leave part of the frame on the control stream. Both are tolerable,
-    /// because H3_REQUEST_REJECTED is safe to retry and nothing writes to the
-    /// control stream again. The connection stays usable afterwards, and the
-    /// caller decides when the existing tunnels are done.
+    /// It awaits the GOAWAY write, which the peer's flow control on the control stream can hold, so
+    /// a caller bounds it. It is not cancel-safe: the identifier is recorded before the write, so a
+    /// cancelled call still rejects later requests the peer may never have been told about, and may
+    /// leave part of the frame on the control stream. Both are tolerable, because
+    /// H3_REQUEST_REJECTED is safe to retry and nothing writes to the control stream again. The
+    /// connection stays usable afterwards, and the caller decides when the existing tunnels are
+    /// done.
     pub async fn shutdown(&mut self) -> Result<(), ConnectionError> {
         let next = next_request_id(self.last_accepted);
 
@@ -277,34 +254,29 @@ impl Connection {
         frame::put_header(&mut goaway, frame::GOAWAY, len_u64(varint_len(identifier)));
         put_varint(&mut goaway, identifier);
 
-        // Written before the answer is judged, so the borrow of
-        // `self.core.control` is over by the time `self.core.handle` is asked
-        // what a failure means.
+        // Written before the answer is judged, so the borrow of `self.core.control` is over by the
+        // time `self.core.handle` is asked what a failure means.
         let written = self.core.control.write_all(&goaway).await;
         written.map_err(|error| self.core.handle.critical_write(error))
     }
 
-    /// Ends the connection because this endpoint is done with it, not because
-    /// anything went wrong.
+    /// Ends the connection because this endpoint is done with it, not because anything went wrong.
     ///
-    /// The counterpart of the violation close. It uses the same mechanism (RFC
-    /// 9114 §8 makes a CONNECTION_CLOSE carrying an HTTP/3 code *be* the
-    /// connection error) with the code §8.1 defines for having nothing to
-    /// report:
+    /// The counterpart of the violation close. It uses the same mechanism (RFC 9114 §8 makes a
+    /// CONNECTION_CLOSE carrying an HTTP/3 code *be* the connection error) with the code §8.1
+    /// defines for having nothing to report:
     ///
     //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
     //# H3_NO_ERROR (0x0100):  No error.  This is used when the connection or
     //# stream needs to be closed, but there is no error to signal.
     ///
-    /// `reason` reaches the peer in the CONNECTION_CLOSE frame and comes back
-    /// in the returned error, which `quic::graded` grades as a routine ending
-    /// rather than a fault. So the caller can `break` on it and the
-    /// connection's closing line stays at the level an idle timeout gets.
-    /// The error is returned rather than logged here to keep that grading in
-    /// one place (D50).
+    /// `reason` reaches the peer in the CONNECTION_CLOSE frame and comes back in the returned
+    /// error, which `quic::graded` grades as a routine ending rather than a fault. So the caller
+    /// can `break` on it and the connection's closing line stays at the level an idle timeout gets.
+    /// The error is returned rather than logged here to keep that grading in one place (D50).
     ///
-    /// It is `Handle::close_for` with that code, so a violation recorded first
-    /// is what goes on the wire and what is returned.
+    /// It is `Handle::close_for` with that code, so a violation recorded first is what goes on the
+    /// wire and what is returned.
     pub(crate) fn close_quietly(&self, reason: &'static str) -> ConnectionError {
         self.core.handle.close_for(Code::H3_NO_ERROR, reason)
     }
@@ -312,12 +284,10 @@ impl Connection {
 
 /// The stream id four past `last_accepted`, or zero if nothing was accepted.
 ///
-/// The GOAWAY identifier this server sends: the first request it will not
-/// serve. Clamped to [`crate::varint::VARINT_MAX`] because the sum is written
-/// as a QUIC varint and nothing above that is representable. RFC 9000 §2.1
-/// bounds a stream id by the same value, so no legitimate peer can reach the
-/// clamp, and a saturating `u64::MAX` would be an assertion failure rather than
-/// a GOAWAY.
+/// The GOAWAY identifier this server sends: the first request it will not serve. Clamped to
+/// [`crate::varint::VARINT_MAX`] because the sum is written as a QUIC varint and nothing above that
+/// is representable. RFC 9000 §2.1 bounds a stream id by the same value, so no legitimate peer can
+/// reach the clamp, and a saturating `u64::MAX` would be an assertion failure rather than a GOAWAY.
 fn next_request_id(last_accepted: Option<u64>) -> u64 {
     last_accepted.map_or(0, |id| {
         id.saturating_add(REQUEST_STREAM_STEP)

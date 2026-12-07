@@ -24,8 +24,7 @@ pub(super) fn ms(n: u64) -> Duration {
 }
 
 pub(super) const MIN_RTT: Duration = Duration::from_millis(60);
-/// [`INITIAL_WINDOW`], 200 packets of 1200 bytes, which is the floor of the
-/// cap outside a probe.
+/// [`INITIAL_WINDOW`], 200 packets of 1200 bytes, which is the floor of the cap outside a probe.
 pub(super) const FLOOR: u64 = 240_000;
 /// The bandwidth estimate of [`estimated`], 120 Mbit/s.
 pub(super) const BANDWIDTH: u64 = 15_000_000;
@@ -34,8 +33,7 @@ pub(super) fn starting() -> Bbr {
     build(1200)
 }
 
-/// [`starting`] with the startup ended, so that the cap is 1.25 times the
-/// bandwidth-delay product.
+/// [`starting`] with the startup ended, so that the cap is 1.25 times the bandwidth-delay product.
 pub(super) fn capped() -> Bbr {
     let mut c = starting();
     c.startup.ended = true;
@@ -43,9 +41,9 @@ pub(super) fn capped() -> Bbr {
     c
 }
 
-/// A controller whose bandwidth estimate is [`BANDWIDTH`] in every slot, so
-/// that the empty samples a test's batch ends add do not lower it, and
-/// whose minimum RTT is [`MIN_RTT`], taken at `t0`. Its cap is 1.125 MB.
+/// A controller whose bandwidth estimate is [`BANDWIDTH`] in every slot, so that the empty samples
+/// a test's batch ends add do not lower it, and whose minimum RTT is [`MIN_RTT`], taken at `t0`.
+/// Its cap is 1.125 MB.
 pub(super) fn estimated(t0: Instant) -> Bbr {
     let mut c = capped();
     c.rate.samples = [BANDWIDTH; SAMPLES];
@@ -62,10 +60,9 @@ pub(super) fn end_acks(c: &mut Bbr, at: Instant, app_limited: bool) {
     c.on_end_acks(at, 0, app_limited, None);
 }
 
-/// Runs one sample interval of `SRTT`, starting where the previous one
-/// ended, whose sample is `rate` bytes per second, and returns when it
-/// ended. `SRTT` is a tenth of a second, so the interval acknowledges a
-/// tenth of `rate`.
+/// Runs one sample interval of `SRTT`, starting where the previous one ended, whose sample is
+/// `rate` bytes per second, and returns when it ended. `SRTT` is a tenth of a second, so the
+/// interval acknowledges a tenth of `rate`.
 pub(super) fn interval(c: &mut Bbr, start: Instant, rate: u64, app_limited: bool) -> Instant {
     let end = start + SRTT;
     ack(c, end, MIN_RTT, rate / 10, app_limited);
@@ -73,8 +70,7 @@ pub(super) fn interval(c: &mut Bbr, start: Instant, rate: u64, app_limited: bool
     end
 }
 
-/// Runs one sample interval like [`interval`] that loses `ppm` of all its
-/// bytes.
+/// Runs one sample interval like [`interval`] that loses `ppm` of all its bytes.
 pub(super) fn share_interval(c: &mut Bbr, start: Instant, rate: u64, ppm: u64) -> Instant {
     let acked = rate / 10;
     let lost = acked * ppm / (1_000_000 - ppm);

@@ -163,8 +163,7 @@ fn a_full_ring_drops_the_new_datagram_and_reads_keep_order() {
     assert_eq!(bufs[1][..8], 1usize.to_be_bytes());
 }
 
-/// Ruling 7, the socket's half: a flow reports its first datagram, and its next
-/// after a watch.
+/// Ruling 7, the socket's half: a flow reports its first datagram, and its next after a watch.
 #[test]
 fn a_flow_reports_its_first_datagram_and_the_next_after_a_watch() {
     let mut state = ready();
@@ -222,10 +221,9 @@ fn a_run_of_failed_receives_fails_the_flow_and_a_datagram_ends_the_run() {
     assert_eq!(state.mode(), Mode::Drop);
 }
 
-/// A flow that fails reports it once, and then nothing: no event, no receive
-/// error and no first datagram reaches the supervisor, however many the
-/// framework delivers. Both ways to fail, the framework's failed state and a
-/// run of failed receives, go through the handler's entry points.
+/// A flow that fails reports it once, and then nothing: no event, no receive error and no first
+/// datagram reaches the supervisor, however many the framework delivers. Both ways to fail, the
+/// framework's failed state and a run of failed receives, go through the handler's entry points.
 #[test]
 fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
     let (reports, mut inbox) = mpsc::unbounded_channel();

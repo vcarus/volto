@@ -1,5 +1,4 @@
-//! What the gate makes of one datagram, and of one held flight once its
-//! ClientHello is whole.
+//! What the gate makes of one datagram, and of one held flight once its ClientHello is whole.
 //!
 //! Both judgements are here so that a reader can check that they agree.
 
@@ -17,13 +16,11 @@ use super::{
 use crate::hello::{self, Ech, Message};
 use crate::quicapi::ConnectionId;
 
-/// The CRYPTO frames the hold reads from one datagram: those of its first
-/// packet, `frames`, and those of the Initial packets of the same flight
-/// coalesced behind it, `more`, in that order.
+/// The CRYPTO frames the hold reads from one datagram: those of its first packet, `frames`, and
+/// those of the Initial packets of the same flight coalesced behind it, `more`, in that order.
 ///
-/// `None` when a packet's frames do not parse, or carry a type no Initial
-/// packet may, which makes the whole flight one the hold drops: quinn would
-/// close the connection over it, which is a reply.
+/// `None` when a packet's frames do not parse, or carry a type no Initial packet may, which makes
+/// the whole flight one the hold drops: quinn would close the connection over it, which is a reply.
 pub(super) fn flight_fragments<'a>(
     frames: &'a [u8],
     more: &'a [Opened],
@@ -41,48 +38,46 @@ pub(super) enum Classified {
     Pass,
     /// Make quinn's decoder throw it away.
     Refuse(Refusal),
-    /// A first Initial that opened under the keys its own Destination
-    /// Connection ID derives: that connection ID, and the packet opened.
+    /// A first Initial that opened under the keys its own Destination Connection ID derives: that
+    /// connection ID, and the packet opened.
     Opened {
         dcid: ConnectionId,
         first: Opened,
-        /// The Initial packets coalesced behind it, opened, when [`classify`]
-        /// was asked for them, or `None` when one of those makes the datagram
-        /// one the hold drops ([`coalesced_frames`] says which).
+        /// The Initial packets coalesced behind it, opened, when [`classify`] was asked for them,
+        /// or `None` when one of those makes the datagram one the hold drops ([`coalesced_frames`]
+        /// says which).
         more: Option<Vec<Opened>>,
     },
 }
 
-/// What should happen to one datagram, as far as it can be said without
-/// reading its ClientHello: passed, refused, or opened as a first Initial.
+/// What should happen to one datagram, as far as it can be said without reading its ClientHello:
+/// passed, refused, or opened as a first Initial.
 ///
-/// A function of the datagram's bytes alone, with no socket: the
-/// [`judgement`](super::judgement) and [`Screening`](super::Screening) seams
-/// reach it without a bound port, and the receive path is the only code that
-/// knows about batches, strides and blinding.
+/// A function of the datagram's bytes alone, with no socket: the [`judgement`](super::judgement)
+/// and [`Screening`](super::Screening) seams reach it without a bound port, and the receive path is
+/// the only code that knows about batches, strides and blinding.
 ///
-/// `coalesced` asks for the Initial packets behind the first as well
-/// ([`coalesced_frames`]), which only the hold reads.
+/// `coalesced` asks for the Initial packets behind the first as well ([`coalesced_frames`]), which
+/// only the hold reads.
 ///
 /// # A short Destination Connection ID
 ///
-/// A Destination Connection ID under eight bytes is judged ahead of the decryption, as quinn
-/// judges it: `Endpoint::early_validate_first_packet` answers one with a CONNECTION_CLOSE before
-/// it opens the packet, and its one exemption needs the length of this endpoint's own IDs, which
-/// is eight. Nothing legitimate is this shape: a client's first Initial has at least eight bytes
-/// (RFC 9000 §7.2, quoted at `MIN_CLIENT_CONNECTION_ID`), and every later one, a Retry's included,
-/// carries the eight this endpoint chose. After the decryption, the shape that costs no
-/// cryptography (a 1200-byte Initial with a short ID and a payload nobody sealed) would pass,
-/// because a packet that fails decryption is passed.
+/// A Destination Connection ID under eight bytes is judged ahead of the decryption, as quinn judges
+/// it: `Endpoint::early_validate_first_packet` answers one with a CONNECTION_CLOSE before it opens
+/// the packet, and its one exemption needs the length of this endpoint's own IDs, which is eight.
+/// Nothing legitimate is this shape: a client's first Initial has at least eight bytes (RFC 9000
+/// §7.2, quoted at `MIN_CLIENT_CONNECTION_ID`), and every later one, a Retry's included, carries
+/// the eight this endpoint chose. After the decryption, the shape that costs no cryptography (a
+/// 1200-byte Initial with a short ID and a payload nobody sealed) would pass, because a packet that
+/// fails decryption is passed.
 pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     let Some(&first) = datagram.first() else {
         return Classified::Pass;
     };
 
-    // A short header names a connection by its ID, which is state this
-    // module does not have; see the module documentation. It is also, by
-    // RFC 9000 §12.2, only ever the last packet in a datagram, so a
-    // handshake can never be hiding behind one.
+    // A short header names a connection by its ID, which is state this module does not have; see
+    // the module documentation. It is also, by RFC 9000 §12.2, only ever the last packet in a
+    // datagram, so a handshake can never be hiding behind one.
     //
     //= https://www.rfc-editor.org/rfc/rfc9000#section-12.2
     //# A packet with a short header does not include a
@@ -92,8 +87,8 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     }
 
     let Some(version) = datagram.get(1..5) else {
-        // Too short for quinn to read a version out of, so too short for it
-        // to answer with a Version Negotiation packet.
+        // Too short for quinn to read a version out of, so too short for it to answer with a
+        // Version Negotiation packet.
         return Classified::Pass;
     };
     let version = u32::from_be_bytes([version[0], version[1], version[2], version[3]]);
@@ -104,17 +99,16 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     //# any supported version, the server SHOULD send a Version Negotiation
     //# packet as described in Section 6.1.
     //
-    // A deliberate departure from that SHOULD, and the reason the gate
-    // exists: a Version Negotiation packet is a reply, and a reply is what a
-    // scan is looking for. D106. The module documentation says what refusing
-    // does to the six draft versions quinn also supports.
+    // A deliberate departure from that SHOULD, and the reason the gate exists: a Version
+    // Negotiation packet is a reply, and a reply is what a scan is looking for. D106. The module
+    // documentation says what refusing does to the six draft versions quinn also supports.
     if version != QUIC_V1 {
         return Classified::Refuse(Refusal::Version(version));
     }
 
-    // Handshake, 0-RTT and Retry packets for a connection this endpoint does
-    // not hold are dropped by quinn without a reply, and for one it does
-    // hold they belong to a handshake that already passed this gate.
+    // Handshake, 0-RTT and Retry packets for a connection this endpoint does not hold are dropped
+    // by quinn without a reply, and for one it does hold they belong to a handshake that already
+    // passed this gate.
     if first & LONG_PACKET_TYPE != INITIAL_PACKET_TYPE {
         return Classified::Pass;
     }
@@ -124,25 +118,22 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     }
 
     let Some(header) = InitialHeader::parse(datagram) else {
-        // Not a packet quinn could decode either (a header that runs off
-        // the end of the datagram, a length field that claims more than
-        // arrived), and one it drops without a reply.
+        // Not a packet quinn could decode either (a header that runs off the end of the datagram, a
+        // length field that claims more than arrived), and one it drops without a reply.
         return Classified::Pass;
     };
 
-    // Judged ahead of the decryption, as quinn judges it; "A short Destination Connection ID"
-    // above says why.
+    // Judged ahead of the decryption, as quinn judges it; "A short Destination Connection ID" above
+    // says why.
     if header.dcid.len() < MIN_CLIENT_CONNECTION_ID {
         return Classified::Refuse(Refusal::ShortConnectionId(header.dcid.len()));
     }
 
     let Some((keys, first)) = decrypt(datagram, &header) else {
-        // A later Initial of a flight this gate already judged, as the
-        // module documentation says, or a forgery quinn drops without a
-        // reply. Passed rather than dropped, because the Handshake packet
-        // that carries the client's Finished is often coalesced behind it,
-        // and dropping the datagram would cost every admitted handshake a
-        // probe timeout.
+        // A later Initial of a flight this gate already judged, as the module documentation says,
+        // or a forgery quinn drops without a reply. Passed rather than dropped, because the
+        // Handshake packet that carries the client's Finished is often coalesced behind it, and
+        // dropping the datagram would cost every admitted handshake a probe timeout.
         //
         //= https://www.rfc-editor.org/rfc/rfc9000#section-7.2
         //# Upon first receiving an Initial or Retry packet from the server, the
@@ -164,8 +155,8 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     }
 }
 
-/// What should happen to one datagram without the hold: its ClientHello is
-/// judged by its name, from what its first packet holds.
+/// What should happen to one datagram without the hold: its ClientHello is judged by its name, from
+/// what its first packet holds.
 pub(super) fn judge(datagram: &[u8], expected: &Names) -> Verdict {
     let frames = match classify(datagram, false) {
         Classified::Pass => return Verdict::Pass,
@@ -173,15 +164,15 @@ pub(super) fn judge(datagram: &[u8], expected: &Names) -> Verdict {
         Classified::Opened { first, .. } => first.frames,
     };
 
-    // quinn closes a connection over a frame it cannot parse or one no
-    // Initial may carry, which is a reply. The hold drops the same shape.
+    // quinn closes a connection over a frame it cannot parse or one no Initial may carry, which is
+    // a reply. The hold drops the same shape.
     let Some(fragments) = crypto_frames(&frames) else {
         return Verdict::Refuse(Refusal::Frames);
     };
 
-    // The reassembly the hold uses, so one packet reads the same on both
-    // paths. quinn closes a connection whose Initial CRYPTO data ends past
-    // its 16 KiB crypto buffer, which is where `Refused::TooLong` begins.
+    // The reassembly the hold uses, so one packet reads the same on both paths. quinn closes a
+    // connection whose Initial CRYPTO data ends past its 16 KiB crypto buffer, which is where
+    // `Refused::TooLong` begins.
     let mut stream = Stream::default();
     for (offset, bytes) in fragments {
         if let Err(refused) = stream.insert(offset, bytes) {
@@ -193,15 +184,14 @@ pub(super) fn judge(datagram: &[u8], expected: &Names) -> Verdict {
     }
     let crypto = stream.contiguous();
     if crypto.is_empty() {
-        // No CRYPTO frame at offset 0: an acknowledgement, or a later
-        // fragment of a first flight whose beginning was already judged.
+        // No CRYPTO frame at offset 0: an acknowledgement, or a later fragment of a first flight
+        // whose beginning was already judged.
         return Verdict::Pass;
     }
 
     let name = match first_flight(crypto) {
-        // A ClientHello that does not fit in this packet is judged by the
-        // second gate in the TLS layer instead; see the module
-        // documentation.
+        // A ClientHello that does not fit in this packet is judged by the second gate in the TLS
+        // layer instead; see the module documentation.
         FirstFlight::Truncated => return Verdict::Pass,
         FirstFlight::NotAClientHello => return Verdict::Refuse(Refusal::NotClientHello),
         FirstFlight::Anonymous => None,
@@ -221,10 +211,9 @@ enum NameRefusal {
     OtherName(Vec<u8>),
 }
 
-/// The name rule both judgements apply to a whole ClientHello without ECH:
-/// `name` is its `server_name`, or `None` for none, and it has to be on
-/// `names`. The refusal copies the name, because it outlives the CRYPTO bytes
-/// the name is borrowed from.
+/// The name rule both judgements apply to a whole ClientHello without ECH: `name` is its
+/// `server_name`, or `None` for none, and it has to be on `names`. The refusal copies the name,
+/// because it outlives the CRYPTO bytes the name is borrowed from.
 fn by_name(names: &Names, name: Option<&[u8]>) -> Result<(), NameRefusal> {
     match name {
         None => Err(NameRefusal::Anonymous),
@@ -253,9 +242,9 @@ impl From<NameRefusal> for Dropped {
 
 /// The gate's verdict on one datagram.
 ///
-/// Public, and hidden, for the callers outside this module: the fuzz target and
-/// the tests behind [`judgement`] have to be able to say which verdict they got.
-/// Inside the crate, `judge` returns it and `screen_one` matches on it.
+/// Public, and hidden, for the callers outside this module: the fuzz target and the tests behind
+/// [`judgement`] have to be able to say which verdict they got. Inside the crate, `judge` returns
+/// it and `screen_one` matches on it.
 #[doc(hidden)]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -267,10 +256,10 @@ pub enum Verdict {
 
 /// Why a datagram was refused, and what the refusal was about.
 ///
-/// The values are the parser's own, not the logger's: a peer-chosen name is
-/// carried raw and is bounded and escaped in [`log_refusal`], inside the
-/// `debug!` that prints it. Nothing is rendered for a build that is not logging
-/// at DEBUG, which a flood of refused handshakes is the reason to care about.
+/// The values are the parser's own, not the logger's: a peer-chosen name is carried raw and is
+/// bounded and escaped in [`log_refusal`], inside the `debug!` that prints it. Nothing is rendered
+/// for a build that is not logging at DEBUG, which a flood of refused handshakes is the reason to
+/// care about.
 ///
 /// Hidden, and public for the same reason [`Verdict`] is.
 #[doc(hidden)]
@@ -278,17 +267,14 @@ pub enum Verdict {
 pub enum Refusal {
     /// A long header naming a QUIC version this server does not speak.
     Version(u32),
-    /// An Initial whose Destination Connection ID is under
-    /// [`MIN_CLIENT_CONNECTION_ID`] bytes, carrying the length it had.
+    /// An Initial whose Destination Connection ID is under [`MIN_CLIENT_CONNECTION_ID`] bytes,
+    /// carrying the length it had.
     ShortConnectionId(usize),
-    /// A first Initial whose frames do not parse, or carry a type no Initial
-    /// packet may carry.
+    /// A first Initial whose frames do not parse, or carry a type no Initial packet may carry.
     Frames,
-    /// A first Initial whose CRYPTO frames reach past the most libssl reads
-    /// at the Initial level.
+    /// A first Initial whose CRYPTO frames reach past the most libssl reads at the Initial level.
     TooLong,
-    /// A first Initial whose CRYPTO frames carry different bytes at one
-    /// offset.
+    /// A first Initial whose CRYPTO frames carry different bytes at one offset.
     Conflict,
     /// A first flight that does not begin with a ClientHello.
     NotClientHello,
@@ -296,13 +282,13 @@ pub enum Refusal {
     Anonymous,
     /// A ClientHello naming somebody else, carrying the name it gave.
     ///
-    /// Peer-chosen bytes, exactly as the extension spelled them: whatever reads
-    /// them owes them [`crate::logfmt::escaped_bytes`] before they reach a log.
+    /// Peer-chosen bytes, exactly as the extension spelled them: whatever reads them owes them
+    /// [`crate::logfmt::escaped_bytes`] before they reach a log.
     OtherName(Vec<u8>),
 }
 
-/// The verdict on a flight whose CRYPTO stream starts with `contiguous`:
-/// `None` while the ClientHello is not whole, `Ok` to admit it.
+/// The verdict on a flight whose CRYPTO stream starts with `contiguous`: `None` while the
+/// ClientHello is not whole, `Ok` to admit it.
 ///
 /// D115's rule table, in the order a ClientHello answers it:
 ///
@@ -323,16 +309,14 @@ pub enum Refusal {
 ///    its name by [`by_name`], the stateless gate's rule, with an empty list
 ///    admitting every name.
 ///
-/// A whole ClientHello whose extension block libssl would refuse to parse is
-/// dropped before any of that, because this gate cannot then say whether it
-/// carries an ECH extension, and libssl, which would read it differently or
-/// not at all, is the parser the rule protects. A ClientHello with no
-/// extension block is dropped there too: libssl reads it as one without
-/// extensions, and it cannot complete a QUIC handshake, since it carries no
-/// transport parameters. Only the block's framing is checked: a ClientHello
-/// libssl refuses for another reason (a session ID over 32 bytes, an odd
-/// cipher suite list, a duplicated extension, bytes after the message) is
-/// judged like any other, and libssl refuses it.
+/// A whole ClientHello whose extension block libssl would refuse to parse is dropped before any of
+/// that, because this gate cannot then say whether it carries an ECH extension, and libssl, which
+/// would read it differently or not at all, is the parser the rule protects. A ClientHello with no
+/// extension block is dropped there too: libssl reads it as one without extensions, and it cannot
+/// complete a QUIC handshake, since it carries no transport parameters. Only the block's framing is
+/// checked: a ClientHello libssl refuses for another reason (a session ID over 32 bytes, an odd
+/// cipher suite list, a duplicated extension, bytes after the message) is judged like any other,
+/// and libssl refuses it.
 pub(super) fn judge_flight(
     contiguous: &[u8],
     policy: &Policy,

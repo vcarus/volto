@@ -1,5 +1,5 @@
-//! The QUIC datagram path of a UDP session: sending each target packet as a
-//! QUIC datagram, and grading the two per-packet conditions it can meet.
+//! The QUIC datagram path of a UDP session: sending each target packet as a QUIC datagram, and
+//! grading the two per-packet conditions it can meet.
 
 use tracing::{debug, info};
 
@@ -9,19 +9,18 @@ use crate::tunnel::Context;
 
 /// The QUIC datagram half of a session's target -> client direction.
 ///
-/// Holds what sending a packet as a QUIC datagram needs to remember between
-/// packets, so that a packet that fits takes one acquisition of the
-/// connection's lock, the one inside `send_datagram`. Asking for the size limit
-/// and for the room in the send queue on every packet would take two more.
+/// Holds what sending a packet as a QUIC datagram needs to remember between packets, so that a
+/// packet that fits takes one acquisition of the connection's lock, the one inside `send_datagram`.
+/// Asking for the size limit and for the room in the send queue on every packet would take two
+/// more.
 pub(super) struct DatagramPath {
     stream_id: u64,
     quarter_stream_id: u64,
     /// The largest datagram quinn allowed when it was last asked.
     ///
-    /// It moves with the path MTU: discovery raises it and black-hole
-    /// detection lowers it. A packet over this reading is held against a fresh
-    /// one before it is dropped. A packet under it that meets a lower limit
-    /// inside quinn comes back as `SendDatagramError::TooLarge`, the same
+    /// It moves with the path MTU: discovery raises it and black-hole detection lowers it. A packet
+    /// over this reading is held against a fresh one before it is dropped. A packet under it that
+    /// meets a lower limit inside quinn comes back as `SendDatagramError::TooLarge`, the same
     /// `len > limit` comparison, and is dropped and reported the same way.
     limit: usize,
     /// How many oversized drops this session has had, on a doubling schedule.
@@ -43,20 +42,16 @@ impl DatagramPath {
         }
     }
 
-    /// Sends the packet in `packets` as a QUIC datagram, or drops it if it is
-    /// too large for one.
+    /// Sends the packet in `packets` as a QUIC datagram, or drops it if it is too large for one.
     ///
-    /// The two readings are taken only when the cached answer does not cover
-    /// the packet. A packet over the last limit read is checked against a
-    /// fresh limit, and dropped if it is over that too. A packet for which
-    /// [`super::budget::DatagramRoom::claim`] shows no room has the room
-    /// read and graded. A packet under the limit with room goes straight to
-    /// `send_datagram`, and a limit that has fallen since the last reading is
-    /// caught there, as `TooLarge`.
+    /// The two readings are taken only when the cached answer does not cover the packet. A packet
+    /// over the last limit read is checked against a fresh limit, and dropped if it is over that
+    /// too. A packet for which [`super::budget::DatagramRoom::claim`] shows no room has the room
+    /// read and graded. A packet under the limit with room goes straight to `send_datagram`, and a
+    /// limit that has fallen since the last reading is caught there, as `TooLarge`.
     ///
-    /// Returns whether quinn took the packet, which is what the session's
-    /// close line counts (D127). A packet quinn later evicts from its queue
-    /// was taken, and is counted.
+    /// Returns whether quinn took the packet, which is what the session's close line counts (D127).
+    /// A packet quinn later evicts from its queue was taken, and is counted.
     ///
     /// # An oversized packet
     ///
@@ -87,13 +82,12 @@ impl DatagramPath {
         let encoded_len = packets.encoded_len();
 
         if encoded_len > self.limit {
-            // If the packet does not fit, it is dropped, and no capsule or ICMP message carries
-            // it; "An oversized packet" above says why.
+            // If the packet does not fit, it is dropped, and no capsule or ICMP message carries it;
+            // "An oversized packet" above says why.
             self.refresh_limit(ctx);
             if encoded_len > self.limit {
-                // Dropped before it is cut off the block, so its bytes go to
-                // the next packet. A packet longer than the window always
-                // comes here, and its copy is freed now.
+                // Dropped before it is cut off the block, so its bytes go to the next packet. A
+                // packet longer than the window always comes here, and its copy is freed now.
                 packets.discard();
                 self.report_oversize(ctx, encoded_len);
                 return false;
@@ -101,9 +95,9 @@ impl DatagramPath {
         }
 
         if !ctx.datagram_room.claim(encoded_len) {
-            // The remaining space, read before the send, is the only way to detect quinn's
-            // silent eviction (D72). It only decides what is logged; "Send-buffer evictions"
-            // above says why.
+            // The remaining space, read before the send, is the only way to detect quinn's silent
+            // eviction (D72). It only decides what is logged; "Send-buffer evictions" above says
+            // why.
             let space = ctx.quic.datagram_send_buffer_space();
             ctx.datagram_room.reset(space, encoded_len);
             if encoded_len > space {
@@ -134,9 +128,9 @@ impl DatagramPath {
 
         match ctx.quic.send_datagram(packets.take()) {
             Ok(()) => true,
-            // The limit fell below the last reading, and quinn compared the
-            // packet with the new one. The packet was already cut off the
-            // block, which only this case does to a packet that is not sent.
+            // The limit fell below the last reading, and quinn compared the packet with the new
+            // one. The packet was already cut off the block, which only this case does to a packet
+            // that is not sent.
             Err(quicapi::SendDatagramError::TooLarge) => {
                 self.refresh_limit(ctx);
                 self.report_oversize(ctx, encoded_len);
@@ -156,28 +150,27 @@ impl DatagramPath {
 
     /// Reads the size limit again.
     ///
-    /// The transport parameter a `None` would come from does not change, so
-    /// after the `Some` this path was built from, quinn does not answer `None`.
+    /// The transport parameter a `None` would come from does not change, so after the `Some` this
+    /// path was built from, quinn does not answer `None`.
     fn refresh_limit(&mut self, ctx: &Context) {
         self.limit = ctx.quic.max_datagram_size().unwrap_or(0);
     }
 
-    /// Counts a packet of `encoded_len` bytes dropped as too large on the
-    /// session's doubling schedule, and says so: at `info!` with the count
-    /// when the schedule gives one, at `debug!` otherwise.
+    /// Counts a packet of `encoded_len` bytes dropped as too large on the session's doubling
+    /// schedule, and says so: at `info!` with the count when the schedule gives one, at `debug!`
+    /// otherwise.
     ///
-    /// A drop logged only at `debug!` is invisible in production, and the
-    /// condition is not hypothetical: a large EDNS0 or DNSSEC answer and any
-    /// QUIC-in-QUIC flow through the tunnel exceed the limit routinely. So the
-    /// drops the schedule picks are raised to `info!`, one line naming the
-    /// length, the limit, the path MTU and how many drops there have been. The
-    /// rest stay at `debug!`, because these arrive per packet and a flood of
-    /// one benign message hides the warnings that matter.
+    /// A drop logged only at `debug!` is invisible in production, and the condition is not
+    /// hypothetical: a large EDNS0 or DNSSEC answer and any QUIC-in-QUIC flow through the tunnel
+    /// exceed the limit routinely. So the drops the schedule picks are raised to `info!`, one line
+    /// naming the length, the limit, the path MTU and how many drops there have been. The rest stay
+    /// at `debug!`, because these arrive per packet and a flood of one benign message hides the
+    /// warnings that matter.
     ///
     /// The MTU is on the line because the limit is the smaller of the peer's
-    /// `max_datagram_frame_size` bound and what one packet at the current path
-    /// MTU holds, and without it a low limit cannot be told from a path that
-    /// shrank (D48, D81). It is read on a reported drop only, never per packet.
+    /// `max_datagram_frame_size` bound and what one packet at the current path MTU holds, and
+    /// without it a low limit cannot be told from a path that shrank (D48, D81). It is read on a
+    /// reported drop only, never per packet.
     fn report_oversize(&self, ctx: &Context, encoded_len: usize) {
         let limit = self.limit;
         match self.oversize_drops.record() {
@@ -216,14 +209,13 @@ mod tests {
     // The QUIC datagram path
     // -----------------------------------------------------------------------
     //
-    // A real loopback connection, because what is asserted is what quinn's
-    // own answers make of each packet. The tests run on the current-thread
-    // runtime and do not yield inside a loop of sends, so quinn's driver
-    // transmits nothing until a test lets it, and its queue grows exactly by
-    // what the test sends.
+    // A real loopback connection, because what is asserted is what quinn's own answers make of each
+    // packet. The tests run on the current-thread runtime and do not yield inside a loop of sends,
+    // so quinn's driver transmits nothing until a test lets it, and its queue grows exactly by what
+    // the test sends.
 
-    /// A context on a loopback connection whose peer accepts QUIC datagrams,
-    /// and the peer's end of it, kept open.
+    /// A context on a loopback connection whose peer accepts QUIC datagrams, and the peer's end of
+    /// it, kept open.
     async fn datagram_context() -> (Context, quicapi::Connection) {
         let config: crate::config::Config = toml::from_str(
             r#"
@@ -250,9 +242,9 @@ mod tests {
         (ctx, peer)
     }
 
-    /// A packet under a limit that has since fallen is refused by quinn as too
-    /// large, and that refusal is a drop like any other: counted on the
-    /// session's schedule, with the limit read again for the line.
+    /// A packet under a limit that has since fallen is refused by quinn as too large, and that
+    /// refusal is a drop like any other: counted on the session's schedule, with the limit read
+    /// again for the line.
     #[tokio::test]
     async fn a_packet_quinn_refuses_as_too_large_is_a_counted_drop() {
         let (ctx, _peer) = datagram_context().await;
@@ -263,8 +255,8 @@ mod tests {
         let mut path = DatagramPath::new(4, 1, limit);
         let mut packets = PacketBlock::new(1);
 
-        // One packet that fits, so the room bound covers the next one and the
-        // next one goes straight to quinn.
+        // One packet that fits, so the room bound covers the next one and the next one goes
+        // straight to quinn.
         landed(&mut packets, &[1; 100]);
         path.send(&ctx, &mut packets);
         assert!(ctx.datagram_room.get() > limit);
@@ -283,8 +275,7 @@ mod tests {
         assert_eq!(path.evictions.seen(), 0, "a refused packet evicts nothing");
     }
 
-    /// A packet over a limit that has since risen is held against a fresh
-    /// reading, and sent.
+    /// A packet over a limit that has since risen is held against a fresh reading, and sent.
     #[tokio::test]
     async fn a_packet_over_an_old_limit_is_held_against_a_fresh_one() {
         let (ctx, _peer) = datagram_context().await;
@@ -304,12 +295,11 @@ mod tests {
         assert!(!packets.prepared(), "the packet was cut off the block");
     }
 
-    /// A packet longer than the window, which the datagram path always drops,
-    /// lets go of its copy at the drop, so the session goes back to its wait
-    /// holding its block and nothing else.
+    /// A packet longer than the window, which the datagram path always drops, lets go of its copy
+    /// at the drop, so the session goes back to its wait holding its block and nothing else.
     ///
-    /// 8000 bytes stays under the 9216-byte datagram limit macOS applies by
-    /// default, so the test runs on both hosts.
+    /// 8000 bytes stays under the 9216-byte datagram limit macOS applies by default, so the test
+    /// runs on both hosts.
     #[tokio::test]
     async fn a_dropped_long_packet_releases_its_copy() {
         let (ctx, _peer) = datagram_context().await;
@@ -342,12 +332,12 @@ mod tests {
         );
     }
 
-    /// Evictions are graded exactly as a reading before every send grades
-    /// them, which is what the session did before the room bound existed.
+    /// Evictions are graded exactly as a reading before every send grades them, which is what the
+    /// session did before the room bound existed.
     ///
-    /// Enough packets to fill quinn's 1 MiB queue and evict past it. Before
-    /// each send the test reads the room itself and works out what the old
-    /// code would have said; after it, the bound must still be below the room.
+    /// Enough packets to fill quinn's 1 MiB queue and evict past it. Before each send the test
+    /// reads the room itself and works out what the old code would have said; after it, the bound
+    /// must still be below the room.
     #[tokio::test]
     async fn evictions_are_graded_as_a_reading_before_every_send_grades_them() {
         let (ctx, _peer) = datagram_context().await;
@@ -386,9 +376,8 @@ mod tests {
         );
     }
 
-    /// A packet the bound covers takes no reading: once quinn has sent what
-    /// was queued, the bound still counts it, until a packet it does not cover
-    /// reads the room again.
+    /// A packet the bound covers takes no reading: once quinn has sent what was queued, the bound
+    /// still counts it, until a packet it does not cover reads the room again.
     #[tokio::test]
     async fn a_packet_the_room_bound_covers_takes_no_reading() {
         let (ctx, _peer) = datagram_context().await;
@@ -405,8 +394,7 @@ mod tests {
         path.send(&ctx, &mut packets);
         let after_first = ctx.datagram_room.get();
 
-        // Until quinn's driver has sent the one queued datagram, within a
-        // bound.
+        // Until quinn's driver has sent the one queued datagram, within a bound.
         let sent = tokio::time::timeout(Duration::from_secs(5), async {
             while ctx.quic.datagram_send_buffer_space() <= after_first {
                 tokio::time::sleep(Duration::from_millis(1)).await;

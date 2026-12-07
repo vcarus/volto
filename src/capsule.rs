@@ -1,7 +1,7 @@
 //! The Capsule Protocol (RFC 9297 §3).
 //!
-//! When a request stream carries `Capsule-Protocol: ?1`, its body is not a
-//! representation but a sequence of capsules:
+//! When a request stream carries `Capsule-Protocol: ?1`, its body is not a representation but a
+//! sequence of capsules:
 //!
 //! ```text
 //! Capsule Type (varint) | Capsule Length (varint) | Capsule Value
@@ -9,17 +9,15 @@
 //!
 //! Two properties make this awkward and are the reason this module exists:
 //!
-//! * **Capsules do not align with stream chunks.** A capsule may be split across
-//!   any number of reads, and one read may contain many capsules. The decoder is
-//!   therefore a state machine fed arbitrary chunks, and the tests below feed it
-//!   a byte at a time to prove it.
-//! * **Unknown capsule types must be skipped, not rejected** (RFC 9297 §3.2),
-//!   which is what lets the protocol be extended. Skipping uses the declared
-//!   length, so a decoder that cannot skip cannot resynchronise.
+//! * **Capsules do not align with stream chunks.** A capsule may be split across any number of
+//!   reads, and one read may contain many capsules. The decoder is therefore a state machine fed
+//!   arbitrary chunks, and the tests below feed it a byte at a time to prove it.
+//! * **Unknown capsule types must be skipped, not rejected** (RFC 9297 §3.2), which is what lets
+//!   the protocol be extended. Skipping uses the declared length, so a decoder that cannot skip
+//!   cannot resynchronise.
 //!
-//! Length is a varint and so may declare up to 2^62 bytes, so a known type's
-//! value is bounded ([`MAX_DATAGRAM_CAPSULE_VALUE`]) and an unknown type's is
-//! discarded as it arrives.
+//! Length is a varint and so may declare up to 2^62 bytes, so a known type's value is bounded
+//! ([`MAX_DATAGRAM_CAPSULE_VALUE`]) and an unknown type's is discarded as it arrives.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -32,23 +30,20 @@ pub const CAPSULE_TYPE_DATAGRAM: u64 = 0x00;
 
 /// Largest DATAGRAM capsule value accepted.
 ///
-/// A DATAGRAM capsule value is a Context ID varint followed by the payload
-/// (RFC 9297 §3.5), and beyond this the payload could not be a UDP datagram.
+/// A DATAGRAM capsule value is a Context ID varint followed by the payload (RFC 9297 §3.5), and
+/// beyond this the payload could not be a UDP datagram.
 ///
-/// The refusal is this crate's own, not the RFC's. RFC 9298 §5 says: "An
-/// endpoint that receives an HTTP Datagram using Context ID zero whose UDP
-/// Proxying Payload field is longer than 65527 MUST abort the corresponding
-/// stream." That MUST is about Context ID zero, and the Context ID is the first
-/// varint *inside* the value, so it is not known yet: this bound is read off
-/// the declared capsule length, before any of the value.
-/// `CapsuleDecoder::next_udp_capsule` is where §5's own rule is applied, on
-/// a payload whose Context ID has been read. Aborting here anyway is the memory
-/// bound below: learning the Context ID would mean buffering the whole value
-/// first, and a non-zero one names an extension this crate has not negotiated.
+/// The refusal is this crate's own, not the RFC's. RFC 9298 §5 says: "An endpoint that receives an
+/// HTTP Datagram using Context ID zero whose UDP Proxying Payload field is longer than 65527 MUST
+/// abort the corresponding stream." That MUST is about Context ID zero, and the Context ID is the
+/// first varint *inside* the value, so it is not known yet: this bound is read off the declared
+/// capsule length, before any of the value. `CapsuleDecoder::next_udp_capsule` is where §5's own
+/// rule is applied, on a payload whose Context ID has been read. Aborting here anyway is the memory
+/// bound below: learning the Context ID would mean buffering the whole value first, and a non-zero
+/// one names an extension this crate has not negotiated.
 ///
-/// It is also the decoder's memory bound: a value is buffered whole, because a
-/// UDP payload cannot be forwarded piecewise, until it completes or the
-/// session's idle timeout ends it (D99).
+/// It is also the decoder's memory bound: a value is buffered whole, because a UDP payload cannot
+/// be forwarded piecewise, until it completes or the session's idle timeout ends it (D99).
 pub const MAX_DATAGRAM_CAPSULE_VALUE: u64 = 8 + varint::len_u64(MAX_UDP_PAYLOAD);
 
 /// Why a capsule sequence could not be decoded.
@@ -75,8 +70,7 @@ pub enum Error {
     },
     /// A DATAGRAM capsule's value ended before its Context ID.
     MalformedDatagram,
-    /// A DATAGRAM capsule with Context ID 0 carried a payload longer than
-    /// [`MAX_UDP_PAYLOAD`].
+    /// A DATAGRAM capsule with Context ID 0 carried a payload longer than [`MAX_UDP_PAYLOAD`].
     PayloadTooLarge {
         /// The payload's length.
         length: usize,
@@ -111,8 +105,8 @@ impl std::error::Error for Error {}
 
 /// A decoded capsule.
 ///
-/// Only the types this proxy acts on appear here; everything else is skipped
-/// inside the decoder and never surfaces.
+/// Only the types this proxy acts on appear here; everything else is skipped inside the decoder and
+/// never surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capsule {
     /// A DATAGRAM capsule (RFC 9297 §3.5).
@@ -124,14 +118,13 @@ pub enum Capsule {
     },
 }
 
-/// A DATAGRAM capsule as the request stream of a CONNECT-UDP tunnel carries
-/// it ([`CapsuleDecoder::next_udp_capsule`]).
+/// A DATAGRAM capsule as the request stream of a CONNECT-UDP tunnel carries it
+/// ([`CapsuleDecoder::next_udp_capsule`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UdpCapsule {
     /// A UDP payload: Context ID 0, and at most [`MAX_UDP_PAYLOAD`] bytes.
     Payload(Bytes),
-    /// A capsule with another Context ID, which the tunnel drops. The id is
-    /// for a log line.
+    /// A capsule with another Context ID, which the tunnel drops. The id is for a log line.
     OtherContext(u64),
 }
 
@@ -154,17 +147,15 @@ enum State {
 
 /// An incremental capsule decoder.
 ///
-/// Feed it chunks with [`CapsuleDecoder::push`], then drain with
-/// [`CapsuleDecoder::next_capsule`] until it yields `None`.
+/// Feed it chunks with [`CapsuleDecoder::push`], then drain with [`CapsuleDecoder::next_capsule`]
+/// until it yields `None`.
 ///
-/// A capsule that lies whole inside one chunk is cut out of that chunk, so its
-/// payload is a slice of the chunk and no byte is copied. Only a capsule split
-/// across chunks is copied, into the decoder's own storage: a header into a
-/// fixed array of 16 bytes, or a DATAGRAM value of at most
-/// [`MAX_DATAGRAM_CAPSULE_VALUE`] bytes into a buffer allocated once at the
-/// declared length. When `next_capsule` returns `Ok(None)` the decoder no
-/// longer refers to any chunk it was given, so what it holds between chunks is
-/// that storage alone.
+/// A capsule that lies whole inside one chunk is cut out of that chunk, so its payload is a slice
+/// of the chunk and no byte is copied. Only a capsule split across chunks is copied, into the
+/// decoder's own storage: a header into a fixed array of 16 bytes, or a DATAGRAM value of at most
+/// [`MAX_DATAGRAM_CAPSULE_VALUE`] bytes into a buffer allocated once at the declared length. When
+/// `next_capsule` returns `Ok(None)` the decoder no longer refers to any chunk it was given, so
+/// what it holds between chunks is that storage alone.
 #[derive(Debug)]
 pub struct CapsuleDecoder {
     /// The undecoded rest of the last chunk pushed.
@@ -195,10 +186,9 @@ impl CapsuleDecoder {
 
     /// Adds a received chunk. Any number of bytes, split anywhere.
     ///
-    /// Taken by value because capsules are cut out of it. The caller drains the
-    /// decoder before the next push. A push before that is still decoded
-    /// correctly, but the undecoded rest of the earlier chunk is copied in front
-    /// of the new one.
+    /// Taken by value because capsules are cut out of it. The caller drains the decoder before the
+    /// next push. A push before that is still decoded correctly, but the undecoded rest of the
+    /// earlier chunk is copied in front of the new one.
     pub fn push(&mut self, chunk: Bytes) {
         if self.chunk.is_empty() {
             self.chunk = chunk;
@@ -212,11 +202,11 @@ impl CapsuleDecoder {
 
     /// Whether the sequence is currently between capsules.
     ///
-    /// False at end of stream means the peer stopped mid-capsule, which
-    /// RFC 9297 §3.3 makes a malformed message.
+    /// False at end of stream means the peer stopped mid-capsule, which RFC 9297 §3.3 makes a
+    /// malformed message.
     pub fn at_capsule_boundary(&self) -> bool {
-        // A spent `Skip` is never seen here: `next_capsule` turns it into
-        // `Header` before it returns.
+        // A spent `Skip` is never seen here: `next_capsule` turns it into `Header` before it
+        // returns.
         matches!(self.state, State::Header)
             && self.header.held() == 0
             && self.partial.is_empty()
@@ -226,11 +216,10 @@ impl CapsuleDecoder {
     /// The number of bytes the decoder is currently holding.
     ///
     /// That is the undecoded rest of the last chunk, which is empty once
-    /// [`CapsuleDecoder::next_capsule`] has returned `Ok(None)`, plus the start
-    /// of a header or a DATAGRAM value that a chunk ended inside. A complete
-    /// header is consumed, and the value of an unknown capsule type is discarded
-    /// as it arrives, so neither is held. This is what a test needs to tell a
-    /// decoder that skips an unknown capsule from one that buffers its value and
+    /// [`CapsuleDecoder::next_capsule`] has returned `Ok(None)`, plus the start of a header or a
+    /// DATAGRAM value that a chunk ended inside. A complete header is consumed, and the value of an
+    /// unknown capsule type is discarded as it arrives, so neither is held. This is what a test
+    /// needs to tell a decoder that skips an unknown capsule from one that buffers its value and
     /// returns the same `Ok(None)` either way.
     pub fn buffered_len(&self) -> usize {
         self.header.held() + self.partial.len() + self.chunk.len()
@@ -238,20 +227,19 @@ impl CapsuleDecoder {
 
     /// Decodes the next capsule of interest.
     ///
-    /// `Ok(None)` means more bytes are needed, not an error. Unknown capsule
-    /// types are consumed internally and never returned.
+    /// `Ok(None)` means more bytes are needed, not an error. Unknown capsule types are consumed
+    /// internally and never returned.
     pub fn next_capsule(&mut self) -> Result<Option<Capsule>, Error> {
         let next = self.decode();
-        // An empty slice still refers to the chunk it was cut from, and would
-        // keep that whole chunk allocated.
+        // An empty slice still refers to the chunk it was cut from, and would keep that whole chunk
+        // allocated.
         if self.chunk.is_empty() {
             self.chunk = Bytes::new();
         }
         next
     }
 
-    /// Decodes the next capsule as both ends of a CONNECT-UDP tunnel read its
-    /// request stream.
+    /// Decodes the next capsule as both ends of a CONNECT-UDP tunnel read its request stream.
     ///
     /// As [`Self::next_capsule`], with RFC 9298 §5's rules for the payload:
     ///
@@ -261,13 +249,11 @@ impl CapsuleDecoder {
     //# Payload field is longer than 65527 MUST abort the corresponding
     //# stream.
     ///
-    /// Such a payload is [`Error::PayloadTooLarge`], whose code is
-    /// `H3_DATAGRAM_ERROR`. A capsule with another Context ID is
-    /// [`UdpCapsule::OtherContext`], for the caller to drop: this crate
-    /// registers no other Context ID, and the same section says "If an HTTP/3
-    /// Datagram that carries an unknown Context ID is received, the receiver
-    /// SHALL either drop that datagram silently or buffer it temporarily (on
-    /// the order of a round trip) while awaiting the registration of the
+    /// Such a payload is [`Error::PayloadTooLarge`], whose code is `H3_DATAGRAM_ERROR`. A capsule
+    /// with another Context ID is [`UdpCapsule::OtherContext`], for the caller to drop: this crate
+    /// registers no other Context ID, and the same section says "If an HTTP/3 Datagram that carries
+    /// an unknown Context ID is received, the receiver SHALL either drop that datagram silently or
+    /// buffer it temporarily (on the order of a round trip) while awaiting the registration of the
     /// corresponding Context ID."
     pub(crate) fn next_udp_capsule(&mut self) -> Result<Option<UdpCapsule>, Error> {
         match self.next_capsule()? {
@@ -299,8 +285,8 @@ impl CapsuleDecoder {
                     if self.chunk.is_empty() {
                         return Ok(None);
                     }
-                    // Discard as it arrives: an unknown capsule is never
-                    // accumulated, however large it claims to be.
+                    // Discard as it arrives: an unknown capsule is never accumulated, however large
+                    // it claims to be.
                     let (discard, left) = varint::take_from(remaining, self.chunk.len());
                     self.chunk.advance(discard);
                     self.state = State::Skip { remaining: left };
@@ -344,9 +330,9 @@ impl CapsuleDecoder {
 
     /// Takes a DATAGRAM value of `length` bytes once all of it is here.
     ///
-    /// A value inside the chunk is cut out of it. A value the chunk ends inside
-    /// is collected in `partial`, which is allocated at the declared length
-    /// when its first byte arrives and handed over whole when its last does.
+    /// A value inside the chunk is cut out of it. A value the chunk ends inside is collected in
+    /// `partial`, which is allocated at the declared length when its first byte arrives and handed
+    /// over whole when its last does.
     fn take_value(&mut self, length: usize) -> Option<Bytes> {
         if self.partial.is_empty() && self.chunk.len() >= length {
             return Some(self.chunk.split_to(length));
@@ -367,25 +353,22 @@ impl CapsuleDecoder {
     }
 }
 
-/// The length of the header of a DATAGRAM capsule (RFC 9297 §3.5) that
-/// carries `payload_len` bytes under `context_id`: the type, the length and
-/// the Context ID, each a varint.
+/// The length of the header of a DATAGRAM capsule (RFC 9297 §3.5) that carries `payload_len` bytes
+/// under `context_id`: the type, the length and the Context ID, each a varint.
 pub(crate) fn datagram_header_len(context_id: u64, payload_len: usize) -> usize {
     varint::varint_len(CAPSULE_TYPE_DATAGRAM)
         + varint::varint_len(datagram_value_len(context_id, payload_len))
         + varint::varint_len(context_id)
 }
 
-/// The longest header [`datagram_header_len`] gives for a UDP payload under
-/// Context ID 0: one byte of type, four of length and one of Context ID. The
-/// length is four bytes because a value of up to 65528 bytes is past the
-/// two-byte varint's 16383.
+/// The longest header [`datagram_header_len`] gives for a UDP payload under Context ID 0: one byte
+/// of type, four of length and one of Context ID. The length is four bytes because a value of up to
+/// 65528 bytes is past the two-byte varint's 16383.
 pub(crate) const UDP_DATAGRAM_HEADER_MAX: usize = 6;
 
-/// Writes the header of a DATAGRAM capsule into `header`, which is exactly
-/// [`datagram_header_len`] bytes long. The payload is not touched: a caller
-/// that already holds it behind room of its own writes the header in front of
-/// it and copies nothing.
+/// Writes the header of a DATAGRAM capsule into `header`, which is exactly [`datagram_header_len`]
+/// bytes long. The payload is not touched: a caller that already holds it behind room of its own
+/// writes the header in front of it and copies nothing.
 ///
 /// # Panics
 ///
@@ -401,13 +384,11 @@ fn datagram_value_len(context_id: u64, payload_len: usize) -> u64 {
     varint::len_u64(varint::varint_len(context_id) + payload_len)
 }
 
-/// `payload` as the block `Writer::send_data_in_place` takes:
-/// [`DATA_HEADER_ROOM`] bytes of room, then a DATAGRAM capsule with Context
-/// ID 0 that carries a copy of `payload`.
+/// `payload` as the block `Writer::send_data_in_place` takes: [`DATA_HEADER_ROOM`] bytes of room,
+/// then a DATAGRAM capsule with Context ID 0 that carries a copy of `payload`.
 ///
-/// For a payload with no room for the headers in front of it. A server
-/// session writes the headers in front of its packet instead, when its block
-/// left room for them.
+/// For a payload with no room for the headers in front of it. A server session writes the headers
+/// in front of its packet instead, when its block left room for them.
 pub(crate) fn udp_payload_block(payload: &[u8]) -> BytesMut {
     let header = datagram_header_len(CONTEXT_ID_UDP_PAYLOAD, payload.len());
     let mut block = BytesMut::with_capacity(DATA_HEADER_ROOM + header + payload.len());
@@ -423,9 +404,9 @@ pub(crate) fn udp_payload_block(payload: &[u8]) -> BytesMut {
 
 /// Encodes a DATAGRAM capsule (RFC 9297 §3.5) into a buffer of its own.
 ///
-/// The server does not use this: `tunnel::udp` writes the header in front of a
-/// packet it already holds, with `put_datagram_header`. This form is for the
-/// tests and the fuzz targets, which build the capsules a client sends.
+/// The server does not use this: `tunnel::udp` writes the header in front of a packet it already
+/// holds, with `put_datagram_header`. This form is for the tests and the fuzz targets, which build
+/// the capsules a client sends.
 pub fn encode_datagram(context_id: u64, payload: &[u8]) -> Bytes {
     let header = datagram_header_len(context_id, payload.len());
     let mut buf = BytesMut::zeroed(header);

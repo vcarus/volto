@@ -1,7 +1,6 @@
 use super::*;
 
-/// RFC 4648 §10: "BASE64("") = """, "BASE64("f") = "Zg=="" and the rest
-/// of that list.
+/// RFC 4648 §10: "BASE64("") = """, "BASE64("f") = "Zg=="" and the rest of that list.
 #[test]
 fn base64_matches_rfc_4648() {
     for (input, output) in [
@@ -28,13 +27,11 @@ fn base64_matches_a_known_vector() {
     );
 }
 
-/// The two alphabet characters the range arms cannot reach, pinned against
-/// literals rather than [`encode`] so a bug shared by both sides
-/// cannot vouch for itself.
+/// The two alphabet characters the range arms cannot reach, pinned against literals rather than
+/// [`encode`] so a bug shared by both sides cannot vouch for itself.
 ///
-/// `+` and `/` are where a table lookup and a range comparison differ, and
-/// a password has every right to put 62 or 63 in a sextet: `u:?a` encodes
-/// to one.
+/// `+` and `/` are where a table lookup and a range comparison differ, and a password has every
+/// right to put 62 or 63 in a sextet: `u:?a` encodes to one.
 #[test]
 fn base64_reads_the_last_two_alphabet_characters() {
     assert_eq!(
@@ -79,12 +76,11 @@ fn base64_rejects_malformed_input() {
     }
 }
 
-/// The two directions read each other back, over the vectors above and the
-/// inputs of every padding case: `decode(encode(x))` is `x`, and
-/// `encode(decode(s))` is `s`.
+/// The two directions read each other back, over the vectors above and the inputs of every padding
+/// case: `decode(encode(x))` is `x`, and `encode(decode(s))` is `s`.
 ///
-/// The empty input is left out: the encoder writes it as "", and the decoder
-/// refuses "" (`base64_rejects_malformed_input`).
+/// The empty input is left out: the encoder writes it as "", and the decoder refuses ""
+/// (`base64_rejects_malformed_input`).
 #[test]
 fn the_two_directions_read_each_other_back() {
     for (plain, encoded) in [

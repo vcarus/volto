@@ -1,18 +1,15 @@
-//! The server's TLS end to end: TCP CONNECT and CONNECT-UDP with and without
-//! ECH, the ECH key at startup and on reload, and the lines that report it.
+//! The server's TLS end to end: TCP CONNECT and CONNECT-UDP with and without ECH, the ECH key at
+//! startup and on reload, and the lines that report it.
 //!
-//! The client is quinn on rustls, an independent TLS implementation with
-//! client-side ECH. On the server side, "ECH accepted" comes from the
-//! provider's debug line, read back through `SharedBuffer`. On the client side
-//! it is the handshake itself: rustls in `EchMode::Enable` never completes a
-//! handshake that the server answered on the outer ClientHello, and a list the
-//! server no longer holds gets no answer at all, which the reload scenario
-//! shows. The reload scenario is a key rotation: the old key is kept as the
-//! previous key beside the new one, both lists connect, and the old list gets
-//! silence once a second reload removes it.
+//! The client is quinn on rustls, an independent TLS implementation with client-side ECH. On the
+//! server side, "ECH accepted" comes from the provider's debug line, read back through
+//! `SharedBuffer`. On the client side it is the handshake itself: rustls in `EchMode::Enable` never
+//! completes a handshake that the server answered on the outer ClientHello, and a list the server
+//! no longer holds gets no answer at all, which the reload scenario shows. The reload scenario is a
+//! key rotation: the old key is kept as the previous key beside the new one, both lists connect,
+//! and the old list gets silence once a second reload removes it.
 //!
-//! One test function, because the log subscriber is process-wide (see
-//! `SharedBuffer`).
+//! One test function, because the log subscriber is process-wide (see `SharedBuffer`).
 
 mod common;
 
@@ -27,8 +24,8 @@ use volto::tls::EchKey;
 
 const PUBLIC_NAME: &str = "public.example";
 
-/// A quinn client on rustls with ECH enabled for `list`, X25519MLKEM768 first
-/// as Surge orders its groups.
+/// A quinn client on rustls with ECH enabled for `list`, X25519MLKEM768 first as Surge orders its
+/// groups.
 fn ech_endpoint(ca: &CertificateDer<'static>, list: &[u8]) -> quicapi::Endpoint {
     ech_endpoint_on(ca, list, None)
 }
@@ -108,9 +105,8 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     let line = one_line(&buffer, mark, "TLS handshake complete");
     assert!(line.contains("ech_accepted=false"), "{line}");
     assert!(line.contains("outer_sni=localhost"), "{line}");
-    // The common test client lists X25519MLKEM768 first (rustls with
-    // `prefer-post-quantum`), and the server takes the client's first choice
-    // among the groups it accepts.
+    // The common test client lists X25519MLKEM768 first (rustls with `prefer-post-quantum`), and
+    // the server takes the client's first choice among the groups it accepts.
     assert!(line.contains("group=X25519MLKEM768"), "{line}");
     drop(client);
     drop(server);
@@ -148,8 +144,8 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     );
     drop(client);
 
-    // A plain client still gets in: ECH is accepted, not required. The
-    // connection line, which production logs at `info`, says which kind it was.
+    // A plain client still gets in: ECH is accepted, not required. The connection line, which
+    // production logs at `info`, says which kind it was.
     let mark = buffer.mark();
     let mut client = H3Client::connect(&server).await;
     tcp_and_udp(&mut client, &server).await;
@@ -161,10 +157,9 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     );
     drop(client);
 
-    // A rotation: a reload makes a new key the current one and keeps the old
-    // key as the previous one. The reload line carries both config_ids, and
-    // a client with the old list and a client with the new list both run
-    // tunnels, each with ECH accepted under the key its list names.
+    // A rotation: a reload makes a new key the current one and keeps the old key as the previous
+    // one. The reload line carries both config_ids, and a client with the old list and a client
+    // with the new list both run tunnels, each with ECH accepted under the key its list names.
     let (new_path, new_key) = key_file(&keys, "ech-new.pem", 9);
     server.rewrite_config(&format!(
         "ech_key = \"{}\"\nech_previous_key = \"{}\"\n{ALLOW_PRIVATE}",
@@ -196,9 +191,8 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
         drop(client);
     }
 
-    // A reload that removes the previous key: the old list no longer opens,
-    // so the socket gate drops its handshake without any reply (D115, batch
-    // 2), and the new list is accepted.
+    // A reload that removes the previous key: the old list no longer opens, so the socket gate
+    // drops its handshake without any reply (D115, batch 2), and the new list is accepted.
     server.rewrite_config(&format!(
         "ech_key = \"{}\"\n{ALLOW_PRIVATE}",
         new_path.display()
@@ -227,8 +221,8 @@ async fn tunnels_run_over_the_servers_tls_with_and_without_ech() {
     tcp_and_udp(&mut client, &server).await;
     drop(client);
 
-    // A reload with a damaged key file changes nothing: the new key stays in
-    // force, and the error names the key.
+    // A reload with a damaged key file changes nothing: the new key stays in force, and the error
+    // names the key.
     let broken = keys.path().join("broken.pem");
     std::fs::write(
         &broken,

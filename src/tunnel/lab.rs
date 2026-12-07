@@ -1,13 +1,11 @@
-//! The stand-in resolver and dialler that the tests of name resolution, the
-//! walk, the table of addresses that did not answer, the judgement of a target
-//! and CONNECT-UDP share.
+//! The stand-in resolver and dialler that the tests of name resolution, the walk, the table of
+//! addresses that did not answer, the judgement of a target and CONNECT-UDP share.
 //!
-//! A stand-in takes the place of `getaddrinfo` behind the real lookup budget,
-//! and answers each family after a delay on tokio's paused clock, so a test
-//! can assert which lookups ran, when, and which addresses were dialled when
-//! (D123). [`Lab::tcp`] is the tunnels' own composition: [`judge`], then
-//! [`SlowAddresses::walk`] with [`later_addresses`] over the lab's table,
-//! which is the call [`super::tcp`] makes.
+//! A stand-in takes the place of `getaddrinfo` behind the real lookup budget, and answers each
+//! family after a delay on tokio's paused clock, so a test can assert which lookups ran, when, and
+//! which addresses were dialled when (D123). [`Lab::tcp`] is the tunnels' own composition:
+//! [`judge`], then [`SlowAddresses::walk`] with [`later_addresses`] over the lab's table, which is
+//! the call [`super::tcp`] makes.
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
@@ -26,13 +24,11 @@ use super::{Admitted, Later, SlowAddresses, later_addresses};
 
 /// The value `future` has *without waiting*, or `None` if it would wait.
 ///
-/// The negative half of a deadline, for [`super::resolve`] and for the tests
-/// of the walk, the relay and the other modules that use it: a timer that has
-/// not fired is a future that is still
-/// pending, and one poll is the whole question. Polled through a bare waker
-/// rather than awaited, so a `None` is the future's own answer and not a
-/// race with the runtime: `tokio::time` advances only where a test says
-/// so, and nothing there wakes anything but a timer.
+/// The negative half of a deadline, for [`super::resolve`] and for the tests of the walk, the relay
+/// and the other modules that use it: a timer that has not fired is a future that is still pending,
+/// and one poll is the whole question. Polled through a bare waker rather than awaited, so a `None`
+/// is the future's own answer and not a race with the runtime: `tokio::time` advances only where a
+/// test says so, and nothing there wakes anything but a timer.
 pub(crate) fn poll_once<F: std::future::Future>(
     mut future: std::pin::Pin<&mut F>,
 ) -> Option<F::Output> {
@@ -72,9 +68,8 @@ pub(crate) fn at(address: &str) -> SocketAddr {
 
 type Asked = Arc<Mutex<Vec<(Option<Family>, Duration)>>>;
 
-/// A source of the slots an attempt beside another holds, standing in
-/// for the connection's `Quota`: it grants a slot while fewer than
-/// its cap are held, and counts them.
+/// A source of the slots an attempt beside another holds, standing in for the connection's `Quota`:
+/// it grants a slot while fewer than its cap are held, and counts them.
 #[derive(Clone)]
 pub(crate) struct Spares {
     held: Rc<Cell<usize>>,
@@ -130,12 +125,11 @@ impl Spares {
 pub(crate) struct Lab {
     pub(crate) budget: ResolverBudget,
     pub(crate) resolver: ConnectionResolver,
-    /// The spare slots the walks of [`Lab::tcp`] and [`Lab::walk`]
-    /// draw on. Unbounded unless a test sets a cap.
+    /// The spare slots the walks of [`Lab::tcp`] and [`Lab::walk`] draw on. Unbounded unless a test
+    /// sets a cap.
     pub(crate) spares: Spares,
-    /// The addresses that did not answer, which the walks of [`Lab::tcp`]
-    /// and [`Lab::walk`] order by and learn into, as a TCP tunnel's walk
-    /// does with the process's table. Empty at first.
+    /// The addresses that did not answer, which the walks of [`Lab::tcp`] and [`Lab::walk`] order
+    /// by and learn into, as a TCP tunnel's walk does with the process's table. Empty at first.
     pub(crate) slow: SlowAddresses,
     asked: Asked,
     start: Instant,
@@ -143,8 +137,7 @@ pub(crate) struct Lab {
     ended: Rc<RefCell<Vec<(SocketAddr, Duration)>>>,
 }
 
-/// Records in `ended` when the dial it is moved into is dropped,
-/// whether it had completed or not.
+/// Records in `ended` when the dial it is moved into is dropped, whether it had completed or not.
 struct Ends {
     address: SocketAddr,
     start: Instant,
@@ -160,8 +153,7 @@ impl Drop for Ends {
 }
 
 impl Lab {
-    /// A stand-in answering A with `v4`, AAAA with `v6` and an
-    /// unhinted lookup with `both`.
+    /// A stand-in answering A with `v4`, AAAA with `v6` and an unhinted lookup with `both`.
     pub(crate) fn new(v4: Answer, v6: Answer, both: Answer) -> Self {
         let budget = ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS);
         let asked = Asked::default();
@@ -183,8 +175,7 @@ impl Lab {
                             .map(|address| address.parse::<IpAddr>().unwrap())
                             .collect())
                     }
-                    // An answer with no address is what the lookup
-                    // turns into "no data".
+                    // An answer with no address is what the lookup turns into "no data".
                     Answer::NoData(after) => {
                         tokio::time::sleep(after).await;
                         Ok(Vec::new())
@@ -219,9 +210,8 @@ impl Lab {
         self.dialled.borrow().clone()
     }
 
-    /// The dials that were dropped, with when, in the order they
-    /// were dropped. A dial that completed is dropped when the walk
-    /// takes its answer.
+    /// The dials that were dropped, with when, in the order they were dropped. A dial that
+    /// completed is dropped when the walk takes its answer.
     pub(crate) fn ended(&self) -> Vec<(SocketAddr, Duration)> {
         self.ended.borrow().clone()
     }
@@ -230,8 +220,8 @@ impl Lab {
         self.start.elapsed()
     }
 
-    /// A dial step that records each address and then does what
-    /// `plan` says for it. It yields the address it reached.
+    /// A dial step that records each address and then does what `plan` says for it. It yields the
+    /// address it reached.
     pub(crate) fn dialler(
         &self,
         plan: impl Fn(SocketAddr) -> Dial,
@@ -265,8 +255,8 @@ impl Lab {
         }
     }
 
-    /// [`judge`] for `example.test:443`, with a policy that allows
-    /// every address `allowed` says it does.
+    /// [`judge`] for `example.test:443`, with a policy that allows every address `allowed` says it
+    /// does.
     pub(crate) async fn judge(
         &self,
         preference: IpFamilyPreference,
@@ -284,8 +274,8 @@ impl Lab {
         .await
     }
 
-    /// A TCP tunnel's setup: [`judge`] with every address allowed,
-    /// then the walk with the other family behind it.
+    /// A TCP tunnel's setup: [`judge`] with every address allowed, then the walk with the other
+    /// family behind it.
     pub(crate) async fn tcp(
         &self,
         preference: IpFamilyPreference,
@@ -319,9 +309,8 @@ impl Lab {
         (walk, resolve)
     }
 
-    /// The walk over `addresses` with no other family behind them,
-    /// on this lab's dialler, spare slots and table of addresses that
-    /// did not answer.
+    /// The walk over `addresses` with no other family behind them, on this lab's dialler, spare
+    /// slots and table of addresses that did not answer.
     pub(crate) async fn walk(
         &self,
         addresses: &[&str],

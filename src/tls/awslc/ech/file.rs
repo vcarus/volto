@@ -1,5 +1,5 @@
-//! The key file's format: reading and writing its two PEM blocks, and the
-//! checks that the ECHConfig it holds is one this server made.
+//! The key file's format: reading and writing its two PEM blocks, and the checks that the ECHConfig
+//! it holds is one this server made.
 
 use std::path::Path;
 
@@ -18,14 +18,14 @@ use crate::hello::Reader;
 impl EchKey {
     /// Reads and checks a key file.
     ///
-    /// Errors name the file, prefixed `server.ech_key = <path>`, because that is
-    /// where an operator has to look.
+    /// Errors name the file, prefixed `server.ech_key = <path>`, because that is where an operator
+    /// has to look.
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_as("server.ech_key", path)
     }
 
-    /// [`EchKey::load`], with errors prefixed by `setting`: the configuration
-    /// key or the command-line flag that names the file.
+    /// [`EchKey::load`], with errors prefixed by `setting`: the configuration key or the
+    /// command-line flag that names the file.
     pub fn load_as(setting: &str, path: &Path) -> Result<Self> {
         let what = || format!("{setting} = {}", path.display());
         let text = Zeroizing::new(
@@ -36,17 +36,17 @@ impl EchKey {
 
     /// Parses the two PEM blocks and checks that they belong together.
     ///
-    /// Every decoded block is cleared on drop, on the refusal paths too. The
-    /// PEM parser's own base64 buffer, which held each block as text, is
-    /// dropped uncleared by rustls-pki-types and cannot be reached from here.
+    /// Every decoded block is cleared on drop, on the refusal paths too. The PEM parser's own
+    /// base64 buffer, which held each block as text, is dropped uncleared by rustls-pki-types and
+    /// cannot be reached from here.
     pub fn from_pem(pem: &[u8]) -> Result<Self> {
         ffi::clear_errors();
         let mut key_der: Option<Zeroizing<Vec<u8>>> = None;
         let mut list: Option<Vec<u8>> = None;
         for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
             let (kind, der) = item.context("not a well-formed PEM file")?;
-            // Cleared on every path, the refusals below included: a block of
-            // any kind may hold a private key.
+            // Cleared on every path, the refusals below included: a block of any kind may hold a
+            // private key.
             let der = Zeroizing::new(der);
             match kind {
                 SectionKind::PrivateKey => {
@@ -84,10 +84,10 @@ impl EchKey {
             max_name_length: fields.max_name_length,
             suites: fields.suites,
         };
-        // AWS-LC's own check of the pair: the version, the KEM, every HPKE
-        // suite, every extension, and that the ECHConfig's public key is the
-        // public half of the private key (`ECHServerConfig::Init`). Run here so
-        // that `--check-config` and a reload refuse what startup would refuse.
+        // AWS-LC's own check of the pair: the version, the KEM, every HPKE suite, every extension,
+        // and that the ECHConfig's public key is the public half of the private key
+        // (`ECHServerConfig::Init`). Run here so that `--check-config` and a reload refuse what
+        // startup would refuse.
         key.keys()
             .context("the PRIVATE KEY and the ECHCONFIG do not form a usable ECH key")?;
         Ok(key)
@@ -101,9 +101,9 @@ impl EchKey {
         der.extend_from_slice(&X25519_PKCS8_PREFIX);
         der.extend_from_slice(&self.private[..]);
         let list = self.config_list();
-        // Sized for both blocks before the first byte is written, so the
-        // string is never moved to a larger buffer, which would leave a copy of
-        // the private key's base64 behind in freed memory.
+        // Sized for both blocks before the first byte is written, so the string is never moved to a
+        // larger buffer, which would leave a copy of the private key's base64 behind in freed
+        // memory.
         let mut out = Zeroizing::new(String::with_capacity(
             pem_block_len("PRIVATE KEY", der.len()) + pem_block_len("ECHCONFIG", list.len()),
         ));
@@ -125,8 +125,8 @@ pub(super) fn x25519_from_pkcs8(der: &[u8]) -> Result<Zeroizing<[u8; X25519_KEY_
     );
     let mut private = Zeroizing::new([0u8; X25519_KEY_LEN]);
     let mut len = X25519_KEY_LEN;
-    // SAFETY: `pkey` is an X25519 key; `private` is writable for `len` bytes,
-    // which is passed in and receives the length written.
+    // SAFETY: `pkey` is an X25519 key; `private` is writable for `len` bytes, which is passed in
+    // and receives the length written.
     let rc =
         unsafe { sys::EVP_PKEY_get_raw_private_key(pkey.as_ptr(), private.as_mut_ptr(), &mut len) };
     ffi::check(rc, "EVP_PKEY_get_raw_private_key")?;
@@ -169,10 +169,9 @@ pub(super) struct ConfigFields {
 }
 
 impl ConfigFields {
-    /// Reads the ECHConfig of RFC 9849 §4 for the fields this server reports,
-    /// and refuses with a reason a version or a KEM it does not serve and
-    /// bytes after the contents or after the extensions. AWS-LC checks the
-    /// rest when the key is added (`EchKey::keys`).
+    /// Reads the ECHConfig of RFC 9849 §4 for the fields this server reports, and refuses with a
+    /// reason a version or a KEM it does not serve and bytes after the contents or after the
+    /// extensions. AWS-LC checks the rest when the key is added (`EchKey::keys`).
     pub(super) fn parse(config: &[u8]) -> Result<Self> {
         let mut r = Reader::new(config);
         let version = r.u16().context(ENDS_EARLY)?;
@@ -217,21 +216,18 @@ const ENDS_EARLY: &str = "the ECHConfig ends early";
 
 /// Refuses a public name a client would ignore the ECHConfig for.
 ///
-/// RFC 9849 §4 has `opaque public_name<1..255>`, and §6.1.7: "Clients SHOULD
-/// ignore any ECHConfig structure with a public_name that is not a valid host
-/// name in preferred name syntax (see Section 2 of \[DNS-TERMS\]). That is, to be
-/// valid, the public_name needs to be a dot-separated sequence of LDH labels,
-/// as defined in Section 2.3.1 of \[RFC5890\], where: * the sequence does not
-/// begin or end with an ASCII dot, and * all labels are at most 63 octets.
-/// Clients additionally SHOULD ignore the structure if the final LDH label
-/// either consists of all ASCII digits (i.e., '0' through '9') or is "0x" or
-/// "0X" followed by some, possibly empty, sequence of ASCII hexadecimal digits
-/// (i.e., '0' through '9', 'a' through 'f', and 'A' through 'F')."
+/// RFC 9849 §4 has `opaque public_name<1..255>`, and §6.1.7: "Clients SHOULD ignore any ECHConfig
+/// structure with a public_name that is not a valid host name in preferred name syntax (see Section
+/// 2 of \[DNS-TERMS\]). That is, to be valid, the public_name needs to be a dot-separated sequence
+/// of LDH labels, as defined in Section 2.3.1 of \[RFC5890\], where: * the sequence does not begin
+/// or end with an ASCII dot, and * all labels are at most 63 octets. Clients additionally SHOULD
+/// ignore the structure if the final LDH label either consists of all ASCII digits (i.e., '0'
+/// through '9') or is "0x" or "0X" followed by some, possibly empty, sequence of ASCII hexadecimal
+/// digits (i.e., '0' through '9', 'a' through 'f', and 'A' through 'F')."
 ///
-/// An LDH label is ASCII letters, digits and the hyphen, with no hyphen first or
-/// last. AWS-LC's `ssl_is_valid_ech_public_name` applies the same rules, and
-/// `SSL_marshal_ech_config` refuses a name that fails them; this check comes
-/// first so that the error says which rule.
+/// An LDH label is ASCII letters, digits and the hyphen, with no hyphen first or last. AWS-LC's
+/// `ssl_is_valid_ech_public_name` applies the same rules, and `SSL_marshal_ech_config` refuses a
+/// name that fails them; this check comes first so that the error says which rule.
 pub(super) fn check_public_name(name: &str) -> Result<()> {
     ensure!(!name.is_empty(), "the ECH public name is empty");
     ensure!(
@@ -277,9 +273,8 @@ pub(super) fn check_public_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// How many bytes [`pem_block`] writes for `der_len` bytes under `label`: the
-/// two boundary lines, and the base64 text in lines of 64 characters, each
-/// with its newline.
+/// How many bytes [`pem_block`] writes for `der_len` bytes under `label`: the two boundary lines,
+/// and the base64 text in lines of 64 characters, each with its newline.
 fn pem_block_len(label: &str, der_len: usize) -> usize {
     let text = der_len.div_ceil(3) * 4;
     let boundaries = "-----BEGIN -----\n".len() + "-----END -----\n".len() + 2 * label.len();

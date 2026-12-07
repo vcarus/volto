@@ -1,5 +1,5 @@
-//! The sending half of a request stream: a HEADERS frame and a tunnel's DATA
-//! frames, written so that an answer on the same connection goes first (D136).
+//! The sending half of a request stream: a HEADERS frame and a tunnel's DATA frames, written so
+//! that an answer on the same connection goes first (D136).
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::watch;
@@ -9,19 +9,16 @@ use crate::h3::handle::Handle;
 use crate::h3::{frame, qpack, varint};
 use crate::quicapi;
 
-/// One HEADERS frame carrying the field section `lines`, QPACK-encoded, as
-/// one `Bytes`.
+/// One HEADERS frame carrying the field section `lines`, QPACK-encoded, as one `Bytes`.
 ///
-/// The section is encoded behind [`frame::DATA_HEADER_ROOM`] bytes of room and
-/// the frame header is written into that room ([`frame::seal`]), so the frame
-/// is one chunk for quinn. Both halves send their HEADERS through here: the
-/// server its responses, the client half its requests.
+/// The section is encoded behind [`frame::DATA_HEADER_ROOM`] bytes of room and the frame header is
+/// written into that room ([`frame::seal`]), so the frame is one chunk for quinn. Both halves send
+/// their HEADERS through here: the server its responses, the client half its requests.
 ///
-/// The first capacity holds what either half sends: a response is a status
-/// and at most two short fields, and a request with its `:protocol`, its
-/// expanded `:path` and an HTTP Basic credential is usually 140 to 170 bytes.
-/// So one allocation serves both, and a longer section grows the buffer as any
-/// `BytesMut` does.
+/// The first capacity holds what either half sends: a response is a status and at most two short
+/// fields, and a request with its `:protocol`, its expanded `:path` and an HTTP Basic credential is
+/// usually 140 to 170 bytes. So one allocation serves both, and a longer section grows the buffer
+/// as any `BytesMut` does.
 pub(in crate::h3) fn headers_frame<'a>(
     lines: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
 ) -> Bytes {
@@ -31,16 +28,15 @@ pub(in crate::h3) fn headers_frame<'a>(
     frame::seal(frame::HEADERS, block)
 }
 
-/// One `write_chunks` call on `send`, polled only while no answer is being
-/// written on the connection (D136).
+/// One `write_chunks` call on `send`, polled only while no answer is being written on the
+/// connection (D136).
 ///
-/// Every poll reads `gate` and keeps its read lock while it polls quinn. An
-/// answer raises the window under the write lock of the same count, so a write
-/// is never admitted into the room kept for answers. `None` means an answer
-/// had started, and nothing of `frame` was written in this call.
+/// Every poll reads `gate` and keeps its read lock while it polls quinn. An answer raises the
+/// window under the write lock of the same count, so a write is never admitted into the room kept
+/// for answers. `None` means an answer had started, and nothing of `frame` was written in this
+/// call.
 ///
-/// Cancel-safe, as `write_chunks` is: what is left of the frame stays in
-/// `frame`.
+/// Cancel-safe, as `write_chunks` is: what is left of the frame stays in `frame`.
 async fn write_unless_answering(
     send: &mut quicapi::SendStream,
     gate: &watch::Receiver<usize>,
@@ -62,9 +58,8 @@ async fn write_unless_answering(
 /// The sending half of a split request stream.
 pub struct Writer {
     pub(super) send: quicapi::SendStream,
-    /// The count of answers being written on the connection, which
-    /// [`Self::send_data_in_place`] waits on and reads to give way to them
-    /// (D136).
+    /// The count of answers being written on the connection, which [`Self::send_data_in_place`]
+    /// waits on and reads to give way to them (D136).
     answers: watch::Receiver<usize>,
 }
 
@@ -77,65 +72,56 @@ impl Writer {
         }
     }
 
-    /// Sends `block` as one DATA frame, applying the peer's flow-control
-    /// backpressure.
+    /// Sends `block` as one DATA frame, applying the peer's flow-control backpressure.
     ///
-    /// `block` is [`frame::DATA_HEADER_ROOM`] bytes of room followed by a
-    /// payload that is not empty; `frame::seal_data` writes the header into
-    /// that room. The frame then reaches quinn as one chunk that shares the
-    /// buffer the payload was read into: no second `Bytes`, no scratch block
-    /// for the header, and no copy.
+    /// `block` is [`frame::DATA_HEADER_ROOM`] bytes of room followed by a payload that is not
+    /// empty; `frame::seal_data` writes the header into that room. The frame then reaches quinn as
+    /// one chunk that shares the buffer the payload was read into: no second `Bytes`, no scratch
+    /// block for the header, and no copy.
     ///
-    /// Not cancel-safe, unlike [`Reader::recv_data`](super::Reader::recv_data).
-    /// A peer that grants no flow-control credit can block this indefinitely,
-    /// so both tunnels abandon it on a timeout in the states where nothing else
-    /// ends the wait. A caller that does may not finish the stream afterwards.
-    /// quinn may take a prefix of the frame and wait on the rest, so an
-    /// abandoned call can leave a truncated DATA frame, and RFC 9114 §7.1 says
-    /// what that costs: "When a stream terminates cleanly, if the last frame on
-    /// the stream was truncated, this MUST be treated as a connection error of
-    /// type H3_FRAME_ERROR. Streams that terminate abruptly may be reset at any
-    /// point in a frame." So a reset behind an abandoned send is what makes the
-    /// truncation legal, and a FIN in its place is the connection error that
-    /// sentence names.
+    /// Not cancel-safe, unlike [`Reader::recv_data`](super::Reader::recv_data). A peer that grants
+    /// no flow-control credit can block this indefinitely, so both tunnels abandon it on a timeout
+    /// in the states where nothing else ends the wait. A caller that does may not finish the stream
+    /// afterwards. quinn may take a prefix of the frame and wait on the rest, so an abandoned call
+    /// can leave a truncated DATA frame, and RFC 9114 §7.1 says what that costs: "When a stream
+    /// terminates cleanly, if the last frame on the stream was truncated, this MUST be treated as a
+    /// connection error of type H3_FRAME_ERROR. Streams that terminate abruptly may be reset at any
+    /// point in a frame." So a reset behind an abandoned send is what makes the truncation legal,
+    /// and a FIN in its place is the connection error that sentence names.
     ///
     /// # Giving way to an answer
     ///
-    /// While an answer is being written on the same connection, this does not
-    /// write. The answer has room above the connection's send window, and a
-    /// relay that wrote during the answer would take that room (D136).
+    /// While an answer is being written on the same connection, this does not write. The answer has
+    /// room above the connection's send window, and a relay that wrote during the answer would take
+    /// that room (D136).
     ///
-    /// So the frame is written in steps. Each step first waits until no answer
-    /// is being written, then polls quinn's `write_chunks`, and before every
-    /// such poll it reads the count again. If an answer has started, the step
-    /// is dropped and the loop waits again. Dropping it is safe: quinn
-    /// documents `write_chunks` as cancel-safe ("If this does not resolve, no
-    /// bytes were written"), and it keeps what is left of the frame in the
-    /// frame's own `Bytes`. The steps change nothing in the paragraph above: a
-    /// caller that abandons this call may still leave a truncated frame behind.
+    /// So the frame is written in steps. Each step first waits until no answer is being written,
+    /// then polls quinn's `write_chunks`, and before every such poll it reads the count again. If
+    /// an answer has started, the step is dropped and the loop waits again. Dropping it is safe:
+    /// quinn documents `write_chunks` as cancel-safe ("If this does not resolve, no bytes were
+    /// written"), and it keeps what is left of the frame in the frame's own `Bytes`. The steps
+    /// change nothing in the paragraph above: a caller that abandons this call may still leave a
+    /// truncated frame behind.
     ///
-    /// Nothing else has to tell a waiting step that an answer started. A step
-    /// waits inside quinn only when the connection has no write budget, and
-    /// raising the window makes quinn wake every stream it holds as blocked
-    /// for that reason. The woken step reads the count before it polls quinn,
-    /// and it holds the count's read lock while it does. The raise takes the
-    /// count's write lock. So no relay write is admitted once the room is
-    /// open. Both sides take the count's lock before quinn's, so the two locks
-    /// are always taken in the same order. A step that waits for its stream's
-    /// own credit is not woken by the raise, and cannot write either.
+    /// Nothing else has to tell a waiting step that an answer started. A step waits inside quinn
+    /// only when the connection has no write budget, and raising the window makes quinn wake every
+    /// stream it holds as blocked for that reason. The woken step reads the count before it polls
+    /// quinn, and it holds the count's read lock while it does. The raise takes the count's write
+    /// lock. So no relay write is admitted once the room is open. Both sides take the count's lock
+    /// before quinn's, so the two locks are always taken in the same order. A step that waits for
+    /// its stream's own credit is not woken by the raise, and cannot write either.
     ///
     /// # Panics
     ///
-    /// If `block` holds nothing behind its room: a caller with no payload has
-    /// reached EOF and has no frame to send.
+    /// If `block` holds nothing behind its room: a caller with no payload has reached EOF and has
+    /// no frame to send.
     pub async fn send_data_in_place(&mut self, block: BytesMut) -> Result<(), StreamError> {
         let Self { send, answers } = self;
         let mut frame = [frame::seal_data(block)];
         while !frame[0].is_empty() {
-            // An error means the count's sender is gone, so the connection is
-            // gone and the count was zero when it went: an answer being
-            // written holds the connection's handle. The write below then
-            // fails with the connection's error.
+            // An error means the count's sender is gone, so the connection is gone and the count
+            // was zero when it went: an answer being written holds the connection's handle. The
+            // write below then fails with the connection's error.
             let _ = answers.wait_for(|count| *count == 0).await.map(drop);
             // `None` is an answer that started first: go round and wait.
             if let Some(written) = write_unless_answering(send, answers, &mut frame).await {
@@ -147,55 +133,46 @@ impl Writer {
 
     /// Ends the sending side cleanly (a QUIC stream FIN), without awaiting.
     ///
-    /// Synchronous for the reason `Stream::finish`
-    /// gives.
+    /// Synchronous for the reason `Stream::finish` gives.
     pub fn finish(&mut self) -> Result<(), StreamError> {
         self.send.finish()?;
         Ok(())
     }
 
-    /// Resolves when the peer stops this stream, or the connection under it
-    /// ends.
+    /// Resolves when the peer stops this stream, or the connection under it ends.
     ///
-    /// The counterpart of
-    /// [`Reader::reset_by_peer`](super::Reader::reset_by_peer) on the sending
-    /// half. [`Self::send_data_in_place`] already reports a `STOP_SENDING` as
-    /// the error a write fails with, but only to a caller that is writing. A
-    /// CONNECT tunnel spends much of its life not writing: with the client's
-    /// half of the tunnel finished and a target that has yet to send anything,
-    /// the pump waits in a read of the *target*, and nothing there watches the
-    /// request stream. Such a read can select on this.
+    /// The counterpart of [`Reader::reset_by_peer`](super::Reader::reset_by_peer) on the sending
+    /// half. [`Self::send_data_in_place`] already reports a `STOP_SENDING` as the error a write
+    /// fails with, but only to a caller that is writing. A CONNECT tunnel spends much of its life
+    /// not writing: with the client's half of the tunnel finished and a target that has yet to send
+    /// anything, the pump waits in a read of the *target*, and nothing there watches the request
+    /// stream. Such a read can select on this.
     ///
     /// # Why this one may be held across writes
     ///
-    /// The future borrows nothing: [`quinn::SendStream::stopped`] clones the
-    /// connection handle and the stream id into an owned future. So a caller
-    /// builds it once, before its loop, and keeps polling the same one while
-    /// writing to the same stream through `&mut self`. A fresh future per
-    /// iteration would take the connection lock on every pass, while one that
-    /// is kept registers once and is a bare `Notified` poll afterwards.
+    /// The future borrows nothing: [`quinn::SendStream::stopped`] clones the connection handle and
+    /// the stream id into an owned future. So a caller builds it once, before its loop, and keeps
+    /// polling the same one while writing to the same stream through `&mut self`. A fresh future
+    /// per iteration would take the connection lock on every pass, while one that is kept registers
+    /// once and is a bare `Notified` poll afterwards.
     ///
     /// This is safe where `quinn::RecvStream::received_reset` is not (see
-    /// [`Reader::reset_by_peer`](super::Reader::reset_by_peer)): quinn keeps a
-    /// `Notify` per stream rather than a single-slot waker, and removes it only
-    /// when the peer stops the stream, a finished stream's data is all
-    /// acknowledged, or the connection ends. So a stream this endpoint resets
-    /// keeps its entry, a map slot and an `Arc<Notify>`, until the connection
-    /// closes, and the map grows by one for each such stream; that is quinn's
-    /// bookkeeping and cannot be avoided without giving up the `STOP_SENDING`
-    /// watch.
+    /// [`Reader::reset_by_peer`](super::Reader::reset_by_peer)): quinn keeps a `Notify` per stream
+    /// rather than a single-slot waker, and removes it only when the peer stops the stream, a
+    /// finished stream's data is all acknowledged, or the connection ends. So a stream this
+    /// endpoint resets keeps its entry, a map slot and an `Arc<Notify>`, until the connection
+    /// closes, and the map grows by one for each such stream; that is quinn's bookkeeping and
+    /// cannot be avoided without giving up the `STOP_SENDING` watch.
     ///
     /// Cancel-safe, so a `select!` may poll it and set it aside repeatedly.
     ///
     /// # What it resolves to
     ///
-    /// Only endings. `Ok(Some(code))` is the peer's `STOP_SENDING` and is the
-    /// case this exists for. A lost connection is reported as such. Quinn's
-    /// `Ok(None)` means the stream is gone from the transport: this endpoint
-    /// finished it and the peer acknowledged every byte, or this endpoint reset
-    /// it and the peer acknowledged the reset. It is reported as this
-    /// endpoint's own ending. All three mean the same thing to a caller:
-    /// nothing more will be sent on this stream.
+    /// Only endings. `Ok(Some(code))` is the peer's `STOP_SENDING` and is the case this exists for.
+    /// A lost connection is reported as such. Quinn's `Ok(None)` means the stream is gone from the
+    /// transport: this endpoint finished it and the peer acknowledged every byte, or this endpoint
+    /// reset it and the peer acknowledged the reset. It is reported as this endpoint's own ending.
+    /// All three mean the same thing to a caller: nothing more will be sent on this stream.
     pub fn stopped(
         &self,
     ) -> impl std::future::Future<Output = StreamError> + Send + 'static + use<> {
@@ -224,8 +201,8 @@ impl Writer {
 
     /// Abruptly resets the sending side with an error code.
     pub fn reset(&mut self, code: Code) {
-        // Fails only if the stream is already finished or reset, which needs no
-        // reporting: either way nothing more will be sent on it.
+        // Fails only if the stream is already finished or reset, which needs no reporting: either
+        // way nothing more will be sent on it.
         let _ = self.send.reset(varint(code));
     }
 }

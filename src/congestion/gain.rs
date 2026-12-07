@@ -1,76 +1,62 @@
 //! The steady gain between 1.05 and 1.25, and the loss windows that move it.
 //!
-//! With the window at a gain g, in-flight data is g times what the path
-//! carries in transit, and what the bottleneck queue cannot hold of the rest
-//! is lost. A path that loses packets at random needs the higher gain, because
-//! each loss holds in-flight data for a round trip and at 1.05 the window has
-//! no room to bring the delivery rate back. The two kinds of loss differ in
-//! one thing the sender can see. A lower gain removes the loss of a queue and
-//! leaves random loss as it is. The rule below is ours.
+//! With the window at a gain g, in-flight data is g times what the path carries in transit, and
+//! what the bottleneck queue cannot hold of the rest is lost. A path that loses packets at random
+//! needs the higher gain, because each loss holds in-flight data for a round trip and at 1.05 the
+//! window has no room to bring the delivery rate back. The two kinds of loss differ in one thing
+//! the sender can see. A lower gain removes the loss of a queue and leaves random loss as it is.
+//! The rule below is ours.
 //!
-//! The controller counts the bytes acknowledged and the bytes lost over loss
-//! windows of at least [`WINDOW_INTERVALS`] sample intervals and
-//! [`WINDOW_PACKETS`] packets. The loss share of a window is its loss above
-//! the path's base loss ([`super::base_loss`]): the base loss times the
-//! window's bytes is taken off its lost bytes, not below zero. Loss at the
-//! base loss is not the queue's, and a lower gain does not remove it. When the
-//! last four windows at the present gain each lost something and the mean of
-//! their loss shares is one percent or more, a trial of a lower gain starts:
-//! the gain times the share delivered, which is the in-flight data the path
-//! carried, and never under the floor. Windows that lost so much that the path
-//! carried under 0.9 bandwidth-delay products start no trial, because a queue
-//! loses at most what the window holds above one. If the loss was the queue's,
-//! the loss at the lower gain is the part of the same in-flight data that the
+//! The controller counts the bytes acknowledged and the bytes lost over loss windows of at least
+//! [`WINDOW_INTERVALS`] sample intervals and [`WINDOW_PACKETS`] packets. The loss share of a window
+//! is its loss above the path's base loss ([`super::base_loss`]): the base loss times the window's
+//! bytes is taken off its lost bytes, not below zero. Loss at the base loss is not the queue's, and
+//! a lower gain does not remove it. When the last four windows at the present gain each lost
+//! something and the mean of their loss shares is one percent or more, a trial of a lower gain
+//! starts: the gain times the share delivered, which is the in-flight data the path carried, and
+//! never under the floor. Windows that lost so much that the path carried under 0.9 bandwidth-delay
+//! products start no trial, because a queue loses at most what the window holds above one. If the
+//! loss was the queue's, the loss at the lower gain is the part of the same in-flight data that the
 //! lower window still exceeds, often none.
 //!
-//! The first two windows of a trial are left out. The lower gain is kept when
-//! each of the next four lost less than the lowest of the four before the
-//! trial, and their mean is at or under the middle between the loss before and
-//! that prediction. The first of them that does not lose less ends the trial:
-//! the old gain returns, and the wait before the next trial doubles, from 16
-//! windows up to 256. This is a rank test; [`TRIAL_WINDOWS`] gives its odds.
-//! Under random loss a trial lowers the gain by the loss share, 1.25 to 1.225
-//! at 2 percent.
+//! The first two windows of a trial are left out. The lower gain is kept when each of the next four
+//! lost less than the lowest of the four before the trial, and their mean is at or under the middle
+//! between the loss before and that prediction. The first of them that does not lose less ends the
+//! trial: the old gain returns, and the wait before the next trial doubles, from 16 windows up
+//! to 256. This is a rank test; [`TRIAL_WINDOWS`] gives its odds. Under random loss a trial lowers
+//! the gain by the loss share, 1.25 to 1.225 at 2 percent.
 //!
-//! A lowered gain is tried one step of 0.05 higher after 16 windows. The
-//! middle alone judges it, in one window: when the loss is at or past the
-//! middle between the loss before and the loss predicted for the higher gain,
-//! the queue is still that short, the lowered gain returns and the wait
-//! doubles. A gain that has come down after a loss burst or on a path that has
-//! changed goes back up this way.
+//! A lowered gain is tried one step of 0.05 higher after 16 windows. The middle alone judges it, in
+//! one window: when the loss is at or past the middle between the loss before and the loss
+//! predicted for the higher gain, the queue is still that short, the lowered gain returns and the
+//! wait doubles. A gain that has come down after a loss burst or on a path that has changed goes
+//! back up this way.
 //!
-//! A lowered gain is given up for 1.25 when the bandwidth estimate falls under
-//! three quarters of the highest one since the gain was last 1.25. The wait
-//! before the next trial of a lower gain doubles as after a refusal, and that
-//! trial does not go as low as the gain given up: the floor is 0.05 above it,
-//! and comes down by 0.05 every 256 windows. This guards a path with a short
-//! queue and random loss, where a low gain passes the loss test and then does
-//! not hold the rate.
+//! A lowered gain is given up for 1.25 when the bandwidth estimate falls under three quarters of
+//! the highest one since the gain was last 1.25. The wait before the next trial of a lower gain
+//! doubles as after a refusal, and that trial does not go as low as the gain given up: the floor is
+//! 0.05 above it, and comes down by 0.05 every 256 windows. This guards a path with a short queue
+//! and random loss, where a low gain passes the loss test and then does not hold the rate.
 //!
-//! A window in which more than half of the intervals were app-limited did not
-//! fill the queue. It counts for lowering the gain, because behind a short
-//! queue the retransmissions stall the sender on flow control in nearly half
-//! of all intervals. It does not count towards the 16 windows, and it can
-//! refuse a higher gain on trial and cannot keep one. Otherwise a stream that
-//! sends less than the path carries would take a lowered gain back to 1.25
-//! step by step, and the next download would lose to the queue again.
+//! A window in which more than half of the intervals were app-limited did not fill the queue. It
+//! counts for lowering the gain, because behind a short queue the retransmissions stall the sender
+//! on flow control in nearly half of all intervals. It does not count towards the 16 windows, and
+//! it can refuse a higher gain on trial and cannot keep one. Otherwise a stream that sends less
+//! than the path carries would take a lowered gain back to 1.25 step by step, and the next download
+//! would lose to the queue again.
 //!
-//! A connection that sends too little for a loss window within 32 intervals
-//! has its trial dropped and its gain set back to 1.25, and the gain starts
-//! again when the startup gain returns. Probe intervals and the two intervals
-//! after a probe or a change of gain are left out of the loss windows, and so
-//! are the interval that ends a startup and the seven after it. A startup ends
-//! with more in flight than the path holds, and that loss is not the steady
-//! gain's.
+//! A connection that sends too little for a loss window within 32 intervals has its trial dropped
+//! and its gain set back to 1.25, and the gain starts again when the startup gain returns. Probe
+//! intervals and the two intervals after a probe or a change of gain are left out of the loss
+//! windows, and so are the interval that ends a startup and the seven after it. A startup ends with
+//! more in flight than the path holds, and that loss is not the steady gain's.
 
-/// The window as a multiple of the estimated bandwidth-delay product, in per
-/// mille, once the startup has ended: the steady gain a connection starts with
-/// and the highest one it uses.
+/// The window as a multiple of the estimated bandwidth-delay product, in per mille, once the
+/// startup has ended: the steady gain a connection starts with and the highest one it uses.
 const CWND_GAIN_PERMILLE: u64 = 1_250;
 
-/// The lowest steady gain, in per mille. It is the lowest one measured: in the
-/// lab a fixed 1.05 lost 0.9 percent through a queue of 0.04 bandwidth-delay
-/// products where 1.25 lost 19 percent.
+/// The lowest steady gain, in per mille. It is the lowest one measured: in the lab a fixed 1.05
+/// lost 0.9 percent through a queue of 0.04 bandwidth-delay products where 1.25 lost 19 percent.
 const GAIN_FLOOR_PERMILLE: u64 = 1_050;
 
 /// How much a trial raises a lowered gain, in per mille.
@@ -79,87 +65,78 @@ const GAIN_STEP_UP_PERMILLE: u64 = 50;
 /// The smallest step a trial lowers the gain by, in per mille.
 const GAIN_MIN_STEP_PERMILLE: u64 = 10;
 
-/// The share of bytes lost in a loss window, in parts per million, from which
-/// a lower gain is tried: one percent.
+/// The share of bytes lost in a loss window, in parts per million, from which a lower gain is
+/// tried: one percent.
 const LOSS_TRIGGER_PPM: u64 = 10_000;
 
-/// The least a path must have carried, as a gain in per mille, for a lower gain
-/// to be tried. A queue loses at most what the window holds above one
-/// bandwidth-delay product, 20 percent at 1.25. Loss windows after which the
-/// gain times the mean share delivered is under 0.9 lost more than a queue explains. In the lab a 3 s burst of 90
-/// percent loss would otherwise lower the gain to the floor for the climb back.
+/// The least a path must have carried, as a gain in per mille, for a lower gain to be tried. A
+/// queue loses at most what the window holds above one bandwidth-delay product, 20 percent at 1.25.
+/// Loss windows after which the gain times the mean share delivered is under 0.9 lost more than a
+/// queue explains. In the lab a 3 s burst of 90 percent loss would otherwise lower the gain to the
+/// floor for the climb back.
 const LEAST_CARRIED_PERMILLE: u64 = 900;
 
 /// The fewest sample intervals in a loss window.
 const WINDOW_INTERVALS: u8 = 4;
 
-/// The fewest packets of the current MTU in a loss window, so that a loss of
-/// one percent is twenty packets.
+/// The fewest packets of the current MTU in a loss window, so that a loss of one percent is twenty
+/// packets.
 pub(super) const WINDOW_PACKETS: u64 = 2_000;
 
-/// After this many sample intervals a loss window that has not covered
-/// [`WINDOW_PACKETS`] is dropped with any trial, and a lowered gain goes back
-/// to 1.25: without loss windows the guard does not run and no trial is judged.
+/// After this many sample intervals a loss window that has not covered [`WINDOW_PACKETS`] is
+/// dropped with any trial, and a lowered gain goes back to 1.25: without loss windows the guard
+/// does not run and no trial is judged.
 const WINDOW_MAX_INTERVALS: u8 = 32;
 
-/// How many sample intervals after a change of gain or a probe are left out of
-/// the loss windows. The packets acknowledged and lost in them were sent
-/// before it.
+/// How many sample intervals after a change of gain or a probe are left out of the loss windows.
+/// The packets acknowledged and lost in them were sent before it.
 const SETTLE_INTERVALS: u8 = 2;
 
-/// How many sample intervals are left out of the loss windows at the end of a
-/// startup: the interval that ends it and the seven after it. The startup ends
-/// with more in flight than the path and its queue hold, and what is lost of
-/// that says nothing about the steady gain. In the lab a loss window that began
-/// two intervals after the end of a startup still lost 16 percent to it.
+/// How many sample intervals are left out of the loss windows at the end of a startup: the interval
+/// that ends it and the seven after it. The startup ends with more in flight than the path and its
+/// queue hold, and what is lost of that says nothing about the steady gain. In the lab a loss
+/// window that began two intervals after the end of a startup still lost 16 percent to it.
 const STARTUP_SETTLE_INTERVALS: u8 = 8;
 
-/// How many loss windows at the present gain a lower gain is measured against,
-/// and how many windows at the lower gain are judged. Eight windows whose loss
-/// does not depend on the gain come in any order with the same chance, and all
-/// of the later four are below all of the earlier four in 1 of 70 orders. A
-/// trial starts only after four windows that all lost something, which raises
-/// that chance: in the lab, loss series recorded at a fixed gain passed in 2 to
-/// 3 of 100 places.
+/// How many loss windows at the present gain a lower gain is measured against, and how many windows
+/// at the lower gain are judged. Eight windows whose loss does not depend on the gain come in any
+/// order with the same chance, and all of the later four are below all of the earlier four in 1 of
+/// 70 orders. A trial starts only after four windows that all lost something, which raises that
+/// chance: in the lab, loss series recorded at a fixed gain passed in 2 to 3 of 100 places.
 const TRIAL_WINDOWS: usize = 4;
 
 /// [`TRIAL_WINDOWS`] as the divisor of a sum of loss shares.
 const TRIAL_WINDOWS_U64: u64 = 4;
 
-/// How many loss windows at a lower gain on trial are left out before the
-/// judged ones. The receiver first has to take the retransmissions of what was
-/// lost before, and until then the sender stalls on flow control and refills in
-/// bursts, which lose more.
+/// How many loss windows at a lower gain on trial are left out before the judged ones. The receiver
+/// first has to take the retransmissions of what was lost before, and until then the sender stalls
+/// on flow control and refills in bursts, which lose more.
 const TRIAL_SKIPPED_WINDOWS: u8 = 2;
 
-/// How many loss windows pass after a lower gain was refused before one is
-/// tried again. Doubles with each refusal up to [`MAX_WAIT`], and starts again
-/// here when one is kept. A trial runs at a gain under the one the path needs,
-/// so under loss that is not the queue's the trials themselves cost rate: in
-/// the lab a wait of 4 put a third of a 60 s transfer on trial.
+/// How many loss windows pass after a lower gain was refused before one is tried again. Doubles
+/// with each refusal up to [`MAX_WAIT`], and starts again here when one is kept. A trial runs at a
+/// gain under the one the path needs, so under loss that is not the queue's the trials themselves
+/// cost rate: in the lab a wait of 4 put a third of a 60 s transfer on trial.
 const FIRST_BACKOFF: u16 = 16;
 
-/// How many loss windows a lowered gain is held before a higher one is tried.
-/// Doubles each time the higher one is refused, up to [`MAX_WAIT`], and starts
-/// again here when the gain is back at 1.25.
+/// How many loss windows a lowered gain is held before a higher one is tried. Doubles each time the
+/// higher one is refused, up to [`MAX_WAIT`], and starts again here when the gain is back at 1.25.
 const FIRST_HOLD: u16 = 16;
 
 /// The longest wait between two trials, in loss windows.
 const MAX_WAIT: u16 = 256;
 
-/// A lowered gain is given up when the bandwidth estimate is below this many
-/// percent of the highest one since the gain was last 1.25.
+/// A lowered gain is given up when the bandwidth estimate is below this many percent of the highest
+/// one since the gain was last 1.25.
 const GUARD_PERCENT: u128 = 75;
 
-/// The steady gain and the rule that moves it; see the [module
-/// documentation](super).
+/// The steady gain and the rule that moves it; see the [module documentation](super).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Gain {
-    /// The steady gain in per mille, from [`GAIN_FLOOR_PERMILLE`] to
-    /// [`CWND_GAIN_PERMILLE`].
+    /// The steady gain in per mille, from [`GAIN_FLOOR_PERMILLE`] to [`CWND_GAIN_PERMILLE`].
     pub(super) permille: u64,
-    /// The lowest gain a trial may set. Raised when the guard gives up a gain,
-    /// and lowered again a step at a time.
+    /// The lowest gain a trial may set. Raised when the guard gives up a gain, and lowered again a
+    /// step at a time.
     floor: u64,
     /// Bytes acknowledged in the current loss window.
     acked: u64,
@@ -173,8 +150,8 @@ pub(super) struct Gain {
     settle: u8,
     /// The trial in progress, if any.
     trial: Option<Trial>,
-    /// The highest bandwidth estimate at the end of a loss window since the
-    /// gain was last [`CWND_GAIN_PERMILLE`], in bytes per second.
+    /// The highest bandwidth estimate at the end of a loss window since the gain was last
+    /// [`CWND_GAIN_PERMILLE`], in bytes per second.
     reference: u64,
     /// Loss windows to pass before a lower gain is tried.
     down_wait: u16,
@@ -186,8 +163,8 @@ pub(super) struct Gain {
     hold: u16,
     /// Loss windows to pass before a floor the guard raised comes down a step.
     floor_wait: u16,
-    /// The loss shares of the latest windows at the present gain outside a
-    /// trial, in parts per million, newest last.
+    /// The loss shares of the latest windows at the present gain outside a trial, in parts per
+    /// million, newest last.
     recent: [u64; TRIAL_WINDOWS],
     /// How many of them there are.
     recent_len: usize,
@@ -198,9 +175,8 @@ pub(super) struct Gain {
 struct Trial {
     /// The gain before the trial.
     from: u64,
-    /// The loss share at that gain, in parts per million: for a lower gain the
-    /// mean of the [`TRIAL_WINDOWS`] windows before the trial, for a higher
-    /// gain the window before it.
+    /// The loss share at that gain, in parts per million: for a lower gain the mean of the
+    /// [`TRIAL_WINDOWS`] windows before the trial, for a higher gain the window before it.
     loss_ppm: u64,
     /// The lowest loss share of the windows before a trial of a lower gain.
     lowest_ppm: u64,
@@ -234,15 +210,15 @@ impl Default for Gain {
 }
 
 impl Gain {
-    /// The gain at which in-flight data is what the path carried at gain
-    /// `permille` with `loss_ppm` lost: the gain times the share delivered.
+    /// The gain at which in-flight data is what the path carried at gain `permille` with `loss_ppm`
+    /// lost: the gain times the share delivered.
     fn carried(permille: u64, loss_ppm: u64) -> u64 {
         permille * (1_000_000 - loss_ppm.min(1_000_000)) / 1_000_000
     }
 
-    /// The loss share at gain `to`, in parts per million, if what the path
-    /// lost at gain `from` was what its queue could not hold. The in-flight
-    /// data the path carries is then the same at both gains.
+    /// The loss share at gain `to`, in parts per million, if what the path lost at gain `from` was
+    /// what its queue could not hold. The in-flight data the path carries is then the same at both
+    /// gains.
     fn predicted_loss_ppm(from: u64, loss_ppm: u64, to: u64) -> u64 {
         let carried = from * (1_000_000 - loss_ppm.min(1_000_000));
         1_000_000u64.saturating_sub(carried / to.max(1))
@@ -255,14 +231,12 @@ impl Gain {
         self.limited = 0;
     }
 
-    /// Counts the sample interval that has just closed, and judges the loss
-    /// window when the interval completes one. `bytes` are the bytes
-    /// acknowledged and the bytes lost in the interval, `probing` is whether a
-    /// probe is in progress, `app_limited` whether the interval was
-    /// app-limited, `estimate` is the bandwidth estimate, `packets` is
-    /// [`WINDOW_PACKETS`] in bytes, and `base_ppm` is the path's base loss in
-    /// parts per million. The window is judged by its loss above the base
-    /// loss.
+    /// Counts the sample interval that has just closed, and judges the loss window when the
+    /// interval completes one. `bytes` are the bytes acknowledged and the bytes lost in the
+    /// interval, `probing` is whether a probe is in progress, `app_limited` whether the interval
+    /// was app-limited, `estimate` is the bandwidth estimate, `packets` is [`WINDOW_PACKETS`] in
+    /// bytes, and `base_ppm` is the path's base loss in parts per million. The window is judged by
+    /// its loss above the base loss.
     pub(super) fn on_interval(
         &mut self,
         bytes: (u64, u64),
@@ -296,8 +270,7 @@ impl Gain {
             let loss_ppm = u64::try_from(loss_ppm).unwrap_or(u64::MAX);
             self.on_window(loss_ppm, estimate, limited);
         } else if self.intervals >= WINDOW_MAX_INTERVALS {
-            // A trial cannot be judged, and a later window would not measure
-            // what it started from.
+            // A trial cannot be judged, and a later window would not measure what it started from.
             self.restart();
             self.trial = None;
             self.recent_len = 0;
@@ -313,8 +286,8 @@ impl Gain {
         }
     }
 
-    /// Sets the gain and writes one debug line, whose `why` names the step
-    /// of the rule. Off under the shipped `volto=info` filter.
+    /// Sets the gain and writes one debug line, whose `why` names the step of the rule. Off under
+    /// the shipped `volto=info` filter.
     fn set(&mut self, permille: u64, why: &'static str, loss_ppm: u64, estimate: u64) {
         tracing::debug!(
             from_permille = self.permille,
@@ -333,9 +306,8 @@ impl Gain {
         }
     }
 
-    /// Judges the loss window that has just closed, with its loss share, the
-    /// bandwidth estimate at its end, and whether more than half of its
-    /// intervals were app-limited.
+    /// Judges the loss window that has just closed, with its loss share, the bandwidth estimate at
+    /// its end, and whether more than half of its intervals were app-limited.
     fn on_window(&mut self, loss_ppm: u64, estimate: u64, limited: bool) {
         self.down_wait = self.down_wait.saturating_sub(1);
         if self.floor > GAIN_FLOOR_PERMILLE {
@@ -387,13 +359,11 @@ impl Gain {
         self.backoff = (self.backoff * 2).min(MAX_WAIT);
     }
 
-    /// Starts a trial of the gain the path carried, when the last
-    /// [`TRIAL_WINDOWS`] windows at the present gain each lost something and
-    /// together lost [`LOSS_TRIGGER_PPM`] or more, no wait is running, the path
-    /// carried [`LEAST_CARRIED_PERMILLE`] or more and that gain is at least
-    /// [`GAIN_MIN_STEP_PERMILLE`] lower. A window without loss cannot be
-    /// beaten, so with one among them there is nothing to measure against.
-    /// Returns whether it did.
+    /// Starts a trial of the gain the path carried, when the last [`TRIAL_WINDOWS`] windows at the
+    /// present gain each lost something and together lost [`LOSS_TRIGGER_PPM`] or more, no wait is
+    /// running, the path carried [`LEAST_CARRIED_PERMILLE`] or more and that gain is at least
+    /// [`GAIN_MIN_STEP_PERMILLE`] lower. A window without loss cannot be beaten, so with one among
+    /// them there is nothing to measure against. Returns whether it did.
     fn try_lower(&mut self, estimate: u64) -> bool {
         if self.down_wait > 0 || self.recent_len < TRIAL_WINDOWS {
             return false;
@@ -424,16 +394,14 @@ impl Gain {
 
     /// Judges a trial by the loss of one more window at the gain on trial.
     ///
-    /// A lower gain is kept when, after [`TRIAL_SKIPPED_WINDOWS`] windows,
-    /// each of the next [`TRIAL_WINDOWS`] lost less than the lowest of the
-    /// windows before the trial, and their mean is at or under the middle
-    /// between the loss before the trial and the loss the queue rule predicts.
-    /// The first judged window that does not lose less ends the trial.
+    /// A lower gain is kept when, after [`TRIAL_SKIPPED_WINDOWS`] windows, each of the next
+    /// [`TRIAL_WINDOWS`] lost less than the lowest of the windows before the trial, and their mean
+    /// is at or under the middle between the loss before the trial and the loss the queue rule
+    /// predicts. The first judged window that does not lose less ends the trial.
     ///
-    /// A higher gain is judged in one window: the loss is on the queue's side
-    /// when it is at or past that middle. A window that was mostly app-limited
-    /// did not fill the queue, so it can refuse a higher gain and cannot keep
-    /// one.
+    /// A higher gain is judged in one window: the loss is on the queue's side when it is at or past
+    /// that middle. A window that was mostly app-limited did not fill the queue, so it can refuse a
+    /// higher gain and cannot keep one.
     fn judge(&mut self, trial: Trial, loss_ppm: u64, estimate: u64, limited: bool) {
         let predicted = Self::predicted_loss_ppm(trial.from, trial.loss_ppm, self.permille);
         let middle = (trial.loss_ppm + predicted) / 2;

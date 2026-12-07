@@ -1,75 +1,65 @@
 //! The prose documentation is an accounted set, not a hope.
 //!
-//! `docs/` is the operator's copy of what the server does; this binary checks
-//! the parts of it a machine can check.
+//! `docs/` is the operator's copy of what the server does; this binary checks the parts of it a
+//! machine can check.
 //!
 //! # The five gates
 //!
 //! 1. **Configuration keys are one set, counted from both ends.** Every key
-//!    `script/config.example.toml` assigns -- live or commented as
-//!    `#key = value` -- must appear in `docs/configuration.md`, and every key
-//!    that page documents must exist in the example and be accepted by
-//!    [`volto::config::Config`], whose `deny_unknown_fields` makes the second
-//!    half a real question rather than a formality. The "Introduced in" table
-//!    under `## Version compatibility` is held to the same set: every key has a
-//!    row or is in the fixed list of v0.1.0 keys, and no row names a key the
-//!    page does not document.
-//! 2. **Numbers quoted from the crate are the crate's numbers.** A doc page
-//!    quotes a constant as `` `IDENT` = value `` -- backticked
-//!    SCREAMING_SNAKE identifier, ` = `, then the value -- and this gate reads
-//!    those pairs back and compares them with the items themselves.
-//! 3. **Anchors resolve.** Every `docs/<page>.md#<anchor>` named in `src/`,
-//!    `tests/`, `script/` or the release workflows, and every `](...#anchor)`
-//!    link inside `docs/` and `README.md`, has to name a heading that exists,
-//!    judged by GitHub's own slug rules.
-//! 4. **A procedure written twice is written once.** The manual installation
-//!    appears in `docs/deployment.md`'s `## systemd` section and again in
-//!    `script/masque.service`'s header comment, and the two command sequences
-//!    have to be the same one. A value the pages state for a directive of that
-//!    unit, such as `WatchdogSec=60`, is the value the unit sets.
-//! 5. **A default written twice is written once.** The `# Default: X` line the
-//!    example writes above each optional key and the Default column of the
-//!    page's reference table are the same value, and so are that line and the
-//!    value the key is set to under it, except for a key the example sets away
-//!    from its default on purpose, named with its reason.
+//!    `script/config.example.toml` assigns -- live or commented as `#key = value` -- must appear in
+//!    `docs/configuration.md`, and every key that page documents must exist in the example and be
+//!    accepted by [`volto::config::Config`], whose `deny_unknown_fields` makes the second half a
+//!    real question rather than a formality. The "Introduced in" table under
+//!    `## Version compatibility` is held to the same set: every key has a row or is in the fixed
+//!    list of v0.1.0 keys, and no row names a key the page does not document.
+//! 2. **Numbers quoted from the crate are the crate's numbers.** A doc page quotes a constant as
+//!    `` `IDENT` = value `` -- backticked SCREAMING_SNAKE identifier, ` = `, then the value -- and
+//!    this gate reads those pairs back and compares them with the items themselves.
+//! 3. **Anchors resolve.** Every `docs/<page>.md#<anchor>` named in `src/`, `tests/`, `script/` or
+//!    the release workflows, and every `](...#anchor)` link inside `docs/` and `README.md`, has to
+//!    name a heading that exists, judged by GitHub's own slug rules.
+//! 4. **A procedure written twice is written once.** The manual installation appears in
+//!    `docs/deployment.md`'s `## systemd` section and again in `script/masque.service`'s header
+//!    comment, and the two command sequences have to be the same one. A value the pages state for a
+//!    directive of that unit, such as `WatchdogSec=60`, is the value the unit sets.
+//! 5. **A default written twice is written once.** The `# Default: X` line the example writes above
+//!    each optional key and the Default column of the page's reference table are the same value,
+//!    and so are that line and the value the key is set to under it, except for a key the example
+//!    sets away from its default on purpose, named with its reason.
 //!
-//! The set those five read is itself accounted for. Every `*.md` under `docs/`
-//! is either in `DOC_PAGES` or exempt by name in `EXEMPT`, so a page added
-//! without a decision fails here rather than going unread, the way a new file
-//! under `src/` fails `it_log_lines` by default.
+//! The set those five read is itself accounted for. Every `*.md` under `docs/` is either in
+//! `DOC_PAGES` or exempt by name in `EXEMPT`, so a page added without a decision fails here rather
+//! than going unread, the way a new file under `src/` fails `it_log_lines` by default.
 //!
 //! # How each set is extracted, and why that way
 //!
-//! `docs/configuration.md` documents keys as **markdown table rows** under a
-//! section heading: `## ` + a backticked table name, then rows whose first cell
-//! is the backticked key. So that is what is read -- the first cell of a row,
-//! while a heading naming a table is in force. It is deliberately not "every
-//! backticked lowercase word on the page": the prose names keys constantly, in
-//! sentences *about* them, and the "Introduced in" table under
-//! `## Version compatibility` writes them qualified (`` `[limits].connect_timeout` ``)
-//! for a different purpose. Reading rows under a table heading picks up exactly
-//! the reference tables and nothing else.
+//! `docs/configuration.md` documents keys as **markdown table rows** under a section heading:
+//! `## ` + a backticked table name, then rows whose first cell is the backticked key. So that is
+//! what is read -- the first cell of a row, while a heading naming a table is in force. It is
+//! deliberately not "every backticked lowercase word on the page": the prose names keys constantly,
+//! in sentences *about* them, and the "Introduced in" table under `## Version compatibility` writes
+//! them qualified (`` `[limits].connect_timeout` ``) for a different purpose. Reading rows under a
+//! table heading picks up exactly the reference tables and nothing else.
 //!
-//! The example configuration is read with the convention the tests in
-//! `src/config/tests.rs` describe: an optional key is written `#key = value` with the `#` hard
-//! against the key, and prose is `# sentence` with a space. A value that spans
-//! lines (`[auth] users`) is taken to its closing bracket.
+//! The example configuration is read with the convention the tests in `src/config/tests.rs`
+//! describe: an optional key is written `#key = value` with the `#` hard against the key, and prose
+//! is `# sentence` with a space. A value that spans lines (`[auth] users`) is taken to its closing
+//! bracket.
 //!
 //! The semantic half stays a human's job (D104).
 //!
 //! # Floors
 //!
-//! Each gate asserts a minimum count before it asserts anything about what it
-//! found (D100's lesson: a gate that extracts nothing must fail, never pass
-//! quietly).
+//! Each gate asserts a minimum count before it asserts anything about what it found (D100's lesson:
+//! a gate that extracts nothing must fail, never pass quietly).
 //!
-//! `tests/it_bounds.rs` measures the memory figures `docs/configuration.md`
-//! quotes, and nothing here checks them: gate 2 reads only a constant quoted in
-//! the `` `IDENT` = value `` notation, and a measured figure is not one.
+//! `tests/it_bounds.rs` measures the memory figures `docs/configuration.md` quotes, and nothing
+//! here checks them: gate 2 reads only a constant quoted in the `` `IDENT` = value `` notation, and
+//! a measured figure is not one.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: every `as` here widens a crate constant from `usize` to `u64`, which
-// loses nothing on any target the crate builds for.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: every `as`
+// here widens a crate constant from `usize` to `u64`, which loses nothing on any target the crate
+// builds for.
 #![allow(clippy::as_conversions)]
 
 #[path = "common/scripts.rs"]
@@ -84,15 +74,14 @@ use volto::config::Config;
 
 /// The prose pages this binary reads.
 ///
-/// Named rather than globbed: a page added to `docs/` should arrive with a
-/// decision about whether these gates cover it, and an empty glob would be one
-/// more way for the whole file to pass without asserting anything.
+/// Named rather than globbed: a page added to `docs/` should arrive with a decision about whether
+/// these gates cover it, and an empty glob would be one more way for the whole file to pass without
+/// asserting anything.
 ///
-/// `index.md` is the manual's landing page (D105) and is read like the rest, so
-/// a link it writes to a section of another page is held to the same promise.
-/// `docs/SUMMARY.md` is deliberately *not* here; [`EXEMPT`] carries it and the
-/// reason. That the two lists together account for every `*.md` under `docs/`
-/// is itself a test, [`every_page_under_docs_is_read_or_exempt_by_name`].
+/// `index.md` is the manual's landing page (D105) and is read like the rest, so a link it writes to
+/// a section of another page is held to the same promise. `docs/SUMMARY.md` is deliberately *not*
+/// here; [`EXEMPT`] carries it and the reason. That the two lists together account for every `*.md`
+/// under `docs/` is itself a test, [`every_page_under_docs_is_read_or_exempt_by_name`].
 const DOC_PAGES: [&str; 5] = [
     "architecture.md",
     "bauta.md",
@@ -103,9 +92,8 @@ const DOC_PAGES: [&str; 5] = [
 
 /// Keys the example must document and the page must carry, at the very least.
 ///
-/// The floor is what stops a parser that quietly stops matching -- a heading
-/// convention changed, a table reflowed -- from comparing two empty sets and
-/// calling them equal.
+/// The floor is what stops a parser that quietly stops matching -- a heading convention changed, a
+/// table reflowed -- from comparing two empty sets and calling them equal.
 const KEY_FLOOR: usize = 25;
 
 /// Anchored references the tree must contain, at the very least.
@@ -122,16 +110,16 @@ fn doc_path(name: &str) -> PathBuf {
 
 /// Pages under `docs/` that are deliberately outside [`DOC_PAGES`].
 ///
-/// `SUMMARY.md` is the book's table of contents rather than prose: it carries
-/// no anchors, quotes no constants, and the chapter files it names are checked
-/// by the site crawl in `.github/workflows/docs.yml`, which fails on a chapter
-/// that does not build. D104 records the exemption.
+/// `SUMMARY.md` is the book's table of contents rather than prose: it carries no anchors, quotes no
+/// constants, and the chapter files it names are checked by the site crawl in
+/// `.github/workflows/docs.yml`, which fails on a chapter that does not build. D104 records the
+/// exemption.
 const EXEMPT: [&str; 1] = ["SUMMARY.md"];
 
 /// Every `*.md` under `docs/` is either read by these gates or exempt by name.
 ///
-/// Both directions, because either one alone passes on an empty scan: a page on
-/// disk that no list names, and a name on a list that no file answers to.
+/// Both directions, because either one alone passes on an empty scan: a page on disk that no list
+/// names, and a name on a list that no file answers to.
 #[test]
 fn every_page_under_docs_is_read_or_exempt_by_name() {
     let dir = repo_root().join("docs");
@@ -175,10 +163,9 @@ fn every_page_under_docs_is_read_or_exempt_by_name() {
 
 /// The lines of a markdown file that are prose, numbered from one.
 ///
-/// Fenced code blocks are dropped whole. They carry shell comments that start
-/// with `#` (`deployment.md` has several), which a heading scanner would read as
-/// headings, and configuration snippets that a link or constant scanner would
-/// read as claims the file is making.
+/// Fenced code blocks are dropped whole. They carry shell comments that start with `#`
+/// (`deployment.md` has several), which a heading scanner would read as headings, and configuration
+/// snippets that a link or constant scanner would read as claims the file is making.
 fn prose_lines(text: &str) -> Vec<(usize, &str)> {
     let mut lines = Vec::new();
     let mut fenced = false;
@@ -202,10 +189,10 @@ fn prose_lines(text: &str) -> Vec<(usize, &str)> {
 
 /// The key a line assigns, if it is a table-level assignment.
 ///
-/// Column zero and a bare `lower_snake` name, which is what keeps the
-/// `{ username = ... }` entries inside the example's `users` array -- indented,
-/// and inside a value besides -- from being read as keys of the table they sit
-/// in. The same rule the tests in `src/config/tests.rs` use, for the same reason.
+/// Column zero and a bare `lower_snake` name, which is what keeps the `{ username = ... }` entries
+/// inside the example's `users` array -- indented, and inside a value besides -- from being read as
+/// keys of the table they sit in. The same rule the tests in `src/config/tests.rs` use, for the
+/// same reason.
 fn assigned_key(line: &str) -> Option<&str> {
     let (name, _) = line.split_once(" = ")?;
     let plausible = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c == '_');
@@ -221,8 +208,8 @@ fn bracket_depth(text: &str) -> i32 {
     })
 }
 
-/// A line of the example as code: `#key = value` is a commented key and is
-/// read without its `#`, and `# sentence` is prose and is left as it is.
+/// A line of the example as code: `#key = value` is a commented key and is read without its `#`,
+/// and `# sentence` is prose and is left as it is.
 fn example_code(line: &str) -> &str {
     match line.strip_prefix('#') {
         Some(rest) if rest.starts_with(' ') || rest.is_empty() => line,
@@ -231,9 +218,9 @@ fn example_code(line: &str) -> &str {
     }
 }
 
-/// What a `## ` heading of `docs/configuration.md` says about the table in
-/// force: `None` for a line that is not such a heading, and for one that is,
-/// the table it names when it is written `` ## `[table]` ``, or `None`.
+/// What a `## ` heading of `docs/configuration.md` says about the table in force: `None` for a line
+/// that is not such a heading, and for one that is, the table it names when it is written
+/// `` ## `[table]` ``, or `None`.
 fn heading_table(line: &str) -> Option<Option<String>> {
     let heading = line.strip_prefix("## ")?;
     Some(
@@ -247,12 +234,11 @@ fn heading_table(line: &str) -> Option<Option<String>> {
 
 /// Every key `script/config.example.toml` assigns, with the text of its value.
 ///
-/// Commented keys are included: the file writes an optional key as
-/// `#key = value` precisely so the operator can read the default, so a key that
-/// is only ever commented is still a key the page has to document. A value that
-/// spans lines is taken to the line that closes its brackets, comments and all
-/// -- a comment inside a TOML array is still a comment, so the collected text
-/// stays parseable.
+/// Commented keys are included: the file writes an optional key as `#key = value` precisely so the
+/// operator can read the default, so a key that is only ever commented is still a key the page has
+/// to document. A value that spans lines is taken to the line that closes its brackets, comments
+/// and all -- a comment inside a TOML array is still a comment, so the collected text stays
+/// parseable.
 fn example_keys() -> BTreeMap<(String, String), String> {
     let path = repo_root().join("script/config.example.toml");
     let text = read_text(&path);
@@ -305,9 +291,8 @@ fn example_keys() -> BTreeMap<(String, String), String> {
 
 /// Every key `docs/configuration.md` documents, as `(table, key)`.
 ///
-/// Rows of the reference table under each `` ## `[table]` `` heading, and
-/// nothing else -- see the module documentation for why that is the right
-/// extraction for this page.
+/// Rows of the reference table under each `` ## `[table]` `` heading, and nothing else -- see the
+/// module documentation for why that is the right extraction for this page.
 fn documented_keys() -> BTreeSet<(String, String)> {
     let text = read_text(&doc_path("configuration.md"));
     let mut keys = BTreeSet::new();
@@ -335,13 +320,12 @@ fn documented_keys() -> BTreeSet<(String, String)> {
 
 /// The example's keys and the page's keys are one set, and that set parses.
 ///
-/// Both directions, because they fail differently. A key the example ships and
-/// the page omits is a setting an operator can only find by reading the shipped
-/// file; a key the page documents and the example does not have is advice about
-/// a key that may not exist at all -- which is why the documented set is also
-/// assembled into a TOML document and handed to the deserializer, where
-/// `deny_unknown_fields` answers that question directly rather than by
-/// transitivity through the example.
+/// Both directions, because they fail differently. A key the example ships and the page omits is a
+/// setting an operator can only find by reading the shipped file; a key the page documents and the
+/// example does not have is advice about a key that may not exist at all -- which is why the
+/// documented set is also assembled into a TOML document and handed to the deserializer, where
+/// `deny_unknown_fields` answers that question directly rather than by transitivity through the
+/// example.
 #[test]
 fn every_configuration_key_is_documented_and_every_documented_key_parses() {
     let example = example_keys();
@@ -381,8 +365,8 @@ fn every_configuration_key_is_documented_and_every_documented_key_parses() {
          not ship: {invented:?}"
     );
 
-    // Built from the documented set rather than from the example, so that what
-    // the deserializer judges is what the page told the operator to write.
+    // Built from the documented set rather than from the example, so that what the deserializer
+    // judges is what the page told the operator to write.
     let mut document = String::new();
     let mut current: Option<&str> = None;
     for (table, key) in &documented {
@@ -393,9 +377,9 @@ fn every_configuration_key_is_documented_and_every_documented_key_parses() {
         let value = example
             .get(&(table.clone(), key.clone()))
             .unwrap_or_else(|| panic!("[{table}].{key} has no value in the example"));
-        // The example's `obfuscation_key` is a placeholder the server
-        // refuses, so that no copy of the file carries a usable key. A value
-        // of the right form, base64 of 32 zero bytes, stands in for it.
+        // The example's `obfuscation_key` is a placeholder the server refuses, so that no copy of
+        // the file carries a usable key. A value of the right form, base64 of 32 zero bytes, stands
+        // in for it.
         let value = if (table.as_str(), key.as_str()) == ("server", "obfuscation_key") {
             "\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\""
         } else {
@@ -417,9 +401,9 @@ fn every_configuration_key_is_documented_and_every_documented_key_parses() {
 
 /// The keys that existed in v0.1.0, as `[table].key`.
 ///
-/// `docs/configuration.md` gives these no row in its "Introduced in" table and
-/// covers them with one sentence instead. The list is fixed: the history cannot
-/// be read at test time, and a key added later belongs in a row.
+/// `docs/configuration.md` gives these no row in its "Introduced in" table and covers them with one
+/// sentence instead. The list is fixed: the history cannot be read at test time, and a key added
+/// later belongs in a row.
 const KEYS_IN_V0_1_0: [&str; 22] = [
     "[server].listen",
     "[server].cert",
@@ -448,12 +432,12 @@ const KEYS_IN_V0_1_0: [&str; 22] = [
 /// The sentence that covers [`KEYS_IN_V0_1_0`] on the page.
 const V0_1_0_BASELINE: &str = "Everything else has been there since v0.1.0.";
 
-/// Every documented key has a row in the "Introduced in" table or is one of
-/// [`KEYS_IN_V0_1_0`], and every key the table or the list names is documented.
+/// Every documented key has a row in the "Introduced in" table or is one of [`KEYS_IN_V0_1_0`], and
+/// every key the table or the list names is documented.
 ///
-/// A rollback past a key's release refuses the whole file, which is the reason
-/// the table exists, so a key added without a row is the case it warns about.
-/// The version numbers in the rows are not checked.
+/// A rollback past a key's release refuses the whole file, which is the reason the table exists, so
+/// a key added without a row is the case it warns about. The version numbers in the rows are not
+/// checked.
 #[test]
 fn the_introduced_in_table_accounts_for_every_key() {
     let text = read_text(&doc_path("configuration.md"));
@@ -467,8 +451,8 @@ fn the_introduced_in_table_accounts_for_every_key() {
          `## Version compatibility`, which is what KEYS_IN_V0_1_0 stands for"
     );
 
-    // The first cell of each row under the `| Key | Introduced in |` header,
-    // where each backticked span is one key.
+    // The first cell of each row under the `| Key | Introduced in |` header, where each backticked
+    // span is one key.
     let rows: BTreeSet<String> = section
         .lines()
         .skip_while(|line| !line.starts_with("| Key | Introduced in |"))
@@ -525,11 +509,10 @@ fn the_introduced_in_table_accounts_for_every_key() {
 
 /// The constants a doc page may quote, and what they actually are.
 ///
-/// Every one of these is `pub` for this reason as much as any other: a number an
-/// operator reads in `docs/` is part of the interface, so the item behind it is
-/// too. A page that quotes an identifier missing from this table fails as
-/// loudly as one that quotes a wrong value -- otherwise a renamed constant would
-/// simply stop being checked.
+/// Every one of these is `pub` for this reason as much as any other: a number an operator reads in
+/// `docs/` is part of the interface, so the item behind it is too. A page that quotes an identifier
+/// missing from this table fails as loudly as one that quotes a wrong value -- otherwise a renamed
+/// constant would simply stop being checked.
 ///
 /// Read in the other direction as well, by
 /// [`the_table_names_no_constant_the_pages_stopped_quoting`]: an entry no page
@@ -706,11 +689,11 @@ enum Dimension {
     Count,
 }
 
-/// The units a quoted value may carry, the dimension each belongs to, and what
-/// each one multiplies by to reach the unit the table holds it in.
+/// The units a quoted value may carry, the dimension each belongs to, and what each one multiplies
+/// by to reach the unit the table holds it in.
 ///
-/// A time is quoted in `s` or `ms`. A quote in minutes, or a bare number, names
-/// another number, so those words are not units here and fail the gate.
+/// A time is quoted in `s` or `ms`. A quote in minutes, or a bare number, names another number, so
+/// those words are not units here and fail the gate.
 const UNITS: [(&str, Dimension, u64); 8] = [
     ("B", Dimension::Bytes, 1),
     ("KiB", Dimension::Bytes, 1024),
@@ -722,8 +705,8 @@ const UNITS: [(&str, Dimension, u64); 8] = [
     ("s", Dimension::Time, 1_000),
 ];
 
-/// The words the pages write after a unitless number, which are prose rather
-/// than a unit. Any other word after a number fails the gate.
+/// The words the pages write after a unitless number, which are prose rather than a unit. Any other
+/// word after a number fails the gate.
 const NOUNS: [&str; 8] = [
     "of",
     "chunks",
@@ -737,8 +720,8 @@ const NOUNS: [&str; 8] = [
 
 /// The number a quote carries and the word after it, which may be empty.
 ///
-/// `None` when what follows ` = ` is not a number at all, which is how prose
-/// that happens to put an equals sign after a backticked word stays prose.
+/// `None` when what follows ` = ` is not a number at all, which is how prose that happens to put an
+/// equals sign after a backticked word stays prose.
 fn quoted_value(rest: &str) -> Option<(u64, String)> {
     let digits: String = rest
         .chars()
@@ -755,8 +738,8 @@ fn quoted_value(rest: &str) -> Option<(u64, String)> {
     Some((number, word))
 }
 
-/// The value a quote of `number` followed by `word` states for a constant of
-/// `dimension`, in the constant's own unit, or why the word does not fit it.
+/// The value a quote of `number` followed by `word` states for a constant of `dimension`, in the
+/// constant's own unit, or why the word does not fit it.
 fn value_in_own_unit(number: u64, word: &str, dimension: Dimension) -> Result<u64, String> {
     match UNITS.iter().find(|(unit, _, _)| *unit == word) {
         Some((_, unit_dimension, multiplier)) if *unit_dimension == dimension => {
@@ -788,11 +771,10 @@ struct Quote {
 
 /// Every constant quote on the doc pages and in the example configuration.
 ///
-/// The example is read too, and not only the pages: it is the file that lands on
-/// the host and the one most operators read, so a number it quotes from the crate
-/// has to be the crate's number for the same reason a page's does.
-/// `prose_lines` drops fenced blocks, of which a TOML file has
-/// none, so every line of it is read.
+/// The example is read too, and not only the pages: it is the file that lands on the host and the
+/// one most operators read, so a number it quotes from the crate has to be the crate's number for
+/// the same reason a page's does. `prose_lines` drops fenced blocks, of which a TOML file has none,
+/// so every line of it is read.
 fn quotes() -> Vec<Quote> {
     let mut found = Vec::new();
 
@@ -850,11 +832,10 @@ fn quotes() -> Vec<Quote> {
 
 /// Every number a doc page quotes from the crate is the crate's number.
 ///
-/// The notation is one thing and only one thing: a backticked SCREAMING_SNAKE
-/// identifier, ` = `, then the value, optionally with a unit. That is what makes
-/// the claim checkable at all -- prose can say "sixteen" and "64 KiB" in as many
-/// ways as it likes, but a quote of a *constant* has one spelling, and this gate
-/// is what keeps a value from drifting away from the item it names.
+/// The notation is one thing and only one thing: a backticked SCREAMING_SNAKE identifier, ` = `,
+/// then the value, optionally with a unit. That is what makes the claim checkable at all -- prose
+/// can say "sixteen" and "64 KiB" in as many ways as it likes, but a quote of a *constant* has one
+/// spelling, and this gate is what keeps a value from drifting away from the item it names.
 #[test]
 fn every_constant_quoted_in_the_docs_matches_the_crate() {
     let constants = crate_constants();
@@ -887,9 +868,8 @@ fn every_constant_quoted_in_the_docs_matches_the_crate() {
 
 /// And an entry in the table that no page quotes any more is guarding nothing.
 ///
-/// It asserts rather than reports, because a reporting test that cannot fail is
-/// a probe that asserts nothing, which is the standard this file applies
-/// everywhere else.
+/// It asserts rather than reports, because a reporting test that cannot fail is a probe that
+/// asserts nothing, which is the standard this file applies everywhere else.
 #[test]
 fn the_table_names_no_constant_the_pages_stopped_quoting() {
     let quoted: BTreeSet<String> = quotes().into_iter().map(|quote| quote.name).collect();
@@ -913,9 +893,9 @@ fn the_table_names_no_constant_the_pages_stopped_quoting() {
 
 /// GitHub's heading slug for `heading`.
 ///
-/// Lowercased, formatting characters dropped, spaces hyphenated: `` ## `[log]` ``
-/// becomes `log` and `### ACME with DNS-01` becomes `acme-with-dns-01`, which is
-/// what the links in these pages are written against.
+/// Lowercased, formatting characters dropped, spaces hyphenated: `` ## `[log]` `` becomes `log` and
+/// `### ACME with DNS-01` becomes `acme-with-dns-01`, which is what the links in these pages are
+/// written against.
 fn slug(heading: &str) -> String {
     heading
         .trim()
@@ -960,10 +940,9 @@ struct Reference {
     anchor: String,
 }
 
-/// The files outside `src/` and `tests/` whose comments point at a doc
-/// section: every file in `script/`, which ships in the release tarball and
-/// keeps one line per key or directive plus a pointer (R8-D3), and the two
-/// workflows that build that tarball.
+/// The files outside `src/` and `tests/` whose comments point at a doc section: every file in
+/// `script/`, which ships in the release tarball and keeps one line per key or directive plus a
+/// pointer (R8-D3), and the two workflows that build that tarball.
 fn asset_files() -> Vec<PathBuf> {
     let root = repo_root();
     let mut files: Vec<PathBuf> = fs::read_dir(root.join("script"))
@@ -982,12 +961,10 @@ fn asset_files() -> Vec<PathBuf> {
     files
 }
 
-/// The `docs/<page>.md#<anchor>` references written in `src/`, `tests/` and
-/// [`asset_files`].
+/// The `docs/<page>.md#<anchor>` references written in `src/`, `tests/` and [`asset_files`].
 ///
-/// A comment that points a reader at a section is a promise like any other, and
-/// the one thing about it a machine can check is that the section is still
-/// there.
+/// A comment that points a reader at a section is a promise like any other, and the one thing about
+/// it a machine can check is that the section is still there.
 fn code_references() -> Vec<Reference> {
     let root = repo_root();
     let mut found = Vec::new();
@@ -1057,8 +1034,8 @@ fn link_references() -> Vec<Reference> {
                 if anchor.is_empty() {
                     continue;
                 }
-                // A link with no file part points inside the page it is on;
-                // one with a file part is relative to that page's directory.
+                // A link with no file part points inside the page it is on; one with a file part is
+                // relative to that page's directory.
                 let page = match file {
                     "" => name.clone(),
                     other if other.ends_with(".md") => {
@@ -1096,8 +1073,8 @@ fn every_documentation_anchor_resolves() {
         references.len()
     );
 
-    // Every page a reference names has to be one this gate reads, so a link to
-    // a page outside `DOC_PAGES` is a failure rather than a silent pass.
+    // Every page a reference names has to be one this gate reads, so a link to a page outside
+    // `DOC_PAGES` is a failure rather than a silent pass.
     let mut anchors: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     anchors.insert("README.md", anchors_of(&root.join("README.md")));
     for page in DOC_PAGES {
@@ -1131,15 +1108,14 @@ fn every_documentation_anchor_resolves() {
 
 /// Commands the manual installation must be written with, at the very least.
 ///
-/// The floor is what stops a heading renamed or a fence reflowed from comparing
-/// two empty lists and calling them equal.
+/// The floor is what stops a heading renamed or a fence reflowed from comparing two empty lists and
+/// calling them equal.
 const INSTALL_COMMAND_FLOOR: usize = 6;
 
 /// The `## systemd` section of `docs/deployment.md`.
 ///
-/// Bounded by that heading and the next second-level one, both asserted, so a
-/// renamed heading fails here rather than leaving this gate reading a section
-/// that is not the one it is about.
+/// Bounded by that heading and the next second-level one, both asserted, so a renamed heading fails
+/// here rather than leaving this gate reading a section that is not the one it is about.
 fn systemd_section(text: &str) -> &str {
     let start = text.find("\n## systemd\n").unwrap_or_else(|| {
         panic!(
@@ -1156,9 +1132,9 @@ fn systemd_section(text: &str) -> &str {
 
 /// The installation part of `script/masque.service`'s header comment.
 ///
-/// Bounded by `# Install:` and the paragraph that begins `# Reload after`, both
-/// asserted. The reload paragraph carries a `sudo` line of its own, which is not
-/// part of the installation and must stay outside the comparison.
+/// Bounded by `# Install:` and the paragraph that begins `# Reload after`, both asserted. The
+/// reload paragraph carries a `sudo` line of its own, which is not part of the installation and
+/// must stay outside the comparison.
 fn install_comment(text: &str) -> &str {
     let start = text
         .find("# Install:")
@@ -1174,12 +1150,11 @@ fn install_comment(text: &str) -> &str {
     &rest[..end]
 }
 
-/// Every line of the fenced blocks of `section` that hold a `sudo` command, in
-/// order.
+/// Every line of the fenced blocks of `section` that hold a `sudo` command, in order.
 ///
-/// A whole block, not only its `sudo` lines, so a step written without `sudo`
-/// or a line continued with a backslash is compared too. The section's other
-/// blocks, a drop-in or a `journalctl` query, hold no `sudo` and stay out.
+/// A whole block, not only its `sudo` lines, so a step written without `sudo` or a line continued
+/// with a backslash is compared too. The section's other blocks, a drop-in or a `journalctl` query,
+/// hold no `sudo` and stay out.
 fn fenced_commands(section: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut block: Vec<String> = Vec::new();
@@ -1202,8 +1177,8 @@ fn fenced_commands(section: &str) -> Vec<String> {
     commands
 }
 
-/// Every command line of `comment`, in order, with the comment marker taken off:
-/// the lines indented under the prose, which is written `# ` with one space.
+/// Every command line of `comment`, in order, with the comment marker taken off: the lines indented
+/// under the prose, which is written `# ` with one space.
 fn commented_commands(comment: &str) -> Vec<String> {
     comment
         .lines()
@@ -1215,15 +1190,14 @@ fn commented_commands(comment: &str) -> Vec<String> {
 
 /// The manual installation is written twice and the two copies must agree.
 ///
-/// `docs/deployment.md`'s `## systemd` section and `script/masque.service`'s
-/// header comment carry the same sequence of commands. The copy in the unit
-/// exists so the file that lands on the host explains itself without a browser,
-/// and it is worth exactly as much as the two agree, the way
-/// `it_release_assets::release_yml_and_cross_yml_run_the_same_release_build`
-/// holds the mirrored build step of two workflow files to the same rule.
+/// `docs/deployment.md`'s `## systemd` section and `script/masque.service`'s header comment carry
+/// the same sequence of commands. The copy in the unit exists so the file that lands on the host
+/// explains itself without a browser, and it is worth exactly as much as the two agree, the way
+/// `it_release_assets::release_yml_and_cross_yml_run_the_same_release_build` holds the mirrored
+/// build step of two workflow files to the same rule.
 ///
-/// `enable` and `start` stay separate: `enable --now` would start the server on
-/// the placeholder password before the operator replaces it.
+/// `enable` and `start` stay separate: `enable --now` would start the server on the placeholder
+/// password before the operator replaces it.
 #[test]
 fn the_manual_installation_is_written_the_same_way_in_both_places() {
     let page = repo_root().join("docs/deployment.md");
@@ -1281,8 +1255,8 @@ fn the_manual_installation_is_written_the_same_way_in_both_places() {
             source.display()
         );
 
-        // And nothing before it starts the service another way: `enable --now`,
-        // `restart` or `try-restart` start it as surely as `start` does.
+        // And nothing before it starts the service another way: `enable --now`, `restart` or
+        // `try-restart` start it as surely as `start` does.
         let early: Vec<&String> = commands[..start]
             .iter()
             .filter(|line| {
@@ -1301,8 +1275,8 @@ fn the_manual_installation_is_written_the_same_way_in_both_places() {
 /// What the pages quote from the shipped unit, at the very least.
 const UNIT_QUOTE_FLOOR: usize = 10;
 
-/// The directives `script/masque.service` sets, by name: every `Name=value`
-/// line at column zero. A name set more than once keeps every value.
+/// The directives `script/masque.service` sets, by name: every `Name=value` line at column zero. A
+/// name set more than once keeps every value.
 fn unit_directives() -> BTreeMap<String, Vec<String>> {
     let text = read_text(&repo_root().join("script/masque.service"));
     let mut directives: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1327,19 +1301,18 @@ fn backticked(line: &str) -> Vec<&str> {
     line.split('`').skip(1).step_by(2).collect()
 }
 
-/// Every value a page states for a directive of the shipped unit is the value
-/// the unit sets.
+/// Every value a page states for a directive of the shipped unit is the value the unit sets.
 ///
 /// Two forms are read, in the prose of `README.md` and of [`DOC_PAGES`]:
 ///
-/// - a backticked `` `Name=value` ``, such as `` `WatchdogSec=60` ``, whose
-///   name the unit sets and whose value is not empty;
-/// - a sentence that says "unit uses" a value and names one directive of the
-///   unit in backticks, as `docs/deployment.md` does for `TimeoutStopSec`.
+/// - a backticked `` `Name=value` ``, such as `` `WatchdogSec=60` ``, whose name the unit sets and
+///   whose value is not empty;
+/// - a sentence that says "unit uses" a value and names one directive of the unit in backticks, as
+///   `docs/deployment.md` does for `TimeoutStopSec`.
 ///
-/// Fenced blocks are not read: the drop-ins there set other values on
-/// purpose. A number that restates one of these values elsewhere in the
-/// prose, such as "every half of that, 30 s", is not read either.
+/// Fenced blocks are not read: the drop-ins there set other values on purpose. A number that
+/// restates one of these values elsewhere in the prose, such as "every half of that, 30 s", is not
+/// read either.
 #[test]
 fn every_unit_directive_the_pages_quote_is_the_value_the_unit_sets() {
     let directives = unit_directives();
@@ -1429,20 +1402,20 @@ fn every_unit_directive_the_pages_quote_is_the_value_the_unit_sets() {
 
 /// Keys whose default is written in both places, at the very least.
 ///
-/// Below the number of keys, because the three required `[server]` keys print
-/// no default and the two keys the example sets with no `# Default:` line above
-/// them, `users` and `initial_rtt_ms`, have no promise to count.
+/// Below the number of keys, because the three required `[server]` keys print no default and the
+/// two keys the example sets with no `# Default:` line above them, `users` and `initial_rtt_ms`,
+/// have no promise to count.
 const DEFAULT_FLOOR: usize = 20;
 
 /// The `# Default: …` text the example writes above each key, as `(table, key)`.
 ///
-/// The convention is the one the file keeps everywhere: the line immediately
-/// above the assignment, live or commented. Anything further up is prose about
-/// the key, which is why only the line directly above counts.
+/// The convention is the one the file keeps everywhere: the line immediately above the assignment,
+/// live or commented. Anything further up is prose about the key, which is why only the line
+/// directly above counts.
 ///
 /// The text is taken whole rather than cut at the first word: `alpn` writes
-/// `["h3"], which is what Surge speaks`, and cutting it would need a rule about
-/// where a value ends that this file would then have to keep.
+/// `["h3"], which is what Surge speaks`, and cutting it would need a rule about where a value ends
+/// that this file would then have to keep.
 fn example_defaults() -> BTreeMap<(String, String), String> {
     let path = repo_root().join("script/config.example.toml");
     let text = read_text(&path);
@@ -1473,9 +1446,9 @@ fn example_defaults() -> BTreeMap<(String, String), String> {
 
 /// The Default column of `docs/configuration.md`, as `(table, key)`.
 ///
-/// `None` for a row whose Default cell is not a backticked value, which is how
-/// the three required `[server]` keys, whose cell reads `required`, stay out of
-/// the comparison rather than being compared against nothing.
+/// `None` for a row whose Default cell is not a backticked value, which is how the three required
+/// `[server]` keys, whose cell reads `required`, stay out of the comparison rather than being
+/// compared against nothing.
 fn documented_defaults() -> BTreeMap<(String, String), Option<String>> {
     let text = read_text(&doc_path("configuration.md"));
     let mut defaults = BTreeMap::new();
@@ -1491,9 +1464,8 @@ fn documented_defaults() -> BTreeMap<(String, String), Option<String>> {
             continue;
         };
 
-        // Only the first four fields are read, so whatever the Meaning cell
-        // holds -- a table pipe of its own included -- cannot move the columns
-        // this gate looks at.
+        // Only the first four fields are read, so whatever the Meaning cell holds -- a table pipe
+        // of its own included -- cannot move the columns this gate looks at.
         let cells: Vec<&str> = line.splitn(5, '|').collect();
         let [_, key, _, default, ..] = cells.as_slice() else {
             continue;
@@ -1519,11 +1491,10 @@ fn documented_defaults() -> BTreeMap<(String, String), Option<String>> {
 /// The default the example promises is the default the page prints.
 ///
 /// It closes the last edge of a triangle. `src/config/tests.rs`'s
-/// `the_example_documents_every_key_and_pins_every_default` holds the example's
-/// own values to the compiled defaults, and gate 2 above holds the constants the
-/// pages quote to the crate; the page's Default column was pinned by nothing,
-/// because a table cell is not the `` `IDENT` = value `` notation gate 2 reads.
-/// With this edge the column is the example's promise, which is the crate's
+/// `the_example_documents_every_key_and_pins_every_default` holds the example's own values to the
+/// compiled defaults, and gate 2 above holds the constants the pages quote to the crate; the page's
+/// Default column was pinned by nothing, because a table cell is not the `` `IDENT` = value ``
+/// notation gate 2 reads. With this edge the column is the example's promise, which is the crate's
 /// value.
 ///
 /// The comment against the value on the line under it is the next test's.
@@ -1558,9 +1529,9 @@ fn every_default_the_example_promises_is_the_default_the_page_prints() {
             )
         });
 
-        // Either the whole line is the value, or the value followed by a comma
-        // and a sentence about it, which is how `alpn` writes its own. A bare
-        // prefix test would let `2560` pass for `256`; the comma is the boundary.
+        // Either the whole line is the value, or the value followed by a comma and a sentence about
+        // it, which is how `alpn` writes its own. A bare prefix test would let `2560` pass for
+        // `256`; the comma is the boundary.
         let agrees = stated == cell || stated.starts_with(&format!("{cell},"));
         assert!(
             agrees,
@@ -1572,10 +1543,9 @@ fn every_default_the_example_promises_is_the_default_the_page_prints() {
         );
     }
 
-    // The other direction. A Default cell with no `# Default:` line behind it
-    // drops out of the loop above, so a line deleted together with a changed
-    // cell would pass. These two keys are live in the example with a value of
-    // their own, and state their default in prose or not at all.
+    // The other direction. A Default cell with no `# Default:` line behind it drops out of the loop
+    // above, so a line deleted together with a changed cell would pass. These two keys are live in
+    // the example with a value of their own, and state their default in prose or not at all.
     const SET_IN_THE_EXAMPLE: [(&str, &str); 2] = [("auth", "users"), ("limits", "initial_rtt_ms")];
     for ((table, key), cell) in &printed {
         if cell.is_none() || SET_IN_THE_EXAMPLE.contains(&(table.as_str(), key.as_str())) {
@@ -1590,23 +1560,19 @@ fn every_default_the_example_promises_is_the_default_the_page_prints() {
     }
 }
 
-/// The keys the example sets away from the default its `# Default:` line
-/// states, each on purpose.
+/// The keys the example sets away from the default its `# Default:` line states, each on purpose.
 ///
-/// `initial_mtu`: the program default is 1200, and the example ships 1242,
-/// which keeps the handshake inside a 1270-byte IPv4 packet; the comment above
-/// the key says both.
+/// `initial_mtu`: the program default is 1200, and the example ships 1242, which keeps the
+/// handshake inside a 1270-byte IPv4 packet; the comment above the key says both.
 const SET_AWAY_FROM_THE_DEFAULT: [(&str, &str); 1] = [("limits", "initial_mtu")];
 
-/// The `# Default:` line above each key states the value the line under it
-/// assigns, live or commented, except for the keys in
-/// [`SET_AWAY_FROM_THE_DEFAULT`].
+/// The `# Default:` line above each key states the value the line under it assigns, live or
+/// commented, except for the keys in [`SET_AWAY_FROM_THE_DEFAULT`].
 ///
-/// With gate 5 above, which holds the comment to the page, and
-/// `src/config/tests.rs`, which holds the assigned value to the compiled
-/// default, the comment, the value and the page are one value. The rule for
-/// agreeing is gate 5's: the whole comment is the value, or the value followed
-/// by a comma and a sentence about it.
+/// With gate 5 above, which holds the comment to the page, and `src/config/tests.rs`, which holds
+/// the assigned value to the compiled default, the comment, the value and the page are one value.
+/// The rule for agreeing is gate 5's: the whole comment is the value, or the value followed by a
+/// comma and a sentence about it.
 #[test]
 fn every_default_the_example_promises_is_the_value_it_assigns() {
     let promised = example_defaults();

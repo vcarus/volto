@@ -1,26 +1,23 @@
 //! What the differential decoding oracle settled, pinned without Python.
 //!
-//! `tests/interop/difforacle` puts the same bytes through this server's QPACK
-//! and Huffman decoders and through ls-qpack, and compares both the
-//! accept/reject verdict and the decoded fields. Its findings belong here rather
-//! than in a report: the campaign needs a pinned Python environment and is run
-//! on demand, while everything it decided has to hold on every `cargo test`.
+//! `tests/interop/difforacle` puts the same bytes through this server's QPACK and Huffman decoders
+//! and through ls-qpack, and compares both the accept/reject verdict and the decoded fields. Its
+//! findings belong here rather than in a report: the campaign needs a pinned Python environment and
+//! is run on demand, while everything it decided has to hold on every `cargo test`.
 //!
 //! Two kinds of case live in this file.
 //!
-//! * **Disagreements.** Five of them, none a fault in this server: three where
-//!   ls-qpack refuses what RFC 9204 and RFC 7541 allow, and two where it accepts
-//!   what they say MUST be refused. Each is pinned with the exact bytes the
-//!   campaign produced and the sentence that settles it.
-//! * **Agreements worth keeping.** The whole QPACK static table, entry by
-//!   entry, as ls-qpack decodes it. `src/h3/qpack.rs` transcribes RFC 9204
-//!   Appendix A by hand and its own unit test can only compare that
-//!   transcription with itself; the table below is a second implementation's
-//!   copy, so a mistyped entry -- a decoder that quietly reports the wrong
-//!   field name -- fails here.
+//! * **Disagreements.** Five of them, none a fault in this server: three where ls-qpack refuses
+//!   what RFC 9204 and RFC 7541 allow, and two where it accepts what they say MUST be refused. Each
+//!   is pinned with the exact bytes the campaign produced and the sentence that settles it.
+//! * **Agreements worth keeping.** The whole QPACK static table, entry by entry, as ls-qpack
+//!   decodes it. `src/h3/qpack.rs` transcribes RFC 9204 Appendix A by hand and its own unit test
+//!   can only compare that transcription with itself; the table below is a second implementation's
+//!   copy, so a mistyped entry -- a decoder that quietly reports the wrong field name -- fails
+//!   here.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: the oracle packs bytes the way the decoder under test reads them.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: the oracle
+// packs bytes the way the decoder under test reads them.
 #![allow(clippy::as_conversions)]
 
 use std::borrow::Cow;
@@ -51,8 +48,8 @@ fn indexed_static(index: u64) -> Vec<u8> {
     out
 }
 
-/// §4.5.4 Literal Field Line With Name Reference, `N = 0`, `T = 1`, whose value
-/// is a Huffman-coded literal given as raw octets.
+/// §4.5.4 Literal Field Line With Name Reference, `N = 0`, `T = 1`, whose value is a Huffman-coded
+/// literal given as raw octets.
 fn huffman_value(index: u64, literal: &[u8]) -> Vec<u8> {
     assert!(index < 15, "the four-bit prefix has to hold the index");
     assert!(
@@ -89,15 +86,14 @@ fn field(name: &[u8], value: &[u8]) -> Field {
 
 /// An encoded field section carrying no field lines at all is well formed.
 ///
-/// ls-qpack refuses it, which is what put this test here; RFC 9204 §4.5 is
-/// explicit that it must not:
+/// ls-qpack refuses it, which is what put this test here; RFC 9204 §4.5 is explicit that it must
+/// not:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9204#section-4.5
 //# An encoded field section consists of a prefix and a possibly empty
 //# sequence of representations defined in this section.
 ///
-/// The Base is free too, so the same holds however the second prefix octet
-/// spells it:
+/// The Base is free too, so the same holds however the second prefix octet spells it:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
 //# A field section that was encoded without references to the dynamic table
@@ -115,13 +111,12 @@ fn an_empty_field_section_decodes_to_no_fields() {
     }
 }
 
-/// The empty section is refused one layer up, where the reason for refusing it
-/// actually lives.
+/// The empty section is refused one layer up, where the reason for refusing it actually lives.
 ///
-/// This is the other half of the test above: QPACK has nothing to say about a
-/// field section with no fields, and HTTP has everything to say about a request
-/// with no `:method`. Splitting them that way is what makes the QPACK decoder's
-/// permissiveness safe, so the split is pinned rather than assumed.
+/// This is the other half of the test above: QPACK has nothing to say about a field section with no
+/// fields, and HTTP has everything to say about a request with no `:method`. Splitting them that
+/// way is what makes the QPACK decoder's permissiveness safe, so the split is pinned rather than
+/// assumed.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3.1
 //# All HTTP/3 requests MUST include exactly one value for the :method,
@@ -134,32 +129,27 @@ fn an_empty_field_section_is_a_malformed_request() {
     assert!(!error.is_connection_error(), "{error}");
 }
 
-/// A field line whose name is a zero-length literal decodes, and is refused as
-/// a request.
+/// A field line whose name is a zero-length literal decodes, and is refused as a request.
 ///
-/// ls-qpack refuses it inside the decoder. RFC 9204 §4.5.6 puts no lower bound
-/// on Name Length, and the rule that rejects it is HTTP's, so this server draws
-/// the line where the rule is:
+/// ls-qpack refuses it inside the decoder. RFC 9204 §4.5.6 puts no lower bound on Name Length, and
+/// the rule that rejects it is HTTP's, so this server draws the line where the rule is:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9110#section-5.1
 //# field-name     = token
 ///
 /// and a `token` is `1*tchar` (RFC 9110 §5.6.2), which the empty string is not.
 ///
-/// The section is a CONNECT request that is otherwise complete, and the same
-/// request with a one-character name is accepted just below: without that pair
-/// the request would be refused for having no `:method` and the empty name
-/// would never be reached.
+/// The section is a CONNECT request that is otherwise complete, and the same request with a
+/// one-character name is accepted just below: without that pair the request would be refused for
+/// having no `:method` and the empty name would never be reached.
 #[test]
 fn a_field_line_with_an_empty_name_is_refused_as_a_request() {
-    // 0xcf = indexed static 15, `:method: CONNECT`.
-    // 0x50 = literal with static name reference 0 (`:authority`), then a
-    // fifteen-octet literal value.
+    // 0xcf = indexed static 15, `:method: CONNECT`. 0x50 = literal with static name reference 0
+    // (`:authority`), then a fifteen-octet literal value.
     let mut request = vec![0xcf, 0x50, 0x0f];
     request.extend_from_slice(b"example.com:443");
 
-    // 0x20 = 001 (literal name) 0 (N) 0 (H) 000: a name of length zero, then a
-    // three-octet value.
+    // 0x20 = 001 (literal name) 0 (N) 0 (H) 000: a name of length zero, then a three-octet value.
     let mut empty_name = request.clone();
     empty_name.extend_from_slice(&[0x20, 0x03, b'a', b'b', b'c']);
     let block = section(&empty_name);
@@ -182,9 +172,9 @@ fn a_field_line_with_an_empty_name_is_refused_as_a_request() {
 
 /// The same integer spelled at length decodes to the same value.
 ///
-/// ls-qpack refuses a continuation list that carries octets adding nothing.
-/// RFC 7541 §5.1 states the decoder's algorithm and stops there -- it says
-/// nothing about the encoding being the shortest one:
+/// ls-qpack refuses a continuation list that carries octets adding nothing. RFC 7541 §5.1 states
+/// the decoder's algorithm and stops there -- it says nothing about the encoding being the shortest
+/// one:
 ///
 //= https://www.rfc-editor.org/rfc/rfc7541#section-5.1
 //# decode I from the next N bits
@@ -198,14 +188,14 @@ fn a_field_line_with_an_empty_name_is_refused_as_a_request() {
 //#     while B & 128 == 128
 //#     return I
 ///
-/// So this decoder follows the algorithm as written, and the accumulator is
-/// what bounds it: an octet whose shift has passed 63 is refused as a value
-/// too large to decode (RFC 9204 §7.4), whatever it would have added.
+/// So this decoder follows the algorithm as written, and the accumulator is what bounds it: an
+/// octet whose shift has passed 63 is refused as a value too large to decode (RFC 9204 §7.4),
+/// whatever it would have added.
 #[test]
 fn a_prefixed_integer_spelled_at_length_decodes_to_the_same_value() {
-    // 0xff = indexed static, six-bit prefix full, so 63 plus the continuation.
-    // 0x81 adds 1 and continues; seven 0x80 octets add nothing and continue;
-    // 0x00 adds nothing and ends. Index 64 is `:status: 204`.
+    // 0xff = indexed static, six-bit prefix full, so 63 plus the continuation. 0x81 adds 1 and
+    // continues; seven 0x80 octets add nothing and continue; 0x00 adds nothing and ends. Index 64
+    // is `:status: 204`.
     let block = bytes("0000 ff81 8080 8080 8080 8000");
     assert_eq!(decode(&block), vec![field(b":status", b"204")]);
 
@@ -219,14 +209,13 @@ fn a_prefixed_integer_spelled_at_length_decodes_to_the_same_value() {
     let block = bytes("0000 ff80 8080 8080 8080 8000");
     assert_eq!(decode(&block), vec![field(b":status", b"100")]);
 
-    // The k-th continuation octet is shifted by 7 * (k - 1). The tenth, nine
-    // 0x80 octets and 0x00, has shift 63, the last a 64-bit accumulator has
-    // room for, and decodes.
+    // The k-th continuation octet is shifted by 7 * (k - 1). The tenth, nine 0x80 octets and 0x00,
+    // has shift 63, the last a 64-bit accumulator has room for, and decodes.
     let block = bytes("0000 ff80 8080 8080 8080 8080 00");
     assert_eq!(decode(&block), vec![field(b":status", b"100")]);
 
-    // The eleventh, ten 0x80 octets and 0x00, has shift 70 and is refused
-    // rather than silently ignored.
+    // The eleventh, ten 0x80 octets and 0x00, has shift 70 and is refused rather than silently
+    // ignored.
     let block = bytes("0000 ff80 8080 8080 8080 8080 8000");
     let error = qpack::decode(&block, MAX_FIELD_SECTION_SIZE).expect_err("refused");
     assert_eq!(error.code(), Code::QPACK_DECOMPRESSION_FAILED);
@@ -239,18 +228,17 @@ fn a_prefixed_integer_spelled_at_length_decodes_to_the_same_value() {
 
 /// A Sign bit of 1 is refused however the Delta Base after it is spelled.
 ///
-/// ls-qpack accepts every one of these. The Required Insert Count is zero --
-/// with a zero table capacity it can be nothing else -- and zero is less than
-/// or equal to every Delta Base, so RFC 9204 §4.5.1.2 settles all of them at
-/// once:
+/// ls-qpack accepts every one of these. The Required Insert Count is zero -- with a zero table
+/// capacity it can be nothing else -- and zero is less than or equal to every Delta Base, so RFC
+/// 9204 §4.5.1.2 settles all of them at once:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
 //# An endpoint MUST treat a field block with a Sign bit of 1 as invalid
 //# if the value of Required Insert Count is less than or equal to the
 //# value of Delta Base.
 ///
-/// `src/h3/qpack/tests.rs` has this for the one-octet case; what the campaign added
-/// is the multi-octet Delta Base, where the value continues past the prefix.
+/// `src/h3/qpack/tests.rs` has this for the one-octet case; what the campaign added is the
+/// multi-octet Delta Base, where the value continues past the prefix.
 #[test]
 fn a_sign_bit_of_one_is_refused_however_delta_base_is_spelled() {
     for block in [
@@ -270,9 +258,8 @@ fn a_sign_bit_of_one_is_refused_however_delta_base_is_spelled() {
         assert!(error.is_connection_error(), "{error}");
     }
 
-    // The same Delta Base values with the Sign bit clear are the ordinary case
-    // and decode, so the test above is about the bit and not about the octets
-    // around it.
+    // The same Delta Base values with the Sign bit clear are the ordinary case and decode, so the
+    // test above is about the bit and not about the octets around it.
     for block in [bytes("0000 d7"), bytes("0001 d7"), bytes("007f 49 d7")] {
         assert_eq!(decode(&block), vec![field(b":scheme", b"https")]);
     }
@@ -280,9 +267,8 @@ fn a_sign_bit_of_one_is_refused_however_delta_base_is_spelled() {
 
 /// Huffman padding longer than seven bits is refused.
 ///
-/// The three literals below are ones ls-qpack decoded and returned, discarding
-/// eight, ten and nine bits of padding respectively. RFC 7541 §5.2 is a MUST
-/// and states no exception:
+/// The three literals below are ones ls-qpack decoded and returned, discarding eight, ten and nine
+/// bits of padding respectively. RFC 7541 §5.2 is a MUST and states no exception:
 ///
 //= https://www.rfc-editor.org/rfc/rfc7541#section-5.2
 //# Upon decoding, an incomplete code at the end of the encoded data is
@@ -293,23 +279,21 @@ fn a_sign_bit_of_one_is_refused_however_delta_base_is_spelled() {
 //# literal containing the EOS symbol MUST be treated as a decoding
 //# error.
 ///
-/// Each is checked twice: through the Huffman decoder on its own, and inside
-/// the field section it arrived in, because it is the section that a peer
-/// actually sends.
+/// Each is checked twice: through the Huffman decoder on its own, and inside the field section it
+/// arrived in, because it is the section that a peer actually sends.
 #[test]
 fn huffman_padding_longer_than_seven_bits_is_refused() {
     for (literal, valid_prefix, plain) in [
         // "lj]h" is 32 bits, so the trailing octet is eight bits of padding.
         ("a3a7ff27ff", "a3a7ff27", &b"lj]h"[..]),
-        // "#Mg0" is 30 bits: two bits of padding finish the octet, eight more
-        // follow, ten in all.
+        // "#Mg0" is 30 bits: two bits of padding finish the octet, eight more follow, ten in all.
         ("ffad1303ff", "ffad1303", &b"#Mg0"[..]),
         // "CONNEu5" is 47 bits, so nine bits of padding.
         ("bdab4e9c16b7ff", "bdab4e9c16b7", &b"CONNEu5"[..]),
-        // "10-" is exactly sixteen bits, so the added octet is the whole of the
-        // padding and there is no partial octet to hide it. ls-qpack refuses
-        // this one, which is what makes its acceptance of the three above a
-        // quirk of its state machine rather than a reading of the RFC.
+        // "10-" is exactly sixteen bits, so the added octet is the whole of the padding and there
+        // is no partial octet to hide it. ls-qpack refuses this one, which is what makes its
+        // acceptance of the three above a quirk of its state machine rather than a reading of the
+        // RFC.
         ("0816ff", "0816", &b"10-"[..]),
     ] {
         let error = huffman::decode(&bytes(literal)).expect_err("refused");
@@ -320,9 +304,9 @@ fn huffman_padding_longer_than_seven_bits_is_refused() {
         let error = qpack::decode(&block, MAX_FIELD_SECTION_SIZE).expect_err("refused");
         assert_eq!(error.code(), Code::QPACK_DECOMPRESSION_FAILED);
 
-        // The same literal without the extra octet is what a conformant encoder
-        // would have sent, and it decodes -- so what is refused above is the
-        // padding and not the codes in front of it.
+        // The same literal without the extra octet is what a conformant encoder would have sent,
+        // and it decodes -- so what is refused above is the padding and not the codes in front of
+        // it.
         assert_eq!(
             huffman::decode(&bytes(valid_prefix)).expect("decodes"),
             plain
@@ -336,11 +320,10 @@ fn huffman_padding_longer_than_seven_bits_is_refused() {
 
 /// RFC 9204 Appendix A as a second implementation decodes it.
 ///
-/// Every row is what ls-qpack returned for the Indexed Field Line naming that
-/// index, transcribed from the campaign's output. `src/h3/qpack.rs` holds this
-/// table by hand and its unit test in `src/h3/qpack/tests.rs` spot-checks four
-/// entries against the RFC;
-/// this walks all ninety-nine against a copy nobody in this tree typed.
+/// Every row is what ls-qpack returned for the Indexed Field Line naming that index, transcribed
+/// from the campaign's output. `src/h3/qpack.rs` holds this table by hand and its unit test in
+/// `src/h3/qpack/tests.rs` spot-checks four entries against the RFC; this walks all ninety-nine
+/// against a copy nobody in this tree typed.
 #[rustfmt::skip]
 const LSQPACK_STATIC_TABLE: [(&[u8], &[u8]); 99] = [
     (b":authority", b""),
@@ -468,10 +451,9 @@ fn every_static_table_entry_decodes_the_way_ls_qpack_decodes_it() {
 //# The decoder MUST emit field lines in the order their representations
 //# appear in the encoded field section.
 ///
-/// The campaign compares the whole sequence rather than a set, so every
-/// agreeing input it ran was also a check of this; the case below is the one
-/// that says so on every `cargo test`. The indices are chosen to be distinct
-/// entries whose order a set would lose.
+/// The campaign compares the whole sequence rather than a set, so every agreeing input it ran was
+/// also a check of this; the case below is the one that says so on every `cargo test`. The indices
+/// are chosen to be distinct entries whose order a set would lose.
 #[test]
 fn field_lines_are_emitted_in_the_order_they_were_encoded() {
     let mut body = Vec::new();

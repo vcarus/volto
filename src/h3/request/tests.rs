@@ -72,9 +72,9 @@ fn an_extended_connect_keeps_its_protocol_scheme_and_path() {
     assert_eq!(request.protocol.as_deref(), Some("connect-udp"));
 }
 
-/// The point of decoding `:protocol` as bytes: an unimplemented protocol
-/// has to reach the router, which answers it with a 501, rather than being
-/// rejected as malformed before anyone can look at it.
+/// The point of decoding `:protocol` as bytes: an unimplemented protocol has to reach the router,
+/// which answers it with a 501, rather than being rejected as malformed before anyone can look at
+/// it.
 #[test]
 fn an_unknown_protocol_is_accepted_so_it_can_be_answered() {
     let mut fields = connect_udp();
@@ -122,15 +122,15 @@ fn authority_and_host_must_agree() {
         field("host", "other.example"),
     ]);
 
-    // A Host field that says the same thing is not a disagreement, on an
-    // ordinary request or an extended CONNECT.
+    // A Host field that says the same thing is not a disagreement, on an ordinary request or an
+    // extended CONNECT.
     let mut agreeing = connect_udp();
     agreeing.push(field("host", "proxy.example:443"));
     assert!(build_request(agreeing).is_ok());
 }
 
-/// A second Host field is refused rather than resolved: the check above
-/// reads one of them, and the other would be free to say anything.
+/// A second Host field is refused rather than resolved: the check above reads one of them, and the
+/// other would be free to say anything.
 #[test]
 fn a_repeated_host_field_is_refused() {
     for second in ["one.example", "other.example"] {
@@ -165,9 +165,8 @@ fn malformed_requests_are_refused() {
     // RFC 9114 §4.4: and it must carry :authority.
     refused(vec![field(":method", "CONNECT")]);
 
-    // RFC 8441 §4 requires :scheme and :path on an extended CONNECT, and
-    // RFC 9298 §3.4 requires :authority for the connect-udp request this
-    // one is.
+    // RFC 8441 §4 requires :scheme and :path on an extended CONNECT, and RFC 9298 §3.4 requires
+    // :authority for the connect-udp request this one is.
     for missing in [":scheme", ":path", ":authority"] {
         let fields = connect_udp()
             .into_iter()
@@ -176,16 +175,15 @@ fn malformed_requests_are_refused() {
         refused(fields);
     }
 
-    // RFC 9114 §4.3.1: the agreement rule holds for an extended CONNECT
-    // too. For connect-udp :authority is mandatory (RFC 9298 §3.4), but the
-    // rule about the two values agreeing is the same either way.
+    // RFC 9114 §4.3.1: the agreement rule holds for an extended CONNECT too. For connect-udp
+    // :authority is mandatory (RFC 9298 §3.4), but the rule about the two values agreeing is the
+    // same either way.
     let mut disagreeing = connect_udp();
     disagreeing.push(field("host", "other.example:443"));
     refused(disagreeing);
 
-    // RFC 9114 §4.3 with RFC 8441 §4: :protocol is defined for the
-    // extended CONNECT method only, so anywhere else it is an undefined
-    // pseudo-header field.
+    // RFC 9114 §4.3 with RFC 8441 §4: :protocol is defined for the extended CONNECT method only, so
+    // anywhere else it is an undefined pseudo-header field.
     refused(vec![
         field(":method", "GET"),
         field(":protocol", "connect-udp"),
@@ -194,8 +192,8 @@ fn malformed_requests_are_refused() {
         field(":path", "/"),
     ]);
 
-    // RFC 9114 §4.3: only the five defined pseudo-headers, each once, all
-    // before any regular field, and none defined for responses.
+    // RFC 9114 §4.3: only the five defined pseudo-headers, each once, all before any regular field,
+    // and none defined for responses.
     let mut undefined = connect();
     undefined.insert(0, field(":volto", "1"));
     refused(undefined);
@@ -237,9 +235,8 @@ fn malformed_requests_are_refused() {
     refused(te);
 }
 
-/// RFC 9110 §5.5: the whitespace around a field value is not part of the
-/// value, so what every reading below sees is what was sent rather than how
-/// it was padded.
+/// RFC 9110 §5.5: the whitespace around a field value is not part of the value, so what every
+/// reading below sees is what was sent rather than how it was padded.
 #[test]
 fn optional_whitespace_is_excluded_from_a_field_value() {
     for (padded, value) in [
@@ -253,8 +250,8 @@ fn optional_whitespace_is_excluded_from_a_field_value() {
         assert_eq!(trim_optional_whitespace(padded), value, "{padded:?}");
     }
 
-    // The field this most matters for: `auth` reads a scheme and a token,
-    // and a leading space would leave it reading a scheme that is empty.
+    // The field this most matters for: `auth` reads a scheme and a token, and a leading space would
+    // leave it reading a scheme that is empty.
     let mut padded = connect();
     padded.push(field("proxy-authorization", " Basic dXNlcjE6czNjcmV0\t"));
     let request = build_request(padded).expect("accepted");
@@ -266,8 +263,8 @@ fn optional_whitespace_is_excluded_from_a_field_value() {
         Some(&b"Basic dXNlcjE6czNjcmV0"[..])
     );
 
-    // And the :authority/Host agreement of RFC 9114 §4.3.1 is judged on the
-    // values rather than on their padding.
+    // And the :authority/Host agreement of RFC 9114 §4.3.1 is judged on the values rather than on
+    // their padding.
     assert!(
         build_request(vec![
             field(":method", "GET"),
@@ -280,8 +277,8 @@ fn optional_whitespace_is_excluded_from_a_field_value() {
     );
 }
 
-/// The owned path of a decoded value trims in place, and accepts and refuses
-/// exactly what trimming a slice and parsing it does.
+/// The owned path of a decoded value trims in place, and accepts and refuses exactly what trimming
+/// a slice and parsing it does.
 #[test]
 fn an_owned_value_is_trimmed_and_checked_like_a_borrowed_one() {
     for padded in [
@@ -324,8 +321,8 @@ fn an_owned_value_matches_a_borrowed_one_for_any_bytes() {
     });
 }
 
-/// A decoded literal name and value with no padding become the stored name
-/// and value: the buffers `qpack::decode` allocated are kept, not copied.
+/// A decoded literal name and value with no padding become the stored name and value: the buffers
+/// `qpack::decode` allocated are kept, not copied.
 #[test]
 fn a_literal_field_keeps_the_buffers_it_was_decoded_into() {
     let name = b"proxy-authorization".to_vec();
@@ -386,8 +383,8 @@ fn regular_fields_reach_the_request() {
     );
 }
 
-/// The query is kept apart from the path, because the CONNECT-UDP template
-/// is a rule about each (RFC 9298 §2).
+/// The query is kept apart from the path, because the CONNECT-UDP template is a rule about each
+/// (RFC 9298 §2).
 #[test]
 fn a_path_carries_its_query_separately() {
     let with_query = |path: &str| {
@@ -401,8 +398,8 @@ fn a_path_carries_its_query_separately() {
     assert_eq!(&*path, "/a/b");
     assert_eq!(query.as_deref(), Some("x=1&y=2"));
 
-    // A trailing "?" is a query that is present and empty, which is not the
-    // same as one that is absent.
+    // A trailing "?" is a query that is present and empty, which is not the same as one that is
+    // absent.
     let (path, query) = with_query("/a/b?");
     assert_eq!(&*path, "/a/b");
     assert_eq!(query.as_deref(), Some(""));
@@ -412,9 +409,8 @@ fn a_path_carries_its_query_separately() {
     assert_eq!(query, None);
 }
 
-/// The pseudo-headers that name a target are checked for the characters
-/// RFC 3986 allows them, since nothing downstream would refuse the rest
-/// as loudly.
+/// The pseudo-headers that name a target are checked for the characters RFC 3986 allows them, since
+/// nothing downstream would refuse the rest as loudly.
 #[test]
 fn pseudo_headers_that_name_a_target_are_checked_for_syntax() {
     // A scheme is ALPHA then ALPHA / DIGIT / "+" / "-" / "." (RFC 3986 §3.1).
@@ -423,8 +419,8 @@ fn pseudo_headers_that_name_a_target_are_checked_for_syntax() {
         refused(replacing(":scheme", scheme));
     }
 
-    // An authority is unreserved / pct-encoded / sub-delims / ":@[]"
-    // (RFC 3986 §3.2); its shape is `tunnel::tcp`'s to judge, not this.
+    // An authority is unreserved / pct-encoded / sub-delims / ":@[]" (RFC 3986 §3.2); its shape is
+    // `tunnel::tcp`'s to judge, not this.
     assert!(build_request(replacing(":authority", "[2001:db8::1]:443")).is_ok());
     assert!(build_request(replacing(":authority", "user@host:443")).is_ok());
     for authority in ["proxy example:443", "proxy.example:443/", "proxy\u{7f}:443"] {
@@ -436,17 +432,16 @@ fn pseudo_headers_that_name_a_target_are_checked_for_syntax() {
         refused(replacing(":path", path));
     }
 
-    // A query is pchar / "/" / "?" (RFC 3986 §3.4), and "#" opens a fragment
-    // there as much as it does in a path.
+    // A query is pchar / "/" / "?" (RFC 3986 §3.4), and "#" opens a fragment there as much as it
+    // does in a path.
     assert!(build_request(replacing(":path", "/a?b=c&d=%20e")).is_ok());
     for path in ["/a?b#c", "/a?b[c", "/a?b c", "/a?b\u{1}c"] {
         refused(replacing(":path", path));
     }
 
-    // §4.3.1's asterisk form is OPTIONS's and is not a path: an ordinary
-    // request may carry it so that the answer is the 501 an unimplemented
-    // method gets, and an extended CONNECT may not, because RFC 8441 §4 asks
-    // it for the :path of a target URI.
+    // §4.3.1's asterisk form is OPTIONS's and is not a path: an ordinary request may carry it so
+    // that the answer is the 501 an unimplemented method gets, and an extended CONNECT may not,
+    // because RFC 8441 §4 asks it for the :path of a target URI.
     let mut options = vec![
         field(":method", "OPTIONS"),
         field(":scheme", "https"),
@@ -461,8 +456,8 @@ fn pseudo_headers_that_name_a_target_are_checked_for_syntax() {
     refused(options);
 }
 
-/// A "%" in a target is the start of `pct-encoded`, `"%" HEXDIG HEXDIG`
-/// (RFC 3986 §2.1), and never a character of its own.
+/// A "%" in a target is the start of `pct-encoded`, `"%" HEXDIG HEXDIG` (RFC 3986 §2.1), and never
+/// a character of its own.
 #[test]
 fn a_percent_sign_must_begin_a_percent_encoded_octet() {
     for path in [

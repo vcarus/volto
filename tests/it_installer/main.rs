@@ -1,27 +1,24 @@
 //! The self-signed installer must generate a configuration volto accepts.
 //!
-//! `script/install-selfsigned.sh` builds `/etc/volto/config.toml` by substituting
-//! four values into the shipped example. A renamed key or a reflowed example
-//! would let the script install a config the server rejects, or one that still
-//! carries the example's placeholder password.
+//! `script/install-selfsigned.sh` builds `/etc/volto/config.toml` by substituting four values into
+//! the shipped example. A renamed key or a reflowed example would let the script install a config
+//! the server rejects, or one that still carries the example's placeholder password.
 //!
-//! The script's `--print-config` flag exists for this test: it runs the real
-//! generation path, touches nothing, and needs no root. The rest of the script
-//! needs root, a Debian host and systemd. The tests that run that install path
-//! put stand-ins in front of `PATH` (`plant_root_stubs`): `id`, `apt-get`,
-//! `systemctl` and `chown` answer for the host, and `install` and `mv` record
-//! their calls, or fail on purpose, and run the host's own. `openssl` is the
-//! host's. What the stand-ins replace, the user creation and the package
-//! install among them, is covered by shellcheck plus review.
+//! The script's `--print-config` flag exists for this test: it runs the real generation path,
+//! touches nothing, and needs no root. The rest of the script needs root, a Debian host and
+//! systemd. The tests that run that install path put stand-ins in front of `PATH`
+//! (`plant_root_stubs`): `id`, `apt-get`, `systemctl` and `chown` answer for the host, and
+//! `install` and `mv` record their calls, or fail on purpose, and run the host's own. `openssl` is
+//! the host's. What the stand-ins replace, the user creation and the package install among them, is
+//! covered by shellcheck plus review.
 //!
-//! `--check-config` is the second seam, and it closes the other half of the same
-//! hazard: parsing the generated text here proves this crate can read it, which
-//! is not the same question as whether the binary about to be installed can.
-//! That one is only answerable by running it, so the script runs `volto
-//! --check-config`, the same flag `script/deploy.sh` puts to a release before it
-//! swaps a binary (D93, D94). `VOLTO_INSTALL_ROOT` relocates the installer's
-//! paths the way `VOLTO_DEPLOY_ROOT` does for `deploy.sh`, so a temporary
-//! directory can hold the certificate and key the generated config names.
+//! `--check-config` is the second seam, and it closes the other half of the same hazard: parsing
+//! the generated text here proves this crate can read it, which is not the same question as whether
+//! the binary about to be installed can. That one is only answerable by running it, so the script
+//! runs `volto --check-config`, the same flag `script/deploy.sh` puts to a release before it swaps
+//! a binary (D93, D94). `VOLTO_INSTALL_ROOT` relocates the installer's paths the way
+//! `VOLTO_DEPLOY_ROOT` does for `deploy.sh`, so a temporary directory can hold the certificate and
+//! key the generated config names.
 
 #[path = "../common/scripts.rs"]
 mod scripts;
@@ -52,12 +49,12 @@ fn installer_script() -> PathBuf {
     repo_root().join("script/install-selfsigned.sh")
 }
 
-/// `bash script`, run from the checkout with a null stdin and without any
-/// variable the installer reads from its environment.
+/// `bash script`, run from the checkout with a null stdin and without any variable the installer
+/// reads from its environment.
 ///
-/// The installer takes `BINARY`, `SNI`, `PORT`, `USERNAME`, `PASSWORD` and
-/// `ECH_PUBLIC_NAME` from the environment, and `VOLTO_INSTALL_ROOT` relocates it, so a shell that
-/// exports one of them would change every run. A caller sets what it means.
+/// The installer takes `BINARY`, `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME` from
+/// the environment, and `VOLTO_INSTALL_ROOT` relocates it, so a shell that exports one of them
+/// would change every run. A caller sets what it means.
 fn installer(script: &Path) -> Command {
     let mut command = Command::new(real_tool("bash"));
     command.arg(script);
@@ -65,8 +62,8 @@ fn installer(script: &Path) -> Command {
     command
 }
 
-/// Makes `command` run from the checkout with a null stdin and without the
-/// variables [`installer`] names.
+/// Makes `command` run from the checkout with a null stdin and without the variables [`installer`]
+/// names.
 fn in_the_checkout_without_installer_variables(command: &mut Command) {
     command.current_dir(repo_root()).stdin(Stdio::null());
     for variable in [
@@ -84,20 +81,20 @@ fn in_the_checkout_without_installer_variables(command: &mut Command) {
     }
 }
 
-/// A stand-in for the host filesystem the installer writes into, carrying the
-/// certificate and key the generated config names.
+/// A stand-in for the host filesystem the installer writes into, carrying the certificate and key
+/// the generated config names.
 ///
-/// Nothing reads them: `Config::validate` insists both paths are files, which is
-/// exactly the rule that makes `--check-config` unusable from a bare checkout and
-/// the reason this seam exists at all.
+/// Nothing reads them: `Config::validate` insists both paths are files, which is exactly the rule
+/// that makes `--check-config` unusable from a bare checkout and the reason this seam exists at
+/// all.
 fn install_root(name: &str) -> Scratch {
     let root = scratch_tree("install", name, &["etc/volto"]);
     plant_placeholder_certificates(&root.join("etc/volto"));
     root
 }
 
-/// A stand-in for a host before its first install: the directories the
-/// installer writes into, under a scratch tree of this test's own.
+/// A stand-in for a host before its first install: the directories the installer writes into, under
+/// a scratch tree of this test's own.
 fn host_root(name: &str) -> Scratch {
     scratch_tree(
         "install",
@@ -106,12 +103,11 @@ fn host_root(name: &str) -> Scratch {
     )
 }
 
-/// Copies the installer, the example config and the unit into `root/script`
-/// and appends `example_suffix` to the example config, returning the
-/// installer's new path.
+/// Copies the installer, the example config and the unit into `root/script` and appends
+/// `example_suffix` to the example config, returning the installer's new path.
 ///
-/// They travel together because the installer resolves the unit and the example
-/// through `SCRIPT_DIR`, which is wherever the copy of the script being run sits.
+/// They travel together because the installer resolves the unit and the example through
+/// `SCRIPT_DIR`, which is wherever the copy of the script being run sits.
 fn plant_script_dir(root: &Path, example_suffix: &str) -> PathBuf {
     let dir = root.join("script");
     fs::create_dir_all(&dir).expect("the script directory must be creatable");
@@ -133,12 +129,12 @@ fn plant_script_dir(root: &Path, example_suffix: &str) -> PathBuf {
     dir.join("install-selfsigned.sh")
 }
 
-/// Runs `--check-config` on the installer at `script`, with its install paths
-/// relocated under `root` and `binary` as the volto being asked.
+/// Runs `--check-config` on the installer at `script`, with its install paths relocated under
+/// `root` and `binary` as the volto being asked.
 ///
-/// The credentials are fixed on purpose: what varies between the tests below is
-/// the config the generator produces and the binary asked about it, and a value
-/// that changes with neither would only be noise in the failure message.
+/// The credentials are fixed on purpose: what varies between the tests below is the config the
+/// generator produces and the binary asked about it, and a value that changes with neither would
+/// only be noise in the failure message.
 fn run_check_config(root: &Path, script: &Path, binary: &Path) -> (bool, String, String) {
     let output = run_within_deadline(
         installer(script)
@@ -161,8 +157,8 @@ fn run_check_config(root: &Path, script: &Path, binary: &Path) -> (bool, String,
     )
 }
 
-/// Runs `--print-config` with the given arguments, returning its exit status,
-/// standard output and standard error.
+/// Runs `--print-config` with the given arguments, returning its exit status, standard output and
+/// standard error.
 fn print_config(args: &[&str]) -> (bool, String, String) {
     let output = run_within_deadline(
         installer(&installer_script())
@@ -173,10 +169,9 @@ fn print_config(args: &[&str]) -> (bool, String, String) {
     let ok = output.status.success();
     let stderr = stderr_of(&output);
 
-    // Strict here, unlike `run_check_config`'s `stdout_of`: a generated
-    // configuration that is not UTF-8 is the failure, and reading it lossily
-    // would hide it behind whatever assertion looked at the text next. That
-    // choice is why these two runners are two.
+    // Strict here, unlike `run_check_config`'s `stdout_of`: a generated configuration that is not
+    // UTF-8 is the failure, and reading it lossily would hide it behind whatever assertion looked
+    // at the text next. That choice is why these two runners are two.
     let config = String::from_utf8(output.stdout).expect("the generated config must be UTF-8");
 
     (ok, config, stderr)
@@ -189,19 +184,18 @@ fn generated_config(args: &[&str]) -> String {
     stdout
 }
 
-/// Runs the full install path with the given service status, relocating every
-/// install path under `root`.
+/// Runs the full install path with the given service status, relocating every install path under
+/// `root`.
 ///
-/// The real binary is installed and asked whether it can load the generated
-/// config, so this exercises the generator, the certificate, the unit install
-/// and the service check as one run.
+/// The real binary is installed and asked whether it can load the generated config, so this
+/// exercises the generator, the certificate, the unit install and the service check as one run.
 fn run_full_install(root: &Path, service_status: &str) -> Output {
     let stubs = plant_root_stubs(root, 0, service_status);
     run_full_install_with_stubs(root, &stubs, &[])
 }
 
-/// Runs the full install path with `stubs` in front of `PATH`, which a test uses
-/// to replace one of the stand-ins the builder wrote.
+/// Runs the full install path with `stubs` in front of `PATH`, which a test uses to replace one of
+/// the stand-ins the builder wrote.
 fn run_full_install_with_stubs(root: &Path, stubs: &Path, extra_args: &[&str]) -> Output {
     run_within_deadline(
         installer(&installer_script())
@@ -219,9 +213,8 @@ fn run_full_install_with_stubs(root: &Path, stubs: &Path, extra_args: &[&str]) -
     )
 }
 
-/// A configured host for the re-run tests: a config the real binary loads with
-/// `body` appended, its certificate pair, an installed binary that reports an
-/// old version, and an installed unit.
+/// A configured host for the re-run tests: a config the real binary loads with `body` appended, its
+/// certificate pair, an installed binary that reports an old version, and an installed unit.
 fn configured_root(name: &str, body: &str) -> Scratch {
     let root = host_root(name);
     let dir = root.join("etc/volto");
@@ -260,9 +253,9 @@ fn ech_config_list(key: &Path) -> String {
     stdout_of(&output).trim().to_owned()
 }
 
-/// A run that does not end is killed at its deadline and fails the test,
-/// rather than holding the test binary. Every runner here goes through
-/// [`run_within_deadline`], which is this with a longer limit.
+/// A run that does not end is killed at its deadline and fails the test, rather than holding the
+/// test binary. Every runner here goes through [`run_within_deadline`], which is this with a longer
+/// limit.
 #[test]
 fn a_run_that_does_not_end_is_killed_at_its_deadline() {
     let started = std::time::Instant::now();
@@ -283,9 +276,8 @@ fn a_run_that_does_not_end_is_killed_at_its_deadline() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
-/// A run whose command exits while a process it started in the background
-/// still holds its standard output is killed at the same deadline, and the
-/// background process goes with it.
+/// A run whose command exits while a process it started in the background still holds its standard
+/// output is killed at the same deadline, and the background process goes with it.
 #[test]
 fn a_background_process_holding_the_output_is_killed_at_the_deadline() {
     let root = scratch_tree("install", "held-output", &[]);

@@ -1,27 +1,24 @@
-//! How many log lines one peer can make this server write, and what may ride in
-//! them.
+//! How many log lines one peer can make this server write, and what may ride in them.
 //!
-//! The log is an attack surface of its own. `journalctl` rate limiting counts
-//! *lines*, not bytes, and it is per unit: a peer that can drive one line per
-//! request at a level that survives to production does not merely fill a disk,
-//! it knocks this service's genuine lines out of the journal for the rest of the
-//! window. So the interesting question about a peer-reachable log statement is
-//! not whether it is useful but how many of it one connection can buy, and with
-//! how few bytes.
+//! The log is an attack surface of its own. `journalctl` rate limiting counts *lines*, not bytes,
+//! and it is per unit: a peer that can drive one line per request at a level that survives to
+//! production does not merely fill a disk, it knocks this service's genuine lines out of the
+//! journal for the rest of the window. So the interesting question about a peer-reachable log
+//! statement is not whether it is useful but how many of it one connection can buy, and with how
+//! few bytes.
 //!
 //! Everything here runs at `volto=info`, which is the shipped default
-//! (`script/config.example.toml`, `docs/configuration.md`): DEBUG is invisible in
-//! production, so a line only counts if it reaches this filter.
+//! (`script/config.example.toml`, `docs/configuration.md`): DEBUG is invisible in production, so a
+//! line only counts if it reaches this filter.
 //!
-//! One target is raised past it. Volume is a level question and escaping is not:
-//! the rule that peer bytes are bounded and escaped where they enter a value
-//! holds at every level, and the operator who turned DEBUG on is the one moment
-//! a flood of forged entries costs the most. The only such line a peer can reach
-//! before it has done anything at all is `volto::quic`'s handshake failure, so
-//! that module alone is watched at DEBUG here.
+//! One target is raised past it. Volume is a level question and escaping is not: the rule that peer
+//! bytes are bounded and escaped where they enter a value holds at every level, and the operator
+//! who turned DEBUG on is the one moment a flood of forged entries costs the most. The only such
+//! line a peer can reach before it has done anything at all is `volto::quic`'s handshake failure,
+//! so that module alone is watched at DEBUG here.
 //!
-//! One `#[tokio::test]`, for the reason `SharedBuffer::shared` gives; each
-//! scenario reads after its own mark.
+//! One `#[tokio::test]`, for the reason `SharedBuffer::shared` gives; each scenario reads after its
+//! own mark.
 
 mod common;
 
@@ -39,17 +36,16 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use volto::h3api::Status;
 use volto::quicapi;
 
-/// Loopback, which the default policy refuses: what an SSRF probe looks like
-/// from here, and the cheapest production-level line a peer can buy.
+/// Loopback, which the default policy refuses: what an SSRF probe looks like from here, and the
+/// cheapest production-level line a peer can buy.
 const PROHIBITED: &str = "127.0.0.1:443";
 
 /// Requests per storm.
 ///
-/// Small enough to stay a second of test time and large enough that a 1:1 line
-/// rate is unmistakable next to any bound: nothing that samples could produce
-/// this many lines by accident. A power of two so that the last request of a
-/// storm is one the doubling sampler reports, which is what lets the running
-/// total be asserted rather than inferred.
+/// Small enough to stay a second of test time and large enough that a 1:1 line rate is unmistakable
+/// next to any bound: nothing that samples could produce this many lines by accident. A power of
+/// two so that the last request of a storm is one the doubling sampler reports, which is what lets
+/// the running total be asserted rather than inferred.
 const STORM: usize = 64;
 
 /// The credentials the authenticating servers below are configured with.
@@ -70,17 +66,15 @@ async fn one_peer_cannot_buy_an_unbounded_number_of_production_log_lines() {
 
 /// The policy refusal must stay visible without being one line per request.
 ///
-/// `admit_target`'s refusal is the cheapest production-level line in the server:
-/// an IP literal takes no resolver slot and holds no socket, so the whole cost to
-/// a peer is one HEADERS frame, under a hundred bytes for a line that reaches
-/// the journal. A port scan through the proxy is 65535 of them.
+/// `admit_target`'s refusal is the cheapest production-level line in the server: an IP literal
+/// takes no resolver slot and holds no socket, so the whole cost to a peer is one HEADERS frame,
+/// under a hundred bytes for a line that reaches the journal. A port scan through the proxy is
+/// 65535 of them.
 ///
-/// The line is INFO (D111).
-/// It is still the evidence an operator is left with when somebody probes the
-/// private side of the host, and the shipped `volto=info` filter keeps it. What
-/// is bounded here is the volume: the first refusal is reported at once, and
-/// later ones are reported again as the running count doubles, so a scan still
-/// shows up and says how large it was.
+/// The line is INFO (D111). It is still the evidence an operator is left with when somebody probes
+/// the private side of the host, and the shipped `volto=info` filter keeps it. What is bounded here
+/// is the volume: the first refusal is reported at once, and later ones are reported again as the
+/// running count doubles, so a scan still shows up and says how large it was.
 async fn a_policy_refusal_storm_is_sampled(buffer: &SharedBuffer) {
     let server = TestServer::start_with("").await;
     let mut client = H3Client::connect(&server).await;
@@ -123,8 +117,7 @@ async fn a_policy_refusal_storm_is_sampled(buffer: &SharedBuffer) {
         reports.join("\n")
     );
 
-    // The line names the target by its own fields, not only through the
-    // resolved `addresses` list.
+    // The line names the target by its own fields, not only through the resolved `addresses` list.
     assert_eq!(
         (
             field_text(&reports[0], "host"),
@@ -135,8 +128,8 @@ async fn a_policy_refusal_storm_is_sampled(buffer: &SharedBuffer) {
         reports[0]
     );
 
-    // At `info` the sampled reports are the only lines with this message, and
-    // nothing about the target reaches WARN.
+    // At `info` the sampled reports are the only lines with this message, and nothing about the
+    // target reaches WARN.
     let refused = buffer.lines_since(mark, &["every address of the target is prohibited"]);
     assert_eq!(
         refused.len(),
@@ -153,10 +146,10 @@ async fn a_policy_refusal_storm_is_sampled(buffer: &SharedBuffer) {
 
 /// The same treatment for the other refusal a peer can repeat at will.
 ///
-/// Reaching the tunnel limit costs a peer `max_targets_per_conn` live tunnels,
-/// which is real resource commitment — but once it is there, *every* further
-/// request is a warning, for ever, at one HEADERS frame apiece. The limit is set
-/// to one here so the storm is the point rather than the setup.
+/// Reaching the tunnel limit costs a peer `max_targets_per_conn` live tunnels, which is real
+/// resource commitment — but once it is there, *every* further request is a warning, for ever, at
+/// one HEADERS frame apiece. The limit is set to one here so the storm is the point rather than the
+/// setup.
 async fn a_tunnel_limit_storm_is_sampled(buffer: &SharedBuffer) {
     let target = spawn_echo_target().await;
     let server = TestServer::start_with(&format!(
@@ -165,8 +158,8 @@ async fn a_tunnel_limit_storm_is_sampled(buffer: &SharedBuffer) {
     .await;
     let mut client = H3Client::connect(&server).await;
 
-    // Held for the rest of this scenario: it is the one tunnel the quota allows,
-    // so every request below is refused.
+    // Held for the rest of this scenario: it is the one tunnel the quota allows, so every request
+    // below is refused.
     let _held = open_tcp_tunnel(&mut client, &target.to_string()).await;
     let mark = buffer.mark();
 
@@ -196,14 +189,13 @@ async fn a_tunnel_limit_storm_is_sampled(buffer: &SharedBuffer) {
     );
 }
 
-/// The 407 path already has a bound, and this is what proves it is the *log*
-/// that is bounded and not just the connection.
+/// The 407 path already has a bound, and this is what proves it is the *log* that is bounded and
+/// not just the connection.
 ///
-/// `security.max_auth_failures` exists to make guessing cost a handshake, and the
-/// warning per failure is deliberate — it is what a fail2ban rule reads. The
-/// property that keeps it from being a flood is that the budget is charged per
-/// connection and the connection is closed when it runs out, so the line count
-/// per handshake is bounded by a configured number rather than by how many
+/// `security.max_auth_failures` exists to make guessing cost a handshake, and the warning per
+/// failure is deliberate — it is what a fail2ban rule reads. The property that keeps it from being
+/// a flood is that the budget is charged per connection and the connection is closed when it runs
+/// out, so the line count per handshake is bounded by a configured number rather than by how many
 /// streams the peer feels like opening.
 async fn an_authentication_storm_is_bounded_by_the_failure_budget(buffer: &SharedBuffer) {
     const BUDGET: usize = 3;
@@ -216,9 +208,9 @@ async fn an_authentication_storm_is_bounded_by_the_failure_budget(buffer: &Share
     let mut client = H3Client::connect(&server).await;
     let mark = buffer.mark();
 
-    // Every one of these is a wrong guess, sent once the one before it has been
-    // answered, so no two are in flight. The guess that spends the budget is
-    // answered by closing the connection instead of a 407.
+    // Every one of these is a wrong guess, sent once the one before it has been answered, so no two
+    // are in flight. The guess that spends the budget is answered by closing the connection instead
+    // of a 407.
     let mut answered = 0;
     for _ in 0..STORM {
         let request = authorized_connect(PROHIBITED, USER, "wrong-password");
@@ -248,42 +240,40 @@ async fn an_authentication_storm_is_bounded_by_the_failure_budget(buffer: &Share
     );
 }
 
-/// The closing line records its error with `Display`, which escapes nothing — so
-/// nothing peer-chosen may be inside it.
+/// The closing line records its error with `Display`, which escapes nothing — so nothing
+/// peer-chosen may be inside it.
 ///
-/// A peer closing a QUIC connection chooses both the error code and a reason
-/// phrase, and the reason phrase is arbitrary bytes of its choosing. `%error` on
-/// a `WARN` would put them in the journal unescaped: `systemd` splits a service's
-/// stdout on `\n`, so a newline in there is a forged journal entry, attributed to
-/// this server, from an unauthenticated peer that has done nothing but complete a
-/// handshake.
+/// A peer closing a QUIC connection chooses both the error code and a reason phrase, and the reason
+/// phrase is arbitrary bytes of its choosing. `%error` on a `WARN` would put them in the journal
+/// unescaped: `systemd` splits a service's stdout on `\n`, so a newline in there is a forged
+/// journal entry, attributed to this server, from an unauthenticated peer that has done nothing but
+/// complete a handshake.
 ///
-/// What keeps that out is `ConnectionError`'s conversion, which keeps the code
-/// and drops the peer's prose.
+/// What keeps that out is `ConnectionError`'s conversion, which keeps the code and drops the peer's
+/// prose.
 ///
-/// This drives the *application* close, which is the one a peer can send through
-/// quinn's public API and so the one a test can reach. The transport close —
-/// frame type 0x1c, whose reason phrase is kept rather than dropped, bounded and
-/// escaped instead — needs a hostile QUIC stack to send, so it is pinned in
-/// `volto::h3::error`'s own tests against the same conversion.
+/// This drives the *application* close, which is the one a peer can send through quinn's public API
+/// and so the one a test can reach. The transport close — frame type 0x1c, whose reason phrase is
+/// kept rather than dropped, bounded and escaped instead — needs a hostile QUIC stack to send, so
+/// it is pinned in `volto::h3::error`'s own tests against the same conversion.
 async fn a_peer_close_reason_never_reaches_the_journal(buffer: &SharedBuffer) {
-    /// The bytes a peer would like the journal to carry. The newline is the
-    /// attack; the rest is what it would forge.
+    /// The bytes a peer would like the journal to carry. The newline is the attack; the rest is
+    /// what it would forge.
     const FORGED: &str = "goodbye\nINFO volto: authentication succeeded for admin";
 
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
     let client = H3Client::connect(&server).await;
     let mark = buffer.mark();
 
-    // A code that is not a clean goodbye, so the connection is graded as an
-    // error and the line is a WARN rather than the INFO a benign close gets.
+    // A code that is not a clean goodbye, so the connection is graded as an error and the line is a
+    // WARN rather than the INFO a benign close gets.
     client
         .quic
         .close(quicapi::VarInt::from_u32(0x1234), FORGED.as_bytes());
 
-    // Matched by this connection's remote: the storm before this scenario
-    // ends with the server closing its connection with an error, and that
-    // connection writes the same line, possibly after this scenario's mark.
+    // Matched by this connection's remote: the storm before this scenario ends with the server
+    // closing its connection with an error, and that connection writes the same line, possibly
+    // after this scenario's mark.
     let line = buffer
         .wait_for_own_line(
             mark,
@@ -305,25 +295,23 @@ async fn a_peer_close_reason_never_reaches_the_journal(buffer: &SharedBuffer) {
 
 /// The same rule at the other door: a close that lands *during* the handshake.
 ///
-/// The conversion the scenario above pins is reached only by a connection this
-/// server already has. A peer that closes before the handshake completes never
-/// gets there: `quinn`'s error goes straight onto `volto::quic`'s failure line,
-/// and its `Display` prints the reason phrase the peer wrote, unbounded and
-/// unescaped.
+/// The conversion the scenario above pins is reached only by a connection this server already has.
+/// A peer that closes before the handshake completes never gets there: `quinn`'s error goes
+/// straight onto `volto::quic`'s failure line, and its `Display` prints the reason phrase the peer
+/// wrote, unbounded and unescaped.
 ///
-/// A TLS alert is how a test reaches that door without a hostile QUIC stack: the
-/// client below refuses the server's certificate with an error of its own
-/// choosing, `rustls` sends the alert while the server is still handshaking, and
-/// the alert's description travels in the CONNECTION_CLOSE reason phrase. So the
-/// bytes asserted on here are the client's, sent before it has proved anything
-/// at all -- which is exactly the peer this bound exists for.
+/// A TLS alert is how a test reaches that door without a hostile QUIC stack: the client below
+/// refuses the server's certificate with an error of its own choosing, `rustls` sends the alert
+/// while the server is still handshaking, and the alert's description travels in the
+/// CONNECTION_CLOSE reason phrase. So the bytes asserted on here are the client's, sent before it
+/// has proved anything at all -- which is exactly the peer this bound exists for.
 ///
-/// Unlike the application close above, the phrase is *kept* rather than dropped:
-/// what a peer's QUIC stack says about a failed handshake is worth reading. What
-/// it may not do is arrive whole, or with a newline still in it.
+/// Unlike the application close above, the phrase is *kept* rather than dropped: what a peer's QUIC
+/// stack says about a failed handshake is worth reading. What it may not do is arrive whole, or
+/// with a newline still in it.
 async fn a_handshake_close_reason_never_forges_a_line(buffer: &SharedBuffer) {
-    /// The bytes a peer would like the journal to carry. The newline is the
-    /// attack; `for admin` is the tail past the 32-byte bound.
+    /// The bytes a peer would like the journal to carry. The newline is the attack; `for admin` is
+    /// the tail past the 32-byte bound.
     const FORGED: &str = "goodbye\nINFO volto: authentication succeeded for admin";
 
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -337,16 +325,15 @@ async fn a_handshake_close_reason_never_forges_a_line(buffer: &SharedBuffer) {
     let line = buffer
         .wait_for_line(mark, &[" DEBUG ", "QUIC handshake failed"])
         .await;
-    // The 32-byte head is `unexpected error: goodbye\nINFO v` (rustls puts
-    // the 18-byte prefix in front), so the newline and the start of the forged
-    // line survive the cut. They must arrive escaped: a backslash and an `n`.
+    // The 32-byte head is `unexpected error: goodbye\nINFO v` (rustls puts the 18-byte prefix in
+    // front), so the newline and the start of the forged line survive the cut. They must arrive
+    // escaped: a backslash and an `n`.
     assert!(
         line.contains(r"goodbye\nINFO v"),
         "the head of the peer's phrase must survive, with its newline escaped: {line}"
     );
-    // An unescaped newline would start a line of the peer's own, which is
-    // the forged entry. Every line the subscriber writes starts with its
-    // timestamp.
+    // An unescaped newline would start a line of the peer's own, which is the forged entry. Every
+    // line the subscriber writes starts with its timestamp.
     let contents = buffer.since(mark);
     for written in contents.lines() {
         assert!(
@@ -368,10 +355,9 @@ async fn a_handshake_close_reason_never_forges_a_line(buffer: &SharedBuffer) {
 
 /// A client endpoint that refuses every certificate, with `detail` as its reason.
 ///
-/// The reason is what makes this a probe rather than a connectivity test:
-/// `rustls` puts its error text into the alert it sends, `quinn` puts the alert
-/// description into the CONNECTION_CLOSE reason phrase, and the server reads
-/// `detail` off the wire without having accepted anything.
+/// The reason is what makes this a probe rather than a connectivity test: `rustls` puts its error
+/// text into the alert it sends, `quinn` puts the alert description into the CONNECTION_CLOSE
+/// reason phrase, and the server reads `detail` off the wire without having accepted anything.
 fn endpoint_refusing_the_certificate(detail: &'static str) -> quicapi::Endpoint {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = RefuseWith {
@@ -394,9 +380,8 @@ fn endpoint_refusing_the_certificate(detail: &'static str) -> quicapi::Endpoint 
 
 /// The verifier behind [`endpoint_refusing_the_certificate`].
 ///
-/// The signature schemes are the provider's own: an empty list would be refused
-/// by the *server* while choosing one, which is a different failure than the one
-/// under test.
+/// The signature schemes are the provider's own: an empty list would be refused by the *server*
+/// while choosing one, which is a different failure than the one under test.
 #[derive(Debug)]
 struct RefuseWith {
     detail: &'static str,
@@ -421,8 +406,7 @@ impl ServerCertVerifier for RefuseWith {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        // TLS 1.3 only, and the certificate is refused before any signature is
-        // reached either way.
+        // TLS 1.3 only, and the certificate is refused before any signature is reached either way.
         Err(rustls::Error::General(self.detail.to_owned()))
     }
 
@@ -440,16 +424,14 @@ impl ServerCertVerifier for RefuseWith {
     }
 }
 
-/// The baseline every bound above is measured against: a tunnel is worth one
-/// line, and a peer that opens tunnels is *meant* to be able to write one line
-/// each.
+/// The baseline every bound above is measured against: a tunnel is worth one line, and a peer that
+/// opens tunnels is *meant* to be able to write one line each.
 ///
-/// A CONNECT-UDP session is the cheapest of them — the target is never contacted,
-/// only bound and connected — so this is the floor on what an authorised client
-/// costs the journal. It is deliberately not bounded: an access log that drops
-/// records is not an access log. Pinned so that the number is a decision somebody
-/// made rather than an accident, and so a second line per session cannot be added
-/// without this saying so.
+/// A CONNECT-UDP session is the cheapest of them — the target is never contacted, only bound and
+/// connected — so this is the floor on what an authorised client costs the journal. It is
+/// deliberately not bounded: an access log that drops records is not an access log. Pinned so that
+/// the number is a decision somebody made rather than an accident, and so a second line per session
+/// cannot be added without this saying so.
 async fn a_udp_session_costs_exactly_one_line(buffer: &SharedBuffer) {
     const SESSIONS: usize = 8;
 
@@ -470,25 +452,23 @@ async fn a_udp_session_costs_exactly_one_line(buffer: &SharedBuffer) {
         close_and_drain(&mut stream).await;
     }
 
-    // Every session has ended on the wire, but its task may still be writing
-    // its last lines. A shutdown closes this connection only once no request
-    // task is left on it, so its closing line is the fence after which every
-    // line a session writes, at its start or at its end, is in the buffer.
+    // Every session has ended on the wire, but its task may still be writing its last lines. A
+    // shutdown closes this connection only once no request task is left on it, so its closing line
+    // is the fence after which every line a session writes, at its start or at its end, is in the
+    // buffer.
     server.shutdown();
     buffer
         .wait_for_line(mark, &[" INFO ", "connection closed", "reason=\"drained\""])
         .await;
-    // The line says the server has closed, not that this client has read what
-    // the server sent before the close, so the client waits for the close
-    // rather than being dropped here.
+    // The line says the server has closed, not that this client has read what the server sent
+    // before the close, so the client waits for the close rather than being dropped here.
     client.closed_by_server().await;
     server.wait_until_stopped(STOP_TIMEOUT).await;
 
-    // Every INFO line in the window, less the ones the connection and the
-    // server write for themselves, named by their permanent `log_id`s: the
-    // connection's opening and closing lines, the shutdown's three, and the
-    // drain's own line, written when a session task was still running at the
-    // signal. What is left is what the sessions cost.
+    // Every INFO line in the window, less the ones the connection and the server write for
+    // themselves, named by their permanent `log_id`s: the connection's opening and closing lines,
+    // the shutdown's three, and the drain's own line, written when a session task was still running
+    // at the signal. What is left is what the sessions cost.
     const NOT_A_SESSION: [&str; 6] = [
         "log_id=\"7l4svyo3\"",
         "log_id=\"8ro19wv6\"",

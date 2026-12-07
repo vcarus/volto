@@ -1,10 +1,10 @@
 //! A `bauta` in front of a [`TestServer`], for the tests of the client.
 //!
-//! The client's SOCKS5 listener runs in the test's runtime. A test speaks
-//! SOCKS5 to it, as Surge does.
+//! The client's SOCKS5 listener runs in the test's runtime. A test speaks SOCKS5 to it, as Surge
+//! does.
 //!
-//! A `bauta` runs on the default datapath, Network.framework on macOS, unless
-//! the test names one or [`DATAPATH_VARIABLE`] is set for the run.
+//! A `bauta` runs on the default datapath, Network.framework on macOS, unless the test names one or
+//! [`DATAPATH_VARIABLE`] is set for the run.
 
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -35,12 +35,11 @@ impl Drop for Bauta {
     }
 }
 
-/// The variable that has every `bauta` a test starts without naming a
-/// datapath run on the one it names, such as `socket`. Only the tests read it.
+/// The variable that has every `bauta` a test starts without naming a datapath run on the one it
+/// names, such as `socket`. Only the tests read it.
 pub const DATAPATH_VARIABLE: &str = "VOLTO_TEST_DATAPATH";
 
-/// The datapaths of this system, the default first, for a test that runs on
-/// each.
+/// The datapaths of this system, the default first, for a test that runs on each.
 pub const DATAPATHS: &[&str] = if cfg!(target_os = "macos") {
     &["network-framework", "socket"]
 } else {
@@ -53,8 +52,7 @@ pub const OBFUSCATION_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
 /// Another `obfuscation_key`: base64 of the bytes 32 to 63.
 pub const OTHER_OBFUSCATION_KEY: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
 
-/// The `[server]` line that sets `key` as `obfuscation_key`, in a server's
-/// file or in `bauta`'s.
+/// The `[server]` line that sets `key` as `obfuscation_key`, in a server's file or in `bauta`'s.
 pub fn obfuscation(key: &str) -> String {
     format!("obfuscation_key = \"{key}\"\n")
 }
@@ -67,14 +65,14 @@ pub fn with_obfuscation(text: &str, key: &str) -> String {
 /// The `[log]` section [`config_text`] writes.
 const DEBUG_LOG: &str = "[log]\nlevel = \"debug\"\n";
 
-/// `text`, a configuration [`config_text`] wrote, without its `[log]`
-/// section, so at the level the binary has when the file names none.
+/// `text`, a configuration [`config_text`] wrote, without its `[log]` section, so at the level the
+/// binary has when the file names none.
 pub fn at_default_log_level(text: &str) -> String {
     text.replacen(DEBUG_LOG, "", 1)
 }
 
-/// Connects to the SOCKS5 listener at `addr`, offers only the method that needs
-/// no authentication, and returns the socket once the listener has chosen it.
+/// Connects to the SOCKS5 listener at `addr`, offers only the method that needs no authentication,
+/// and returns the socket once the listener has chosen it.
 pub async fn greet(addr: SocketAddr) -> TcpStream {
     let mut socket = TcpStream::connect(addr).await.expect("reach the listener");
     socket
@@ -90,8 +88,8 @@ pub async fn greet(addr: SocketAddr) -> TcpStream {
     socket
 }
 
-/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and
-/// returns the socket once the answer is success.
+/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and returns the socket
+/// once the answer is success.
 pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
     let SocketAddr::V4(target) = target else {
         panic!("an IPv4 target");
@@ -110,8 +108,8 @@ pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
     socket
 }
 
-/// Opens a UDP association through `bauta`, and returns its TCP connection
-/// and the address the association takes datagrams on.
+/// Opens a UDP association through `bauta`, and returns its TCP connection and the address the
+/// association takes datagrams on.
 pub async fn associate(bauta: &Bauta) -> (TcpStream, SocketAddr) {
     let mut control = greet(bauta.addr).await;
     // UDP ASSOCIATE, with the address 0.0.0.0:0 the client does not know yet.
@@ -141,8 +139,8 @@ pub async fn client_socket() -> UdpSocket {
 /// The length of the SOCKS5 UDP header that names an IPv4 target.
 pub const UDP_HEADER: usize = 10;
 
-/// `payload` behind the SOCKS5 UDP header that names `target`, an IPv4
-/// address: a datagram for an association.
+/// `payload` behind the SOCKS5 UDP header that names `target`, an IPv4 address: a datagram for an
+/// association.
 pub fn udp_datagram(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
     let SocketAddr::V4(target) = target else {
         panic!("an IPv4 target");
@@ -155,8 +153,7 @@ pub fn udp_datagram(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
     datagram
 }
 
-/// `datagram`, recorded on the wire under [`OBFUSCATION_KEY`], as its
-/// receiver unmasks it.
+/// `datagram`, recorded on the wire under [`OBFUSCATION_KEY`], as its receiver unmasks it.
 pub fn unmasked(datagram: &[u8]) -> Vec<u8> {
     use serde::Deserialize as _;
 
@@ -176,9 +173,9 @@ fn fingerprint(ca: &CertificateDer<'_>) -> String {
         .collect()
 }
 
-/// A configuration file for a `bauta` in front of the server at `addr` whose
-/// certificate is `ca`, with `password` and a SOCKS5 listener on `listen`, on
-/// the datapath [`DATAPATH_VARIABLE`] names or else the default.
+/// A configuration file for a `bauta` in front of the server at `addr` whose certificate is `ca`,
+/// with `password` and a SOCKS5 listener on `listen`, on the datapath [`DATAPATH_VARIABLE`] names
+/// or else the default.
 pub fn config_text(
     addr: SocketAddr,
     ca: &CertificateDer<'_>,
@@ -227,8 +224,7 @@ pub async fn start_bauta(server: &TestServer, password: &str) -> Bauta {
     start_bauta_at(server.addr, &server.ca, password).await
 }
 
-/// Starts a `bauta` in front of the server at `addr` whose certificate is
-/// `ca`, sending `password`.
+/// Starts a `bauta` in front of the server at `addr` whose certificate is `ca`, sending `password`.
 pub async fn start_bauta_at(addr: SocketAddr, ca: &CertificateDer<'_>, password: &str) -> Bauta {
     start_bauta_with(
         TempDir::new("bauta"),
@@ -249,14 +245,14 @@ pub async fn start_bauta_on(server: &TestServer, datapath: &str) -> Bauta {
     start_bauta_with(TempDir::new("bauta"), &text).await
 }
 
-/// Starts a `bauta` with the configuration `text`, written to a file in
-/// `dir`, which the returned value holds.
+/// Starts a `bauta` with the configuration `text`, written to a file in `dir`, which the returned
+/// value holds.
 pub async fn start_bauta_with(dir: TempDir, text: &str) -> Bauta {
     start_bauta_in(&tokio::runtime::Handle::current(), dir, text).await
 }
 
-/// [`start_bauta_with`], with the client bound and run on `runtime`, so that
-/// its listener, its endpoint and every task it spawns are `runtime`'s.
+/// [`start_bauta_with`], with the client bound and run on `runtime`, so that its listener, its
+/// endpoint and every task it spawns are `runtime`'s.
 pub async fn start_bauta_in(runtime: &tokio::runtime::Handle, dir: TempDir, text: &str) -> Bauta {
     let path = write_config(&dir, text);
     let config = Config::load(&path).expect("the configuration loads");
@@ -278,8 +274,8 @@ pub async fn start_bauta_in(runtime: &tokio::runtime::Handle, dir: TempDir, text
     }
 }
 
-/// A child process that is killed and reaped when dropped, so a test that
-/// fails while it runs leaves no process behind.
+/// A child process that is killed and reaped when dropped, so a test that fails while it runs
+/// leaves no process behind.
 pub struct KillOnDrop(pub std::process::Child);
 
 impl Drop for KillOnDrop {
@@ -289,8 +285,7 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// The exit status of `child` once it has exited, or `None` if it is still
-/// running after `within`.
+/// The exit status of `child` once it has exited, or `None` if it is still running after `within`.
 pub fn exit_within(
     child: &mut std::process::Child,
     within: std::time::Duration,

@@ -1,27 +1,23 @@
-//! The client `bauta` in the path: each scenario here is the counterpart of
-//! one in `it_bench.rs`, with the same knobs, sizes, targets and unit, so the
-//! two lines read side by side.
+//! The client `bauta` in the path: each scenario here is the counterpart of one in `it_bench.rs`,
+//! with the same knobs, sizes, targets and unit, so the two lines read side by side.
 //!
-//! The traffic goes from the test's SOCKS5 client to `bauta`, from `bauta` to
-//! the proxy over QUIC, and from the proxy to the target. `bauta` runs on a
-//! runtime of its own, [`bauta_runtime`], and its CPU is reported apart from
-//! the proxy's and the whole process's, as the `bauta` fields at the end of
-//! each line. The test's runtime keeps the SOCKS5 client and the targets.
+//! The traffic goes from the test's SOCKS5 client to `bauta`, from `bauta` to the proxy over QUIC,
+//! and from the proxy to the target. `bauta` runs on a runtime of its own, [`bauta_runtime`], and
+//! its CPU is reported apart from the proxy's and the whole process's, as the `bauta` fields at the
+//! end of each line. The test's runtime keeps the SOCKS5 client and the targets.
 //!
 //! The `bauta` here is configured as the one in daily use:
 //!
-//! * Its datagrams to the proxy are masked: both ends hold `obfuscation_key`.
-//!   `VOLTO_BENCH_MASK=0` runs without the key.
-//! * Its datapath is the one `VOLTO_TEST_DATAPATH` names, and otherwise the
-//!   system's default, which on macOS is Network.framework. That datapath's
-//!   work runs on dispatch queue threads, which [`BAUTA_THREAD`] does not
-//!   name, so the `bauta` figures count all of `bauta`'s work only on the
+//! * Its datagrams to the proxy are masked: both ends hold `obfuscation_key`. `VOLTO_BENCH_MASK=0`
+//!   runs without the key.
+//! * Its datapath is the one `VOLTO_TEST_DATAPATH` names, and otherwise the system's default, which
+//!   on macOS is Network.framework. That datapath's work runs on dispatch queue threads, which
+//!   [`BAUTA_THREAD`] does not name, so the `bauta` figures count all of `bauta`'s work only on the
 //!   socket datapath.
-//! * Its configuration names no log level, so it has the binary's default,
-//!   `info`. The level takes effect only in `src/bin/bauta/main.rs`, which
-//!   installs the subscriber, and this test binary installs none, so neither
-//!   `bauta` nor the proxy writes a line here. At `info` the binary writes
-//!   lines for a connection to the server and none for a tunnel or a datagram.
+//! * Its configuration names no log level, so it has the binary's default, `info`. The level takes
+//!   effect only in `src/bin/bauta/main.rs`, which installs the subscriber, and this test binary
+//!   installs none, so neither `bauta` nor the proxy writes a line here. At `info` the binary
+//!   writes lines for a connection to the server and none for a tunnel or a datagram.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -45,20 +41,18 @@ use crate::{
     spawn_tcp_sink, spawn_tcp_source, spawn_udp_burst_target, udp_direction,
 };
 
-/// Whether the datagrams between `bauta` and the proxy are masked: on unless
-/// `VOLTO_BENCH_MASK` is 0.
+/// Whether the datagrams between `bauta` and the proxy are masked: on unless `VOLTO_BENCH_MASK`
+/// is 0.
 fn masked() -> bool {
     env_u64("VOLTO_BENCH_MASK", 1) != 0
 }
 
-/// The datapath `bauta` runs on: the one `VOLTO_TEST_DATAPATH` names, or else
-/// the system's default.
+/// The datapath `bauta` runs on: the one `VOLTO_TEST_DATAPATH` names, or else the system's default.
 fn datapath() -> String {
     std::env::var(DATAPATH_VARIABLE).unwrap_or_else(|_| DATAPATHS[0].to_owned())
 }
 
-/// Starts the benchmark `name`, as [`begin`] does, and prints how its `bauta`
-/// runs.
+/// Starts the benchmark `name`, as [`begin`] does, and prints how its `bauta` runs.
 fn begin_bauta(name: &'static str) -> Bench {
     let bench = begin(name);
     let cpu = if cfg!(target_os = "linux") {
@@ -75,8 +69,8 @@ fn begin_bauta(name: &'static str) -> Bench {
     bench
 }
 
-/// A proxy with `extra` in its configuration, and a `bauta` in front of it on
-/// [`bauta_runtime`], the two masked unless the run says otherwise.
+/// A proxy with `extra` in its configuration, and a `bauta` in front of it on [`bauta_runtime`],
+/// the two masked unless the run says otherwise.
 async fn start(extra: &str) -> (TestServer, Bauta) {
     let mask = if masked() {
         obfuscation(OBFUSCATION_KEY)
@@ -157,8 +151,8 @@ async fn tcp_upload(total: usize) -> Rep {
     Rep::new(totals, total as f64, total as f64, 0.0, 0.0)
 }
 
-/// `count` SOCKS5 `CONNECT`s, one after the other, that each carry one
-/// request to the target and one response back, then close.
+/// `count` SOCKS5 `CONNECT`s, one after the other, that each carry one request to the target and
+/// one response back, then close.
 async fn tcp_exchange(count: u64) -> Rep {
     let (_server, bauta) = start(&format!(
         "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
@@ -176,8 +170,8 @@ async fn tcp_exchange(count: u64) -> Rep {
             .read_exact(&mut response)
             .await
             .expect("read the response");
-        // The FIN reaches the target, whose close comes back as the end of
-        // the response, so the whole path was built and torn down.
+        // The FIN reaches the target, whose close comes back as the end of the response, so the
+        // whole path was built and torn down.
         socket.shutdown().await.expect("end the request");
         let after = socket.read(&mut response).await.expect("read the end");
         assert_eq!(after, 0, "the response was not the one asked for");
@@ -192,11 +186,11 @@ async fn tcp_exchange(count: u64) -> Rep {
 // UDP
 // ---------------------------------------------------------------------------
 
-/// The length of the next datagram on `socket` from `relay`, read into
-/// `datagram`, or `None` once `idle` has fired or the socket has failed.
+/// The length of the next datagram on `socket` from `relay`, read into `datagram`, or `None` once
+/// `idle` has fired or the socket has failed.
 ///
-/// A datagram from any other sender is skipped: the socket's ephemeral port
-/// may have been another repetition's a moment ago.
+/// A datagram from any other sender is skipped: the socket's ephemeral port may have been another
+/// repetition's a moment ago.
 async fn next_from(
     socket: &UdpSocket,
     relay: SocketAddr,
@@ -216,13 +210,11 @@ async fn next_from(
     }
 }
 
-/// Sends `request` through the association at `relay` and waits for
-/// `answers` datagrams back.
+/// Sends `request` through the association at `relay` and waits for `answers` datagrams back.
 ///
-/// That opens the flow, and with it the session on the proxy, before a window
-/// does, as the counterparts open their sessions before theirs. A burst into
-/// a session the proxy has not set up yet is cut to the few datagrams it
-/// holds for it.
+/// That opens the flow, and with it the session on the proxy, before a window does, as the
+/// counterparts open their sessions before theirs. A burst into a session the proxy has not set up
+/// yet is cut to the few datagrams it holds for it.
 async fn open_flow(socket: &UdpSocket, relay: SocketAddr, request: &[u8], answers: usize) {
     socket
         .send_to(request, relay)
@@ -238,10 +230,9 @@ async fn open_flow(socket: &UdpSocket, relay: SocketAddr, request: &[u8], answer
     }
 }
 
-/// `count` datagrams of `size` bytes from the target to the SOCKS5 client,
-/// [`FLOW_BURST`] of them for each datagram of [`FLOW_ACK`] the client sends,
-/// through one association with one target: the counterpart of the flow
-/// scenario.
+/// `count` datagrams of `size` bytes from the target to the SOCKS5 client, [`FLOW_BURST`] of them
+/// for each datagram of [`FLOW_ACK`] the client sends, through one association with one target: the
+/// counterpart of the flow scenario.
 async fn udp_flow(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     let (_server, bauta) = start(ALLOW_PRIVATE).await;
     let (target, target_sent) = spawn_udp_burst_target(size, FLOW_BURST).await;
@@ -259,8 +250,7 @@ async fn udp_flow(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     let mut payload_bytes = 0u64;
     let mut datagram = vec![0u8; 65536];
 
-    // A single timer for the whole loop, reset in batches, as in the
-    // counterpart.
+    // A single timer for the whole loop, reset in batches, as in the counterpart.
     let idle = tokio::time::sleep(Duration::from_millis(400));
     tokio::pin!(idle);
 
@@ -302,8 +292,7 @@ async fn udp_flow(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     };
     let totals = window.close_at(end);
 
-    // What the target put on the wire inside the window, as in the
-    // counterpart.
+    // What the target put on the wire inside the window, as in the counterpart.
     let offered = (target_sent.load(Ordering::Relaxed) - opening).max(received);
     Rep::new(
         totals,
@@ -340,15 +329,14 @@ impl EchoSession {
         }
     }
 
-    /// Keeps one datagram in flight until `count` were sent or `budget` has
-    /// passed, and returns once the last echo has arrived.
+    /// Keeps one datagram in flight until `count` were sent or `budget` has passed, and returns
+    /// once the last echo has arrived.
     async fn run(mut self, count: u64, budget: Option<Duration>) -> EchoRun {
         let mut sent = 0u64;
         let mut received = 0u64;
         let mut payload_bytes = 0u64;
 
-        // As in the counterpart: it ends a repetition in which the session
-        // has lost its datagram.
+        // As in the counterpart: it ends a repetition in which the session has lost its datagram.
         let idle = tokio::time::sleep(Duration::from_millis(400));
         tokio::pin!(idle);
 
@@ -394,15 +382,14 @@ impl EchoSession {
     }
 }
 
-/// `sessions` sessions to one echo target, each with one datagram in flight:
-/// the counterpart of the echo scenario.
+/// `sessions` sessions to one echo target, each with one datagram in flight: the counterpart of the
+/// echo scenario.
 ///
-/// A session here is one SOCKS5 UDP association with one target. `bauta`
-/// carries each target of each association as a CONNECT-UDP request of its
-/// own, so each association is one session on `bauta`'s one connection to the
-/// proxy. One association per target is the shape a SOCKS5 client gives an
-/// application that has a UDP socket for each of its targets. `bauta` keeps
-/// at most [`volto::client::MAX_UDP_FLOWS`] flows open at once.
+/// A session here is one SOCKS5 UDP association with one target. `bauta` carries each target of
+/// each association as a CONNECT-UDP request of its own, so each association is one session on
+/// `bauta`'s one connection to the proxy. One association per target is the shape a SOCKS5 client
+/// gives an application that has a UDP socket for each of its targets. `bauta` keeps at most
+/// [`volto::client::MAX_UDP_FLOWS`] flows open at once.
 async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Duration>) -> Rep {
     assert!(
         sessions <= volto::client::MAX_UDP_FLOWS,

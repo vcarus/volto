@@ -16,15 +16,13 @@ const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443
 // The rebind, for real
 // ---------------------------------------------------------------------------
 
-/// A stream open on the first flow carries bytes both ways after the
-/// supervisor moves the endpoint to a second flow, on the same connection,
-/// and the server sees the client's new port.
+/// A stream open on the first flow carries bytes both ways after the supervisor moves the endpoint
+/// to a second flow, on the same connection, and the server sees the client's new port.
 ///
-/// The move is started by telling the supervisor that the first flow waits,
-/// which it does not: on loopback no path change can be made. Everything after
-/// that report is the real path: a candidate flow, its ready state, the
-/// decision, and `rebind_abstract`. Without the rebind the endpoint keeps its
-/// first socket and the test fails at the change of port.
+/// The move is started by telling the supervisor that the first flow waits, which it does not: on
+/// loopback no path change can be made. Everything after that report is the real path: a candidate
+/// flow, its ready state, the decision, and `rebind_abstract`. Without the rebind the endpoint
+/// keeps its first socket and the test fails at the change of port.
 #[tokio::test]
 async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
     let (server_config, client_config) =
@@ -103,9 +101,9 @@ fn tell(supervisor: &mut Supervisor, id: FlowId, report: Report) {
     }
 }
 
-/// A target its flow goes to already replaces nothing. Another address, or
-/// another interface, replaces the current flow once and drops the candidate
-/// to the old target, and every later candidate goes to the new target.
+/// A target its flow goes to already replaces nothing. Another address, or another interface,
+/// replaces the current flow once and drops the candidate to the old target, and every later
+/// candidate goes to the new target.
 #[tokio::test]
 async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
     let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -155,15 +153,14 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
     assert_eq!(candidate.shared.target, held);
 }
 
-/// A fallback whose plain socket cannot be opened leaves the endpoint marked
-/// as on Network.framework, and the next target opens the socket again, even
-/// the same one: for a server given as an address, the next connection
-/// attempt names that same target. Once a socket is open, a target it serves
-/// already replaces nothing.
+/// A fallback whose plain socket cannot be opened leaves the endpoint marked as on
+/// Network.framework, and the next target opens the socket again, even the same one: for a server
+/// given as an address, the next connection attempt names that same target. Once a socket is open,
+/// a target it serves already replaces nothing.
 ///
-/// The fallback is made to fail by a target held to an interface that does
-/// not exist. A flow cannot be opened to that target, so the supervisor
-/// starts on loopback and the target is changed under it.
+/// The fallback is made to fail by a target held to an interface that does not exist. A flow cannot
+/// be opened to that target, so the supervisor starts on loopback and the target is changed under
+/// it.
 #[tokio::test]
 async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
     let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -211,30 +208,28 @@ async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
 // ---------------------------------------------------------------------------
 
 thread_local! {
-    /// The test seam of [`Flows::new`]. When a test on this thread sets it,
-    /// the next `Flows::new` for a server given as an address takes it, and
-    /// leaves the endpoint as [`after_a_failed_fallback`] says, with this flag
-    /// as the supervisor's `fallen_back`. It is `None` for every other test.
+    /// The test seam of [`Flows::new`]. When a test on this thread sets it, the next `Flows::new`
+    /// for a server given as an address takes it, and leaves the endpoint as
+    /// [`after_a_failed_fallback`] says, with this flag as the supervisor's `fallen_back`. It is
+    /// `None` for every other test.
     ///
-    /// The seam exists because the real way to that state cannot be run in a
-    /// test: it takes at least 15 s of failed flows (`decide::FAILED_FLOWS`),
-    /// and then a plain socket for an address on no interface that cannot be
-    /// opened. A test also cannot hand the state to `bauta`'s link: the link
-    /// is private to `client` and this module is private to `quic`, so
-    /// neither can name the other. So the test builds the public `Client`,
-    /// whose endpoint is built through `Flows::new` on the test's thread.
+    /// The seam exists because the real way to that state cannot be run in a test: it takes at
+    /// least 15 s of failed flows (`decide::FAILED_FLOWS`), and then a plain socket for an address
+    /// on no interface that cannot be opened. A test also cannot hand the state to `bauta`'s link:
+    /// the link is private to `client` and this module is private to `quic`, so neither can name
+    /// the other. So the test builds the public `Client`, whose endpoint is built through
+    /// `Flows::new` on the test's thread.
     pub(super) static FAILED_FALLBACK: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) };
 }
 
-/// The datapath of `endpoint` for `target` as a fallback leaves it when its
-/// plain socket cannot be opened: the endpoint on a flow that failed and drops
-/// every transmit, no socket recorded, and a task that answers each target
-/// through [`Fallen::retarget`], as the end of [`Supervisor::run`] does.
+/// The datapath of `endpoint` for `target` as a fallback leaves it when its plain socket cannot be
+/// opened: the endpoint on a flow that failed and drops every transmit, no socket recorded, and a
+/// task that answers each target through [`Fallen::retarget`], as the end of [`Supervisor::run`]
+/// does.
 ///
-/// The fallback is made to fail as in
-/// `a_failed_fallback_opens_the_socket_at_the_next_target`, by a target held
-/// to an interface that does not exist. The target is then set back, so the
-/// state is the one a failed fallback for `target` itself leaves.
+/// The fallback is made to fail as in `a_failed_fallback_opens_the_socket_at_the_next_target`, by a
+/// target held to an interface that does not exist. The target is then set back, so the state is
+/// the one a failed fallback for `target` itself leaves.
 pub(super) fn after_a_failed_fallback(
     endpoint: &quicapi::Endpoint,
     sockets: &ClientSockets,
@@ -274,15 +269,13 @@ pub(super) fn after_a_failed_fallback(
     })
 }
 
-/// A `bauta` whose server is given as an address recovers from a fallback
-/// that could not open its plain socket: its next connection attempt opens
-/// the socket and reaches the server over it.
+/// A `bauta` whose server is given as an address recovers from a fallback that could not open its
+/// plain socket: its next connection attempt opens the socket and reaches the server over it.
 ///
-/// `Link::open` names the server's address to the endpoint before every
-/// attempt, and for such a server only that call reaches [`Fallen::retarget`].
-/// Without it the endpoint stays on the failed flow, which drops every
-/// transmit, so the attempt ends at the link's 10 s handshake timeout and the
-/// SOCKS5 client is told that its request failed.
+/// `Link::open` names the server's address to the endpoint before every attempt, and for such a
+/// server only that call reaches [`Fallen::retarget`]. Without it the endpoint stays on the failed
+/// flow, which drops every transmit, so the attempt ends at the link's 10 s handshake timeout and
+/// the SOCKS5 client is told that its request failed.
 #[tokio::test]
 async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt() {
     let (server_config, client_config) =
@@ -342,8 +335,8 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
     let mut method = [0; 2];
     socks.read_exact(&mut method).await.unwrap();
     assert_eq!(method, [5, 0], "no authentication");
-    // A CONNECT to a documentation address, which the server half never
-    // dials. `bauta` answers it once the link has a connection.
+    // A CONNECT to a documentation address, which the server half never dials. `bauta` answers it
+    // once the link has a connection.
     let mut request = vec![5, 1, 0, 1, 192, 0, 2, 1];
     request.extend_from_slice(&SERVER.port().to_be_bytes());
     socks.write_all(&request).await.unwrap();

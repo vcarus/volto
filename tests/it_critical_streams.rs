@@ -1,13 +1,11 @@
-//! The peer's critical streams (RFC 9114 §6.2.1, RFC 9204 §4.2) are read, not
-//! merely drained: a server that never pushes and never uses the QPACK dynamic
-//! table still owes the RFC its verdict on the frames and instructions that
-//! only make sense when it does.
+//! The peer's critical streams (RFC 9114 §6.2.1, RFC 9204 §4.2) are read, not merely drained: a
+//! server that never pushes and never uses the QPACK dynamic table still owes the RFC its verdict
+//! on the frames and instructions that only make sense when it does.
 //!
-//! Every case drives a raw QUIC stream and asserts on the CONNECTION_CLOSE the
-//! server answers with -- the code and the reason phrase. The phrase is what
-//! tells "the offending instruction was refused" from "an earlier, harmless one
-//! was": several cases send something the server must accept first, and only
-//! the phrase shows it was read past rather than tripped over.
+//! Every case drives a raw QUIC stream and asserts on the CONNECTION_CLOSE the server answers with
+//! -- the code and the reason phrase. The phrase is what tells "the offending instruction was
+//! refused" from "an earlier, harmless one was": several cases send something the server must
+//! accept first, and only the phrase shows it was read past rather than tripped over.
 
 mod common;
 
@@ -19,9 +17,8 @@ use common::rawstream::{
 use common::{TIMEOUT, TestServer, connect_quic};
 use volto::quicapi;
 
-/// Opens a unidirectional stream of `stream_type`, sends `bytes` on it, and
-/// asserts the server ends the connection with `code` and a reason phrase that
-/// names the offending instruction.
+/// Opens a unidirectional stream of `stream_type`, sends `bytes` on it, and asserts the server ends
+/// the connection with `code` and a reason phrase that names the offending instruction.
 async fn expect_close(name: &str, stream_type: u64, bytes: &[u8], code: u64, names: &str) {
     let server = TestServer::start().await;
     let (_endpoint, connection) = connect_quic(&server).await;
@@ -39,11 +36,11 @@ async fn expect_close(name: &str, stream_type: u64, bytes: &[u8], code: u64, nam
     );
 }
 
-/// Accepts the server's three critical streams and hands each back with its
-/// type varint already read.
+/// Accepts the server's three critical streams and hands each back with its type varint already
+/// read.
 ///
-/// All three are kept: dropping a `quinn::RecvStream` sends STOP_SENDING, which
-/// the server answers by closing the connection.
+/// All three are kept: dropping a `quinn::RecvStream` sends STOP_SENDING, which the server answers
+/// by closing the connection.
 async fn server_streams(connection: &quicapi::Connection) -> Vec<(u64, quicapi::RecvStream)> {
     let mut streams = Vec::new();
     for _ in 0..3 {
@@ -56,9 +53,9 @@ async fn server_streams(connection: &quicapi::Connection) -> Vec<(u64, quicapi::
     streams
 }
 
-/// Each of the server's three critical streams, stopped by the peer, ends the
-/// connection with H3_CLOSED_CRITICAL_STREAM, with no write of the server's to
-/// find it. The two QPACK streams are never written after their type.
+/// Each of the server's three critical streams, stopped by the peer, ends the connection with
+/// H3_CLOSED_CRITICAL_STREAM, with no write of the server's to find it. The two QPACK streams are
+/// never written after their type.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
 //# The sender MUST NOT close the control stream, and the receiver
@@ -66,9 +63,8 @@ async fn server_streams(connection: &quicapi::Connection) -> Vec<(u64, quicapi::
 //# control stream is closed at any point, this MUST be treated as a
 //# connection error of type H3_CLOSED_CRITICAL_STREAM.
 ///
-/// RFC 9204 §4.2 says the same of the QPACK streams. H3_NO_ERROR (0x100) is
-/// what a server that never noticed would end up closing with, from the drop
-/// that ends every connection.
+/// RFC 9204 §4.2 says the same of the QPACK streams. H3_NO_ERROR (0x100) is what a server that
+/// never noticed would end up closing with, from the drop that ends every connection.
 #[tokio::test]
 async fn a_stopped_critical_stream_ends_the_connection() {
     for (name, stream_type) in [
@@ -84,8 +80,7 @@ async fn a_stopped_critical_stream_ends_the_connection() {
             .iter_mut()
             .find(|(kind, _)| *kind == stream_type)
             .unwrap_or_else(|| panic!("the server opened no {name} stream"));
-        // Any code would do: what is under test is the server's answer to being
-        // stopped at all.
+        // Any code would do: what is under test is the server's answer to being stopped at all.
         stream
             .stop(quicapi::VarInt::from_u64(H3_REQUEST_CANCELLED).expect("a varint"))
             .expect("stop the server's stream");
@@ -102,29 +97,27 @@ async fn a_stopped_critical_stream_ends_the_connection() {
     }
 }
 
-/// A peer that resets its own control stream, with the connection still up, is
-/// the other ending RFC 9114 §6.2.1 forbids.
+/// A peer that resets its own control stream, with the connection still up, is the other ending RFC
+/// 9114 §6.2.1 forbids.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
 //# The sender MUST NOT close the control stream, and the receiver
 //# MUST NOT request that the sender close the control stream.
 ///
 /// The verdict is the same as for a clean finish and comes from the same helper
-/// (`critical_stream_closed`). Here the peer keeps the connection open, so the
-/// helper's exemption does not apply and the CONNECTION_CLOSE is observable.
+/// (`critical_stream_closed`). Here the peer keeps the connection open, so the helper's exemption
+/// does not apply and the CONNECTION_CLOSE is observable.
 ///
-/// The other half, a reset that arrives in the same flight as the peer's own
-/// CONNECTION_CLOSE, cannot be arranged from here: `quinn::Connection::close`
-/// moves the connection to `State::Closed`, after which `poll_transmit` writes
-/// only ACKs and the CONNECTION_CLOSE, so a RESET_STREAM queued and not yet
-/// sent never leaves the client. It is pinned as a unit test on the helper
-/// instead.
+/// The other half, a reset that arrives in the same flight as the peer's own CONNECTION_CLOSE,
+/// cannot be arranged from here: `quinn::Connection::close` moves the connection to
+/// `State::Closed`, after which `poll_transmit` writes only ACKs and the CONNECTION_CLOSE, so a
+/// RESET_STREAM queued and not yet sent never leaves the client. It is pinned as a unit test on the
+/// helper instead.
 ///
-/// SETTINGS goes first because a control stream that carries no SETTINGS is a
-/// different violation (H3_MISSING_SETTINGS), and the reason phrase is what
-/// tells the two apart. The round trip in between is not decoration: RFC 9114
-/// §6.2 has the server tolerate a unidirectional stream reset before its type
-/// varint arrives, and a reset queued behind unflushed bytes is exactly that
+/// SETTINGS goes first because a control stream that carries no SETTINGS is a different violation
+/// (H3_MISSING_SETTINGS), and the reason phrase is what tells the two apart. The round trip in
+/// between is not decoration: RFC 9114 §6.2 has the server tolerate a unidirectional stream reset
+/// before its type varint arrives, and a reset queued behind unflushed bytes is exactly that
 /// stream, so without the round trip this test asserts nothing.
 #[tokio::test]
 async fn a_reset_control_stream_ends_the_connection() {
@@ -153,22 +146,21 @@ async fn a_reset_control_stream_ends_the_connection() {
 
 /// Closing either of the peer's QPACK streams ends the connection.
 ///
-/// RFC 9204 §4.2: "The sender MUST NOT close either of these streams, and the
-/// receiver MUST NOT request that the sender close either of these streams.
-/// Closure of either unidirectional stream type MUST be treated as a connection
-/// error of type H3_CLOSED_CRITICAL_STREAM."
+/// RFC 9204 §4.2: "The sender MUST NOT close either of these streams, and the receiver MUST NOT
+/// request that the sender close either of these streams. Closure of either unidirectional stream
+/// type MUST be treated as a connection error of type H3_CLOSED_CRITICAL_STREAM."
 ///
-/// The server exempts a stream that ends once the connection is already
-/// closing (`critical_stream_closed`), because a peer tearing down finishes its
-/// streams and sends CONNECTION_CLOSE together.
+/// The server exempts a stream that ends once the connection is already closing
+/// (`critical_stream_closed`), because a peer tearing down finishes its streams and sends
+/// CONNECTION_CLOSE together.
 ///
-/// So what is asserted is the case the exemption does not cover: a peer that
-/// closes one of these streams and leaves the connection up. A reset is the
-/// same verdict by the same rule and through the same helper, which
-/// `a_reset_control_stream_ends_the_connection` covers for the control stream.
+/// So what is asserted is the case the exemption does not cover: a peer that closes one of these
+/// streams and leaves the connection up. A reset is the same verdict by the same rule and through
+/// the same helper, which `a_reset_control_stream_ends_the_connection` covers for the control
+/// stream.
 ///
-/// The stream carries no instruction at all, so nothing here can be mistaken for
-/// one of the instruction rules the cases below cover.
+/// The stream carries no instruction at all, so nothing here can be mistaken for one of the
+/// instruction rules the cases below cover.
 #[tokio::test]
 async fn closing_a_qpack_stream_ends_the_connection() {
     for (name, stream_type) in [
@@ -193,10 +185,9 @@ async fn closing_a_qpack_stream_ends_the_connection() {
     }
 }
 
-/// RFC 9204 §4.3.1 and §3.2.2: with the zero table capacity this server
-/// advertises, any capacity above zero and any insertion is a connection error
-/// on the encoder stream. The third case sends a capacity of zero first, which
-/// must be accepted, and the reason phrase shows it was.
+/// RFC 9204 §4.3.1 and §3.2.2: with the zero table capacity this server advertises, any capacity
+/// above zero and any insertion is a connection error on the encoder stream. The third case sends a
+/// capacity of zero first, which must be accepted, and the reason phrase shows it was.
 #[tokio::test]
 async fn encoder_instructions_beyond_a_zero_table_are_refused() {
     for (name, bytes, names) in [
@@ -230,20 +221,17 @@ async fn encoder_instructions_beyond_a_zero_table_are_refused() {
     }
 }
 
-/// RFC 9204 §4.4.1 and §4.4.3: this encoder never uses the dynamic table, so a
-/// Section Acknowledgment or an Insert Count Increment is a connection error on
-/// the decoder stream. Stream Cancellation is allowed, and the second case
-/// sends one whose stream id runs to two continuation bytes before the
-/// offending instruction: read correctly, the reason names the Increment; read
-/// byte by byte as instructions, the 0x81 would have been a Section
-/// Acknowledgment instead.
+/// RFC 9204 §4.4.1 and §4.4.3: this encoder never uses the dynamic table, so a Section
+/// Acknowledgment or an Insert Count Increment is a connection error on the decoder stream. Stream
+/// Cancellation is allowed, and the second case sends one whose stream id runs to two continuation
+/// bytes before the offending instruction: read correctly, the reason names the Increment; read
+/// byte by byte as instructions, the 0x81 would have been a Section Acknowledgment instead.
 ///
-/// The last two cases are the two sides of the bound on how far a prefixed
-/// integer may run. Nine continuation bytes of seven bits each is what a 6-bit
-/// prefix needs to reach the 62 bits RFC 9204 §4.1.1 requires decoding, so the
-/// ninth must be read past and the tenth must not: the third case ends its
-/// integer on the ninth and is refused for the Increment that follows, and only
-/// the fourth is refused for the integer itself.
+/// The last two cases are the two sides of the bound on how far a prefixed integer may run. Nine
+/// continuation bytes of seven bits each is what a 6-bit prefix needs to reach the 62 bits RFC 9204
+/// §4.1.1 requires decoding, so the ninth must be read past and the tenth must not: the third case
+/// ends its integer on the ninth and is refused for the Increment that follows, and only the fourth
+/// is refused for the integer itself.
 #[tokio::test]
 async fn decoder_instructions_for_a_table_never_used_are_refused() {
     for (name, bytes, names) in [
@@ -258,9 +246,8 @@ async fn decoder_instructions_for_a_table_never_used_are_refused() {
             vec![0x7f, 0x81, 0x41, 0x00],
             "Insert Count Increment",
         ),
-        // Stream Cancellation whose stream id ends on the ninth continuation
-        // byte, then Increment 0. The reason names the Increment only if all
-        // nine were read past.
+        // Stream Cancellation whose stream id ends on the ninth continuation byte, then
+        // Increment 0. The reason names the Increment only if all nine were read past.
         (
             "an Insert Count Increment after a stream id nine continuation bytes long",
             vec![

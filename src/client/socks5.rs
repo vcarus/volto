@@ -1,27 +1,24 @@
 //! The SOCKS5 wire format, as far as `bauta` speaks it.
 //!
-//! These are parsers and encoders only; reading and writing the sockets is
-//! the job of `handshake`, `tcp` and `udp`. RFC 1928 defines the protocol.
-//! Its text is not in the project's RFC collection, so every rule below is
-//! stated as ours.
+//! These are parsers and encoders only; reading and writing the sockets is the job of `handshake`,
+//! `tcp` and `udp`. RFC 1928 defines the protocol. Its text is not in the project's RFC collection,
+//! so every rule below is stated as ours.
 //!
-//! The client opens with a greeting: the version 5, a count, and that many
-//! method bytes. `bauta` accepts the method "no authentication" (0) and no
-//! other, because the listener is on loopback only. Then the client sends one
-//! request: the version, a command, a reserved byte, an address type, the
-//! address and a port in network byte order. `bauta` carries `CONNECT` (1)
-//! and `UDP ASSOCIATE` (3), and answers every other command "command not
-//! supported". An address is passed to the server as received, a name as a
-//! name, so the server resolves it and `bauta` never does.
+//! The client opens with a greeting: the version 5, a count, and that many method bytes. `bauta`
+//! accepts the method "no authentication" (0) and no other, because the listener is on loopback
+//! only. Then the client sends one request: the version, a command, a reserved byte, an address
+//! type, the address and a port in network byte order. `bauta` carries `CONNECT` (1) and
+//! `UDP ASSOCIATE` (3), and answers every other command "command not supported". An address is
+//! passed to the server as received, a name as a name, so the server resolves it and `bauta` never
+//! does.
 //!
-//! Each datagram of a UDP association starts with a header: two reserved
-//! bytes, a fragment number, and an address in the request's form. `bauta`
-//! takes only whole datagrams, whose fragment number is 0.
+//! Each datagram of a UDP association starts with a header: two reserved bytes, a fragment number,
+//! and an address in the request's form. `bauta` takes only whole datagrams, whose fragment number
+//! is 0.
 //!
-//! The module is public, and hidden, for the `socks5` fuzz target and the
-//! properties in `tests/it_props.rs`, which call the parsers and encoders
-//! directly (D83). The items they name are `pub`. The rest stay inside the
-//! crate.
+//! The module is public, and hidden, for the `socks5` fuzz target and the properties in
+//! `tests/it_props.rs`, which call the parsers and encoders directly (D83). The items they name are
+//! `pub`. The rest stay inside the crate.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -46,12 +43,12 @@ const IPV6: u8 = 4;
 
 /// The longest domain name accepted, in bytes.
 ///
-/// The length byte allows 255. A DNS name in text form is at most 253
-/// characters, so a longer one names no host.
+/// The length byte allows 255. A DNS name in text form is at most 253 characters, so a longer one
+/// names no host.
 pub const MAX_DOMAIN: usize = 253;
 
-/// The most bytes a greeting and a request take together: a greeting with
-/// 255 methods, and a request with a 255-byte domain name.
+/// The most bytes a greeting and a request take together: a greeting with 255 methods, and a
+/// request with a 255-byte domain name.
 pub const MAX_HANDSHAKE: usize = (2 + 255) + (4 + 1 + 255 + 2);
 
 /// The answer to a greeting that offers "no authentication".
@@ -68,19 +65,17 @@ pub(crate) const ADDRESS_TYPE_NOT_SUPPORTED: u8 = 0x08;
 
 /// The bound address of a reply that has none to name: 0.0.0.0, port 0.
 ///
-/// A `CONNECT` reply would name the server's side of the target connection,
-/// which `bauta` does not know. A SOCKS5 client does not need it to use the
-/// tunnel.
+/// A `CONNECT` reply would name the server's side of the target connection, which `bauta` does not
+/// know. A SOCKS5 client does not need it to use the tunnel.
 pub(crate) const NO_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
 
 /// Why a greeting is refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GreetingRefusal {
-    /// The version is not 5. A client that speaks another version cannot read
-    /// an answer, so none is sent.
+    /// The version is not 5. A client that speaks another version cannot read an answer, so none is
+    /// sent.
     Version,
-    /// "No authentication" is not among the methods offered. The answer is
-    /// `METHOD_REFUSED`.
+    /// "No authentication" is not among the methods offered. The answer is `METHOD_REFUSED`.
     NoAcceptableMethod,
 }
 
@@ -123,9 +118,8 @@ impl fmt::Display for Address {
 pub enum Command {
     /// A TCP tunnel to the address.
     Connect(Address),
-    /// A UDP association. The request's address is where the client expects
-    /// to send from, and `bauta` does not use it: `udp` takes the first
-    /// loopback address that sends.
+    /// A UDP association. The request's address is where the client expects to send from, and
+    /// `bauta` does not use it: `udp` takes the first loopback address that sends.
     UdpAssociate,
 }
 
@@ -140,8 +134,8 @@ pub enum Unusable {
 
 /// Reads a greeting from the start of `bytes`.
 ///
-/// `Ok(None)` when more bytes are needed, and `Ok(Some(length))` with the
-/// greeting's length when it is complete and offers "no authentication".
+/// `Ok(None)` when more bytes are needed, and `Ok(Some(length))` with the greeting's length when it
+/// is complete and offers "no authentication".
 pub fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
     let Some((&version, rest)) = bytes.split_first() else {
         return Ok(None);
@@ -163,9 +157,8 @@ pub fn greeting(bytes: &[u8]) -> Result<Option<usize>, GreetingRefusal> {
 
 /// Reads a request from the start of `bytes`.
 ///
-/// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))`
-/// for a complete request, with its length. `Err` carries the reply code to
-/// refuse the request with.
+/// `Ok(None)` when more bytes are needed, and `Ok(Some((command, length)))` for a complete request,
+/// with its length. `Err` carries the reply code to refuse the request with.
 pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
     let Some(&[version, command, _reserved]) = bytes.first_chunk::<3>() else {
         return Ok(None);
@@ -186,8 +179,8 @@ pub fn request(bytes: &[u8]) -> Result<Option<(Command, usize)>, u8> {
     Ok(Some((command, 3 + length)))
 }
 
-/// Reads the header of a datagram from the SOCKS5 client, and returns the
-/// target it names and the payload behind it.
+/// Reads the header of a datagram from the SOCKS5 client, and returns the target it names and the
+/// payload behind it.
 pub fn udp_header(datagram: &[u8]) -> Result<(Address, &[u8]), Unusable> {
     let Some(&[_, _, fragment]) = datagram.first_chunk::<3>() else {
         return Err(Unusable::Malformed);
@@ -222,8 +215,8 @@ pub fn reply(code: u8, bound: SocketAddr) -> Vec<u8> {
 
 /// Reads an address type, an address and a port from the start of `bytes`.
 ///
-/// `Ok(None)` when more bytes are needed, and `Ok(Some((address, length)))`
-/// when they are all here. `Err` carries the reply code that refuses them.
+/// `Ok(None)` when more bytes are needed, and `Ok(Some((address, length)))` when they are all here.
+/// `Err` carries the reply code that refuses them.
 fn address(bytes: &[u8]) -> Result<Option<(Address, usize)>, u8> {
     let Some((&address_type, rest)) = bytes.split_first() else {
         return Ok(None);
@@ -280,9 +273,9 @@ fn put_address(out: &mut Vec<u8>, address: &Address) {
 
 /// A domain name from a request, or the reply code that refuses it.
 ///
-/// Our rule: 1 to [`MAX_DOMAIN`] bytes of letters, digits, `-`, `.` and `_`.
-/// That covers every host name, and leaves out every byte that would change
-/// the meaning of the authority or the path the name is put into.
+/// Our rule: 1 to [`MAX_DOMAIN`] bytes of letters, digits, `-`, `.` and `_`. That covers every host
+/// name, and leaves out every byte that would change the meaning of the authority or the path the
+/// name is put into.
 fn domain(name: &[u8]) -> Result<&str, u8> {
     let allowed = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_');
     if name.is_empty() || name.len() > MAX_DOMAIN || !name.iter().all(allowed) {

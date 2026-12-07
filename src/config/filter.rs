@@ -6,22 +6,19 @@ use tracing_subscriber::EnvFilter;
 /// Levels accepted as a bare `log.level` or `RUST_LOG`.
 const LOG_LEVELS: [&str; 5] = ["trace", "debug", "info", "warn", "error"];
 
-/// The target of this server's own log lines. Every module's target is this
-/// followed by `::`.
+/// The target of this server's own log lines. Every module's target is this followed by `::`.
 const OWN_TARGET: &str = "volto";
 
 /// Why [`filter_refusal`] refuses a log filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FilterRefusal {
-    /// The filter turns this server's own lines off, and with them every
-    /// configuration warning, the open-proxy warning among them. Refused at
-    /// startup from either source, so the log cannot be switched off without
-    /// an error.
+    /// The filter turns this server's own lines off, and with them every configuration warning, the
+    /// open-proxy warning among them. Refused at startup from either source, so the log cannot be
+    /// switched off without an error.
     Silences(String),
-    /// Empty, or a single word that is not one of the five level names: a
-    /// typo such as `warning` is read by `EnvFilter` as a target name, and the
-    /// digits `1` to `5` are left to the directive form (`volto=3`).
-    /// `log.level` refuses it; a `RUST_LOG` of this kind is ignored with a
+    /// Empty, or a single word that is not one of the five level names: a typo such as `warning` is
+    /// read by `EnvFilter` as a target name, and the digits `1` to `5` are left to the directive
+    /// form (`volto=3`). `log.level` refuses it; a `RUST_LOG` of this kind is ignored with a
     /// warning and `log.level` applies.
     NotALevel(String),
 }
@@ -35,17 +32,15 @@ impl FilterRefusal {
     }
 }
 
-/// A log filter as both [`filter_refusal`] and the installed `EnvFilter` see
-/// it: the whole value and each comma-separated directive trimmed, and empty
-/// directives dropped.
+/// A log filter as both [`filter_refusal`] and the installed `EnvFilter` see it: the whole value
+/// and each comma-separated directive trimmed, and empty directives dropped.
 ///
-/// `EnvFilter` does not trim (tracing-subscriber 0.3.23, `Directive::parse`
-/// keeps the spaces around a directive in its target), so `" info"` is the
-/// target `" info"` at TRACE, which matches no event. Judging a trimmed copy
-/// while installing the raw text would accept a value that silences the
-/// server. So both callers normalise once, judge the result, and install the
-/// same result. `EnvFilter` splits on every comma and drops empty pieces as
-/// well, so rejoining the trimmed pieces with commas changes nothing else.
+/// `EnvFilter` does not trim (tracing-subscriber 0.3.23, `Directive::parse` keeps the spaces around
+/// a directive in its target), so `" info"` is the target `" info"` at TRACE, which matches no
+/// event. Judging a trimmed copy while installing the raw text would accept a value that silences
+/// the server. So both callers normalise once, judge the result, and install the same result.
+/// `EnvFilter` splits on every comma and drops empty pieces as well, so rejoining the trimmed
+/// pieces with commas changes nothing else.
 pub(crate) fn normalise_filter(filter: &str) -> String {
     filter
         .split(',')
@@ -55,28 +50,27 @@ pub(crate) fn normalise_filter(filter: &str) -> String {
         .join(",")
 }
 
-/// The filter `log.level` gives: its text as [`normalise_filter`] returns it,
-/// which is the text [`filter_refusal`] judges.
+/// The filter `log.level` gives: its text as [`normalise_filter`] returns it, which is the text
+/// [`filter_refusal`] judges.
 ///
-/// Validation, startup and a reload build it here, so the filter installed is
-/// the one whose syntax was judged, and a refusal reads the same from each.
+/// Validation, startup and a reload build it here, so the filter installed is the one whose syntax
+/// was judged, and a refusal reads the same from each.
 pub(crate) fn level_filter(level: &str) -> Result<EnvFilter> {
     let level = normalise_filter(level);
     EnvFilter::try_new(&level)
         .with_context(|| format!("log.level = {level:?} is not a valid filter"))
 }
 
-/// The rule `log.level` and `RUST_LOG` share, or `None` for a filter it
-/// accepts. `source` names the key or the variable in the message.
+/// The rule `log.level` and `RUST_LOG` share, or `None` for a filter it accepts. `source` names the
+/// key or the variable in the message.
 ///
-/// `filter` is judged as given, so a caller passes what [`normalise_filter`]
-/// returned and installs that same text.
+/// `filter` is judged as given, so a caller passes what [`normalise_filter`] returned and installs
+/// that same text.
 ///
-/// A single word must be one of the five level names, in any letter case.
-/// `off` and `0` are [`FilterRefusal::Silences`]; any other word is
-/// [`FilterRefusal::NotALevel`]. A directive list is refused when it turns this
-/// server's own lines off (`silences_own_lines`). The list's syntax is not
-/// judged here: both callers ask `EnvFilter` first.
+/// A single word must be one of the five level names, in any letter case. `off` and `0` are
+/// [`FilterRefusal::Silences`]; any other word is [`FilterRefusal::NotALevel`]. A directive list is
+/// refused when it turns this server's own lines off (`silences_own_lines`). The list's syntax is
+/// not judged here: both callers ask `EnvFilter` first.
 pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal> {
     let bare = !filter.contains([',', '=', '[']);
     if bare && filter.is_empty() {
@@ -108,20 +102,18 @@ pub(crate) fn filter_refusal(source: &str, filter: &str) -> Option<FilterRefusal
     None
 }
 
-/// Whether a filter `EnvFilter` accepts disables an ERROR event at
-/// [`OWN_TARGET`] or at one of its modules.
+/// Whether a filter `EnvFilter` accepts disables an ERROR event at [`OWN_TARGET`] or at one of its
+/// modules.
 ///
-/// Follows `EnvFilter`'s static directives (tracing-subscriber 0.3.23,
-/// `filter/env/directive.rs` and `filter/directive.rs`): a directive matches an
-/// event whose target starts with the directive's target, the most specific
-/// match decides (a longer target over a shorter one over none, and the later
-/// of two equal ones), and an event that no directive matches is disabled. So
-/// a list that names only other targets, such as a lone `quinn=off`, silences
-/// this server as surely as `volto=off`. A directive with a span or field
-/// filter (`[...]`) is not judged.
+/// Follows `EnvFilter`'s static directives (tracing-subscriber 0.3.23, `filter/env/directive.rs`
+/// and `filter/directive.rs`): a directive matches an event whose target starts with the
+/// directive's target, the most specific match decides (a longer target over a shorter one over
+/// none, and the later of two equal ones), and an event that no directive matches is disabled. So a
+/// list that names only other targets, such as a lone `quinn=off`, silences this server as surely
+/// as `volto=off`. A directive with a span or field filter (`[...]`) is not judged.
 fn silences_own_lines(filter: &str) -> bool {
-    // The specificity and the verdict of the directive that decides for
-    // `OWN_TARGET` itself; `None` when no directive matches it yet.
+    // The specificity and the verdict of the directive that decides for `OWN_TARGET` itself; `None`
+    // when no directive matches it yet.
     let mut deciding: Option<(Option<usize>, bool)> = None;
     for directive in filter.split(',').filter(|d| !d.is_empty()) {
         if directive.contains('[') {
@@ -139,8 +131,8 @@ fn silences_own_lines(filter: &str) -> bool {
             None => (Some(directive), false),
         };
         match target {
-            // More specific than any directive that matches `OWN_TARGET`, so it
-            // decides for the modules it matches.
+            // More specific than any directive that matches `OWN_TARGET`, so it decides for the
+            // modules it matches.
             Some(target) if target.starts_with("volto:") => {
                 if off {
                     return true;
@@ -158,8 +150,8 @@ fn silences_own_lines(filter: &str) -> bool {
     deciding.is_none_or(|(_, off)| off)
 }
 
-/// Whether a level, as written in a filter, is `off`: the word in any letter
-/// case, or a number `LevelFilter` reads as 0. An empty level is `trace`.
+/// Whether a level, as written in a filter, is `off`: the word in any letter case, or a number
+/// `LevelFilter` reads as 0. An empty level is `trace`.
 fn is_off(level: &str) -> bool {
     !level.is_empty()
         && level
@@ -200,10 +192,9 @@ mod tests {
         assert!(err.to_string().contains("log.level"), "{err}");
     }
 
-    /// The server's own log cannot be switched off: not as a bare level, not
-    /// for the `volto` target or a module of it, and not by a list that
-    /// matches none of this server's lines. Another crate may be turned off
-    /// beside a level that keeps this server on.
+    /// The server's own log cannot be switched off: not as a bare level, not for the `volto` target
+    /// or a module of it, and not by a list that matches none of this server's lines. Another crate
+    /// may be turned off beside a level that keeps this server on.
     #[test]
     fn a_filter_that_silences_this_server_is_refused() {
         for level in [
@@ -257,9 +248,9 @@ mod tests {
         }
     }
 
-    /// Spaces around the value or around a directive are removed before the
-    /// rule judges it, and the same text is what the server installs, so the
-    /// verdict is the verdict on the filter that applies.
+    /// Spaces around the value or around a directive are removed before the rule judges it, and the
+    /// same text is what the server installs, so the verdict is the verdict on the filter that
+    /// applies.
     #[test]
     fn a_filter_is_judged_without_the_spaces_the_filter_would_keep() {
         for (written, normalised) in [
@@ -284,16 +275,14 @@ mod tests {
         }
     }
 
-    /// The rule `log.level` and `RUST_LOG` share reads a filter's text, and
-    /// `EnvFilter` is what applies it, so the two have to agree on the question the
-    /// rule asks: whether an ERROR line of this server still gets through, at the
-    /// crate's own target and at its modules'.
+    /// The rule `log.level` and `RUST_LOG` share reads a filter's text, and `EnvFilter` is what
+    /// applies it, so the two have to agree on the question the rule asks: whether an ERROR line of
+    /// this server still gets through, at the crate's own target and at its modules'.
     ///
-    /// A filter the rule refuses as silencing has to drop one of those lines, and
-    /// a filter it accepts has to let every one through. A filter refused as not a
-    /// level name is refused either way, so only the other two verdicts are held
-    /// to the real filter here. Each filter is first normalised, as both callers
-    /// do before they judge and install it.
+    /// A filter the rule refuses as silencing has to drop one of those lines, and a filter it
+    /// accepts has to let every one through. A filter refused as not a level name is refused either
+    /// way, so only the other two verdicts are held to the real filter here. Each filter is first
+    /// normalised, as both callers do before they judge and install it.
     #[test]
     fn the_shared_log_rule_agrees_with_the_filter_that_applies_it() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -331,8 +320,8 @@ mod tests {
             "info,[handshake]=off",
             "volto_other=off,info",
             "volto_other=info",
-            // Spaces around the value or a directive: `EnvFilter` keeps them in
-            // the target, so each is judged and installed after normalisation.
+            // Spaces around the value or a directive: `EnvFilter` keeps them in the target, so each
+            // is judged and installed after normalisation.
             " info",
             "info ",
             " INFO ",
@@ -351,8 +340,8 @@ mod tests {
             let env_filter = tracing_subscriber::EnvFilter::try_new(filter)
                 .unwrap_or_else(|error| panic!("{filter:?} must parse: {error}"));
             let subscriber = tracing_subscriber::registry().with(env_filter);
-            // A callsite's target is a literal, so the modules are a fixed few:
-            // every module a filter below names, and one below it.
+            // A callsite's target is a literal, so the modules are a fixed few: every module a
+            // filter below names, and one below it.
             let through = tracing::subscriber::with_default(subscriber, || {
                 [
                     tracing::enabled!(target: "volto", tracing::Level::ERROR),
@@ -378,9 +367,9 @@ mod tests {
         }
     }
 
-    /// The digits `LevelFilter` reads are refused as a bare `log.level`, as
-    /// they were before the rule was shared with `RUST_LOG`; `0` is refused as
-    /// `off`, and the others as words that are not level names.
+    /// The digits `LevelFilter` reads are refused as a bare `log.level`, as they were before the
+    /// rule was shared with `RUST_LOG`; `0` is refused as `off`, and the others as words that are
+    /// not level names.
     #[test]
     fn a_bare_digit_is_not_a_level_name() {
         std::assert_matches!(

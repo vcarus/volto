@@ -38,8 +38,8 @@ fn rejects_missing_or_bad_port() {
     assert!(split_authority("[2001:db8::1]443").is_err());
 }
 
-/// RFC 3986 §3.2.3 spells a port `*DIGIT`, and `u16::from_str` also takes a
-/// sign; see `tunnel::parse_port`.
+/// RFC 3986 §3.2.3 spells a port `*DIGIT`, and `u16::from_str` also takes a sign; see
+/// `tunnel::parse_port`.
 #[test]
 fn rejects_a_port_that_is_not_digits() {
     for authority in [
@@ -56,8 +56,8 @@ fn rejects_a_port_that_is_not_digits() {
     }
 }
 
-/// A port has one spelling (see `tunnel::parse_port`): a leading zero is
-/// refused as a sign is, and zero alone keeps its own refusal.
+/// A port has one spelling (see `tunnel::parse_port`): a leading zero is refused as a sign is, and
+/// zero alone keeps its own refusal.
 #[test]
 fn rejects_a_port_with_a_leading_zero() {
     for authority in [
@@ -93,9 +93,8 @@ fn rejects_ambiguous_and_malformed_hosts() {
 
 /// A bracket anywhere but around the whole host is not part of a host.
 ///
-/// `uri_authority` passes them through wherever RFC 3986 allows the
-/// character, so this is where the shape is judged, and `example.com]`
-/// must not become `example.com` on the way to the resolver.
+/// `uri_authority` passes them through wherever RFC 3986 allows the character, so this is where the
+/// shape is judged, and `example.com]` must not become `example.com` on the way to the resolver.
 #[test]
 fn rejects_a_stray_bracket_in_a_host() {
     assert!(split_authority("example.com]:443").is_err());
@@ -104,8 +103,8 @@ fn rejects_a_stray_bracket_in_a_host() {
     assert!(split_authority("exa]mple.com:443").is_err());
 }
 
-/// The bracketed arm judges the same shape: `[a[b]:443` gets the 400 the
-/// unbracketed arm gives, rather than reaching the resolver as `a[b`.
+/// The bracketed arm judges the same shape: `[a[b]:443` gets the 400 the unbracketed arm gives,
+/// rather than reaching the resolver as `a[b`.
 #[test]
 fn rejects_a_stray_bracket_inside_an_ip_literal() {
     assert!(split_authority("[a[b]:443").is_err());
@@ -117,23 +116,20 @@ fn rejects_a_stray_bracket_inside_an_ip_literal() {
 // The 200 before the connect (D135)
 // -----------------------------------------------------------------------
 //
-// `establish` on a live loopback request stream, with a dial step the test
-// holds shut until it opens a gate. The gate, not a timer, decides when the
-// target answers, so "the 200 is out before the target has answered" is an
-// order the test fixes rather than a race it hopes to win.
+// `establish` on a live loopback request stream, with a dial step the test holds shut until it
+// opens a gate. The gate, not a timer, decides when the target answers, so "the 200 is out before
+// the target has answered" is an order the test fixes rather than a race it hopes to win.
 
-/// The 200 as this server writes it: a HEADERS frame (type 0x01) of three
-/// bytes, the two-byte QPACK prefix of an empty dynamic table, then the static
-/// table's `:status 200` (index 25, RFC 9204 Appendix A) as an indexed field
-/// line, 0xc0 | 25.
+/// The 200 as this server writes it: a HEADERS frame (type 0x01) of three bytes, the two-byte QPACK
+/// prefix of an empty dynamic table, then the static table's `:status 200` (index 25, RFC 9204
+/// Appendix A) as an indexed field line, 0xc0 | 25.
 const ANSWERED_200: [u8; 5] = [0x01, 0x03, 0x00, 0x00, 0xd9];
 
 /// The wait for anything that should happen promptly on loopback.
 const PROMPTLY: Duration = Duration::from_secs(10);
 
-/// What a setup test works on: the connection's context, the request stream
-/// as `establish` receives it, and the client's end of that stream, whose
-/// connection is kept so that it stays open.
+/// What a setup test works on: the connection's context, the request stream as `establish` receives
+/// it, and the client's end of that stream, whose connection is kept so that it stays open.
 struct Setup {
     ctx: crate::tunnel::Context,
     stream: crate::h3api::Stream,
@@ -142,14 +138,13 @@ struct Setup {
     _client: quicapi::Connection,
 }
 
-/// A request stream on a live loopback connection, and the context of that
-/// connection under `limits`, the keys of a `[limits]` table. Loopback targets
-/// are allowed, as `tests/common`'s `ALLOW_PRIVATE` allows them.
+/// A request stream on a live loopback connection, and the context of that connection under
+/// `limits`, the keys of a `[limits]` table. Loopback targets are allowed, as `tests/common`'s
+/// `ALLOW_PRIVATE` allows them.
 ///
-/// The client opens the stream with an empty DATA frame, which carries
-/// nothing to the target and makes the stream exist for the server. With
-/// `stop_first`, the client also stops reading the response before the
-/// stream is handed over, and the server has received that STOP_SENDING by
+/// The client opens the stream with an empty DATA frame, which carries nothing to the target and
+/// makes the stream exist for the server. With `stop_first`, the client also stops reading the
+/// response before the stream is handed over, and the server has received that STOP_SENDING by
 /// then, so the write of any answer fails.
 async fn setup(limits: &str, stop_first: bool) -> Setup {
     setup_on(
@@ -219,8 +214,7 @@ enum Then {
     Refuses,
 }
 
-/// A dial step that counts its calls, waits for a permit of `gate`, and then
-/// does what `then` says.
+/// A dial step that counts its calls, waits for a permit of `gate`, and then does what `then` says.
 fn gated_dial<'a>(
     gate: &'a std::sync::Arc<tokio::sync::Semaphore>,
     calls: &'a std::cell::Cell<usize>,
@@ -270,8 +264,8 @@ async fn ends_with_connect_error(send: &quicapi::SendStream, recv: &mut quicapi:
     );
 }
 
-/// With the key on, the default, the 200 reaches the client while the dial
-/// is still held, and the tunnel is established once the target answers.
+/// With the key on, the default, the 200 reaches the client while the dial is still held, and the
+/// tunnel is established once the target answers.
 #[tokio::test]
 async fn the_200_goes_out_before_the_target_answers() {
     let Setup {
@@ -305,11 +299,11 @@ async fn the_200_goes_out_before_the_target_answers() {
     assert_eq!(calls.get(), 1, "one address, one dial");
 }
 
-/// Bytes the client sends after the 200 and before the target answers reach
-/// the target, in order, once it does.
+/// Bytes the client sends after the 200 and before the target answers reach the target, in order,
+/// once it does.
 ///
-/// They wait in the QUIC stream's receive window: nothing reads the request
-/// stream until the relay splits it.
+/// They wait in the QUIC stream's receive window: nothing reads the request stream until the relay
+/// splits it.
 #[tokio::test]
 async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
     let Setup {
@@ -335,8 +329,8 @@ async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
         ),
         async {
             reads_the_200(&mut recv, "with the dial held").await;
-            // Two DATA frames, the first bytes a client sends once it has
-            // its 200, while the target has not answered yet.
+            // Two DATA frames, the first bytes a client sends once it has its 200, while the target
+            // has not answered yet.
             send.write_all(&[0x00, 0x06, b'f', b'i', b'r', b's', b't', b' '])
                 .await
                 .expect("send the first frame");
@@ -356,8 +350,8 @@ async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
                 .await
                 .expect("the target reads the client's bytes");
             assert_eq!(&received, b"first second");
-            // The target hangs up and the client finishes: both
-            // directions end and the relay returns.
+            // The target hangs up and the client finishes: both directions end and the relay
+            // returns.
             drop(target);
             send.finish().expect("finish the upload");
         })
@@ -366,8 +360,8 @@ async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
     assert!(relayed.is_ok(), "the relay ended");
 }
 
-/// A dial that fails after the 200 ends the stream with H3_CONNECT_ERROR on
-/// both halves, sends no other status, and is counted as a failed connect.
+/// A dial that fails after the 200 ends the stream with H3_CONNECT_ERROR on both halves, sends no
+/// other status, and is counted as a failed connect.
 #[tokio::test]
 async fn a_connect_that_fails_after_the_200_ends_both_halves_with_connect_error() {
     let Setup {
@@ -405,8 +399,8 @@ async fn a_connect_that_fails_after_the_200_ends_both_halves_with_connect_error(
 
 /// The budget ending after the 200 ends the stream the same way.
 ///
-/// One second of `connect_timeout` and a dial that never completes, on the
-/// real clock: the QUIC connection under the stream runs timers of its own.
+/// One second of `connect_timeout` and a dial that never completes, on the real clock: the QUIC
+/// connection under the stream runs timers of its own.
 #[tokio::test]
 async fn the_budget_ending_after_the_200_ends_both_halves_with_connect_error() {
     let Setup {
@@ -467,9 +461,8 @@ async fn a_200_that_is_not_sent_dials_nothing() {
     );
 }
 
-/// With the key off, RFC 9114 §4.4's order: nothing is on the stream while
-/// the dial is held, and a dial that fails is answered with a status, which
-/// is a HEADERS frame and not a reset.
+/// With the key off, RFC 9114 §4.4's order: nothing is on the stream while the dial is held, and a
+/// dial that fails is answered with a status, which is a HEADERS frame and not a reset.
 #[tokio::test]
 async fn with_the_key_off_the_status_follows_the_connect() {
     let Setup {
@@ -522,10 +515,9 @@ pub(super) async fn the_target_reads_a_reset(target: &mut TcpStream) {
     );
 }
 
-/// A loopback connection whose client grants four bytes of window per stream
-/// and reads nothing, as `tests/it_setup_under_load.rs` builds one. A 200 is a
-/// HEADERS frame of five bytes ([`ANSWERED_200`]), so its write stays one byte
-/// short and parks.
+/// A loopback connection whose client grants four bytes of window per stream and reads nothing, as
+/// `tests/it_setup_under_load.rs` builds one. A 200 is a HEADERS frame of five bytes
+/// ([`ANSWERED_200`]), so its write stays one byte short and parks.
 async fn narrow_loopback_pair() -> (quicapi::Connection, quicapi::Connection) {
     let (server_config, mut client_config) =
         crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
@@ -557,13 +549,12 @@ async fn narrow_loopback_pair() -> (quicapi::Connection, quicapi::Connection) {
     )
 }
 
-/// With the key off, a setup cut while its 200 is being written closes the
-/// target it reached with a reset, as RFC 9114 §4.4 asks for a stream that
-/// ends under a tunnel, and not with a FIN.
+/// With the key off, a setup cut while its 200 is being written closes the target it reached with a
+/// reset, as RFC 9114 §4.4 asks for a stream that ends under a tunnel, and not with a FIN.
 ///
-/// The client's window holds the 200 one byte short, so the write parks after
-/// the target has accepted. Dropping the setup there is what `conn::handle`
-/// does to its request tasks when the connection ends.
+/// The client's window holds the 200 one byte short, so the write parks after the target has
+/// accepted. Dropping the setup there is what `conn::handle` does to its request tasks when the
+/// connection ends.
 #[tokio::test]
 async fn a_setup_cut_while_its_200_is_written_resets_the_target() {
     let Setup {

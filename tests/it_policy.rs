@@ -1,8 +1,8 @@
 //! Authentication, the destination policy, quotas and abuse mitigations.
 //!
-//! Everything here is asserted on the wire — status codes and response header
-//! fields — rather than against internal state, so the tests keep their meaning
-//! if the implementation behind them is rearranged.
+//! Everything here is asserted on the wire — status codes and response header fields — rather than
+//! against internal state, so the tests keep their meaning if the implementation behind them is
+//! rearranged.
 
 mod common;
 
@@ -36,8 +36,8 @@ fn assert_refused(response: &Response, status: Status, error: &str) {
     );
 }
 
-/// A CONNECT request carrying credentials in `field`, which is the axis one
-/// test below is about -- every other caller wants `common::authorized_connect`.
+/// A CONNECT request carrying credentials in `field`, which is the axis one test below is about --
+/// every other caller wants `common::authorized_connect`.
 fn authorized_connect_in(authority: &str, field: &str, value: &str) -> Request {
     let mut request = connect_request(authority);
     request.fields.append(field, common::field_value(value));
@@ -48,8 +48,8 @@ fn authorized_connect_in(authority: &str, field: &str, value: &str) -> Request {
 // Authentication
 // ---------------------------------------------------------------------------
 
-/// Both header names are accepted (decision D3): Surge's manual does not say
-/// which one it uses, so neither may be the only one that works.
+/// Both header names are accepted (decision D3): Surge's manual does not say which one it uses, so
+/// neither may be the only one that works.
 #[tokio::test]
 async fn correct_credentials_are_accepted_in_either_header() {
     let server = TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", auth_section(&[USER]))).await;
@@ -77,8 +77,8 @@ async fn bad_or_missing_credentials_are_refused_with_a_challenge() {
     let server = TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", auth_section(&[USER]))).await;
     let target = spawn_echo_target().await;
 
-    // Wrong password, wrong user, well-formed but unknown, and every flavour of
-    // malformed — none of them may open a tunnel.
+    // Wrong password, wrong user, well-formed but unknown, and every flavour of malformed — none of
+    // them may open a tunnel.
     let bad = [
         basic_credentials(USER.0, "wrong"),
         basic_credentials("user2", USER.1),
@@ -118,8 +118,7 @@ async fn bad_or_missing_credentials_are_refused_with_a_challenge() {
     assert!(response.fields.get("proxy-authenticate").is_some());
 }
 
-/// Surge sends credentials on *every* CONNECT, so CONNECT-UDP is checked exactly
-/// like a TCP tunnel.
+/// Surge sends credentials on *every* CONNECT, so CONNECT-UDP is checked exactly like a TCP tunnel.
 #[tokio::test]
 async fn connect_udp_is_authenticated_too() {
     let server = TestServer::start_with(&format!("{}{ALLOW_PRIVATE}", auth_section(&[USER]))).await;
@@ -176,8 +175,8 @@ async fn credentials_are_not_interchangeable_between_users() {
 // Destination policy
 // ---------------------------------------------------------------------------
 
-/// The production default: loopback is out of reach. Note the server here is
-/// started *without* the `ALLOW_PRIVATE` fragment every other test uses.
+/// The production default: loopback is out of reach. Note the server here is started *without* the
+/// `ALLOW_PRIVATE` fragment every other test uses.
 #[tokio::test]
 async fn loopback_is_prohibited_by_default() {
     let server = TestServer::start_with("").await;
@@ -188,8 +187,8 @@ async fn loopback_is_prohibited_by_default() {
     assert_refused(&response, Status::FORBIDDEN, "destination_ip_prohibited");
 }
 
-/// `::ffff:127.0.0.1` is loopback in IPv6 clothing — the bypass the policy
-/// normalizes for. The IPv6 loopback literal goes the same way.
+/// `::ffff:127.0.0.1` is loopback in IPv6 clothing — the bypass the policy normalizes for. The IPv6
+/// loopback literal goes the same way.
 #[tokio::test]
 async fn ipv4_mapped_and_ipv6_loopback_are_prohibited() {
     let server = TestServer::start_with("").await;
@@ -207,8 +206,8 @@ async fn ipv4_mapped_and_ipv6_loopback_are_prohibited() {
     }
 }
 
-/// A CGNAT address, and two transition addresses that carry a private IPv4
-/// address: NAT64 over 127.0.0.1 and 6to4 over 10.0.0.1.
+/// A CGNAT address, and two transition addresses that carry a private IPv4 address: NAT64 over
+/// 127.0.0.1 and 6to4 over 10.0.0.1.
 const SPECIAL_PURPOSE_AND_TRANSITION: [&str; 3] = [
     "100.64.0.1:443",
     "[64:ff9b::7f00:1]:443",
@@ -217,11 +216,10 @@ const SPECIAL_PURPOSE_AND_TRANSITION: [&str; 3] = [
 
 /// RFC 6890's special-purpose space is not public space.
 ///
-/// `100.64.0.0/10` is where a carrier-grade NAT keeps its subscribers, so a
-/// proxy that dials it is reaching into somebody's private network with the
-/// proxy's own source address — the thing `allow_private_networks = false`
-/// exists to prevent. The same goes for a transition address that carries a
-/// private IPv4 address: `64:ff9b::7f00:1` is a route to 127.0.0.1 written as a
+/// `100.64.0.0/10` is where a carrier-grade NAT keeps its subscribers, so a proxy that dials it is
+/// reaching into somebody's private network with the proxy's own source address — the thing
+/// `allow_private_networks = false` exists to prevent. The same goes for a transition address that
+/// carries a private IPv4 address: `64:ff9b::7f00:1` is a route to 127.0.0.1 written as a
 /// global-looking IPv6 literal.
 #[tokio::test]
 async fn special_purpose_and_transition_addresses_are_prohibited_by_default() {
@@ -234,13 +232,12 @@ async fn special_purpose_and_transition_addresses_are_prohibited_by_default() {
     }
 }
 
-/// The IPv4-translated form of RFC 2765 (`::ffff:0:a.b.c.d`) and the rest of
-/// `::/8` are refused by default, at the wire.
+/// The IPv4-translated form of RFC 2765 (`::ffff:0:a.b.c.d`) and the rest of `::/8` are refused by
+/// default, at the wire.
 ///
-/// `::ffff:0:7f00:1` is 127.0.0.1 in the translated form, which
-/// `to_canonical` does not unwrap. The connect budget is pinned low so that,
-/// should the policy let one through, the answer is a prompt gateway error and
-/// not the 403 asserted here.
+/// `::ffff:0:7f00:1` is 127.0.0.1 in the translated form, which `to_canonical` does not unwrap. The
+/// connect budget is pinned low so that, should the policy let one through, the answer is a prompt
+/// gateway error and not the 403 asserted here.
 #[tokio::test]
 async fn the_translated_form_and_the_reserved_block_are_prohibited_by_default() {
     let server = TestServer::start_with("[limits]\nconnect_timeout = 1\n").await;
@@ -260,17 +257,15 @@ async fn the_translated_form_and_the_reserved_block_are_prohibited_by_default() 
 
 /// The other half: the switch reaches all three like any other private range.
 ///
-/// "Reachable" is asserted as "not refused by this proxy", and deliberately no
-/// further. What happens after the policy lets the address through belongs to
-/// the network the test runs on — 100.64.0.0/10 is unroutable on one host, the
-/// path to the ISP's own CGNAT on the next — so any answer other than the policy
-/// refusal is the whole observable difference. The connect budget is pinned low
-/// so a host where the range black-holes still answers promptly.
+/// "Reachable" is asserted as "not refused by this proxy", and deliberately no further. What
+/// happens after the policy lets the address through belongs to the network the test runs on —
+/// 100.64.0.0/10 is unroutable on one host, the path to the ISP's own CGNAT on the next — so any
+/// answer other than the policy refusal is the whole observable difference. The connect budget is
+/// pinned low so a host where the range black-holes still answers promptly.
 ///
-/// With the 200 sent before the connect (D135, the default), a connect that
-/// fails resets the stream after the 200, and a reset that overtakes the 200
-/// arrives in place of the response. The policy's refusal is a 403 sent before
-/// any 200, so that reset is one more answer that is not the policy's.
+/// With the 200 sent before the connect (D135, the default), a connect that fails resets the stream
+/// after the 200, and a reset that overtakes the 200 arrives in place of the response. The policy's
+/// refusal is a 403 sent before any 200, so that reset is one more answer that is not the policy's.
 #[tokio::test]
 async fn special_purpose_addresses_are_reachable_when_private_space_is_allowed() {
     let server =
@@ -311,9 +306,8 @@ async fn special_purpose_addresses_are_reachable_when_private_space_is_allowed()
     }
 }
 
-/// Addresses no setting opens: an IPv4 and an IPv6 multicast address, the
-/// limited broadcast, and each of the two IPv4 ones carried in the
-/// IPv4-mapped, IPv4-compatible and IPv4-translated forms.
+/// Addresses no setting opens: an IPv4 and an IPv6 multicast address, the limited broadcast, and
+/// each of the two IPv4 ones carried in the IPv4-mapped, IPv4-compatible and IPv4-translated forms.
 const NEVER_ALLOWED: [&str; 9] = [
     "224.0.0.1",
     "255.255.255.255",
@@ -326,12 +320,11 @@ const NEVER_ALLOWED: [&str; 9] = [
     "::ffff:0:255.255.255.255",
 ];
 
-/// A never-allowed address is refused on both methods with private space
-/// open, in every form that carries it, so no form reaches a dial.
+/// A never-allowed address is refused on both methods with private space open, in every form that
+/// carries it, so no form reaches a dial.
 ///
-/// The connect budget is pinned low so that, should the policy let one
-/// through, the answer is a prompt gateway error and not the 403 asserted
-/// here.
+/// The connect budget is pinned low so that, should the policy let one through, the answer is a
+/// prompt gateway error and not the 403 asserted here.
 #[tokio::test]
 async fn never_allowed_addresses_are_refused_in_every_form_with_private_space_open() {
     let server =
@@ -367,17 +360,15 @@ async fn connect_udp_to_a_prohibited_address_is_refused() {
     }
 }
 
-/// An address this host holds, which RFC 9298 §7 names as a class of its own:
-/// "the UDP proxy's own addresses". Refused on both routes, at any port, and
-/// with private space open. The reason is not that the address is private but
-/// that it is this proxy's, and `allow_private_networks` says nothing about
-/// that.
+/// An address this host holds, which RFC 9298 §7 names as a class of its own: "the UDP proxy's own
+/// addresses". Refused on both routes, at any port, and with private space open. The reason is not
+/// that the address is private but that it is this proxy's, and `allow_private_networks` says
+/// nothing about that.
 ///
-/// The address is discovered rather than assumed, because only the host running
-/// the test knows which addresses it carries. Loopback is deliberately not the
-/// one used: the same RFC sentence names "localhost" separately, this proxy
-/// implements that class in the private bucket, and `ALLOW_PRIVATE` here is
-/// what opens it.
+/// The address is discovered rather than assumed, because only the host running the test knows
+/// which addresses it carries. Loopback is deliberately not the one used: the same RFC sentence
+/// names "localhost" separately, this proxy implements that class in the private bucket, and
+/// `ALLOW_PRIVATE` here is what opens it.
 #[tokio::test]
 async fn an_address_this_host_holds_is_refused_on_both_routes() {
     let own = match own_address_precondition(
@@ -390,21 +381,20 @@ async fn an_address_this_host_holds_is_refused_on_both_routes() {
             eprintln!("skipped: {why}");
             return;
         }
-        // A latch, not a silent skip: the test is the only coverage of RFC 9298
-        // §7's own-address class, so a probe that misses an address the host
-        // has would leave the rule untested with every run green.
+        // A latch, not a silent skip: the test is the only coverage of RFC 9298 §7's own-address
+        // class, so a probe that misses an address the host has would leave the rule untested with
+        // every run green.
         Precondition::Missed(why) => panic!("{why}; the own-address rule would go untested"),
     };
 
-    // The connect budget is pinned low so that a host which drops rather than
-    // refuses traffic to its own address still answers inside the test timeout
-    // when the policy is the thing being asserted absent.
+    // The connect budget is pinned low so that a host which drops rather than refuses traffic to
+    // its own address still answers inside the test timeout when the policy is the thing being
+    // asserted absent.
     let server =
         TestServer::start_with(&format!("[limits]\nconnect_timeout = 1\n{ALLOW_PRIVATE}")).await;
     let mut client = H3Client::connect(&server).await;
 
-    // Two ports, neither of them the proxy's own, because the address is the
-    // whole of the rule.
+    // Two ports, neither of them the proxy's own, because the address is the whole of the rule.
     for port in [80u16, 9] {
         let tcp = respond_to(&mut client, connect_request(&format!("{own}:{port}"))).await;
         assert_refused(&tcp, Status::FORBIDDEN, "destination_ip_prohibited");
@@ -418,14 +408,12 @@ async fn an_address_this_host_holds_is_refused_on_both_routes() {
     }
 }
 
-/// An address this host holds that is not loopback, or `None` on a host that
-/// has none.
+/// An address this host holds that is not loopback, or `None` on a host that has none.
 ///
-/// Read off a UDP socket connected towards a documentation address: `connect`
-/// on a UDP socket sends nothing, and what it fixes is the source address the
-/// route to that destination would use, which is one of this host's own. A host
-/// with no route at all, a container on no network, has no such address, and
-/// the caller says so rather than inventing one.
+/// Read off a UDP socket connected towards a documentation address: `connect` on a UDP socket sends
+/// nothing, and what it fixes is the source address the route to that destination would use, which
+/// is one of this host's own. A host with no route at all, a container on no network, has no such
+/// address, and the caller says so rather than inventing one.
 fn own_non_loopback_address() -> Option<std::net::IpAddr> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
@@ -440,20 +428,18 @@ enum Precondition {
     Test(std::net::IpAddr),
     /// The host has no non-loopback IPv4 address to test with.
     Skip(String),
-    /// The probe missed an address the host has, or could not be checked on a
-    /// host that must have one.
+    /// The probe missed an address the host has, or could not be checked on a host that must have
+    /// one.
     Missed(String),
 }
 
 /// Decides whether the own-address test runs, skips or fails.
 ///
-/// `probed` is what [`own_non_loopback_address`] found. `listed` is the
-/// operating system's own list of non-loopback IPv4 addresses, or `None` when
-/// no listing tool could be run. The list is the independent witness: a host
-/// that lists an address the probe missed is a probe fault, and a host that
-/// lists none, offline or on an IPv6-only network, has nothing to test with.
-/// Without a list, a CI host must still find an address, because every CI
-/// runner has one, and any other host skips.
+/// `probed` is what [`own_non_loopback_address`] found. `listed` is the operating system's own list
+/// of non-loopback IPv4 addresses, or `None` when no listing tool could be run. The list is the
+/// independent witness: a host that lists an address the probe missed is a probe fault, and a host
+/// that lists none, offline or on an IPv6-only network, has nothing to test with. Without a list, a
+/// CI host must still find an address, because every CI runner has one, and any other host skips.
 fn own_address_precondition(
     probed: Option<std::net::IpAddr>,
     listed: Option<Vec<std::net::Ipv4Addr>>,
@@ -481,13 +467,12 @@ fn own_address_precondition(
     }
 }
 
-/// The non-loopback, non-link-local IPv4 addresses the operating system lists
-/// for this host, or `None` when no listing tool could be run.
+/// The non-loopback, non-link-local IPv4 addresses the operating system lists for this host, or
+/// `None` when no listing tool could be run.
 ///
-/// Read from `ifconfig` on macOS and from `ip -o -4 addr show` on Linux, which
-/// read the interface table rather than a route. `169.254.0.0/16` is left out:
-/// a Mac with no network assigns itself one, and it has no route to the
-/// documentation address the probe asks about.
+/// Read from `ifconfig` on macOS and from `ip -o -4 addr show` on Linux, which read the interface
+/// table rather than a route. `169.254.0.0/16` is left out: a Mac with no network assigns itself
+/// one, and it has no route to the documentation address the probe asks about.
 fn listed_ipv4_addresses() -> Option<Vec<std::net::Ipv4Addr>> {
     let output = if cfg!(target_os = "macos") {
         std::process::Command::new("/sbin/ifconfig").output().ok()?
@@ -503,11 +488,11 @@ fn listed_ipv4_addresses() -> Option<Vec<std::net::Ipv4Addr>> {
     Some(parse_listed_ipv4(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// The IPv4 address after each `inet` word in `listing`, without loopback,
-/// link-local or unspecified addresses.
+/// The IPv4 address after each `inet` word in `listing`, without loopback, link-local or
+/// unspecified addresses.
 ///
-/// `ifconfig` writes `inet 192.0.2.7 netmask ...` and `ip -o` writes
-/// `inet 192.0.2.7/24 brd ...`, so a prefix length is cut off.
+/// `ifconfig` writes `inet 192.0.2.7 netmask ...` and `ip -o` writes `inet 192.0.2.7/24 brd ...`,
+/// so a prefix length is cut off.
 fn parse_listed_ipv4(listing: &str) -> Vec<std::net::Ipv4Addr> {
     let mut addresses = Vec::new();
     for line in listing.lines() {
@@ -532,9 +517,9 @@ fn parse_listed_ipv4(listing: &str) -> Vec<std::net::Ipv4Addr> {
 
 /// The latch decides from the host's own address list, not from the platform.
 ///
-/// An offline Mac and a host on an IPv6-only network list no usable IPv4
-/// address and skip. A host that lists one while the probe found none fails,
-/// on any platform. Without a list, only a CI host fails.
+/// An offline Mac and a host on an IPv6-only network list no usable IPv4 address and skip. A host
+/// that lists one while the probe found none fails, on any platform. Without a list, only a CI host
+/// fails.
 #[test]
 fn the_own_address_latch_follows_the_address_list() {
     let own: std::net::IpAddr = "192.0.2.7".parse().unwrap();
@@ -588,18 +573,17 @@ fn the_address_listing_is_read_in_both_formats() {
     );
 }
 
-/// The unspecified address, as the request may write it: IPv4, IPv6, and
-/// IPv6 in the IPv4-mapped form.
+/// The unspecified address, as the request may write it: IPv4, IPv6, and IPv6 in the IPv4-mapped
+/// form.
 const UNSPECIFIED: [&str; 3] = ["0.0.0.0", "::", "::ffff:0.0.0.0"];
 
-/// The unspecified address as a literal target is what a resolver upstream
-/// answers for a name it blackholes, so it is not answered like a refusal
-/// (decision D49): the tunnel is accepted and closed at once, which is what a
-/// target that accepts and immediately hangs up looks like on the wire. The
-/// same holds for each form in [`UNSPECIFIED`].
+/// The unspecified address as a literal target is what a resolver upstream answers for a name it
+/// blackholes, so it is not answered like a refusal (decision D49): the tunnel is accepted and
+/// closed at once, which is what a target that accepts and immediately hangs up looks like on the
+/// wire. The same holds for each form in [`UNSPECIFIED`].
 ///
-/// The address is in the never-allowed bucket, so `allow_private_networks` makes
-/// no difference to it — it is on here to show that.
+/// The address is in the never-allowed bucket, so `allow_private_networks` makes no difference to
+/// it — it is on here to show that.
 #[tokio::test]
 async fn a_blackholed_tcp_target_is_accepted_then_closed() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -619,8 +603,8 @@ async fn a_blackholed_tcp_target_is_accepted_then_closed() {
             "{authority}: an accepted request carries no refusal reason"
         );
 
-        // Reading must reach end of stream rather than fail: the server
-        // finished its sending side, and never reset the stream.
+        // Reading must reach end of stream rather than fail: the server finished its sending side,
+        // and never reset the stream.
         let payload = common::read_to_end(&mut stream).await;
         assert!(
             payload.is_empty(),
@@ -629,8 +613,8 @@ async fn a_blackholed_tcp_target_is_accepted_then_closed() {
     }
 }
 
-/// The same on the UDP path, where the 200 also has to keep the RFC 9297
-/// `Capsule-Protocol` field that makes it a well-formed CONNECT-UDP response.
+/// The same on the UDP path, where the 200 also has to keep the RFC 9297 `Capsule-Protocol` field
+/// that makes it a well-formed CONNECT-UDP response.
 #[tokio::test]
 async fn a_blackholed_udp_target_is_accepted_then_closed() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -661,10 +645,9 @@ async fn a_blackholed_udp_target_is_accepted_then_closed() {
     }
 }
 
-/// The tunnel accepted and closed on the spot asks the client to stop sending
-/// with H3_NO_ERROR, and asks at once (`stops_with_no_error_at_once` says why
-/// both halves matter). `it_udp` pins the same on the CONNECT-UDP path, which
-/// reaches the shared close through a different route.
+/// The tunnel accepted and closed on the spot asks the client to stop sending with H3_NO_ERROR, and
+/// asks at once (`stops_with_no_error_at_once` says why both halves matter). `it_udp` pins the same
+/// on the CONNECT-UDP path, which reaches the shared close through a different route.
 #[tokio::test]
 async fn a_tunnel_closed_on_the_spot_stops_the_client_with_no_error() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -675,12 +658,11 @@ async fn a_tunnel_closed_on_the_spot_stops_the_client_with_no_error() {
     stops_with_no_error_at_once(&mut stream).await;
 }
 
-/// Private space can be opened up deliberately — the deployments where reaching a
-/// private network is the whole point.
+/// Private space can be opened up deliberately — the deployments where reaching a private network
+/// is the whole point.
 ///
-/// The server has no users, which disables authentication: the open-proxy case
-/// the startup warning is about, and how the server is run during interop
-/// debugging.
+/// The server has no users, which disables authentication: the open-proxy case the startup warning
+/// is about, and how the server is run during interop debugging.
 #[tokio::test]
 async fn private_addresses_are_reachable_when_allowed() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -696,8 +678,8 @@ async fn private_addresses_are_reachable_when_allowed() {
     echoes(&mut stream, b"through the acl").await;
 }
 
-/// Port 25 is closed by default; the refusal is about the port, not the address,
-/// so it reports `http_request_denied` rather than an IP prohibition.
+/// Port 25 is closed by default; the refusal is about the port, not the address, so it reports
+/// `http_request_denied` rather than an IP prohibition.
 #[tokio::test]
 async fn a_denied_port_is_refused_on_both_paths() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -714,12 +696,11 @@ async fn a_denied_port_is_refused_on_both_paths() {
     assert_refused(&udp, Status::FORBIDDEN, "http_request_denied");
 }
 
-/// A device that sends all of its traffic through the tunnel sets its clock
-/// with an NTP query to port 123, so port 123 has to be reachable with a stock
-/// configuration. Port 53 has to be reachable too: a client that resolves names
-/// through the tunnel sends its DNS queries there, and Surge's UDP relay test is
-/// one. Nothing needs to be listening: connecting a UDP socket is enough to
-/// answer.
+/// A device that sends all of its traffic through the tunnel sets its clock with an NTP query to
+/// port 123, so port 123 has to be reachable with a stock configuration. Port 53 has to be
+/// reachable too: a client that resolves names through the tunnel sends its DNS queries there, and
+/// Surge's UDP relay test is one. Nothing needs to be listening: connecting a UDP socket is enough
+/// to answer.
 #[tokio::test]
 async fn udp_ports_123_and_53_are_reachable_by_default() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -741,12 +722,12 @@ async fn udp_ports_123_and_53_are_reachable_by_default() {
     }
 }
 
-/// A name that cannot be resolved is the proxy's problem to report, not the
-/// client's fault: 502 with `dns_error`, not 400 (decision D9).
+/// A name that cannot be resolved is the proxy's problem to report, not the client's fault: 502
+/// with `dns_error`, not 400 (decision D9).
 ///
-/// The name `common::unresolvable_host` builds, which is longer than the 255
-/// octets DNS permits, so the stub resolver rejects it locally. Why a merely
-/// nonexistent name would not do is written on that helper (D16).
+/// The name `common::unresolvable_host` builds, which is longer than the 255 octets DNS permits, so
+/// the stub resolver rejects it locally. Why a merely nonexistent name would not do is written on
+/// that helper (D16).
 #[tokio::test]
 async fn an_unresolvable_target_is_a_bad_gateway() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -787,15 +768,13 @@ async fn the_tunnel_quota_is_enforced_per_connection() {
         "connection_limit_reached",
     );
 
-    // A second connection has its own budget: the limit is per connection, not
-    // per server.
+    // A second connection has its own budget: the limit is per connection, not per server.
     let mut other = H3Client::connect(&server).await;
     let response = respond_to(&mut other, connect_request(&target.to_string())).await;
     assert_eq!(response.status, Status::OK);
 }
 
-/// TCP and UDP tunnels draw on one budget, because they cost the same thing: a
-/// file descriptor.
+/// TCP and UDP tunnels draw on one budget, because they cost the same thing: a file descriptor.
 #[tokio::test]
 async fn tcp_and_udp_tunnels_share_the_quota() {
     let server = TestServer::start_with(&format!(
@@ -820,8 +799,7 @@ async fn tcp_and_udp_tunnels_share_the_quota() {
     );
 }
 
-/// The slot has to come back when a tunnel ends, or a long-lived connection
-/// slowly dies.
+/// The slot has to come back when a tunnel ends, or a long-lived connection slowly dies.
 #[tokio::test]
 async fn a_finished_tunnel_returns_its_slot() {
     let server = TestServer::start_with(&format!(
@@ -836,13 +814,13 @@ async fn a_finished_tunnel_returns_its_slot() {
     // Close the tunnel from the client side and let it drain.
     close_and_drain(&mut stream).await;
 
-    // The slot is released when the server-side task ends, a moment after the
-    // stream closes, so the request is repeated rather than raced.
+    // The slot is released when the server-side task ends, a moment after the stream closes, so the
+    // request is repeated rather than raced.
     connect_until_accepted(&mut client, &target.to_string(), TIMEOUT).await;
 }
 
-/// A request that names no tunnel needs no slot, so a connection at its
-/// tunnel limit still answers it with the 501 it earns, not with the limit.
+/// A request that names no tunnel needs no slot, so a connection at its tunnel limit still answers
+/// it with the 501 it earns, not with the limit.
 #[tokio::test]
 async fn a_request_for_no_tunnel_is_answered_501_at_the_tunnel_limit() {
     let server = TestServer::start_with(&format!(
@@ -864,10 +842,10 @@ async fn a_request_for_no_tunnel_is_answered_501_at_the_tunnel_limit() {
     }
 }
 
-/// The same answer while the connection's one tunnel is ending: the request
-/// is sent at the moment the client finishes the tunnel, so the slot may be
-/// held, being given back, or free when it arrives, and the answer is 501 in
-/// every round, never 503. The two requests take turns over twenty rounds.
+/// The same answer while the connection's one tunnel is ending: the request is sent at the moment
+/// the client finishes the tunnel, so the slot may be held, being given back, or free when it
+/// arrives, and the answer is 501 in every round, never 503. The two requests take turns over
+/// twenty rounds.
 #[tokio::test]
 async fn a_request_for_no_tunnel_is_answered_501_while_the_last_tunnel_ends() {
     let server = TestServer::start_with(&format!(
@@ -878,8 +856,8 @@ async fn a_request_for_no_tunnel_is_answered_501_while_the_last_tunnel_ends() {
     let mut client = H3Client::connect(&server).await;
 
     for round in 0..20 {
-        // The slot of the last round's tunnel comes back when the server has
-        // ended it, so the tunnel is asked for until it is granted.
+        // The slot of the last round's tunnel comes back when the server has ended it, so the
+        // tunnel is asked for until it is granted.
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         let mut held = loop {
             let (response, stream) =
@@ -915,8 +893,8 @@ async fn a_request_for_no_tunnel_is_answered_501_while_the_last_tunnel_ends() {
 // Amplification mitigation
 // ---------------------------------------------------------------------------
 
-/// A session whose target never answers may not be used as a flood engine: only
-/// the configured budget of packets gets through (RFC 9298 §7).
+/// A session whose target never answers may not be used as a flood engine: only the configured
+/// budget of packets gets through (RFC 9298 §7).
 #[tokio::test]
 async fn packets_to_a_silent_target_are_capped() {
     const BUDGET: u64 = 3;
@@ -935,8 +913,8 @@ async fn packets_to_a_silent_target_are_capped() {
         send_udp_payload(&client.quic, qsid, format!("packet {i}").as_bytes());
     }
 
-    // Wait for the budget to be spent, then keep waiting to catch any leak past
-    // it. Without the cap all 20 packets would arrive.
+    // Wait for the budget to be spent, then keep waiting to catch any leak past it. Without the cap
+    // all 20 packets would arrive.
     counted_at_least(&received, BUDGET).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -947,15 +925,13 @@ async fn packets_to_a_silent_target_are_capped() {
     );
 }
 
-/// The same cap, against the way around it: a client that opens a session per
-/// handful of packets, each with a budget of its own, against one silent
-/// victim. The connection carries a total of its own, and it is not restored by anything a
-/// client can do on that connection.
+/// The same cap, against the way around it: a client that opens a session per handful of packets,
+/// each with a budget of its own, against one silent victim. The connection carries a total of its
+/// own, and it is not restored by anything a client can do on that connection.
 ///
-/// Sessions are opened one after another and each spends its whole session
-/// budget. The count the victim sees must stop at the connection total, and the
-/// session that finds it spent must be closed rather than left running and
-/// muted.
+/// Sessions are opened one after another and each spends its whole session budget. The count the
+/// victim sees must stop at the connection total, and the session that finds it spent must be
+/// closed rather than left running and muted.
 #[tokio::test]
 async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
     const BUDGET: u64 = 2;
@@ -969,9 +945,8 @@ async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
     let (target, received) = spawn_silent_udp_target().await;
     let mut client = H3Client::connect(&server).await;
 
-    // Far more sessions than the connection total allows, each spending its own
-    // budget in full. Every stream is held open, so nothing here is the tunnel
-    // quota running out instead.
+    // Far more sessions than the connection total allows, each spending its own budget in full.
+    // Every stream is held open, so nothing here is the tunnel quota running out instead.
     let mut streams = Vec::new();
     for _ in 0..SESSIONS {
         let (qsid, stream) = open_udp_session(&mut client, &server, target).await;
@@ -981,8 +956,8 @@ async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
         streams.push(stream);
     }
 
-    // Wait for the total to be spent, then keep waiting to catch any leak past
-    // it. Without a connection-level total all 40 packets would arrive.
+    // Wait for the total to be spent, then keep waiting to catch any leak past it. Without a
+    // connection-level total all 40 packets would arrive.
     counted_at_least(&received, connection_total).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -992,8 +967,8 @@ async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
         "a new session must not restore what the connection has already spent"
     );
 
-    // And the last session was closed, not merely muted: the proxy reset the
-    // request stream rather than leaving it to idle out.
+    // And the last session was closed, not merely muted: the proxy reset the request stream rather
+    // than leaving it to idle out.
     let last = streams.last_mut().expect("a session to inspect");
     let error = tokio::time::timeout(TIMEOUT, last.recv_data())
         .await
@@ -1001,10 +976,9 @@ async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
         .expect_err("a session past the connection total must be ended by the proxy");
     assert_peer_reset(&error, H3_REQUEST_CANCELLED);
 
-    // Both halves of that stream carry one verdict. Left to the `Reader` being
-    // dropped, quinn sends STOP_SENDING with code 0, which RFC 9114 §8.1 makes
-    // equivalent to H3_NO_ERROR, so the client would read a fault on the half
-    // it reads and "no error" on the half it writes.
+    // Both halves of that stream carry one verdict. Left to the `Reader` being dropped, quinn sends
+    // STOP_SENDING with code 0, which RFC 9114 §8.1 makes equivalent to H3_NO_ERROR, so the client
+    // would read a fault on the half it reads and "no error" on the half it writes.
     let stopped = tokio::time::timeout(TIMEOUT, last.stopped())
         .await
         .expect("the proxy must stop the client's sending side")
@@ -1016,12 +990,11 @@ async fn a_churn_of_sessions_cannot_restore_the_unanswered_budget() {
     );
 }
 
-/// A session whose target answers must give the connection back what it spent
-/// on the way there. Every session's first packet is sent into silence, so
-/// without the refund a long-lived connection that opens short answered sessions
-/// one after another, which is what a DNS query through the tunnel is, spends
-/// the connection total at session `connection_total + 1` and is reset with
-/// every target consenting.
+/// A session whose target answers must give the connection back what it spent on the way there.
+/// Every session's first packet is sent into silence, so without the refund a long-lived connection
+/// that opens short answered sessions one after another, which is what a DNS query through the
+/// tunnel is, spends the connection total at session `connection_total + 1` and is reset with every
+/// target consenting.
 #[tokio::test]
 async fn answered_sessions_give_the_connection_total_back() {
     const BUDGET: u64 = 1;
@@ -1050,8 +1023,8 @@ async fn answered_sessions_give_the_connection_total_back() {
     }
 }
 
-/// Once the target has answered, the conversation is consensual and the cap is
-/// gone — a budget of one must not throttle a working flow.
+/// Once the target has answered, the conversation is consensual and the cap is gone — a budget of
+/// one must not throttle a working flow.
 #[tokio::test]
 async fn the_cap_is_lifted_once_the_target_answers() {
     let server =

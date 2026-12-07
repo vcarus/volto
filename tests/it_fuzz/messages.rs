@@ -9,16 +9,14 @@ use super::*;
 proptest! {
     #![proptest_config(config(1024))]
 
-    /// The three parsers a peer's bytes reach never panic, and each accepts
-    /// exactly the set its documentation names -- recomputed here rather than
-    /// asked of the module under test.
+    /// The three parsers a peer's bytes reach never panic, and each accepts exactly the set its
+    /// documentation names -- recomputed here rather than asked of the module under test.
     ///
-    /// The acceptance sets are the point. `Method::parse` is RFC 9110 §5.6.2's
-    /// `token`; `field_name` is that restricted by RFC 9114 §4.2's rule that an
-    /// uppercase name is malformed; `FieldValue::parse` is VCHAR, `obs-text`, SP
-    /// and HTAB, which refuses the three octets RFC 9114 §10.3 names, every
-    /// other control character and DEL. A parser that drifted either way would
-    /// change what this server calls malformed.
+    /// The acceptance sets are the point. `Method::parse` is RFC 9110 §5.6.2's `token`;
+    /// `field_name` is that restricted by RFC 9114 §4.2's rule that an uppercase name is malformed;
+    /// `FieldValue::parse` is VCHAR, `obs-text`, SP and HTAB, which refuses the three octets RFC
+    /// 9114 §10.3 names, every other control character and DEL. A parser that drifted either way
+    /// would change what this server calls malformed.
     #[test]
     fn the_message_parsers_accept_exactly_what_they_document(
         name in any_name_bytes(),
@@ -57,18 +55,17 @@ proptest! {
         }
     }
 
-    /// A field list built from arbitrary names answers lookups the same way
-    /// whatever case the name is asked in, and never loses or reorders a value.
+    /// A field list built from arbitrary names answers lookups the same way whatever case the name
+    /// is asked in, and never loses or reorders a value.
     ///
-    /// `Fields` is a list because a field section is one, and `auth` walks
-    /// `get_all` in arrival order to try each credential the client sent. The
-    /// case folding is what keeps a lookup from depending on RFC 9114 §4.2's
-    /// lowercase rule having been enforced somewhere else.
+    /// `Fields` is a list because a field section is one, and `auth` walks `get_all` in arrival
+    /// order to try each credential the client sent. The case folding is what keeps a lookup from
+    /// depending on RFC 9114 §4.2's lowercase rule having been enforced somewhere else.
     ///
-    /// The names that go *in* are lowercase, because that is all that can:
-    /// `Fields::append` debug-asserts `field_name`, so a list is only ever built
-    /// out of names the parser already accepted. It is the lookups that vary in
-    /// case, which is the direction the folding exists for.
+    /// The names that go *in* are lowercase, because that is all that can: `Fields::append`
+    /// debug-asserts `field_name`, so a list is only ever built out of names the parser already
+    /// accepted. It is the lookups that vary in case, which is the direction the folding exists
+    /// for.
     #[test]
     fn a_field_list_keeps_every_value_in_order_and_folds_case_on_lookup(
         entries in prop::collection::vec(
@@ -110,18 +107,15 @@ proptest! {
         }
     }
 
-    /// Arbitrary pseudo-headers on a [`Request`] never panic anything that reads
-    /// one.
+    /// Arbitrary pseudo-headers on a [`Request`] never panic anything that reads one.
     ///
-    /// The complement of the `build_request` properties below, and the half they
-    /// cannot state: this is a [`Request`] nobody validated. Every field of the
-    /// type is `pub` and `Option<Box<str>>`, so a combination the validator
-    /// would never have produced -- a classic CONNECT carrying a path, a
-    /// `:protocol` on a GET -- can be built directly here. What it pins is the
-    /// message type itself: its `Debug`, its field lookups and its `clone`
-    /// assume nothing about which pseudo-headers are set. The readers past the
-    /// message layer (authentication, the router, the tunnels) are not called
-    /// here.
+    /// The complement of the `build_request` properties below, and the half they cannot state: this
+    /// is a [`Request`] nobody validated. Every field of the type is `pub` and `Option<Box<str>>`,
+    /// so a combination the validator would never have produced -- a classic CONNECT carrying a
+    /// path, a `:protocol` on a GET -- can be built directly here. What it pins is the message type
+    /// itself: its `Debug`, its field lookups and its `clone` assume nothing about which
+    /// pseudo-headers are set. The readers past the message layer (authentication, the router, the
+    /// tunnels) are not called here.
     #[test]
     fn arbitrary_pseudo_headers_never_panic_the_message_layer(
         method in any_name_bytes(),

@@ -1,22 +1,19 @@
-//! The certificate swap and its rollback, on a failure, a signal or a failed
-//! ownership change, and the names the swap refuses.
+//! The certificate swap and its rollback, on a failure, a signal or a failed ownership change, and
+//! the names the swap refuses.
 
 use super::*;
 
-/// A failed rename in the certificate swap must leave the configured paths
-/// holding the pair they held before the run.
+/// A failed rename in the certificate swap must leave the configured paths holding the pair they
+/// held before the run.
 ///
-/// The swap is four renames: the old certificate and the old key to their
-/// backups, then the new certificate and the new key into place. Each call of
-/// the loop forces one of them to fail. Without the rollback, a failure at the
-/// second leaves the old key with no certificate, and a failure at the third or
-/// fourth leaves the new certificate or no certificate beside the old key's
-/// backup. The service keeps the pair it loaded, so the next restart is the one
-/// that fails.
+/// The swap is four renames: the old certificate and the old key to their backups, then the new
+/// certificate and the new key into place. Each call of the loop forces one of them to fail.
+/// Without the rollback, a failure at the second leaves the old key with no certificate, and a
+/// failure at the third or fourth leaves the new certificate or no certificate beside the old key's
+/// backup. The service keeps the pair it loaded, so the next restart is the one that fails.
 ///
-/// The stand-in's own failure line is asserted because a run that stopped
-/// before the swap would leave the old pair in place too, and would pass for
-/// the wrong reason.
+/// The stand-in's own failure line is asserted because a run that stopped before the swap would
+/// leave the old pair in place too, and would pass for the wrong reason.
 #[test]
 fn a_certificate_swap_that_fails_partway_puts_the_previous_pair_back() {
     let script = installer_script();
@@ -101,14 +98,12 @@ fn backup_leftovers(dir: &Path) -> Vec<String> {
     leftovers
 }
 
-/// A signal during the certificate swap puts the previous pair back, as a
-/// failed rename does.
+/// A signal during the certificate swap puts the previous pair back, as a failed rename does.
 ///
-/// The stand-in `mv` makes its rename and then sends the signal to the script,
-/// on the call each case names. A Ctrl-C, the SIGHUP of a dropped session and a
-/// SIGTERM would otherwise end the run there with the pair split. The
-/// rollback's own renames come later and are not signalled. The
-/// exit status is the rollback's, not a death by the signal.
+/// The stand-in `mv` makes its rename and then sends the signal to the script, on the call each
+/// case names. A Ctrl-C, the SIGHUP of a dropped session and a SIGTERM would otherwise end the run
+/// there with the pair split. The rollback's own renames come later and are not signalled. The exit
+/// status is the rollback's, not a death by the signal.
 #[test]
 fn a_signal_during_the_certificate_swap_puts_the_previous_pair_back() {
     let script = installer_script();
@@ -188,16 +183,15 @@ fn a_signal_during_the_certificate_swap_puts_the_previous_pair_back() {
     }
 }
 
-/// A `chown` that fails when it is given the certificate pair, and succeeds on
-/// the directory before it, so the run reaches the certificate transaction.
+/// A `chown` that fails when it is given the certificate pair, and succeeds on the directory before
+/// it, so the run reaches the certificate transaction.
 const CHOWN_FAILS_ON_THE_PAIR: &str =
     "#!/bin/sh\ncase \"$*\" in *cert.pem*) exit 1 ;; esac\nexit 0\n";
 
 /// A failure at the ownership change must also put the previous pair back.
 ///
-/// A failure at `chown` or `chmod` would otherwise leave the new pair in place
-/// with the key still root's at mode 0600, which the service user cannot read,
-/// so the next restart fails.
+/// A failure at `chown` or `chmod` would otherwise leave the new pair in place with the key still
+/// root's at mode 0600, which the service user cannot read, so the next restart fails.
 #[test]
 fn a_failed_ownership_change_restores_the_previous_certificate_pair() {
     let root = host_root("chown-fails");
@@ -240,14 +234,13 @@ fn a_failed_ownership_change_restores_the_previous_certificate_pair() {
     );
 }
 
-/// A failed ownership change removes every new file it cannot replace with an
-/// old one, and says only what it did.
+/// A failed ownership change removes every new file it cannot replace with an old one, and says
+/// only what it did.
 ///
-/// On a first install there is no previous pair, so the rollback must remove
-/// both the new certificate and the new key. On a host that had a certificate
-/// but no key, the old certificate goes back and the new key must go, or the
-/// old certificate is left beside a key that does not match it. In both cases
-/// the message must name what was restored and what was removed.
+/// On a first install there is no previous pair, so the rollback must remove both the new
+/// certificate and the new key. On a host that had a certificate but no key, the old certificate
+/// goes back and the new key must go, or the old certificate is left beside a key that does not
+/// match it. In both cases the message must name what was restored and what was removed.
 #[test]
 fn a_failed_ownership_change_removes_a_new_key_with_no_previous_one() {
     for (name, plant_cert) in [("chown-fails-first", false), ("chown-fails-no-key", true)] {
@@ -301,14 +294,13 @@ fn a_failed_ownership_change_removes_a_new_key_with_no_previous_one() {
     }
 }
 
-/// A configured name that is a hard link, or not a regular file, is refused
-/// before the installer changes its owner or mode.
+/// A configured name that is a hard link, or not a regular file, is refused before the installer
+/// changes its owner or mode.
 ///
-/// `chown` and `chmod` act on the inode, so on a name with a second link they
-/// would change a file elsewhere on the host as well. Here the key is a second
-/// name of a file outside the config directory, or a directory. The run must
-/// stop with the refusal, before any `chown` names the key, and leave the other
-/// file as it was.
+/// `chown` and `chmod` act on the inode, so on a name with a second link they would change a file
+/// elsewhere on the host as well. Here the key is a second name of a file outside the config
+/// directory, or a directory. The run must stop with the refusal, before any `chown` names the key,
+/// and leave the other file as it was.
 #[test]
 fn a_key_that_is_a_hard_link_or_not_a_file_is_refused() {
     for (name, refusal) in [
@@ -369,12 +361,12 @@ fn a_key_that_is_a_hard_link_or_not_a_file_is_refused() {
     }
 }
 
-/// The certificate swap refuses to overwrite a backup a previous run left
-/// under the name this run would use.
+/// The certificate swap refuses to overwrite a backup a previous run left under the name this run
+/// would use.
 ///
-/// Both backups take one timestamp, to the second, so two runs in one second
-/// would name the same pair. The stand-in `date` answers a fixed time, and a
-/// backup of the certificate or of the key is planted under it first.
+/// Both backups take one timestamp, to the second, so two runs in one second would name the same
+/// pair. The stand-in `date` answers a fixed time, and a backup of the certificate or of the key is
+/// planted under it first.
 #[test]
 fn a_backup_name_that_is_taken_is_refused() {
     const STAMP: &str = "20260102030405";
@@ -425,15 +417,14 @@ fn a_backup_name_that_is_taken_is_refused() {
     }
 }
 
-/// On a host that has a key and no certificate, the rollback of a swap puts
-/// the old key back and removes nothing that was there before the run.
+/// On a host that has a key and no certificate, the rollback of a swap puts the old key back and
+/// removes nothing that was there before the run.
 ///
-/// The key is backed up whenever it exists, not only beside a certificate.
-/// Without that backup, a failed rename of the new key into place, or a signal
-/// after the rename, left the rollback a file at the key path with no backup
-/// to restore. It removed that file and reported it as the new key, which on
-/// a failed rename was the operator's old one. The stand-in `mv` acts on the
-/// rename of the new key alone, whatever its position among the renames.
+/// The key is backed up whenever it exists, not only beside a certificate. Without that backup, a
+/// failed rename of the new key into place, or a signal after the rename, left the rollback a file
+/// at the key path with no backup to restore. It removed that file and reported it as the new key,
+/// which on a failed rename was the operator's old one. The stand-in `mv` acts on the rename of the
+/// new key alone, whatever its position among the renames.
 #[test]
 fn a_rollback_on_a_host_with_a_key_and_no_certificate_puts_the_old_key_back() {
     let script = installer_script();

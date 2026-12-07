@@ -1,22 +1,20 @@
 //! Scaffolding for the tests that drive raw QUIC streams.
 //!
-//! A test lands here when its subject is something the shared HTTP/3 client
-//! cannot produce: a request on a stream that client would refuse to open, a
-//! field section larger than it will build, a control stream that breaks a rule
-//! it keeps. Those tests write frames by hand and read the server's answer off
-//! `quinn` directly, and everything in this module is that plumbing -- opening a
-//! stream and naming its type, building a frame, reading one back, waiting for
-//! the connection to end.
+//! A test lands here when its subject is something the shared HTTP/3 client cannot produce: a
+//! request on a stream that client would refuse to open, a field section larger than it will build,
+//! a control stream that breaks a rule it keeps. Those tests write frames by hand and read the
+//! server's answer off `quinn` directly, and everything in this module is that plumbing -- opening
+//! a stream and naming its type, building a frame, reading one back, waiting for the connection to
+//! end.
 //!
-//! The assertions here are the ones every call site made the same way; none
-//! judges what the server chose. See `common` for the D66 shape of the
-//! asserting helpers.
+//! The assertions here are the ones every call site made the same way; none judges what the server
+//! chose. See `common` for the D66 shape of the asserting helpers.
 
 #![allow(dead_code)]
 // Each integration test binary uses a subset of this.
 
-// The package-wide default is `deny` (`Cargo.toml`); this file argues for its
-// allow: raw-stream encoding, mirroring the server's own byte-level packing.
+// The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: raw-stream
+// encoding, mirroring the server's own byte-level packing.
 #![allow(clippy::as_conversions)]
 
 use std::panic::Location;
@@ -32,24 +30,20 @@ use super::TIMEOUT;
 // The wire vocabulary, spelled out rather than imported
 // ---------------------------------------------------------------------------
 //
-// These are the bytes the server is asked to parse and the codes it is asked to
-// answer with, transcribed from the RFCs rather than taken from `volto::h3`: a
-// test that built them from the server's own constants would agree with it
-// whatever it held.
+// These are the bytes the server is asked to parse and the codes it is asked to answer with,
+// transcribed from the RFCs rather than taken from `volto::h3`: a test that built them from the
+// server's own constants would agree with it whatever it held.
 //
-// Shared between test binaries, which leaves that property intact -- what it
-// asks for is that the wire side of a test not read the server's definition,
-// not that every binary keep its own transcription. One copy is one place to
-// check a number against its registry.
+// Shared between test binaries, which leaves that property intact -- what it asks for is that the
+// wire side of a test not read the server's definition, not that every binary keep its own
+// transcription. One copy is one place to check a number against its registry.
 //
-// The three closed registries -- frame types, unidirectional stream types, and
-// the error codes of RFC 9114 §8.1 with RFC 9204 §6's beside them -- are
-// carried whole rather than only where a test happens to need one, so a reader
-// looking a number up finds either the code or the fact that the RFC defines
-// none. The SETTINGS identifiers cannot be: that registry is open, and any
-// extension may add to it, so only the ones these tests send or inspect are
-// here. A binary using a subset of any of it does not warn -- the
-// `allow(dead_code)` above is there for exactly that reason.
+// The three closed registries -- frame types, unidirectional stream types, and the error codes of
+// RFC 9114 §8.1 with RFC 9204 §6's beside them -- are carried whole rather than only where a test
+// happens to need one, so a reader looking a number up finds either the code or the fact that the
+// RFC defines none. The SETTINGS identifiers cannot be: that registry is open, and any extension
+// may add to it, so only the ones these tests send or inspect are here. A binary using a subset of
+// any of it does not warn -- the `allow(dead_code)` above is there for exactly that reason.
 
 /// DATA frame type (RFC 9114 §7.2.1).
 pub const FRAME_DATA: u64 = 0x00;
@@ -68,27 +62,23 @@ pub const FRAME_MAX_PUSH_ID: u64 = 0x0d;
 
 /// Frame types RFC 9114 §11.2.1 reserves because HTTP/2 used them.
 ///
-/// §7.2.8: "Frame types that were used in HTTP/2 where there is no
-/// corresponding HTTP/3 frame have also been reserved (Section 11.2.1). These
-/// frame types MUST NOT be sent, and their receipt MUST be treated as a
-/// connection error of type H3_FRAME_UNEXPECTED."
+/// §7.2.8: "Frame types that were used in HTTP/2 where there is no corresponding HTTP/3 frame have
+/// also been reserved (Section 11.2.1). These frame types MUST NOT be sent, and their receipt MUST
+/// be treated as a connection error of type H3_FRAME_UNEXPECTED."
 ///
-/// Transcribed from that section rather than shared with the server's own list:
-/// what a test sends is what the RFC reserves, so a type the server has
-/// forgotten fails the test instead of quietly agreeing with it. Same reasoning
-/// as [`super::huffman`].
+/// Transcribed from that section rather than shared with the server's own list: what a test sends
+/// is what the RFC reserves, so a type the server has forgotten fails the test instead of quietly
+/// agreeing with it. Same reasoning as [`super::huffman`].
 pub const RESERVED_HTTP2_TYPES: [u64; 4] = [0x02, 0x06, 0x08, 0x09];
 
 /// A reserved "grease" frame or stream type of the form `0x1f * N + 0x21`.
 ///
-/// RFC 9114 §7.2.8: "Frame types of the format `0x1f * N + 0x21` for
-/// non-negative integer values of N are reserved to exercise the requirement
-/// that unknown types be ignored (Section 9)."
+/// RFC 9114 §7.2.8: "Frame types of the format `0x1f * N + 0x21` for non-negative integer values of
+/// N are reserved to exercise the requirement that unknown types be ignored (Section 9)."
 ///
-/// `n` is the caller's, and deliberately so: the server, the shared HTTP/3
-/// client and each raw-stream test pick different ones only so that the
-/// greases can be told apart in a packet capture. What is shared here is the
-/// formula, which is the part transcribed from the RFC.
+/// `n` is the caller's, and deliberately so: the server, the shared HTTP/3 client and each
+/// raw-stream test pick different ones only so that the greases can be told apart in a packet
+/// capture. What is shared here is the formula, which is the part transcribed from the RFC.
 pub const fn grease_type(n: u64) -> u64 {
     0x1f * n + 0x21
 }
@@ -111,15 +101,13 @@ pub const SETTINGS_H3_DATAGRAM: u64 = 0x33;
 
 // The RFC 9114 §8.1 error codes, and the two QPACK stream ones beside them.
 //
-// All `u64`, which is what a code on the wire is. The few call sites that
-// *send* one narrow it with `as u32` for the infallible
-// `quinn::VarInt::from_u32`.
+// All `u64`, which is what a code on the wire is. The few call sites that *send* one narrow it with
+// `as u32` for the infallible `quinn::VarInt::from_u32`.
 
-/// H3_NO_ERROR, RFC 9114 §8.1: "No error. This is used when the connection or
-/// stream needs to be closed, but there is no error to signal."
+/// H3_NO_ERROR, RFC 9114 §8.1: "No error. This is used when the connection or stream needs to be
+/// closed, but there is no error to signal."
 pub const H3_NO_ERROR: u64 = 0x100;
-/// H3_GENERAL_PROTOCOL_ERROR (RFC 9114 §8.1), the violation with no more
-/// specific code.
+/// H3_GENERAL_PROTOCOL_ERROR (RFC 9114 §8.1), the violation with no more specific code.
 pub const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x101;
 /// H3_INTERNAL_ERROR (RFC 9114 §8.1).
 pub const H3_INTERNAL_ERROR: u64 = 0x102;
@@ -139,16 +127,15 @@ pub const H3_ID_ERROR: u64 = 0x108;
 pub const H3_SETTINGS_ERROR: u64 = 0x109;
 /// H3_MISSING_SETTINGS (RFC 9114 §8.1).
 pub const H3_MISSING_SETTINGS: u64 = 0x10a;
-/// H3_REQUEST_REJECTED, RFC 9114 §8.1: "A server rejected a request without
-/// performing any application processing."
+/// H3_REQUEST_REJECTED, RFC 9114 §8.1: "A server rejected a request without performing any
+/// application processing."
 ///
-/// §4.1.1 is where it is asked for: "When the server cancels a request without
-/// performing any application processing, the request is considered
-/// 'rejected'. The server SHOULD abort its response stream with the error code
-/// H3_REQUEST_REJECTED."
+/// §4.1.1 is where it is asked for: "When the server cancels a request without performing any
+/// application processing, the request is considered 'rejected'. The server SHOULD abort its
+/// response stream with the error code H3_REQUEST_REJECTED."
 pub const H3_REQUEST_REJECTED: u64 = 0x10b;
-/// H3_REQUEST_CANCELLED, RFC 9114 §8.1: "The request or its response (including
-/// pushed response) is cancelled."
+/// H3_REQUEST_CANCELLED, RFC 9114 §8.1: "The request or its response (including pushed response) is
+/// cancelled."
 pub const H3_REQUEST_CANCELLED: u64 = 0x10c;
 /// H3_REQUEST_INCOMPLETE (RFC 9114 §8.1).
 pub const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
@@ -156,8 +143,8 @@ pub const H3_REQUEST_INCOMPLETE: u64 = 0x10d;
 pub const H3_MESSAGE_ERROR: u64 = 0x10e;
 /// H3_CONNECT_ERROR (RFC 9114 §8.1).
 pub const H3_CONNECT_ERROR: u64 = 0x10f;
-/// H3_VERSION_FALLBACK (RFC 9114 §8.1): "The requested operation cannot be
-/// served over HTTP/3. The peer should retry over HTTP/1.1."
+/// H3_VERSION_FALLBACK (RFC 9114 §8.1): "The requested operation cannot be served over HTTP/3. The
+/// peer should retry over HTTP/1.1."
 pub const H3_VERSION_FALLBACK: u64 = 0x110;
 
 /// H3_DATAGRAM_ERROR, the code RFC 9297 §2.1 names for an unusable datagram.
@@ -179,8 +166,7 @@ pub fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
     out.to_vec()
 }
 
-/// A SETTINGS frame carrying the given identifier/value pairs, in that order
-/// (RFC 9114 §7.2.4).
+/// A SETTINGS frame carrying the given identifier/value pairs, in that order (RFC 9114 §7.2.4).
 pub fn settings_frame(pairs: &[(u64, u64)]) -> Vec<u8> {
     let mut payload = BytesMut::new();
     for (identifier, value) in pairs {
@@ -192,8 +178,8 @@ pub fn settings_frame(pairs: &[(u64, u64)]) -> Vec<u8> {
 
 /// A frame whose whole payload is one varint: GOAWAY, CANCEL_PUSH, MAX_PUSH_ID.
 ///
-/// The three frames RFC 9114 §7.2.6, §7.2.3 and §7.2.7 define that way, so the
-/// caller names which one it is sending and what identifier it carries.
+/// The three frames RFC 9114 §7.2.6, §7.2.3 and §7.2.7 define that way, so the caller names which
+/// one it is sending and what identifier it carries.
 pub fn varint_frame(kind: u64, value: u64) -> Vec<u8> {
     let mut payload = BytesMut::new();
     varint::put_varint(&mut payload, value);
@@ -202,9 +188,8 @@ pub fn varint_frame(kind: u64, value: u64) -> Vec<u8> {
 
 /// Encodes `fields` as a QPACK field section and wraps it in a HEADERS frame.
 ///
-/// Only the static table and literals are used -- that is all
-/// `volto::h3::qpack::encode` emits -- so no encoder stream is needed for the
-/// server to read one of these.
+/// Only the static table and literals are used -- that is all `volto::h3::qpack::encode` emits --
+/// so no encoder stream is needed for the server to read one of these.
 pub fn headers_frame<'a, I>(fields: I) -> Vec<u8>
 where
     I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
@@ -235,8 +220,8 @@ pub fn authenticated_connect_headers_frame(authority: &str, credentials: &str) -
 
 /// A CONNECT-UDP request (RFC 9298 §3) as a HEADERS frame.
 ///
-/// `host` is placed in the RFC 9298 §2 template as given, so a caller that
-/// wants an escaped one escapes it.
+/// `host` is placed in the RFC 9298 §2 template as given, so a caller that wants an escaped one
+/// escapes it.
 pub fn connect_udp_headers_frame(authority: &str, host: &str, port: u16) -> Vec<u8> {
     let path = format!("/.well-known/masque/udp/{host}/{port}/");
     headers_frame([
@@ -248,12 +233,11 @@ pub fn connect_udp_headers_frame(authority: &str, host: &str, port: u16) -> Vec<
     ])
 }
 
-/// A target the default destination policy refuses before the resolver is
-/// asked.
+/// A target the default destination policy refuses before the resolver is asked.
 ///
-/// Port 25 is on the deny list and the port rule is checked before the resolver
-/// runs, so a request for it is answered without a packet leaving this host.
-/// So it is the cheapest request that draws an answer.
+/// Port 25 is on the deny list and the port rule is checked before the resolver runs, so a request
+/// for it is answered without a packet leaving this host. So it is the cheapest request that draws
+/// an answer.
 pub const DENIED_TARGET: &str = "192.0.2.1:25";
 
 /// Opens a request stream and asserts the server answers it.
@@ -274,20 +258,18 @@ pub fn still_serving(connection: &quicapi::Connection) -> impl Future<Output = (
 
 /// Walks a raw-stream connection through the credentials check, and no further.
 ///
-/// A connection is accepted on a small request-stream allowance and granted the
-/// configured `[limits] max_streams_bidi` only once a request on it has
-/// authenticated (`quic::INITIAL_BIDI_STREAMS`), so a test that needs more
-/// streams open at once than that allowance has to walk through the door before
-/// it opens them. Nothing else about it changes: the allowance is the only
-/// thing this hands the connection.
+/// A connection is accepted on a small request-stream allowance and granted the configured
+/// `[limits] max_streams_bidi` only once a request on it has authenticated
+/// (`quic::INITIAL_BIDI_STREAMS`), so a test that needs more streams open at once than that
+/// allowance has to walk through the door before it opens them. Nothing else about it changes: the
+/// allowance is the only thing this hands the connection.
 ///
-/// The cheapest request that does it, which is why it is the same exchange
-/// [`still_serving`] makes: what opens the door is the request being
-/// *accepted*, not its outcome.
+/// The cheapest request that does it, which is why it is the same exchange [`still_serving`] makes:
+/// what opens the door is the request being *accepted*, not its outcome.
 ///
-/// `credentials` is `None` for a server with no `[auth]` users, where any
-/// completed request authenticates. A server that configures them is passed
-/// them, because a 407 would leave the connection exactly where it was.
+/// `credentials` is `None` for a server with no `[auth]` users, where any completed request
+/// authenticates. A server that configures them is passed them, because a 407 would leave the
+/// connection exactly where it was.
 #[track_caller]
 pub fn authenticate<'a>(
     connection: &'a quicapi::Connection,
@@ -304,8 +286,8 @@ pub fn authenticate<'a>(
 
 /// The exchange behind both, with `caller` already captured.
 ///
-/// `what` says what the 403 proves for the caller that asked for it; the two
-/// assertions themselves are the same either way.
+/// `what` says what the 403 proves for the caller that asked for it; the two assertions themselves
+/// are the same either way.
 async fn expect_denied(
     connection: &quicapi::Connection,
     credentials: Option<&str>,
@@ -335,19 +317,17 @@ async fn expect_denied(
 
 /// Opens a unidirectional stream, names its type, and writes `bytes` after it.
 ///
-/// RFC 9114 §6.2: "The purpose is indicated by a stream type, which is sent as
-/// a variable-length integer at the start of the stream." That varint is built
-/// here rather than taken from the server's own stream-type constants, for the
-/// reason the frame types above are spelled out: these are the bytes the
-/// server is asked to read.
+/// RFC 9114 §6.2: "The purpose is indicated by a stream type, which is sent as a variable-length
+/// integer at the start of the stream." That varint is built here rather than taken from the
+/// server's own stream-type constants, for the reason the frame types above are spelled out: these
+/// are the bytes the server is asked to read.
 ///
-/// The type and `bytes` leave in one `write_all`. A test whose subject is a type varint that arrives in pieces
-/// -- or never arrives at all -- writes its own bytes instead.
+/// The type and `bytes` leave in one `write_all`. A test whose subject is a type varint that
+/// arrives in pieces -- or never arrives at all -- writes its own bytes instead.
 ///
-/// The stream is handed back rather than dropped: dropping a
-/// [`quinn::SendStream`] finishes it, and a peer that finishes its control
-/// stream is told H3_CLOSED_CRITICAL_STREAM (RFC 9114 §6.2.1), which is a
-/// different test from the one the caller is running.
+/// The stream is handed back rather than dropped: dropping a [`quinn::SendStream`] finishes it, and
+/// a peer that finishes its control stream is told H3_CLOSED_CRITICAL_STREAM (RFC 9114 §6.2.1),
+/// which is a different test from the one the caller is running.
 pub async fn open_uni_stream(
     connection: &quicapi::Connection,
     stream_type: u64,
@@ -366,15 +346,14 @@ pub async fn open_uni_stream(
     stream
 }
 
-/// Opens a request stream, announces a HEADERS frame of
-/// `volto::h3::MAX_FIELD_SECTION_SIZE` bytes and sends one byte of it.
+/// Opens a request stream, announces a HEADERS frame of `volto::h3::MAX_FIELD_SECTION_SIZE` bytes
+/// and sends one byte of it.
 ///
-/// One byte rather than none so the stream is genuinely mid-frame rather than
-/// merely announced, and both halves are handed back rather than dropped:
-/// dropping a [`quinn::SendStream`] finishes it, which would tell the server the
-/// frame it is holding will never be completed. Callers that hold a batch of
-/// these open depend on both of those, because a finished stream gives its share
-/// of the buffering budget back.
+/// One byte rather than none so the stream is genuinely mid-frame rather than merely announced, and
+/// both halves are handed back rather than dropped: dropping a [`quinn::SendStream`] finishes it,
+/// which would tell the server the frame it is holding will never be completed. Callers that hold a
+/// batch of these open depend on both of those, because a finished stream gives its share of the
+/// buffering budget back.
 ///
 /// The write is expected to succeed, which is what tells this apart from
 /// `it_hostile::announce_frame`: that one sends a frame header alone, of any
@@ -398,51 +377,47 @@ pub async fn announce_full_sized_headers(
 
 /// A batch of announced streams being read at once, and the answers they draw.
 ///
-/// What [`collect_refusals`] hands back. A struct rather than a pair, because a
-/// pair invites `let (_, mut answers) = ...`, which drops every sending half on
-/// the spot and takes the first of that function's two invariants with it.
+/// What [`collect_refusals`] hands back. A struct rather than a pair, because a pair invites
+/// `let (_, mut answers) = ...`, which drops every sending half on the spot and takes the first of
+/// that function's two invariants with it.
 pub struct Refusals {
     /// The sending halves, held for as long as this value lives.
     ///
-    /// Reachable so a caller can reset one, or ask which code stopped it. A
-    /// caller that only reads answers still has to keep the whole value alive.
+    /// Reachable so a caller can reset one, or ask which code stopped it. A caller that only reads
+    /// answers still has to keep the whole value alive.
     pub held: Vec<quicapi::SendStream>,
-    /// One entry per stream the server answered, with the index of the stream
-    /// it came from, in the order the answers arrived.
+    /// One entry per stream the server answered, with the index of the stream it came from, in the
+    /// order the answers arrived.
     pub answers: tokio::sync::mpsc::Receiver<(usize, Vec<u8>)>,
 }
 
 /// Reads every stream in `streams` to its end at once, collecting the answers.
 ///
-/// The shape the tests of the connection-wide HEADERS budget (D77) share: a
-/// batch of announced request streams read at once, since which ones the
-/// server refuses depends on the order its tasks reach them. What is announced
-/// stays with the caller, as does `capacity`, which each caller sizes to the
-/// batch it is judging.
+/// The shape the tests of the connection-wide HEADERS budget (D77) share: a batch of announced
+/// request streams read at once, since which ones the server refuses depends on the order its tasks
+/// reach them. What is announced stays with the caller, as does `capacity`, which each caller sizes
+/// to the batch it is judging.
 ///
 /// # Two invariants, both of which turn a test green for the wrong reason
 ///
-/// The sending halves must be held and not dropped. A dropped
-/// `quinn::SendStream` finishes the stream, which tells the server the frame it
-/// is holding will never be completed and gives that frame's share of the budget
-/// back, so a test that dropped them would be measuring a budget that empties
-/// itself. They are held in [`Refusals::held`] for as long as the returned value
-/// lives, which is why that value has to be bound and kept.
+/// The sending halves must be held and not dropped. A dropped `quinn::SendStream` finishes the
+/// stream, which tells the server the frame it is holding will never be completed and gives that
+/// frame's share of the budget back, so a test that dropped them would be measuring a budget that
+/// empties itself. They are held in [`Refusals::held`] for as long as the returned value lives,
+/// which is why that value has to be bound and kept.
 ///
-/// The collecting side sees the end of the answers only once every sender is
-/// dropped. This function clones one sender per reader and drops its own before
-/// returning, so `answers.recv()` yields `None` once the last reader has
-/// finished, and a caller that drains to the end terminates. A sender kept
-/// alive elsewhere would hang it.
+/// The collecting side sees the end of the answers only once every sender is dropped. This function
+/// clones one sender per reader and drops its own before returning, so `answers.recv()` yields
+/// `None` once the last reader has finished, and a caller that drains to the end terminates. A
+/// sender kept alive elsewhere would hang it.
 pub fn collect_refusals(
     streams: Vec<(quicapi::SendStream, quicapi::RecvStream)>,
     capacity: usize,
 ) -> Refusals {
     /// Enough for a response header block, and far less than any body.
     ///
-    /// A refused request is answered with one HEADERS frame and its stream is
-    /// finished; a request the budget holds says nothing at all and its reader
-    /// parks here for the rest of the test.
+    /// A refused request is answered with one HEADERS frame and its stream is finished; a request
+    /// the budget holds says nothing at all and its reader parks here for the rest of the test.
     const ANSWER_LIMIT: usize = 4096;
 
     let (sender, answers) = tokio::sync::mpsc::channel(capacity);
@@ -465,9 +440,9 @@ pub fn collect_refusals(
 
 /// Reads one HTTP/3 frame from a raw stream: type, length, payload.
 ///
-/// A declared length past [`READ_FRAME_LIMIT`] panics before anything is
-/// allocated, so a server bug that announces an enormous frame fails the test
-/// that read it instead of aborting the whole binary.
+/// A declared length past [`READ_FRAME_LIMIT`] panics before anything is allocated, so a server bug
+/// that announces an enormous frame fails the test that read it instead of aborting the whole
+/// binary.
 pub async fn read_frame(recv: &mut quicapi::RecvStream) -> (u64, Vec<u8>) {
     let frame_type = read_varint(recv).await;
     let length = read_varint(recv).await;
@@ -486,16 +461,16 @@ pub async fn read_frame(recv: &mut quicapi::RecvStream) -> (u64, Vec<u8>) {
     (frame_type, payload)
 }
 
-/// The longest frame [`read_frame`] will read: 1 MiB, sixteen times the 64 KiB
-/// that bounds both a field section and a relayed DATA frame from the server.
+/// The longest frame [`read_frame`] will read: 1 MiB, sixteen times the 64 KiB that bounds both a
+/// field section and a relayed DATA frame from the server.
 pub const READ_FRAME_LIMIT: u64 = 1 << 20;
 
 /// Reads one QUIC variable-length integer from a stream (RFC 9000 §16).
 ///
-/// One byte at a time to start with, because a stream carries no framing that
-/// would say how many are coming: the first byte's two most significant bits
-/// give the length, and the rest follow. [`decode_varint`] does the decoding,
-/// so what this reads is read independently of the server's own decoder.
+/// One byte at a time to start with, because a stream carries no framing that would say how many
+/// are coming: the first byte's two most significant bits give the length, and the rest follow.
+/// [`decode_varint`] does the decoding, so what this reads is read independently of the server's
+/// own decoder.
 pub async fn read_varint(recv: &mut quicapi::RecvStream) -> u64 {
     let mut buf = [0u8; 8];
     tokio::time::timeout(TIMEOUT, recv.read_exact(&mut buf[..1]))
@@ -516,13 +491,11 @@ pub async fn read_varint(recv: &mut quicapi::RecvStream) -> u64 {
 
 /// Decodes a variable-length integer from a buffer, returning its byte length.
 ///
-/// Hand-written rather than `volto::varint::peek_varint`, which is the same
-/// algorithm: what the server sends, its SETTINGS above all (`it_settings`),
-/// must be read independently of the code under test, so a bug in that decoder
-/// cannot make a test agree with it. The same reasoning as
-/// `basic_credentials` in `tests/common`. The `varint::put_varint` calls in
-/// the tests only *build* client bytes, where a broken encoder fails loudly
-/// instead of passing quietly.
+/// Hand-written rather than `volto::varint::peek_varint`, which is the same algorithm: what the
+/// server sends, its SETTINGS above all (`it_settings`), must be read independently of the code
+/// under test, so a bug in that decoder cannot make a test agree with it. The same reasoning as
+/// `basic_credentials` in `tests/common`. The `varint::put_varint` calls in the tests only *build*
+/// client bytes, where a broken encoder fails loudly instead of passing quietly.
 pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     let first = *buf.first()?;
     let length = 1usize << (first >> 6);
@@ -540,8 +513,8 @@ pub fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
 
 /// The `:status` of a response field section.
 ///
-/// Decoded against the limit the server itself advertises, which is the only
-/// section size a well-behaved peer may be asked to hold.
+/// Decoded against the limit the server itself advertises, which is the only section size a
+/// well-behaved peer may be asked to hold.
 pub fn status_of(block: &[u8]) -> String {
     let fields = volto::h3::qpack::decode(block, volto::h3::MAX_FIELD_SECTION_SIZE)
         .expect("the server's field section must decode");
@@ -554,10 +527,9 @@ pub fn status_of(block: &[u8]) -> String {
 
 /// The `:status` of a response read whole off a raw request stream.
 ///
-/// [`status_of`] for the callers that read the stream to its end rather than one
-/// frame at a time: the bytes must be one HEADERS frame and nothing after it,
-/// which is asserted here rather than assumed, and the field section behind that
-/// frame header is what carries the status.
+/// [`status_of`] for the callers that read the stream to its end rather than one frame at a time:
+/// the bytes must be one HEADERS frame and nothing after it, which is asserted here rather than
+/// assumed, and the field section behind that frame header is what carries the status.
 #[track_caller]
 pub fn status_of_response(response: &[u8]) -> String {
     let (frame_type, used) = decode_varint(response).expect("a frame type");
@@ -575,8 +547,8 @@ pub fn status_of_response(response: &[u8]) -> String {
 
 /// Writes until the peer stops the stream, and reports the code it used.
 ///
-/// Retried rather than written once: STOP_SENDING travels while the response is
-/// being read here, so a single write can still succeed before it lands.
+/// Retried rather than written once: STOP_SENDING travels while the response is being read here, so
+/// a single write can still succeed before it lands.
 pub async fn stopped_code(send: &mut quicapi::SendStream) -> u64 {
     let stopped = async {
         loop {
@@ -593,14 +565,13 @@ pub async fn stopped_code(send: &mut quicapi::SendStream) -> u64 {
         .expect("the server must stop the stream it refused to read")
 }
 
-/// Waits for the peer to close `connection`, returning the code and reason of
-/// the CONNECTION_CLOSE it sent.
+/// Waits for the peer to close `connection`, returning the code and reason of the CONNECTION_CLOSE
+/// it sent.
 ///
-/// Asserted on the wire rather than through server state: that frame is exactly
-/// what the RFC requires the peer to see. A connection that ends any other way
-/// -- an idle timeout, a transport error -- fails here rather than being
-/// reported as a code, since every test reaching for this is about a close the
-/// server decided to send.
+/// Asserted on the wire rather than through server state: that frame is exactly what the RFC
+/// requires the peer to see. A connection that ends any other way -- an idle timeout, a transport
+/// error -- fails here rather than being reported as a code, since every test reaching for this is
+/// about a close the server decided to send.
 #[track_caller]
 pub fn application_close(
     connection: &quicapi::Connection,
@@ -651,17 +622,17 @@ async fn closed(
             close.error_code.into_inner(),
             String::from_utf8_lossy(&close.reason).into_owned(),
         ),
-        // Any other ending, an idle timeout included, means the server did
-        // not send the close this test is about.
+        // Any other ending, an idle timeout included, means the server did not send the close this
+        // test is about.
         other => panic!("at {caller}: expected the server to close, got {other}"),
     }
 }
 
 /// Asserts that `connection` is still open after `within`.
 ///
-/// The negative half of many hostile cases: what the peer observes is that
-/// nothing happened to it. `what` is the caller's claim, printed with the
-/// caller's location and the error the connection ended with if it did end.
+/// The negative half of many hostile cases: what the peer observes is that nothing happened to it.
+/// `what` is the caller's claim, printed with the caller's location and the error the connection
+/// ended with if it did end.
 #[track_caller]
 pub fn stays_open<'a>(
     connection: &'a quicapi::Connection,
@@ -676,12 +647,12 @@ pub fn stays_open<'a>(
     }
 }
 
-/// Field sections of the largest advertised size one connection may hold
-/// half-received at once (D77): what [`announce_full_sized_headers`] announces,
-/// counted against the connection's buffering budget.
+/// Field sections of the largest advertised size one connection may hold half-received at once
+/// (D77): what [`announce_full_sized_headers`] announces, counted against the connection's
+/// buffering budget.
 ///
-/// Written out rather than derived, so a change to the budget or to the field
-/// section limit fails the build here and has to say what the number became.
+/// Written out rather than derived, so a change to the budget or to the field section limit fails
+/// the build here and has to say what the number became.
 pub const FULL_SIZED_FRAMES_THAT_FIT: usize = 16;
 
 const _: () = assert!(
@@ -690,16 +661,14 @@ const _: () = assert!(
     "the HEADERS budget is no longer sixteen full-sized field sections"
 );
 
-/// Accepts the server's control stream and reads its type, asserting that it
-/// is the control stream.
+/// Accepts the server's control stream and reads its type, asserting that it is the control stream.
 ///
-/// The first unidirectional stream a client accepts from this server is its
-/// control stream: quinn hands out a peer's streams in stream-id order, and the
-/// server opens its control stream before its two QPACK streams.
+/// The first unidirectional stream a client accepts from this server is its control stream: quinn
+/// hands out a peer's streams in stream-id order, and the server opens its control stream before
+/// its two QPACK streams.
 ///
-/// Hold what this returns: dropping a [`quinn::RecvStream`] sends
-/// STOP_SENDING, which the server answers by closing the connection with
-/// H3_CLOSED_CRITICAL_STREAM.
+/// Hold what this returns: dropping a [`quinn::RecvStream`] sends STOP_SENDING, which the server
+/// answers by closing the connection with H3_CLOSED_CRITICAL_STREAM.
 #[track_caller]
 pub fn server_control_stream(
     connection: &quicapi::Connection,
@@ -723,9 +692,8 @@ pub fn server_control_stream(
 
 /// Reads `recv` to its end and asserts that the peer reset it with `code`.
 ///
-/// `what` names the stream in every failure, for a caller that judges several.
-/// A stream that ends any other way, or neither ends nor is reset within
-/// [`TIMEOUT`], fails here.
+/// `what` names the stream in every failure, for a caller that judges several. A stream that ends
+/// any other way, or neither ends nor is reset within [`TIMEOUT`], fails here.
 #[track_caller]
 pub fn expect_reset<'a>(
     recv: &'a mut quicapi::RecvStream,
@@ -750,21 +718,18 @@ pub fn expect_reset<'a>(
     }
 }
 
-/// Writes `request`, a request stream's opening bytes that the server will
-/// accept, on a connection that grants no stream window, and asserts that the
-/// server resets the stream rather than wait for the window, and keeps the
-/// connection.
+/// Writes `request`, a request stream's opening bytes that the server will accept, on a connection
+/// that grants no stream window, and asserts that the server resets the stream rather than wait for
+/// the window, and keeps the connection.
 ///
-/// The 200 that opens a tunnel or a session is bounded like every refusal. A
-/// session's is written after the target socket exists, and so is a TCP
-/// tunnel's in RFC 9114 §4.4's order; a TCP tunnel's early 200 (D135) is
-/// written before any address is dialled. Either way the task that would notice
-/// the client giving up starts only after this write, so a peer that grants no
-/// flow-control credit would otherwise park the request task with the socket
-/// in its hand for as long as the connection lasts. RFC 9114 §8.1's
-/// H3_REQUEST_CANCELLED covers "The request or its response (including pushed
-/// response) is cancelled", and a reset is the only end that reaches a peer
-/// granting no window at all.
+/// The 200 that opens a tunnel or a session is bounded like every refusal. A session's is written
+/// after the target socket exists, and so is a TCP tunnel's in RFC 9114 §4.4's order; a TCP
+/// tunnel's early 200 (D135) is written before any address is dialled. Either way the task that
+/// would notice the client giving up starts only after this write, so a peer that grants no
+/// flow-control credit would otherwise park the request task with the socket in its hand for as
+/// long as the connection lasts. RFC 9114 §8.1's H3_REQUEST_CANCELLED covers "The request or its
+/// response (including pushed response) is cancelled", and a reset is the only end that reaches a
+/// peer granting no window at all.
 #[track_caller]
 pub fn withheld_200_is_reset(
     server: &super::TestServer,
@@ -779,9 +744,9 @@ pub fn withheld_200_is_reset(
             .await
             .unwrap_or_else(|error| panic!("at {caller}: the request was not sent: {error}"));
 
-        // Waited for rather than slept past: `received_reset` observes the reset
-        // without granting the flow-control credit an ordinary read would, which
-        // is the reason a window this small is the setup.
+        // Waited for rather than slept past: `received_reset` observes the reset without granting
+        // the flow-control credit an ordinary read would, which is the reason a window this small
+        // is the setup.
         let reset = tokio::time::timeout(TIMEOUT, recv.received_reset())
             .await
             .unwrap_or_else(|_| {
@@ -796,10 +761,9 @@ pub fn withheld_200_is_reset(
             "at {caller}: an abandoned 200 is a cancelled request"
         );
 
-        // One request that could not be answered is not a reason to drop
-        // everything else on the connection. Waited for rather than read once:
-        // a close sent a moment after the reset would still be in flight when
-        // the reset arrived.
+        // One request that could not be answered is not a reason to drop everything else on the
+        // connection. Waited for rather than read once: a close sent a moment after the reset would
+        // still be in flight when the reset arrived.
         let closed = tokio::time::timeout(Duration::from_millis(300), connection.closed()).await;
         assert!(
             closed.is_err(),
