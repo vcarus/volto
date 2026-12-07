@@ -25,7 +25,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
@@ -35,7 +34,7 @@ use tracing::debug;
 
 use super::link::Link;
 use super::socks5::{self, Address, Unusable};
-use crate::datagram::{Count, MAX_UDP_PAYLOAD};
+use crate::datagram::{Count, MAX_UDP_PAYLOAD, UdpPayloadBuf};
 pub(super) use flow::request_fields;
 use flow::{Outcome, Reply};
 use table::{Delivery, Table};
@@ -49,8 +48,8 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(crate::config::DEFAULT_UDP_SE
 ///
 /// A flow's queue fills while its connection is opened and its request is sent, and while a capsule
 /// waits on the server's flow control. 64 holds the first flight of many QUIC handshakes at once,
-/// and at most about 4 MB of payloads of the largest size. A full queue drops, and the drop is
-/// counted.
+/// and at most about 4 MB of payloads of the largest size, each with 9 bytes of room in front
+/// ([`UdpPayloadBuf`]). A full queue drops, and the drop is counted.
 const QUEUE: usize = 64;
 
 /// Serves one `UDP ASSOCIATE` on `local`, whose request has been read.
@@ -236,7 +235,7 @@ impl Association {
         let now = Instant::now();
         match self
             .table
-            .deliver(&target, Bytes::copy_from_slice(payload), now)
+            .deliver(&target, UdpPayloadBuf::copy_from(payload), now)
         {
             Delivery::Queued => {}
             Delivery::Full => {
@@ -273,7 +272,7 @@ impl Association {
     ///
     /// The flow takes a free permit from the link, or else the permit of this association's flow
     /// used longest ago, which ends. With neither, no flow opens.
-    fn open(&mut self, target: Arc<Address>, first: Bytes, now: Instant) -> bool {
+    fn open(&mut self, target: Arc<Address>, first: UdpPayloadBuf, now: Instant) -> bool {
         let Some(permit) = self
             .link
             .udp_flow()

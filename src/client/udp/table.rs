@@ -12,7 +12,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{Instant, Sleep};
@@ -20,6 +19,7 @@ use tokio::time::{Instant, Sleep};
 use super::FLOW_TIMEOUT;
 use super::flow::Outcome;
 use crate::client::socks5::Address;
+use crate::datagram::UdpPayloadBuf;
 
 /// The most targets one association keeps in its table, refused ones included.
 ///
@@ -102,7 +102,7 @@ struct Entry {
 /// Whether a target has a flow, or is refused.
 enum State {
     /// The flow's queue, and its permit from the link.
-    Open(mpsc::Sender<Bytes>, OwnedSemaphorePermit),
+    Open(mpsc::Sender<UdpPayloadBuf>, OwnedSemaphorePermit),
     /// The server refused the target, or the request failed. Payloads are dropped until the time
     /// given.
     Refused(Instant),
@@ -128,7 +128,7 @@ pub(super) enum Delivery {
     /// The target was refused, so it was dropped.
     Refused,
     /// The target has no flow. The payload comes back for a new one.
-    NoFlow(Bytes),
+    NoFlow(UdpPayloadBuf),
 }
 
 impl Table {
@@ -136,7 +136,12 @@ impl Table {
     ///
     /// A flow that has ended but whose end has not been recorded yet counts as no flow, so the
     /// payload can open the next one.
-    pub(super) fn deliver(&mut self, target: &Address, payload: Bytes, now: Instant) -> Delivery {
+    pub(super) fn deliver(
+        &mut self,
+        target: &Address,
+        payload: UdpPayloadBuf,
+        now: Instant,
+    ) -> Delivery {
         let Some(entry) = self.entries.get_mut(target) else {
             return Delivery::NoFlow(payload);
         };
@@ -162,7 +167,7 @@ impl Table {
     pub(super) fn open(
         &mut self,
         target: Arc<Address>,
-        queue: mpsc::Sender<Bytes>,
+        queue: mpsc::Sender<UdpPayloadBuf>,
         permit: OwnedSemaphorePermit,
         now: Instant,
     ) -> u64 {

@@ -15,7 +15,7 @@ fn target(port: u16) -> Arc<Address> {
 }
 
 /// Opens a flow to `port` at `now`, with a permit of its own, and returns its id and queue.
-fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<Bytes>) {
+fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<UdpPayloadBuf>) {
     open_with(table, &Arc::new(Semaphore::new(1)), port, now)
 }
 
@@ -25,7 +25,7 @@ fn open_with(
     link: &Arc<Semaphore>,
     port: u16,
     now: Instant,
-) -> (u64, mpsc::Receiver<Bytes>) {
+) -> (u64, mpsc::Receiver<UdpPayloadBuf>) {
     let permit = link.clone().try_acquire_owned().expect("a free permit");
     let (queue, flow) = mpsc::channel(1);
     (table.open(target(port), queue, permit, now), flow)
@@ -62,7 +62,7 @@ async fn the_oldest_open_flow_gives_up_its_permit() {
     assert!(table.end_oldest_flow().is_some());
     assert!(table.end_oldest_flow().is_none(), "no open flow is left");
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), start),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), start),
         Delivery::Refused
     ));
 }
@@ -81,7 +81,7 @@ async fn an_entry_that_leaves_gives_its_permit_back() {
     table.ended(&target(1), ended, Outcome::Ended, start);
     assert_eq!(link.available_permits(), 1);
     drop(closed);
-    let _ = table.deliver(&target(2), Bytes::new(), start);
+    let _ = table.deliver(&target(2), UdpPayloadBuf::copy_from(b""), start);
     assert_eq!(link.available_permits(), 2);
     table.expire(start + FLOW_TIMEOUT);
     assert_eq!(link.available_permits(), 3);
@@ -95,14 +95,20 @@ async fn a_payload_reaches_its_targets_flow_and_no_other() {
     let (_, mut second) = open(&mut table, 2, now);
 
     assert!(matches!(
-        table.deliver(&target(2), Bytes::from_static(b"two"), now),
+        table.deliver(&target(2), UdpPayloadBuf::copy_from(b"two"), now),
         Delivery::Queued
     ));
-    assert_eq!(second.try_recv().ok(), Some(Bytes::from_static(b"two")));
+    assert_eq!(
+        second
+            .try_recv()
+            .ok()
+            .map(|payload| payload.payload().to_vec()),
+        Some(b"two".to_vec())
+    );
     assert!(first.try_recv().is_err());
     assert!(matches!(
-        table.deliver(&target(3), Bytes::from_static(b"three"), now),
-        Delivery::NoFlow(payload) if payload == "three"
+        table.deliver(&target(3), UdpPayloadBuf::copy_from(b"three"), now),
+        Delivery::NoFlow(payload) if payload.payload() == b"three"
     ));
 }
 
@@ -113,16 +119,16 @@ async fn a_full_queue_drops_and_a_closed_one_opens_the_next_flow() {
     let (_, flow) = open(&mut table, 1, now);
 
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), now),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
         Delivery::Queued
     ));
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), now),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
         Delivery::Full
     ));
     drop(flow);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), now),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
         Delivery::NoFlow(_)
     ));
     assert_eq!(table.next_expiry(), None, "the ended flow left the table");
@@ -137,14 +143,22 @@ async fn a_4xx_refusal_stays_until_the_timeout() {
     let refused_at = start + Duration::from_secs(5);
     table.ended(&target(1), id, Outcome::Refused, refused_at);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), refused_at + FLOW_TIMEOUT / 2),
+        table.deliver(
+            &target(1),
+            UdpPayloadBuf::copy_from(b""),
+            refused_at + FLOW_TIMEOUT / 2
+        ),
         Delivery::Refused
     ));
     assert_eq!(table.next_expiry(), Some(refused_at + FLOW_TIMEOUT));
 
     table.expire(refused_at + FLOW_TIMEOUT);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), refused_at + FLOW_TIMEOUT),
+        table.deliver(
+            &target(1),
+            UdpPayloadBuf::copy_from(b""),
+            refused_at + FLOW_TIMEOUT
+        ),
         Delivery::NoFlow(_)
     ));
 }
@@ -158,14 +172,22 @@ async fn a_failure_that_may_pass_is_held_for_a_short_time() {
     let failed_at = start + Duration::from_secs(5);
     table.ended(&target(1), id, Outcome::Failed, failed_at);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), failed_at + RETRY_AFTER / 2),
+        table.deliver(
+            &target(1),
+            UdpPayloadBuf::copy_from(b""),
+            failed_at + RETRY_AFTER / 2
+        ),
         Delivery::Refused
     ));
     assert_eq!(table.next_expiry(), Some(failed_at + RETRY_AFTER));
 
     table.expire(failed_at + RETRY_AFTER);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), failed_at + RETRY_AFTER),
+        table.deliver(
+            &target(1),
+            UdpPayloadBuf::copy_from(b""),
+            failed_at + RETRY_AFTER
+        ),
         Delivery::NoFlow(_)
     ));
 }
@@ -178,7 +200,7 @@ async fn a_flow_that_ended_after_its_tunnel_leaves_at_once() {
 
     table.ended(&target(1), id, Outcome::Ended, now);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), now),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
         Delivery::NoFlow(_)
     ));
     assert_eq!(table.next_expiry(), None);
@@ -190,12 +212,12 @@ async fn the_end_of_an_earlier_flow_leaves_the_next_one_alone() {
     let mut table = Table::default();
     let (first, first_flow) = open(&mut table, 1, now);
     drop(first_flow);
-    let _ = table.deliver(&target(1), Bytes::new(), now);
+    let _ = table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now);
     let (_, mut second) = open(&mut table, 1, now);
 
     table.ended(&target(1), first, Outcome::Ended, now);
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), now),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), now),
         Delivery::Queued
     ));
     assert!(second.try_recv().is_ok());
@@ -271,7 +293,7 @@ async fn a_flow_in_use_outlives_the_first_timer_and_ends_a_timeout_after_its_las
         serve_until(&mut table, last).await;
         table.used(&target(1), last);
     }
-    let is_open = |flow: &mut mpsc::Receiver<Bytes>| {
+    let is_open = |flow: &mut mpsc::Receiver<UdpPayloadBuf>| {
         flow.try_recv()
             .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
     };
@@ -302,7 +324,7 @@ async fn a_failure_recorded_under_a_later_timer_is_forgotten_after_retry_after()
     )
     .await;
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), Instant::now()),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), Instant::now()),
         Delivery::Refused
     ));
     serve_until(
@@ -311,7 +333,7 @@ async fn a_failure_recorded_under_a_later_timer_is_forgotten_after_retry_after()
     )
     .await;
     assert!(matches!(
-        table.deliver(&target(1), Bytes::new(), Instant::now()),
+        table.deliver(&target(1), UdpPayloadBuf::copy_from(b""), Instant::now()),
         Delivery::NoFlow(_)
     ));
     assert!(

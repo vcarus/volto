@@ -17,6 +17,7 @@ use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::client::as_client::AsClient;
 use crate::client::link::Link;
 use crate::client::socks5::Address;
+use crate::datagram::UdpPayloadBuf;
 use crate::h3api::{
     Code, ExtendedConnect, FieldValue, Fields, Reader, Status, StreamError, Writer,
 };
@@ -152,7 +153,7 @@ fn refusal(status: &Status) -> Outcome {
 pub(super) async fn run(
     link: Arc<Link>,
     target: Arc<Address>,
-    mut queue: mpsc::Receiver<Bytes>,
+    mut queue: mpsc::Receiver<UdpPayloadBuf>,
     replies: mpsc::Sender<Reply>,
 ) -> Outcome {
     let Some(path) = template_path(&target) else {
@@ -210,7 +211,9 @@ pub(super) async fn run(
                 //= https://www.rfc-editor.org/rfc/rfc9298#section-5
                 //# A client MAY optimistically start sending UDP packets in HTTP
                 //# Datagrams before receiving the response to its UDP proxying request.
-                if !outbound.send(&payload) && !flow.send_capsule(&payload).await {
+                if let Err(payload) = outbound.send(payload)
+                    && !flow.send_capsule(payload.payload()).await
+                {
                     return cut_off(&tunnel);
                 }
             }

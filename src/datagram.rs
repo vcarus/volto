@@ -12,10 +12,13 @@
 //!
 //! For CONNECT-UDP the Context ID is 0, meaning "the payload is a raw UDP datagram" (RFC 9298 §4).
 //!
+//! `UdpPayloadBuf` holds a payload behind room for its prefix, so that the client encodes a
+//! datagram in the buffer the payload was copied into.
+//!
 //! `Count` is the tally of UDP payloads in one direction that the close lines of the server's UDP
 //! session and of the client's UDP association report.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::varint::{put_varint, take_varint, varint_len};
 
@@ -125,6 +128,46 @@ pub(crate) fn udp_payload_prefix_len(quarter_stream_id: u64) -> usize {
 pub(crate) fn put_udp_payload_prefix(buf: &mut impl BufMut, quarter_stream_id: u64) {
     put_varint(buf, quarter_stream_id);
     put_varint(buf, CONTEXT_ID_UDP_PAYLOAD);
+}
+
+/// The largest [`udp_payload_prefix_len`]: an 8-byte Quarter Stream ID varint and the 1-byte
+/// Context ID 0.
+pub(crate) const UDP_PAYLOAD_PREFIX_MAX: usize = 9;
+
+/// A raw UDP payload in a buffer of its own, behind [`UDP_PAYLOAD_PREFIX_MAX`] bytes of room.
+///
+/// [`Self::encode`] writes the datagram prefix into the room and gives the datagram in the same
+/// allocation, so the payload is copied once, into this buffer, and not again.
+#[derive(Debug)]
+pub(crate) struct UdpPayloadBuf(BytesMut);
+
+impl UdpPayloadBuf {
+    /// A copy of `payload` behind the room, in one allocation of exactly its size.
+    pub(crate) fn copy_from(payload: &[u8]) -> Self {
+        let mut buf = BytesMut::with_capacity(UDP_PAYLOAD_PREFIX_MAX + payload.len());
+        buf.resize(UDP_PAYLOAD_PREFIX_MAX, 0);
+        buf.extend_from_slice(payload);
+        Self(buf)
+    }
+
+    /// The payload, without the room.
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.0[UDP_PAYLOAD_PREFIX_MAX..]
+    }
+
+    /// The datagram [`encode_udp_payload`] makes of the payload, in this buffer.
+    ///
+    /// The prefix is written at the end of the room, and the room in front of it is cut off. The
+    /// buffer was allocated for exactly its contents, so it becomes a `Bytes` with no allocation.
+    pub(crate) fn encode(mut self, quarter_stream_id: u64) -> Bytes {
+        let skip = UDP_PAYLOAD_PREFIX_MAX - udp_payload_prefix_len(quarter_stream_id);
+        put_udp_payload_prefix(
+            &mut &mut self.0[skip..UDP_PAYLOAD_PREFIX_MAX],
+            quarter_stream_id,
+        );
+        self.0.advance(skip);
+        self.0.freeze()
+    }
 }
 
 /// Encodes a datagram for `quarter_stream_id` carrying a raw UDP payload.
@@ -353,6 +396,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A payload encoded in its own buffer is the datagram [`encode`] builds, at a Quarter Stream
+    /// ID of each varint length and for the shortest and longest payloads.
+    #[test]
+    fn a_payload_encoded_in_its_buffer_is_the_encoded_datagram() {
+        let largest = vec![0xa5; MAX_UDP_PAYLOAD];
+        for quarter_stream_id in [0x3f, 0x3fff, 0x3fff_ffff, MAX_QUARTER_STREAM_ID] {
+            for payload in [&b""[..], b"x", &largest] {
+                let buf = UdpPayloadBuf::copy_from(payload);
+                assert_eq!(buf.payload(), payload);
+                assert_eq!(
+                    buf.encode(quarter_stream_id),
+                    encode(quarter_stream_id, CONTEXT_ID_UDP_PAYLOAD, payload),
+                    "quarter stream id {quarter_stream_id}, {} payload bytes",
+                    payload.len()
+                );
+            }
+        }
+        assert_eq!(
+            udp_payload_prefix_len(MAX_QUARTER_STREAM_ID),
+            UDP_PAYLOAD_PREFIX_MAX
+        );
     }
 
     #[test]

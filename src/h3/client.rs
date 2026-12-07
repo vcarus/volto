@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::{datagram, quicapi};
+use crate::datagram::{self, UdpPayloadBuf};
+use crate::quicapi;
 
 use super::error::{Code, ConnectionError, StreamError, Violation};
 use super::frame::{self, Frame, FrameReader, Item};
@@ -353,18 +354,24 @@ pub(crate) struct DatagramSender {
 }
 
 impl DatagramSender {
-    /// Sends `payload` with Context ID 0 in one QUIC DATAGRAM frame.
+    /// Sends `payload` with Context ID 0 in one QUIC DATAGRAM frame, encoded in its own buffer.
     ///
-    /// `false` when it was not sent: it does not fit in one, the server's transport parameters
-    /// allow no QUIC datagrams, or the connection has ended. The caller may then send it as a
-    /// DATAGRAM capsule on the request stream.
-    pub(crate) fn send(&self, payload: &[u8]) -> bool {
-        self.quic
-            .send_datagram(datagram::encode_udp_payload(
-                self.quarter_stream_id,
-                payload,
-            ))
-            .is_ok()
+    /// Gives the buffer back when the datagram does not fit in a frame, or the server's transport
+    /// parameters allow none. The caller may then send the payload as a DATAGRAM capsule on the
+    /// request stream. These are quinn's own checks, made first because quinn does not give back a
+    /// datagram it refuses. It refuses one it has been handed only when the connection has ended,
+    /// or when the path's datagram size fell in between. That datagram is lost, as UDP may lose it,
+    /// and the request learns of an ended connection from its stream.
+    pub(crate) fn send(&self, payload: UdpPayloadBuf) -> Result<(), UdpPayloadBuf> {
+        let len =
+            datagram::udp_payload_prefix_len(self.quarter_stream_id) + payload.payload().len();
+        if !self.quic.max_datagram_size().is_some_and(|max| len <= max) {
+            return Err(payload);
+        }
+        let _ = self
+            .quic
+            .send_datagram(payload.encode(self.quarter_stream_id));
+        Ok(())
     }
 }
 

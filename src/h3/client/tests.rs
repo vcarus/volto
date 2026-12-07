@@ -1212,7 +1212,13 @@ async fn a_datagram_sent_before_the_response_reaches_the_server_half() {
         .extended_connect(PROTOCOL, AUTHORITY, PATH, &Fields::new())
         .await
         .expect("send the extended CONNECT");
-    assert!(request.outbound.send(b"early"), "a short payload fits");
+    assert!(
+        request
+            .outbound
+            .send(crate::datagram::UdpPayloadBuf::copy_from(b"early"))
+            .is_ok(),
+        "a short payload fits"
+    );
 
     let resolver = tokio::time::timeout(TIMEOUT, server.accept())
         .await
