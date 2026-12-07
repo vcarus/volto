@@ -307,6 +307,26 @@ fn the_fuzz_lockfile_records_the_current_crate_version() {
     );
 }
 
+/// The README's Release badge is a static shields.io badge that states the crate's version. The
+/// dynamic form, which asks the GitHub API for the latest release, often took longer than GitHub's
+/// image proxy waits, and the README then showed a broken image. A static badge is moved by the
+/// version bump, and this test makes the bump move it. Shields.io writes a `-` in a badge's text as
+/// `--`.
+#[test]
+fn the_readme_release_badge_states_the_current_crate_version() {
+    let root = repo_root();
+    let version = package_version(&root.join("Cargo.toml"));
+    let badge = format!(
+        "[![Release](https://img.shields.io/badge/release-v{}-blue)]",
+        version.replace('-', "--")
+    );
+
+    assert!(
+        read_text(&root.join("README.md")).contains(&badge),
+        "README.md has no Release badge for {version}; write `{badge}` with the version bump"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The release build compiles one TLS implementation
 // ---------------------------------------------------------------------------
