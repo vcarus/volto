@@ -540,9 +540,35 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
         "a {size}-byte payload does not fit this connection's datagrams"
     );
 
+    let window = Window::open();
+    paced_uplink(window, size, count, budget, &permits, &delivered, || {
+        std::future::ready(client.quic.send_datagram(encoded.clone()).is_ok())
+    })
+    .await
+}
+
+/// Sends a datagram of `size` bytes with `send` until `count` were sent or `budget` has passed, at
+/// most [`UPLINK_IN_FLIGHT`] of them not yet seen by the target, and closes `window` when the
+/// target has seen the last one or has stopped seeing more.
+///
+/// `permits` and `delivered` are those of the target, a [`spawn_udp_sink`]. Datagrams the target
+/// saw before the call are not counted. `send` says whether the datagram went out.
+async fn paced_uplink<F, Fut>(
+    window: Window,
+    size: usize,
+    count: u64,
+    budget: Option<Duration>,
+    permits: &Semaphore,
+    delivered: &AtomicU64,
+    mut send: F,
+) -> Rep
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let before = delivered.load(Ordering::Relaxed);
     let sent = Arc::new(AtomicU64::new(0));
     let counted = sent.clone();
-    let window = Window::open();
     let started = window.wall;
 
     // Each datagram takes a permit that only its arrival at the target gives back, so every
@@ -556,7 +582,7 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
             // The target hands permits back explicitly, one per packet it sees.
             permit.forget();
 
-            if client.quic.send_datagram(encoded.clone()).is_err() {
+            if !send().await {
                 break;
             }
             n += 1;
@@ -585,10 +611,10 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     // Drain: the last `UPLINK_IN_FLIGHT` packets are still in the pipeline. The end instant is when
     // the target stopped making progress, so a lossy run is not charged for the time it spent
     // waiting for packets that will never arrive.
-    let mut seen = delivered.load(Ordering::Relaxed);
+    let mut seen = delivered.load(Ordering::Relaxed) - before;
     let mut progressed = Instant::now();
     let end = loop {
-        let now = delivered.load(Ordering::Relaxed);
+        let now = delivered.load(Ordering::Relaxed) - before;
         if now >= sent {
             break Instant::now();
         }
@@ -601,7 +627,7 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
         tokio::time::sleep(Duration::from_millis(1)).await;
     };
     let totals = window.close_at(end);
-    let arrived = delivered.load(Ordering::Relaxed).min(sent);
+    let arrived = (delivered.load(Ordering::Relaxed) - before).min(sent);
 
     Rep::new(
         totals,

@@ -21,11 +21,13 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio::time::Sleep;
 
 use crate::common::bauta::{
@@ -36,9 +38,10 @@ use crate::common::bauta::{
 use crate::common::{ALLOW_PRIVATE, TIMEOUT, TempDir, TestServer, spawn_udp_echo_target};
 use crate::measure::{BAUTA_THREAD, Kind, Rep, Window, bauta_runtime, report, start_proxy};
 use crate::{
-    Bench, EXCHANGE_REQUEST, EXCHANGE_RESPONSE, EchoRun, FLOW_ACK, FLOW_BURST, IN_FLIGHT, begin,
-    cycles, echo_rep, env_u64, megabytes, packets, reps, seconds, sessions, spawn_tcp_responder,
-    spawn_tcp_sink, spawn_tcp_source, spawn_udp_burst_target, udp_direction,
+    Bench, EXCHANGE_REQUEST, EXCHANGE_RESPONSE, EchoRun, FLOW_ACK, FLOW_BURST, IN_FLIGHT,
+    UNMETERED, UPLINK_IN_FLIGHT, begin, cycles, echo_rep, env_u64, megabytes, paced_uplink,
+    packets, reps, seconds, sessions, spawn_tcp_responder, spawn_tcp_sink, spawn_tcp_source,
+    spawn_udp_burst_target, spawn_udp_sink, udp_direction,
 };
 
 /// Whether the datagrams between `bauta` and the proxy are masked: on unless `VOLTO_BENCH_MASK`
@@ -303,6 +306,82 @@ async fn udp_flow(size: usize, count: u64, budget: Option<Duration>) -> Rep {
     )
 }
 
+/// The datagrams the uplink scenario sends before its window opens.
+///
+/// quinn starts the path MTU at 1200 bytes and raises it with probes after the handshake, to 1436
+/// by the server's default. Until then a payload of 1200 bytes does not fit in a QUIC datagram, and
+/// `bauta` sends it as a DATAGRAM capsule on the request stream. The opening is long enough for the
+/// probes to finish, so the window measures the datagram path. The number is ours.
+const UPLINK_OPENING: u64 = 1000;
+
+/// Sends `request` through the association at `relay` until the target has seen
+/// [`UPLINK_OPENING`] of them: the first alone, as [`open_flow`] does, and the rest paced as the
+/// window paces them.
+async fn open_uplink(
+    socket: &UdpSocket,
+    relay: SocketAddr,
+    request: &[u8],
+    permits: &Semaphore,
+    delivered: &AtomicU64,
+) {
+    let seen = |count: u64| async move {
+        while delivered.load(Ordering::Relaxed) < count {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let opening = async {
+        for sent in 1..=UPLINK_OPENING {
+            // The target gives a permit back for each datagram it sees, these included.
+            permits
+                .acquire()
+                .await
+                .expect("the window stays open")
+                .forget();
+            socket
+                .send_to(request, relay)
+                .await
+                .expect("send an opening datagram");
+            if sent == 1 {
+                seen(1).await;
+            }
+        }
+        seen(UPLINK_OPENING).await;
+    };
+    tokio::time::timeout(TIMEOUT, opening)
+        .await
+        .expect("the flow must open");
+}
+
+/// `count` datagrams of `size` bytes from the SOCKS5 client to a target that counts them and
+/// answers nothing, through one association with one target: the counterpart of the uplink
+/// scenario.
+///
+/// [`UPLINK_IN_FLIGHT`] also keeps the datagrams in flight below `bauta`'s queue into each flow,
+/// which holds 64 and drops when it is full.
+async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
+    let (_server, bauta) = start(UNMETERED).await;
+    let permits = Arc::new(Semaphore::new(UPLINK_IN_FLIGHT));
+    let (target, delivered) = spawn_udp_sink(permits.clone()).await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    // Encoded once, as the counterpart encodes its datagram once.
+    let request = udp_datagram(target, &vec![0x5au8; size]);
+    open_uplink(&socket, relay, &request, &permits, &delivered).await;
+
+    let (socket, request) = (&socket, request.as_slice());
+    let window = Window::open_with_bauta();
+    paced_uplink(
+        window,
+        size,
+        count,
+        budget,
+        &permits,
+        &delivered,
+        move || async move { socket.send_to(request, relay).await.is_ok() },
+    )
+    .await
+}
+
 /// One session of the echo scenario: a UDP association with one target.
 struct EchoSession {
     /// Kept for the run: the association ends with its TCP connection.
@@ -473,6 +552,21 @@ async fn bench_bauta_udp_flow() {
         packets(),
         seconds(),
         udp_flow,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_bauta_udp_uplink() {
+    let _bench = begin_bauta("bauta_udp_uplink");
+
+    udp_direction(
+        "bauta_udp_1200_client_to_target",
+        1200,
+        packets(),
+        seconds(),
+        udp_uplink,
     )
     .await;
 }
