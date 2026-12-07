@@ -119,7 +119,8 @@ use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes};
 use common::{
-    ALLOW_PRIVATE, H3Client, close_and_drain, open_tcp_tunnel, open_udp_session, read_to_end,
+    ALLOW_PRIVATE, H3Client, close_and_drain, open_tcp_tunnel, open_udp_session, read_at_least,
+    read_to_end,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -619,23 +620,44 @@ async fn udp_uplink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
 // Scenarios 2 and 3: UDP, target to client
 // ---------------------------------------------------------------------------
 
-/// Replies a single request draws from the burst target.
+/// Replies a single request draws from the burst target in the two bulk
+/// scenarios: the client's direction carries one packet in 64, so the session
+/// seldom has anything to send to the target.
 const BURST: usize = 64;
 
-async fn udp_downlink(size: usize, count: u64, budget: Option<Duration>) -> Rep {
+/// Replies a single request draws in the flow scenario, and the request's size.
+///
+/// RFC 9000 §13.2.2: "A receiver SHOULD send an ACK frame after receiving at
+/// least two ack-eliciting packets." A short-header packet that carries one ACK
+/// frame is about 40 bytes. So a download over QUIC inside a UDP session is one
+/// small datagram towards the target for every two large ones towards the
+/// client, and the session serves both directions all the time.
+const FLOW_BURST: usize = 2;
+const FLOW_ACK: [u8; 40] = [0x5a; 40];
+
+/// `count` datagrams of `size` bytes from the target to the client, `burst` of
+/// them for each `request` the client sends.
+async fn udp_downlink(
+    size: usize,
+    count: u64,
+    budget: Option<Duration>,
+    burst: usize,
+    request: &[u8],
+) -> Rep {
     let server = start_proxy(ALLOW_PRIVATE);
-    let (target, target_sent) = spawn_udp_burst_target(size, BURST).await;
+    let (target, target_sent) = spawn_udp_burst_target(size, burst).await;
     let mut client = H3Client::connect(&server).await;
     let (qsid, _stream) = open_udp_session(&mut client, &server, target).await;
 
-    let request = datagram::encode_udp_payload(qsid, b"go");
+    let request = datagram::encode_udp_payload(qsid, request);
     let limit = client.quic.max_datagram_size().unwrap_or(0);
     assert!(
         datagram::encoded_len(qsid, datagram::CONTEXT_ID_UDP_PAYLOAD, size) <= limit,
         "a {size}-byte reply does not fit this connection's datagrams"
     );
 
-    let requests = count.div_ceil(BURST as u64);
+    let burst = burst as u64;
+    let requests = count.div_ceil(burst);
     let mut requested = 0u64;
     let mut received = 0u64;
     let mut payload_bytes = 0u64;
@@ -651,7 +673,7 @@ async fn udp_downlink(size: usize, count: u64, budget: Option<Duration>) -> Rep 
     let mut last_seen = started;
 
     // Prime the pipe.
-    while requested < requests && requested * BURST as u64 <= received + IN_FLIGHT as u64 {
+    while requested < requests && requested * burst <= received + IN_FLIGHT as u64 {
         client
             .quic
             .send_datagram(request.clone())
@@ -672,7 +694,7 @@ async fn udp_downlink(size: usize, count: u64, budget: Option<Duration>) -> Rep 
                 payload_bytes += decoded.payload.len() as u64;
 
                 while requested < requests
-                    && requested * BURST as u64 <= received + IN_FLIGHT as u64
+                    && requested * burst <= received + IN_FLIGHT as u64
                 {
                     if client.quic.send_datagram(request.clone()).is_err() {
                         break;
@@ -689,7 +711,7 @@ async fn udp_downlink(size: usize, count: u64, budget: Option<Duration>) -> Rep 
                         break last_seen;
                     }
                 }
-                if requested == requests && received >= requests * BURST as u64 {
+                if requested == requests && received >= requests * burst {
                     break Instant::now();
                 }
             }
@@ -814,6 +836,154 @@ async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Durat
         sent as f64,
         received as f64,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3c: UDP, a session that lives for one exchange
+// ---------------------------------------------------------------------------
+
+/// Sessions open at once in the one-shot scenario: a client resolving the
+/// names of one page asks for a handful together.
+const ONE_SHOT_AT_ONCE: usize = 16;
+
+/// The size of a query and of its answer in the one-shot scenario.
+const ONE_SHOT_PAYLOAD: usize = 48;
+
+/// `count` sessions that each carry one datagram to the target and one back,
+/// then close, [`ONE_SHOT_AT_ONCE`] of them open together.
+///
+/// This is a DNS query or a time request through the tunnel: the session's
+/// whole life is its setup, two packets and its end. The churn scenario opens
+/// and closes sessions that carry nothing, and the echo scenario keeps its
+/// sessions for the whole run, so neither pays for a first packet and a last
+/// one on every session. A unit is one session.
+async fn udp_one_shot(count: u64) -> Rep {
+    let server = start_proxy(&format!(
+        "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
+    ));
+    let target = common::spawn_udp_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let query = [0x5au8; ONE_SHOT_PAYLOAD];
+
+    let mut answered = 0u64;
+    let mut payload_bytes = 0u64;
+
+    let window = Window::open();
+    let mut opened = 0u64;
+    while opened < count {
+        let at_once = (count - opened).min(ONE_SHOT_AT_ONCE as u64) as usize;
+        let mut streams = Vec::with_capacity(at_once);
+        for _ in 0..at_once {
+            let (qsid, stream) = open_udp_session(&mut client, &server, target).await;
+            client
+                .quic
+                .send_datagram(datagram::encode_udp_payload(qsid, &query))
+                .expect("send a session's one datagram");
+            streams.push(stream);
+        }
+        opened += at_once as u64;
+
+        // A datagram loopback dropped has no retransmission, so the wait for a
+        // batch's answers is bounded and what did not arrive is reported as
+        // loss rather than ending the run.
+        for _ in 0..at_once {
+            let Ok(Ok(raw)) =
+                tokio::time::timeout(Duration::from_secs(2), client.quic.read_datagram()).await
+            else {
+                break;
+            };
+            let decoded = datagram::decode(raw).expect("the proxy encodes valid datagrams");
+            answered += 1;
+            payload_bytes += decoded.payload.len() as u64;
+        }
+
+        for stream in &mut streams {
+            close_and_drain(stream).await;
+        }
+    }
+    let totals = window.close();
+
+    Rep::new(
+        totals,
+        count as f64,
+        payload_bytes as f64,
+        count as f64,
+        answered as f64,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3d: TCP, a tunnel that lives for one request and one response
+// ---------------------------------------------------------------------------
+
+/// The request and the response of the exchange scenario: a small request for
+/// a small page.
+const EXCHANGE_REQUEST: usize = 512;
+const EXCHANGE_RESPONSE: usize = 16 * 1024;
+
+/// A TCP target that reads a request of `request` bytes, answers with
+/// `response` bytes and then waits for the client to close.
+async fn spawn_tcp_responder(request: usize, response: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind responder");
+    let addr = listener.local_addr().expect("responder address");
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut asked = vec![0u8; request];
+                if socket.read_exact(&mut asked).await.is_err() {
+                    return;
+                }
+                if socket.write_all(&vec![0x5au8; response]).await.is_err() {
+                    return;
+                }
+                // The client's FIN arrives as a read of nothing. Dropping the
+                // socket then is the EOF the proxy turns into a stream FIN.
+                while matches!(socket.read(&mut asked).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+
+    addr
+}
+
+/// `count` tunnels, one after the other, that each carry one request to the
+/// target and one response back, then close.
+///
+/// This is most of what a browsing client does. The churn scenario's tunnels
+/// carry nothing and the throughput scenarios' tunnel carries a gigabyte, so
+/// neither shows what a tunnel costs when its setup, its first bytes in each
+/// direction and its end are its whole life. A unit is one tunnel.
+async fn tcp_exchange(count: u64) -> Rep {
+    let server = start_proxy(&format!(
+        "[limits]\nmax_targets_per_conn = 64\n{ALLOW_PRIVATE}"
+    ));
+    let target = spawn_tcp_responder(EXCHANGE_REQUEST, EXCHANGE_RESPONSE).await;
+    let mut client = H3Client::connect(&server).await;
+    let authority = target.to_string();
+    let request = Bytes::from(vec![0x5au8; EXCHANGE_REQUEST]);
+
+    let window = Window::open();
+    for _ in 0..count {
+        let mut stream = open_tcp_tunnel(&mut client, &authority).await;
+        stream
+            .send_data(request.clone())
+            .await
+            .expect("write the request into the tunnel");
+        let response = read_at_least(&mut stream, EXCHANGE_RESPONSE).await;
+        assert_eq!(
+            response.len(),
+            EXCHANGE_RESPONSE,
+            "the response was not the one asked for"
+        );
+        close_and_drain(&mut stream).await;
+    }
+    let totals = window.close();
+
+    let carried = count as usize * (EXCHANGE_REQUEST + EXCHANGE_RESPONSE);
+    Rep::new(totals, count as f64, carried as f64, 0.0, 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -968,7 +1138,7 @@ async fn bench_udp_large_datagrams() {
         1200,
         count,
         budget,
-        udp_downlink,
+        |size, count, budget| udp_downlink(size, count, budget, BURST, b"go"),
     )
     .await;
 }
@@ -981,7 +1151,29 @@ async fn bench_udp_small_datagrams() {
     let budget = seconds();
 
     udp_direction("udp_64_client_to_target", 64, count, budget, udp_uplink).await;
-    udp_direction("udp_64_target_to_client", 64, count, budget, udp_downlink).await;
+    udp_direction(
+        "udp_64_target_to_client",
+        64,
+        count,
+        budget,
+        |size, count, budget| udp_downlink(size, count, budget, BURST, b"go"),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_udp_flow() {
+    let _bench = begin("udp_flow");
+
+    udp_direction(
+        "udp_1200_down_40_up",
+        1200,
+        packets(),
+        seconds(),
+        |size, count, budget| udp_downlink(size, count, budget, FLOW_BURST, &FLOW_ACK),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -998,6 +1190,36 @@ async fn bench_udp_echo_sessions() {
         |size, count, budget| udp_echo(sessions, size, count, budget),
     )
     .await;
+}
+
+// The two scenarios whose unit lives for one exchange are tests of their own,
+// so that a profile of one holds nothing of the other.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_tcp_exchange() {
+    let _bench = begin("tcp_exchange");
+    let count = cycles();
+
+    tcp_exchange(count / 8).await;
+    let mut results = Vec::new();
+    for _ in 0..reps() {
+        results.push(tcp_exchange(count).await);
+    }
+    report("tcp_exchange", Kind::Cycles, &results);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_udp_one_shot() {
+    let _bench = begin("udp_one_shot");
+    let count = cycles();
+
+    udp_one_shot(count / 8).await;
+    let mut results = Vec::new();
+    for _ in 0..reps() {
+        results.push(udp_one_shot(count).await);
+    }
+    report("udp_one_shot", Kind::Cycles, &results);
 }
 
 #[tokio::test(flavor = "multi_thread")]
