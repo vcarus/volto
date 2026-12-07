@@ -11,6 +11,7 @@
 [![MSRV](https://img.shields.io/badge/rust-1.100%2B-blue)](docs/deployment.md#building)
 [![Docs](https://img.shields.io/badge/docs-manual-8da0cb)](https://vcarus.github.io/volto/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/vcarus/volto)
 
 [How it works](#how-it-works) · [Clients](#clients) · [Deploy](#deploy) · [Documentation](#documentation)
 
@@ -18,7 +19,7 @@
 
 ---
 
-volto terminates TLS, speaks HTTP/3 to the client, and carries TCP through classic CONNECT (RFC 9114 §4.4) and UDP through CONNECT-UDP (RFC 9298). Both matter: a server that only speaks CONNECT-UDP carries almost none of an ordinary client's traffic. It runs unattended on a small Linux host, ships as a static binary, and installs, updates and rolls back with the scripts in `script/`.
+volto terminates TLS and carries a client's TCP and UDP over HTTP/3. It runs unattended on a small Linux host, ships as a static binary, and installs, updates and rolls back with the scripts in `script/`.
 
 <p align="center">
   <picture>
@@ -32,7 +33,7 @@ volto terminates TLS, speaks HTTP/3 to the client, and carries TCP through class
 A client opens one QUIC connection to volto and sends an HTTP/3 request for each tunnel. The `:protocol` pseudo-header picks the tunnel kind:
 
 - **TCP**: a classic CONNECT request names `host:port`. volto connects to the target and relays the request stream's bytes both ways, with the RFC 9114 §4.4 half-close.
-- **UDP**: an extended CONNECT with `:protocol: connect-udp` names the target in its path. volto relays each payload as an HTTP Datagram (RFC 9297), in a QUIC DATAGRAM frame, or in a DATAGRAM capsule on the request stream when the client sends it that way.
+- **UDP**: an extended CONNECT with `:protocol: connect-udp` (RFC 9298) names the target in its path. volto relays each payload as an HTTP Datagram (RFC 9297), in a QUIC DATAGRAM frame, or in a DATAGRAM capsule on the request stream when the client sends it that way.
 
 Every request carries HTTP Basic credentials, which are checked in constant time before anything is dialled. `Proxy-Authorization` and `Authorization` are both accepted, and a failure is answered with 407.
 
@@ -63,7 +64,6 @@ Do not connect: sing-box's `masque-client` and Xray's `masque` (both speak CONNE
 
 | Choice | Recommended |
 |---|---|
-| Key exchange | X25519MLKEM768. All the clients above offer it first, so there is nothing to set. |
 | Certificate | EC P-384, signed with SHA-384. The installer makes one. |
 | Trust | The certificate's SHA-256 fingerprint, pinned in each client. A public CA when you own a domain. |
 | Encrypted Client Hello | On, and `require_ech = true` once every client holds the list. |
@@ -104,19 +104,9 @@ curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh 
   sudo bash -s -- --enable-timer --username yourname --ech-public-name public.example
 ```
 
-The policy line then carries `ech-config=`, and the sing-box outbound an `ech` object.
+The policy line then carries `ech-config=`, and the sing-box outbound an `ech` object. Choose a public name that says nothing about this server, and keep the list as private as the password: volto never publishes it. Once every client connects with ECH, `require_ech = true` under `[security]` makes the port silent to everyone else.
 
-On a host that is already installed, generate the key on the host:
-
-```sh
-sudo volto ech-keygen --public-name public.example --out /etc/volto/ech.pem
-```
-
-Then set `ech_key = "/etc/volto/ech.pem"` under `[server]` in `/etc/volto/config.toml`, and run `sudo systemctl reload volto`.
-
-`ech-keygen` prints the ECHConfigList, and `volto ech-config /etc/volto/ech.pem` prints it again. Add it to the Surge policy as `ech-config=<list>`. Choose a public name that says nothing about this server, and keep the list as private as the password: volto never publishes it.
-
-Once every client connects with ECH, `require_ech = true` under `[security]` makes the port silent to everyone else. [Encrypted Client Hello](docs/deployment.md#encrypted-client-hello) gives the order of steps, key rotation, and the sing-box form.
+[Encrypted Client Hello](docs/deployment.md#encrypted-client-hello) covers a host that is already installed, the order of steps and key rotation.
 
 ### Configure
 
