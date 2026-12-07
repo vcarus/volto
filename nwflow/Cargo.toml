@@ -2,7 +2,7 @@
 name = "volto-nwflow"
 version = "0.0.0"
 edition = "2024"
-description = "One UDP flow over Apple's Network.framework, for volto's client on macOS"
+description = "One UDP flow over Apple's Network.framework, and a batched UDP send, for volto's client on macOS"
 license = "MIT"
 publish = false
 

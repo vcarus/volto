@@ -1,11 +1,16 @@
-//! One UDP flow over Apple's Network.framework, behind a safe interface.
+//! One UDP flow over Apple's Network.framework, and a batched send on a UDP socket, behind a safe
+//! interface.
 //!
 //! The flow is a connected `nw_connection` to one address. Every callback of [`Handler`] runs on
 //! the flow's private serial dispatch queue, one at a time. The C side is `shim.c`; this file holds
 //! the FFI and the ownership around it. The handler lives as long as the shim, which frees itself
 //! once the framework holds no block that can run on the flow's queue.
+//!
+//! [`batch`] writes several datagrams on a connected UDP socket in one `sendmsg_x`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod batch;
 
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::fmt;
@@ -66,6 +71,8 @@ mod ffi {
         pub fn nwshim_drain_soon(s: *mut Shim);
         pub fn nwshim_send(s: *mut Shim, buf: *const u8, len: usize);
         pub fn nwshim_close(s: *mut Shim);
+        pub fn nwshim_sendmsg_x_usable() -> c_int;
+        pub fn nwshim_sendmsg_x(fd: c_int, iov: *const c_void, count: c_uint) -> isize;
     }
 }
 

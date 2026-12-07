@@ -1,5 +1,6 @@
-/* shim.c: one UDP nw_connection behind plain C entry points.
- * Public Network.framework and libdispatch API only.
+/* shim.c: one UDP nw_connection behind plain C entry points, and a batched send on a UDP socket.
+ * Public Network.framework and libdispatch API only, except sendmsg_x at the end of the file,
+ * which Apple does not document and which is looked up when first used.
  *
  * Lifetime: the shim is the context of its queue, and the queue's finalizer
  * frees it. Every block that can still run on the queue holds the queue: the
@@ -13,6 +14,7 @@
 #include <Block.h>
 #include <Network/Network.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <net/if.h>
 #include <stdatomic.h>
@@ -296,4 +298,68 @@ void nwshim_close(nwshim *s) {
     atomic_store_explicit(&s->closing, 1, memory_order_relaxed);
     nw_connection_cancel(s->conn);
     dispatch_release(s->q);
+}
+
+/* struct msghdr_x and sendmsg_x are declared in XNU's bsd/sys/socket_private.h, which the SDK does
+ * not ship. This copy is from there. quinn-udp 0.5.16's src/unix.rs declares the same fields in the
+ * same order. The header asks for msg_name, msg_namelen, msg_control, msg_controllen, msg_flags
+ * and msg_datalen to be 0 on input. */
+struct msghdr_x {
+    void *msg_name;
+    socklen_t msg_namelen;
+    struct iovec *msg_iov;
+    int msg_iovlen;
+    void *msg_control;
+    socklen_t msg_controllen;
+    int msg_flags;
+    size_t msg_datalen;
+};
+
+typedef ssize_t (*sendmsg_x_fn)(int s, const struct msghdr_x *msgp, u_int cnt, int flags);
+
+/* Bounds the stack array of one call. A caller asking for more gets a short count. */
+#define SENDMSG_X_MAX 64
+
+static dispatch_once_t sendmsg_x_once;
+static sendmsg_x_fn sendmsg_x_found;
+/* Set when a call fails with an error that says it does not work here. Relaxed is enough: it
+ * guards no other memory, and a late read lets one more call fail the same way. */
+static atomic_int sendmsg_x_off;
+
+static void sendmsg_x_resolve(void *unused) {
+    (void)unused;
+    /* Looked up, not linked: a direct link would stop the binary from loading on a system that
+     * lacks the symbol. */
+    sendmsg_x_found = (sendmsg_x_fn)dlsym(RTLD_DEFAULT, "sendmsg_x");
+}
+
+static sendmsg_x_fn sendmsg_x_usable(void) {
+    dispatch_once_f(&sendmsg_x_once, NULL, sendmsg_x_resolve);
+    return atomic_load_explicit(&sendmsg_x_off, memory_order_relaxed) ? NULL : sendmsg_x_found;
+}
+
+int nwshim_sendmsg_x_usable(void) { return sendmsg_x_usable() != NULL; }
+
+ssize_t nwshim_sendmsg_x(int fd, const struct iovec *iov, unsigned count) {
+    sendmsg_x_fn call = sendmsg_x_usable();
+    if (!call) {
+        errno = ENOSYS;
+        return -1;
+    }
+    if (count > SENDMSG_X_MAX) count = SENDMSG_X_MAX;
+    struct msghdr_x m[SENDMSG_X_MAX];
+    memset(m, 0, count * sizeof m[0]);
+    for (unsigned i = 0; i < count; i++) {
+        /* The cast drops const. The kernel only reads the iovecs. */
+        m[i].msg_iov = (struct iovec *)&iov[2 * i];
+        m[i].msg_iovlen = 2;
+    }
+    ssize_t sent = call(fd, m, count, 0);
+    /* ENOSYS: no such system call. ENOTSUP and EOPNOTSUPP: the protocol takes no list. EINVAL:
+     * the kernel refuses a message of this form, since every input here is well formed. */
+    int e = errno;
+    if (sent < 0 && (e == ENOSYS || e == ENOTSUP || e == EOPNOTSUPP || e == EINVAL)) {
+        atomic_store_explicit(&sendmsg_x_off, 1, memory_order_relaxed);
+    }
+    return sent;
 }

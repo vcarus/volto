@@ -1,9 +1,11 @@
-/* shim.h: one UDP nw_connection behind plain C entry points.
+/* shim.h: one UDP nw_connection behind plain C entry points, and a batched send on a UDP socket.
  * No blocks cross this boundary: a caller passes function pointers and a
  * context pointer. Every callback runs on the shim's private serial queue. */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 
 typedef struct nwshim nwshim;
 
@@ -70,3 +72,14 @@ void nwshim_send(nwshim *s, const uint8_t *buf, size_t len);
  * running may still finish. The shim is freed, and release called, once the
  * framework holds no block that can run on its queue. */
 void nwshim_close(nwshim *s);
+
+/* Nonzero when nwshim_sendmsg_x can be called: the system has sendmsg_x, and no call has failed
+ * with an error that says it does not work here. Any thread. */
+int nwshim_sendmsg_x_usable(void);
+
+/* Sends count datagrams on the connected UDP socket fd with one sendmsg_x. Datagram i is
+ * iov[2 * i] followed by iov[2 * i + 1]. Returns the number of datagrams the kernel took, at most
+ * 64, or -1 with errno. ENOSYS when nwshim_sendmsg_x_usable says no. An ENOSYS, ENOTSUP,
+ * EOPNOTSUPP or EINVAL from the kernel makes nwshim_sendmsg_x_usable say no from then on. Any
+ * thread. */
+ssize_t nwshim_sendmsg_x(int fd, const struct iovec *iov, unsigned count);

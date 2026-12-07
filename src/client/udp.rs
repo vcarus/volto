@@ -16,11 +16,16 @@
 //!
 //! Every datagram dropped is counted by its reason, and the counts are in the association's one
 //! debug line. No drop is logged on its own.
+//!
+//! The replies queued at one wake, up to [`BATCH`], are written together. On macOS a batch of two
+//! or more goes out in one `sendmsg_x` (`volto_nwflow::batch`), a call Apple does not document.
+//! Elsewhere, and when the call is missing or refused, each reply is written with its own `send`.
 
 mod flow;
 mod table;
 
 use std::io::ErrorKind;
+use std::mem;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,6 +57,14 @@ const FLOW_TIMEOUT: Duration = Duration::from_secs(crate::config::DEFAULT_UDP_SE
 /// ([`UdpPayloadBuf`]). A full queue drops, and the drop is counted.
 const QUEUE: usize = 64;
 
+/// The most replies written at one wake of the association: the one the channel yields and up to 7
+/// more already queued. The other arms of its `select!` are served between batches.
+///
+/// The number is ours. On macOS 15 over loopback, the sender's CPU per 1200-byte datagram was 5317
+/// ns with `send`, and with `sendmsg_x` 3870 in batches of 4, 3612 in batches of 8 and 3468 in
+/// batches of 16. In a bulk download through `bauta` with this cap, the mean batch was 4.6 to 6.0.
+const BATCH: usize = 8;
+
 /// Serves one `UDP ASSOCIATE` on `local`, whose request has been read.
 pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
     let bound = async {
@@ -78,23 +91,14 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
     }
 
     let (replies, returned) = mpsc::channel(QUEUE);
-    let mut association = Association {
-        socket,
-        client: None,
-        connected: false,
-        table: Table::default(),
-        flows: JoinSet::new(),
-        link,
-        replies,
-        reply: Vec::new(),
-        record: Record::default(),
-    };
+    let mut association = Association::new(socket, link, replies);
     association.serve(&mut local, returned).await;
 
     let Record {
         flows,
         sent,
         received,
+        writes,
         dropped,
     } = &association.record;
     debug!(
@@ -104,6 +108,7 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
         sent_bytes = sent.bytes,
         received_datagrams = received.datagrams,
         received_bytes = received.bytes,
+        received_writes = writes,
         dropped_foreign = dropped.foreign,
         dropped_fragment = dropped.fragment,
         dropped_malformed = dropped.malformed,
@@ -128,8 +133,15 @@ struct Association {
     link: Arc<Link>,
     /// Cloned into every flow, for its replies.
     replies: mpsc::Sender<Reply>,
-    /// The datagram [`Association::give`] writes, kept so that its allocation serves every reply.
+    /// The datagram [`Association::give_one`] writes, or the headers of a batch, kept so that its
+    /// allocation serves every reply.
     reply: Vec<u8>,
+    /// The replies of one wake, kept so that its allocation serves every wake.
+    batch: Vec<Reply>,
+    /// Whether a batch may go out in one `sendmsg_x`. A test turns it off to compare the path that
+    /// writes each reply with its own `send`.
+    #[cfg(target_os = "macos")]
+    sendmsg_x: bool,
     record: Record,
 }
 
@@ -142,6 +154,9 @@ struct Record {
     sent: Count,
     /// Payloads from the server written to the SOCKS5 client.
     received: Count,
+    /// System calls that wrote at least one reply to the SOCKS5 client. `received.datagrams`
+    /// divided by it is the mean batch.
+    writes: u64,
     dropped: Dropped,
 }
 
@@ -167,6 +182,24 @@ struct Dropped {
 }
 
 impl Association {
+    /// An association on `socket`, which no client has sent to yet.
+    fn new(socket: UdpSocket, link: Arc<Link>, replies: mpsc::Sender<Reply>) -> Self {
+        Self {
+            socket,
+            client: None,
+            connected: false,
+            table: Table::default(),
+            flows: JoinSet::new(),
+            link,
+            replies,
+            reply: Vec::new(),
+            batch: Vec::with_capacity(BATCH),
+            #[cfg(target_os = "macos")]
+            sendmsg_x: true,
+            record: Record::default(),
+        }
+    }
+
     /// Carries datagrams until the TCP connection ends, then ends every flow.
     async fn serve(&mut self, local: &mut TcpStream, mut returned: mpsc::Receiver<Reply>) {
         let mut datagram = vec![0; MAX_UDP_PAYLOAD];
@@ -194,7 +227,7 @@ impl Association {
                         break;
                     }
                 },
-                Some(reply) = returned.recv() => self.give(reply).await,
+                Some(reply) = returned.recv() => self.give(reply, &mut returned).await,
                 Some(ended) = self.flows.join_next(), if !self.flows.is_empty() => {
                     if let Ok((target, id, outcome)) = ended {
                         self.table.ended(&target, id, outcome, Instant::now());
@@ -295,13 +328,84 @@ impl Association {
         true
     }
 
-    /// Writes `reply` to the SOCKS5 client, behind a header that names its target.
-    async fn give(&mut self, reply: Reply) {
+    /// Writes `first`, and up to [`BATCH`] - 1 replies queued behind it, to the SOCKS5 client in
+    /// the order they came, each behind a header that names its target.
+    async fn give(&mut self, first: Reply, returned: &mut mpsc::Receiver<Reply>) {
         // A flow exists only after the client has sent.
         let Some(client) = self.client else {
             return;
         };
-        self.table.used(&reply.target, Instant::now());
+        let mut batch = mem::take(&mut self.batch);
+        batch.push(first);
+        while batch.len() < BATCH {
+            let Ok(reply) = returned.try_recv() else {
+                break;
+            };
+            batch.push(reply);
+        }
+        let now = Instant::now();
+        for reply in &batch {
+            self.table.used(&reply.target, now);
+        }
+        #[cfg(target_os = "macos")]
+        let written = self.give_batch(&batch);
+        #[cfg(not(target_os = "macos"))]
+        let written = 0;
+        for reply in &batch[written..] {
+            self.give_one(reply, client).await;
+        }
+        batch.clear();
+        self.batch = batch;
+    }
+
+    /// Writes the first replies of `batch` with one `sendmsg_x`, and returns how many it wrote.
+    ///
+    /// Only on a connected socket, for two replies or more, and while the call is usable. Each
+    /// reply is two parts, its header from `reply` and its payload where it is, so no payload is
+    /// copied. The replies the call did not write, for any reason, are left to
+    /// [`Association::give_one`], whose result counts each. So a call that fails, as with the
+    /// `ECONNREFUSED` left by a reply the client's port refused, leaves every reply to that path.
+    #[cfg(target_os = "macos")]
+    fn give_batch(&mut self, batch: &[Reply]) -> usize {
+        use std::io::IoSlice;
+
+        if !(self.sendmsg_x && self.connected && batch.len() > 1 && volto_nwflow::batch::usable()) {
+            return 0;
+        }
+        self.reply.clear();
+        let mut ends = [0; BATCH];
+        for (end, reply) in ends.iter_mut().zip(batch) {
+            socks5::put_udp_header(&mut self.reply, &reply.target);
+            *end = self.reply.len();
+        }
+        let mut datagrams = [[IoSlice::new(&[]); 2]; BATCH];
+        let mut start = 0;
+        for ((datagram, reply), &end) in datagrams.iter_mut().zip(batch).zip(&ends) {
+            *datagram = [
+                IoSlice::new(&self.reply[start..end]),
+                IoSlice::new(&reply.payload),
+            ];
+            start = end;
+        }
+        let datagrams = &datagrams[..batch.len()];
+        let written = self
+            .socket
+            .try_io(tokio::io::Interest::WRITABLE, || {
+                volto_nwflow::batch::send(std::os::fd::AsFd::as_fd(&self.socket), datagrams)
+            })
+            .map_or(0, |taken| taken.min(batch.len()));
+        if written > 0 {
+            self.record.writes += 1;
+        }
+        for reply in &batch[..written] {
+            self.record.received.add(reply.payload.len());
+        }
+        written
+    }
+
+    /// Writes `reply` to the SOCKS5 client at `client` with one system call, behind a header that
+    /// names its target.
+    async fn give_one(&mut self, reply: &Reply, client: SocketAddr) {
         self.reply.clear();
         socks5::put_udp_header(&mut self.reply, &reply.target);
         self.reply.extend_from_slice(&reply.payload);
@@ -313,8 +417,148 @@ impl Association {
             self.socket.send_to(&self.reply, client).await
         };
         match sent {
-            Ok(_) => self.record.received.add(reply.payload.len()),
+            Ok(_) => {
+                self.record.received.add(reply.payload.len());
+                self.record.writes += 1;
+            }
             Err(_) => self.record.dropped.unsent += 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use bytes::Bytes;
+
+    use super::super::config::Address as ServerAddress;
+    use super::super::socks5::Host;
+    use super::*;
+    use crate::h3api::Fields;
+    use crate::quic::Datapath;
+    use crate::quicapi;
+
+    /// How long any one step may take before the test fails rather than waits.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Replies in a burst, more than five batches.
+    const BURST: usize = 41;
+
+    /// An association whose client is `client` and whose socket is connected to it, with the
+    /// receiver of its replies. The link is never asked for a connection, so its server address is
+    /// never sent to.
+    async fn association(client: SocketAddr) -> (Association, mpsc::Receiver<Reply>) {
+        let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let endpoint = crate::quic::client_endpoint(Some(server), tls, Datapath::Socket, None)
+            .expect("the client's endpoint");
+        let link = Link::new(
+            endpoint,
+            ServerAddress::Ip(server),
+            "localhost".to_owned(),
+            &Fields::new(),
+        );
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind a socket");
+        let (replies, returned) = mpsc::channel(QUEUE);
+        let mut association = Association::new(socket, Arc::new(link), replies);
+        association.client = Some(client);
+        association.connect(client);
+        assert!(association.connected);
+        (association, returned)
+    }
+
+    /// [`BURST`] replies of different sizes, under targets whose headers differ in length.
+    fn burst() -> Vec<Reply> {
+        let targets = [
+            Host::Ip(Ipv4Addr::LOCALHOST.into()),
+            Host::Ip(Ipv6Addr::LOCALHOST.into()),
+            Host::Name("example.test".into()),
+        ]
+        .map(|host| Arc::new(Address { host, port: 53 }));
+        (0..BURST)
+            .map(|nth| Reply {
+                target: targets[nth % targets.len()].clone(),
+                payload: Bytes::from(vec![u8::try_from(nth).unwrap(); nth * 37 % 1300]),
+            })
+            .collect()
+    }
+
+    /// The datagram the client must get for `reply`.
+    fn datagram(reply: &Reply) -> Vec<u8> {
+        let mut datagram = Vec::new();
+        socks5::put_udp_header(&mut datagram, &reply.target);
+        datagram.extend_from_slice(&reply.payload);
+        datagram
+    }
+
+    /// Queues the burst, has `association` give every reply as its loop would, and returns the
+    /// datagrams `client` received, with the association's count of writes.
+    async fn carry(
+        mut association: Association,
+        mut returned: mpsc::Receiver<Reply>,
+        client: &UdpSocket,
+    ) -> (Vec<Vec<u8>>, u64) {
+        // A batch on a socket that tokio has not yet seen writable goes one reply at a time.
+        association.socket.writable().await.expect("writable");
+        for reply in burst() {
+            association
+                .replies
+                .try_send(reply)
+                .expect("room in the queue");
+        }
+        while let Ok(first) = returned.try_recv() {
+            association.give(first, &mut returned).await;
+        }
+        let from = association.socket.local_addr().expect("an address");
+        let mut received = Vec::new();
+        let mut buffer = vec![0; 2048];
+        while received.len() < BURST {
+            let (length, sender) = tokio::time::timeout(TIMEOUT, client.recv_from(&mut buffer))
+                .await
+                .expect("a datagram must arrive")
+                .expect("receive a datagram");
+            assert_eq!(sender, from);
+            received.push(buffer[..length].to_vec());
+        }
+        (received, association.record.writes)
+    }
+
+    /// A burst of replies reaches the client whole and in order, each behind the header of its own
+    /// target. On macOS every wake writes its batch of up to [`BATCH`] in one system call.
+    #[tokio::test]
+    async fn a_burst_of_replies_reaches_the_client_whole_and_in_order() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+        let (association, returned) = association(client.local_addr().expect("an address")).await;
+        let (received, writes) = carry(association, returned, &client).await;
+        let expected: Vec<Vec<u8>> = burst().iter().map(datagram).collect();
+        assert_eq!(received, expected);
+        let calls = if cfg!(target_os = "macos") {
+            BURST.div_ceil(BATCH)
+        } else {
+            BURST
+        };
+        assert_eq!(writes, u64::try_from(calls).unwrap());
+    }
+
+    /// With `sendmsg_x` turned off, the association writes each reply with its own `send`, and
+    /// the client gets the same datagrams as with it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn without_sendmsg_x_the_client_gets_the_same_datagrams() {
+        let batched = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+        let (association_batched, returned) =
+            association(batched.local_addr().expect("an address")).await;
+        let (with, with_writes) = carry(association_batched, returned, &batched).await;
+
+        let single = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
+        let (mut association_single, returned) =
+            association(single.local_addr().expect("an address")).await;
+        association_single.sendmsg_x = false;
+        let (without, without_writes) = carry(association_single, returned, &single).await;
+
+        assert_eq!(with, without);
+        assert_eq!(with_writes, u64::try_from(BURST.div_ceil(BATCH)).unwrap());
+        assert_eq!(without_writes, u64::try_from(BURST).unwrap());
     }
 }
