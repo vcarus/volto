@@ -52,6 +52,7 @@ use super::settings::{Settings, parse_settings};
 mod budget;
 mod placement;
 mod reader;
+mod recv;
 mod seal;
 
 use budget::Charge;

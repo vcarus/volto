@@ -271,8 +271,127 @@ async fn stopping_a_stream_empties_its_read_ahead() {
         reader.decoder.chunk.is_empty(),
         "the decoder keeps its chunk"
     );
-    let ahead = reader.ahead.as_ref().expect("a tunnel reads ahead");
-    assert!(ahead.slots.iter().all(Bytes::is_empty));
+    assert!(reader.recv.ahead_is_empty());
+}
+
+/// A wait that finds nothing, short enough for a test and long enough for the
+/// reader to have asked quinn.
+const NOTHING_QUEUED: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Reads DATA items until `expected` bytes have come out, and returns them.
+async fn read_bytes(reader: &mut FrameReader, expected: usize) -> Vec<u8> {
+    let mut delivered = Vec::new();
+    while delivered.len() < expected {
+        let item = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("the reader must be woken for bytes that arrive")
+            .expect("the body decodes");
+        match item {
+            Some(Item::Data(data)) => delivered.extend_from_slice(&data),
+            other => panic!("expected DATA, got {other:?}"),
+        }
+    }
+    delivered
+}
+
+/// Waits twice on a stream with nothing queued and drops each wait.
+///
+/// The first wait asks quinn, which stores the reader's waker. The second is
+/// one the record of quinn's wakes answers without asking.
+async fn wait_and_drop_twice(reader: &mut FrameReader) {
+    for _ in 0..2 {
+        assert!(
+            tokio::time::timeout(NOTHING_QUEUED, reader.next())
+                .await
+                .is_err(),
+            "nothing is queued, so the read must wait"
+        );
+    }
+}
+
+/// A tunnel's read that was dropped while it waited is still woken when bytes
+/// arrive, whether they arrive while no read exists or while a later one
+/// waits.
+///
+/// This pins what `frame::recv` rests on: quinn keeps the waker of a read that
+/// found nothing after that read's future is gone. If quinn dropped the waker
+/// with the future, the reads here would never ask quinn again, and the test
+/// would fail at its timeout.
+#[tokio::test]
+async fn a_read_dropped_while_it_waits_is_still_woken() {
+    let (wire, payload) = loopback::numbered_frames(1, 100);
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    // Bytes that arrive while no read exists.
+    wait_and_drop_twice(&mut reader).await;
+    upload
+        .send
+        .write_all(&wire)
+        .await
+        .expect("write the second frame");
+    upload.settle().await;
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    // Bytes that arrive while a read waits: the read is polled first, finds
+    // the record unwoken, and is woken through it by the write.
+    wait_and_drop_twice(&mut reader).await;
+    let (delivered, ()) = tokio::join!(read_bytes(&mut reader, payload.len()), async {
+        upload
+            .send
+            .write_all(&wire)
+            .await
+            .expect("write the third frame");
+    });
+    assert_eq!(delivered, payload);
+}
+
+/// The same for the peer's reset, which is an ending and not data: it reaches
+/// a tunnel's reader after a wait that was dropped.
+#[tokio::test]
+async fn a_reset_reaches_a_read_after_a_dropped_wait() {
+    let (wire, payload) = loopback::numbered_frames(1, 100);
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    wait_and_drop_twice(&mut reader).await;
+    upload
+        .send
+        .reset(crate::h3::varint(Code::H3_REQUEST_CANCELLED))
+        .expect("reset the request stream");
+
+    let error = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+        .await
+        .expect("the reset must wake the reader")
+        .expect_err("the reset must be reported");
+    assert_matches!(
+        error,
+        Error::Stream(StreamError::RemoteTerminate { code }) if code.value() == 0x10c,
+        "expected the peer's reset, got {error:?}"
+    );
+}
+
+/// A read after `stop` asks quinn although nothing woke the reader: quinn
+/// drops a stopped stream's waker without waking it, so a reader that waited
+/// for a wake would wait for ever. quinn reports a stream this side stopped as
+/// ended.
+#[tokio::test]
+async fn a_read_after_stop_does_not_wait_for_a_wake() {
+    let (wire, payload) = loopback::numbered_frames(1, 100);
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    wait_and_drop_twice(&mut reader).await;
+    reader.stop(Code::H3_REQUEST_CANCELLED);
+
+    let item = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+        .await
+        .expect("a read after stop must be answered at once")
+        .expect("a stream this side stopped ends without an error");
+    assert_matches!(item, None, "a stopped stream has nothing to read");
 }
 
 /// One poll of a loop over [`FrameReader::next`] returns `Pending` before it

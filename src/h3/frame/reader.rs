@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use tokio::task::coop::cooperative;
 
+use super::recv::{Recv, Taken};
 use super::{BufferBudget, Error, FrameDecoder, Item, StreamKind};
 use crate::h3::error::{Code, Violation};
 use crate::quicapi;
@@ -70,58 +70,15 @@ pub const READ_AHEAD_CHUNKS: usize = 32;
 /// order inside one read: it fills the slots in stream order, each chunk
 /// starting where the one before it ended.
 pub struct FrameReader {
-    recv: quicapi::RecvStream,
-    decoder: FrameDecoder,
-    /// The read-ahead, from the moment the CONNECT completes.
+    /// The stream, and from the moment the CONNECT completes its read-ahead
+    /// and its record of quinn's wakes ([`super::recv`]).
     ///
-    /// `None`, with no allocation, until then, and whether it is `None` is what
-    /// decides how [`Self::next`] reads: one chunk at a time without it, a
-    /// slot-full at a time with it. Boxed so a reader that never carries a
-    /// tunnel pays one pointer for it, and so the request-stream types that hold
-    /// a reader do not grow by the slots.
-    ahead: Option<Box<ReadAhead>>,
+    /// Whether it carries a tunnel is what decides how [`Self::next`] reads:
+    /// one chunk at a time before, a slot-full at a time after.
+    recv: Recv,
+    decoder: FrameDecoder,
     /// Set once the peer has finished its sending side.
     finished: bool,
-}
-
-/// Chunks a tunnel's [`FrameReader`] has taken from quinn and not yet pushed to
-/// its decoder ([`READ_AHEAD_CHUNKS`]).
-struct ReadAhead {
-    /// What `quinn::RecvStream::read_chunks` fills, in stream order.
-    ///
-    /// A slot is emptied as its chunk is pushed, so a chunk that has been
-    /// decoded is not kept alive here.
-    slots: [Bytes; READ_AHEAD_CHUNKS],
-    /// Index of the next slot to push.
-    next: usize,
-    /// How many slots the last read filled.
-    filled: usize,
-}
-
-impl ReadAhead {
-    /// An empty read-ahead, allocated once per tunnel.
-    fn new() -> Box<Self> {
-        Box::new(Self {
-            slots: std::array::from_fn(|_| Bytes::new()),
-            next: 0,
-            filled: 0,
-        })
-    }
-
-    /// The next chunk the last read filled, or `None` once every one has been
-    /// taken.
-    fn take(&mut self) -> Option<Bytes> {
-        let slot = self.slots[..self.filled].get_mut(self.next)?;
-        self.next += 1;
-        Some(std::mem::take(slot))
-    }
-
-    /// Drops every chunk not yet taken.
-    fn clear(&mut self) {
-        while self.take().is_some() {}
-        self.next = 0;
-        self.filled = 0;
-    }
 }
 
 impl FrameReader {
@@ -183,20 +140,18 @@ impl FrameReader {
 
     fn with_kind(recv: quicapi::RecvStream, stream: StreamKind, budget: Arc<BufferBudget>) -> Self {
         Self {
-            recv,
+            recv: Recv::new(recv),
             decoder: FrameDecoder::new(stream, budget),
-            ahead: None,
             finished: false,
         }
     }
 
     /// Narrows the frame rules to RFC 9114 §4.4's, once the CONNECT is answered,
-    /// and turns on the read-ahead ([`READ_AHEAD_CHUNKS`]).
+    /// and turns on the read-ahead ([`READ_AHEAD_CHUNKS`]) and the record of
+    /// quinn's wakes ([`super::recv`]).
     pub(in crate::h3) fn connect_completed(&mut self) {
         self.decoder.connect_completed();
-        if self.ahead.is_none() {
-            self.ahead = Some(ReadAhead::new());
-        }
+        self.recv.carry_tunnel();
     }
 
     /// Asks the peer to stop sending on this stream.
@@ -209,11 +164,7 @@ impl FrameReader {
     /// which can be as large as the stream receive window, while the stream
     /// lives on to carry a refusal.
     pub(crate) fn stop(&mut self, code: Code) {
-        // Fails only if the stream is already closed, which needs no reporting.
-        let _ = self.recv.stop(super::super::varint(code));
-        if let Some(ahead) = &mut self.ahead {
-            ahead.clear();
-        }
+        self.recv.stop(super::super::varint(code));
         self.decoder.discard_chunk();
     }
 
@@ -237,7 +188,7 @@ impl FrameReader {
     ///
     /// Cancel-safe, like the call underneath.
     pub(in crate::h3) async fn readable(&mut self) -> Result<bool, quicapi::ReadError> {
-        Ok(self.recv.read_chunk(0, true).await?.is_some())
+        self.recv.readable().await
     }
 
     /// Reads the next item, or `None` once the peer has finished cleanly.
@@ -261,21 +212,13 @@ impl FrameReader {
             // and a loop over this would then never return `Pending`. A task
             // that loop wakes waits in the worker's LIFO slot, which no other
             // worker takes from, until it does.
-            let taken = match &mut self.ahead {
-                None => cooperative(self.recv.read_chunk(usize::MAX, true))
-                    .await?
-                    .map(|chunk| self.decoder.push(chunk.bytes)),
-                Some(ahead) => cooperative(self.recv.read_chunks(&mut ahead.slots))
-                    .await?
-                    .map(|filled| {
-                        ahead.next = 0;
-                        ahead.filled = filled;
-                    }),
-            };
-
-            if taken.is_none() {
-                self.finished = true;
-                return self.end();
+            match cooperative(self.recv.read()).await? {
+                Some(Taken::Chunk(chunk)) => self.decoder.push(chunk),
+                Some(Taken::Ahead) => {}
+                None => {
+                    self.finished = true;
+                    return self.end();
+                }
             }
         }
     }
@@ -307,7 +250,7 @@ impl FrameReader {
             }
             // `next_item` returns `None` only once the chunk it was given is
             // spent, which is the state `push` requires.
-            let Some(chunk) = self.ahead.as_mut().and_then(|ahead| ahead.take()) else {
+            let Some(chunk) = self.recv.take_ahead() else {
                 return Ok(None);
             };
             self.decoder.push(chunk);
