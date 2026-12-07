@@ -87,7 +87,7 @@
 //! | `VOLTO_BENCH_SESSIONS` | 64 | UDP sessions in the echo benchmark, one datagram in flight each |
 //! | `VOLTO_BENCH_CONNECTIONS` | 64 | client connections in the two benchmarks that open many |
 //! | `VOLTO_BENCH_REPS` | 3 | measured repetitions after the warm-up |
-//! | `VOLTO_BENCH_SECONDS` | 0 | if set, UDP repetitions run for this long instead of a packet count (for profiling) |
+//! | `VOLTO_BENCH_SECONDS` | 0 | if set, UDP repetitions run for this long instead of a packet count (for profiling); an uplink repetition still ends at `VOLTO_BENCH_PACKETS` |
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 //! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |

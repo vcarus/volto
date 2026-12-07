@@ -1,8 +1,7 @@
 //! The SOCKS5 wire format, as far as `bauta` speaks it.
 //!
 //! These are parsers and encoders only; reading and writing the sockets is the job of `handshake`,
-//! `tcp` and `udp`. RFC 1928 defines the protocol. Its text is not in the project's RFC collection,
-//! so every rule below is stated as ours.
+//! `tcp` and `udp`. RFC 1928 defines the protocol. Every rule below is stated as ours.
 //!
 //! The client opens with a greeting: the version 5, a count, and that many method bytes. `bauta`
 //! accepts the method "no authentication" (0) and no other, because the listener is on loopback
