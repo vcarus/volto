@@ -86,6 +86,7 @@
 //! | `VOLTO_BENCH_PACKETS` | 100000 | datagrams per UDP repetition, per direction |
 //! | `VOLTO_BENCH_CYCLES` | 2000 | open/close cycles per churn repetition |
 //! | `VOLTO_BENCH_CONCURRENT` | 500 | tunnels opened at once |
+//! | `VOLTO_BENCH_SESSIONS` | 64 | UDP sessions in the echo benchmark, one datagram in flight each |
 //! | `VOLTO_BENCH_REPS` | 3 | measured repetitions after the warm-up |
 //! | `VOLTO_BENCH_SECONDS` | 0 | if set, UDP repetitions run for this long instead of a packet count (for profiling) |
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
@@ -110,6 +111,7 @@ mod measure;
 #[path = "bench/gate.rs"]
 mod gate;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
@@ -196,6 +198,10 @@ fn cycles() -> u64 {
 
 fn concurrent() -> usize {
     env_u64("VOLTO_BENCH_CONCURRENT", 500) as usize
+}
+
+fn sessions() -> usize {
+    env_u64("VOLTO_BENCH_SESSIONS", 64).max(1) as usize
 }
 
 fn reps() -> usize {
@@ -295,13 +301,14 @@ fn header() {
             ),
         }
         println!(
-            "bench header: threads={}, mb={}, packets={}, cycles={}, concurrent={}, reps={}, \
-             seconds={:?}",
+            "bench header: threads={}, mb={}, packets={}, cycles={}, concurrent={}, sessions={}, \
+             reps={}, seconds={:?}",
             std::thread::available_parallelism().map_or(0, |n| n.get()),
             megabytes() / (1024 * 1024),
             packets(),
             cycles(),
             concurrent(),
+            sessions(),
             reps(),
             seconds(),
         );
@@ -705,6 +712,111 @@ async fn udp_downlink(size: usize, count: u64, budget: Option<Duration>) -> Rep 
 }
 
 // ---------------------------------------------------------------------------
+// Scenario 3b: UDP, many sessions with one datagram in flight each
+// ---------------------------------------------------------------------------
+
+/// `sessions` sessions on one connection to one echo target, each with one
+/// datagram in flight: the client sends a session's next datagram when the echo
+/// of its last one arrives.
+///
+/// The two scenarios above keep a single session supplied, so its loop takes
+/// packets in bursts and seldom waits. Here every packet finds its session
+/// waiting, in both directions. That is the shape of request and response
+/// traffic, and the one in which the cost of a session's wait shows. A unit is
+/// one round trip, so two packets through the proxy.
+async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Duration>) -> Rep {
+    let server = start_proxy(&format!(
+        "[limits]\nmax_targets_per_conn = {}\n{ALLOW_PRIVATE}",
+        sessions + 8
+    ));
+    let target = common::spawn_udp_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let limit = client.quic.max_datagram_size().unwrap_or(0);
+
+    // Encoded once per session and cloned per send, as in the uplink scenario.
+    // The request streams are kept: dropping one would end its session.
+    let payload = vec![0x5au8; size];
+    let mut requests = HashMap::with_capacity(sessions);
+    let mut streams = Vec::with_capacity(sessions);
+    for _ in 0..sessions {
+        let (qsid, stream) = open_udp_session(&mut client, &server, target).await;
+        let encoded = datagram::encode_udp_payload(qsid, &payload);
+        assert!(
+            encoded.len() <= limit,
+            "a {size}-byte payload does not fit this connection's datagrams"
+        );
+        requests.insert(qsid, encoded);
+        streams.push(stream);
+    }
+
+    let mut sent = 0u64;
+    let mut received = 0u64;
+    let mut payload_bytes = 0u64;
+    let mut stopping = false;
+
+    // A single timer for the whole loop, reset in batches, as in the downlink
+    // scenario. It ends a repetition in which every session has lost its
+    // datagram, which nothing else would notice.
+    let idle = tokio::time::sleep(Duration::from_millis(400));
+    tokio::pin!(idle);
+
+    let window = Window::open();
+    let started = window.wall;
+    let mut last_seen = started;
+
+    for request in requests.values() {
+        client
+            .quic
+            .send_datagram(request.clone())
+            .expect("send a session's first datagram");
+        sent += 1;
+    }
+
+    let end = loop {
+        tokio::select! {
+            biased;
+            raw = client.quic.read_datagram() => {
+                let Ok(raw) = raw else { break last_seen };
+                let decoded = datagram::decode(raw).expect("the proxy encodes valid datagrams");
+                let request = requests
+                    .get(&decoded.quarter_stream_id)
+                    .expect("an echo belongs to a session this client opened");
+                received += 1;
+                payload_bytes += decoded.payload.len() as u64;
+
+                if received.is_multiple_of(64) {
+                    last_seen = Instant::now();
+                    idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(400));
+                    if let Some(budget) = budget
+                        && started.elapsed() >= budget
+                    {
+                        stopping = true;
+                    }
+                }
+                stopping = stopping || sent >= count;
+
+                if !stopping && client.quic.send_datagram(request.clone()).is_ok() {
+                    sent += 1;
+                } else if received >= sent {
+                    break Instant::now();
+                }
+            }
+            _ = &mut idle => break last_seen,
+        }
+    };
+    let totals = window.close_at(end);
+    drop(streams);
+
+    Rep::new(
+        totals,
+        received as f64,
+        payload_bytes as f64,
+        sent as f64,
+        received as f64,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Scenario 4: churn
 // ---------------------------------------------------------------------------
 
@@ -870,6 +982,22 @@ async fn bench_udp_small_datagrams() {
 
     udp_direction("udp_64_client_to_target", 64, count, budget, udp_uplink).await;
     udp_direction("udp_64_target_to_client", 64, count, budget, udp_downlink).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_udp_echo_sessions() {
+    let _bench = begin("udp_echo_sessions");
+    let sessions = sessions();
+
+    udp_direction(
+        "udp_100_echo",
+        100,
+        packets(),
+        seconds(),
+        |size, count, budget| udp_echo(sessions, size, count, budget),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
