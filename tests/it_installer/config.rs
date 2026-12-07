@@ -147,8 +147,8 @@ fn credentials_with_metacharacters_reach_the_config_verbatim() {
 /// cannot carry, must be refused by name.
 ///
 /// A `"` or a `\` in either value would write a config line that is not valid TOML, or one that
-/// means something else. A colon in a username cannot be told apart from the separator in an RFC
-/// 7617 credential, and an empty username names nobody. Each refusal must come from the check
+/// means something else. A colon in a username cannot be told apart from the separator in an
+/// RFC 7617 credential, and an empty username names nobody. Each refusal must come from the check
 /// itself, on `--print-config` as on a real install.
 #[test]
 fn credentials_toml_or_http_basic_cannot_carry_are_refused() {

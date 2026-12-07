@@ -120,8 +120,8 @@ impl Tally {
     ///
     /// The peer's own reason phrase is deliberately left out of the key: a refusal carries none,
     /// and a key that carried arbitrary text would give the table a row per connection instead of a
-    /// row per kind. The transport code is spelled with `Debug`, which quinn defines as the RFC
-    /// 9000 §20.1 name (`CONNECTION_REFUSED`) where `Display` gives it a sentence.
+    /// row per kind. The transport code is spelled with `Debug`, which quinn defines as the
+    /// RFC 9000 §20.1 name (`CONNECTION_REFUSED`) where `Display` gives it a sentence.
     fn no_client(&self, error: &NoClient) {
         let kind = match error {
             NoClient::TooSlow(within) => format!("no handshake within {}s", within.as_secs()),

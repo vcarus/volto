@@ -97,8 +97,8 @@ async fn a_stopped_critical_stream_ends_the_connection() {
     }
 }
 
-/// A peer that resets its own control stream, with the connection still up, is the other ending RFC
-/// 9114 §6.2.1 forbids.
+/// A peer that resets its own control stream, with the connection still up, is the other ending
+/// RFC 9114 §6.2.1 forbids.
 ///
 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
 //# The sender MUST NOT close the control stream, and the receiver

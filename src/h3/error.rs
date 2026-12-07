@@ -417,8 +417,8 @@ mod tests {
         assert_eq!(Code::new(0).to_string(), "0x0");
     }
 
-    /// The values as their defining documents register them: RFC 9114 §8.1 for the H3_ codes, RFC
-    /// 9297 §5.2 for H3_DATAGRAM_ERROR, and RFC 9204 §8.3 for the QPACK ones.
+    /// The values as their defining documents register them: RFC 9114 §8.1 for the H3_ codes,
+    /// RFC 9297 §5.2 for H3_DATAGRAM_ERROR, and RFC 9204 §8.3 for the QPACK ones.
     #[test]
     fn code_values_match_the_registries() {
         assert_eq!(Code::H3_DATAGRAM_ERROR.value(), 0x33);

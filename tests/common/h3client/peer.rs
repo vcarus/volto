@@ -174,8 +174,8 @@ async fn serve_uni(mut recv: quicapi::RecvStream, peer: Arc<Peer>, quic: quicapi
     }
 }
 
-/// Reads one of the server's QPACK streams until the connection ends, holding it to the rules RFC
-/// 9204 states for one.
+/// Reads one of the server's QPACK streams until the connection ends, holding it to the rules
+/// RFC 9204 states for one.
 ///
 /// Recorded as faults: a second stream of the same type, the stream ending or being reset while the
 /// connection lives, and any instruction this client's settings make illegal. A stream that ends

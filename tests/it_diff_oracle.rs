@@ -229,8 +229,8 @@ fn a_prefixed_integer_spelled_at_length_decodes_to_the_same_value() {
 /// A Sign bit of 1 is refused however the Delta Base after it is spelled.
 ///
 /// ls-qpack accepts every one of these. The Required Insert Count is zero -- with a zero table
-/// capacity it can be nothing else -- and zero is less than or equal to every Delta Base, so RFC
-/// 9204 §4.5.1.2 settles all of them at once:
+/// capacity it can be nothing else -- and zero is less than or equal to every Delta Base, so
+/// RFC 9204 §4.5.1.2 settles all of them at once:
 ///
 //= https://www.rfc-editor.org/rfc/rfc9204#section-4.5.1.2
 //# An endpoint MUST treat a field block with a Sign bit of 1 as invalid

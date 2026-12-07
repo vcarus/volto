@@ -223,8 +223,8 @@ proptest! {
                 (true, Some(host)) => host == AUTHORITY,
                 (true, None) => true,
                 // RFC 9298 §3.4 makes :authority mandatory on a connect-udp request, so Host cannot
-                // stand in there. Every other protocol is an ordinary HTTP/3 request, where RFC
-                // 9114 §4.3.1's either/or applies.
+                // stand in there. Every other protocol is an ordinary HTTP/3 request, where
+                // RFC 9114 §4.3.1's either/or applies.
                 (false, _) if protocol == Some("connect-udp") => false,
                 (false, Some(_)) => true,
                 (false, None) => false,

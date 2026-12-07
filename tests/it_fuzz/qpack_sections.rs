@@ -220,8 +220,8 @@ proptest! {
     }
 }
 
-/// A dynamic reference whose *index* never arrived is a stream error, not the connection error RFC
-/// 9204 §2.2.3 gives a complete one.
+/// A dynamic reference whose *index* never arrived is a stream error, not the connection error
+/// RFC 9204 §2.2.3 gives a complete one.
 ///
 /// Kept as its own case because the byte `0xBF` looks like it should be the §2.2.3 case and is not:
 /// `0b10_111111` is an Indexed Field Line (§4.5.2) with T = 0, and its 6-bit prefix is full, which

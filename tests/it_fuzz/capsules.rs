@@ -13,8 +13,8 @@ use super::*;
 //   `a_non_minimally_encoded_datagram_decodes_to_the_same_values` and
 //   `decoding_arbitrary_bytes_never_panics` for `datagram`;
 // * `capsule_decoding_does_not_depend_on_chunking` (against a single push, a byte at a time, and
-//   random cuts), `a_truncated_capsule_sequence_waits_for _the_rest`,
-//   `arbitrary_capsule_bytes_decode_the_same_however_they_are _chunked`,
+//   random cuts), `a_truncated_capsule_sequence_waits_for_the_rest`,
+//   `arbitrary_capsule_bytes_decode_the_same_however_they_are_chunked`,
 //   `an_oversized_datagram_capsule_is_refused_from_its_header` and
 //   `a_datagram_capsule_within_the_maximum_is_accepted` for `capsule`.
 //

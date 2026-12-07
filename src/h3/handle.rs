@@ -189,8 +189,8 @@ pub(crate) struct Shared {
     pub(super) answers: Answers,
     /// Why this endpoint closed the connection, if it did.
     local_error: OnceLock<Violation>,
-    /// Whether a stream of each [`OnceStream`] kind has already been accepted (RFC 9114 §6.2.1, RFC
-    /// 9204 §4.2), indexed by the kind.
+    /// Whether a stream of each [`OnceStream`] kind has already been accepted (RFC 9114 §6.2.1,
+    /// RFC 9204 §4.2), indexed by the kind.
     seen: [AtomicBool; 3],
 }
 

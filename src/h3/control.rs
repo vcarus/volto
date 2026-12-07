@@ -710,19 +710,17 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
 /// are finite. It also ends on a datagram that [`route_datagram`] refuses, after it has closed the
 /// connection with that violation. `Established` aborts it on drop, as it aborts [`serve_peer`].
 ///
-/// Each read is charged to tokio's cooperative budget, so one poll of this task routes at most one
-/// budget of datagrams (128 in tokio 1.54) and then returns `Pending`. The worker then moves the
-/// session task this woke out of its LIFO slot to its run queue, where any idle worker can take it.
-/// What is not guaranteed is how fast this task gets through a flood: it is rescheduled like any
-/// other task, and datagrams the transport cannot hold meanwhile are dropped by quinn.
-///
 /// `cooperative` charges tokio's budget for each datagram read, as a tokio socket read would be
 /// charged. quinn's read is not a tokio resource and charges nothing. Without the charge, this loop
 /// runs without returning `Pending` for as long as datagrams are queued. The session task that
 /// `route_datagram` wakes is put in this worker's LIFO slot, and no other worker takes a task from
-/// that slot, so the session would not run until this loop stopped. With the charge, the read
-/// returns `Pending` once the budget is spent, so this task returns `Pending` too, the session can
-/// run, and the runtime polls this task again later.
+/// that slot, so the session would not run until this loop stopped. With the charge, one poll of
+/// this task routes at most one budget of datagrams (128 in tokio 1.54): the read then returns
+/// `Pending`, so this task returns `Pending` too. The worker then moves the session task this woke
+/// out of its LIFO slot to its run queue, where any idle worker can take it, and the runtime polls
+/// this task again later. What is not guaranteed is how fast this task gets through a flood: it is
+/// rescheduled like any other task, and datagrams the transport cannot hold meanwhile are dropped
+/// by quinn.
 pub(super) async fn route_datagrams(handle: Handle) {
     loop {
         // `cooperative` charges tokio's budget for each datagram read; the doc above says why.

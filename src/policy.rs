@@ -341,8 +341,8 @@ const PRIVATE_PREFIXES: &[Prefix] = &[
     v6(&[0xfec0], 10, "Site-Local (deprecated)", "RFC 3879"),
     // 100.64.0.0/10, shared address space (RFC 6598), the inside of a carrier-grade NAT.
     v4([100, 64, 0, 0], 10, "Shared Address Space", "RFC 6598"),
-    // `192.0.0.0/24` and `2001::/23`, IETF Protocol Assignments (RFC 6890 for the IPv4 block, RFC
-    // 2928 for the IPv6 one). Both are refused whole. The IPv4 block holds the DS-Lite
+    // `192.0.0.0/24` and `2001::/23`, IETF Protocol Assignments (RFC 6890 for the IPv4 block,
+    // RFC 2928 for the IPv6 one). Both are refused whole. The IPv4 block holds the DS-Lite
     // `192.0.0.0/29` link among its assignments.
     //
     // Every allocation inside the /23 is refused for a reason of its own: the anycast service

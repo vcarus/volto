@@ -34,8 +34,8 @@ pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 /// (D123). For the same reason no attempt is ever in flight beside another, and `no_spare_slot`
 /// makes that a rule: the walk never starts an address beside another here (D128). No attempt is
 /// ever overtaken either, so there is nothing to remember, and `nothing_remembered` keeps
-/// resolution order (D134). The address of the last attempt travels with the error, for the RFC
-/// 9209 `next-hop` parameter.
+/// resolution order (D134). The address of the last attempt travels with the error, for the
+/// RFC 9209 `next-hop` parameter.
 pub(super) async fn establish(
     req: &Request,
     stream: &mut Stream,

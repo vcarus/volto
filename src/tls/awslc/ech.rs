@@ -179,8 +179,8 @@ impl EchKey {
     /// suite indicated by the ECHClientHello.cipher_suite and that the version of ECH indicated by
     /// the client matches the ECHConfig.version. If not, the server continues to the next candidate
     /// ECHConfig." The extension names no KEM; the KEM is the ECHConfig's, and the key file is
-    /// refused at load unless it is DHKEM(X25519, HKDF-SHA256). Only then does HPKE run, as RFC
-    /// 9849 §7.1 gives it:
+    /// refused at load unless it is DHKEM(X25519, HKDF-SHA256). Only then does HPKE run, as
+    /// RFC 9849 §7.1 gives it:
     ///
     /// ```text
     /// context = SetupBaseR(ECHClientHello.enc, skR,

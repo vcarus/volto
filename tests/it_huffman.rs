@@ -76,8 +76,8 @@ fn the_rfc_7541_appendix_c4_examples_encode() {
     }
 }
 
-/// The EOS entry is carried but never emitted, so its code is only ever checked by reading it: RFC
-/// 7541 Appendix B gives it as thirty ones.
+/// The EOS entry is carried but never emitted, so its code is only ever checked by reading it:
+/// RFC 7541 Appendix B gives it as thirty ones.
 #[test]
 fn the_eos_entry_matches_the_rfc_appendix() {
     assert_eq!(huffman::CODES[huffman::EOS], (0x3fff_ffff, 30));

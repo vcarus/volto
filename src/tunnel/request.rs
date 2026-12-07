@@ -43,8 +43,8 @@ pub(crate) fn route(req: &Request) -> Route<'_> {
 /// as malformed". It is quoted in full in the HTTP/3 layer's request decoder (behind
 /// [`crate::h3api::Resolver::resolve`]), where the `Connection` field itself is refused at decode
 /// time. The fields RFC 9110 §7.6.1 names as connection-specific beyond `Connection` itself are
-/// judged here rather than in the codec so that the answer can be a 400 instead of a reset: RFC
-/// 9114 §4.1.2 lets a server "send an HTTP response indicating the error prior to closing or
+/// judged here rather than in the codec so that the answer can be a 400 instead of a reset:
+/// RFC 9114 §4.1.2 lets a server "send an HTTP response indicating the error prior to closing or
 /// resetting the stream", and a client is told more by a status than by `H3_MESSAGE_ERROR`.
 ///
 /// Named one at a time so the log says which field was the problem.
