@@ -777,13 +777,32 @@ async fn the_associations_socket_is_connected_to_its_client() {
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
-/// A reply that the client's closed port refuses does not end the association. The client sends,
-/// closes its socket, and a reply from the target is refused. A new socket on the same address then
-/// sends again and gets its reply.
+/// The address `payload` arrives at `target` from. Other datagrams are skipped, as in [`receive`].
+async fn arrival(target: &UdpSocket, payload: &[u8]) -> SocketAddr {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    let mut datagram = vec![0; 65536];
+    loop {
+        let (length, from) = tokio::time::timeout_at(deadline, target.recv_from(&mut datagram))
+            .await
+            .expect("the datagram must reach the target")
+            .expect("receive a datagram");
+        if datagram[..length] == *payload {
+            return from;
+        }
+    }
+}
+
+/// A reply that the client's port refuses does not end the association.
 ///
-/// The test waits [`SILENCE`] after the refused reply, so that the reply has crossed the server and
-/// `bauta` before the new socket is bound. Otherwise the new socket could take that reply and no
-/// refusal would happen.
+/// The client keeps its socket and its port for the whole test, because a released port may be
+/// taken by another test before it is bound again. It connects its socket to a second socket the
+/// test holds, so the kernel refuses the target's reply, which then comes from no address the
+/// client's socket accepts. It connects back to the association, sends again and gets its reply.
+///
+/// The replies of one flow reach the client in the order the target sent them. So when the reply
+/// after the reconnect arrives with no refused reply before it, the refused reply met the other
+/// connection and was refused. Under load it may cross only after the reconnect, and that round is
+/// tried again. With the association ended by the refusal, nothing comes back and the test fails.
 #[tokio::test]
 async fn the_association_outlives_a_refused_reply() {
     let server = TestServer::start().await;
@@ -792,35 +811,41 @@ async fn the_association_outlives_a_refused_reply() {
     let bauta = start_bauta(&server, "unused").await;
     let (_control, relay) = associate(&bauta).await;
     let client = client_socket().await;
-    let address = client.local_addr().expect("an address");
+    // Held to the end, so that its port stays this test's.
+    let other = client_socket().await;
+    let elsewhere = other.local_addr().expect("an address");
 
     send(&client, relay, target_address, b"first").await;
-    let mut datagram = [0; 64];
-    let (_, server_side) = tokio::time::timeout(TIMEOUT, target.recv_from(&mut datagram))
-        .await
-        .expect("the first datagram must arrive")
-        .expect("receive a datagram");
-    drop(client);
-    target
-        .send_to(b"refused", server_side)
-        .await
-        .expect("send a reply");
-    tokio::time::sleep(SILENCE).await;
+    let server_side = arrival(&target, b"first").await;
+    for round in 0..5 {
+        let refused = format!("refused {round}").into_bytes();
+        let back = format!("back {round}").into_bytes();
+        client.connect(elsewhere).await.expect("connect elsewhere");
+        target
+            .send_to(&refused, server_side)
+            .await
+            .expect("send a reply");
+        tokio::time::sleep(SILENCE).await;
 
-    let client = UdpSocket::bind(address)
-        .await
-        .expect("bind the same address");
-    send(&client, relay, target_address, b"again").await;
-    let (length, from) = tokio::time::timeout(TIMEOUT, target.recv_from(&mut datagram))
-        .await
-        .expect("the second datagram must arrive")
-        .expect("receive a datagram");
-    assert_eq!(&datagram[..length], b"again");
-    target.send_to(b"back", from).await.expect("send a reply");
-    assert_eq!(
-        receive(&client, relay).await,
-        (target_address, b"back".to_vec())
-    );
+        client
+            .connect(relay)
+            .await
+            .expect("connect to the association");
+        let again = format!("again {round}").into_bytes();
+        client
+            .send(&udp_datagram(target_address, &again))
+            .await
+            .expect("send a datagram");
+        let from = arrival(&target, &again).await;
+        target.send_to(&back, from).await.expect("send a reply");
+        let (_, first) = receive(&client, relay).await;
+        if first == back {
+            return;
+        }
+        assert_eq!(first, refused, "round {round}");
+        assert_eq!(receive(&client, relay).await, (target_address, back));
+    }
+    panic!("in every round the reply meant to be refused arrived after the reconnect");
 }
 
 /// After a GOAWAY, a flow that is already open goes on. Once the association has ended and nothing
