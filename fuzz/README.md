@@ -48,9 +48,12 @@ The dev host carries stable Rust only, so runs go through Docker (any Linux cont
 docker run --rm -v "$(git rev-parse --show-toplevel)":/src -w /src \
   -v volto-fuzz-rustup:/usr/local/rustup -v volto-fuzz-cargo:/usr/local/cargo \
   rust:1 sh -c '
+    apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake libclang-dev &&
     rustup toolchain install nightly --profile minimal &&
     cargo +nightly install cargo-fuzz --locked &&
     cargo +nightly fuzz run frame -- -max_total_time=600 -rss_limit_mb=4096'
 ```
+
+The `apt-get` line is for AWS-LC, which the server's TLS is built on: its build needs cmake and libclang, and the `rust:1` image has neither.
 
 Swap `frame` for any of the names in the table above; `cargo +nightly fuzz list` enumerates the thirteen. The corpus accumulates under `fuzz/corpus/<target>/` on the host and is deliberately not committed; crash inputs land in `fuzz/artifacts/<target>/`.
