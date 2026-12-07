@@ -87,6 +87,7 @@
 //! | `VOLTO_BENCH_CYCLES` | 2000 | open/close cycles per churn repetition |
 //! | `VOLTO_BENCH_CONCURRENT` | 500 | tunnels opened at once |
 //! | `VOLTO_BENCH_SESSIONS` | 64 | UDP sessions in the echo benchmark, one datagram in flight each |
+//! | `VOLTO_BENCH_CONNECTIONS` | 64 | client connections in the two benchmarks that open many |
 //! | `VOLTO_BENCH_REPS` | 3 | measured repetitions after the warm-up |
 //! | `VOLTO_BENCH_SECONDS` | 0 | if set, UDP repetitions run for this long instead of a packet count (for profiling) |
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
@@ -203,6 +204,10 @@ fn concurrent() -> usize {
 
 fn sessions() -> usize {
     env_u64("VOLTO_BENCH_SESSIONS", 64).max(1) as usize
+}
+
+fn connections() -> usize {
+    env_u64("VOLTO_BENCH_CONNECTIONS", 64).max(1) as usize
 }
 
 fn reps() -> usize {
@@ -747,87 +752,171 @@ async fn udp_downlink(
 /// traffic, and the one in which the cost of a session's wait shows. A unit is
 /// one round trip, so two packets through the proxy.
 async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Duration>) -> Rep {
+    udp_echo_over(1, sessions, size, count, budget).await
+}
+
+/// One client connection of the echo scenarios, with its sessions open.
+struct EchoConnection {
+    client: H3Client,
+    /// Each session's datagram, encoded once and cloned per send, as in the
+    /// uplink scenario.
+    requests: HashMap<u64, Bytes>,
+    /// Kept for the run: dropping a request stream would end its session.
+    _streams: Vec<common::ClientStream>,
+}
+
+/// What one connection's run carried, and when its last datagram arrived.
+struct EchoRun {
+    sent: u64,
+    received: u64,
+    payload_bytes: u64,
+    end: Instant,
+}
+
+impl EchoConnection {
+    async fn open(
+        server: &common::TestServer,
+        target: SocketAddr,
+        sessions: usize,
+        size: usize,
+    ) -> Self {
+        let mut client = H3Client::connect(server).await;
+        let limit = client.quic.max_datagram_size().unwrap_or(0);
+
+        let payload = vec![0x5au8; size];
+        let mut requests = HashMap::with_capacity(sessions);
+        let mut streams = Vec::with_capacity(sessions);
+        for _ in 0..sessions {
+            let (qsid, stream) = open_udp_session(&mut client, server, target).await;
+            let encoded = datagram::encode_udp_payload(qsid, &payload);
+            assert!(
+                encoded.len() <= limit,
+                "a {size}-byte payload does not fit this connection's datagrams"
+            );
+            requests.insert(qsid, encoded);
+            streams.push(stream);
+        }
+
+        Self {
+            client,
+            requests,
+            _streams: streams,
+        }
+    }
+
+    /// Keeps one datagram in flight on each session until `count` were sent or
+    /// `budget` has passed, and returns once every echo has arrived.
+    async fn run(self, count: u64, budget: Option<Duration>) -> EchoRun {
+        let mut sent = 0u64;
+        let mut received = 0u64;
+        let mut payload_bytes = 0u64;
+        let mut stopping = false;
+
+        // A single timer for the whole loop, reset in batches, as in the
+        // downlink scenario. It ends a repetition in which every session has
+        // lost its datagram, which nothing else would notice.
+        let idle = tokio::time::sleep(Duration::from_millis(400));
+        tokio::pin!(idle);
+
+        let started = Instant::now();
+        let mut last_seen = started;
+
+        for request in self.requests.values() {
+            self.client
+                .quic
+                .send_datagram(request.clone())
+                .expect("send a session's first datagram");
+            sent += 1;
+        }
+
+        let end = loop {
+            tokio::select! {
+                biased;
+                raw = self.client.quic.read_datagram() => {
+                    let Ok(raw) = raw else { break last_seen };
+                    let decoded = datagram::decode(raw).expect("the proxy encodes valid datagrams");
+                    let request = self
+                        .requests
+                        .get(&decoded.quarter_stream_id)
+                        .expect("an echo belongs to a session this client opened");
+                    received += 1;
+                    payload_bytes += decoded.payload.len() as u64;
+
+                    if received.is_multiple_of(64) {
+                        last_seen = Instant::now();
+                        idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(400));
+                        if let Some(budget) = budget
+                            && started.elapsed() >= budget
+                        {
+                            stopping = true;
+                        }
+                    }
+                    stopping = stopping || sent >= count;
+
+                    if !stopping && self.client.quic.send_datagram(request.clone()).is_ok() {
+                        sent += 1;
+                    } else if received >= sent {
+                        break Instant::now();
+                    }
+                }
+                _ = &mut idle => break last_seen,
+            }
+        };
+
+        EchoRun {
+            sent,
+            received,
+            payload_bytes,
+            end,
+        }
+    }
+}
+
+/// [`udp_echo`] over `connections` client connections, each with `sessions`
+/// sessions, to one echo target. `count` is the whole run's, shared evenly.
+///
+/// With one connection every session's datagram goes through that
+/// connection's driver and its one lock. With many, the proxy's endpoint
+/// sorts each packet to its connection and each connection has its own
+/// driver, its own tasks and its own lock, which is what several clients are.
+async fn udp_echo_over(
+    connections: usize,
+    sessions: usize,
+    size: usize,
+    count: u64,
+    budget: Option<Duration>,
+) -> Rep {
     let server = start_proxy(&format!(
-        "[limits]\nmax_targets_per_conn = {}\n{ALLOW_PRIVATE}",
-        sessions + 8
+        "[limits]\nmax_targets_per_conn = {}\nmax_connections = {}\n{ALLOW_PRIVATE}",
+        sessions + 8,
+        connections + 8
     ));
     let target = common::spawn_udp_echo_target().await;
-    let mut client = H3Client::connect(&server).await;
-    let limit = client.quic.max_datagram_size().unwrap_or(0);
 
-    // Encoded once per session and cloned per send, as in the uplink scenario.
-    // The request streams are kept: dropping one would end its session.
-    let payload = vec![0x5au8; size];
-    let mut requests = HashMap::with_capacity(sessions);
-    let mut streams = Vec::with_capacity(sessions);
-    for _ in 0..sessions {
-        let (qsid, stream) = open_udp_session(&mut client, &server, target).await;
-        let encoded = datagram::encode_udp_payload(qsid, &payload);
-        assert!(
-            encoded.len() <= limit,
-            "a {size}-byte payload does not fit this connection's datagrams"
-        );
-        requests.insert(qsid, encoded);
-        streams.push(stream);
+    let mut open = Vec::with_capacity(connections);
+    for _ in 0..connections {
+        open.push(EchoConnection::open(&server, target, sessions, size).await);
     }
+
+    let window = Window::open();
+    let each = count.div_ceil(connections as u64);
+    let runs: Vec<_> = open
+        .into_iter()
+        .map(|connection| tokio::spawn(connection.run(each, budget)))
+        .collect();
 
     let mut sent = 0u64;
     let mut received = 0u64;
     let mut payload_bytes = 0u64;
-    let mut stopping = false;
-
-    // A single timer for the whole loop, reset in batches, as in the downlink
-    // scenario. It ends a repetition in which every session has lost its
-    // datagram, which nothing else would notice.
-    let idle = tokio::time::sleep(Duration::from_millis(400));
-    tokio::pin!(idle);
-
-    let window = Window::open();
-    let started = window.wall;
-    let mut last_seen = started;
-
-    for request in requests.values() {
-        client
-            .quic
-            .send_datagram(request.clone())
-            .expect("send a session's first datagram");
-        sent += 1;
+    let mut end = window.wall;
+    for run in runs {
+        let run = run.await.expect("a connection's echo loop ran to its end");
+        sent += run.sent;
+        received += run.received;
+        payload_bytes += run.payload_bytes;
+        end = end.max(run.end);
     }
-
-    let end = loop {
-        tokio::select! {
-            biased;
-            raw = client.quic.read_datagram() => {
-                let Ok(raw) = raw else { break last_seen };
-                let decoded = datagram::decode(raw).expect("the proxy encodes valid datagrams");
-                let request = requests
-                    .get(&decoded.quarter_stream_id)
-                    .expect("an echo belongs to a session this client opened");
-                received += 1;
-                payload_bytes += decoded.payload.len() as u64;
-
-                if received.is_multiple_of(64) {
-                    last_seen = Instant::now();
-                    idle.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(400));
-                    if let Some(budget) = budget
-                        && started.elapsed() >= budget
-                    {
-                        stopping = true;
-                    }
-                }
-                stopping = stopping || sent >= count;
-
-                if !stopping && client.quic.send_datagram(request.clone()).is_ok() {
-                    sent += 1;
-                } else if received >= sent {
-                    break Instant::now();
-                }
-            }
-            _ = &mut idle => break last_seen,
-        }
-    };
     let totals = window.close_at(end);
-    drop(streams);
 
     Rep::new(
         totals,
@@ -836,6 +925,43 @@ async fn udp_echo(sessions: usize, size: usize, count: u64, budget: Option<Durat
         sent as f64,
         received as f64,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3e: connections that carry nothing
+// ---------------------------------------------------------------------------
+
+/// `connections` client connections that stay open and carry nothing for
+/// `length`, while the proxy keeps each alive once a second.
+///
+/// A client that is not being used holds its connection open, and the proxy's
+/// keep-alive is then the only traffic on it. The proxy's default interval is
+/// 20 seconds. One second here makes a short run hold enough of them to
+/// measure. A unit is one connection for one second, so one keep-alive and its
+/// acknowledgement.
+async fn idle_connections(connections: usize, length: Duration) -> Rep {
+    let server = start_proxy(&format!(
+        "[limits]\nmax_connections = {}\nkeep_alive_interval = 1\n{ALLOW_PRIVATE}",
+        connections + 8
+    ));
+    let mut open = Vec::with_capacity(connections);
+    for _ in 0..connections {
+        open.push(H3Client::connect(&server).await);
+    }
+
+    let window = Window::open();
+    tokio::time::sleep(length).await;
+    let totals = window.close();
+
+    for client in &open {
+        assert!(
+            client.quic.close_reason().is_none(),
+            "an idle connection did not last the run"
+        );
+    }
+
+    let units = connections as f64 * length.as_secs_f64();
+    Rep::new(totals, units, 0.0, 0.0, 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,6 +1285,39 @@ async fn bench_udp_small_datagrams() {
         |size, count, budget| udp_downlink(size, count, budget, BURST, b"go"),
     )
     .await;
+}
+
+/// The echo scenario's sessions spread over as many connections: one session
+/// on each, [`connections`] of them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_udp_echo_connections() {
+    let _bench = begin("udp_echo_connections");
+    let connections = connections();
+
+    udp_direction(
+        "udp_100_echo_connections",
+        100,
+        packets(),
+        seconds(),
+        |size, count, budget| udp_echo_over(connections, 1, size, count, budget),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "benchmark: run it deliberately, with --release --nocapture"]
+async fn bench_idle_connections() {
+    let _bench = begin("idle_connections");
+    let connections = connections();
+    let length = seconds().unwrap_or(Duration::from_secs(10));
+
+    idle_connections(connections, length / 8).await;
+    let mut results = Vec::new();
+    for _ in 0..reps() {
+        results.push(idle_connections(connections, length).await);
+    }
+    report("idle_connections", Kind::Cycles, &results);
 }
 
 #[tokio::test(flavor = "multi_thread")]
