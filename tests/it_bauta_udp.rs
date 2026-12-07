@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use common::bauta::{
-    Bauta, DATAPATHS, OBFUSCATION_KEY, config_text, config_text_on, greet, obfuscation,
-    start_bauta, start_bauta_at, start_bauta_on, start_bauta_with, tcp_connect, unmasked,
-    with_obfuscation,
+    Bauta, DATAPATHS, OBFUSCATION_KEY, UDP_HEADER, associate, client_socket, config_text,
+    config_text_on, obfuscation, start_bauta, start_bauta_at, start_bauta_on, start_bauta_with,
+    tcp_connect, udp_datagram, unmasked, with_obfuscation,
 };
 use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
@@ -34,46 +34,11 @@ use volto::{capsule, datagram};
 /// How long a test waits for a datagram that must not come.
 const SILENCE: Duration = Duration::from_millis(500);
 
-/// Opens a UDP association through `bauta`, and returns its TCP connection
-/// and the address the association takes datagrams on.
-async fn associate(bauta: &Bauta) -> (TcpStream, SocketAddr) {
-    let mut control = greet(bauta.addr).await;
-    // UDP ASSOCIATE, with the address 0.0.0.0:0 the client does not know yet.
-    control
-        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
-        .await
-        .expect("send the request");
-    let mut reply = [0; 10];
-    tokio::time::timeout(TIMEOUT, control.read_exact(&mut reply))
-        .await
-        .expect("the reply must arrive")
-        .expect("read the reply");
-    assert_eq!(reply[..4], [5, 0, 0, 1], "success, with an IPv4 address");
-    let [a, b, c, d, high, low] = [reply[4], reply[5], reply[6], reply[7], reply[8], reply[9]];
-    let relay = SocketAddr::from((Ipv4Addr::new(a, b, c, d), u16::from_be_bytes([high, low])));
-    assert!(relay.ip().is_loopback(), "{relay}");
-    (control, relay)
-}
-
-/// A UDP socket on loopback, for the SOCKS5 client's side.
-async fn client_socket() -> UdpSocket {
-    UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind a client socket")
-}
-
 /// Sends `payload` to `target`, an IPv4 address, through the association at
 /// `relay`.
 async fn send(socket: &UdpSocket, relay: SocketAddr, target: SocketAddr, payload: &[u8]) {
-    let SocketAddr::V4(target) = target else {
-        panic!("an IPv4 target");
-    };
-    let mut datagram = vec![0, 0, 0, 1];
-    datagram.extend_from_slice(&target.ip().octets());
-    datagram.extend_from_slice(&target.port().to_be_bytes());
-    datagram.extend_from_slice(payload);
     socket
-        .send_to(&datagram, relay)
+        .send_to(&udp_datagram(target, payload), relay)
         .await
         .expect("send a datagram");
 }
@@ -105,7 +70,7 @@ async fn receive(socket: &UdpSocket, relay: SocketAddr) -> (SocketAddr, Vec<u8>)
     let port = u16::from_be_bytes([datagram[8], datagram[9]]);
     (
         SocketAddrV4::new(ip, port).into(),
-        datagram[10..length].to_vec(),
+        datagram[UDP_HEADER..length].to_vec(),
     )
 }
 

@@ -1,6 +1,6 @@
 //! The measuring harness: CPU time, context switches, load average, peak
-//! resident set, the proxy's own threads, the measurement window, and the
-//! lines a repetition and a median are reported in.
+//! resident set, the proxy's and `bauta`'s own threads, the measurement
+//! window, and the lines a repetition and a median are reported in.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -28,7 +28,7 @@ fn rusage() -> libc::rusage {
 /// Process CPU time, user + system, from `usage`.
 ///
 /// The whole process: the client, the proxy and the targets together. The
-/// proxy's own share comes from [`proxy_threads`].
+/// proxy's own share comes from [`threads`].
 fn cpu_time(usage: &libc::rusage) -> Duration {
     fn to_duration(tv: libc::timeval) -> Duration {
         Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32).saturating_mul(1_000))
@@ -71,28 +71,51 @@ pub(crate) fn max_rss_bytes() -> u64 {
 /// Linux keeps the first 15 bytes of a thread name, and this fits in them.
 pub(crate) const PROXY_THREAD: &str = "volto-proxy";
 
-/// The runtime every benchmark's proxy runs on, built once per process.
+/// The name of every thread of [`bauta_runtime`], workers and blocking pool.
 ///
-/// Built as `volto::shutdown::runtime` builds the release binary's runtime,
-/// which `src/bin/volto/main.rs` calls (multi-thread, every driver enabled,
-/// one worker per CPU), with two additions: the thread name, and an hour of
-/// keep-alive for idle blocking threads. It lives in a static and is never shut down, so its workers exist
-/// before the first window opens and none of its threads exits inside a window.
-/// [`proxy_cpu_since`] relies on both. The release binary's
-/// `max_blocking_threads` is not copied: no benchmark target needs name
-/// resolution, so the blocking pool stays idle.
+/// It fits in Linux's 15 bytes, as [`PROXY_THREAD`] does. On macOS the default
+/// datapath is Network.framework, whose work runs on dispatch queue threads
+/// that this crate does not name. So the threads of this name carry all of
+/// `bauta`'s work only on the socket datapath.
+pub(crate) const BAUTA_THREAD: &str = "volto-bauta";
+
+/// The runtime in `cell`, built on first use with its threads named `name`.
+///
+/// Multi-thread, every driver enabled, one worker per CPU unless
+/// `TOKIO_WORKER_THREADS` says otherwise. That is what
+/// `tokio::runtime::Runtime::new` builds for `src/bin/bauta/main.rs`, and
+/// what `volto::shutdown::runtime` builds for `src/bin/volto/main.rs`, which
+/// also bounds the blocking pool. The bound is not copied: no benchmark
+/// target needs name resolution, so the blocking pool stays idle. Two things
+/// are added: the thread name, and an hour of keep-alive for idle blocking
+/// threads. The runtime lives in a static and is never shut down, so its
+/// workers exist before the first window opens and none of its threads exits
+/// inside a window. [`cpu_since`] relies on both.
+fn named_runtime(
+    cell: &'static OnceLock<tokio::runtime::Runtime>,
+    name: &'static str,
+) -> &'static tokio::runtime::Handle {
+    cell.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name(name)
+            .thread_keep_alive(Duration::from_secs(3600))
+            .build()
+            .unwrap_or_else(|error| panic!("build the runtime of {name}: {error}"))
+    })
+    .handle()
+}
+
+/// The runtime every benchmark's proxy runs on.
 fn proxy_runtime() -> &'static tokio::runtime::Handle {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name(PROXY_THREAD)
-                .thread_keep_alive(Duration::from_secs(3600))
-                .build()
-                .expect("build the proxy runtime")
-        })
-        .handle()
+    named_runtime(&RUNTIME, PROXY_THREAD)
+}
+
+/// The runtime the `bauta` of every benchmark that runs one runs on.
+pub(crate) fn bauta_runtime() -> &'static tokio::runtime::Handle {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    named_runtime(&RUNTIME, BAUTA_THREAD)
 }
 
 /// Starts the proxy for one repetition on [`proxy_runtime`].
@@ -100,7 +123,7 @@ pub(crate) fn start_proxy(extra: &str) -> TestServer {
     TestServer::start_on(proxy_runtime(), extra)
 }
 
-/// On-CPU time in nanoseconds of each live [`PROXY_THREAD`] thread, by thread id.
+/// On-CPU time in nanoseconds of each live thread named `name`, by thread id.
 ///
 /// A thread is selected by its name in `/proc/self/task/<tid>/comm`. Its time
 /// is the first field of `/proc/self/task/<tid>/schedstat`, the scheduler's
@@ -109,14 +132,14 @@ pub(crate) fn start_proxy(extra: &str) -> TestServer {
 /// fields of `/proc/self/task/<tid>/stat` count clock ticks of 10 ms, which
 /// is too coarse for a window of under a second summed over a dozen threads.
 /// The kernel brings `sum_exec_runtime` up to date at a scheduler tick or a
-/// context switch, so a proxy thread that is running at the moment of a read
-/// can be short by up to one tick. At both ends of a window the proxy is
+/// context switch, so a thread that is running at the moment of a read can be
+/// short by up to one tick. At both ends of a window the proxy and `bauta` are
 /// normally idle.
 ///
 /// `None` if a file cannot be read, which includes a kernel built without
 /// `CONFIG_SCHED_INFO`.
 #[cfg(target_os = "linux")]
-fn proxy_threads() -> Option<HashMap<u32, u64>> {
+fn threads(name: &str) -> Option<HashMap<u32, u64>> {
     let mut threads = HashMap::new();
     for entry in std::fs::read_dir("/proc/self/task").ok()? {
         let entry = entry.ok()?;
@@ -124,11 +147,11 @@ fn proxy_threads() -> Option<HashMap<u32, u64>> {
             continue;
         };
         // A thread that exited since the listing has no files left; it cannot
-        // be a proxy thread, because those do not exit.
+        // be one of a named runtime's threads, because those do not exit.
         let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
             continue;
         };
-        if comm.trim_end() != PROXY_THREAD {
+        if comm.trim_end() != name {
             continue;
         }
         let schedstat = std::fs::read_to_string(entry.path().join("schedstat")).ok()?;
@@ -138,7 +161,8 @@ fn proxy_threads() -> Option<HashMap<u32, u64>> {
     Some(threads)
 }
 
-/// No per-thread reading outside Linux, so the proxy-only fields print `n/a`.
+/// No per-thread reading outside Linux, so the proxy-only and `bauta`-only
+/// fields print `n/a`.
 ///
 /// macOS has one: `proc_pidinfo` with `PROC_PIDLISTTHREADS` lists the thread
 /// handles, and with `PROC_PIDTHREADINFO` gives each thread's
@@ -146,19 +170,20 @@ fn proxy_threads() -> Option<HashMap<u32, u64>> {
 /// lock file (0.2.191) declares `proc_pidinfo`, `PROC_PIDTHREADINFO` and
 /// `proc_threadinfo`, but not `PROC_PIDLISTTHREADS`.
 #[cfg(not(target_os = "linux"))]
-fn proxy_threads() -> Option<HashMap<u32, u64>> {
+fn threads(_name: &str) -> Option<HashMap<u32, u64>> {
     None
 }
 
-/// The proxy threads' CPU time since `open` was read.
+/// The CPU time of the threads named `name` since `open` was read.
 ///
 /// A thread that is new since `open` counts in full, because all of its time
-/// falls in the window. `None` when there was no reading, when no proxy thread
-/// existed at `open` (no proxy runtime in this process), or when a thread seen
-/// at `open` is gone, because its time inside the window is then unknown.
-fn proxy_cpu_since(open: Option<&HashMap<u32, u64>>) -> Option<Duration> {
+/// falls in the window. `None` when there was no reading, when no such thread
+/// existed at `open` (no runtime of that name in this process), or when a
+/// thread seen at `open` is gone, because its time inside the window is then
+/// unknown.
+fn cpu_since(name: &str, open: Option<&HashMap<u32, u64>>) -> Option<Duration> {
     let open = open.filter(|open| !open.is_empty())?;
-    let close = proxy_threads()?;
+    let close = threads(name)?;
     let mut nanos = 0u64;
     for (tid, before) in open {
         nanos += close.get(tid)?.saturating_sub(*before);
@@ -179,16 +204,30 @@ pub(crate) struct Window {
     involuntary: u64,
     rss: u64,
     proxy: Option<HashMap<u32, u64>>,
+    /// `bauta`'s threads, in a window around a `bauta`, and `None` in any
+    /// other.
+    bauta: Option<Option<HashMap<u32, u64>>>,
 }
 
 impl Window {
     /// Opens the window.
+    pub(crate) fn open() -> Self {
+        Self::reading(false)
+    }
+
+    /// Opens a window around a `bauta`, which reads its threads too.
+    pub(crate) fn open_with_bauta() -> Self {
+        Self::reading(true)
+    }
+
+    /// Opens the window, and reads `bauta`'s threads if `bauta` is set.
     ///
-    /// The proxy threads are read first and, in [`Self::close_at`], last, so
+    /// The named threads are read first and, in [`Self::close_at`], last, so
     /// the `/proc` reads and their allocations fall outside the whole-process
     /// CPU and the allocation counts.
-    pub(crate) fn open() -> Self {
-        let proxy = proxy_threads();
+    fn reading(bauta: bool) -> Self {
+        let proxy = threads(PROXY_THREAD);
+        let bauta = bauta.then(|| threads(BAUTA_THREAD));
         ALLOC_COUNT.store(0, Ordering::Relaxed);
         ALLOC_BYTES.store(0, Ordering::Relaxed);
         let wall = Instant::now();
@@ -199,6 +238,7 @@ impl Window {
             involuntary: involuntary_switches(&usage),
             rss: max_rss_bytes(),
             proxy,
+            bauta,
         }
     }
 
@@ -212,7 +252,7 @@ impl Window {
     /// not the same thing — a drain loop polling for the final packets, say.
     pub(crate) fn close_at(self, end: Instant) -> Totals {
         let usage = rusage();
-        // Field initialisers run in the order written, so the proxy threads
+        // Field initialisers run in the order written, so the named threads
         // are read after everything else.
         Totals {
             wall: end.saturating_duration_since(self.wall),
@@ -221,7 +261,10 @@ impl Window {
             allocs: ALLOC_COUNT.load(Ordering::Relaxed),
             alloc_bytes: ALLOC_BYTES.load(Ordering::Relaxed),
             rss_delta: max_rss_bytes().saturating_sub(self.rss),
-            proxy_cpu: proxy_cpu_since(self.proxy.as_ref()),
+            proxy_cpu: cpu_since(PROXY_THREAD, self.proxy.as_ref()),
+            bauta_cpu: self
+                .bauta
+                .map(|open| cpu_since(BAUTA_THREAD, open.as_ref())),
         }
     }
 }
@@ -237,6 +280,9 @@ pub(crate) struct Totals {
     rss_delta: u64,
     /// The proxy threads' share of `cpu`, where it could be read.
     proxy_cpu: Option<Duration>,
+    /// `bauta`'s threads' share of `cpu`, as `proxy_cpu`, in a window around
+    /// a `bauta`, and `None` in any other.
+    bauta_cpu: Option<Option<Duration>>,
 }
 
 /// One repetition's raw counts, from which every reported metric is derived.
@@ -245,6 +291,9 @@ pub(crate) struct Rep {
     wall_s: f64,
     cpu_s: f64,
     proxy_cpu_s: Option<f64>,
+    /// `None` for a repetition that ran no `bauta`, whose lines then have no
+    /// `bauta` fields.
+    bauta_cpu_s: Option<Option<f64>>,
     involuntary: f64,
     allocs: f64,
     alloc_bytes: f64,
@@ -270,6 +319,9 @@ impl Rep {
             wall_s: totals.wall.as_secs_f64(),
             cpu_s: totals.cpu.as_secs_f64(),
             proxy_cpu_s: totals.proxy_cpu.map(|cpu| cpu.as_secs_f64()),
+            bauta_cpu_s: totals
+                .bauta_cpu
+                .map(|bauta| bauta.map(|cpu| cpu.as_secs_f64())),
             involuntary: totals.involuntary as f64,
             allocs: totals.allocs as f64,
             alloc_bytes: totals.alloc_bytes as f64,
@@ -375,52 +427,80 @@ fn per_unit(kind: Kind, cpu_s: f64, units: f64) -> f64 {
     }
 }
 
-/// The proxy-only per-unit figure, given its value: rendered with the same
-/// precision as the whole-process figure next to it, and with a unit that no
-/// pattern for the whole-process unit matches.
-fn proxy_per_unit(kind: Kind, value: f64) -> String {
+/// The per-unit figure of the threads `label` names, given its value: rendered
+/// with the same precision as the whole-process figure next to it, and with a
+/// unit that no pattern for the whole-process unit matches.
+fn share_per_unit(kind: Kind, label: &str, value: f64) -> String {
     match kind {
-        Kind::Bytes => format!("{value:.2} proxy-cpu-s/GB"),
-        Kind::Packets => format!("{value:.2} proxy-cpu-us/pkt"),
-        Kind::Cycles => format!("{value:.0} proxy-cpu-us/cycle"),
+        Kind::Bytes => format!("{value:.2} {label}-cpu-s/GB"),
+        Kind::Packets => format!("{value:.2} {label}-cpu-us/pkt"),
+        Kind::Cycles => format!("{value:.0} {label}-cpu-us/cycle"),
     }
 }
 
-/// The proxy-only fields at the end of one repetition's line.
-fn proxy_fields(kind: Kind, rep: &Rep) -> String {
-    match rep.proxy_cpu_s {
-        Some(proxy) => format!(
-            ", proxy cpu {proxy:.3} s, {}, proxy {:.1}% of cpu",
-            proxy_per_unit(kind, per_unit(kind, proxy, rep.units)),
-            100.0 * proxy / rep.cpu_s,
+/// The fields of the threads `label` names, whose CPU time is `cpu`, at the
+/// end of one repetition's line.
+fn share_fields(kind: Kind, label: &str, cpu: Option<f64>, rep: &Rep) -> String {
+    match cpu {
+        Some(cpu) => format!(
+            ", {label} cpu {cpu:.3} s, {}, {label} {:.1}% of cpu",
+            share_per_unit(kind, label, per_unit(kind, cpu, rep.units)),
+            100.0 * cpu / rep.cpu_s,
         ),
-        None => ", proxy cpu n/a".to_owned(),
+        None => format!(", {label} cpu n/a"),
     }
 }
 
-/// The proxy-only fields at the end of a median line, or `n/a` unless every
-/// repetition has them.
-fn proxy_medians(kind: Kind, reps: &[Rep]) -> String {
-    let Some(proxy) = reps
+/// The fields of the threads `label` names, whose CPU time `cpu` reads from a
+/// repetition, at the end of a median line, or `n/a` unless every repetition
+/// has them.
+fn share_medians(
+    kind: Kind,
+    label: &str,
+    cpu: impl Fn(&Rep) -> Option<f64>,
+    reps: &[Rep],
+) -> String {
+    let Some(share) = reps
         .iter()
-        .map(|r| r.proxy_cpu_s.map(|proxy| (r, proxy)))
+        .map(|r| cpu(r).map(|cpu| (r, cpu)))
         .collect::<Option<Vec<_>>>()
     else {
-        return ", proxy cpu n/a".to_owned();
+        return format!(", {label} cpu n/a");
     };
     format!(
-        ", {}, proxy {:.1}% of cpu",
-        proxy_per_unit(
+        ", {}, {label} {:.1}% of cpu",
+        share_per_unit(
             kind,
+            label,
             median(
-                proxy
+                share
                     .iter()
-                    .map(|(r, p)| per_unit(kind, *p, r.units))
+                    .map(|(r, cpu)| per_unit(kind, *cpu, r.units))
                     .collect()
             ),
         ),
-        median(proxy.iter().map(|(r, p)| 100.0 * p / r.cpu_s).collect()),
+        median(share.iter().map(|(r, cpu)| 100.0 * cpu / r.cpu_s).collect()),
     )
+}
+
+/// The proxy-only fields, then the `bauta`-only fields of a repetition that
+/// ran a `bauta`, at the end of one repetition's line.
+fn apart_fields(kind: Kind, rep: &Rep) -> String {
+    let proxy = share_fields(kind, "proxy", rep.proxy_cpu_s, rep);
+    match rep.bauta_cpu_s {
+        Some(bauta) => proxy + &share_fields(kind, "bauta", bauta, rep),
+        None => proxy,
+    }
+}
+
+/// [`apart_fields`] at the end of a median line.
+fn apart_medians(kind: Kind, reps: &[Rep]) -> String {
+    let proxy = share_medians(kind, "proxy", |r| r.proxy_cpu_s, reps);
+    if reps.iter().any(|r| r.bauta_cpu_s.is_some()) {
+        proxy + &share_medians(kind, "bauta", |r| r.bauta_cpu_s.flatten(), reps)
+    } else {
+        proxy
+    }
 }
 
 fn line(kind: Kind, rep: &Rep) -> String {
@@ -470,7 +550,7 @@ fn line(kind: Kind, rep: &Rep) -> String {
     format!(
         "{whole}, invol {:.0}{}",
         rep.involuntary,
-        proxy_fields(kind, rep)
+        apart_fields(kind, rep)
     )
 }
 
@@ -509,6 +589,6 @@ fn medians(kind: Kind, reps: &[Rep]) -> String {
         "{whole}, {:.1}% of wall, invol {:.0}{}",
         pick(|r| 100.0 * r.cpu_s / r.wall_s),
         pick(|r| r.involuntary),
-        proxy_medians(kind, reps)
+        apart_medians(kind, reps)
     )
 }

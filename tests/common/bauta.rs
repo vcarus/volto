@@ -6,11 +6,11 @@
 //! A `bauta` runs on the default datapath, Network.framework on macOS, unless
 //! the test names one or [`DATAPATH_VARIABLE`] is set for the run.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use volto::client::Client;
@@ -39,7 +39,8 @@ impl Drop for Bauta {
 /// datapath run on the one it names, such as `socket`. Only the tests read it.
 pub const DATAPATH_VARIABLE: &str = "VOLTO_TEST_DATAPATH";
 
-/// The datapaths of this system, for a test that runs on each.
+/// The datapaths of this system, the default first, for a test that runs on
+/// each.
 pub const DATAPATHS: &[&str] = if cfg!(target_os = "macos") {
     &["network-framework", "socket"]
 } else {
@@ -61,6 +62,15 @@ pub fn obfuscation(key: &str) -> String {
 /// `text`, a `bauta` configuration, with `key` as its `obfuscation_key`.
 pub fn with_obfuscation(text: &str, key: &str) -> String {
     text.replacen("[server]\n", &format!("[server]\n{}", obfuscation(key)), 1)
+}
+
+/// The `[log]` section [`config_text`] writes.
+const DEBUG_LOG: &str = "[log]\nlevel = \"debug\"\n";
+
+/// `text`, a configuration [`config_text`] wrote, without its `[log]`
+/// section, so at the level the binary has when the file names none.
+pub fn at_default_log_level(text: &str) -> String {
+    text.replacen(DEBUG_LOG, "", 1)
 }
 
 /// Connects to the SOCKS5 listener at `addr`, offers only the method that needs
@@ -98,6 +108,51 @@ pub async fn tcp_connect(bauta: &Bauta, target: SocketAddr) -> TcpStream {
         .expect("read the reply");
     assert_eq!(reply[..2], [5, 0], "success");
     socket
+}
+
+/// Opens a UDP association through `bauta`, and returns its TCP connection
+/// and the address the association takes datagrams on.
+pub async fn associate(bauta: &Bauta) -> (TcpStream, SocketAddr) {
+    let mut control = greet(bauta.addr).await;
+    // UDP ASSOCIATE, with the address 0.0.0.0:0 the client does not know yet.
+    control
+        .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+        .await
+        .expect("send the request");
+    let mut reply = [0; 10];
+    tokio::time::timeout(TIMEOUT, control.read_exact(&mut reply))
+        .await
+        .expect("the reply must arrive")
+        .expect("read the reply");
+    assert_eq!(reply[..4], [5, 0, 0, 1], "success, with an IPv4 address");
+    let [a, b, c, d, high, low] = [reply[4], reply[5], reply[6], reply[7], reply[8], reply[9]];
+    let relay = SocketAddr::from((Ipv4Addr::new(a, b, c, d), u16::from_be_bytes([high, low])));
+    assert!(relay.ip().is_loopback(), "{relay}");
+    (control, relay)
+}
+
+/// A UDP socket on loopback, for the SOCKS5 client's side.
+pub async fn client_socket() -> UdpSocket {
+    UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind a client socket")
+}
+
+/// The length of the SOCKS5 UDP header that names an IPv4 target.
+pub const UDP_HEADER: usize = 10;
+
+/// `payload` behind the SOCKS5 UDP header that names `target`, an IPv4
+/// address: a datagram for an association.
+pub fn udp_datagram(target: SocketAddr, payload: &[u8]) -> Vec<u8> {
+    let SocketAddr::V4(target) = target else {
+        panic!("an IPv4 target");
+    };
+    let mut datagram = Vec::with_capacity(UDP_HEADER + payload.len());
+    datagram.extend_from_slice(&[0, 0, 0, 1]);
+    datagram.extend_from_slice(&target.ip().octets());
+    datagram.extend_from_slice(&target.port().to_be_bytes());
+    datagram.extend_from_slice(payload);
+    datagram
 }
 
 /// `datagram`, recorded on the wire under [`OBFUSCATION_KEY`], as its
@@ -154,8 +209,7 @@ pub fn config_text_on(
          password = \"{password}\"\n\
          [socks5]\n\
          listen = \"{listen}\"\n\
-         [log]\n\
-         level = \"debug\"\n",
+         {DEBUG_LOG}",
         addr,
         fingerprint(ca),
     )
@@ -198,12 +252,22 @@ pub async fn start_bauta_on(server: &TestServer, datapath: &str) -> Bauta {
 /// Starts a `bauta` with the configuration `text`, written to a file in
 /// `dir`, which the returned value holds.
 pub async fn start_bauta_with(dir: TempDir, text: &str) -> Bauta {
+    start_bauta_in(&tokio::runtime::Handle::current(), dir, text).await
+}
+
+/// [`start_bauta_with`], with the client bound and run on `runtime`, so that
+/// its listener, its endpoint and every task it spawns are `runtime`'s.
+pub async fn start_bauta_in(runtime: &tokio::runtime::Handle, dir: TempDir, text: &str) -> Bauta {
     let path = write_config(&dir, text);
     let config = Config::load(&path).expect("the configuration loads");
-    let client = Client::bind(config).await.expect("bind the client");
+    let client = runtime
+        .spawn(Client::bind(config))
+        .await
+        .expect("the bind ran")
+        .expect("bind the client");
     let addr = client.local_addr().expect("the listener's address");
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(client.run(async move {
+    let task = runtime.spawn(client.run(async move {
         let _ = stopped.await;
     }));
     Bauta {

@@ -12,7 +12,7 @@
 //! Set `TOKIO_WORKER_THREADS` to half the CPU count for a run whose figures
 //! are to be compared. The proxy runtime and the test runtime each start that
 //! many workers, so the default starts two workers per CPU, which inflates the
-//! per-unit CPU.
+//! per-unit CPU. The `bauta` scenarios start a third runtime of that many.
 //!
 //! # What the numbers mean, and what they do not
 //!
@@ -35,6 +35,12 @@
 //!   system, read from `/proc/self/task/<tid>/schedstat` at the two ends of the
 //!   window. `proxy N% of cpu` is that figure over the whole-process one. On any
 //!   other system the proxy-only fields print `n/a`.
+//! * `bauta cpu`, `bauta-cpu-s/GB`, `bauta-cpu-us/pkt`, `bauta-cpu-us/cycle`
+//!   and `bauta N% of cpu` are the client `bauta` alone, after the proxy-only
+//!   fields, and only on the lines of the scenarios in `bench/bauta.rs`, which
+//!   put a SOCKS5 client and a `bauta` in front of the proxy. `bauta` runs on
+//!   a runtime of its own whose threads are named [`measure::BAUTA_THREAD`],
+//!   and its figures are read as the proxy's are.
 //!
 //! The proxy threads are the proxy runtime's workers and its blocking pool. The
 //! workers poll the quinn endpoint driver, every quinn connection driver, the
@@ -92,6 +98,7 @@
 //! | `VOLTO_BENCH_SECONDS` | 0 | if set, UDP repetitions run for this long instead of a packet count (for profiling) |
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
+//! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |
 
 // An argued exception to the package's `unsafe_code = "deny"`: `getrusage` and
 // `getloadavg`, called in `bench/measure.rs`, are raw libc FFI because rustix
@@ -111,6 +118,9 @@ mod measure;
 
 #[path = "bench/gate.rs"]
 mod gate;
+
+#[path = "bench/bauta.rs"]
+mod bauta;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -900,17 +910,22 @@ async fn udp_echo_over(
 
     let window = Window::open();
     let each = count.div_ceil(connections as u64);
-    let runs: Vec<_> = open
+    let runs = open
         .into_iter()
         .map(|connection| tokio::spawn(connection.run(each, budget)))
         .collect();
+    echo_rep(window, runs).await
+}
 
+/// The repetition the echo `runs` add up to, with `window` closed when the
+/// last datagram of any of them arrived.
+async fn echo_rep(window: Window, runs: Vec<tokio::task::JoinHandle<EchoRun>>) -> Rep {
     let mut sent = 0u64;
     let mut received = 0u64;
     let mut payload_bytes = 0u64;
     let mut end = window.wall;
     for run in runs {
-        let run = run.await.expect("a connection's echo loop ran to its end");
+        let run = run.await.expect("an echo loop ran to its end");
         sent += run.sent;
         received += run.received;
         payload_bytes += run.payload_bytes;
