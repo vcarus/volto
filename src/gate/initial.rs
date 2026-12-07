@@ -369,6 +369,14 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
     let mut at = 0usize;
 
     while at < payload.len() {
+        // A zero byte is a whole PADDING frame, and an Initial padded to 1200
+        // bytes can carry a thousand of them, so a run of zeros is skipped in
+        // one scan. A PADDING type written in more than one byte starts with a
+        // non-zero byte and is read by the general path below.
+        if payload[at] == 0 {
+            at += zero_run(&payload[at..]);
+            continue;
+        }
         let (frame, read) = peek_varint(&payload[at..])?;
         at += read;
 
@@ -420,10 +428,14 @@ pub(super) fn crypto_frames(payload: &[u8]) -> Option<Vec<(u64, &[u8])>> {
 /// the one reassembly both of the gate's judgements read a ClientHello from.
 ///
 /// The buffer grows to the highest offset seen and a bitmap records which of
-/// its bytes have arrived, so inserting a fragment costs its own length plus
-/// what the buffer grows by to reach its end, which over a flight's life is at
-/// most [`MAX_INITIAL_FLIGHT`], and no arrangement of fragments costs more: no
-/// fragment list to sort, no interval list to merge.
+/// its bytes have arrived. Inserting a fragment costs its own length, plus what
+/// the buffer grows by to reach its end, plus one step for each bitmap word of
+/// 64 bytes the contiguous prefix moves into. The buffer and the prefix only
+/// move forward, so over a flight's life the growth is at most
+/// [`MAX_INITIAL_FLIGHT`] bytes and the prefix takes at most one step per 64 of
+/// them, and no arrangement of fragments costs more: no fragment list to sort,
+/// no interval list to merge. The bitmap is read and set a word at a time, and
+/// bytes that have all arrived are compared as one slice.
 #[derive(Default)]
 pub(super) struct Stream {
     data: Vec<u8>,
@@ -454,10 +466,6 @@ impl Stream {
         end + end.div_ceil(64) * 8
     }
 
-    fn has(&self, at: usize) -> bool {
-        self.have[at / 64] & (1 << (at % 64)) != 0
-    }
-
     /// Adds `bytes` at `offset`.
     ///
     /// A byte that is already there must be the same byte again. RFC 9000
@@ -481,11 +489,29 @@ impl Stream {
             return Ok(());
         }
         // Checked whole before anything is written, so a refused fragment
-        // leaves the stream as it was.
-        for (index, byte) in bytes.iter().enumerate() {
-            let at = start + index;
-            if at < self.data.len() && self.has(at) && self.data[at] != *byte {
-                return Err(Refused::Conflict);
+        // leaves the stream as it was. Only a byte whose bit is set has
+        // arrived: the buffer holds a zero in place of one that has not.
+        let known = end.min(self.data.len());
+        if start < known {
+            for (word, range, bits) in words(start, known) {
+                let arrived = self.have[word] & bits;
+                if arrived == 0 {
+                    continue;
+                }
+                let new = &bytes[range.start - start..range.end - start];
+                let conflict = if arrived == bits {
+                    self.data[range] != *new
+                } else {
+                    // Some of this word's bytes have arrived and some have
+                    // not, so each one is checked against its own bit.
+                    let base = word * 64;
+                    range.zip(new).any(|(at, byte)| {
+                        arrived & (1 << (at - base)) != 0 && self.data[at] != *byte
+                    })
+                };
+                if conflict {
+                    return Err(Refused::Conflict);
+                }
             }
         }
         if end > self.data.len() {
@@ -493,11 +519,18 @@ impl Stream {
             self.have.resize(end.div_ceil(64), 0);
         }
         self.data[start..end].copy_from_slice(bytes);
-        for at in start..end {
-            self.have[at / 64] |= 1 << (at % 64);
+        for (word, _, bits) in words(start, end) {
+            self.have[word] |= bits;
         }
-        while self.prefix < self.data.len() && self.has(self.prefix) {
-            self.prefix += 1;
+        // The bits past the end of the buffer are never set, so the prefix
+        // stops at the buffer's end at the latest.
+        while self.prefix < self.data.len() {
+            let bit = self.prefix % 64;
+            let run = low_ones(self.have[self.prefix / 64] >> bit);
+            self.prefix += run;
+            if bit + run < 64 {
+                break;
+            }
         }
         Ok(())
     }
@@ -506,6 +539,33 @@ impl Stream {
     pub(super) fn contiguous(&self) -> &[u8] {
         &self.data[..self.prefix]
     }
+}
+
+/// How many zero bytes `bytes` starts with, compared eight at a time.
+fn zero_run(bytes: &[u8]) -> usize {
+    let (words, _) = bytes.as_chunks::<8>();
+    let whole = words.iter().take_while(|word| **word == [0; 8]).count() * 8;
+    whole + bytes[whole..].iter().take_while(|byte| **byte == 0).count()
+}
+
+/// The words of a [`Stream`]'s bitmap that the bytes `start..end` fall in.
+///
+/// Each item is a word's index, the bytes of `start..end` inside that word,
+/// and the bits of those bytes. `start` is below `end`.
+fn words(start: usize, end: usize) -> impl Iterator<Item = (usize, Range<usize>, u64)> {
+    (start / 64..end.div_ceil(64)).map(move |word| {
+        let base = word * 64;
+        let bytes = start.max(base)..end.min(base + 64);
+        let count = bytes.end - bytes.start;
+        let bits = (u64::MAX >> (64 - count)) << (bytes.start - base);
+        (word, bytes, bits)
+    })
+}
+
+/// How many of the low bits of `word` are set, as a count of bytes.
+fn low_ones(word: u64) -> usize {
+    // At most 64, which every `usize` holds, so the fallback is never taken.
+    usize::try_from(word.trailing_ones()).unwrap_or(64)
 }
 
 /// Advances past `count` varints, or `None` if they do not all fit.
@@ -518,100 +578,4 @@ fn skip_varints(payload: &[u8], mut at: usize, count: usize) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The CRYPTO frames of `payload` as the walk finds them.
-    fn fragments(payload: &[u8]) -> Vec<(u64, &[u8])> {
-        crypto_frames(payload).expect("the frames parse, and an Initial may carry each")
-    }
-
-    #[test]
-    fn padding_and_ping_do_not_hide_the_crypto_frame() {
-        let mut payload = vec![0x00; 16]; // PADDING
-        payload.push(0x01); // PING
-        payload.extend_from_slice(&[0x06, 0x00, 0x02, b'h', b'i']);
-        payload.extend_from_slice(&[0x00; 8]); // trailing PADDING
-
-        assert_eq!(fragments(&payload), vec![(0, &b"hi"[..])]);
-    }
-
-    #[test]
-    fn an_ack_frame_is_skipped_by_its_own_shape() {
-        // ACK: largest 1, delay 0, range count 1, first range 0, then one range
-        // pair (gap 0, length 0); followed by the CRYPTO frame that matters.
-        let mut payload = vec![0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00];
-        payload.extend_from_slice(&[0x06, 0x00, 0x01, b'x']);
-
-        assert_eq!(fragments(&payload), vec![(0, &b"x"[..])]);
-    }
-
-    #[test]
-    fn a_stream_is_joined_from_fragments_in_any_order() {
-        let mut stream = Stream::default();
-        assert!(stream.insert(4, b"efgh").is_ok());
-        assert_eq!(stream.contiguous(), b"");
-        assert!(stream.insert(0, b"abcd").is_ok());
-        assert_eq!(stream.contiguous(), b"abcdefgh");
-        // A duplicate is welcome, a gap ends the prefix.
-        assert!(stream.insert(2, b"cdef").is_ok());
-        assert!(stream.insert(100, b"z").is_ok());
-        assert_eq!(stream.contiguous(), b"abcdefgh");
-        assert_eq!(stream.data.len(), 101);
-    }
-
-    /// A byte sent twice with two values is refused, and refusing it changes
-    /// nothing that was there.
-    #[test]
-    fn a_fragment_that_disagrees_with_the_stream_is_refused_whole() {
-        let mut stream = Stream::default();
-        assert!(stream.insert(0, b"abcd").is_ok());
-        assert!(matches!(stream.insert(2, b"cX"), Err(Refused::Conflict)));
-        assert!(matches!(stream.insert(3, b"dZZ"), Ok(())));
-        assert!(matches!(stream.insert(1, b"bc!"), Err(Refused::Conflict)));
-        assert_eq!(stream.contiguous(), b"abcdZZ");
-    }
-
-    #[test]
-    fn a_fragment_past_the_hello_limit_is_refused() {
-        let mut stream = Stream::default();
-        let limit = u64::try_from(MAX_INITIAL_FLIGHT).expect("small");
-        assert!(stream.insert(limit - 1, b"a").is_ok());
-        assert!(matches!(stream.insert(limit, b"b"), Err(Refused::TooLong)));
-        assert!(matches!(
-            stream.insert(u64::MAX, b"c"),
-            Err(Refused::TooLong)
-        ));
-        assert_eq!(stream.data.len(), MAX_INITIAL_FLIGHT);
-        assert_eq!(
-            stream.footprint(),
-            MAX_INITIAL_FLIGHT + MAX_INITIAL_FLIGHT / 8
-        );
-    }
-
-    /// The header reader is total: no input makes it panic, and none of the
-    /// lengths in it can be trusted into an overflow.
-    #[test]
-    fn the_initial_header_reader_is_total() {
-        for byte in 0u16..=255 {
-            let datagram = vec![u8::try_from(byte).unwrap(); 64];
-            let _ = InitialHeader::parse(&datagram);
-        }
-
-        // A token length that claims the whole varint space.
-        let mut datagram = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
-        datagram.extend_from_slice(&[0xff; 8]); // token length varint, huge
-        datagram.extend_from_slice(&[0x00; 32]);
-        assert!(InitialHeader::parse(&datagram).is_none());
-    }
-
-    #[test]
-    fn a_frame_walk_is_total_over_arbitrary_bytes() {
-        for seed in 0u16..=255 {
-            let payload: Vec<u8> = (0..64u16)
-                .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(seed)) & 0xff).unwrap())
-                .collect();
-            let _ = crypto_frames(&payload);
-        }
-    }
-}
+mod tests;
