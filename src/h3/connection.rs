@@ -2,25 +2,26 @@
 //!
 //! The connection's state, the handshake and the handle every stream holds are
 //! shared with the client half (`super::client`) and live in `super::handle`.
-//! The task that serves the peer's unidirectional streams and datagrams is
-//! shared too, and lives in `super::control`. The few places where a rule
-//! depends on which end this is read `Role` from the connection's shared state.
+//! The two tasks that serve the peer's unidirectional streams and its
+//! datagrams are shared too, and live in `super::control`. The few places
+//! where a rule depends on which end this is read `Role` from the
+//! connection's shared state.
 //!
 //! # Shape
 //!
-//! A connection is three things:
+//! A connection is four things:
 //!
 //! * the three unidirectional streams this endpoint opens and then holds open
 //!   for its lifetime: control, QPACK encoder, QPACK decoder;
-//! * a background task that serves everything the peer sends outside its
-//!   request streams: its unidirectional streams, its control stream, and its
-//!   HTTP Datagrams, and that watches this endpoint's three streams for a
-//!   STOP_SENDING;
+//! * a background task that serves the peer's unidirectional streams, its
+//!   control stream among them, and that watches this endpoint's three
+//!   streams for a STOP_SENDING;
+//! * a background task that routes the peer's HTTP Datagrams;
 //! * [`Connection::accept`], which hands request streams to the caller.
 //!
-//! The background task reads the peer's control stream on its own, so the flag
-//! the sessions hold (`Connection::peer_settings`) changes when SETTINGS is
-//! read.
+//! The first background task reads the peer's control stream on its own, so
+//! the flag the sessions hold (`Connection::peer_settings`) changes when
+//! SETTINGS is read.
 //!
 //! A request can still be served before that reader has run, although the
 //! peer sent its SETTINGS first: the request has a task of its own, and
@@ -32,10 +33,11 @@
 //!
 //! # HTTP Datagrams
 //!
-//! That same task routes the peer's HTTP Datagrams (RFC 9297), because what a
-//! datagram names is a request stream: the first varint of its payload is a
-//! Quarter Stream ID, which is a request stream's id divided by four. A session
-//! claims one by asking its stream for a [`DatagramReceiver`]
+//! The second background task routes the peer's HTTP Datagrams (RFC 9297) in
+//! this layer, because what a datagram names is a request stream: the first
+//! varint of its payload is a Quarter Stream ID, which is a request stream's
+//! id divided by four. A session claims one by asking its stream for a
+//! [`DatagramReceiver`]
 //! ([`Stream::datagrams`](super::stream::Stream::datagrams)) and holds the
 //! claim for exactly as long as it holds the receiver. So a stream that ends,
 //! on any path, removes its routing entry, and no code has to deregister it

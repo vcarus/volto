@@ -1,12 +1,12 @@
 //! What the peer sends outside its request streams: its unidirectional streams
 //! (RFC 9114 §6.2) and its HTTP Datagrams.
 //!
-//! [`serve_peer`] is the task both halves run for the life of the connection.
-//! It hands each unidirectional stream to [`serve_stream`], which dispatches it
-//! by its type, applies the control stream's frame rules and checks the two
-//! QPACK streams (RFC 9204 §4.2). It routes each datagram through
-//! `super::router`, and it watches this endpoint's three critical streams for
-//! a STOP_SENDING ([`stop_requested`]).
+//! Both halves run two tasks from here for the life of the connection.
+//! [`serve_peer`] hands each unidirectional stream to [`serve_stream`], which
+//! dispatches it by its type, applies the control stream's frame rules and
+//! checks the two QPACK streams (RFC 9204 §4.2). It also watches this
+//! endpoint's three critical streams for a STOP_SENDING ([`stop_requested`]).
+//! [`route_datagrams`] routes each datagram through `super::router`.
 
 use std::borrow::Cow;
 
@@ -672,29 +672,26 @@ fn missing_settings() -> Violation {
     )
 }
 
-/// Serves what the peer sends outside its request streams, for the life of the
-/// connection: its unidirectional streams and its HTTP Datagrams.
+/// Serves the peer's unidirectional streams for the life of the connection,
+/// and watches this endpoint's three critical streams for a STOP_SENDING.
 ///
-/// One task for both, because both are the connection's rather than any
-/// stream's, and both end when it does. Neither read loses anything when its
-/// branch loses the race: [`quinn::Connection::accept_uni`] leaves an
-/// unaccepted stream queued and [`quinn::Connection::read_datagram`] an
-/// undelivered datagram. Handling is short: a unidirectional stream gets a task
-/// of its own, and a datagram is a map lookup and a `try_send` that never
-/// blocks.
+/// The peer's HTTP Datagrams are routed by [`route_datagrams`], on a task of
+/// its own beside this one. Both tasks serve the connection rather than any
+/// stream, and both end when it does. They are separate so that the path of a
+/// datagram polls nothing but the datagram read. In one task, every wake by a
+/// datagram also polled the accept, which takes quinn's connection lock, and
+/// the three futures of the stop watch, and none of them had anything.
 ///
-/// What is guaranteed about the order of work. `select!` picks a ready branch
-/// at random, so a flood of datagrams delays a unidirectional stream by a few
-/// datagrams at most, and not by the whole flood. Each datagram read is charged
-/// to tokio's cooperative budget, so one poll of this task routes at most one
-/// budget of datagrams (128 in tokio 1.54) and then returns `Pending`. The
-/// worker then moves the session task this woke out of its LIFO slot to its run
-/// queue, where any idle worker can take it. What is not guaranteed is
-/// how fast this task gets through a flood: it is rescheduled like any other
-/// task, and datagrams the transport cannot hold meanwhile are dropped by
-/// quinn. The accept branch is not charged. The peer can have at most
-/// `max_concurrent_uni_streams` unidirectional streams open, and gets more
-/// credit only when the tasks this branch spawned have finished with theirs.
+/// What is guaranteed about the order of work. No datagram is read in this
+/// task, so a flood of datagrams cannot hold a unidirectional stream behind it
+/// here. This task is woken only by a stream, a STOP_SENDING or the end of the
+/// connection. The runtime schedules the two tasks like any others, and the
+/// datagram task returns `Pending` after each cooperative budget, as
+/// [`route_datagrams`] says. Handling here is short: a unidirectional stream
+/// gets a task of its own. The accept is not charged to tokio's budget. The
+/// peer can have at most `max_concurrent_uni_streams` unidirectional streams
+/// open, and gets more credit only when the tasks this one spawned have
+/// finished with theirs.
 ///
 /// `stopped` is [`stop_requested`] over this endpoint's three critical streams.
 /// A STOP_SENDING found once the connection is already closing is not a
@@ -702,13 +699,10 @@ fn missing_settings() -> Violation {
 pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = String>) {
     let mut streams = JoinSet::new();
     let mut stopped = std::pin::pin!(stopped);
-    // One accept, kept across the passes that the other two branches win,
-    // and replaced only once it has completed. A pending accept holds no
-    // stream: quinn takes a stream from its queue and returns it in the same
-    // poll, so the one this future is waiting for stays queued until then.
-    let mut accept = std::pin::pin!(handle.quic.accept_uni());
 
     loop {
+        // A new accept on each pass is enough. The only other branch returns,
+        // so no accept is dropped while the loop goes on.
         tokio::select! {
             detail = &mut stopped => {
                 let closed = critical_stream_closed(detail, handle.quic.close_reason().as_ref());
@@ -718,13 +712,12 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
                 return;
             }
 
-            accepted = &mut accept => {
+            accepted = handle.quic.accept_uni() => {
                 let Ok(recv) = accepted else {
                     // The connection is gone; so is anything that could arrive
                     // on it.
                     return;
                 };
-                accept.set(handle.quic.accept_uni());
 
                 // Reap the handlers that have finished, so a peer opening
                 // streams in a loop cannot make this set grow without bound.
@@ -732,32 +725,56 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
 
                 streams.spawn(serve_stream(handle.clone(), recv));
             }
+        }
+    }
+}
 
-            // `cooperative` charges tokio's budget for each datagram read, as a
-            // tokio socket read would be charged. quinn's read is not a tokio
-            // resource and charges nothing. Without the charge, this loop runs
-            // without returning `Pending` for as long as datagrams are queued.
-            // The session task that `route_datagram` wakes is put in this
-            // worker's LIFO slot, and no other worker takes a task from that
-            // slot, so the session would not run until this loop stopped.
-            // With the charge, `select!` returns `Pending` once the budget is
-            // spent, the session can run, and the runtime polls this task
-            // again later.
-            received = tokio::task::coop::cooperative(handle.quic.read_datagram()) => {
-                let datagram = match received {
-                    Ok(datagram) => datagram,
-                    // The connection is gone; so is every session on it.
-                    Err(error) => {
-                        datagrams_stopped(error);
-                        return;
-                    }
-                };
-
-                if let Err(violation) = route_datagram(&handle.shared.router, datagram) {
-                    handle.fail(violation);
-                    return;
-                }
+/// Routes the peer's HTTP Datagrams to the sessions that claimed them, for the
+/// life of the connection.
+///
+/// A task of its own beside [`serve_peer`], so that a datagram costs one poll
+/// of the read and nothing else. Handling is short: a datagram is a map lookup
+/// and a `try_send` that never blocks ([`route_datagram`]).
+///
+/// It ends when the read fails, which happens only once the connection has
+/// ended, however it ended: closed by the peer, by the idle timeout, or by
+/// [`Handle::fail`] from any task, [`serve_peer`] included. quinn hands out the
+/// datagrams it already holds before it reports the error, and those are
+/// finite. It also ends on a datagram that [`route_datagram`] refuses, after it
+/// has closed the connection with that violation. `Established` aborts it on
+/// drop, as it aborts [`serve_peer`].
+///
+/// Each read is charged to tokio's cooperative budget, so one poll of this task
+/// routes at most one budget of datagrams (128 in tokio 1.54) and then returns
+/// `Pending`. The worker then moves the session task this woke out of its LIFO
+/// slot to its run queue, where any idle worker can take it. What is not
+/// guaranteed is how fast this task gets through a flood: it is rescheduled
+/// like any other task, and datagrams the transport cannot hold meanwhile are
+/// dropped by quinn.
+pub(super) async fn route_datagrams(handle: Handle) {
+    loop {
+        // `cooperative` charges tokio's budget for each datagram read, as a
+        // tokio socket read would be charged. quinn's read is not a tokio
+        // resource and charges nothing. Without the charge, this loop runs
+        // without returning `Pending` for as long as datagrams are queued.
+        // The session task that `route_datagram` wakes is put in this
+        // worker's LIFO slot, and no other worker takes a task from that
+        // slot, so the session would not run until this loop stopped.
+        // With the charge, the read returns `Pending` once the budget is
+        // spent, so this task returns `Pending` too, the session can run, and
+        // the runtime polls this task again later.
+        let datagram = match tokio::task::coop::cooperative(handle.quic.read_datagram()).await {
+            Ok(datagram) => datagram,
+            // The connection is gone; so is every session on it.
+            Err(error) => {
+                datagrams_stopped(error);
+                return;
             }
+        };
+
+        if let Err(violation) = route_datagram(&handle.shared.router, datagram) {
+            handle.fail(violation);
+            return;
         }
     }
 }
@@ -804,7 +821,7 @@ where
     }
 }
 
-/// Logs why [`serve_peer`] stopped reading datagrams.
+/// Logs why [`route_datagrams`] stopped reading datagrams.
 ///
 /// The error can carry the reason phrase of the peer's CONNECTION_CLOSE, so it
 /// goes through [`crate::logfmt::peer_error`] like every other connection

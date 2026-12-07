@@ -500,11 +500,11 @@ const _: () = assert!(
 ///
 /// It is 1.25 MB per connection, 320 MB across the default `max_connections`,
 /// and every byte of it is reachable before a credential has been seen: quinn
-/// buffers whatever the peer sends, `serve_peer` drains the queue, and before
-/// authentication every datagram in it is routed to the `Unroutable` drop
-/// because the session table is empty, apart from the few the connection holds
-/// for a session about to claim them (`h3::router::EARLY_DATAGRAMS`, about
-/// 11.5 KiB). It is larger than the 1 MiB
+/// buffers whatever the peer sends, `route_datagrams` drains the queue, and
+/// before authentication every datagram in it is routed to the `Unroutable`
+/// drop because the session table is empty, apart from the few the
+/// connection holds for a session about to claim them
+/// (`h3::router::EARLY_DATAGRAMS`, about 11.5 KiB). It is larger than the 1 MiB
 /// [`INITIAL_CONNECTION_RECEIVE_WINDOW`] beside it, and is still pinned rather
 /// than lowered: the HTTP/3 router drains it as it fills, so it holds what
 /// arrived since the last drain, and the same buffer carries an authenticated

@@ -193,7 +193,7 @@ impl Tally {
 /// `quinn::Connection::read_datagram` is one queue for all of them: sessions
 /// reading it directly would steal each other's packets and every answer would
 /// look like cross-talk. So each replayed connection runs one reader that routes
-/// by Quarter Stream ID, exactly as the server's own `serve_peer` does.
+/// by Quarter Stream ID, exactly as the server's own `route_datagrams` does.
 ///
 /// The router also tells a misrouted answer from a late one. An answer for a
 /// session that has been released is late, which is normal. An answer for a

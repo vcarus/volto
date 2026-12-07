@@ -7,9 +7,9 @@
 //!
 //! What is shared, and which test covers it:
 //!
-//! * the per-connection datagram router (`h3::control::serve_peer`), the one
-//!   task that decodes and routes inbound HTTP Datagrams for every CONNECT-UDP
-//!   session on the connection (D79) --
+//! * the per-connection datagram router (`h3::control::route_datagrams`), the
+//!   one task that decodes and routes inbound HTTP Datagrams for every
+//!   CONNECT-UDP session on the connection (D79) --
 //!   [`a_session_that_never_drains_its_queue_does_not_stall_the_router`];
 //! * the accept loop (`conn::handle`), the one task that turns request streams
 //!   into tunnels --
@@ -133,8 +133,8 @@ fn capsule_reply_is<'a>(
 /// The neighbour is an ordinary echo session on the same connection, asked for
 /// an ordinary round trip. Then a session opened after the flood must be
 /// established and usable as well, which is the accept loop's work
-/// (`conn::handle`) rather than the router's (`serve_peer`): a session could
-/// not be opened at all if the two were ever folded together.
+/// (`conn::handle`) rather than the router's (`route_datagrams`): a session
+/// could not be opened at all if the two were ever folded together.
 ///
 /// Red check: making the router wait for room in a full queue rather than drop
 /// the packet fails this, and nothing else in the suite.

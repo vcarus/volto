@@ -29,9 +29,10 @@
 //!   handshake.
 //! * [`connection`]: the server half: its handshake, accepting request
 //!   streams, and GOAWAY.
-//! * `control`: the task that serves what the peer sends outside its request
-//!   streams: its unidirectional streams, with the control stream's rules and
-//!   the QPACK stream checks, and its HTTP Datagrams.
+//! * `control`: the two tasks that serve what the peer sends outside its
+//!   request streams: one for its unidirectional streams, with the control
+//!   stream's rules and the QPACK stream checks, and one for its HTTP
+//!   Datagrams.
 //! * `router`: inbound HTTP Datagram routing (RFC 9297), and the hold for
 //!   datagrams that arrive before their session.
 //! * [`request`]: a decoded field section checked and turned into a request.
@@ -59,8 +60,8 @@
 //!   side) is what `tunnel::tcp` reasons about.
 //! * **The peer's state is shared, not polled.** One background task per
 //!   connection accepts every unidirectional stream, each then read by a task
-//!   of its own, and reads every datagram, so the peer's SETTINGS take effect
-//!   when they arrive rather than the next time a request is accepted.
+//!   of its own, and another reads every datagram, so the peer's SETTINGS take
+//!   effect when they arrive rather than the next time a request is accepted.
 //! * **A connection error is a `quinn::Connection::close`.** RFC 9114 §8 makes
 //!   an HTTP/3 connection error a QUIC CONNECTION_CLOSE carrying the HTTP/3
 //!   code, which is what that call sends. Every operation still in flight then

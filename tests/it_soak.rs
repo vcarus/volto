@@ -152,9 +152,9 @@ const UNKNOWN_CONTEXT: u64 = 7;
 ///
 /// The other axis of the same question: a server that runs for weeks churns
 /// connections as well as tunnels, and everything a connection owns — its
-/// roster slot, its `serve_peer` task, its three unidirectional streams, its
-/// routing table — is released by a `Drop` somewhere rather than by a call at
-/// the end of a function. Nothing else in the suite opens more than a handful.
+/// roster slot, its `serve_peer` and `route_datagrams` tasks, its three
+/// unidirectional streams, its routing table — is released by a `Drop`
+/// somewhere rather than by a call at the end of a function. Nothing else in the suite opens more than a handful.
 const CONNECTION_CYCLES: usize = 60;
 
 /// Connection slots the churning server is given.

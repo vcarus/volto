@@ -1,10 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
 
 use super::*;
+use crate::h3::handle::Established;
 
 fn settings(datagrams: bool) -> Item {
     Item::Frame(Frame::Settings(crate::h3::settings::Settings {
@@ -534,7 +535,7 @@ fn a_peer_close_reason_cannot_split_the_datagram_line() {
     );
 }
 
-/// One poll of [`serve_peer`] routes at most one cooperative budget of
+/// One poll of [`route_datagrams`] routes at most one cooperative budget of
 /// datagrams, however many the peer has queued, and then returns `Pending`.
 ///
 /// A task that the loop wakes waits in the worker's LIFO slot, which no
@@ -571,16 +572,17 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     let handle = Handle::for_tests_counting(server.clone(), routed.clone());
 
     // Inside a task of its own, so the poll runs with a whole budget, as
-    // the spawned `serve_peer` does.
+    // the spawned `route_datagrams` does.
     let (first, after_first, second, after_second) = tokio::spawn(async move {
-        let mut peer = std::pin::pin!(serve_peer(handle, std::future::pending()));
+        let mut routing = std::pin::pin!(route_datagrams(handle));
 
-        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(peer.as_mut().poll(cx))).await;
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(routing.as_mut().poll(cx))).await;
         let after_first = routed.load(Ordering::Relaxed);
         // A new poll of this task starts with a new budget.
         tokio::task::yield_now().await;
         let second =
-            std::future::poll_fn(|cx| std::task::Poll::Ready(peer.as_mut().poll(cx))).await;
+            std::future::poll_fn(|cx| std::task::Poll::Ready(routing.as_mut().poll(cx))).await;
         let after_second = routed.load(Ordering::Relaxed);
         (first, after_first, second, after_second)
     })
@@ -599,5 +601,204 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     assert!(
         after_second > after_first && after_second - after_first <= TOKIO_BUDGET,
         "the second poll must route more, within one budget: {after_first} then {after_second}"
+    );
+}
+
+/// How long these tests wait for something the loopback delivers at once.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// The code and the reason phrase of the CONNECTION_CLOSE `connection` gets.
+async fn application_close(connection: &quicapi::Connection) -> (quicapi::VarInt, Bytes) {
+    let closed = tokio::time::timeout(PATIENCE, connection.closed())
+        .await
+        .expect("the connection must close");
+    let quicapi::ConnectionError::ApplicationClosed(close) = closed else {
+        panic!("expected an application close, got {closed}");
+    };
+    (close.error_code, close.reason)
+}
+
+/// Waits until nothing but `established` holds its connection's state, which
+/// is when every task it started has ended.
+async fn tasks_ended(established: &Established) {
+    tokio::time::timeout(PATIENCE, async {
+        while Arc::strong_count(&established.handle.shared) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{} holders of the connection's state outlived it",
+            Arc::strong_count(&established.handle.shared) - 1
+        )
+    });
+}
+
+/// Both tasks that serve the peer end when the connection ends, in both
+/// roles, while the `Established` that started them is still held.
+///
+/// So neither task depends on the abort in `Drop` to end. The count before
+/// the close also says that both tasks were started: each holds a handle
+/// from the moment it is spawned.
+#[tokio::test]
+async fn both_tasks_end_when_the_peer_closes_the_connection() {
+    for role in [Role::Server, Role::Client] {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        let (ours, theirs) = match role {
+            Role::Server => (server, client),
+            Role::Client => (client, server),
+        };
+
+        let established = Established::start(
+            ours,
+            PATIENCE,
+            10_000_000,
+            Arc::new(AtomicU64::new(0)),
+            role,
+            tokio::time::Instant::now(),
+        )
+        .await
+        .expect("the handshake");
+        let holders = Arc::strong_count(&established.handle.shared);
+        assert!(
+            holders >= 3,
+            "{role:?}: the connection's own handle and one per task, not {holders}"
+        );
+
+        theirs.close(0u32.into(), b"done");
+        tasks_ended(&established).await;
+    }
+}
+
+/// A STOP_SENDING ends [`serve_peer`] through [`Handle::fail`], and the close
+/// that sends ends the datagram task too.
+#[tokio::test]
+async fn a_stop_request_ends_the_datagram_task_with_the_connection() {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let handle = Handle::for_tests(server);
+
+    let datagrams = tokio::spawn(route_datagrams(handle.clone()));
+    let detail = "the peer stopped this endpoint's control stream (0)";
+    tokio::time::timeout(
+        PATIENCE,
+        serve_peer(handle, std::future::ready(detail.to_owned())),
+    )
+    .await
+    .expect("a stop request ends the stream task at once");
+
+    tokio::time::timeout(PATIENCE, datagrams)
+        .await
+        .expect("the datagram task must end with the connection")
+        .expect("the datagram task");
+
+    let (code, reason) = application_close(&client).await;
+    assert_eq!(code, varint(Code::H3_CLOSED_CRITICAL_STREAM));
+    assert!(
+        String::from_utf8_lossy(&reason).ends_with(detail),
+        "{reason:?}"
+    );
+}
+
+/// A datagram [`route_datagram`] refuses closes the connection from the
+/// datagram task, with the violation's code and text, and ends the task.
+///
+/// `0xc0` opens an 8-byte varint and ends there, so no Quarter Stream ID can
+/// be parsed from it, which RFC 9297 §2.1 makes a connection error.
+#[tokio::test]
+async fn a_refused_datagram_closes_the_connection_from_the_datagram_task() {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let handle = Handle::for_tests(server);
+    let datagrams = tokio::spawn(route_datagrams(handle));
+
+    let unusable = Bytes::from_static(&[0xc0]);
+    let expected = route_datagram(&Shared::default().router, unusable.clone())
+        .expect_err("the router refuses a datagram with no Quarter Stream ID");
+    client.send_datagram(unusable).expect("send the datagram");
+
+    let (code, reason) = application_close(&client).await;
+    assert_eq!(code, varint(Code::H3_DATAGRAM_ERROR));
+    assert_eq!(code, varint(expected.code()));
+    assert_eq!(&reason[..], expected.to_string().as_bytes());
+
+    tokio::time::timeout(PATIENCE, datagrams)
+        .await
+        .expect("the datagram task must end after the close")
+        .expect("the datagram task");
+}
+
+/// While the peer keeps sending datagrams, a unidirectional stream it opens
+/// is still served: its control stream's SETTINGS are read.
+///
+/// Through [`Established::start`], so both tasks run as a connection runs
+/// them. The datagrams name Context ID 1, which the router drops and counts,
+/// so the count shows that they are being routed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let routed = Arc::new(AtomicU64::new(0));
+    let established = Established::start(
+        server,
+        PATIENCE,
+        10_000_000,
+        routed.clone(),
+        Role::Server,
+        tokio::time::Instant::now(),
+    )
+    .await
+    .expect("the handshake");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let flood = tokio::spawn({
+        let client = client.clone();
+        let done = done.clone();
+        async move {
+            while !done.load(Ordering::Relaxed) {
+                client
+                    .send_datagram(Bytes::from_static(&[0x00, 0x01, 0xff]))
+                    .expect("queue a datagram");
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    tokio::time::timeout(PATIENCE, async {
+        while routed.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the datagrams must be routed");
+
+    // The control stream's type, then a SETTINGS frame with nothing in it.
+    let mut control = client.open_uni().await.expect("open the control stream");
+    control
+        .write_all(&[0x00, 0x04, 0x00])
+        .await
+        .expect("write SETTINGS");
+
+    let settings = established.peer_settings();
+    tokio::time::timeout(PATIENCE, async {
+        while !settings.has_been_read() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the SETTINGS must be read while datagrams arrive");
+
+    let during = routed.load(Ordering::Relaxed);
+    tokio::time::timeout(PATIENCE, async {
+        while routed.load(Ordering::Relaxed) == during {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the datagrams must still be routed after the stream was served");
+
+    done.store(true, Ordering::Relaxed);
+    flood.await.expect("the flood");
+    assert!(
+        established.handle.quic.close_reason().is_none(),
+        "nothing here is a violation"
     );
 }

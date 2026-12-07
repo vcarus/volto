@@ -178,7 +178,7 @@ async fn the_routing_table_is_flat_across_a_churn_of_sessions() {
 /// The same table with the router and the sessions running at once.
 ///
 /// Every test above drives it one step at a time, which is the one ordering
-/// the server never produces: [`serve_peer`] routes datagrams on a task of
+/// the server never produces: `route_datagrams` routes datagrams on a task of
 /// its own while the sessions on the connection claim and give up their
 /// Quarter Stream IDs on theirs, so a delivery and a claim ending race by
 /// construction. Three failures could hide in that race and all three are

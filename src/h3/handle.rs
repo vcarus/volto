@@ -21,7 +21,7 @@ use super::client::refuse_server_streams;
 use super::connection::{Connection, PEER_SETTINGS_WAIT};
 #[cfg(doc)]
 use super::control::serve_stream;
-use super::control::{serve_peer, stop_requested};
+use super::control::{route_datagrams, serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, Violation};
 use super::frame::{self, BufferBudget};
 use super::router::{DatagramReceiver, Router};
@@ -579,22 +579,26 @@ pub(super) struct Established {
     /// the closure of either stream a connection error at the peer. A
     /// STOP_SENDING on either is seen by [`stop_requested`].
     _qpack: [quicapi::SendStream; 2],
-    /// The task reading the peer's unidirectional streams and datagrams, and
-    /// on the client half also refusing the server's bidirectional streams
+    /// The task reading the peer's unidirectional streams, and on the client
+    /// half also refusing the server's bidirectional streams
     /// ([`Established::start`]).
     peer: JoinHandle<()>,
+    /// The task routing the peer's HTTP Datagrams ([`route_datagrams`]).
+    datagrams: JoinHandle<()>,
     /// When a wait for the peer's SETTINGS ends ([`PeerSettings::read`]).
     settings_wait_until: tokio::time::Instant,
 }
 
 impl Established {
-    /// The handshake as `role` ([`Handle::start`]), then the task that serves
-    /// the peer for the life of the connection.
+    /// The handshake as `role` ([`Handle::start`]), then the two tasks that
+    /// serve the peer for the life of the connection.
     ///
-    /// For the server half the task is [`serve_peer`] over this endpoint's
-    /// three critical streams, and nothing else. For the client half it runs
+    /// One is [`route_datagrams`], the same for both halves. The other, for
+    /// the server half, is [`serve_peer`] over this endpoint's three critical
+    /// streams, and nothing else. For the client half it runs
     /// [`refuse_server_streams`] beside `serve_peer`, and ends when either of
-    /// the two ends.
+    /// the two ends. Each of the two tasks ends on its own when the connection
+    /// ends, and `Drop` aborts both.
     ///
     /// `settings_wait_until` is when a wait for the peer's SETTINGS ends, which
     /// each half chooses for itself.
@@ -625,11 +629,14 @@ impl Established {
             }),
         };
 
+        let datagrams = tokio::spawn(route_datagrams(handle.clone()));
+
         Ok(Self {
             handle,
             control,
             _qpack: [encoder, decoder],
             peer,
+            datagrams,
             settings_wait_until,
         })
     }
@@ -644,7 +651,7 @@ impl Established {
 #[cfg(test)]
 impl Established {
     /// A connection on `handle` with `streams` as this endpoint's control and
-    /// QPACK streams, no task serving the peer, and no wait for its SETTINGS,
+    /// QPACK streams, no tasks serving the peer, and no wait for its SETTINGS,
     /// for the tests that need no handshake.
     pub(super) fn for_tests(handle: Handle, streams: [quicapi::SendStream; 3]) -> Self {
         let [control, encoder, decoder] = streams;
@@ -653,6 +660,7 @@ impl Established {
             control,
             _qpack: [encoder, decoder],
             peer: tokio::spawn(async {}),
+            datagrams: tokio::spawn(async {}),
             settings_wait_until: tokio::time::Instant::now(),
         }
     }
@@ -680,6 +688,7 @@ impl Drop for Established {
         };
         self.handle.quic.close(varint(Code::H3_NO_ERROR), reason);
         self.peer.abort();
+        self.datagrams.abort();
         self.handle.shared.router.close_routes();
     }
 }
