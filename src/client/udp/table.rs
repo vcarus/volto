@@ -5,15 +5,19 @@
 //! permit from the link. A flow ends when its entry leaves the table: the
 //! queue then closes, and the flow sees that. The permit goes back to the
 //! link at the same moment.
+//!
+//! The table also keeps the association's one timer for the entries'
+//! expiries.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 
 use super::FLOW_TIMEOUT;
 use super::flow::Outcome;
@@ -45,6 +49,54 @@ pub(super) struct Table {
     entries: HashMap<Arc<Address>, Entry>,
     /// The id the next flow gets.
     next_id: u64,
+    timer: Timer,
+}
+
+/// The table's one timer, kept for the table's life.
+///
+/// A timer made for each wait enters tokio's timer wheel when the wait finds
+/// nothing, and leaves it when a datagram arrives. That is once per datagram
+/// in each direction. A kept timer enters the wheel when it is set.
+///
+/// Our rule: while the table holds an entry, the timer fires no later than
+/// the earliest expiry in it. A payload only moves an expiry later, so it
+/// leaves the timer alone. The timer then fires early, [`Table::expire`]
+/// takes out nothing, and the timer is set to the earliest expiry. That is
+/// one reset per timeout of traffic, not one per payload. Only a new entry
+/// and the end of a flow can bring an expiry earlier, and each sets the timer
+/// again when it does.
+struct Timer {
+    sleep: Pin<Box<Sleep>>,
+    /// Whether `sleep` is set. It is unset only while the table is empty,
+    /// which has no expiry.
+    armed: bool,
+}
+
+impl Default for Timer {
+    fn default() -> Self {
+        Self {
+            sleep: Box::pin(tokio::time::sleep_until(Instant::now())),
+            armed: false,
+        }
+    }
+}
+
+impl Timer {
+    /// Makes the timer fire no later than `at`.
+    fn by(&mut self, at: Instant) {
+        if !self.armed || at < self.sleep.deadline() {
+            self.sleep.as_mut().reset(at);
+            self.armed = true;
+        }
+    }
+
+    /// Sets the timer to `at`, or leaves it unset with no `at`.
+    fn set(&mut self, at: Option<Instant>) {
+        self.armed = false;
+        if let Some(at) = at {
+            self.by(at);
+        }
+    }
 }
 
 /// One target in the table.
@@ -132,14 +184,15 @@ impl Table {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.entries.insert(
-            target,
-            Entry {
-                id,
-                used: now,
-                state: State::Open(queue, permit),
-            },
-        );
+        let entry = Entry {
+            id,
+            used: now,
+            state: State::Open(queue, permit),
+        };
+        // This sets the timer only when it is unset. Every entry already in
+        // the table expires no later than this one.
+        self.timer.by(entry.expiry());
+        self.entries.insert(target, entry);
         id
     }
 
@@ -191,267 +244,36 @@ impl Table {
         };
         entry.state = State::Refused(now + hold);
         entry.used = now;
+        // A failure held for `RETRY_AFTER` can expire before the time the
+        // timer is set for.
+        self.timer.by(entry.expiry());
     }
 
     /// When the next entry is due to leave the table, if there is one.
-    pub(super) fn next_expiry(&self) -> Option<Instant> {
+    fn next_expiry(&self) -> Option<Instant> {
         self.entries.values().map(Entry::expiry).min()
     }
 
-    /// Takes out every entry whose time has passed, which ends its flow.
+    /// Waits until the timer fires, which is when an entry may have expired.
+    /// A table that has become empty fires once more at most, and then waits
+    /// for ever.
+    ///
+    /// It is cancel safe: the timer is the table's, not the wait's.
+    pub(super) async fn due(&mut self) {
+        if self.timer.armed {
+            self.timer.sleep.as_mut().await;
+        } else {
+            std::future::pending().await
+        }
+    }
+
+    /// Takes out every entry whose time has passed, which ends its flow, and
+    /// sets the timer to the earliest expiry left.
     pub(super) fn expire(&mut self, now: Instant) {
         self.entries.retain(|_, entry| now < entry.expiry());
+        self.timer.set(self.next_expiry());
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::net::Ipv4Addr;
-    use std::time::Duration;
-
-    use tokio::sync::Semaphore;
-
-    use super::*;
-    use crate::client::socks5::Host;
-
-    /// The target at 192.0.2.1 and `port`.
-    fn target(port: u16) -> Arc<Address> {
-        Arc::new(Address {
-            host: Host::Ip(Ipv4Addr::new(192, 0, 2, 1).into()),
-            port,
-        })
-    }
-
-    /// Opens a flow to `port` at `now`, with a permit of its own, and
-    /// returns its id and queue.
-    fn open(table: &mut Table, port: u16, now: Instant) -> (u64, mpsc::Receiver<Bytes>) {
-        open_with(table, &Arc::new(Semaphore::new(1)), port, now)
-    }
-
-    /// Opens a flow to `port` at `now`, with a permit from `link`, and
-    /// returns its id and queue.
-    fn open_with(
-        table: &mut Table,
-        link: &Arc<Semaphore>,
-        port: u16,
-        now: Instant,
-    ) -> (u64, mpsc::Receiver<Bytes>) {
-        let permit = link.clone().try_acquire_owned().expect("a free permit");
-        let (queue, flow) = mpsc::channel(1);
-        (table.open(target(port), queue, permit, now), flow)
-    }
-
-    /// The oldest open flow ends and hands over its permit. A refused target
-    /// holds no permit and is passed over.
-    #[tokio::test]
-    async fn the_oldest_open_flow_gives_up_its_permit() {
-        let start = Instant::now();
-        let link = Arc::new(Semaphore::new(3));
-        let mut table = Table::default();
-        let (refused, _) = open_with(&mut table, &link, 1, start);
-        let (_, mut oldest) = open_with(&mut table, &link, 2, start + Duration::from_secs(1));
-        let (_, mut newest) = open_with(&mut table, &link, 3, start + Duration::from_secs(2));
-        table.ended(&target(1), refused, Outcome::Refused, start);
-        assert_eq!(
-            link.available_permits(),
-            1,
-            "the refusal gave its permit back"
-        );
-
-        let permit = table.end_oldest_flow().expect("an open flow");
-        assert!(oldest.recv().await.is_none(), "port 2 was used longest ago");
-        assert!(
-            newest
-                .try_recv()
-                .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
-        );
-        assert_eq!(link.available_permits(), 1, "the permit was handed over");
-        drop(permit);
-        assert_eq!(link.available_permits(), 2);
-
-        assert!(table.end_oldest_flow().is_some());
-        assert!(table.end_oldest_flow().is_none(), "no open flow is left");
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), start),
-            Delivery::Refused
-        ));
-    }
-
-    /// Every way an entry leaves the table gives its permit back.
-    #[tokio::test]
-    async fn an_entry_that_leaves_gives_its_permit_back() {
-        let start = Instant::now();
-        let link = Arc::new(Semaphore::new(3));
-        let mut table = Table::default();
-        let (ended, _) = open_with(&mut table, &link, 1, start);
-        let (_, closed) = open_with(&mut table, &link, 2, start);
-        let (_, _idle) = open_with(&mut table, &link, 3, start);
-        assert_eq!(link.available_permits(), 0);
-
-        table.ended(&target(1), ended, Outcome::Ended, start);
-        assert_eq!(link.available_permits(), 1);
-        drop(closed);
-        let _ = table.deliver(&target(2), Bytes::new(), start);
-        assert_eq!(link.available_permits(), 2);
-        table.expire(start + FLOW_TIMEOUT);
-        assert_eq!(link.available_permits(), 3);
-    }
-
-    #[tokio::test]
-    async fn a_payload_reaches_its_targets_flow_and_no_other() {
-        let now = Instant::now();
-        let mut table = Table::default();
-        let (_, mut first) = open(&mut table, 1, now);
-        let (_, mut second) = open(&mut table, 2, now);
-
-        assert!(matches!(
-            table.deliver(&target(2), Bytes::from_static(b"two"), now),
-            Delivery::Queued
-        ));
-        assert_eq!(second.try_recv().ok(), Some(Bytes::from_static(b"two")));
-        assert!(first.try_recv().is_err());
-        assert!(matches!(
-            table.deliver(&target(3), Bytes::from_static(b"three"), now),
-            Delivery::NoFlow(payload) if payload == "three"
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_full_queue_drops_and_a_closed_one_opens_the_next_flow() {
-        let now = Instant::now();
-        let mut table = Table::default();
-        let (_, flow) = open(&mut table, 1, now);
-
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), now),
-            Delivery::Queued
-        ));
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), now),
-            Delivery::Full
-        ));
-        drop(flow);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), now),
-            Delivery::NoFlow(_)
-        ));
-        assert_eq!(table.next_expiry(), None, "the ended flow left the table");
-    }
-
-    #[tokio::test]
-    async fn a_4xx_refusal_stays_until_the_timeout() {
-        let start = Instant::now();
-        let mut table = Table::default();
-        let (id, _flow) = open(&mut table, 1, start);
-
-        let refused_at = start + Duration::from_secs(5);
-        table.ended(&target(1), id, Outcome::Refused, refused_at);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), refused_at + FLOW_TIMEOUT / 2),
-            Delivery::Refused
-        ));
-        assert_eq!(table.next_expiry(), Some(refused_at + FLOW_TIMEOUT));
-
-        table.expire(refused_at + FLOW_TIMEOUT);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), refused_at + FLOW_TIMEOUT),
-            Delivery::NoFlow(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_failure_that_may_pass_is_held_for_a_short_time() {
-        let start = Instant::now();
-        let mut table = Table::default();
-        let (id, _flow) = open(&mut table, 1, start);
-
-        let failed_at = start + Duration::from_secs(5);
-        table.ended(&target(1), id, Outcome::Failed, failed_at);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), failed_at + RETRY_AFTER / 2),
-            Delivery::Refused
-        ));
-        assert_eq!(table.next_expiry(), Some(failed_at + RETRY_AFTER));
-
-        table.expire(failed_at + RETRY_AFTER);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), failed_at + RETRY_AFTER),
-            Delivery::NoFlow(_)
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_flow_that_ended_after_its_tunnel_leaves_at_once() {
-        let now = Instant::now();
-        let mut table = Table::default();
-        let (id, _flow) = open(&mut table, 1, now);
-
-        table.ended(&target(1), id, Outcome::Ended, now);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), now),
-            Delivery::NoFlow(_)
-        ));
-        assert_eq!(table.next_expiry(), None);
-    }
-
-    #[tokio::test]
-    async fn the_end_of_an_earlier_flow_leaves_the_next_one_alone() {
-        let now = Instant::now();
-        let mut table = Table::default();
-        let (first, first_flow) = open(&mut table, 1, now);
-        drop(first_flow);
-        let _ = table.deliver(&target(1), Bytes::new(), now);
-        let (_, mut second) = open(&mut table, 1, now);
-
-        table.ended(&target(1), first, Outcome::Ended, now);
-        assert!(matches!(
-            table.deliver(&target(1), Bytes::new(), now),
-            Delivery::Queued
-        ));
-        assert!(second.try_recv().is_ok());
-    }
-
-    #[tokio::test]
-    async fn a_flow_unused_for_the_timeout_ends() {
-        let start = Instant::now();
-        let mut table = Table::default();
-        let (_, mut idle) = open(&mut table, 1, start);
-        let (_, mut busy) = open(&mut table, 2, start);
-        let later = start + FLOW_TIMEOUT / 2;
-        table.used(&target(2), later);
-
-        table.expire(start + FLOW_TIMEOUT);
-        assert!(idle.recv().await.is_none(), "the idle flow's queue closed");
-        assert!(
-            busy.try_recv()
-                .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
-        );
-        assert_eq!(table.next_expiry(), Some(later + FLOW_TIMEOUT));
-    }
-
-    #[tokio::test]
-    async fn at_the_bound_the_flow_used_longest_ago_ends() {
-        let start = Instant::now();
-        let mut table = Table::default();
-        let mut flows: Vec<_> = (0..MAX_ENTRIES)
-            .map(|nth| {
-                let port = u16::try_from(nth + 1).expect("a port");
-                let at = start + Duration::from_secs(u64::from(port));
-                open(&mut table, port, at).1
-            })
-            .collect();
-        table.used(&target(1), start + Duration::from_secs(1000));
-
-        let (_, _newest) = open(&mut table, 9999, start + Duration::from_secs(1001));
-        assert!(
-            flows[1].recv().await.is_none(),
-            "port 2 was used longest ago"
-        );
-        assert!(
-            flows[0]
-                .try_recv()
-                .is_err_and(|error| error == mpsc::error::TryRecvError::Empty)
-        );
-        assert_eq!(table.entries.len(), MAX_ENTRIES);
-    }
-}
+mod tests;

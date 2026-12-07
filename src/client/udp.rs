@@ -9,7 +9,8 @@
 //! target opens a flow to it, and the server's replies come back with a
 //! header that names the target as the client's datagrams did.
 //!
-//! * `table`: which targets have a flow, with the bound and the timeout.
+//! * `table`: which targets have a flow, with the bound, the timeout and its
+//!   timer.
 //! * `flow`: one target's CONNECT-UDP request.
 //!
 //! A flow needs a permit from the link, which allows
@@ -175,7 +176,6 @@ impl Association {
         let mut datagram = vec![0; MAX_UDP_PAYLOAD];
         let mut ignored = [0; 64];
         loop {
-            let expiry = self.table.next_expiry();
             tokio::select! {
                 // The association ends with its TCP connection. Bytes on it
                 // mean nothing.
@@ -197,9 +197,7 @@ impl Association {
                         self.table.ended(&target, id, outcome, Instant::now());
                     }
                 }
-                () = sleep_until(expiry) => {
-                    self.table.expire(Instant::now());
-                }
+                () = self.table.due() => self.table.expire(Instant::now()),
             }
         }
         // Each flow sees its queue close, or its next reply refused, and ends
@@ -296,13 +294,5 @@ impl Association {
             Ok(_) => self.record.received.add(reply.payload.len()),
             Err(_) => self.record.dropped.unsent += 1,
         }
-    }
-}
-
-/// Waits until `at`, or for ever when there is no `at`.
-async fn sleep_until(at: Option<Instant>) {
-    match at {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
     }
 }
