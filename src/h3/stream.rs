@@ -89,6 +89,25 @@ impl Resolver {
     ///
     /// The stream is the only thing a lapsed deadline ends: it is reset and
     /// stopped, and the connection carries on serving everything else on it.
+    ///
+    /// # A header section too large
+    ///
+    /// A 431 tells a client that overshot the advertised limit which of its requests to fix, where
+    /// a bare RESET_STREAM leaves it guessing. The receiving side is stopped, because the rest of
+    /// the section is what this server has declined to read. The answer then goes out and that
+    /// side is finished cleanly.
+    ///
+    /// The stop comes before the write, as in the other refusal writers
+    /// (`tunnel::status::refuse_with` and `accept_then_close`). A peer that grants no window can
+    /// hold the write for its whole idle timeout, and until the stop goes out quinn holds
+    /// everything that peer sent on the stream, up to `STREAM_RECEIVE_WINDOW` per stream and
+    /// `CONNECTION_RECEIVE_WINDOW` in aggregate. Stopping first limits that to the duration of the
+    /// parse.
+    ///
+    /// `Violation::field_section_too_large` marks the violations that get a 431 and lists their
+    /// sources. Everything else falls through to the bare reset `answer` gives it,
+    /// H3_EXCESSIVE_LOAD from `frame::MAX_SKIPPED_FRAMES` included. An escalated violation is
+    /// connection-class, and the test on that arm is then false.
     pub async fn resolve(self) -> Result<(Request, Stream), StreamError> {
         let Self {
             handle,
@@ -132,31 +151,13 @@ impl Resolver {
             //# willing to handle can send an HTTP 431 (Request Header
             //# Fields Too Large) status code ([RFC6585]).
             //
-            // A 431 tells a client that overshot the advertised limit which of
-            // its requests to fix, where a bare RESET_STREAM leaves it guessing.
-            // The receiving side is stopped, because the rest of the section is
-            // what this server has declined to read. The answer then goes out
-            // and that side is finished cleanly.
-            //
-            // The stop comes before the write, as in the other refusal writers
-            // (`tunnel::status::refuse_with` and `accept_then_close`). A peer
-            // that grants no window can hold the write for its whole idle
-            // timeout, and until the stop goes out quinn holds everything that
-            // peer sent on the stream, up to `STREAM_RECEIVE_WINDOW` per stream
-            // and `CONNECTION_RECEIVE_WINDOW` in aggregate. Stopping first
-            // limits that to the duration of the parse.
-            //
-            // `Violation::field_section_too_large` marks the violations that
-            // get a 431 and lists their sources. Everything else falls through
-            // to the bare reset `answer` gives it, H3_EXCESSIVE_LOAD from
-            // `frame::MAX_SKIPPED_FRAMES` included. An escalated violation is
-            // connection-class, and this test is then false.
-            //
-            // The write is bounded and, when the bound lapses, abandoned with
-            // a reset; [`Stream::respond_within`] says why.
+            // "A header section too large" above says which violations get the 431 and why the
+            // stop comes before the write.
             Err(frame::Error::Protocol(violation)) if violation.is_field_section_too_large() => {
                 stream.stop_receiving(violation.code());
 
+                // Bounded and, when the bound lapses, abandoned with a reset;
+                // [`Stream::respond_within`] says why.
                 if stream
                     .respond_within(Status::REQUEST_HEADER_FIELDS_TOO_LARGE, Fields::new())
                     .await

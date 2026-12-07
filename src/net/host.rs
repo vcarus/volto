@@ -120,7 +120,6 @@ fn limit_column(column: &str) -> Option<Option<u64>> {
 pub(crate) async fn connected_udp_socket(target: SocketAddr) -> io::Result<UdpSocket> {
     let target = SocketAddr::new(crate::policy::canonical(target.ip()), target.port());
 
-    // Bind a wildcard address of the same family as the target.
     let bind: SocketAddr = if target.is_ipv4() {
         (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
     } else {

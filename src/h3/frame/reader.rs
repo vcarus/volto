@@ -192,6 +192,11 @@ impl FrameReader {
     }
 
     /// Reads the next item, or `None` once the peer has finished cleanly.
+    ///
+    /// Each read is charged to tokio's cooperative budget, as a tokio socket read is: quinn's
+    /// reads charge nothing. A peer can keep a stream supplied, since reading it returns
+    /// flow-control credit, and a loop over this would then never return `Pending`. A task that
+    /// loop wakes waits in the worker's LIFO slot, which no other worker takes from, until it does.
     pub async fn next(&mut self) -> Result<Option<Item>, Error> {
         loop {
             if let Some(item) = self.try_next()? {
@@ -204,14 +209,8 @@ impl FrameReader {
             // One chunk while the read-ahead is off, which is what every
             // stream read before its request has been accepted gets; a
             // slot-full once it is on. Neither touches `self` until it
-            // completes, so dropping this future here loses nothing.
-            //
-            // Each read is charged to tokio's cooperative budget, as a tokio
-            // socket read is: quinn's reads charge nothing. A peer can keep a
-            // stream supplied, since reading it returns flow-control credit,
-            // and a loop over this would then never return `Pending`. A task
-            // that loop wakes waits in the worker's LIFO slot, which no other
-            // worker takes from, until it does.
+            // completes, so dropping this future here loses nothing. Each read is charged to
+            // tokio's cooperative budget; the doc above says why.
             match cooperative(self.recv.read()).await? {
                 Some(Taken::Chunk(chunk)) => self.decoder.push(chunk),
                 Some(Taken::Ahead) => {}

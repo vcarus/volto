@@ -405,6 +405,32 @@ impl Drop for Record<'_> {
 }
 
 /// Pumps client → target, adding to `carried` what each completed write took.
+///
+/// # The write's `select!`
+///
+/// The write is under the same signal as the read, because it is the half that can park
+/// indefinitely. A target that has stopped reading fills every buffer between here and it, and a
+/// teardown raised by the other pump would otherwise wait for that write to finish before the
+/// socket could be closed, which RFC 9114 §4.4 requires ([`abort_target`]) for as long as a target
+/// chooses to stall. `target_to_client` points here for this argument.
+///
+/// Abandoning `write_batch` part-way is acceptable here and only here. Every path that raises a
+/// teardown ends with the target socket reset, so the target never sees a truncated batch followed
+/// by more of the tunnel: it sees the end of the connection. Every path out of this arm but a
+/// completed write ends the pump, which drops `batch`.
+///
+/// The client's own RESET_STREAM is the third thing that can end the wait, and it needs a branch
+/// of its own: the read that would have met it as an error is not running while this write is,
+/// and a target that has stopped reading never ends the write. Without it the close §4.4 requires
+/// for a client reset would wait for the life of the QUIC connection, holding what the module
+/// doc's "What bounds the waits" lists.
+///
+/// That branch goes *last*. `biased` polls in order and stops at the first arm that is ready, so a
+/// write that completes on its first poll (the ordinary case, a target keeping up) never polls the
+/// watcher at all. It then never arms the timer `Reader::reset_by_peer` falls back on while the
+/// client's next chunks are already buffered in quinn. The watcher costs something only once the
+/// write is parked, which is the only state it is there for. Every watcher arm in both pumps goes
+/// last for this reason.
 async fn client_to_target(
     mut reader: Reader,
     tcp_write: OwnedWriteHalf,
@@ -449,39 +475,10 @@ async fn client_to_target(
                 // this write has finished.
                 gather(data, &mut reader, &mut batch);
 
-                // The write is under the same signal as the read, because it is
-                // the half that can park indefinitely. A target that has
-                // stopped reading fills every buffer between here and it, and a
-                // teardown raised by the other pump would otherwise wait for
-                // that write to finish before the socket could be closed, which
-                // RFC 9114 §4.4 requires ([`abort_target`]) for as long as a
-                // target chooses to stall. `target_to_client` points here for
-                // this argument.
-                //
-                // Abandoning `write_batch` part-way is acceptable here and only
-                // here. Every path that raises a teardown ends with the target
-                // socket reset, so the target never sees a truncated batch
-                // followed by more of the tunnel: it sees the end of the
-                // connection. Every path out of this arm but a completed write
-                // ends the pump, which drops `batch`.
-                //
-                // The client's own RESET_STREAM is the third thing that can
-                // end the wait, and it needs a branch of its own: the read
-                // that would have met it as an error is not running while this
-                // write is, and a target that has stopped reading never ends
-                // the write. Without it the close §4.4 requires for a client
-                // reset would wait for the life of the QUIC connection, holding
-                // what the module doc's "What bounds the waits" lists.
-                //
-                // That branch goes *last*. `biased` polls in order and stops at
-                // the first arm that is ready, so a write that completes on its
-                // first poll (the ordinary case, a target keeping up) never
-                // polls the watcher at all. It then never arms the timer
-                // `Reader::reset_by_peer` falls back on while the client's next
-                // chunks are already buffered in quinn. The watcher costs
-                // something only once the write is parked, which is the only
-                // state it is there for. Every watcher arm in both pumps goes
-                // last for this reason.
+                // "The write's `select!`" above says why each arm is here and why the watcher arms
+                // go last. The write is under the same signal as the read, because it is the half
+                // that can park indefinitely. Abandoning `write_batch` part-way is acceptable here
+                // and only here. The client's own RESET_STREAM needs a branch of its own.
                 let written = tokio::select! {
                     biased;
                     reason = torn_down(&mut teardown_rx) => break reason,

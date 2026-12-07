@@ -57,22 +57,38 @@ impl DatagramPath {
     /// Returns whether quinn took the packet, which is what the session's
     /// close line counts (D127). A packet quinn later evicts from its queue
     /// was taken, and is counted.
+    ///
+    /// # An oversized packet
+    ///
+    /// The QUIC datagram path. If the packet does not fit, it is dropped. RFC 9298 §6.1: "the UDP
+    /// proxy SHOULD NOT send the UDP payload in a DATAGRAM capsule, as that defeats the end-to-end
+    /// unreliability characteristic that methods such as Datagram Packetization Layer PMTU
+    /// Discovery (DPLPMTUD) depend on". The same paragraph goes on: "the UDP proxy SHOULD drop the
+    /// UDP payload and send an ICMP Packet Too Big message to the target". The drop is done. The
+    /// ICMP message is not sent, because sending one needs a raw socket, so that half of the SHOULD
+    /// is unmet by our choice. An oversized packet is lost the way a UDP packet on a too-small link
+    /// would be. What is negotiable is how loudly it is said; see [`Self::report_oversize`].
+    ///
+    /// # Send-buffer evictions
+    ///
+    /// quinn's `send_datagram` is `send(data, drop = true)`: when the outgoing queue would grow
+    /// past `datagram_send_buffer_size` it silently drops the *oldest* queued datagrams to make
+    /// room, saying so only in its own `trace!`. The `Blocked` error that would otherwise report it
+    /// is `unreachable!()` on this path, so the `debug!` for a failed send can never see this loss.
+    /// The remaining space, read before the send, is the only way to detect it (D72).
+    ///
+    /// The packet still goes out unchanged: the eviction was decided by how far behind the queue
+    /// already is, and holding this packet back would only trade a fresh datagram for a stale one.
+    /// The reading only decides what is logged.
+    ///
+    /// `datagram_send_buffer_space()` already excludes one datagram's own overhead, so
+    /// `len <= space` is quinn's own fit test.
     pub(super) fn send(&mut self, ctx: &Context, packets: &mut PacketBlock) -> bool {
         let encoded_len = packets.encoded_len();
 
         if encoded_len > self.limit {
-            // The QUIC datagram path. If the packet does not fit, it is dropped.
-            // RFC 9298 §6.1: "the UDP proxy SHOULD NOT send the UDP payload in
-            // a DATAGRAM capsule, as that defeats the end-to-end unreliability
-            // characteristic that methods such as Datagram Packetization Layer
-            // PMTU Discovery (DPLPMTUD) depend on". The same paragraph goes on:
-            // "the UDP proxy SHOULD drop the UDP payload and send an ICMP Packet
-            // Too Big message to the target". The drop is done. The ICMP
-            // message is not sent, because sending one needs a raw socket, so
-            // that half of the SHOULD is unmet by our choice. An oversized
-            // packet is lost the way a UDP packet on a too-small link would be.
-            // What is negotiable is how loudly it is said; see
-            // [`Self::report_oversize`].
+            // If the packet does not fit, it is dropped, and no capsule or ICMP message carries
+            // it; "An oversized packet" above says why.
             self.refresh_limit(ctx);
             if encoded_len > self.limit {
                 // Dropped before it is cut off the block, so its bytes go to
@@ -85,21 +101,9 @@ impl DatagramPath {
         }
 
         if !ctx.datagram_room.claim(encoded_len) {
-            // quinn's `send_datagram` is `send(data, drop = true)`: when the
-            // outgoing queue would grow past `datagram_send_buffer_size` it
-            // silently drops the *oldest* queued datagrams to make room, saying
-            // so only in its own `trace!`. The `Blocked` error that would
-            // otherwise report it is `unreachable!()` on this path, so the
-            // `debug!` below can never see this loss. The remaining space,
-            // read before the send, is the only way to detect it (D72).
-            //
-            // The packet still goes out unchanged: the eviction was decided by
-            // how far behind the queue already is, and holding this packet back
-            // would only trade a fresh datagram for a stale one. The reading
-            // only decides what is logged.
-            //
-            // `datagram_send_buffer_space()` already excludes one datagram's
-            // own overhead, so `len <= space` is quinn's own fit test.
+            // The remaining space, read before the send, is the only way to detect quinn's
+            // silent eviction (D72). It only decides what is logged; "Send-buffer evictions"
+            // above says why.
             let space = ctx.quic.datagram_send_buffer_space();
             ctx.datagram_room.reset(space, encoded_len);
             if encoded_len > space {

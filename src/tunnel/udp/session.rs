@@ -351,6 +351,25 @@ impl<'a> Session<'a> {
     }
 
     /// Pumps the session until it closes, one direction at a time.
+    ///
+    /// # The idle deadline
+    ///
+    /// The deadline covers *waiting for* one of the three sources, or for the stop, and nothing
+    /// else: all four awaits in the loop are cancel-safe (`DatagramReceiver::recv`, the socket's
+    /// `async_io` and the stream read all resume where they left off, and the kept `stopped` is
+    /// polled again), so an expiry cannot lose anything half-done. The socket's receive runs only
+    /// once the socket is ready, inside one poll, and the same `READABLE | ERROR` interest
+    /// `UdpSocket::recv` waits on is what wakes the session for an ICMP error queued on the socket.
+    ///
+    /// Handling the event is deliberately outside it: the capsule write in `forward_to_client` must
+    /// not be cancelled, and bounds itself (see there).
+    ///
+    /// A deadline rather than a per-wait timeout, because "idle" has to mean "no packet crossed the
+    /// proxy", not "no bytes arrived": [`Self::touch`] pushes it out when a payload reaches the
+    /// target or the target answers, and again when a capsule carrying the answer has been
+    /// written, and nothing else does. A wait re-armed by arrival alone would let a peer hold this
+    /// session's socket, buffers and tunnel slot for ever by sending bytes that complete nothing,
+    /// such as one byte a second into a capsule that never finishes.
     pub(super) async fn run(&mut self) {
         let stream_id = self.stream_id;
 
@@ -382,29 +401,9 @@ impl<'a> Session<'a> {
         tokio::pin!(idle);
 
         loop {
-            // The deadline covers *waiting for* one of the three sources, or
-            // for the stop, and nothing else: all four awaits below are
-            // cancel-safe (`DatagramReceiver::recv`, the socket's `async_io`
-            // and the stream read all resume where they left off, and the
-            // kept `stopped` is polled again), so an expiry here cannot
-            // lose anything half-done. The socket's receive runs only once the
-            // socket is ready, inside one poll, and the same `READABLE |
-            // ERROR` interest `UdpSocket::recv` waits on is what wakes the
-            // session for an ICMP error queued on the socket.
-            //
-            // Handling the event is deliberately outside it: the capsule write
-            // in `forward_to_client` must not be cancelled, and bounds itself
-            // (see there).
-            //
-            // A deadline rather than a per-wait timeout, because "idle" has to
-            // mean "no packet crossed the proxy", not "no bytes arrived":
-            // [`Self::touch`] pushes it out when a payload reaches the target
-            // or the target answers, and again when a capsule carrying the
-            // answer has been written, and nothing else does. A wait re-armed by
-            // arrival alone would let a peer hold this session's socket,
-            // buffers and tunnel slot for ever by sending bytes that complete
-            // nothing, such as one byte a second into a capsule that never
-            // finishes.
+            // The deadline covers *waiting for* one of the three sources, or for the stop, and
+            // nothing else; all four awaits below are cancel-safe. Handling the event is outside
+            // it. "The idle deadline" above says why.
             let sources = async {
                 tokio::select! {
                     payload = self.inbound.recv() => Event::Inbound(payload),
@@ -495,7 +494,6 @@ impl<'a> Session<'a> {
             }
             Event::Socket(Ok(len)) => self.forward_to_client(packets, len).await,
             Event::Socket(Err(error)) => {
-                // See `is_per_packet_error`.
                 let per_packet = is_per_packet_error(&error);
                 debug!(
                     stream_id = self.stream_id,

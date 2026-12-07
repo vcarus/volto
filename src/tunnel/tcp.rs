@@ -60,6 +60,23 @@ pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
 /// the stream. A proxy treats any error in the TCP connection, which includes
 /// receiving a TCP segment with the RST bit set, as a stream error of type
 /// H3_CONNECT_ERROR." See [`end_for_target_error`].
+///
+/// # The established line
+///
+/// The three times are what the client waited for on this side, beyond its own round trip.
+/// `resolve_ms` is the wait for a lookup slot plus the lookup, zero for an IP literal, and any
+/// later wait for the other family's lookup. `connect_ms` is the walk over the target's addresses
+/// up to the one that accepted, failed attempts included, less that later wait. `attempts` is how
+/// many of the target's addresses the walk started, the one that accepted included. A value above
+/// one says that an earlier address failed, or had not answered within
+/// `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128), or within
+/// `tunnel::REMEMBERED_ATTEMPT_DELAY` for an address that recently did not answer (D134).
+/// `setup_ms` runs from the start of this function to the later of two moments, the 200 having
+/// been written and the target having answered, so it holds both times. In RFC 9114 §4.4's order
+/// the later is the 200, and the rest is its write. With the 200 sent early (D135) the later is
+/// the target's answer, and the rest is the early write of the 200. Either way the line is written
+/// once the target has answered. With the 200 sent early, the client's first bytes travel during
+/// the connect, so only the part of `connect_ms` longer than the client's round trip delays them.
 async fn establish<D, F>(
     authority: &str,
     stream: &mut Stream,
@@ -208,25 +225,7 @@ where
         return None;
     }
 
-    // The three times are what the client waited for on this side, beyond its
-    // own round trip. `resolve_ms` is the wait for a lookup slot plus the
-    // lookup, zero for an IP literal, and any later wait for the other
-    // family's lookup. `connect_ms` is the walk over the target's addresses
-    // up to the one that accepted, failed attempts included, less that later
-    // wait. `attempts` is how many of the target's addresses the walk started,
-    // the one that accepted included. A value above one says that an earlier
-    // address failed, or had not answered within
-    // `tunnel::CONNECT_ATTEMPT_DELAY` of its start (D128), or within
-    // `tunnel::REMEMBERED_ATTEMPT_DELAY` for an address that recently did not
-    // answer (D134). `setup_ms` runs from
-    // the start of this function to the later of two moments, the 200 having
-    // been written and the target having answered, so it holds both times. In
-    // RFC 9114 §4.4's order the later is the 200, and the rest is its write.
-    // With the 200 sent early (D135) the later is the target's answer, and the
-    // rest is the early write of the 200. Either way the line is written once
-    // the target has answered. With the 200 sent early, the client's first
-    // bytes travel during the connect, so only the part of `connect_ms` longer
-    // than the client's round trip delays them.
+    // Written once the target has answered. "The established line" above defines its fields.
     info!(
         log_id = "rr3u3t70",
         remote = %ctx.remote,

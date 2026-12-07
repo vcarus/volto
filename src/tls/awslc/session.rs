@@ -315,6 +315,15 @@ struct OuterHello {
 /// A new session on the context of `origin`, on the side `origin` names, with
 /// the QUIC method table, the transport parameters `encoded`, and `shared` in
 /// its SSL's ex_data slot.
+///
+/// # The shed handshake configuration
+///
+/// On a server, libssl frees the handshake configuration (certificate and key references, ALPN
+/// list, local transport parameters, groups) once the handshake completes, since TLS 1.3 never
+/// renegotiates (`ssl_maybe_shed_handshake_config`). Every call this session makes afterwards
+/// reads `ssl->s3` or the established session, and a post-handshake message on a server ends in
+/// an alert (`tls13_post_handshake`), so none of them needs it. A client keeps its configuration:
+/// what it reads after the handshake has not been checked against a shed one.
 pub(super) fn start(
     origin: Origin,
     shared: Shared,
@@ -341,16 +350,8 @@ pub(super) fn start(
         match side {
             Side::Server => {
                 sys::SSL_set_accept_state(ssl.as_ptr());
-                // libssl frees the handshake configuration (certificate and
-                // key references, ALPN list, local transport parameters,
-                // groups) once the handshake completes, since TLS 1.3 never
-                // renegotiates (`ssl_maybe_shed_handshake_config`). Every call
-                // this session makes afterwards reads `ssl->s3` or the
-                // established session, and a post-handshake message on a
-                // server ends in an alert (`tls13_post_handshake`), so none of
-                // them needs it. A client keeps its configuration: what it
-                // reads after the handshake has not been checked against a
-                // shed one.
+                // On a server only, libssl frees the handshake configuration once the handshake
+                // completes; "The shed handshake configuration" above says why that is safe.
                 sys::SSL_set_shed_handshake_config(ssl.as_ptr(), 1);
             }
             Side::Client => sys::SSL_set_connect_state(ssl.as_ptr()),
@@ -608,6 +609,15 @@ impl crypto::Session for Session {
         self.handshaking
     }
 
+    /// Feeds `buf` to libssl, and returns `true` once the handshake data is ready.
+    ///
+    /// On a server, the handshake data is ready once libssl has processed the first ClientHello.
+    /// Under QUIC that always leaves a protocol selected: libssl negotiates ALPN before it can next
+    /// wait for input, and a ClientHello without a protocol in common fails before the check. The
+    /// server name is set earlier in the same step, so it never decides. On a client, a protocol
+    /// is selected once libssl has read the server's EncryptedExtensions, and a server that
+    /// selected none fails before the check (`ext_alpn_parse_serverhello` requires ALPN under
+    /// QUIC).
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
         let level = self.level;
         self.note_outer_hello(buf);
@@ -665,15 +675,7 @@ impl crypto::Session for Session {
         }
 
         if !self.got_handshake_data {
-            // On a server, the handshake data is ready once libssl has
-            // processed the first ClientHello. Under QUIC that always leaves a
-            // protocol selected: libssl negotiates ALPN before it can next
-            // wait for input, and a ClientHello without a protocol in common
-            // fails above. The server name is set earlier in the same step, so
-            // it never decides. On a client, a protocol is selected once
-            // libssl has read the server's EncryptedExtensions, and a server
-            // that selected none fails above (`ext_alpn_parse_serverhello`
-            // requires ALPN under QUIC).
+            // Ready once a protocol is selected, on either side; the doc above says why.
             if self.alpn().is_some() || !self.handshaking {
                 self.got_handshake_data = true;
                 return Ok(true);
@@ -703,6 +705,25 @@ impl crypto::Session for Session {
         )?))
     }
 
+    /// Moves the bytes queued at this level into `buf`, and returns the next level's keys once
+    /// both of its secrets are installed.
+    ///
+    /// # When the 1-RTT keys are handed over
+    ///
+    /// quinn takes both directions of a space in one `Keys`. libssl installs the server's 1-RTT
+    /// write secret with the server Finished (`do_send_server_finished`) and the 1-RTT read secret
+    /// only once the client's Finished is verified (`do_read_client_finished`), so the 1-RTT keys
+    /// are handed over then, a round trip after the write secret. The server therefore sends no
+    /// 0.5-RTT packet: its first NEW_CONNECTION_ID frames leave after the client's Finished. A
+    /// 1-RTT packet that arrives before the keys is discarded by quinn-proto (`unprotect_header`)
+    /// and sent again by the client. RFC 9001 §5.7 forbids decrypting it earlier in any case:
+    /// "Endpoints in either role MUST NOT decrypt 1-RTT packets from their peer prior to
+    /// completing the handshake."
+    ///
+    /// A client gets both 1-RTT secrets in one step. After the server's Finished is verified,
+    /// libssl writes the client's Finished and then installs the write and the read secret
+    /// together (`do_complete_second_flight`). That Finished is handed over here with the 1-RTT
+    /// keys, and it belongs to the Handshake space, as the comment on the queue says.
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {
         let mut shared = self.lock();
         // Bytes at this level belong to the space whose keys quinn holds, even
@@ -721,25 +742,8 @@ impl crypto::Session for Session {
             Level::Handshake => Level::Application,
             Level::EarlyData | Level::Application => return None,
         };
-        // quinn takes both directions of a space in one `Keys`. libssl installs
-        // the server's 1-RTT write secret with the server Finished
-        // (`do_send_server_finished`) and the 1-RTT read secret only once the
-        // client's Finished is verified (`do_read_client_finished`), so the
-        // 1-RTT keys are handed over then, a round trip after the write secret.
-        // The server therefore sends no 0.5-RTT packet: its first
-        // NEW_CONNECTION_ID frames leave after the client's Finished. A 1-RTT
-        // packet that arrives before the keys is discarded by quinn-proto
-        // (`unprotect_header`) and sent again by the client. RFC 9001 §5.7
-        // forbids decrypting it earlier in any case: "Endpoints in either role
-        // MUST NOT decrypt 1-RTT packets from their peer prior to completing
-        // the handshake."
-        //
-        // A client gets both 1-RTT secrets in one step. After the server's
-        // Finished is verified, libssl writes the client's Finished and then
-        // installs the write and the read secret together
-        // (`do_complete_second_flight`). That Finished is handed over here
-        // with the 1-RTT keys, and it belongs to the Handshake space, as
-        // above.
+        // quinn takes both directions of a space in one `Keys`, so the next level's keys are
+        // handed over once both its secrets are installed; the doc above says when that is.
         let i = next.index();
         // Taken together or not at all, so a lone secret waits for its pair.
         if shared.write[i].is_none() || shared.read[i].is_none() {

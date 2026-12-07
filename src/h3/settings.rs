@@ -74,6 +74,17 @@ pub struct Settings {
 
 /// Parses a SETTINGS payload (RFC 9114 §7.2.4) that an endpoint of `role`
 /// received.
+///
+/// At a server, RFC 9220 §3 gives `SETTINGS_ENABLE_CONNECT_PROTOCOL` the semantics it has in
+/// HTTP/2, where RFC 8441 §3 constrains the value ("The value of the parameter MUST be 0 or 1")
+/// but says of the direction a server receives it in:
+///
+//= https://www.rfc-editor.org/rfc/rfc8441#section-3
+//# Receipt of this parameter by a server does not have any impact.
+///
+/// So the setting has no meaning at a server, whatever its value. Nothing in RFC 9114 §7.2.4
+/// makes a malformed *value* of an otherwise ignored setting a connection error, and closing on
+/// one would drop tunnels over a field the server does not read. It is logged and ignored.
 pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings, Violation> {
     let mut settings = Settings::default();
 
@@ -114,21 +125,8 @@ pub(super) fn parse_settings(role: Role, mut payload: &[u8]) -> Result<Settings,
             SETTING_H3_DATAGRAM => settings.datagrams = boolean(identifier, value)?,
 
             // Recorded as it arrived, for the client half, which refuses a
-            // value other than 0 or 1 (`super::control`).
-            //
-            // At a server, RFC 9220 §3 gives this setting the semantics it
-            // has in HTTP/2, where RFC 8441 §3 constrains the value ("The
-            // value of the parameter MUST be 0 or 1") but says of the
-            // direction a server receives it in:
-            //
-            //= https://www.rfc-editor.org/rfc/rfc8441#section-3
-            //# Receipt of this parameter by a server does not have any impact.
-            //
-            // So the setting has no meaning at a server, whatever its value.
-            // Nothing in RFC 9114 §7.2.4 makes a malformed *value* of an
-            // otherwise ignored setting a connection error, and closing on
-            // one would drop tunnels over a field the server does not read.
-            // It is logged and ignored.
+            // value other than 0 or 1 (`super::control`). At a server a value
+            // other than 0 or 1 is logged and ignored; the doc above says why.
             SETTING_ENABLE_CONNECT_PROTOCOL => {
                 if role == Role::Server && value > 1 {
                     tracing::debug!(

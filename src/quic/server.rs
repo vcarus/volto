@@ -373,6 +373,15 @@ impl Server {
     ///
     /// Below the cap this is a configuration read and a length read and
     /// nothing else: every branch past the first belongs to a full server.
+    ///
+    /// # The count
+    ///
+    /// The roster rather than the `JoinSet`: a slot is entered before the QUIC handshake starts
+    /// and given up by a guard, so the roster counts exactly the connections that hold one. The
+    /// set is kept for draining, and its length *leads* the roster rather than trailing it. A task
+    /// that has finished but not been reaped has already dropped its registration, and an evicted
+    /// one leaves the roster before its task ends, so the set holds everything the roster does and
+    /// sometimes more.
     fn admit(&self, incoming: quicapi::Incoming) -> Option<quicapi::Incoming> {
         // Read per accepted connection rather than snapshotted before the
         // loop: `docs/deployment.md#reloading` promises a reload applies to
@@ -398,14 +407,8 @@ impl Server {
         // targets, so the saturation is never reached.
         let ceiling = usize::try_from(max_connections).unwrap_or(usize::MAX);
 
-        // The roster rather than the `JoinSet`: a slot is entered before the
-        // QUIC handshake starts and given up by a guard, so the roster counts
-        // exactly the connections that hold one. The set is kept for draining,
-        // and its length *leads* the roster rather than trailing it. A task
-        // that has finished but not been reaped has already dropped its
-        // registration, and an evicted one leaves the roster before its task
-        // ends, so the set holds everything the roster does and sometimes
-        // more.
+        // The roster counts exactly the connections that hold a slot; "The count" above says why
+        // the `JoinSet` is not asked.
         let live = self.roster.len();
         if live < ceiling {
             return Some(incoming);
@@ -512,28 +515,38 @@ impl Server {
     /// future drops the HTTP/3 connection, whose own `Drop` closes the QUIC
     /// connection with H3_NO_ERROR. Nothing went wrong; the slot was owed to
     /// somebody else.
+    ///
+    /// # The configuration snapshot
+    ///
+    /// Snapshotted per connection, not read live: a reload changes what new connections get, while
+    /// a connection already running keeps the credentials and policy it started with for its whole
+    /// life. Anything else would mean a tunnel's rules changing under it mid-transfer.
+    ///
+    /// The generation and the handshake's configuration come from one read of `Live`, so the pair
+    /// cannot straddle a `SIGHUP` (D22). The quinn half is handed to `Incoming::accept_with` rather
+    /// than left to quinn, because quinn would otherwise use the copy quinn-proto 0.11.x took from
+    /// the endpoint when this connection's first Initial arrived, which a `SIGHUP` in between makes
+    /// a generation old: `Incoming::accept()` passes no configuration, and
+    /// `proto::Endpoint::accept` then falls back to `incoming_buffer.server_config`
+    /// (`src/endpoint.rs`, `Endpoint::accept`, `server_config.unwrap_or_else(..)`).
+    ///
+    /// The accept is called before the task exists, and lock-free apart from the slot's read lock:
+    /// `Incoming::accept_with` answers the client's Initial before it returns, which the handshake
+    /// deadline above depends on.
+    ///
+    /// # Grading a close
+    ///
+    /// The grace flag is read once the connection has ended, so a connection that ended after the
+    /// drain closed it is graded as cut. An ending read after the flag counts as cut, whenever it
+    /// happened: a connection whose last tunnel ended by itself a moment before the grace ran out,
+    /// and whose task reads the flag after `drain` set it, is logged `grace_expired` too. Its
+    /// completed drain cannot be told from the one the endpoint's close causes without more
+    /// state, because both reach this task as the same `Ok(())`.
     fn serve(&self, incoming: quicapi::Incoming) -> impl std::future::Future<Output = ()> + use<> {
         let remote = incoming.remote_address();
 
-        // Snapshotted per connection, not read live: a reload changes what new
-        // connections get, while a connection already running keeps the
-        // credentials and policy it started with for its whole life. Anything else
-        // would mean a tunnel's rules changing under it mid-transfer.
-        //
-        // The generation and the handshake's configuration come from one read
-        // of `Live`, so the pair cannot straddle a `SIGHUP` (D22). The quinn
-        // half is handed to `Incoming::accept_with` rather than left to quinn,
-        // because quinn would otherwise use the copy quinn-proto 0.11.x took
-        // from the endpoint when this connection's first Initial arrived, which
-        // a `SIGHUP` in between makes a generation old: `Incoming::accept()`
-        // passes no configuration, and `proto::Endpoint::accept` then falls back
-        // to `incoming_buffer.server_config` (`src/endpoint.rs`,
-        // `Endpoint::accept`, `server_config.unwrap_or_else(..)`).
-        //
-        // Called here, before the task exists, and lock-free apart from the
-        // slot's read lock: `Incoming::accept_with` answers the client's Initial
-        // before it returns, which the handshake deadline in this function's
-        // doc depends on.
+        // Snapshotted per connection, not read live, from one read of `Live` (D22), and accepted
+        // here, before the task exists; "The configuration snapshot" above says why.
         let live = self.live();
         let generation = live.generation.clone();
         let accepted = incoming.accept_with(live.quic.clone());
@@ -602,15 +615,9 @@ impl Server {
                         Ok(()) => Ok(CloseReason::Drained),
                         Err(error) => graded(error),
                     };
-                    // Read once the connection has ended, so a connection
-                    // that ended after the drain closed it is graded as cut.
-                    // An ending read after the flag counts as cut, whenever it
-                    // happened: a connection whose last tunnel ended by itself
-                    // a moment before the grace ran out, and whose task reads
-                    // the flag after `drain` set it, is logged `grace_expired`
-                    // too. Its completed drain cannot be told from the one the
-                    // endpoint's close causes without more state, because both
-                    // reach this task as the same `Ok(())`.
+                    // Read once the connection has ended, so a connection that ended after the
+                    // drain closed it is graded as cut; "Grading a close" above says which
+                    // others are.
                     Some(if grace_expired.load(Ordering::Acquire) {
                         cut_by_the_grace(closed)
                     } else {
@@ -648,23 +655,30 @@ impl Server {
     /// A connection still open when the grace period ends is closed with the
     /// endpoint, and its task is then given the flush bound to write its
     /// closing line, which names the cut ([`CloseReason::GraceExpired`]).
+    ///
+    /// # Closing the listener
+    ///
+    /// New handshakes are stopped at the source. Packets for existing connections are unaffected.
+    /// A client that arrives now hears nothing and gives up at its own handshake timeout: the gate
+    /// is closed first, so the Stateless Reset quinn would send an Initial once the server
+    /// configuration is gone is never drawn (D106). The order of the two calls is load-bearing and
+    /// `Expected::close` says why.
+    ///
+    /// Both are made under the swap, because the latch this drain runs on is read by
+    /// `ReloadHandle::reload` as a plain predicate: without it a reload that had already passed
+    /// that read would install a server configuration after the drain's and re-open the listener
+    /// for the whole grace period. The guard is dropped explicitly and at once: it is a
+    /// `std::sync::Mutex` guard and the wait for the connections is an await, so it must not still
+    /// be alive there.
     async fn drain(&self, connections: &mut JoinSet<()>) {
-        // Stop new handshakes at the source. Packets for existing connections are
-        // unaffected. A client that arrives now hears nothing and gives up at
-        // its own handshake timeout: the gate is closed first, so the Stateless
-        // Reset quinn would send an Initial once the server configuration is
-        // gone is never drawn (D106). The order of the two calls is
-        // load-bearing and `Expected::close` says why.
-        //
-        // Under the swap, because the latch this drain runs on is read by
-        // `ReloadHandle::reload` as a plain predicate: without it a reload that
-        // had already passed that read would install a server configuration
-        // after this line and re-open the listener for the whole grace period.
-        // Dropped explicitly and at once: it is a `std::sync::Mutex` guard and
-        // the wait below is an await, so it must not still be alive there.
+        // Stop new handshakes at the source; "Closing the listener" above gives the order.
+        // Under the swap, so a reload cannot install a server configuration after this.
         let swapping = self.swap.hold();
+        // The gate first (D106).
         self.expected.close();
+        // The server configuration second.
         self.endpoint.set_server_config(None);
+        // At once: a `std::sync::Mutex` guard must not be alive at the await below.
         drop(swapping);
 
         let grace = self.shutdown_grace();
@@ -803,6 +817,12 @@ async fn establish(
 /// costs this server no crypto and no slot, and is what QUIC provides for the
 /// purpose.
 ///
+/// With quinn's `bloom` feature (on, see `Cargo.toml`) the server sends two NEW_TOKEN frames per
+/// validated connection, so a returning client arrives validated and evicts without a Retry. The
+/// round trip falls on first contacts and on expired or foreign tokens, and only while the server
+/// is full. A Retry that crosses a `SIGHUP` fails to decode, because `with_crypto` draws a fresh
+/// token key per configuration (D31).
+///
 /// `live` and `max_connections` are for the log lines.
 fn retry_or_refuse(incoming: quicapi::Incoming, live: usize, max_connections: u32) {
     //= https://www.rfc-editor.org/rfc/rfc9000#section-8.1
@@ -814,13 +834,6 @@ fn retry_or_refuse(incoming: quicapi::Incoming, live: usize, max_connections: u3
     //# during connection establishment with a Retry packet
     //# (see Section 8.1.2) or in a previous connection
     //# using the NEW_TOKEN frame (see Section 8.1.3).
-    //
-    // With quinn's `bloom` feature (on, see `Cargo.toml`) the server sends
-    // two NEW_TOKEN frames per validated connection, so a returning client
-    // arrives validated and evicts without a Retry. The round trip falls on
-    // first contacts and on expired or foreign tokens, and only while the
-    // server is full. A Retry that crosses a `SIGHUP` fails to decode,
-    // because `with_crypto` draws a fresh token key per configuration (D31).
 
     // Read before `retry()` or `refuse()` consumes the `Incoming`, so either
     // branch can still name the peer.

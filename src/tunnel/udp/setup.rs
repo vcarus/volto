@@ -25,6 +25,18 @@ pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 ///
 /// A step of its own so that what the setup holds (the host, the address
 /// lists, the other family's lookup) is dropped before the session starts.
+///
+/// # The walk
+///
+/// Connecting a UDP socket only asks the kernel for a route, so the first address with one wins
+/// and nothing later can correct the choice: the family order of resolution (D58) is the whole
+/// decision. The walk has no budget, and `connected_udp_socket` never waits, so the other
+/// family's lookup is never polled beside an attempt and is read only once every first address
+/// has failed (D123). For the same reason no attempt is ever in flight beside another, and
+/// `no_spare_slot` makes that a rule: the walk never starts an address beside another here (D128).
+/// No attempt is ever overtaken either, so there is nothing to remember, and `nothing_remembered`
+/// keeps resolution order (D134). The address of the last attempt travels with the error, for the
+/// RFC 9209 `next-hop` parameter.
 pub(super) async fn establish(
     req: &Request,
     stream: &mut Stream,
@@ -93,18 +105,8 @@ pub(super) async fn establish(
         }
     });
 
-    // Connecting a UDP socket only asks the kernel for a route, so the first
-    // address with one wins and nothing later can correct the choice: the
-    // family order of resolution (D58) is the whole decision. The walk has no
-    // budget, and `connected_udp_socket` never waits, so the other family's
-    // lookup is never polled beside an attempt and is read only once every
-    // first address has failed (D123). For the same reason no attempt is ever
-    // in flight beside another, and `no_spare_slot` makes that a rule: the
-    // walk never starts an address beside another here (D128). No attempt is
-    // ever overtaken either, so there is nothing to remember, and
-    // `nothing_remembered` keeps resolution order (D134). The address of the
-    // last attempt travels with the error, for the RFC 9209 `next-hop`
-    // parameter.
+    // The first address with a route wins, in the family order of resolution (D58); "The walk"
+    // above says why the walk has no budget, no spare slot and nothing remembered.
     let walk = tunnel::first_reachable_then(
         first,
         later,

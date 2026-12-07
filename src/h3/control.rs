@@ -751,18 +751,17 @@ pub(super) async fn serve_peer(handle: Handle, stopped: impl Future<Output = Str
 /// guaranteed is how fast this task gets through a flood: it is rescheduled
 /// like any other task, and datagrams the transport cannot hold meanwhile are
 /// dropped by quinn.
+///
+/// `cooperative` charges tokio's budget for each datagram read, as a tokio socket read would be
+/// charged. quinn's read is not a tokio resource and charges nothing. Without the charge, this
+/// loop runs without returning `Pending` for as long as datagrams are queued. The session task
+/// that `route_datagram` wakes is put in this worker's LIFO slot, and no other worker takes a task
+/// from that slot, so the session would not run until this loop stopped. With the charge, the
+/// read returns `Pending` once the budget is spent, so this task returns `Pending` too, the
+/// session can run, and the runtime polls this task again later.
 pub(super) async fn route_datagrams(handle: Handle) {
     loop {
-        // `cooperative` charges tokio's budget for each datagram read, as a
-        // tokio socket read would be charged. quinn's read is not a tokio
-        // resource and charges nothing. Without the charge, this loop runs
-        // without returning `Pending` for as long as datagrams are queued.
-        // The session task that `route_datagram` wakes is put in this
-        // worker's LIFO slot, and no other worker takes a task from that
-        // slot, so the session would not run until this loop stopped.
-        // With the charge, the read returns `Pending` once the budget is
-        // spent, so this task returns `Pending` too, the session can run, and
-        // the runtime polls this task again later.
+        // `cooperative` charges tokio's budget for each datagram read; the doc above says why.
         let datagram = match tokio::task::coop::cooperative(handle.quic.read_datagram()).await {
             Ok(datagram) => datagram,
             // The connection is gone; so is every session on it.

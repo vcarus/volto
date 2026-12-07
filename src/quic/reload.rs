@@ -157,6 +157,37 @@ impl ReloadHandle {
     /// Returns the newly applied configuration, or an error describing why the old
     /// one is still in force. Existing connections are deliberately unaffected:
     /// they keep the configuration they were accepted with (see `Server::serve`).
+    ///
+    /// # The order of the swaps
+    ///
+    /// The gate's policy goes first, and deliberately: between it and the endpoint's own
+    /// configuration the socket admits the new set of names while the endpoint still holds the
+    /// old certificate, which is a handshake that gets as far as the TLS layer and is refused
+    /// there. The other order would have the endpoint present the new certificate to a name the
+    /// socket still drops, which is the same refusal without the reply. The gate exists so that a
+    /// name it does not know gets no reply at all. A new ECH key is answered in between as well,
+    /// and the answer never carries an ECHConfigList. When the old configuration had a key, the
+    /// socket admits a flight that opens under the new key while libssl still holds the old one,
+    /// which does not accept it, and the TLS layer's second line refuses a ClientHello whose ECH
+    /// it did not accept before it sends anything. When the old configuration had no key, that
+    /// second line is off and libssl has no ECH keys, so it goes on with the outer ClientHello: the
+    /// outer name is judged by the old name list, and a name it admits gets an ordinary handshake
+    /// with the certificate. libssl sends retry configs only when it holds ECH keys, so that
+    /// handshake carries no ECHConfigList either.
+    ///
+    /// The slot goes second, as one write, so an accept reads the old pair or the new pair and
+    /// never one of each. An accept between the gate's list and the slot runs wholly on the old
+    /// generation, certificate included, which is the TLS refusal of the paragraph above for a
+    /// name only the new list admits. `set_server_config` goes after the slot so the endpoint never
+    /// holds a configuration the slot does not hold yet; an accept between the two states the new
+    /// configuration over an `Incoming` the endpoint's old copy opened, as for any handshake queued
+    /// before a reload.
+    ///
+    /// One flight can still be answered across this swap. A flight the gate admitted under a key
+    /// this reload removes, and whose datagrams quinn reads only after `set_server_config`,
+    /// reaches a libssl that no longer holds that key. libssl does not accept its ECH and the
+    /// ClientHello callback refuses it with an alert. The peer held a key the server accepted a
+    /// moment earlier, and the alert carries no ECHConfigList.
     pub fn reload(&self, path: &Path) -> Result<Arc<Config>> {
         // Parses, validates, and checks that the certificate files are readable.
         let config = Arc::new(Config::load(path)?);
@@ -192,46 +223,12 @@ impl ReloadHandle {
             bail!("the server is shutting down; the configuration was not reloaded");
         }
 
-        // Past this point nothing can fail, so the swaps cannot half-apply.
-        //
-        // The gate's policy goes first, and deliberately: between it and the
-        // endpoint's own configuration the socket admits the new set of names
-        // while the endpoint still holds the old certificate, which is a
-        // handshake that gets as far as the TLS layer and is refused there. The
-        // other order would have the endpoint present the new certificate to a
-        // name the socket still drops, which is the same refusal without the
-        // reply. The gate exists so that a name it does not know gets no reply
-        // at all. A new ECH key is answered in between as well, and the answer
-        // never carries an ECHConfigList. When the old configuration had a
-        // key, the socket admits a flight that opens under the new key while
-        // libssl still holds the old one, which does not accept it, and the TLS
-        // layer's second line refuses a ClientHello whose ECH it did not accept
-        // before it sends anything. When the old configuration had no key, that
-        // second line is off and libssl has no ECH keys, so it goes on with the
-        // outer ClientHello: the outer name is judged by the old name list, and
-        // a name it admits gets an ordinary handshake with the certificate.
-        // libssl sends retry configs only when it holds ECH keys, so that
-        // handshake carries no ECHConfigList either.
-        //
-        // The slot goes second, as one write, so an accept reads the old pair or
-        // the new pair and never one of each. An accept between the gate's list
-        // and the slot runs wholly on the old generation, certificate included,
-        // which is the TLS refusal of the paragraph above for a name only the
-        // new list admits. `set_server_config` goes after the slot so the
-        // endpoint never holds a configuration the slot does not hold yet; an
-        // accept between the two states the new configuration over an
-        // `Incoming` the endpoint's old copy opened, as for any handshake
-        // queued before a reload.
-        //
-        // One flight can still be answered across this swap. A flight the
-        // gate admitted under a key this reload removes, and whose datagrams
-        // quinn reads only after `set_server_config`, reaches a libssl that no
-        // longer holds that key. libssl does not accept its ECH and the
-        // ClientHello callback refuses it with an alert. The peer held a key
-        // the server accepted a moment earlier, and the alert carries no
-        // ECHConfigList.
+        // Past this point nothing can fail, so the swaps cannot half-apply. The gate's policy goes
+        // first; "The order of the swaps" above says why each goes where it does.
         self.expected.set(policy);
+        // The slot goes second, as one write, so an accept reads the old pair or the new pair.
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = live.clone();
+        // The endpoint's copy goes last, so it never holds a configuration the slot does not hold.
         self.endpoint.set_server_config(Some((*live.quic).clone()));
         drop(swapping);
 

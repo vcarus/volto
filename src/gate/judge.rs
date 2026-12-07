@@ -63,6 +63,17 @@ pub(super) enum Classified {
 ///
 /// `coalesced` asks for the Initial packets behind the first as well
 /// ([`coalesced_frames`]), which only the hold reads.
+///
+/// # A short Destination Connection ID
+///
+/// A Destination Connection ID under eight bytes is judged ahead of the decryption, as quinn
+/// judges it: `Endpoint::early_validate_first_packet` answers one with a CONNECTION_CLOSE before
+/// it opens the packet, and its one exemption needs the length of this endpoint's own IDs, which
+/// is eight. Nothing legitimate is this shape: a client's first Initial has at least eight bytes
+/// (RFC 9000 §7.2, quoted at `MIN_CLIENT_CONNECTION_ID`), and every later one, a Retry's included,
+/// carries the eight this endpoint chose. After the decryption, the shape that costs no
+/// cryptography (a 1200-byte Initial with a short ID and a payload nobody sealed) would pass,
+/// because a packet that fails decryption is passed.
 pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
     let Some(&first) = datagram.first() else {
         return Classified::Pass;
@@ -119,17 +130,8 @@ pub(super) fn classify(datagram: &[u8], coalesced: bool) -> Classified {
         return Classified::Pass;
     };
 
-    // Judged ahead of the decryption, as quinn judges it:
-    // `Endpoint::early_validate_first_packet` answers a Destination
-    // Connection ID under eight bytes with a CONNECTION_CLOSE before it
-    // opens the packet, and its one exemption needs the length of this
-    // endpoint's own IDs, which is eight. Nothing legitimate is this shape:
-    // a client's first Initial has at least eight bytes (RFC 9000 §7.2,
-    // quoted at `MIN_CLIENT_CONNECTION_ID`), and every later one, a Retry's
-    // included, carries the eight this endpoint chose. After the decryption,
-    // the shape that costs no cryptography (a 1200-byte Initial with a short
-    // ID and a payload nobody sealed) would pass, because a packet that fails
-    // decryption is passed.
+    // Judged ahead of the decryption, as quinn judges it; "A short Destination Connection ID"
+    // above says why.
     if header.dcid.len() < MIN_CLIENT_CONNECTION_ID {
         return Classified::Refuse(Refusal::ShortConnectionId(header.dcid.len()));
     }

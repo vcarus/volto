@@ -124,6 +124,16 @@ type Target = (
 
 /// The target of an extended CONNECT or an ordinary request, which are built
 /// the same way; only where the authority may come from differs.
+///
+/// One table serves both request shapes, because RFC 9114 §4.3.1's agreement rule (quoted in the
+/// body) is the same rule either way: an extended CONNECT is still an HTTP/3 request. RFC 8441 §4
+/// does not make :authority mandatory on a request carrying :protocol; it says what :authority
+/// means when it is present: "On requests bearing the :protocol pseudo-header field, the
+/// :authority pseudo-header field is interpreted according to Section 8.1.2.3 of \[RFC7540\]
+/// instead of Section 8.3 of that document."
+///
+/// The one requirement is RFC 9298 §3.4's, and it is connect-udp's alone; it is quoted on the
+/// arm that applies it.
 fn target_form(
     scheme: Option<Cow<'static, [u8]>>,
     authority: Option<Cow<'static, [u8]>>,
@@ -145,32 +155,18 @@ fn target_form(
     //# If these fields are present, they MUST NOT be empty. If both
     //# fields are present, they MUST contain the same value.
     //
-    // One table for both request shapes, because §4.3.1's agreement rule is
-    // the same rule either way: an extended CONNECT is still an HTTP/3
-    // request. RFC 8441 §4 does not make :authority mandatory on a request
-    // carrying :protocol; it says what :authority means when it is present:
-    //
-    //= https://www.rfc-editor.org/rfc/rfc8441#section-4
-    //# On requests bearing the :protocol pseudo-header field, the
-    //# :authority pseudo-header field is interpreted according to
-    //# Section 8.1.2.3 of [RFC7540] instead of Section 8.3 of that
-    //# document.
-    //
-    // The one requirement is RFC 9298 §3.4's, and it is connect-udp's
-    // alone:
-    //
-    //= https://www.rfc-editor.org/rfc/rfc9298#section-3.4
-    //# The :authority pseudo-header field SHALL contain the authority of
-    //# the UDP proxy.
-    //
-    // The comparison is exact, matching `tunnel::route`: a different case
-    // or spelling is an unsupported protocol, not a connect-udp request,
-    // and may name the proxy through Host.
+    // One table for both request shapes; the doc above says why.
     let named = match (authority.as_deref(), fields.get("host")) {
         (Some(authority), Some(host)) if authority != host.as_bytes() => {
             return Err(malformed(":authority and Host disagree"));
         }
         (Some(authority), _) => authority,
+        //= https://www.rfc-editor.org/rfc/rfc9298#section-3.4
+        //# The :authority pseudo-header field SHALL contain the authority of
+        //# the UDP proxy.
+        //
+        // The comparison is exact, matching `tunnel::route`: a different case or spelling is an
+        // unsupported protocol, not a connect-udp request, and may name the proxy through Host.
         (None, _) if protocol == Some(b"connect-udp".as_slice()) => {
             return Err(malformed("a connect-udp request without :authority"));
         }
@@ -353,6 +349,19 @@ fn percent_encoding_is_complete(component: &[u8]) -> bool {
 /// allocated becomes the stored name or value without a copy of its own; one
 /// with spare capacity, such as a Huffman decoder's output, is shrunk, which
 /// can reallocate. A static-table entry, a few bytes, is copied.
+///
+/// # Field value whitespace
+///
+/// RFC 9110 §5.5, quoted in the body, applies when a version of HTTP allows leading or trailing
+/// whitespace in a message. HTTP/3 is one of the versions that allows it: SP and HTAB are
+/// ordinary field-value octets on the wire (`FieldValue::parse` accepts them). It is excluded
+/// *here* so that every later reading evaluates the value the RFC says was sent. That covers the
+/// agreement between `:authority` and Host, and `crate::auth`, which would otherwise see " Basic
+/// ..." as a credential with no scheme and answer a well-formed request with a 407 that costs the
+/// peer an attempt.
+///
+/// Only SP and HTAB are stripped, and only from the ends. Trimming the wider ASCII whitespace set
+/// would strip a leading CR or LF as well, and those are the octets RFC 9114 §10.3 refuses.
 fn add_field(
     fields: &mut Fields,
     name: Cow<'static, [u8]>,
@@ -370,17 +379,8 @@ fn add_field(
     //# a field parsing implementation MUST exclude such whitespace prior to
     //# evaluating the field value.
     //
-    // HTTP/3 is one of the versions that allows it: SP and HTAB are ordinary
-    // field-value octets on the wire (`FieldValue::parse` accepts them). It is
-    // excluded *here* so that every later reading evaluates the value the RFC
-    // says was sent. That covers the agreement between `:authority` and Host,
-    // and `crate::auth`, which would otherwise see " Basic ..." as a credential
-    // with no scheme and answer a well-formed request with a 407 that costs the
-    // peer an attempt.
-    //
-    // Only SP and HTAB are stripped, and only from the ends. Trimming the wider
-    // ASCII whitespace set would strip a leading CR or LF as well, and those are
-    // the octets §10.3 refuses below.
+    // Only SP and HTAB are stripped, and only from the ends, here before any later reading; "Field
+    // value whitespace" above says why.
     //= https://www.rfc-editor.org/rfc/rfc9114#section-10.3
     //# Any request or response that contains a character not permitted in a
     //# field value MUST be treated as malformed.

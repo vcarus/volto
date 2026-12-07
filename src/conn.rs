@@ -98,6 +98,12 @@ pub(crate) struct Counts {
 /// blocking pool is not cut short by the abort: its slot travels with the
 /// thread (D90).
 ///
+/// The set is declared before the connection on purpose. Locals are dropped in reverse order, so
+/// on every way out the connection is closed first and the tasks are ended after it. Ended first,
+/// a task would drop its half of a request stream while the connection was still open, and quinn
+/// finishes a dropped send stream: the client could read a DATA frame cut short and then a clean
+/// end, which RFC 9114 §7.1 makes a connection error on its side.
+///
 /// # The unauthenticated bound
 ///
 /// A connection that has not authenticated has `SILENCE_FACTOR` idle timeouts
@@ -142,14 +148,8 @@ pub(crate) async fn handle(
 
     // Every request task of this connection. Dropping the set aborts what is
     // still running, so a request cannot outlive the connection it arrived on;
-    // see "# Request tasks" above.
-    //
-    // Declared before the connection on purpose. Locals are dropped in reverse
-    // order, so on every way out the connection is closed first and the tasks
-    // are ended after it. Ended first, a task would drop its half of a request
-    // stream while the connection was still open, and quinn finishes a dropped
-    // send stream: the client could read a DATA frame cut short and then a
-    // clean end, which RFC 9114 §7.1 makes a connection error on its side.
+    // see "# Request tasks" above. Declared before the connection on purpose, so the connection
+    // is closed first and the tasks are ended after it.
     let mut requests = JoinSet::new();
 
     // One idle timeout for the whole HTTP/3 handshake, the same value
@@ -517,6 +517,15 @@ fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
 /// Checks the request's credentials, and answers it when they fail.
 ///
 /// `true` means the request may go on to the route and the quota.
+///
+/// # Counting a failure
+///
+/// Guessing should cost a handshake every few attempts rather than being free for the life of one
+/// connection. A failure is counted before the answer goes out: what is counted is a wrong guess,
+/// not the peer having been told about it. With the count after the write, a peer that grants no
+/// flow-control window would never reach it and would guess for free until it ran out of streams.
+/// The close is decided there too, before the 407 is written, so a peer that will not take the
+/// answer cannot keep the connection for another idle timeout while the write waits on it.
 async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stream) -> bool {
     let stream_id = stream.id();
 
@@ -566,19 +575,10 @@ async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stre
                 "authentication failed"
             );
 
-            // Guessing should cost a handshake every few attempts rather than
-            // being free for the life of one connection. Counted before the
-            // answer goes out: what is counted is a wrong guess, not the peer
-            // having been told about it. With the count after the write, a
-            // peer that grants no flow-control window would never reach it and
-            // would guess for free until it ran out of streams. The close is
-            // decided here too, before the 407 is written, so a peer that will
-            // not take the answer cannot keep the connection for another idle
-            // timeout while the write waits on it.
-            //
-            // One charge per refused value, each to the user-id that value
-            // claimed (`auth::MAX_CREDENTIAL_VALUES`). Every value is charged
-            // before the answer is decided, so `|` rather than `||`.
+            // Counted, and the close decided, before the 407 is written; "Counting a failure"
+            // above says why. One charge per refused value, each to the user-id that value
+            // claimed (`auth::MAX_CREDENTIAL_VALUES`). Every value is charged before the answer
+            // is decided, so `|` rather than `||`.
             let mut spent = false;
             for claim in denials.claims() {
                 spent |= context.record_auth_failure(claim);

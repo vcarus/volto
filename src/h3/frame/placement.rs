@@ -78,6 +78,13 @@ fn unexpected(detail: &'static str) -> Violation {
 /// frame. Only the two control-stream kinds read it; the comments in the
 /// [`StreamKind::ServerControl`] arm state the ordering, which `it_frameseq`
 /// models.
+///
+/// The control stream's first-frame rule (RFC 9114 §6.2.1) is decided before the length cap and
+/// before any payload is parsed. Otherwise an oversized HEADERS or PUSH_PROMISE sent first would
+/// get the cap's stream error (a 431 where the connection must close), a malformed first GOAWAY or
+/// MAX_PUSH_ID would get its payload error where §6.2.1 has already decided the frame, and an
+/// unknown first frame declaring 2^62-1 bytes would be skipped for as long as the peer kept
+/// sending.
 pub(super) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> Option<Violation> {
     match stream {
         // Nothing: the permissive kind, built for a client's response stream.
@@ -91,16 +98,10 @@ pub(super) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //# type, this MUST be treated as a connection error of type
             //# H3_MISSING_SETTINGS.
             //
-            // The first frame's type is in its header, so this is decided
-            // before the length cap and before any payload is parsed, for
-            // every type. Otherwise an oversized HEADERS or PUSH_PROMISE sent
-            // first would get the cap's stream error (a 431 where the
-            // connection must close), a malformed first GOAWAY or MAX_PUSH_ID
-            // would get its payload error where §6.2.1 has already decided the
-            // frame, and an unknown first frame declaring 2^62-1 bytes would
-            // be skipped for as long as the peer kept sending. The first
-            // SETTINGS is the frame this stream is waiting for, so it is
-            // exempt here and its payload is parsed.
+            // The first frame's type is in its header, so this is decided before the length cap
+            // and before any payload is parsed, for every type; the doc above says what the other
+            // order would do. The first SETTINGS is the frame this stream is waiting for, so it
+            // is exempt here and its payload is parsed.
             if !settings_seen && kind != SETTINGS {
                 return Some(Violation::connection(
                     Code::H3_MISSING_SETTINGS,
