@@ -219,10 +219,10 @@ mimalloc = { version = "0.1", default-features = false }
 nix = { version = "0.32", default-features = false, features = ["net"] }
 # The client's Network.framework datapath: QUIC datagrams through
 # Network.framework flows in place of a UDP socket (`src/quic/nw.rs`), chosen by
-# `[server] datapath` in bauta's file. It also writes a UDP association's
-# replies several per system call with `sendmsg_x` (`src/client/udp.rs`). The
-# crate holds the FFI and the C shim, so `src/` gains no `unsafe` and no build
-# script. macOS only, so no Linux build compiles it.
+# `[server] datapath` in bauta's file. The crate also holds `sendmsg_x`, with
+# which `src/client/udp.rs` writes a UDP association's replies several per
+# system call. It holds the FFI and the C shim, so `src/` gains no `unsafe` and
+# no build script. macOS only, so no Linux build compiles it.
 volto-nwflow = { path = "nwflow" }
 
 # The volto half of the QPACK/Huffman differential oracle: a filter that turns
