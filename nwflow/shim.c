@@ -13,6 +13,7 @@
 
 #include <Block.h>
 #include <Network/Network.h>
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -187,6 +188,14 @@ static int require_interface_type(nw_parameters_t params, unsigned index) {
     return 1;
 }
 
+/* Whether ip is in 127.0.0.0/8 or is ::1. */
+static int is_loopback(const char *ip) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, ip, &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
+    return inet_pton(AF_INET6, ip, &v6) == 1 && IN6_IS_ADDR_LOOPBACK(&v6);
+}
+
 nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interface,
                     unsigned recv_outstanding, const struct nwshim_callbacks *cb) {
     if (!remote_ip || !cb || recv_outstanding == 0) {
@@ -208,6 +217,11 @@ nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interf
         nw_release(remote);
         return NULL;
     }
+    /* With no network the framework puts a flow that requires no interface on
+     * the loopback interface, reports it ready and viable, and never moves it
+     * off when the network returns. Without loopback such a flow waits. */
+    if (!interface && !is_loopback(remote_ip))
+        nw_parameters_prohibit_interface_type(params, nw_interface_type_loopback);
     nw_protocol_stack_t stack = nw_parameters_copy_default_protocol_stack(params);
     nw_protocol_options_t ip = nw_protocol_stack_copy_internet_protocol(stack);
     nw_ip_options_set_disable_fragmentation(ip, true);

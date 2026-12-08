@@ -1,7 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Wake;
+use std::time::Duration;
 
+use nix::net::if_::InterfaceFlags;
 use volto_nwflow::Path;
 
 use super::*;
@@ -285,4 +287,43 @@ fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
         ),
         "{got:?}"
     );
+}
+
+/// A flow that names no interface, to this machine's own address on an interface that is not
+/// loopback, waits. Only the loopback interface reaches that address, and a flow to an address that
+/// is not loopback must not run over it. The interface is not point-to-point either, because the
+/// framework sends to the own address of a tunnel interface over that tunnel.
+#[tokio::test]
+async fn a_flow_with_no_interface_to_an_own_address_waits_instead_of_taking_loopback() {
+    let own = nix::ifaddrs::getifaddrs().unwrap().find_map(|found| {
+        let flags = found.flags;
+        let skip = InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT;
+        if !flags.contains(InterfaceFlags::IFF_UP) || flags.intersects(skip) {
+            return None;
+        }
+        Some(found.address?.as_sockaddr_in()?.ip())
+    });
+    let Some(own) = own else {
+        eprintln!(
+            "skipped: no IPv4 address on an interface that is up, not loopback and not point-to-point"
+        );
+        return;
+    };
+    let (reports, mut inbox) = mpsc::unbounded_channel();
+    let target = Target {
+        remote: SocketAddr::new(own.into(), 9),
+        interface: None,
+    };
+    let _socket = NwSocket::open(target, FIRST_FLOW, reports).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, report) = inbox.recv().await.expect("the socket is open");
+            if let Report::Event(event @ (Event::Ready(_) | Event::Waiting(_))) = report {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a ready or waiting state within 5 s");
+    assert!(matches!(first, Event::Waiting(_)), "{first:?}");
 }

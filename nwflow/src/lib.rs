@@ -174,7 +174,8 @@ impl<H: Handler> Flow<H> {
     ///
     /// With `interface`, the flow is held to that interface's type (Wi-Fi, wired, cellular or
     /// loopback): the framework has no public call that requires one interface by its index without
-    /// a path update first.
+    /// a path update first. Without `interface`, a flow to an address that is not loopback is kept
+    /// off the loopback interface.
     ///
     /// # Errors
     ///

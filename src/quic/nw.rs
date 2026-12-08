@@ -2,11 +2,13 @@
 //! `[server] datapath = "network-framework"` chooses, which is macOS's default.
 //!
 //! An [`NwSocket`] is one flow to a [`Target`] for its whole life: the server's address, and the
-//! interface the flow is held to, if any. `try_send` copies a datagram into a bounded queue and
-//! returns; a drain on the flow's queue sends what is queued in one batch, so no send runs under
-//! quinn's connection lock. The flow's queue copies each received datagram into a bounded ring, and
-//! `poll_recv` copies it out. A datagram for any address but the target's is dropped. One datagram
-//! per transmit and per receive, no ECN either way.
+//! interface the flow is held to, if any. A flow held to no interface is kept off the loopback
+//! interface unless the server's address is a loopback address, so with no network it waits.
+//! `try_send` copies a datagram into a bounded queue and returns; a drain on the flow's queue sends
+//! what is queued in one batch, so no send runs under quinn's connection lock. The flow's queue
+//! copies each received datagram into a bounded ring, and `poll_recv` copies it out. A datagram for
+//! any address but the target's is dropped. One datagram per transmit and per receive, no ECN
+//! either way.
 //!
 //! The endpoint is built on a plain socket, and a first flow takes over by
 //! `rebind_abstract`: at once for a server given as an IP address, and at the
