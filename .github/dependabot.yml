@@ -15,8 +15,9 @@
 # so the lockfiles are refreshed by hand (`cargo update`, root and fuzz/) before
 # a release.
 #
-# Every dependency PR passes the full CI suite (Linux) before it is merged;
-# macOS is judged by the local suite on the dev host.
+# Every dependency PR passes the full CI suite (Linux) before it is merged.
+# The suite on macOS runs in macos.yml, which is no required check, and macOS
+# is also judged by the local suite on the dev host.
 #
 # A pull request that changes only the manifests of the three interop clients
 # is merged by GitHub once the required checks pass

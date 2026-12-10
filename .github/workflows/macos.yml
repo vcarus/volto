@@ -1,0 +1,156 @@
+name: macOS
+
+# The suite on macOS and the universal build of `bauta`, on hosted macOS
+# runners. They are not in ci.yml, because release.yml publishes a tag only
+# when the push run of ci.yml on the tagged commit concluded `success`, and a
+# job that is never started fails its run.
+#
+# On 2026-12-10 and 2026-12-11 the two jobs ran in ci.yml. `test-macos` passed
+# in about 8 minutes and `bauta-macos` in about 3 with a warm cache. Three of
+# nine macOS jobs were never started: GitHub cancelled each after 15 minutes
+# with the annotation "The job was not acquired by Runner of type hosted even
+# after multiple attempts" and the notice "Due to capacity constraints, jobs
+# targeting macOS arm64 runners may experience longer queue times." At that
+# rate about every second push to main had a red ci.yml run, and the release
+# gate refused a tag for a reason that was not a defect.
+#
+# In this workflow the supply of hosted macOS runners cannot hold a release
+# or turn ci.yml red. A macOS failure is the red run of this workflow on the
+# commit, and the release checklist reads that run by hand.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# As in ci.yml: a new push to a pull request supersedes its running check, and
+# on main every commit keeps its own run, so the run the release checklist
+# reads for a tagged commit is never cancelled by a later push.
+concurrency:
+  group: macos-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs, as in ci.yml, whose header says why.
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in ci.yml: nothing here is an incremental rebuild, and the cache is
+  # smaller without the artefacts.
+  CARGO_INCREMENTAL: 0
+
+# `test-macos` carries the `timeout-minutes: 15` of ci.yml's jobs, and
+# `bauta-macos` says why it carries 30. Without a limit a hung job holds its
+# runner for GitHub's default of six hours.
+
+jobs:
+  test-macos:
+    # macOS is the development host, and `bauta` is a macOS program first: its
+    # datagrams go over Network.framework through `nwflow/`. The code under
+    # `cfg(target_os = "macos")`, `src/quic/nw/` among it, compiles and runs on
+    # no Linux runner. This job runs what the development host runs: the
+    # crate's suite, the tests and clippy of `nwflow/`, which is no workspace
+    # member, so the root `cargo test` does not run its tests, and the crate's
+    # clippy.
+    #
+    # Cache, toolchain and timeout are those of `test` in ci.yml, and like
+    # `test` it runs on every push and pull request. No `paths` filter: the
+    # release checklist reads the run of this workflow on the tagged commit,
+    # so every push to main needs one.
+    #
+    # Nothing is installed to build. The cmake-libclang action is for Ubuntu.
+    # The hosted macOS image carries cmake, which AWS-LC's build runs, and
+    # Xcode, whose toolchain holds the libclang that bindgen loads.
+    #
+    # Not a required check of the branch protection, and release.yml does not
+    # read this workflow. The header says why.
+    name: test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The image's only bash is the 3.2 of macOS. `it_installer` records the
+      # commands the installer finds missing through `command_not_found_handle`,
+      # which bash runs from 4.0 on, and fails by name on an older one.
+      - run: brew install bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+      - run: cargo test --locked
+        env:
+          # As in `test` in ci.yml: on a push to this repository the scrub
+          # gate fails without the list.
+          VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
+      # `nwflow/` commits no Cargo.lock (.gitignore says why), so these two
+      # resolve its one build dependency, `cc`, and cannot pass `--locked`.
+      - run: cargo test --manifest-path nwflow/Cargo.toml
+      - run: cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
+      # The `clippy` job of ci.yml lints on Linux, where the code under
+      # `cfg(target_os = "macos")` is not compiled.
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+  bauta-macos:
+    # `bauta` is a macOS program first and no release carries it. This job
+    # builds it in the release profile for both Mac architectures, joins the
+    # two into one universal binary, runs it, and keeps it as an artifact of
+    # the run. release.yml does not read the artifact, and no release, no
+    # SHA256SUMS and no signature covers it.
+    #
+    # A job beside `test-macos` rather than steps in it, so the two release
+    # builds run in parallel with the suite rather than after it.
+    name: bauta (universal macOS)
+    runs-on: macos-latest
+    # The release profile is fat LTO with one codegen unit, and the two
+    # targets share no build artefact. On a 4-core Intel development host, the
+    # x86_64 target took 6 min 31 s with only its small crates already built:
+    # AWS-LC, the crate and the link. The runner is assumed to take as long
+    # per target, so two cold targets come near 15 minutes.
+    timeout-minutes: 30
+    env:
+      # Without it, rustc declares its own floor for each target (10.12 for
+      # x86_64, 11.0 for aarch64), while cc and cmake compile `nwflow/shim.c`
+      # and AWS-LC for the SDK of the build host, so the binary declares a
+      # minimum its C code was not compiled for. 11.0 is the lowest value
+      # aarch64 accepts, and it is above the 10.14 that the Network.framework
+      # calls of the shim need. nwflow/build.rs turns warnings into errors, so
+      # a call newer than this target fails the build.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --bin bauta --target aarch64-apple-darwin
+      - run: cargo build --release --locked --bin bauta --target x86_64-apple-darwin
+      # The runner starts its own architecture's slice, so `--version` proves
+      # that one runs, and `lipo -archs` that both slices are there. The
+      # archive keeps the executable bit, which the artifact upload drops.
+      - name: Join, check and pack the universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/bauta \
+            target/x86_64-apple-darwin/release/bauta \
+            -output dist/bauta
+          archs="$(lipo -archs dist/bauta)"
+          case "$archs" in
+            "x86_64 arm64" | "arm64 x86_64") ;;
+            *) echo "::error::the universal bauta carries ${archs}, not x86_64 and arm64" >&2; exit 1 ;;
+          esac
+          file dist/bauta
+          dist/bauta --version
+          tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bauta-universal-apple-darwin
+          path: bauta-universal-apple-darwin.tar.gz
+          if-no-files-found: error

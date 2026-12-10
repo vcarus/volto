@@ -1,16 +1,5 @@
 name: CI
 
-# release.yml publishes a tag only when the push run of this workflow on the
-# tagged commit concluded `success`, and that conclusion covers every job in
-# the file. So a job belongs here when its failure is to hold a release. The
-# macOS jobs are here for that reason: macOS must stay green, and a failure
-# seen only on the Mac is a defect of the release as much as one seen on
-# Linux. A red macOS job makes the gate refuse the tag. A macOS job still
-# queued or running makes the gate fail as unfinished, and the release
-# workflow is re-run once the job is green. In a workflow of their own the
-# jobs would hold no release, and a macOS failure would again reach a tag
-# unseen.
-
 on:
   push:
     branches: [main]
@@ -44,11 +33,10 @@ env:
   # why they all pass `--locked`.
   CARGO_INCREMENTAL: 0
 
-# Every job carries `timeout-minutes: 15`, except `interop` and
-# `bauta-macos`, which say why they carry 20 and 30. The longest Linux job,
-# `test`, takes about four minutes, and without a limit a hung test holds its
-# runner for GitHub's default of six hours while a release waits on the
-# result.
+# Every job carries `timeout-minutes: 15`, except `interop`, which says why
+# it carries 20. The longest job, `test`, takes about four minutes, and
+# without a limit a hung test holds its runner for GitHub's default of six
+# hours while a release waits on the result.
 
 jobs:
   fmt:
@@ -262,8 +250,8 @@ jobs:
 
   test:
     # Linux is the deployment target and the only platform a release is built
-    # for. `test-macos` below runs the suite on macOS. The job keeps the name
-    # the branch protection requires.
+    # for. The suite on macOS runs in macos.yml, whose header says why it is
+    # not here. The job keeps the name the branch protection requires.
     name: test (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -287,115 +275,6 @@ jobs:
           # instead, so a missing or renamed secret cannot quietly disarm it.
           VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
 
-  test-macos:
-    # macOS is the development host, and `bauta` is a macOS program first: its
-    # datagrams go over Network.framework through `nwflow/`. The code under
-    # `cfg(target_os = "macos")`, `src/quic/nw/` among it, compiles and runs on
-    # no Linux runner. This job runs what the development host runs: the
-    # crate's suite, the tests and clippy of `nwflow/`, which is no workspace
-    # member, so the root `cargo test` does not run its tests, and the crate's
-    # clippy.
-    #
-    # Cache, toolchain and timeout are those of `test`, and like `test` it runs
-    # on every push and pull request. No `paths` filter: `on.paths` is
-    # workflow-scoped, and the release gate needs a run of this workflow on
-    # every push to main.
-    #
-    # Nothing is installed to build. The cmake-libclang action is for Ubuntu.
-    # The hosted macOS image carries cmake, which AWS-LC's build runs, and
-    # Xcode, whose toolchain holds the libclang that bindgen loads.
-    #
-    # Not a required check of the branch protection. It holds a release
-    # through the gate the header describes.
-    name: test (macos-latest)
-    runs-on: macos-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The image's only bash is the 3.2 of macOS. `it_installer` records the
-      # commands the installer finds missing through `command_not_found_handle`,
-      # which bash runs from 4.0 on, and fails by name on an older one.
-      - run: brew install bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-      - run: cargo test --locked
-        env:
-          # As in `test`: on a push to this repository the scrub gate fails
-          # without the list.
-          VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
-      # `nwflow/` commits no Cargo.lock (.gitignore says why), so these two
-      # resolve its one build dependency, `cc`, and cannot pass `--locked`.
-      - run: cargo test --manifest-path nwflow/Cargo.toml
-      - run: cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
-      # The `clippy` job lints on Linux, where the code under
-      # `cfg(target_os = "macos")` is not compiled.
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-  bauta-macos:
-    # `bauta` is a macOS program first and no release carries it. This job
-    # builds it in the release profile for both Mac architectures, joins the
-    # two into one universal binary, runs it, and keeps it as an artifact of
-    # the run. release.yml does not read the artifact, and no release, no
-    # SHA256SUMS and no signature covers it.
-    #
-    # A job beside `test-macos` rather than steps in it, so the two release
-    # builds run in parallel with the suite rather than after it.
-    name: bauta (universal macOS)
-    runs-on: macos-latest
-    # The release profile is fat LTO with one codegen unit, and the two
-    # targets share no build artefact. On a 4-core Intel development host, the
-    # x86_64 target took 6 min 31 s with only its small crates already built:
-    # AWS-LC, the crate and the link. The runner is assumed to take as long
-    # per target, so two cold targets come near 15 minutes.
-    timeout-minutes: 30
-    env:
-      # Without it, rustc declares its own floor for each target (10.12 for
-      # x86_64, 11.0 for aarch64), while cc and cmake compile `nwflow/shim.c`
-      # and AWS-LC for the SDK of the build host, so the binary declares a
-      # minimum its C code was not compiled for. 11.0 is the lowest value
-      # aarch64 accepts, and it is above the 10.14 that the Network.framework
-      # calls of the shim need. nwflow/build.rs turns warnings into errors, so
-      # a call newer than this target fails the build.
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release --locked --bin bauta --target aarch64-apple-darwin
-      - run: cargo build --release --locked --bin bauta --target x86_64-apple-darwin
-      # The runner starts its own architecture's slice, so `--version` proves
-      # that one runs, and `lipo -archs` that both slices are there. The
-      # archive keeps the executable bit, which the artifact upload drops.
-      - name: Join, check and pack the universal binary
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          lipo -create \
-            target/aarch64-apple-darwin/release/bauta \
-            target/x86_64-apple-darwin/release/bauta \
-            -output dist/bauta
-          archs="$(lipo -archs dist/bauta)"
-          case "$archs" in
-            "x86_64 arm64" | "arm64 x86_64") ;;
-            *) echo "::error::the universal bauta carries ${archs}, not x86_64 and arm64" >&2; exit 1 ;;
-          esac
-          file dist/bauta
-          dist/bauta --version
-          tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: bauta-universal-apple-darwin
-          path: bauta-universal-apple-darwin.tar.gz
-          if-no-files-found: error
-
   interop:
     # Cross-implementation checks. `cargo test` has volto on both ends: its
     # client (`tests/common/h3client.rs`) is built on the server's own codec, so the two agree by construction even
@@ -410,7 +289,8 @@ jobs:
     # around: it drives bauta, the crate's own client, against a quic-go server.
     #
     # Linux only: this is about the protocol on the wire, not about the host, and
-    # the platforms are covered by the two `test` jobs above.
+    # the platforms are covered by the `test` job above and by the macOS suite
+    # in macos.yml.
     #
     # The name lists no client, so adding one does not change it. Branch
     # protection names this string as a required check, and a job under any

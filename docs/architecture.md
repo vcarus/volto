@@ -262,14 +262,14 @@ cargo test --locked --test it_stress -- --ignored  # the heavy load tier
 
 `run-local.sh` lists what it needs in its header: Go, Python, OpenSSL, and a C toolchain with cmake for the curl build.
 
-CI runs the suite on both systems, in the `test` and `test-macos` jobs of `ci.yml`. `nwflow/` is no workspace member, so the root `cargo test` does not run its tests. The macOS job runs them, and clippy on that crate, by its own manifest, and then the root crate's clippy, since the `clippy` job compiles no code under `cfg(target_os = "macos")`:
+CI runs the suite on both systems, in the `test` job of `ci.yml` and the `test-macos` job of `macos.yml`. The macOS jobs are a workflow of their own because the release gate reads `ci.yml` alone, and a hosted macOS job that GitHub never starts would fail that run and refuse a tag for a reason that is not a defect. `nwflow/` is no workspace member, so the root `cargo test` does not run its tests. The macOS job runs them, and clippy on that crate, by its own manifest, and then the root crate's clippy, since the `clippy` job compiles no code under `cfg(target_os = "macos")`:
 
 ```sh
 cargo test --manifest-path nwflow/Cargo.toml
 cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
 ```
 
-The `bauta-macos` job of `ci.yml` builds `bauta` in the release profile for `aarch64-apple-darwin` and `x86_64-apple-darwin`, with `MACOSX_DEPLOYMENT_TARGET` at 11.0, and joins the two with `lipo -create` into one universal binary. It checks the result with `lipo -archs` and by running `bauta --version`, and keeps it as an artifact of the workflow run. No release carries it.
+The `bauta-macos` job of `macos.yml` builds `bauta` in the release profile for `aarch64-apple-darwin` and `x86_64-apple-darwin`, with `MACOSX_DEPLOYMENT_TARGET` at 11.0, and joins the two with `lipo -create` into one universal binary. It checks the result with `lipo -archs` and by running `bauta --version`, and keeps it as an artifact of the workflow run. No release carries it.
 
 Integration tests assert **on-wire behaviour, not internal state**: status codes, response headers, and in `it_settings` the actual bytes the server writes on its control stream. That is what makes a dependency bump reviewable: the tests describe the protocol, so they still mean something after the implementation underneath changes.
 

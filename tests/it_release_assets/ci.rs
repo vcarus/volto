@@ -1,24 +1,29 @@
-//! The CI workflow: concurrency, the pages group, the shellcheck floor, the macOS jobs, where the
-//! cmake-libclang action runs, the interop log check and the parity of `run-local.sh` with the
-//! interop job.
+//! The CI workflows: concurrency, the pages group, the shellcheck floor, the macOS jobs and why
+//! they are not in ci.yml, where the cmake-libclang action runs, the interop log check and the
+//! parity of `run-local.sh` with the interop job.
 
 use super::*;
 
 // ---------------------------------------------------------------------------
-// Concurrency groups: every push to main in ci.yml and cross.yml, and the
-// deployment group of docs.yml
+// Concurrency groups: every push to main in ci.yml, cross.yml and macos.yml,
+// and the deployment group of docs.yml
 // ---------------------------------------------------------------------------
 
 /// A push to main keys its concurrency group on the commit, not on the branch.
 ///
 /// `release.yml` requires a successful `ci.yml` run for the exact commit a tag names, and the
-/// release checklist waits for a green `cross.yml` run on that commit as well. With one group for
-/// `refs/heads/main` and `cancel-in-progress: false`, GitHub keeps one pending run per group, so a
-/// newer push cancels the pending one and an earlier commit can end with only a cancelled run. A
-/// pull request keeps one group per ref, because cancelling its superseded run is the point there.
+/// release checklist waits for green `cross.yml` and `macos.yml` runs on that commit as well. With
+/// one group for `refs/heads/main` and `cancel-in-progress: false`, GitHub keeps one pending run
+/// per group, so a newer push cancels the pending one and an earlier commit can end with only a
+/// cancelled run. A pull request keeps one group per ref, because cancelling its superseded run is
+/// the point there.
 #[test]
 fn every_push_to_main_keys_its_concurrency_group_on_the_commit() {
-    for (file, prefix) in [("ci.yml", "group: ci-"), ("cross.yml", "group: cross-")] {
+    for (file, prefix) in [
+        ("ci.yml", "group: ci-"),
+        ("cross.yml", "group: cross-"),
+        (MACOS_WORKFLOW, "group: macos-"),
+    ] {
         let path = repo_root().join(".github/workflows").join(file);
         let code = workflow_code(file);
 
@@ -127,7 +132,10 @@ fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
 // The macOS jobs, and the runners the cmake-libclang action runs on
 // ---------------------------------------------------------------------------
 
-/// The id of the job in ci.yml that runs the suite on macOS.
+/// The workflow that holds the macOS jobs.
+const MACOS_WORKFLOW: &str = "macos.yml";
+
+/// The id of the job in [`MACOS_WORKFLOW`] that runs the suite on macOS.
 const MACOS_TEST: &str = "test-macos";
 
 /// How a step calls the composite action that installs cmake and libclang with apt.
@@ -157,9 +165,9 @@ fn job_keys(name: &str, job: &str) -> Vec<String> {
         .collect()
 }
 
-/// The commands of the one-line `- run:` steps of `job` in ci.yml, in order.
-fn one_line_runs(job: &str) -> Vec<String> {
-    job_steps("ci.yml", job)
+/// The commands of the one-line `- run:` steps of `job` in `.github/workflows/<name>`, in order.
+fn one_line_runs(name: &str, job: &str) -> Vec<String> {
+    job_steps(name, job)
         .iter()
         .filter_map(|step| step[0].strip_prefix("- run: "))
         .filter(|command| *command != "|")
@@ -167,10 +175,10 @@ fn one_line_runs(job: &str) -> Vec<String> {
         .collect()
 }
 
-/// The actions the steps of `job` in ci.yml call, with their pins, in order, without the
-/// cmake-libclang action.
-fn actions_besides_cmake_libclang(job: &str) -> Vec<String> {
-    job_steps("ci.yml", job)
+/// The actions the steps of `job` in `.github/workflows/<name>` call, with their pins, in order,
+/// without the cmake-libclang action.
+fn actions_besides_cmake_libclang(name: &str, job: &str) -> Vec<String> {
+    job_steps(name, job)
         .iter()
         .filter_map(|step| step_uses(step))
         .filter(|uses| !uses.starts_with("./.github/actions/cmake-libclang"))
@@ -178,21 +186,55 @@ fn actions_besides_cmake_libclang(job: &str) -> Vec<String> {
         .collect()
 }
 
-/// The one install a macOS job of ci.yml runs. The hosted image's only bash is the 3.2 of macOS,
-/// and `it_installer` needs one that runs `command_not_found_handle`, which bash does from 4.0 on.
+/// The one install a macOS job runs. The hosted image's only bash is the 3.2 of macOS, and
+/// `it_installer` needs one that runs `command_not_found_handle`, which bash does from 4.0 on.
 const MACOS_BASH: &str = "brew install bash";
+
+/// No job of ci.yml runs on a macOS runner, and release.yml does not read [`MACOS_WORKFLOW`].
+///
+/// The release gate reads ci.yml: release.yml publishes a tag only when the push run of ci.yml on
+/// the tagged commit concluded `success`. A hosted macOS job that is never started fails its run,
+/// and on 2026-12-10 and 2026-12-11 GitHub started no runner for three of nine. In ci.yml such a
+/// job turns the run red, and the gate then refuses a tag for a reason that is not a defect. The
+/// macOS jobs run in [`MACOS_WORKFLOW`] instead, and the release checklist reads its run by hand.
+/// A job line that names macOS in any case is refused, so a runner label in a list or a matrix is
+/// caught as well as one after `runs-on:`.
+#[test]
+fn no_macos_job_holds_the_release_gate() {
+    for job in job_ids("ci.yml") {
+        let named: Vec<String> = job_code("ci.yml", &job)
+            .into_iter()
+            .filter(|line| line.to_lowercase().contains("macos"))
+            .collect();
+        assert!(
+            named.is_empty(),
+            "the `{job}` job of ci.yml runs on macOS, and a hosted macOS job that is never \
+             started fails the run the release gate reads; it belongs in {MACOS_WORKFLOW}: \
+             {named:?}"
+        );
+    }
+    let read: Vec<String> = workflow_code("release.yml")
+        .into_iter()
+        .filter(|line| line.to_lowercase().contains("macos"))
+        .collect();
+    assert!(
+        read.is_empty(),
+        "release.yml names macOS or {MACOS_WORKFLOW}, and the supply of hosted macOS runners \
+         must not hold a release: {read:?}"
+    );
+}
 
 /// The hosted macOS job runs what the development host runs before a push.
 ///
 /// The code under `cfg(target_os = "macos")` compiles on no Linux runner, so [`MACOS_TEST`] is the
-/// one CI job that runs it. It runs the crate's suite, with the scrub list the `test` job gets, the
-/// tests and clippy of `nwflow/`, which is no workspace member, so the root `cargo test` does not
-/// reach them, and the crate's clippy, which the `clippy` job runs only on Linux. Before them it
-/// installs a bash ([`MACOS_BASH`]). It calls the actions `test` calls, at the same pins, except the cmake-libclang
-/// action, and nothing in it skips a step or lets a failure through.
+/// one CI job that runs it. It runs the crate's suite, with the scrub list the `test` job of ci.yml
+/// gets, the tests and clippy of `nwflow/`, which is no workspace member, so the root `cargo test`
+/// does not reach them, and the crate's clippy, which the `clippy` job runs only on Linux. Before
+/// them it installs a bash ([`MACOS_BASH`]). It calls the actions `test` calls, at the same pins,
+/// except the cmake-libclang action, and nothing in it skips a step or lets a failure through.
 #[test]
 fn the_macos_job_runs_what_the_development_host_runs() {
-    let keys = job_keys("ci.yml", MACOS_TEST);
+    let keys = job_keys(MACOS_WORKFLOW, MACOS_TEST);
     for key in [
         "name: test (macos-latest)",
         "runs-on: macos-latest",
@@ -200,12 +242,12 @@ fn the_macos_job_runs_what_the_development_host_runs() {
     ] {
         assert!(
             keys.iter().any(|line| line == key),
-            "the `{MACOS_TEST}` job of ci.yml no longer carries `{key}`: {keys:?}"
+            "the `{MACOS_TEST}` job of {MACOS_WORKFLOW} no longer carries `{key}`: {keys:?}"
         );
     }
 
     assert_eq!(
-        one_line_runs(MACOS_TEST),
+        one_line_runs(MACOS_WORKFLOW, MACOS_TEST),
         [
             MACOS_BASH,
             "cargo test --locked",
@@ -213,10 +255,11 @@ fn the_macos_job_runs_what_the_development_host_runs() {
             "cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings",
             "cargo clippy --all-targets --all-features --locked -- -D warnings",
         ],
-        "the `{MACOS_TEST}` job of ci.yml no longer runs the suite of the development host"
+        "the `{MACOS_TEST}` job of {MACOS_WORKFLOW} no longer runs the suite of the development \
+         host"
     );
 
-    let steps = job_steps("ci.yml", MACOS_TEST);
+    let steps = job_steps(MACOS_WORKFLOW, MACOS_TEST);
     let suite = steps
         .iter()
         .find(|step| step[0] == "- run: cargo test --locked")
@@ -230,29 +273,32 @@ fn the_macos_job_runs_what_the_development_host_runs() {
     );
 
     assert_eq!(
-        actions_besides_cmake_libclang(MACOS_TEST),
-        actions_besides_cmake_libclang("test"),
-        "the `{MACOS_TEST}` job and the `test` job of ci.yml call different actions or pins"
+        actions_besides_cmake_libclang(MACOS_WORKFLOW, MACOS_TEST),
+        actions_besides_cmake_libclang("ci.yml", "test"),
+        "the `{MACOS_TEST}` job of {MACOS_WORKFLOW} and the `test` job of ci.yml call different \
+         actions or pins"
     );
 
-    let loose: Vec<String> = job_code("ci.yml", MACOS_TEST)
+    let loose: Vec<String> = job_code(MACOS_WORKFLOW, MACOS_TEST)
         .into_iter()
         .filter(|line| line.starts_with("if:") || line.starts_with("continue-on-error"))
         .collect();
     assert!(
         loose.is_empty(),
-        "the `{MACOS_TEST}` job of ci.yml can skip a step or let a failure through: {loose:?}"
+        "the `{MACOS_TEST}` job of {MACOS_WORKFLOW} can skip a step or let a failure through: \
+         {loose:?}"
     );
 }
 
-/// Every Ubuntu job of ci.yml that compiles the crate calls the cmake-libclang action, and no job
-/// on another runner calls it.
+/// Every Ubuntu job of ci.yml and [`MACOS_WORKFLOW`] that compiles the crate calls the
+/// cmake-libclang action, and no job on another runner calls it.
 ///
 /// AWS-LC's libssl builds through cmake and bindgen loads libclang, and the Ubuntu image has
 /// neither. The action installs both with apt and keeps the packages in the Actions cache, so a job
 /// with an apt line of its own bypasses the cache. On macOS the action cannot run, and the image
-/// carries cmake and Xcode's libclang, so a macOS job installs nothing to build. No job of ci.yml
-/// runs `apt-get` or `brew install` itself, except the one bash of [`MACOS_TEST`] ([`MACOS_BASH`]).
+/// carries cmake and Xcode's libclang, so a macOS job installs nothing to build. No job of either
+/// file runs `apt-get` or `brew install` itself, except the one bash of [`MACOS_TEST`]
+/// ([`MACOS_BASH`]).
 #[test]
 fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
     const COMPILES: [&str; 5] = [
@@ -262,54 +308,56 @@ fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
         "cargo doc",
         "cargo test",
     ];
-    let jobs = job_ids("ci.yml");
-    for job in ["test", MACOS_TEST] {
+    for (name, known) in [("ci.yml", "test"), (MACOS_WORKFLOW, MACOS_TEST)] {
+        let jobs = job_ids(name);
         assert!(
-            jobs.iter().any(|id| id == job),
-            "ci.yml has no `{job}` job, or the job reader is broken: {jobs:?}"
+            jobs.iter().any(|id| id == known),
+            "{name} has no `{known}` job, or the job reader is broken: {jobs:?}"
         );
-    }
-    for job in &jobs {
-        let code = job_code("ci.yml", job);
-        let runner = code
-            .iter()
-            .find_map(|line| line.strip_prefix("runs-on: "))
-            .unwrap_or_else(|| panic!("the `{job}` job of ci.yml has no `runs-on:`"));
-        let calls = code.iter().any(|line| line.ends_with(CMAKE_LIBCLANG_USES));
-        let compiles = code
-            .iter()
-            .any(|line| COMPILES.iter().any(|command| line.contains(command)));
-        let installs: Vec<&String> = code
-            .iter()
-            .filter(|line| line.contains("apt-get") || line.contains("brew install"))
-            .filter(|line| !(job == MACOS_TEST && line.ends_with(MACOS_BASH)))
-            .collect();
-        assert!(
-            installs.is_empty(),
-            "the `{job}` job of ci.yml installs packages itself: {installs:?}"
-        );
-        if runner.starts_with("ubuntu-") {
-            assert_eq!(
-                calls, compiles,
-                "the `{job}` job of ci.yml runs on {runner}; it must call the \
-                 cmake-libclang action exactly when it compiles the crate"
-            );
-        } else {
+        for job in &jobs {
+            let code = job_code(name, job);
+            let runner = code
+                .iter()
+                .find_map(|line| line.strip_prefix("runs-on: "))
+                .unwrap_or_else(|| panic!("the `{job}` job of {name} has no `runs-on:`"));
+            let calls = code.iter().any(|line| line.ends_with(CMAKE_LIBCLANG_USES));
+            let compiles = code
+                .iter()
+                .any(|line| COMPILES.iter().any(|command| line.contains(command)));
+            let installs: Vec<&String> = code
+                .iter()
+                .filter(|line| line.contains("apt-get") || line.contains("brew install"))
+                .filter(|line| {
+                    !(name == MACOS_WORKFLOW && job == MACOS_TEST && line.ends_with(MACOS_BASH))
+                })
+                .collect();
             assert!(
-                !calls,
-                "the `{job}` job of ci.yml runs on {runner} and calls the cmake-libclang \
-                 action, which installs with apt"
+                installs.is_empty(),
+                "the `{job}` job of {name} installs packages itself: {installs:?}"
             );
+            if runner.starts_with("ubuntu-") {
+                assert_eq!(
+                    calls, compiles,
+                    "the `{job}` job of {name} runs on {runner}; it must call the \
+                     cmake-libclang action exactly when it compiles the crate"
+                );
+            } else {
+                assert!(
+                    !calls,
+                    "the `{job}` job of {name} runs on {runner} and calls the cmake-libclang \
+                     action, which installs with apt"
+                );
+            }
         }
     }
 }
 
-/// The id of the job in ci.yml that builds the universal `bauta`.
+/// The id of the job in [`MACOS_WORKFLOW`] that builds the universal `bauta`.
 const BAUTA_MACOS: &str = "bauta-macos";
 
-/// The release profile builds `bauta` for both Mac architectures, and the job joins the two into one
-/// universal binary, checks that both slices are in it, runs it, and keeps it as an artifact of the
-/// run.
+/// The release profile builds `bauta` for both Mac architectures, and the job joins the two into
+/// one universal binary, checks that both slices are in it, runs it, and keeps it as an artifact of
+/// the run.
 ///
 /// The check is `lipo -archs`, because a slice missing from the join is invisible to the run of
 /// `--version`, which starts the runner's own slice. Every slice is compiled for the one
@@ -318,42 +366,42 @@ const BAUTA_MACOS: &str = "bauta-macos";
 /// release.yml never names `bauta`.
 #[test]
 fn the_universal_bauta_is_built_checked_and_kept() {
-    let keys = job_keys("ci.yml", BAUTA_MACOS);
+    let keys = job_keys(MACOS_WORKFLOW, BAUTA_MACOS);
     for key in ["runs-on: macos-latest", "timeout-minutes: 30"] {
         assert!(
             keys.iter().any(|line| line == key),
-            "the `{BAUTA_MACOS}` job of ci.yml no longer carries `{key}`: {keys:?}"
+            "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer carries `{key}`: {keys:?}"
         );
     }
-    let code = job_code("ci.yml", BAUTA_MACOS);
+    let code = job_code(MACOS_WORKFLOW, BAUTA_MACOS);
     for line in [
         "MACOSX_DEPLOYMENT_TARGET: \"11.0\"",
         "targets: aarch64-apple-darwin, x86_64-apple-darwin",
     ] {
         assert!(
             code.iter().any(|code| code == line),
-            "the `{BAUTA_MACOS}` job of ci.yml no longer carries `{line}`"
+            "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer carries `{line}`"
         );
     }
 
     assert_eq!(
-        one_line_runs(BAUTA_MACOS),
+        one_line_runs(MACOS_WORKFLOW, BAUTA_MACOS),
         [
             "cargo build --release --locked --bin bauta --target aarch64-apple-darwin",
             "cargo build --release --locked --bin bauta --target x86_64-apple-darwin",
         ],
-        "the `{BAUTA_MACOS}` job of ci.yml no longer builds both Mac targets in the release \
-         profile"
+        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer builds both Mac targets in the \
+         release profile"
     );
 
     // The join and its checks, in this order, as whole lines of a block that stops on the first
     // failure.
-    let steps = job_steps("ci.yml", BAUTA_MACOS);
+    let steps = job_steps(MACOS_WORKFLOW, BAUTA_MACOS);
     let join_at = steps
         .iter()
         .position(|step| step.iter().any(|line| line.starts_with("lipo -create")))
         .unwrap_or_else(|| {
-            panic!("the `{BAUTA_MACOS}` job of ci.yml no longer runs `lipo -create`")
+            panic!("the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer runs `lipo -create`")
         });
     let join = &steps[join_at];
     let text = join.join("\n");
@@ -396,10 +444,12 @@ fn the_universal_bauta_is_built_checked_and_kept() {
         .position(|step| {
             step_uses(step).is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
         })
-        .unwrap_or_else(|| panic!("the `{BAUTA_MACOS}` job of ci.yml uploads no artifact"));
+        .unwrap_or_else(|| {
+            panic!("the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} uploads no artifact")
+        });
     assert!(
         join_at < upload_at,
-        "the `{BAUTA_MACOS}` job of ci.yml uploads before it joins"
+        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} uploads before it joins"
     );
     for line in [
         "path: bauta-universal-apple-darwin.tar.gz",
@@ -418,14 +468,15 @@ fn the_universal_bauta_is_built_checked_and_kept() {
         .collect();
     assert!(
         loose.is_empty(),
-        "the `{BAUTA_MACOS}` job of ci.yml can skip a step or let a failure through: {loose:?}"
+        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} can skip a step or let a failure through: \
+         {loose:?}"
     );
     assert!(
         !workflow_code("release.yml")
             .iter()
             .any(|line| line.contains("bauta")),
-        "release.yml names bauta; the universal build is an artifact of ci.yml and no release \
-         asset"
+        "release.yml names bauta; the universal build is an artifact of {MACOS_WORKFLOW} and no \
+         release asset"
     );
 }
 
