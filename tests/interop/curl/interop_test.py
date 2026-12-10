@@ -35,8 +35,8 @@ the TCP tunnels reach.
 
 The verdicts on a refusal are read from curl's verbose output, because curl
 reports a refused tunnel over an HTTP/3 proxy as a failed connect (exit code
-7) and leaves `%{http_connect}` at 000. Those lines are curl's wording at the
-commit build.sh pins, so a move of that pin is the moment to read them again.
+7) and leaves `%{http_connect}` at 000. Those lines are curl's wording in the
+release build.sh pins, so a move of that pin is the moment to read them again.
 """
 
 import base64

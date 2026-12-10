@@ -14,15 +14,14 @@
 #   OpenSSL  a release tarball, checked against the SHA-256 below
 #   nghttp3  a release tarball, checked against the SHA-256 below
 #   ngtcp2   a release tarball, checked against the SHA-256 below
-#   curl     one commit of its repository, fetched by its hash
+#   curl     a release tarball, checked against the SHA-256 below
 #
-# curl is pinned to a commit because 8.23.0, the newest release when this was
-# written, cannot open a CONNECT-UDP tunnel through a proxy that asks for
-# credentials: it writes `:protocol` after `proxy-authorization`, and RFC 9114
-# section 4.3 has "All pseudo-header fields MUST appear in the header section
-# before regular header fields", so volto resets the stream. curl fixed the
-# order in commit 155f6f76c7 of 2026-11-06. The pin moves to a release tarball
-# with its SHA-256 once a release has that commit.
+# curl is 8.24.0 or newer because 8.23.0 cannot open a CONNECT-UDP tunnel
+# through a proxy that asks for credentials: it writes `:protocol` after
+# `proxy-authorization`, and RFC 9114 section 4.3 has "All pseudo-header fields
+# MUST appear in the header section before regular header fields", so volto
+# resets the stream. 8.24.0 carries curl's fix of that order, commit
+# 155f6f76c7.
 #
 # Usage: build.sh <prefix>
 #
@@ -30,16 +29,17 @@
 # A run that finds the stamp of the same script and a curl that reports the
 # feature does nothing, so the CI cache and a second local run cost no build.
 # A cold build takes several minutes. It needs a C compiler, make, perl, cmake,
-# git, curl and shasum, which the runner and a development host have.
+# curl and shasum, which the runner and a development host have.
 set -euo pipefail
 
-OPENSSL_VERSION=3.5.9
-OPENSSL_SHA256=603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+OPENSSL_VERSION=3.5.10
+OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 NGHTTP3_VERSION=1.19.0
 NGHTTP3_SHA256=228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
 NGTCP2_VERSION=1.26.0
 NGTCP2_SHA256=7804aa0fa1c39942ba322a90805824c37231f7675b08d0c3cc4332858a7b085e
-CURL_COMMIT=fccb17ebfabc46addc652c458993b54c3bf64a75
+CURL_VERSION=8.24.0
+CURL_SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 
 if [ $# -ne 1 ]; then
     echo "usage: $0 <prefix>" >&2
@@ -97,18 +97,9 @@ fetch nghttp3 \
 fetch ngtcp2 \
     "https://github.com/ngtcp2/ngtcp2/releases/download/v$NGTCP2_VERSION/ngtcp2-$NGTCP2_VERSION.tar.xz" \
     "$NGTCP2_SHA256"
-
-# A commit hash names its content, so the fetch needs no checksum beside it.
-# The comparison below is against a server that answers the request with some
-# other commit.
-mkdir -p "$BUILD/curl"
-git -C "$BUILD/curl" init --quiet
-git -C "$BUILD/curl" fetch --quiet --depth 1 https://github.com/curl/curl.git "$CURL_COMMIT"
-git -C "$BUILD/curl" checkout --quiet FETCH_HEAD
-if [ "$(git -C "$BUILD/curl" rev-parse HEAD)" != "$CURL_COMMIT" ]; then
-    echo "build.sh: the curl checkout is not commit $CURL_COMMIT" >&2
-    exit 1
-fi
+fetch curl \
+    "https://github.com/curl/curl/releases/download/curl-${CURL_VERSION//./_}/curl-$CURL_VERSION.tar.xz" \
+    "$CURL_SHA256"
 
 # OpenSSL: the libraries and headers only. `--libdir=lib` because the default
 # on a 64-bit Linux is lib64, where the builds below would not look.

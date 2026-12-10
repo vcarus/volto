@@ -34,8 +34,8 @@
 # own stamp and builds nothing until a pin moves.
 #
 # Needs: go (version per singbox/go.mod, which asks for the newer Go of the two
-# modules), python3, openssl, and for the curl build a C compiler, make, perl,
-# cmake and git. Exits non-zero on the
+# modules), python3, openssl, and for the curl build a C compiler, make, perl
+# and cmake. Exits non-zero on the
 # first failing suite, and finishes by handing the server log to
 # `./serve.sh check`, which holds it to the warnings that file lists as
 # permitted (the private-networks notice from this config, the 407 the
