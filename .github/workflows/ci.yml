@@ -3,12 +3,13 @@ name: CI
 # release.yml publishes a tag only when the push run of this workflow on the
 # tagged commit concluded `success`, and that conclusion covers every job in
 # the file. So a job belongs here when its failure is to hold a release. The
-# macOS job is here for that reason: macOS must stay green, and a failure seen
-# only on the Mac is a defect of the release as much as one seen on Linux. A
-# red macOS job makes the gate refuse the tag. A macOS job still queued or
-# running makes the gate fail as unfinished, and the release workflow is
-# re-run once the job is green. In a workflow of its own the job would hold
-# no release, and a macOS failure would again reach a tag unseen.
+# macOS jobs are here for that reason: macOS must stay green, and a failure
+# seen only on the Mac is a defect of the release as much as one seen on
+# Linux. A red macOS job makes the gate refuse the tag. A macOS job still
+# queued or running makes the gate fail as unfinished, and the release
+# workflow is re-run once the job is green. In a workflow of their own the
+# jobs would hold no release, and a macOS failure would again reach a tag
+# unseen.
 
 on:
   push:
@@ -43,10 +44,11 @@ env:
   # why they all pass `--locked`.
   CARGO_INCREMENTAL: 0
 
-# Every job carries `timeout-minutes: 15`, except `interop`, which says why
-# it carries 20. The longest job, `test`, takes about four minutes, and
-# without a limit a hung test holds its runner for GitHub's default of six
-# hours while a release waits on the result.
+# Every job carries `timeout-minutes: 15`, except `interop` and
+# `bauta-macos`, which say why they carry 20 and 30. The longest Linux job,
+# `test`, takes about four minutes, and without a limit a hung test holds its
+# runner for GitHub's default of six hours while a release waits on the
+# result.
 
 jobs:
   fmt:
@@ -323,6 +325,66 @@ jobs:
       # resolve its one build dependency, `cc`, and cannot pass `--locked`.
       - run: cargo test --manifest-path nwflow/Cargo.toml
       - run: cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
+
+  bauta-macos:
+    # `bauta` is a macOS program first and no release carries it. This job
+    # builds it in the release profile for both Mac architectures, joins the
+    # two into one universal binary, runs it, and keeps it as an artifact of
+    # the run. release.yml does not read the artifact, and no release, no
+    # SHA256SUMS and no signature covers it.
+    #
+    # A job beside `test-macos` rather than steps in it, so the two release
+    # builds run in parallel with the suite rather than after it.
+    name: bauta (universal macOS)
+    runs-on: macos-latest
+    # The release profile is fat LTO with one codegen unit, and the two
+    # targets share no build artefact. On a 4-core Intel development host, the
+    # x86_64 target took 6 min 31 s with only its small crates already built:
+    # AWS-LC, the crate and the link. The runner is assumed to take as long
+    # per target, so two cold targets come near 15 minutes.
+    timeout-minutes: 30
+    env:
+      # Without it, rustc declares its own floor for each target (10.12 for
+      # x86_64, 11.0 for aarch64), while cc and cmake compile `nwflow/shim.c`
+      # and AWS-LC for the SDK of the build host, so the binary declares a
+      # minimum its C code was not compiled for. 11.0 is the lowest value
+      # aarch64 accepts, and it is above the 10.14 that the Network.framework
+      # calls of the shim need. nwflow/build.rs turns warnings into errors, so
+      # a call newer than this target fails the build.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --release --locked --bin bauta --target aarch64-apple-darwin
+      - run: cargo build --release --locked --bin bauta --target x86_64-apple-darwin
+      # The runner starts its own architecture's slice, so `--version` proves
+      # that one runs, and `lipo -archs` that both slices are there. The
+      # archive keeps the executable bit, which the artifact upload drops.
+      - name: Join, check and pack the universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/bauta \
+            target/x86_64-apple-darwin/release/bauta \
+            -output dist/bauta
+          archs="$(lipo -archs dist/bauta)"
+          case "$archs" in
+            "x86_64 arm64" | "arm64 x86_64") ;;
+            *) echo "::error::the universal bauta carries ${archs}, not x86_64 and arm64" >&2; exit 1 ;;
+          esac
+          file dist/bauta
+          dist/bauta --version
+          tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bauta-universal-apple-darwin
+          path: bauta-universal-apple-darwin.tar.gz
+          if-no-files-found: error
 
   interop:
     # Cross-implementation checks. `cargo test` has volto on both ends: its

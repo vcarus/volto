@@ -1,4 +1,4 @@
-//! The CI workflow: concurrency, the pages group, the shellcheck floor, the macOS job, where the
+//! The CI workflow: concurrency, the pages group, the shellcheck floor, the macOS jobs, where the
 //! cmake-libclang action runs, the interop log check and the parity of `run-local.sh` with the
 //! interop job.
 
@@ -124,7 +124,7 @@ fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
 }
 
 // ---------------------------------------------------------------------------
-// The macOS job, and the runners the cmake-libclang action runs on
+// The macOS jobs, and the runners the cmake-libclang action runs on
 // ---------------------------------------------------------------------------
 
 /// The id of the job in ci.yml that runs the suite on macOS.
@@ -294,6 +294,131 @@ fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
             );
         }
     }
+}
+
+/// The id of the job in ci.yml that builds the universal `bauta`.
+const BAUTA_MACOS: &str = "bauta-macos";
+
+/// The release profile builds `bauta` for both Mac architectures, and the job joins the two into one
+/// universal binary, checks that both slices are in it, runs it, and keeps it as an artifact of the
+/// run.
+///
+/// The check is `lipo -archs`, because a slice missing from the join is invisible to the run of
+/// `--version`, which starts the runner's own slice. Every slice is compiled for the one
+/// `MACOSX_DEPLOYMENT_TARGET` the job sets. Without it, cc and cmake compile the C code for the
+/// build host's SDK while rustc declares an older floor. The artifact is not a release asset, so
+/// release.yml never names `bauta`.
+#[test]
+fn the_universal_bauta_is_built_checked_and_kept() {
+    let keys = job_keys("ci.yml", BAUTA_MACOS);
+    for key in ["runs-on: macos-latest", "timeout-minutes: 30"] {
+        assert!(
+            keys.iter().any(|line| line == key),
+            "the `{BAUTA_MACOS}` job of ci.yml no longer carries `{key}`: {keys:?}"
+        );
+    }
+    let code = job_code("ci.yml", BAUTA_MACOS);
+    for line in [
+        "MACOSX_DEPLOYMENT_TARGET: \"11.0\"",
+        "targets: aarch64-apple-darwin, x86_64-apple-darwin",
+    ] {
+        assert!(
+            code.iter().any(|code| code == line),
+            "the `{BAUTA_MACOS}` job of ci.yml no longer carries `{line}`"
+        );
+    }
+
+    assert_eq!(
+        one_line_runs(BAUTA_MACOS),
+        [
+            "cargo build --release --locked --bin bauta --target aarch64-apple-darwin",
+            "cargo build --release --locked --bin bauta --target x86_64-apple-darwin",
+        ],
+        "the `{BAUTA_MACOS}` job of ci.yml no longer builds both Mac targets in the release \
+         profile"
+    );
+
+    // The join and its checks, in this order, as whole lines of a block that stops on the first
+    // failure.
+    let steps = job_steps("ci.yml", BAUTA_MACOS);
+    let join_at = steps
+        .iter()
+        .position(|step| step.iter().any(|line| line.starts_with("lipo -create")))
+        .unwrap_or_else(|| {
+            panic!("the `{BAUTA_MACOS}` job of ci.yml no longer runs `lipo -create`")
+        });
+    let join = &steps[join_at];
+    let text = join.join("\n");
+    let run = run_block(join);
+    assert_eq!(
+        run.first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the join step of the `{BAUTA_MACOS}` job must stop on the first failure:\n{text}"
+    );
+    let mut from = 0;
+    for line in [
+        "lipo -create target/aarch64-apple-darwin/release/bauta \
+         target/x86_64-apple-darwin/release/bauta -output dist/bauta",
+        "archs=\"$(lipo -archs dist/bauta)\"",
+        "case \"$archs\" in",
+        "\"x86_64 arm64\" | \"arm64 x86_64\") ;;",
+        "*) echo \"::error::the universal bauta carries ${archs}, not x86_64 and arm64\" >&2; \
+         exit 1 ;;",
+        "esac",
+        "dist/bauta --version",
+        "tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta",
+    ] {
+        // A command folded from continuation lines keeps their indentation, so words are compared.
+        let at = run[from..]
+            .iter()
+            .map(|code| code.split_whitespace().collect::<Vec<_>>().join(" "))
+            .position(|code| code == line)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the join step of the `{BAUTA_MACOS}` job no longer runs `{line}` in its \
+                     place:\n{text}"
+                )
+            });
+        from += at + 1;
+    }
+
+    // The upload comes after the join and fails when the archive is missing.
+    let upload_at = steps
+        .iter()
+        .position(|step| {
+            step_uses(step).is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
+        })
+        .unwrap_or_else(|| panic!("the `{BAUTA_MACOS}` job of ci.yml uploads no artifact"));
+    assert!(
+        join_at < upload_at,
+        "the `{BAUTA_MACOS}` job of ci.yml uploads before it joins"
+    );
+    for line in [
+        "path: bauta-universal-apple-darwin.tar.gz",
+        "if-no-files-found: error",
+    ] {
+        assert!(
+            steps[upload_at].iter().any(|code| code == line),
+            "the upload of the `{BAUTA_MACOS}` job no longer carries `{line}`: {:#?}",
+            steps[upload_at]
+        );
+    }
+
+    let loose: Vec<&String> = code
+        .iter()
+        .filter(|line| line.starts_with("if:") || line.starts_with("continue-on-error"))
+        .collect();
+    assert!(
+        loose.is_empty(),
+        "the `{BAUTA_MACOS}` job of ci.yml can skip a step or let a failure through: {loose:?}"
+    );
+    assert!(
+        !workflow_code("release.yml")
+            .iter()
+            .any(|line| line.contains("bauta")),
+        "release.yml names bauta; the universal build is an artifact of ci.yml and no release \
+         asset"
+    );
 }
 
 // ---------------------------------------------------------------------------

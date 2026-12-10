@@ -269,6 +269,8 @@ cargo test --manifest-path nwflow/Cargo.toml
 cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
 ```
 
+The `bauta-macos` job of `ci.yml` builds `bauta` in the release profile for `aarch64-apple-darwin` and `x86_64-apple-darwin`, with `MACOSX_DEPLOYMENT_TARGET` at 11.0, and joins the two with `lipo -create` into one universal binary. It checks the result with `lipo -archs` and by running `bauta --version`, and keeps it as an artifact of the workflow run. No release carries it.
+
 Integration tests assert **on-wire behaviour, not internal state**: status codes, response headers, and in `it_settings` the actual bytes the server writes on its control stream. That is what makes a dependency bump reviewable: the tests describe the protocol, so they still mean something after the implementation underneath changes.
 
 Two tests are load-bearing beyond their names:
