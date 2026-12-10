@@ -312,7 +312,7 @@ quinn = { version = "0.11", default-features = false, features = [
 # hand or ring is compiled into the test build for the test certificates alone.
 # `aws_lc_rs` implies `crypto`; `pem` is what `cert.pem()` and
 # `signing_key.serialize_pem()` need. The generated key is unchanged either way:
-# `KeyPair::generate` is ECDSA P-256 on both backends.
+# `KeyPair::generate` is ECDSA P-384 on both backends since rcgen 0.14.11.
 rcgen = { version = "0.14", default-features = false, features = [
     "aws_lc_rs",
     "pem",

@@ -165,9 +165,9 @@ fn a_bad_key_file_is_refused_with_its_reason() {
     refused(&file_with(&key, &list), "version 0xfe0c");
 
     // A private key that is not X25519.
-    let p256 = rcgen::KeyPair::generate().expect("an ECDSA key");
+    let ecdsa = rcgen::KeyPair::generate().expect("an ECDSA key");
     let mut text = String::new();
-    pem_block(&mut text, "PRIVATE KEY", &p256.serialize_der());
+    pem_block(&mut text, "PRIVATE KEY", &ecdsa.serialize_der());
     pem_block(&mut text, "ECHCONFIG", &key.config_list());
     refused(&text, "not an X25519 key");
 }
