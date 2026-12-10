@@ -412,6 +412,8 @@ const ACCOUNTED: &[Accounted] = &[
             "grace_secs",
             "so_rcvbuf",
             "so_sndbuf",
+            "cert",
+            "ml_dsa_cert",
             "ech",
             "ech_config_id",
             "ech_previous_config_id",

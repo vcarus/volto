@@ -28,7 +28,7 @@ import shape_extract  # noqa: E402
 # a protocol violation; the third is sent a GOAWAY and then closed by its peer
 # with H3_GENERAL_PROTOCOL_ERROR.
 FIXTURE = """\
-2026-12-05T10:00:00.000000Z  INFO volto::quic::server: accepting QUIC connections log_id="77jqt7xj" version="2.1.0" listen=0.0.0.0:443 alpn=["h3"] expected_sni=[] grace_secs=5 so_rcvbuf=7340032 so_sndbuf=7340032 ech=true ech_config_id=7 ech_previous_config_id=- ech_public_name=public.example require_ech=true obfuscation=false
+2026-12-05T10:00:00.000000Z  INFO volto::quic::server: accepting QUIC connections log_id="77jqt7xj" version="2.1.0" listen=0.0.0.0:443 alpn=["h3"] expected_sni=[] grace_secs=5 so_rcvbuf=7340032 so_sndbuf=7340032 cert=/etc/volto/cert.pem ml_dsa_cert=- ech=true ech_config_id=7 ech_previous_config_id=- ech_public_name=public.example require_ech=true obfuscation=false
 2026-12-05T10:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.10:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T10:00:01.100000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.10:40000 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
 2026-12-05T10:00:01.200000Z  INFO volto::tunnel::udp::setup: udp session established log_id="uemzs420" remote=192.0.2.10:40000 stream_id=4 quarter_stream_id=1 host="dns.example" port=853 target=198.51.100.8:853 datagrams_at_setup=true resolve_ms=2 setup_ms=3

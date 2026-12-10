@@ -284,6 +284,12 @@ impl Server {
             // the kernel would not say, which is why they are `Option`s rather than a sentinel.
             so_rcvbuf = self.socket_buffers.recv,
             so_sndbuf = self.socket_buffers.send,
+            // The chains in force, as the reload line names them: a start is how a deploy loads the
+            // second chain, and only a client that pins it would otherwise show that it is there.
+            cert = %config.server.cert.display(),
+            ml_dsa_cert = %crate::logfmt::or_dash(
+                config.server.ml_dsa_cert.as_deref().map(std::path::Path::display)
+            ),
             // Whether ECH is on, under which config_id and public name, and the config_id of the
             // previous key a rotation still accepts. Nothing secret: each is in the ECHConfigList a
             // client holds and in every ClientHello it sends. The public name passed the key file's
