@@ -34,7 +34,7 @@ fn the_fuzz_workflow_runs_every_target() {
         .collect();
 
     assert!(
-        files.len() >= 13,
+        files.len() >= 14,
         "fuzz/fuzz_targets holds {files:?}; the reader is broken, or targets were removed"
     );
     assert_eq!(
@@ -159,7 +159,7 @@ fn the_fuzz_filter_withholds_the_failing_input_in_every_form() {
         .flat_map(|names| names.split_whitespace().map(str::to_owned))
         .collect();
     let targets = fuzz_target_files();
-    for name in ["gate", "hold", "obfuscation", "tls"] {
+    for name in ["gate", "hold", "obfuscation", "tls", "tls_client"] {
         assert!(
             withheld.iter().any(|withheld| withheld == name),
             "fuzz.yml's `WITHHELD` does not name `{name}`, which covers code run \

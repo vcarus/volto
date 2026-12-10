@@ -37,140 +37,15 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::{EchConfig, EchMode};
 use rustls::crypto::SupportedKxGroup;
 use rustls::crypto::aws_lc_rs::kx_group;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{
-    CertificateDer, EchConfigListBytes, PrivatePkcs8KeyDer, ServerName, UnixTime,
-};
+use rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
 use rustls::quic::{ClientConnection, Version};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use volto::tls::{EchKey, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, probe_server_config};
+use volto::tls::{ProbeSession, ServerConfig};
 
-/// A self-signed ECDSA P-256 certificate for `localhost` and its key, made with openssl for this
-/// target alone. The key protects nothing: it exists so the server has something to sign with, and
-/// the client here accepts any certificate. Fixed rather than generated, so the fuzz workspace
-/// needs no certificate generator of its own.
-const CERT: &str = "\
------BEGIN CERTIFICATE-----
-MIIBljCCATugAwIBAgIUaVW8ZEODp7XiqsYkchOYekhFE6gwCgYIKoZIzj0EAwIw
-FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEyMDA0NTMwNloYDzIxMjYxMDI3
-MDQ1MzA2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
-PQMBBwNCAAQZWobKJJ+7wmF/xnK5TekKAyaO+Zsv++aSLDV+4a7Kvn87UUp3754g
-la/GNj32bLujPy9KpAlqI/h0wFxBSKkvo2kwZzAdBgNVHQ4EFgQU0Wdz9FQntxRb
-IKdHIhnUKSdnCx0wHwYDVR0jBBgwFoAU0Wdz9FQntxRbIKdHIhnUKSdnCx0wDwYD
-VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
-SQAwRgIhALkceqECOk0ueKq0+QJLWmpCKSnqfPqvhhZBDT7/ZNpwAiEAiB/OnCU8
-1NqMA5oVzNnIS3TDyhKn4p7KLCLGs0E0e1I=
------END CERTIFICATE-----
-";
-const KEY: &str = "\
------BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZNWZ2RuhbP989oBy
-rDM3szM8Woz1meTw3/d4huYERaahRANCAAQZWobKJJ+7wmF/xnK5TekKAyaO+Zsv
-++aSLDV+4a7Kvn87UUp3754gla/GNj32bLujPy9KpAlqI/h0wFxBSKkv
------END PRIVATE KEY-----
-";
+#[path = "tls/common.rs"]
+mod common;
 
-/// A self-signed ML-DSA-44 certificate for `localhost` and its key, made with openssl 3.6.5 for
-/// this target alone, so the server holds an ML-DSA chain beside the classical one (D146). The key
-/// protects nothing, as above. ML-DSA-44 is the smallest parameter set, and the key is in the
-/// seed-only form (`-provparam ml-dsa.output_formats=seed-only`), which AWS-LC reads.
-const ML_DSA_CERT: &str = "\
------BEGIN CERTIFICATE-----
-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
-9fwAAAAAAAAAAAAAAAAAAAAQITBB
------END CERTIFICATE-----
-";
-const ML_DSA_KEY: &str = "\
------BEGIN PRIVATE KEY-----
-MDQCAQAwCwYJYIZIAWUDBAMRBCKAIKabvDY7b+hevsCKToOFEBBvprAlQDjejj4R
-1Lo65xIE
------END PRIVATE KEY-----
-";
-
-/// max_idle_timeout = 0, a valid transport parameter list.
-const PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
+use common::{Checked, PARAMS, Servers, chunked, mutated, split};
 
 struct Fixture {
     plain: Arc<ServerConfig>,
@@ -328,19 +203,12 @@ fn retry_pair(
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        let der = |cert: &str, key: &str| {
-            let cert = CertificateDer::from_pem_slice(cert.as_bytes()).expect("a certificate");
-            let key = PrivatePkcs8KeyDer::from_pem_slice(key.as_bytes()).expect("a key");
-            (cert.to_vec(), key.secret_pkcs8_der().to_vec())
-        };
-        let (cert, key) = der(CERT, KEY);
-        let (ml_dsa_cert, ml_dsa_key) = der(ML_DSA_CERT, ML_DSA_KEY);
-        let ml_dsa = Some((ml_dsa_cert.as_slice(), ml_dsa_key.as_slice()));
-        let ech_key = Arc::new(EchKey::generate("public.example", 1, 0).expect("an ECH key"));
-        let plain = probe_server_config(&cert, &key, ml_dsa, None).expect("a server");
-        let ech = probe_server_config(&cert, &key, ml_dsa, Some(&ech_key)).expect("an ECH server");
+        let Servers {
+            plain,
+            ech,
+            ech_list,
+        } = Servers::new();
         let plain_client = client_config(None, None);
-        let ech_list = ech_key.config_list();
         let ech_client = client_config(Some(&ech_list), None);
         let ml_dsa_client = ml_dsa_client();
         assert!(
@@ -360,85 +228,10 @@ fn fixture() -> &'static Fixture {
     })
 }
 
-/// A session that checks the two oracles after every step.
-struct Checked {
-    session: ProbeSession,
-    level: u8,
-}
-
-impl Checked {
-    fn new(config: &Arc<ServerConfig>) -> Self {
-        Self {
-            session: ProbeSession::new(config.clone(), &PARAMS).expect("a session"),
-            level: 0,
-        }
-    }
-
-    /// Reads, writes, checks. `false` once the session refused the bytes.
-    ///
-    /// What the session holds is checked between the read and the write, while the handshake bytes
-    /// libssl queued are still in the session, and again after the write, which leaves only the
-    /// outer ClientHello copy.
-    fn step(&mut self, bytes: &[u8]) -> (bool, Vec<(u8, Vec<u8>)>) {
-        let ok = self.session.read(bytes);
-        self.check_held();
-        let out = if ok { self.session.write() } else { Vec::new() };
-        self.check_held();
-        let level = self.session.level();
-        assert!(
-            level >= self.level,
-            "the level moved back from {} to {level}",
-            self.level
-        );
-        self.level = level;
-        (ok, out)
-    }
-
-    fn check_held(&self) {
-        let held = self.session.held_bytes();
-        assert!(held <= PROBE_HELD_LIMIT, "the provider holds {held} bytes");
-    }
-}
-
-/// Feeds `data` in chunks whose sizes come from `sizes`, until a refusal.
-fn chunked(session: &mut Checked, sizes: &[u8], mut data: &[u8]) {
-    let mut sizes = sizes.iter().cycle();
-    while !data.is_empty() {
-        let size = usize::from(*sizes.next().unwrap_or(&255))
-            .max(1)
-            .min(data.len());
-        let (head, tail) = data.split_at(size);
-        if !session.step(head).0 {
-            return;
-        }
-        data = tail;
-    }
-}
-
-/// Splits `rest` into a chunk-size prefix and the payload.
-fn split(rest: &[u8]) -> (&[u8], &[u8]) {
-    let n = usize::from(rest.first().copied().unwrap_or(0) % 8);
-    let rest = rest.get(1..).unwrap_or_default();
-    rest.split_at(n.min(rest.len()))
-}
-
-/// A real ClientHello with bytes flipped: `rest` is (offset hi, offset lo, xor) triples.
-fn mutated(hello: &[u8], rest: &[u8]) -> Vec<u8> {
-    let mut hello = hello.to_vec();
-    for flip in rest.as_chunks::<3>().0.iter().take(16) {
-        if hello.is_empty() {
-            break;
-        }
-        let at = usize::from(u16::from_be_bytes([flip[0], flip[1]])) % hello.len();
-        hello[at] ^= flip[2];
-    }
-    hello
-}
-
 /// Runs a client on `client` and a session on `server` against each other until both stop, and
 /// returns the session and whether the handshake completed.
 fn complete(server: &Arc<ServerConfig>, client: &Arc<rustls::ClientConfig>) -> (Checked, bool) {
-    let mut session = Checked::new(server);
+    let mut session = Checked::server(server);
     let mut client = self::client(client);
     let mut to_server = Vec::new();
     client.write_hs(&mut to_server);
@@ -479,7 +272,7 @@ fn complete(server: &Arc<ServerConfig>, client: &Arc<rustls::ClientConfig>) -> (
 /// ClientHello with the flips in `rest`. An unchanged second ClientHello moves the session to
 /// Handshake, which shows that the mode reaches the reader it is for.
 fn after_retry(config: &Arc<ServerConfig>, pair: &(Vec<u8>, Vec<u8>), rest: &[u8]) {
-    let mut session = Checked::new(config);
+    let mut session = Checked::server(config);
     let (ok, out) = session.step(&pair.0);
     assert!(
         ok && !out.is_empty(),
@@ -510,16 +303,16 @@ fuzz_target!(|data: &[u8]| {
         0 | 1 => {
             let config = if mode == 0 { &f.plain } else { &f.ech };
             let (sizes, payload) = split(rest);
-            chunked(&mut Checked::new(config), sizes, payload);
+            chunked(&mut Checked::server(config), sizes, payload);
         }
         2 => {
-            Checked::new(&f.plain).step(&mutated(&f.plain_hello, rest));
+            Checked::server(&f.plain).step(&mutated(&f.plain_hello, rest));
         }
         3 => {
-            Checked::new(&f.ech).step(&mutated(&f.ech_hello, rest));
+            Checked::server(&f.ech).step(&mutated(&f.ech_hello, rest));
         }
         4 => {
-            let mut session = Checked::new(&f.plain);
+            let mut session = Checked::server(&f.plain);
             if session.step(&f.plain_hello).0 {
                 assert_eq!(
                     session.session.level(),
@@ -533,7 +326,7 @@ fuzz_target!(|data: &[u8]| {
         6 => after_retry(&f.plain, &f.plain_retry, rest),
         7 => after_retry(&f.ech, &f.ech_retry, rest),
         8 => {
-            Checked::new(&f.plain).step(&mutated(&f.ml_dsa_hello, rest));
+            Checked::server(&f.plain).step(&mutated(&f.ml_dsa_hello, rest));
         }
         // 5.
         _ => {

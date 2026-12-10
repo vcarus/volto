@@ -120,6 +120,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "tls_client"
+path = "fuzz_targets/tls_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "hold"
 path = "fuzz_targets/hold.rs"
 test = false

@@ -86,6 +86,14 @@ impl ClientSettings {
             ech_config_list: None,
         }
     }
+
+    /// These settings with `ech_config_list`, so the client offers ECH and fails every handshake on
+    /// which the server did not accept it. For the fuzz workspace and the tests: `bauta` sets the
+    /// list from its configuration.
+    pub fn with_ech(mut self, ech_config_list: Vec<u8>) -> Self {
+        self.ech_config_list = Some(ech_config_list);
+        self
+    }
 }
 
 /// Builds a client configuration from `settings`, ready for `Endpoint::set_default_client_config`.
@@ -114,7 +122,7 @@ const ALPN: &[u8] = b"\x02h3";
 const CHECK_PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
 
 impl ClientConfig {
-    fn new(settings: ClientSettings) -> Result<Arc<Self>> {
+    pub(super) fn new(settings: ClientSettings) -> Result<Arc<Self>> {
         ffi::clear_errors();
         // Here as well as in `start`, so that building the configuration fails with the reason
         // rather than every connection.
@@ -207,7 +215,7 @@ impl ClientConfig {
 /// An IP address is sent as no SNI. RFC 6066 §3: "Literal IPv4 and IPv6 addresses are not permitted
 /// in "HostName"." Anything else must be a DNS name by the rule the server judges names with
 /// (`names::host_name`).
-fn sni(server_name: &str) -> Result<Option<CString>, ConnectError> {
+pub(super) fn sni(server_name: &str) -> Result<Option<CString>, ConnectError> {
     if server_name.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
@@ -252,7 +260,7 @@ impl Session {
     /// The ClientHello is written before this returns, because quinn-proto asks for the client's
     /// first bytes right after `start_session` (`Connection::new` calls `write_crypto` on a client)
     /// and does not call `read_handshake` until the server has answered.
-    fn client(
+    pub(super) fn client(
         config: Arc<ClientConfig>,
         version: Version,
         server_name: Option<&CStr>,

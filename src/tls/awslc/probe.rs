@@ -1,10 +1,12 @@
-//! A server handshake driven by hand, for the `tls` fuzz target and the benchmark.
+//! A handshake driven by hand, on a server or on a client, for the `tls` and `tls_client` fuzz
+//! targets, the tests and the benchmark.
 
 use std::sync::Arc;
 
 use anyhow::Result;
 use zeroize::Zeroizing;
 
+use super::client::{ClientConfig, ClientSettings, sni};
 use super::keys::Version;
 use super::server::{Builder, Chain, ServerConfig};
 use super::session::Session;
@@ -16,7 +18,8 @@ use crate::tls::Pair;
 /// The ceiling on what one probed handshake may hold in this provider's own buffers: the outer
 /// ClientHello copy, bounded by libssl's Initial flight limit `hello::MAX_INITIAL_FLIGHT`, plus the
 /// handshake bytes libssl queued and quinn has not taken, which are the server's own flight (a
-/// certificate chain and a few small messages).
+/// certificate chain and a few small messages). A client keeps no ClientHello copy, so what it holds
+/// is its own flight, which is smaller.
 pub const PROBE_HELD_LIMIT: usize = hello::MAX_INITIAL_FLIGHT + 64 * 1024;
 
 /// A server configuration for [`ProbeSession`]: the certificate and key as DER, the ML-DSA
@@ -40,12 +43,13 @@ pub fn probe_server_config(
     Builder::new(chains, ech).build().map(Arc::new)
 }
 
-/// One server handshake driven by hand rather than by quinn.
+/// One handshake driven by hand rather than by quinn, on a server or on a client.
 ///
-/// This is how `fuzz/fuzz_targets/tls.rs` reaches the provider: it reads CRYPTO bytes at the level
-/// whose keys quinn would hold, and writes the way quinn's `Connection::write_crypto` does, so the
-/// session moves through its levels as it would on a real connection. Nothing here is used by the
-/// server itself.
+/// This is how the fuzz targets reach the provider: it reads CRYPTO bytes at the level whose keys
+/// quinn would hold, and writes the way quinn's `Connection::write_crypto` does, so the session
+/// moves through its levels as it would on a real connection. The bytes are handshake messages,
+/// with no packet protection around them. It exists for the fuzz workspace and the tests; neither
+/// the server nor `bauta` uses it.
 pub struct ProbeSession(pub(super) Session);
 
 impl ProbeSession {
@@ -56,6 +60,21 @@ impl ProbeSession {
     pub fn new(config: Arc<ServerConfig>, transport_parameters: &[u8]) -> Result<Self> {
         let mut session = Session::new(config, Version::V1, transport_parameters)?;
         session.debug_line = true;
+        Ok(Self(session))
+    }
+
+    /// A fresh client session on `settings`, configured as [`client_config`](super::client_config)
+    /// configures `bauta`'s, for QUIC version 1, that sends `server_name` as SNI and
+    /// `transport_parameters` as its own encoded parameters. Its ClientHello waits for the first
+    /// [`write`](Self::write).
+    pub fn client(
+        settings: ClientSettings,
+        server_name: &str,
+        transport_parameters: &[u8],
+    ) -> Result<Self> {
+        let config = ClientConfig::new(settings)?;
+        let name = sni(server_name)?;
+        let session = Session::client(config, Version::V1, name.as_deref(), transport_parameters)?;
         Ok(Self(session))
     }
 

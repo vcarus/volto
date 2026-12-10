@@ -3,8 +3,9 @@ name: Fuzz
 # ci.yml's `fuzz` job only type-checks the targets in `fuzz/`. This workflow
 # runs them: every target each day, for ten minutes, on the corpus the earlier
 # runs left. The targets cover every parser that reads bytes a peer chose
-# (fuzz/README.md lists them), and three of them, `tls`, `hold` and
-# `obfuscation`, cover code that runs before authentication and calls into C.
+# (fuzz/README.md lists them), and four of them, `tls`, `tls_client`, `hold`
+# and `obfuscation`, cover code that runs before authentication and calls into
+# C.
 #
 # Not a required check and not in release.yml's gate. A finding fails the
 # scheduled run. GitHub sends the notice of a failed scheduled run to the user
@@ -16,12 +17,13 @@ name: Fuzz
 # most targets the failing input is uploaded and libFuzzer prints it. For the
 # targets in `WITHHELD` below it is neither uploaded nor printed: they cover
 # code that runs before authentication, where a failing input can be a
-# datagram that stops a deployed server, and their corpus is in the Actions
-# cache, which is not public, so a finding can rest on days of runs that a
-# reader cannot repeat at once. fuzz/withhold-input.awk filters their output:
-# the panic location and the stack trace stay in the log, the panic message
-# and everything from libFuzzer's `MS:` line on do not. Reproducing such a
-# finding means running the target locally (fuzz/README.md) from the trace.
+# datagram that stops a deployed server or `bauta`, and their corpus is in
+# the Actions cache, which is not public, so a finding can rest on days of
+# runs that a reader cannot repeat at once. fuzz/withhold-input.awk filters
+# their output: the panic location and the stack trace stay in the log, the
+# panic message and everything from libFuzzer's `MS:` line on do not.
+# Reproducing such a finding means running the target locally
+# (fuzz/README.md) from the trace.
 on:
   schedule:
     # 19:17 UTC, a quiet minute. GitHub delays scheduled runs that start on
@@ -68,7 +70,7 @@ env:
   CARGO_FUZZ_VERSION: 0.13.2
   SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '600' }}
   # The targets whose failing input is kept out of the log and the artifacts.
-  WITHHELD: gate hold obfuscation tls
+  WITHHELD: gate hold obfuscation tls tls_client
   # libFuzzer's memory and time limits for one input, passed to every command
   # that runs a target, so an input the run admitted is judged by the same
   # limits when the corpus is minimised. Two flags, expanded unquoted.
@@ -134,6 +136,7 @@ jobs:
           - request
           - socks5
           - tls
+          - tls_client
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
@@ -148,8 +151,8 @@ jobs:
           workspaces: |
             .
             fuzz
-          # One entry for the thirteen jobs, written by the job that builds both
-          # workspaces. An entry for each job would be thirteen copies of the
+          # One entry for the fourteen jobs, written by the job that builds both
+          # workspaces. An entry for each job would be fourteen copies of the
           # same dependencies, and a full Actions cache evicts its oldest
           # entries, the corpus among them, without failing anything.
           shared-key: fuzz
@@ -273,7 +276,7 @@ jobs:
     env:
       # Every file in fuzz/fuzz_targets/, as the matrix of the `fuzz` job
       # lists them. `tests/it_release_assets/` holds the three equal.
-      TARGETS: auth authority capsule datagram frame gate hold huffman obfuscation qpack request socks5 tls
+      TARGETS: auth authority capsule datagram frame gate hold huffman obfuscation qpack request socks5 tls tls_client
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
