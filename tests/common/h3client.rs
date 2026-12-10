@@ -180,6 +180,14 @@ impl H3Client {
         Self::over(endpoint, server, false).await
     }
 
+    /// [`H3Client::connect`] through `via`, a relay in front of `server` such as a
+    /// [`super::forwarder::Forwarder`], so that the test controls the path.
+    pub async fn connect_via(server: &TestServer, via: SocketAddr) -> Self {
+        let endpoint = client_endpoint(&server.ca, &["h3"]);
+        let connection = finish_connect(&endpoint, via).await.expect("handshake");
+        Self::from_quic(endpoint, connection, true).await
+    }
+
     /// [`H3Client::connect`] over an endpoint the caller built: one trusting another CA
     /// (`it_reload`), or a client TLS configuration no constructor here builds (rustls with ECH in
     /// `it_tls`).

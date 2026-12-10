@@ -445,6 +445,36 @@ impl<'a> Session<'a> {
         self.reader.stop_receiving(h3api::Code::H3_NO_ERROR);
         if let Err(error) = self.writer.finish() {
             debug!(stream_id, %error, "failed to finish the connect-udp stream");
+            return;
+        }
+        self.until_delivered().await;
+    }
+
+    /// Waits until the client has acknowledged the request stream that was just finished, or for
+    /// one `udp_session_timeout` at most.
+    ///
+    /// `finish` only queues the FIN. What the stream still holds, the FIN and on the capsule path
+    /// the last DATAGRAM capsules, is the transport's to deliver, and the transport sends nothing
+    /// more once the connection is closed. A drain closes the connection as soon as its last
+    /// session ends, so a session that ended at the `finish` could lose the end of what it sent.
+    /// The TCP relay waits the same way (`tcp::relay::until_delivered`).
+    ///
+    /// A fresh `stopped` rather than the one `run` keeps, which may have resolved already, and a
+    /// resolved future is not polled again. Any ending of it ends the wait: an acknowledgement, the
+    /// client's STOP_SENDING, or the end of the connection. The bound is the one a capsule write
+    /// has (`forward_to_client`), and a lapsed wait is reset as a lapsed capsule write is.
+    async fn until_delivered(&mut self) {
+        let delivered = self.writer.stopped();
+        if tokio::time::timeout(self.ctx.stall_budget, delivered)
+            .await
+            .is_err()
+        {
+            debug!(
+                stream_id = self.stream_id,
+                timeout_secs = self.ctx.stall_budget.as_secs(),
+                "client did not acknowledge the end of the connect-udp stream, resetting it"
+            );
+            self.writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
         }
     }
 

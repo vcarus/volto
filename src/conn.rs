@@ -47,7 +47,7 @@ pub(crate) struct Counts {
 /// # Shutdown
 ///
 /// When `shutdown` fires this sends a GOAWAY and then keeps the connection alive until its tunnels
-/// finish, so an in-flight page load or call is not cut off mid-sentence. Two details make that
+/// finish, so an in-flight page load or call is not cut off mid-sentence. Three details make that
 /// work:
 ///
 /// * dropping the HTTP/3 connection closes the QUIC connection, so returning early would end the
@@ -61,6 +61,9 @@ pub(crate) struct Counts {
 ///   choice of rejecting them individually (REQUEST_REJECTED, §4.1.1, so the client knows to
 ///   retry). This server's choice is to serve them, and closing the connection mid-request is
 ///   neither.
+/// * a tunnel gives up its slot only once the client has acknowledged the end of what was sent to
+///   it, because quinn sends nothing more after the close that follows the drain. The TCP relay's
+///   `until_delivered` and the UDP session's own say how that wait is bounded.
 ///
 /// The wait for the tunnels is deliberately unbounded here: the grace period belongs to the
 /// endpoint ([`crate::quic`]), which closes everything when it expires. Bounding it in both places

@@ -379,6 +379,89 @@ async fn a_promised_request_outlives_the_last_tunnel_on_the_connection() {
     server.wait_until_stopped(STOP_TIMEOUT).await;
 }
 
+/// The end of the last tunnel's answer reaches the client before the drain closes the connection.
+///
+/// A drain ends when the last tunnel ends, and closing the connection then stops quinn from sending
+/// anything more. So a tunnel that ended as soon as it had handed its last bytes and its FIN to
+/// quinn would lose whatever of them was not yet delivered. The forwarder makes that tail certain:
+/// while the target sends its answer and closes, nothing the server sends reaches the client. The
+/// cut is lifted after one second, three orders of magnitude over what the server takes to relay
+/// the answer on loopback. A server that closed in the meantime has lost the answer. A server that
+/// waits for the client to acknowledge it sends it again once the cut is lifted.
+///
+/// The answer is far below the client's stream window and the server's send window, so the relay
+/// hands all of it to quinn and reaches the target's EOF during the cut. The initial congestion
+/// window is what quinn can send before it needs an acknowledgement, so most of the answer is still
+/// unsent when the relay finishes.
+#[tokio::test]
+async fn the_drain_waits_until_the_last_answer_is_delivered() {
+    use common::forwarder::{Forwarder, Loss};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const ANSWER: usize = 256 * 1024;
+    const CUT: Duration = Duration::from_secs(1);
+
+    let mut server =
+        TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut client = H3Client::connect_via(&server, forwarder.addr).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the target");
+    let authority = listener
+        .local_addr()
+        .expect("the target's address")
+        .to_string();
+    let mut stream = open_tcp_tunnel(&mut client, &authority).await;
+    let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .expect("the server connects to the target")
+        .expect("accept the server's connection");
+
+    server.shutdown();
+    client.await_goaway().await;
+
+    // The client finishes its half first, and the target reading that FIN proves the server has
+    // carried it. The client -> target direction has then ended cleanly, so what is left of the
+    // tunnel is the answer.
+    stream.finish().expect("finish the request stream");
+    let mut upload = Vec::new();
+    tokio::time::timeout(TIMEOUT, target.read_to_end(&mut upload))
+        .await
+        .expect("the target reads the client's FIN")
+        .expect("read the client's upload");
+    assert!(upload.is_empty(), "the client sent nothing");
+
+    forwarder.cut_to_client(true);
+    let answer: Vec<u8> = (0..ANSWER)
+        .map(|at| u8::try_from(at % 251).expect("under 256"))
+        .collect();
+    target.write_all(&answer).await.expect("send the answer");
+    drop(target);
+    tokio::time::sleep(CUT).await;
+    forwarder.cut_to_client(false);
+
+    let mut received = Vec::with_capacity(ANSWER);
+    let ending = loop {
+        match tokio::time::timeout(TIMEOUT, stream.recv_data()).await {
+            Ok(Ok(Some(data))) => received.extend_from_slice(&data),
+            Ok(Ok(None)) => break None,
+            Ok(Err(error)) => break Some(error.to_string()),
+            Err(_elapsed) => break Some(format!("nothing more within {TIMEOUT:?}")),
+        }
+    };
+    assert!(
+        ending.is_none(),
+        "the answer must end with the server's FIN; got {} of {ANSWER} bytes, then: {}",
+        received.len(),
+        ending.unwrap_or_default()
+    );
+    assert!(received == answer, "the answer arrived altered");
+
+    server.wait_until_stopped(PROMPT_STOP).await;
+}
+
 /// A DATA frame (RFC 9114 §7.2.1) carrying `payload`.
 fn frame_data(payload: &[u8]) -> Vec<u8> {
     common::rawstream::frame(0x00, payload)

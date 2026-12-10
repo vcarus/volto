@@ -1,5 +1,6 @@
 //! A UDP forwarder between one client and a server, which records every datagram it carries in both
-//! directions and can lose some of them once.
+//! directions, can lose some of them once, and can lose everything the server sends for as long as
+//! a test asks it to.
 //!
 //! A [`super::udp_relay`] with a hook that records and loses. The client sends to
 //! [`Forwarder::addr`]. The relay sends what it gets there to the server from the same socket, and
@@ -8,6 +9,7 @@
 //! [`Forwarder::addr`].
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,6 +51,8 @@ pub struct Forwarder {
     /// [`Self::addr`].
     pub server_side: SocketAddr,
     record: Record,
+    /// Whether every datagram from the server is lost; see [`Forwarder::cut_to_client`].
+    cut: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -62,8 +66,10 @@ impl Forwarder {
     /// A forwarder on loopback to `server` that loses what `loss` names.
     pub async fn start(server: SocketAddr, loss: Loss) -> Self {
         let record: Record = Arc::new(Mutex::new(Vec::new()));
+        let cut = Arc::new(AtomicBool::new(false));
         let relay = udp_relay(server, {
             let record = record.clone();
+            let cut = cut.clone();
             let mut first_to_client: Option<Instant> = None;
             let mut sent_to_server = 0_usize;
             move |leg, datagram| {
@@ -82,7 +88,8 @@ impl Forwarder {
                     }
                     Leg::FromServer => {
                         let first = *first_to_client.get_or_insert_with(Instant::now);
-                        loss == Loss::FirstFlightToClient && first.elapsed() < FLIGHT
+                        (loss == Loss::FirstFlightToClient && first.elapsed() < FLIGHT)
+                            || cut.load(Ordering::Relaxed)
                     }
                 };
                 if lost {
@@ -97,8 +104,18 @@ impl Forwarder {
             addr: relay.addr,
             server_side: relay.addr,
             record,
+            cut,
             task: relay.task,
         }
+    }
+
+    /// Loses every datagram from the server while `cut` is set, on top of what the [`Loss`] names.
+    ///
+    /// The client's way to the server stays open, so the server still hears the client while the
+    /// client hears nothing. What the server sends during the cut reaches the client only if the
+    /// server sends it again once the cut is lifted.
+    pub fn cut_to_client(&self, cut: bool) {
+        self.cut.store(cut, Ordering::Relaxed);
     }
 
     /// Every datagram so far, in the order the forwarder read them.
