@@ -1,5 +1,6 @@
-//! The CI workflow: concurrency, the pages group, the shellcheck floor, the interop log check and
-//! the parity of `run-local.sh` with the interop job.
+//! The CI workflow: concurrency, the pages group, the shellcheck floor, the macOS job, where the
+//! cmake-libclang action runs, the interop log check and the parity of `run-local.sh` with the
+//! interop job.
 
 use super::*;
 
@@ -120,6 +121,179 @@ fn the_shellcheck_floor_is_the_number_of_tracked_scripts() {
         "ci.yml's shellcheck floor is {floor} and the tree tracks {scripts} scripts: \
          the floor must be the count, so a listing one short fails"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The macOS job, and the runners the cmake-libclang action runs on
+// ---------------------------------------------------------------------------
+
+/// The id of the job in ci.yml that runs the suite on macOS.
+const MACOS_TEST: &str = "test-macos";
+
+/// How a step calls the composite action that installs cmake and libclang with apt.
+const CMAKE_LIBCLANG_USES: &str = "uses: ./.github/actions/cmake-libclang";
+
+/// The ids of the jobs of `.github/workflows/<name>`, in order.
+fn job_ids(name: &str) -> Vec<String> {
+    let code = workflow_code(name);
+    let at = code
+        .iter()
+        .position(|line| line == "jobs:")
+        .unwrap_or_else(|| panic!(".github/workflows/{name} has no `jobs:`"));
+    nested(&code, at)
+        .iter()
+        .filter(|line| indentation(line) == 2)
+        .filter_map(|line| line.trim().strip_suffix(':'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The keys directly under `job` in `.github/workflows/<name>`, each trimmed.
+fn job_keys(name: &str, job: &str) -> Vec<String> {
+    job_lines(name, job)
+        .iter()
+        .filter(|line| indentation(line) == 4)
+        .map(|line| line.trim().to_owned())
+        .collect()
+}
+
+/// The commands of the one-line `- run:` steps of `job` in ci.yml, in order.
+fn one_line_runs(job: &str) -> Vec<String> {
+    job_steps("ci.yml", job)
+        .iter()
+        .filter_map(|step| step[0].strip_prefix("- run: "))
+        .filter(|command| *command != "|")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The actions the steps of `job` in ci.yml call, with their pins, in order, without the
+/// cmake-libclang action.
+fn actions_besides_cmake_libclang(job: &str) -> Vec<String> {
+    job_steps("ci.yml", job)
+        .iter()
+        .filter_map(|step| step_uses(step))
+        .filter(|uses| !uses.starts_with("./.github/actions/cmake-libclang"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The hosted macOS job runs what the development host runs before a push.
+///
+/// The code under `cfg(target_os = "macos")` compiles on no Linux runner, so [`MACOS_TEST`] is the
+/// one CI job that runs it. It runs the crate's suite, with the scrub list the `test` job gets, and
+/// the tests and clippy of `nwflow/`, which is no workspace member, so the root `cargo test` does
+/// not reach them. It calls the actions `test` calls, at the same pins, except the cmake-libclang
+/// action, and nothing in it skips a step or lets a failure through.
+#[test]
+fn the_macos_job_runs_what_the_development_host_runs() {
+    let keys = job_keys("ci.yml", MACOS_TEST);
+    for key in [
+        "name: test (macos-latest)",
+        "runs-on: macos-latest",
+        "timeout-minutes: 15",
+    ] {
+        assert!(
+            keys.iter().any(|line| line == key),
+            "the `{MACOS_TEST}` job of ci.yml no longer carries `{key}`: {keys:?}"
+        );
+    }
+
+    assert_eq!(
+        one_line_runs(MACOS_TEST),
+        [
+            "cargo test --locked",
+            "cargo test --manifest-path nwflow/Cargo.toml",
+            "cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings",
+        ],
+        "the `{MACOS_TEST}` job of ci.yml no longer runs the suite of the development host"
+    );
+
+    let steps = job_steps("ci.yml", MACOS_TEST);
+    let suite = steps
+        .iter()
+        .find(|step| step[0] == "- run: cargo test --locked")
+        .expect("the run was found above");
+    assert!(
+        suite
+            .iter()
+            .any(|line| line == "VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}"),
+        "the suite of the `{MACOS_TEST}` job runs without the scrub list, so its scrub gate \
+         fails on every push: {suite:#?}"
+    );
+
+    assert_eq!(
+        actions_besides_cmake_libclang(MACOS_TEST),
+        actions_besides_cmake_libclang("test"),
+        "the `{MACOS_TEST}` job and the `test` job of ci.yml call different actions or pins"
+    );
+
+    let loose: Vec<String> = job_code("ci.yml", MACOS_TEST)
+        .into_iter()
+        .filter(|line| line.starts_with("if:") || line.starts_with("continue-on-error"))
+        .collect();
+    assert!(
+        loose.is_empty(),
+        "the `{MACOS_TEST}` job of ci.yml can skip a step or let a failure through: {loose:?}"
+    );
+}
+
+/// Every Ubuntu job of ci.yml that compiles the crate calls the cmake-libclang action, and no job
+/// on another runner calls it.
+///
+/// AWS-LC's libssl builds through cmake and bindgen loads libclang, and the Ubuntu image has
+/// neither. The action installs both with apt and keeps the packages in the Actions cache, so a job
+/// with an apt line of its own bypasses the cache. On macOS the action cannot run, and the image
+/// carries cmake and Xcode's libclang, so a macOS job installs nothing. No job of ci.yml runs
+/// `apt-get` or `brew install` itself.
+#[test]
+fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
+    const COMPILES: [&str; 5] = [
+        "cargo build",
+        "cargo check",
+        "cargo clippy",
+        "cargo doc",
+        "cargo test",
+    ];
+    let jobs = job_ids("ci.yml");
+    for job in ["test", MACOS_TEST] {
+        assert!(
+            jobs.iter().any(|id| id == job),
+            "ci.yml has no `{job}` job, or the job reader is broken: {jobs:?}"
+        );
+    }
+    for job in &jobs {
+        let code = job_code("ci.yml", job);
+        let runner = code
+            .iter()
+            .find_map(|line| line.strip_prefix("runs-on: "))
+            .unwrap_or_else(|| panic!("the `{job}` job of ci.yml has no `runs-on:`"));
+        let calls = code.iter().any(|line| line.ends_with(CMAKE_LIBCLANG_USES));
+        let compiles = code
+            .iter()
+            .any(|line| COMPILES.iter().any(|command| line.contains(command)));
+        let installs: Vec<&String> = code
+            .iter()
+            .filter(|line| line.contains("apt-get") || line.contains("brew install"))
+            .collect();
+        assert!(
+            installs.is_empty(),
+            "the `{job}` job of ci.yml installs packages itself: {installs:?}"
+        );
+        if runner.starts_with("ubuntu-") {
+            assert_eq!(
+                calls, compiles,
+                "the `{job}` job of ci.yml runs on {runner}; it must call the \
+                 cmake-libclang action exactly when it compiles the crate"
+            );
+        } else {
+            assert!(
+                !calls,
+                "the `{job}` job of ci.yml runs on {runner} and calls the cmake-libclang \
+                 action, which installs with apt"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

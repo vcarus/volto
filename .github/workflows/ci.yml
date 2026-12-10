@@ -1,5 +1,15 @@
 name: CI
 
+# release.yml publishes a tag only when the push run of this workflow on the
+# tagged commit concluded `success`, and that conclusion covers every job in
+# the file. So a job belongs here when its failure is to hold a release. The
+# macOS job is here for that reason: macOS must stay green, and a failure seen
+# only on the Mac is a defect of the release as much as one seen on Linux. A
+# red macOS job makes the gate refuse the tag. A macOS job still queued or
+# running makes the gate fail as unfinished, and the release workflow is
+# re-run once the job is green. In a workflow of its own the job would hold
+# no release, and a macOS failure would again reach a tag unseen.
+
 on:
   push:
     branches: [main]
@@ -250,10 +260,8 @@ jobs:
 
   test:
     # Linux is the deployment target and the only platform a release is built
-    # for. macOS is the development host: the suite runs there before every
-    # push, so a second run on a hosted macOS runner repeated that one and
-    # waited on the runner quota. The job keeps the name the branch
-    # protection requires.
+    # for. `test-macos` below runs the suite on macOS. The job keeps the name
+    # the branch protection requires.
     name: test (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -277,6 +285,45 @@ jobs:
           # instead, so a missing or renamed secret cannot quietly disarm it.
           VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
 
+  test-macos:
+    # macOS is the development host, and `bauta` is a macOS program first: its
+    # datagrams go over Network.framework through `nwflow/`. The code under
+    # `cfg(target_os = "macos")`, `src/quic/nw/` among it, compiles and runs on
+    # no Linux runner. This job runs what the development host runs: the
+    # crate's suite, and the tests and clippy of `nwflow/`, which is no
+    # workspace member, so the root `cargo test` does not run its tests.
+    #
+    # Cache, toolchain and timeout are those of `test`, and like `test` it runs
+    # on every push and pull request. No `paths` filter: `on.paths` is
+    # workflow-scoped, and the release gate needs a run of this workflow on
+    # every push to main.
+    #
+    # No install step. The cmake-libclang action is for Ubuntu. The hosted
+    # macOS image carries cmake, which AWS-LC's build runs, and Xcode, whose
+    # toolchain holds the libclang that bindgen loads.
+    #
+    # Not a required check of the branch protection. It holds a release
+    # through the gate the header describes.
+    name: test (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked
+        env:
+          # As in `test`: on a push to this repository the scrub gate fails
+          # without the list.
+          VOLTO_SCRUB_PATTERNS: ${{ secrets.VOLTO_SCRUB_PATTERNS }}
+      # `nwflow/` commits no Cargo.lock (.gitignore says why), so these two
+      # resolve its one build dependency, `cc`, and cannot pass `--locked`.
+      - run: cargo test --manifest-path nwflow/Cargo.toml
+      - run: cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
+
   interop:
     # Cross-implementation checks. `cargo test` has volto on both ends: its
     # client (`tests/common/h3client.rs`) is built on the server's own codec, so the two agree by construction even
@@ -291,7 +338,7 @@ jobs:
     # around: it drives bauta, the crate's own client, against a quic-go server.
     #
     # Linux only: this is about the protocol on the wire, not about the host, and
-    # the platform matrix is already covered by the `test` job above.
+    # the platforms are covered by the two `test` jobs above.
     #
     # The name lists no client, so adding one does not change it. Branch
     # protection names this string as a required check, and a job under any
