@@ -336,9 +336,14 @@ rcgen = { version = "0.14", default-features = false, features = [
 # timers, and the on-wire deadlines stay pinned by the real-time integration
 # tests that already cover them (`it_hostile`, `it_handshake`, `it_tcp`).
 tokio = { version = "1.50", features = ["test-util"] }
-# `getrusage` and `getloadavg` in `tests/bench/measure.rs`, the two raw libc
-# calls in the tree: rustix wraps neither.
+# `getrusage`, `getloadavg`, and on macOS `pthread_mach_thread_np` and
+# `thread_info`, in `tests/bench/measure.rs`, the raw libc calls in the tree:
+# rustix wraps none of them.
 libc = "0.2"
+# `time`, for `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`, with which a test in
+# `tests/bench/measure.rs` burns a known CPU time. The crate is already a
+# dependency, so the lock file is unchanged.
+rustix = { version = "1", default-features = false, features = ["time"] }
 # Property tests over the parsers that read untrusted bytes, and the stable
 # half of a two-part arrangement: `cargo fuzz` needs a nightly toolchain, and
 # the dev host has stable Rust only, so coverage-guided fuzzing lives in the

@@ -29,10 +29,13 @@
 //! * `proxy cpu`, `proxy-cpu-s/GB`, `proxy-cpu-us/pkt` and `proxy-cpu-us/cycle` are the proxy
 //!   alone. Every benchmark here starts the proxy with [`common::TestServer::start_on`] on a
 //!   runtime of its own, whose threads are named [`PROXY_THREAD`]; the test's runtime keeps the
-//!   client and the targets. On Linux the figure is the on-CPU time of those threads, user plus
-//!   system, read from `/proc/self/task/<tid>/schedstat` at the two ends of the window.
-//!   `proxy N% of cpu` is that figure over the whole-process one. On any other system the
-//!   proxy-only fields print `n/a`.
+//!   client and the targets. The figure is the on-CPU time of those threads, user plus system, at
+//!   the two ends of the window. On Linux it is read from `/proc/self/task/<tid>/schedstat`, and a
+//!   thread running at that moment can be short by up to one scheduler tick. On macOS it is
+//!   `pth_user_time` plus `pth_system_time` from `thread_info(THREAD_EXTENDED_INFO)` on each
+//!   thread's Mach port, in nanoseconds, and a thread running at that moment can be short by the
+//!   time since the kernel last brought its counters up to date. `proxy N% of cpu` is the figure
+//!   over the whole-process one.
 //! * `bauta cpu`, `bauta-cpu-s/GB`, `bauta-cpu-us/pkt`, `bauta-cpu-us/cycle` and `bauta N% of cpu`
 //!   are the client `bauta` alone, after the proxy-only fields, and only on the lines of the
 //!   scenarios in `bench/bauta.rs`, which put a SOCKS5 client and a `bauta` in front of the proxy.
@@ -92,9 +95,10 @@
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 //! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |
 
-// An argued exception to the package's `unsafe_code = "deny"`: `getrusage` and `getloadavg`, called
-// in `bench/measure.rs`, are raw libc FFI because rustix wraps no equivalent, and each only fills
-// memory its one call site reads once.
+// An argued exception to the package's `unsafe_code = "deny"`: `getrusage`, `getloadavg`, and on
+// macOS `pthread_mach_thread_np` and `thread_info`, called in `bench/measure.rs`, are raw libc FFI
+// because rustix wraps no equivalent, and each only returns a value or fills memory its one call
+// site reads once.
 #![allow(unsafe_code)]
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: every `as f64`
 // here renders a number this file counted itself.
@@ -278,19 +282,18 @@ fn header() {
             "bench header: client, proxy and target share this process; cpu, cpu-s/GB, \
              cpu-us/pkt and cpu-us/cycle are the sum of all three."
         );
-        if cfg!(target_os = "linux") {
-            println!(
-                "bench header: the proxy runs on its own runtime, threads named {PROXY_THREAD}; \
-                 proxy cpu and the proxy-cpu figures are those threads' user plus system time \
-                 from /proc/self/task/<tid>/schedstat, client and target excluded."
-            );
+        let source = if cfg!(target_os = "linux") {
+            "from /proc/self/task/<tid>/schedstat, short by up to one scheduler tick for a thread \
+             running at a window's end"
         } else {
-            println!(
-                "bench header: the proxy runs on its own runtime, threads named {PROXY_THREAD}; \
-                 proxy cpu is n/a on {}, which has no per-thread reading here.",
-                std::env::consts::OS
-            );
-        }
+            "from thread_info(THREAD_EXTENDED_INFO) on each thread's Mach port, short by the time \
+             since the kernel last updated the counters of a thread running at a window's end"
+        };
+        println!(
+            "bench header: the proxy runs on its own runtime, threads named {PROXY_THREAD}; proxy \
+             cpu and the proxy-cpu figures are those threads' user plus system time {source}, \
+             client and target excluded."
+        );
         // The platform caveat is the one line a captured log is read against later, so it must
         // describe the host it ran on rather than the host it was written on.
         match std::env::consts::OS {

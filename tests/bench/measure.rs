@@ -85,18 +85,22 @@ pub(crate) const BAUTA_THREAD: &str = "volto-bauta";
 /// what `volto::shutdown::runtime` builds for `src/bin/volto/main.rs`, which also bounds the
 /// blocking pool. The bound is not copied: no benchmark target needs name resolution, so the
 /// blocking pool stays idle. Two things are added: the thread name, and an hour of keep-alive for
-/// idle blocking threads. The runtime lives in a static and is never shut down, so its workers
-/// exist before the first window opens and none of its threads exits inside a window. [`cpu_since`]
-/// relies on both.
+/// idle blocking threads. Outside Linux the thread hooks of [`mach`] are added too. The runtime
+/// lives in a static and is never shut down, so its workers exist before the first window opens
+/// and none of its threads exits inside a window. [`cpu_since`] relies on both.
 fn named_runtime(
     cell: &'static OnceLock<tokio::runtime::Runtime>,
     name: &'static str,
 ) -> &'static tokio::runtime::Handle {
     cell.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder
             .enable_all()
             .thread_name(name)
-            .thread_keep_alive(Duration::from_secs(3600))
+            .thread_keep_alive(Duration::from_secs(3600));
+        #[cfg(not(target_os = "linux"))]
+        mach::install(&mut builder, name);
+        builder
             .build()
             .unwrap_or_else(|error| panic!("build the runtime of {name}: {error}"))
     })
@@ -157,15 +161,87 @@ fn threads(name: &str) -> Option<HashMap<u32, u64>> {
     Some(threads)
 }
 
-/// No per-thread reading outside Linux, so the proxy-only and `bauta`-only fields print `n/a`.
-///
-/// macOS has one: `proc_pidinfo` with `PROC_PIDLISTTHREADS` lists the thread handles, and with
-/// `PROC_PIDTHREADINFO` gives each thread's `pth_user_time`, `pth_system_time` and `pth_name`. The
-/// `libc` crate in the lock file (0.2.191) declares `proc_pidinfo`, `PROC_PIDTHREADINFO` and
-/// `proc_threadinfo`, but not `PROC_PIDLISTTHREADS`.
 #[cfg(not(target_os = "linux"))]
-fn threads(_name: &str) -> Option<HashMap<u32, u64>> {
-    None
+use mach::threads;
+
+/// The per-thread reading outside Linux: Mach's `thread_info` on the port of each thread of a
+/// named runtime, which each thread records as it starts.
+///
+/// A thread that records its own port needs no listing of the process's threads: `proc_pidinfo`
+/// would need `PROC_PIDLISTTHREADS`, which `libc` 0.2.191 lacks, and `task_threads` hands back
+/// port rights and memory to release. A worker reading its own `CLOCK_THREAD_CPUTIME_ID` at each
+/// park would need no FFI, but it has no current figure while it runs, and a window can open while
+/// the proxy and `bauta` still carry a transfer that started at connect (`tcp_download` in
+/// `bench/bauta.rs`).
+#[cfg(not(target_os = "linux"))]
+mod mach {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// The live threads of the named runtimes: each one's runtime name and Mach port.
+    static THREADS: Mutex<Vec<(&'static str, libc::mach_port_t)>> = Mutex::new(Vec::new());
+
+    /// Adds the hooks with which each thread of the runtime named `name`, workers and blocking
+    /// pool, enters [`THREADS`] as it starts and leaves it as it stops.
+    pub(super) fn install(builder: &mut tokio::runtime::Builder, name: &'static str) {
+        builder
+            .on_thread_start(move || live().push((name, own_port())))
+            .on_thread_stop(|| {
+                let port = own_port();
+                live().retain(|&(_, live)| live != port);
+            });
+    }
+
+    fn live() -> MutexGuard<'static, Vec<(&'static str, libc::mach_port_t)>> {
+        THREADS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The calling thread's Mach port.
+    fn own_port() -> libc::mach_port_t {
+        // SAFETY: `pthread_self` names the calling thread, which is alive for the call.
+        // `pthread_mach_thread_np` returns the port the thread library holds for it and takes no
+        // reference, so nothing is to be released.
+        unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) }
+    }
+
+    /// On-CPU time in nanoseconds of each live thread of the runtime named `name`, by Mach port.
+    ///
+    /// The time is `pth_user_time` plus `pth_system_time` from `thread_info` with
+    /// `THREAD_EXTENDED_INFO`, the quantity `getrusage` adds up for the process. It is read from
+    /// outside the thread, whether the thread is running or not. A thread running at the moment of
+    /// the read can be short by the time since the kernel last brought its counters up to date.
+    ///
+    /// `None` if `thread_info` fails for a thread.
+    pub(super) fn threads(name: &str) -> Option<HashMap<u32, u64>> {
+        live()
+            .iter()
+            .filter(|(runtime, _)| *runtime == name)
+            .map(|&(_, port)| Some((port, cpu_nanos(port)?)))
+            .collect()
+    }
+
+    fn cpu_nanos(port: libc::mach_port_t) -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<libc::thread_extended_info>::uninit();
+        let mut count = libc::THREAD_EXTENDED_INFO_COUNT;
+        // SAFETY: `port` names a live thread, because a thread leaves `THREADS`, under the lock
+        // held by the caller, before it exits. `thread_info` writes at most `count` integers into
+        // `info`, which is `THREAD_EXTENDED_INFO_COUNT` integers long, and `info` is read only
+        // after a success return.
+        let rc = unsafe {
+            libc::thread_info(
+                port,
+                libc::THREAD_EXTENDED_INFO as libc::thread_flavor_t,
+                info.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        if rc != libc::KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: `thread_info` returned success, so it filled `info`.
+        let info = unsafe { info.assume_init() };
+        Some(info.pth_user_time + info.pth_system_time)
+    }
 }
 
 /// The CPU time of the threads named `name` since `open` was read.
@@ -213,8 +289,8 @@ impl Window {
 
     /// Opens the window, and reads `bauta`'s threads if `bauta` is set.
     ///
-    /// The named threads are read first and, in [`Self::close_at`], last, so the `/proc` reads and
-    /// their allocations fall outside the whole-process CPU and the allocation counts.
+    /// The named threads are read first and, in [`Self::close_at`], last, so their reads and the
+    /// allocations of those reads fall outside the whole-process CPU and the allocation counts.
     fn reading(bauta: bool) -> Self {
         let proxy = threads(PROXY_THREAD);
         let bauta = bauta.then(|| threads(BAUTA_THREAD));
@@ -575,4 +651,83 @@ fn medians(kind: Kind, reps: &[Rep]) -> String {
         pick(|r| r.involuntary),
         apart_medians(kind, reps)
     )
+}
+
+/// The calling thread's CPU time in nanoseconds, user plus system: `CLOCK_THREAD_CPUTIME_ID`, a
+/// source apart from the ones [`threads`] reads.
+fn own_cpu_nanos() -> u64 {
+    let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+/// A named runtime whose workers burn a known CPU time reads that time, and one that stays idle
+/// reads none.
+///
+/// Each task spins until its own thread's CPU clock has moved by `BURN`, so the amount burned does
+/// not depend on how busy the host is. The reading may exceed the amount by what spawning, polling
+/// and parking cost, a few microseconds per task; 10% allows that with room for a worker that
+/// wakes to look for work. It must not exceed the whole-process figure of the same span, which
+/// `getrusage` reads from another source, by more than 1 ms, which allows for the microsecond
+/// resolution of `getrusage`.
+#[test]
+fn named_threads_read_the_cpu_their_workers_burn() {
+    const NAME: &str = "volto-cpu-test";
+    const TASKS: u32 = 2;
+    const BURN: Duration = Duration::from_millis(200);
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+    let _serial = crate::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let runtime = named_runtime(&RUNTIME, NAME);
+    let workers = runtime.metrics().num_workers();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while threads(NAME).map_or(0, |threads| threads.len()) < workers {
+        assert!(
+            Instant::now() < deadline,
+            "the workers of {NAME} did not start"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let measure = |work: &dyn Fn()| {
+        let open = threads(NAME);
+        let process = cpu_time(&rusage());
+        work();
+        let process = cpu_time(&rusage()) - process;
+        (cpu_since(NAME, open.as_ref()).expect("a reading"), process)
+    };
+
+    let (idle, _) = measure(&|| std::thread::sleep(BURN));
+    assert!(
+        idle < Duration::from_millis(1),
+        "idle workers read {idle:?}"
+    );
+
+    let (busy, process) = measure(&|| {
+        runtime.block_on(async {
+            let tasks: Vec<_> = (0..TASKS)
+                .map(|_| {
+                    tokio::spawn(async {
+                        let start = own_cpu_nanos();
+                        while own_cpu_nanos() - start < BURN.as_nanos() as u64 {
+                            std::hint::spin_loop();
+                        }
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.expect("a task that burns");
+            }
+        });
+    });
+    let burned = BURN * TASKS;
+    println!("named threads: idle {idle:?}, burned {burned:?}, read {busy:?}, process {process:?}");
+    assert!(
+        burned <= busy && busy <= burned + burned / 10,
+        "{TASKS} tasks burned {burned:?} and their workers read {busy:?}"
+    );
+    assert!(
+        busy <= process + Duration::from_millis(1),
+        "the workers read {busy:?}, more than the process's {process:?}"
+    );
 }

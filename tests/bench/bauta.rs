@@ -58,15 +58,16 @@ fn datapath() -> String {
 /// Starts the benchmark `name`, as [`begin`] does, and prints how its `bauta` runs.
 fn begin_bauta(name: &'static str) -> Bench {
     let bench = begin(name);
-    let cpu = if cfg!(target_os = "linux") {
-        "bauta cpu and the bauta-cpu figures are those threads' user plus system time".to_owned()
+    let datapath = datapath();
+    let unnamed = if datapath == "network-framework" {
+        ", without the Network.framework dispatch threads that carry this datapath's work"
     } else {
-        format!("bauta cpu is n/a on {}", std::env::consts::OS)
+        ""
     };
     println!(
-        "bench header {name}: bauta on datapath {}, mask {}, on its own runtime, threads named \
-         {BAUTA_THREAD}; {cpu}.",
-        datapath(),
+        "bench header {name}: bauta on datapath {datapath}, mask {}, on its own runtime, threads \
+         named {BAUTA_THREAD}; bauta cpu and the bauta-cpu figures are those threads' user plus \
+         system time, read as the proxy's are{unnamed}.",
         if masked() { "on" } else { "off" },
     );
     bench
