@@ -38,12 +38,32 @@ const _: () = assert!(sys::SSL_AD_BAD_CERTIFICATE == 42);
 /// The length of a SHA-256 fingerprint.
 const FINGERPRINT_LEN: usize = 32;
 
+/// The signature algorithms a client with [`Pin::MlDsa`] offers, strongest first: ML-DSA-87,
+/// ML-DSA-65 and ML-DSA-44 (`SSL_SIGN_MLDSA*`).
+const ML_DSA: [u16; 3] = [0x0906, 0x0905, 0x0904];
+const _: () = assert!(sys::SSL_SIGN_MLDSA87 == 0x0906);
+const _: () = assert!(sys::SSL_SIGN_MLDSA65 == 0x0905);
+const _: () = assert!(sys::SSL_SIGN_MLDSA44 == 0x0904);
+
+/// The server certificate a client accepts: the SHA-256 fingerprint of its leaf, taken over the
+/// leaf's DER encoding, and the signature algorithms the client offers to get that certificate.
+/// The fingerprint is the only thing the client checks about the certificate.
+///
+/// One value holds both, so the algorithms asked for and the certificate pinned cannot disagree.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Pin {
+    /// A leaf of any key type, asked for with libssl's default signature algorithms.
+    Any([u8; FINGERPRINT_LEN]),
+    /// A leaf with an ML-DSA key, asked for by offering [`ML_DSA`] and nothing else (D146). A
+    /// server with no ML-DSA chain fails the handshake; the client does not try again without it.
+    MlDsa([u8; FINGERPRINT_LEN]),
+}
+
 /// Everything a client configuration is built from, already decoded.
 #[derive(Debug, Clone)]
 pub struct ClientSettings {
-    /// The SHA-256 fingerprint of the server's leaf certificate, taken over its DER encoding. It is
-    /// the only thing the client checks about the certificate.
-    pub(crate) fingerprint: [u8; FINGERPRINT_LEN],
+    /// The server certificate the client accepts.
+    pub(crate) pin: Pin,
     /// An ECHConfigList: what `volto ech-config` prints, base64-decoded. With one, the client
     /// offers ECH and fails every handshake on which the server did not accept it.
     pub(crate) ech_config_list: Option<Vec<u8>>,
@@ -53,7 +73,16 @@ impl ClientSettings {
     /// Settings for a server whose leaf certificate has `fingerprint`, with no ECH.
     pub fn new(fingerprint: [u8; FINGERPRINT_LEN]) -> Self {
         Self {
-            fingerprint,
+            pin: Pin::Any(fingerprint),
+            ech_config_list: None,
+        }
+    }
+
+    /// Settings for a server whose ML-DSA leaf certificate has `fingerprint`, with no ECH. The
+    /// client offers ML-DSA alone, which is what makes the server send that chain (D146).
+    pub fn ml_dsa(fingerprint: [u8; FINGERPRINT_LEN]) -> Self {
+        Self {
+            pin: Pin::MlDsa(fingerprint),
             ech_config_list: None,
         }
     }
@@ -126,11 +155,26 @@ impl ClientConfig {
             // The certificate check replaces libssl's chain building and name check.
             // `SSL_VERIFY_PEER` makes a refusal end the handshake.
             sys::SSL_CTX_set_custom_verify(ctx.as_ptr(), sys::SSL_VERIFY_PEER, Some(check_pin));
+            // `ssl.h`: this "configures |ctx| to use |prefs| as the preference list when verifying
+            // signatures from the peer's long-term key". A client sends the same list as its
+            // signature_algorithms (`ext_sigalgs_add_clienthello`), and libssl refuses a
+            // CertificateVerify signed with any other algorithm.
+            if let Pin::MlDsa(_) = settings.pin {
+                ffi::check(
+                    sys::SSL_CTX_set_verify_algorithm_prefs(
+                        ctx.as_ptr(),
+                        ML_DSA.as_ptr(),
+                        ML_DSA.len(),
+                    ),
+                    "SSL_CTX_set_verify_algorithm_prefs",
+                )?;
+            }
         }
 
+        let (Pin::Any(fingerprint) | Pin::MlDsa(fingerprint)) = settings.pin;
         let config = Arc::new(Self {
             ctx,
-            fingerprint: settings.fingerprint,
+            fingerprint,
             ech_config_list: settings.ech_config_list,
         });
         // One session, started and dropped, runs every per-session call on this configuration, so a

@@ -1549,7 +1549,7 @@ fn certificate_list(body: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// A server holding the classical chain `classical`, and `ml_dsa` beside it when given.
-fn holding(classical: &Issued, ml_dsa: Option<&Issued>) -> Arc<ServerConfig> {
+pub(super) fn holding(classical: &Issued, ml_dsa: Option<&Issued>) -> Arc<ServerConfig> {
     let mut chains = vec![chain(Pair::Classical, &classical.0, &classical.1)];
     chains.extend(ml_dsa.map(|(certs, key)| chain(Pair::MlDsa, certs, key)));
     Arc::new(Builder::new(chains, None).build().expect("a server"))

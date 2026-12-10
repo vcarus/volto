@@ -856,6 +856,7 @@ const ACCOUNTED: &[Accounted] = &[
             "handshake_ms",
             "ech",
             "group",
+            "signature",
         ],
         bound: Bound::PerConnection,
         reason: "The client's line for a connection it opened, once per handshake \

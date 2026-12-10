@@ -525,6 +525,20 @@ impl Session {
         }
     }
 
+    /// The name of the signature algorithm the peer signed its CertificateVerify with, as libssl
+    /// spells it, or `None` when the peer signed nothing.
+    fn signature(&self) -> Option<&'static str> {
+        // SAFETY: `self.ssl` is valid; the getter only reads the session, and
+        // SSL_get_signature_algorithm_name returns null or a name from a static table. `ssl.h`: it
+        // "returns a human-readable name for |sigalg|, or NULL if unknown".
+        unsafe {
+            static_str(sys::SSL_get_signature_algorithm_name(
+                sys::SSL_get_peer_signature_algorithm(self.ssl.as_ptr()),
+                1,
+            ))
+        }
+    }
+
     /// The negotiated ALPN identifier, or `None` while there is none.
     fn alpn(&self) -> Option<&[u8]> {
         let mut protocol = std::ptr::null();
@@ -547,7 +561,7 @@ impl Session {
 /// # Safety
 ///
 /// `ptr` must be null or point at a NUL-terminated string that lives for the rest of the program,
-/// as the group and cipher name tables do.
+/// as the group, cipher and signature algorithm name tables do.
 unsafe fn static_str(ptr: *const c_char) -> Option<&'static str> {
     if ptr.is_null() {
         return None;
@@ -570,6 +584,7 @@ impl crypto::Session for Session {
             server_name: self.sni(),
             ech_accepted: self.ech_accepted(),
             group: self.group(),
+            signature: self.signature(),
         }))
     }
 

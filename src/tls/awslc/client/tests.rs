@@ -11,7 +11,7 @@ use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 use super::super::server::Builder;
-use super::super::tests::{chain, hex};
+use super::super::tests::{Issued, chain, hex, holding, issued};
 use super::super::{EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
 use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
@@ -103,6 +103,8 @@ fn client(id: &Identity, ech: Option<Vec<u8>>) -> quicapi::ClientConfig {
 struct Ends {
     client: Result<quicapi::Connection, quicapi::ConnectionError>,
     server: Option<quicapi::Connection>,
+    /// The server's error, when its handshake failed.
+    server_error: Option<quicapi::ConnectionError>,
     /// Kept so the connections stay open while a test uses them.
     _endpoints: (quicapi::Endpoint, quicapi::Endpoint),
 }
@@ -126,7 +128,7 @@ async fn handshake(
                     incoming.retry().expect("a first Initial may be retried");
                     continue;
                 }
-                return incoming.await.ok();
+                return Some(incoming.await);
             }
         })
     };
@@ -146,9 +148,15 @@ async fn handshake(
         .ok()
         .and_then(Result::ok)
         .flatten();
+    let (server_side, server_error) = match server_side {
+        Some(Ok(connection)) => (Some(connection), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
+    };
     Ends {
         client,
         server: server_side,
+        server_error,
         _endpoints: (server, endpoint),
     }
 }
@@ -301,6 +309,79 @@ async fn a_client_with_ech_fails_against_a_server_without_ech() {
     let text = refusal(&ends);
     assert!(text.contains("did not accept ECH"), "{text}");
     assert!(text.contains("no retry configurations"), "{text}");
+}
+
+/// This crate's server with a P-384 chain and an ML-DSA-87 chain, each with its own CA, and the two
+/// chains.
+fn both_chains() -> (quicapi::ServerConfig, Issued, Issued) {
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let ml_dsa = issued(&rcgen::PKCS_ML_DSA_87);
+    let server = holding(&classical, Some(&ml_dsa));
+    (
+        quicapi::ServerConfig::with_crypto(server),
+        classical,
+        ml_dsa,
+    )
+}
+
+/// A client that pins the ML-DSA certificate whose DER is `leaf` and asks for it.
+fn ml_dsa_client(leaf: &[u8]) -> quicapi::ClientConfig {
+    client_config(ClientSettings::ml_dsa(fingerprint(leaf))).expect("a client configuration")
+}
+
+/// Against a server with both chains, an ML-DSA client gets the ML-DSA leaf it pinned, signed with
+/// ML-DSA-87, and a classical client gets the P-384 leaf, signed with ECDSA (D146).
+#[tokio::test]
+async fn an_ml_dsa_client_gets_the_ml_dsa_chain_and_a_classical_one_does_not() {
+    let (server, classical, ml_dsa) = both_chains();
+    let ends = handshake(server.clone(), ml_dsa_client(&ml_dsa.0[0]), false).await;
+    let connection = ends.client.as_ref().expect("the ML-DSA client completes");
+    assert_eq!(data_of(connection).signature, Some("mldsa87"));
+    let server_side = ends.server.as_ref().expect("the server completes");
+    round_trip(connection, server_side, b"ml", b"dsa").await;
+
+    let pinned = client_config(ClientSettings::new(fingerprint(&classical.0[0])));
+    let ends = handshake(server, pinned.expect("a client configuration"), false).await;
+    let connection = ends
+        .client
+        .as_ref()
+        .expect("the classical client completes");
+    assert_eq!(
+        data_of(connection).signature,
+        Some("ecdsa_secp384r1_sha384")
+    );
+}
+
+/// A server with no ML-DSA chain cannot complete with an ML-DSA client, which does not fall back,
+/// and each end names the cause: the server has no signature algorithm in common with the client.
+#[tokio::test]
+async fn an_ml_dsa_client_and_a_server_without_ml_dsa_both_fail() {
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let server = quicapi::ServerConfig::with_crypto(holding(&classical, None));
+    let ends = handshake(server, ml_dsa_client(&classical.0[0]), false).await;
+    let text = refusal(&ends);
+    assert!(text.contains("error 40"), "handshake_failure: {text}");
+    let server_text = ends
+        .server_error
+        .as_ref()
+        .map(ToString::to_string)
+        .expect("the server's handshake fails");
+    for text in [&text, &server_text] {
+        assert!(text.contains("NO_COMMON_SIGNATURE_ALGORITHMS"), "{text}");
+    }
+}
+
+/// An ML-DSA client pinned to another ML-DSA certificate refuses the server's, as a classical client
+/// does.
+#[tokio::test]
+async fn an_ml_dsa_certificate_that_is_not_the_pinned_one_is_refused() {
+    let (server, _, _) = both_chains();
+    let (other, _) = issued(&rcgen::PKCS_ML_DSA_87);
+    let ends = handshake(server, ml_dsa_client(&other[0]), false).await;
+    let text = refusal(&ends);
+    assert!(text.contains("not the pinned one"), "{text}");
+    assert!(text.contains("error 42"), "bad_certificate: {text}");
+    assert!(ends.server.is_none());
 }
 
 /// A server that answers the first Initial with a Retry: the client checks the Retry's tag and

@@ -1,0 +1,345 @@
+use super::*;
+
+/// A fingerprint in the form `openssl` prints.
+const FINGERPRINT: &str = "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:\
+                           00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF";
+
+/// A file with every key, with `ech_config` set to `ech`, and `extra` appended.
+fn file(ech: &str, extra: &str) -> String {
+    format!(
+        "[server]\n\
+         address = \"192.0.2.1:443\"\n\
+         sni = \"proxy.example.com\"\n\
+         certificate_sha256 = \"{FINGERPRINT}\"\n\
+         {ech}\n\
+         [auth]\n\
+         username = \"user1\"\n\
+         password = \"s3cret\"\n\
+         [socks5]\n\
+         listen = \"127.0.0.1:1080\"\n\
+         [log]\n\
+         level = \"debug\"\n\
+         {extra}"
+    )
+}
+
+fn parse(text: &str) -> Result<Config> {
+    Config::parse(Path::new("bauta.toml"), text)
+}
+
+/// The error of `text`, with its whole chain.
+fn refusal(text: &str) -> String {
+    match parse(text) {
+        Ok(_) => panic!("the file must be refused:\n{text}"),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+/// An ECHConfigList in base64, as `volto ech-config` prints it.
+fn ech_config() -> String {
+    crate::tls::EchKey::generate("public.example", 7, 0)
+        .expect("a key")
+        .config_list_base64()
+}
+
+#[test]
+fn every_key_reaches_the_configuration() {
+    let ech = format!("ech_config = \"{}\"", ech_config());
+    let config = parse(&file(&ech, "")).expect("a valid file");
+    assert!(
+        matches!(config.server, Address::Ip(address) if address.to_string() == "192.0.2.1:443")
+    );
+    assert_eq!(config.sni, "proxy.example.com");
+    assert_eq!(config.listen, "127.0.0.1:1080".parse().expect("an address"));
+    assert_eq!(config.log_level, "debug");
+    // base64("user1:s3cret")
+    assert_eq!(
+        config
+            .credentials
+            .get("proxy-authorization")
+            .map(FieldValue::as_bytes),
+        Some(&b"Basic dXNlcjE6czNjcmV0"[..])
+    );
+    assert!(config.warnings.is_empty());
+    assert!(config.obfuscation_key.is_none());
+}
+
+#[test]
+fn the_datapath_is_the_framework_on_macos_and_the_socket_elsewhere() {
+    let default = parse(&file("", "")).expect("a valid file").datapath;
+    let expected = if cfg!(target_os = "macos") {
+        Datapath::NetworkFramework
+    } else {
+        Datapath::Socket
+    };
+    assert_eq!(default, expected);
+    let socket = parse(&file("datapath = \"socket\"", "")).expect("a valid file");
+    assert_eq!(socket.datapath, Datapath::Socket);
+    assert!(refusal(&file("datapath = \"nw\"", "")).contains("unknown variant"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn network_framework_is_a_datapath_on_macos() {
+    let text = file("datapath = \"network-framework\"", "");
+    let config = parse(&text).expect("a valid file");
+    assert_eq!(config.datapath, Datapath::NetworkFramework);
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn network_framework_is_refused_away_from_macos() {
+    let error = refusal(&file("datapath = \"network-framework\"", ""));
+    assert!(error.contains("needs macOS"), "{error}");
+}
+
+#[test]
+fn the_log_table_and_ech_may_be_left_out() {
+    let text = file("", "").replace("[log]\nlevel = \"debug\"\n", "");
+    let config = parse(&text).expect("a valid file");
+    assert_eq!(config.log_level, "info");
+}
+
+#[test]
+fn an_unknown_key_is_refused_in_every_table() {
+    for table in ["[server]", "[auth]", "[socks5]", "[log]"] {
+        let text = file("", "").replace(table, &format!("{table}\ntypo = 1"));
+        assert!(refusal(&text).contains("unknown field"), "{table}");
+    }
+    assert!(refusal(&file("", "[extra]\n")).contains("unknown field"));
+}
+
+/// `file` with `server.address` set to `address`, and `extra` appended.
+fn file_at(address: &str, extra: &str) -> String {
+    file("", extra).replace("192.0.2.1:443", address)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_host_name_is_a_server_address() {
+    let config = parse(&file_at("proxy.example.com:8443", "")).expect("a valid file");
+    let Address::Name { name, port, cli } = &config.server else {
+        panic!("a name is read as a name");
+    };
+    assert_eq!(name, "proxy.example.com");
+    assert_eq!(*port, 8443);
+    assert_eq!(cli, Path::new(DEFAULT_SURGE_CLI));
+    assert_eq!(config.server.to_string(), "proxy.example.com:8443");
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_host_name_is_refused_away_from_macos() {
+    let error = refusal(&file_at("proxy.example.com:8443", ""));
+    assert!(error.contains("needs macOS"), "{error}");
+}
+
+#[test]
+fn an_address_that_is_neither_an_ip_nor_a_name_is_refused() {
+    for address in ["proxy.example.com", "proxy.example.com:https", "192.0.2.1"] {
+        let error = refusal(&file_at(address, ""));
+        assert!(
+            error.contains("neither an IP address and a port nor a host name and a port"),
+            "{address}: {error}"
+        );
+    }
+    for address in [
+        ":443",
+        "not a name:443",
+        "-proxy.example.com:443",
+        "proxy..example.com:443",
+    ] {
+        let error = refusal(&file_at(address, ""));
+        assert!(
+            error.contains("not start with a DNS host name"),
+            "{address}: {error}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_surge_table_names_the_program() {
+    let text = file_at(
+        "proxy.example.com:443",
+        "[surge]\ncli = \"/opt/surge-cli\"\n",
+    );
+    let config = parse(&text).expect("a valid file");
+    let Address::Name { cli, .. } = &config.server else {
+        panic!("a name is read as a name");
+    };
+    assert_eq!(cli, Path::new("/opt/surge-cli"));
+}
+
+#[test]
+fn the_surge_table_is_held_to_its_keys() {
+    let error = refusal(&file("", "[surge]\ntypo = 1\n"));
+    assert!(error.contains("unknown field"), "{error}");
+    let error = refusal(&file("", "[surge]\n"));
+    assert!(error.contains("missing field"), "{error}");
+}
+
+#[test]
+fn the_listener_must_be_on_loopback() {
+    for listen in ["0.0.0.0:1080", "192.0.2.7:1080", "[::]:1080"] {
+        let text = file("", "").replace("127.0.0.1:1080", listen);
+        assert!(
+            refusal(&text).contains("not a loopback address"),
+            "{listen}"
+        );
+    }
+    let text = file("", "").replace("127.0.0.1:1080", "[::1]:1080");
+    parse(&text).expect("IPv6 loopback is loopback");
+}
+
+#[test]
+fn a_fingerprint_is_read_with_or_without_colons_in_either_case() {
+    let bare = FINGERPRINT.replace(':', "");
+    for written in [FINGERPRINT.to_owned(), bare.clone(), bare.to_lowercase()] {
+        let parsed = parse_fingerprint(&written).expect("a fingerprint");
+        assert_eq!(parsed[..2], [0x00, 0x11], "{written}");
+        assert_eq!(parsed[31], 0xff, "{written}");
+    }
+}
+
+#[test]
+fn a_malformed_fingerprint_is_refused() {
+    let bare = FINGERPRINT.replace(':', "");
+    for written in [
+        String::new(),
+        bare[..62].to_owned(),
+        format!("{bare}00"),
+        bare.replacen('0', "g", 1),
+        format!("+{}", &bare[1..]),
+        FINGERPRINT.replacen(':', "", 1),
+        format!("{}é", &bare[..62]),
+    ] {
+        assert_eq!(parse_fingerprint(&written), None, "{written}");
+    }
+    let text = file("", "").replace(FINGERPRINT, &bare[..62]);
+    assert!(refusal(&text).contains("not a SHA-256 fingerprint"));
+}
+
+/// Exactly one of the two fingerprint keys: either alone loads, both or neither is refused with its
+/// own words, and a malformed ML-DSA fingerprint names its key (D146).
+#[test]
+fn exactly_one_fingerprint_key_is_set() {
+    let ml_dsa = |text: &str| {
+        file("", "").replace(
+            &format!("certificate_sha256 = \"{FINGERPRINT}\""),
+            &format!("ml_dsa_certificate_sha256 = \"{text}\""),
+        )
+    };
+    parse(&ml_dsa(FINGERPRINT)).expect("the ML-DSA key alone is valid");
+
+    let both = file(
+        &format!("ml_dsa_certificate_sha256 = \"{FINGERPRINT}\""),
+        "",
+    );
+    let error = refusal(&both);
+    assert!(
+        error.contains(
+            "server.certificate_sha256 and server.ml_dsa_certificate_sha256 are both set"
+        ),
+        "{error}"
+    );
+    let neither = file("", "").replace(&format!("certificate_sha256 = \"{FINGERPRINT}\""), "");
+    let error = refusal(&neither);
+    assert!(
+        error.contains(
+            "[server] needs server.certificate_sha256, or server.ml_dsa_certificate_sha256"
+        ),
+        "{error}"
+    );
+    let error = refusal(&ml_dsa(&FINGERPRINT[3..]));
+    assert!(
+        error.contains("server.ml_dsa_certificate_sha256 is not a SHA-256 fingerprint"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_malformed_ech_config_is_refused() {
+    let error = refusal(&file("ech_config = \"not base64!\"", ""));
+    assert!(error.contains("not base64"), "{error}");
+
+    // Base64 that decodes to no ECHConfigList libssl reads.
+    let error = refusal(&file("ech_config = \"AAAA\"", ""));
+    assert!(
+        error.contains("the TLS configuration cannot be built from [server]"),
+        "{error}"
+    );
+    assert!(error.contains("ech_config_list"), "{error}");
+}
+
+#[test]
+fn the_sni_must_be_a_host_name() {
+    for sni in ["192.0.2.1", "not a name", ""] {
+        let text = file("", "").replace("proxy.example.com\"", &format!("{sni}\""));
+        assert!(refusal(&text).contains("server.sni"), "{sni}");
+    }
+}
+
+#[test]
+fn a_user_id_with_a_colon_is_refused() {
+    let text = file("", "").replace("\"user1\"", "\"user:1\"");
+    assert!(refusal(&text).contains("colon"));
+}
+
+#[test]
+fn a_log_level_the_server_refuses_is_refused() {
+    let text = file("", "").replace("\"debug\"", "\"warning\"");
+    assert!(refusal(&text).contains("log.level"));
+}
+
+#[test]
+fn an_obfuscation_key_loads_and_a_malformed_one_is_refused_unquoted() {
+    let key = crate::config::tests::OBFUSCATION_KEY;
+    let config = parse(&file(&format!("obfuscation_key = \"{key}\""), "")).expect("valid");
+    assert_eq!(config.obfuscation_key.expect("a key").bytes()[31], 31);
+    for value in ["not base64!", &key[4..]] {
+        let error = refusal(&file(&format!("obfuscation_key = \"{value}\""), ""));
+        assert!(error.contains("obfuscation_key is not base64"), "{error}");
+        assert!(!error.contains(value), "{error}");
+    }
+}
+
+#[test]
+fn a_parse_error_does_not_quote_the_password() {
+    let text = file("", "").replace("\"s3cret\"", "s3cret");
+    assert!(!refusal(&text).contains("s3cret"));
+}
+
+/// The warning names each secret the file holds: the password always, and the obfuscation key
+/// when it is set.
+#[cfg(unix)]
+#[test]
+fn a_file_others_can_read_is_warned_about() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let key = format!(
+        "obfuscation_key = \"{}\"",
+        crate::config::tests::OBFUSCATION_KEY
+    );
+    for (server, secrets) in [
+        ("", "the [auth] password in clear text"),
+        (
+            key.as_str(),
+            "the [auth] password and server.obfuscation_key in clear text",
+        ),
+    ] {
+        let path = std::env::temp_dir().join(format!("bauta-config-{}.toml", std::process::id()));
+        std::fs::write(&path, file(server, "")).expect("write the file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("open the file to others");
+        let open = Config::load(&path).expect("a valid file");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("close the file to others");
+        let closed = Config::load(&path).expect("a valid file");
+        std::fs::remove_file(&path).expect("clean up");
+
+        assert_eq!(open.warnings.len(), 1);
+        assert!(open.warnings[0].contains(secrets), "{}", open.warnings[0]);
+        assert!(closed.warnings.is_empty());
+    }
+}

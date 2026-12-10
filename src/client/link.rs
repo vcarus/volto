@@ -264,7 +264,8 @@ impl Link {
             datapath = %self.endpoint.datapath(),
             handshake_ms = took.as_millis(),
             ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
-            group = %or_dash(handshake.and_then(|data| data.group)),
+            group = %or_dash(handshake.as_ref().and_then(|data| data.group)),
+            signature = %or_dash(handshake.and_then(|data| data.signature)),
             "connected to the server"
         );
         Ok(connection)

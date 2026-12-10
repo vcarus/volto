@@ -83,6 +83,9 @@ pub(crate) struct HandshakeData {
     /// The name of the key exchange group the handshake used, as libssl spells it
     /// (`X25519MLKEM768`), or `None` for a group it has no name for.
     pub(crate) group: Option<&'static str>,
+    /// On a client, the name of the signature algorithm the server signed its CertificateVerify
+    /// with, as libssl spells it (`mldsa87`). `None` on a server, whose peer sends no certificate.
+    pub(crate) signature: Option<&'static str>,
 }
 
 /// The groups this server accepts: post-quantum key agreement and nothing else (D137). A client

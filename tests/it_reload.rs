@@ -37,6 +37,7 @@ use common::{
 use tokio::sync::oneshot;
 use volto::h3api::{FieldValue, Status};
 use volto::quicapi;
+use volto::tls::{ClientSettings, client_config};
 
 /// Reloads the server with a subscriber of this test's own, and returns everything it logged.
 ///
@@ -569,6 +570,77 @@ async fn reloading_swaps_the_certificate() {
         Status::OK,
         "the endpoint must serve the reloaded certificate"
     );
+}
+
+/// Whether a client on `endpoint` completes a handshake with `server`.
+async fn handshakes(endpoint: &quicapi::Endpoint, server: &TestServer) -> bool {
+    common::finish_connect(endpoint, server.addr).await.is_ok()
+}
+
+/// `server.ml_dsa_cert` and `server.ml_dsa_key` are reloadable (D146). A reload that adds the pair
+/// serves its chain to a client that offers ML-DSA alone, and one that removes it stops doing so. A
+/// pair whose key is not the certificate's is refused and leaves the running chain in force. A
+/// plain client is served throughout.
+#[tokio::test]
+async fn a_reload_adds_and_removes_the_ml_dsa_chain() {
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("an ML-DSA-87 key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("certificate parameters")
+        .self_signed(&key)
+        .expect("an ML-DSA certificate");
+    let stray = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("an ML-DSA-87 key");
+    let dir = server.dir();
+    std::fs::write(dir.join("ml-dsa-cert.pem"), cert.pem()).expect("write the certificate");
+    std::fs::write(dir.join("ml-dsa-key.pem"), key.serialize_pem()).expect("write the key");
+    std::fs::write(dir.join("stray-key.pem"), stray.serialize_pem()).expect("write the stray key");
+    let with_pair = |key: &str| {
+        format!(
+            "ml_dsa_cert = \"{}\"\nml_dsa_key = \"{}\"\n{ALLOW_PRIVATE}",
+            dir.join("ml-dsa-cert.pem").display(),
+            dir.join(key).display()
+        )
+    };
+
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert.der());
+    let fingerprint = digest.as_ref().try_into().expect("a SHA-256 is 32 bytes");
+    let mut ml_dsa =
+        quicapi::Endpoint::client("127.0.0.1:0".parse().expect("an address")).expect("an endpoint");
+    ml_dsa.set_default_client_config(
+        client_config(ClientSettings::ml_dsa(fingerprint)).expect("a client configuration"),
+    );
+
+    assert!(!handshakes(&ml_dsa, &server).await, "no ML-DSA chain yet");
+    server.rewrite_config(&with_pair("ml-dsa-key.pem"));
+    server.reload().expect("the ML-DSA pair applies");
+    assert!(
+        handshakes(&ml_dsa, &server).await,
+        "the added chain is served"
+    );
+    drop(H3Client::connect(&server).await);
+
+    server.rewrite_config(&with_pair("stray-key.pem"));
+    let error = server
+        .reload()
+        .expect_err("a key that is not the certificate's");
+    assert!(
+        format!("{error:#}").contains(
+            "server.ml_dsa_cert and server.ml_dsa_key do not form a usable certificate/key pair"
+        ),
+        "{error:#}"
+    );
+    assert!(
+        handshakes(&ml_dsa, &server).await,
+        "the running chain is kept"
+    );
+
+    server.rewrite_config(ALLOW_PRIVATE);
+    server.reload().expect("the pair's removal applies");
+    assert!(
+        !handshakes(&ml_dsa, &server).await,
+        "the removed chain is not served"
+    );
+    drop(H3Client::connect(&server).await);
 }
 
 // ---------------------------------------------------------------------------
