@@ -52,12 +52,14 @@ struct Path {
     loss_ppm: u32,
 }
 
-/// One leg: loss, a tail-drop queue, a pacer at `path.rate`, then a delay line.
+/// One leg: loss, a tail-drop queue, a pacer at `path.rate`, then a delay line. `carried` counts
+/// the bytes that leave the delay line.
 fn leg(
     path: Path,
     mut seed: u64,
     out: Arc<UdpSocket>,
     to: impl Fn() -> Option<SocketAddr> + Send + 'static,
+    carried: Arc<AtomicUsize>,
 ) -> mpsc::UnboundedSender<Vec<u8>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (paced_tx, mut paced_rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
@@ -117,26 +119,39 @@ fn leg(
             tokio::time::sleep_until(due).await;
             if let Some(to) = to() {
                 let _ = out.send_to(&packet, to).await;
+                carried.fetch_add(packet.len(), Ordering::Relaxed);
             }
         }
     });
     tx
 }
 
-/// A shaped path in front of `server`; returns the address the client uses.
-async fn shaper(server: SocketAddr, path: Path) -> SocketAddr {
+/// A shaped path in front of `server`; returns the address the client uses and the count of bytes
+/// the path has handed to the client.
+async fn shaper(server: SocketAddr, path: Path) -> (SocketAddr, Arc<AtomicUsize>) {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind front"));
     let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind back"));
     let addr = front.local_addr().expect("front address");
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
 
-    let up = leg(path, 0x9e37_79b9_7f4a_7c15, back.clone(), move || {
-        Some(server)
-    });
-    let down = leg(path, 0xc2b2_ae3d_27d4_eb4f, front.clone(), {
-        let client = client.clone();
-        move || *client.lock().expect("client lock")
-    });
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let up = leg(
+        path,
+        0x9e37_79b9_7f4a_7c15,
+        back.clone(),
+        move || Some(server),
+        Arc::default(),
+    );
+    let down = leg(
+        path,
+        0xc2b2_ae3d_27d4_eb4f,
+        front.clone(),
+        {
+            let client = client.clone();
+            move || *client.lock().expect("client lock")
+        },
+        delivered.clone(),
+    );
 
     tokio::spawn(async move {
         let mut buffer = vec![0u8; 65536];
@@ -155,7 +170,7 @@ async fn shaper(server: SocketAddr, path: Path) -> SocketAddr {
             }
         }
     });
-    addr
+    (addr, delivered)
 }
 
 /// A TCP target that writes without end, as fast as the socket takes it.
@@ -202,6 +217,8 @@ struct Cell {
     timeouts: usize,
     /// Bytes the bulk tunnels received while the probes ran.
     bulk_bytes: usize,
+    /// Bytes the path handed to the client while the probes ran.
+    path_bytes: usize,
     /// How long the probes ran.
     seconds: f64,
 }
@@ -223,7 +240,8 @@ async fn cell(setup: Setup) -> Cell {
         "[limits]\nmax_targets_per_conn = 512\n{ALLOW_PRIVATE}"
     ))
     .await;
-    server.addr = shaper(server.addr, setup.path).await;
+    let delivered;
+    (server.addr, delivered) = shaper(server.addr, setup.path).await;
     let source = spawn_endless_source().await;
     let echo = spawn_echo_target().await;
 
@@ -252,6 +270,7 @@ async fn cell(setup: Setup) -> Cell {
     // Let the bulk tunnels fill whatever bounds them.
     tokio::time::sleep(setup.warm_up).await;
     let before = received.load(Ordering::Relaxed);
+    let delivered_before = delivered.load(Ordering::Relaxed);
     let mark = log.mark();
     let started = Instant::now();
 
@@ -285,6 +304,7 @@ async fn cell(setup: Setup) -> Cell {
 
     let seconds = started.elapsed().as_secs_f64();
     let bulk_bytes = received.load(Ordering::Relaxed) - before;
+    let path_bytes = delivered.load(Ordering::Relaxed) - delivered_before;
     for reader in readers {
         reader.abort();
     }
@@ -306,6 +326,7 @@ async fn cell(setup: Setup) -> Cell {
         waits,
         timeouts,
         bulk_bytes,
+        path_bytes,
         seconds,
     }
 }
@@ -314,8 +335,10 @@ fn report(name: &str, cell: &Cell) {
     // A byte count, far inside an `f64`'s exact range.
     #[allow(clippy::as_conversions)]
     let goodput = cell.bulk_bytes as f64 / cell.seconds / 1e6;
+    #[allow(clippy::as_conversions)]
+    let carried = cell.path_bytes as f64 / cell.seconds / 1e6;
     println!(
-        "{name:<36} server 200 write: n={:<3} median {:>4} p90 {:>4} max {:>5} ms, >=5ms {:>2} | client CONNECT to 200: median {:>4} p90 {:>4} max {:>5} | timeouts {} | bulk {goodput:.2} MB/s",
+        "{name:<36} server 200 write: n={:<3} median {:>4} p90 {:>4} max {:>5} ms, >=5ms {:>2} | client CONNECT to 200: median {:>4} p90 {:>4} max {:>5} | timeouts {} | bulk {goodput:.2} MB/s | path {carried:.2} MB/s",
         cell.writes.len(),
         at(&cell.writes, 0.5),
         at(&cell.writes, 0.9),
@@ -370,21 +393,25 @@ async fn a_200_is_written_at_once_beside_bulk_downloads() {
         "the median write of the 200 was {median} ms, above {BOUND_MS} ms: {:?}",
         measured.writes
     );
-    // The probes were measured beside downloads only if the bulk tunnels carried data while they
-    // ran. The rate the client sees in that window ranged from 0.01 to 0.76 MB/s over 20 runs on a
-    // loaded machine, so the floor is half the lowest of them. A byte count, far inside an `f64`'s
-    // exact range.
+    // The probes were measured beside downloads only if the path was full of them. The bytes the
+    // bulk tunnels hand to the client's readers do not show that: the path drops packets while the
+    // send window fills, a stream delivers nothing behind a gap, and in about one run in fifteen
+    // every bulk stream waited for a retransmission for the whole time the probes ran, with the
+    // path at its full rate. So the bound is on what the path itself carried, which was 0.49 to
+    // 0.51 MB/s in 30 runs. A byte count, far inside an `f64`'s exact range.
     #[allow(clippy::as_conversions)]
-    let rate = measured.bulk_bytes as f64 / measured.seconds;
+    let rate = measured.path_bytes as f64 / measured.seconds;
     assert!(
-        rate >= BULK_FLOOR,
-        "the bulk tunnels carried {rate:.0} bytes a second while the probes ran, below {BULK_FLOOR}"
+        rate >= PATH_FLOOR,
+        "the path carried {rate:.0} bytes a second while the probes ran, below {PATH_FLOOR}"
     );
 }
 
-/// The lowest rate, in bytes a second, at which the bulk tunnels of
-/// [`a_200_is_written_at_once_beside_bulk_downloads`] must carry data while its probes run.
-const BULK_FLOOR: f64 = 2_500.0;
+/// The lowest rate, in bytes a second, at which the path of
+/// [`a_200_is_written_at_once_beside_bulk_downloads`] must carry data to the client while its
+/// probes run: half the rate of the path. With no bulk tunnels the path carried 2,100 to 2,600 bytes
+/// a second in three runs.
+const PATH_FLOOR: f64 = 250_000.0;
 
 /// An answer the client does not take holds the relays of its own connection until it lapses, and
 /// no longer.
