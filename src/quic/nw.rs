@@ -39,6 +39,10 @@
 //! link retargets before every connection attempt, so a server given as an address gets that retry
 //! as well.
 //!
+//! The supervisor also counts each report that a flow is ready or viable as a path event of the
+//! endpoint (`ClientEndpoint::path_events`). A path event ends the link's wait after a failed
+//! connection attempt.
+//!
 //! * [`socket`]: the socket over one flow.
 //! * [`decide`]: the supervisor's decisions.
 
@@ -47,7 +51,7 @@ mod socket;
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -91,10 +95,11 @@ impl Flows {
     /// The datapath of `endpoint`, on a first flow to `server` at once. For a server named by a
     /// host name, `None`, the endpoint stays on its plain socket until the first
     /// [`Flows::retarget`] names an address. Every flow and the fallback's socket go under the
-    /// endpoint through `sockets`.
+    /// endpoint through `sockets`. The supervisor advances `path_events`.
     pub(crate) fn new(
         endpoint: &quicapi::Endpoint,
         sockets: &ClientSockets,
+        path_events: &Arc<AtomicU64>,
         server: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let first = server.map(|remote| Target {
@@ -109,7 +114,7 @@ impl Flows {
                 if let Some(fallen_back) = tests::FAILED_FALLBACK.take() {
                     return tests::after_a_failed_fallback(endpoint, sockets, target, fallen_back);
                 }
-                supervise(endpoint, sockets, target)
+                supervise(endpoint, sockets, path_events, target)
             })
             .transpose()?;
         Ok(Self(Mutex::new(supervised)))
@@ -121,6 +126,7 @@ impl Flows {
         &self,
         endpoint: &quicapi::Endpoint,
         sockets: &ClientSockets,
+        path_events: &Arc<AtomicU64>,
         target: Target,
     ) -> anyhow::Result<()> {
         let targets = {
@@ -128,7 +134,7 @@ impl Flows {
             match &*supervised {
                 Some(supervised) => supervised.targets.clone(),
                 None => {
-                    *supervised = Some(supervise(endpoint, sockets, target)?);
+                    *supervised = Some(supervise(endpoint, sockets, path_events, target)?);
                     return Ok(());
                 }
             }
@@ -166,14 +172,15 @@ impl Drop for Supervised {
 }
 
 /// Moves `endpoint` to a first flow to `target`, and starts the supervisor that moves it from then
-/// on.
+/// on and advances `path_events`.
 fn supervise(
     endpoint: &quicapi::Endpoint,
     sockets: &ClientSockets,
+    path_events: &Arc<AtomicU64>,
     target: Target,
 ) -> io::Result<Supervised> {
     let (reports, inbox) = mpsc::unbounded_channel();
-    let supervisor = Supervisor::new(endpoint, sockets, target, reports)?;
+    let supervisor = Supervisor::new(endpoint, sockets, target, reports, path_events.clone())?;
     let (targets, retargets) = mpsc::unbounded_channel();
     let fallen_back = supervisor.fallen_back.clone();
     let task = tokio::spawn(supervisor.run(inbox, retargets));
@@ -197,6 +204,8 @@ struct Supervisor {
     decide: Decide,
     /// Set once the endpoint is on a plain socket for good.
     fallen_back: Arc<AtomicBool>,
+    /// The endpoint's count of path events (`ClientEndpoint::path_events`).
+    path_events: Arc<AtomicU64>,
 }
 
 impl Supervisor {
@@ -206,6 +215,7 @@ impl Supervisor {
         sockets: &ClientSockets,
         target: Target,
         reports: Reports,
+        path_events: Arc<AtomicU64>,
     ) -> io::Result<Self> {
         let first = NwSocket::open(target, FIRST_FLOW, reports.clone())?;
         endpoint.rebind_abstract(sockets.wrap(first.clone()))?;
@@ -218,6 +228,7 @@ impl Supervisor {
             candidate: None,
             decide: Decide::new(Instant::now()),
             fallen_back: Arc::default(),
+            path_events,
         })
     }
 
@@ -231,7 +242,7 @@ impl Supervisor {
         let mut fallen = 'flows: loop {
             let tick = self.decide.next_tick();
             let actions = tokio::select! {
-                Some((id, report)) = inbox.recv() => self.decide.report(id, report, Instant::now()),
+                Some((id, report)) = inbox.recv() => self.report(id, report),
                 Some((target, answer)) = retargets.recv() => {
                     let _ = answer.send(self.retarget(target));
                     continue;
@@ -248,6 +259,15 @@ impl Supervisor {
         while let Some((target, answer)) = retargets.recv().await {
             let _ = answer.send(fallen.retarget(target));
         }
+    }
+
+    /// What flow `id` reported, and what to do about it. A report that the flow is ready or viable
+    /// advances the endpoint's count of path events.
+    fn report(&mut self, id: FlowId, report: Report) -> Vec<Action> {
+        if matches!(report, Report::Event(Event::Ready(_) | Event::Viable(true))) {
+            self.path_events.fetch_add(1, Ordering::Relaxed);
+        }
+        self.decide.report(id, report, Instant::now())
     }
 
     /// Moves the endpoint to a new current flow to `target`, unless its flow goes there already. A

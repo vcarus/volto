@@ -40,11 +40,12 @@ use crate::tls::HandshakeData;
 /// server cannot be reached.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The wait after a failed attempt before the next one.
+/// The wait after a failed attempt before the next one, unless a path event has come since the
+/// failed attempt began ([`ClientEndpoint::path_events`]): then the next attempt starts at once.
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// The longest wait between attempts. Each failure doubles the wait up to this, and a success
-/// resets it.
+/// The longest wait between attempts. Each failure doubles the wait up to this. A success resets
+/// it, and so does a path event.
 const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// The connection to the server.
@@ -72,8 +73,10 @@ struct State {
     /// has happened, and the connection may also have ended; [`ClientConnection::takes_requests`]
     /// says whether it takes one.
     current: Option<Arc<ClientConnection>>,
-    /// After a failed attempt: when the next may start, and the wait that came before it.
-    retry: Option<(Instant, Duration)>,
+    /// After a failed attempt: when the next may start, the wait that came before it, and the
+    /// endpoint's count of path events when the failed attempt began. The wait holds only while
+    /// that count has not moved, because a failure says nothing about a path that came after it.
+    retry: Option<(Instant, Duration, u64)>,
     /// The reason of the last failure that was logged. A failure with the same reason is not logged
     /// again until an attempt succeeds.
     logged: Option<String>,
@@ -116,8 +119,12 @@ impl Link {
 
     /// A connection that takes new requests, opened now if there is none.
     ///
-    /// `None` when no connection could be opened, or when the last attempt failed and the wait
-    /// after it has not passed. The failure is logged here.
+    /// `None` when no connection could be opened, or when the last attempt failed, the wait after
+    /// it has not passed and no path event has come since that attempt began. The failure is
+    /// logged here.
+    ///
+    /// The count of path events is read before the attempt, not at its failure, because the event
+    /// may come while the attempt is in flight.
     pub(super) async fn connection(&self) -> Option<Arc<ClientConnection>> {
         let mut state = self.state.lock().await;
         if let Some(current) = &state.current
@@ -125,7 +132,9 @@ impl Link {
         {
             return Some(current.clone());
         }
-        if state.retry.is_some_and(|(at, _)| Instant::now() < at) {
+        let path_events = self.endpoint.path_events();
+        state.retry = state.retry.filter(|&(_, _, seen)| seen == path_events);
+        if state.retry.is_some_and(|(at, ..)| Instant::now() < at) {
             return None;
         }
 
@@ -140,10 +149,10 @@ impl Link {
                 Some(connection)
             }
             Err(failure) => {
-                let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last)| {
+                let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last, _)| {
                     (last * 2).min(LAST_RETRY_DELAY)
                 });
-                state.retry = Some((Instant::now() + delay, delay));
+                state.retry = Some((Instant::now() + delay, delay, path_events));
                 let reason = format!("{failure:#}");
                 if state.logged.as_ref() != Some(&reason) {
                     error!(
@@ -277,5 +286,86 @@ impl Link {
             self.endpoint.wait_idle(),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::quic::Datapath;
+    use crate::quicapi;
+
+    /// A link to a server on loopback that refuses every connection, the number of attempts the
+    /// server has refused, and the endpoint's count of path events. With `event_during`, the server
+    /// advances that count before each refusal, so while the attempt is in flight.
+    fn refused_link(event_during: bool) -> (Link, Arc<AtomicUsize>, Arc<AtomicU64>) {
+        let (server_config, client_config) =
+            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+            .expect("the server's endpoint");
+        let address = server.local_addr().expect("the server's address");
+        let endpoint =
+            crate::quic::client_endpoint(Some(address), client_config, Datapath::Socket, None)
+                .expect("the client's endpoint");
+        let path_events = endpoint.path_event_counter();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        tokio::spawn({
+            let (attempts, path_events) = (attempts.clone(), path_events.clone());
+            async move {
+                let mut seen = HashSet::new();
+                while let Some(incoming) = server.accept().await {
+                    // An attempt's first flight may take two datagrams, each its own `Incoming`.
+                    if seen.insert(incoming.orig_dst_cid()) {
+                        if event_during {
+                            path_events.fetch_add(1, Ordering::Relaxed);
+                        }
+                        attempts.fetch_add(1, Ordering::Relaxed);
+                    }
+                    incoming.refuse();
+                }
+            }
+        });
+        let link = Link::new(
+            endpoint,
+            Address::Ip(address),
+            "localhost".to_owned(),
+            &Fields::new(),
+        );
+        (link, attempts, path_events)
+    }
+
+    /// A request inside the wait after a failed attempt starts no attempt. After a path event the
+    /// next request starts one at once, and its failure starts the waits again from the first.
+    #[tokio::test]
+    async fn a_path_event_after_a_failed_attempt_voids_the_wait() {
+        let (link, attempts, path_events) = refused_link(false);
+        let attempts = || attempts.load(Ordering::Relaxed);
+        assert!(link.connection().await.is_none());
+        assert_eq!(attempts(), 1);
+        assert!(link.connection().await.is_none());
+        assert_eq!(attempts(), 1, "no attempt inside the wait");
+
+        path_events.fetch_add(1, Ordering::Relaxed);
+        assert!(link.connection().await.is_none());
+        assert_eq!(attempts(), 2, "an attempt at once after the path event");
+        assert!(link.connection().await.is_none());
+        assert_eq!(attempts(), 2, "the new wait holds");
+
+        tokio::time::sleep(FIRST_RETRY_DELAY).await;
+        assert!(link.connection().await.is_none());
+        assert_eq!(attempts(), 3, "the new wait is the first one");
+    }
+
+    /// A path event while the attempt is in flight voids the wait after its failure: the event says
+    /// the attempt ran on a path that is no longer the present one.
+    #[tokio::test]
+    async fn a_path_event_during_a_failed_attempt_voids_its_wait() {
+        let (link, attempts, _) = refused_link(true);
+        assert!(link.connection().await.is_none());
+        assert!(link.connection().await.is_none());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 }

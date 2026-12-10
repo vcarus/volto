@@ -4,6 +4,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use anyhow::{Context, Result, anyhow};
@@ -46,11 +47,12 @@ pub(crate) fn client_endpoint(
         tls.initial_dst_cid_provider(keys.first_ids());
     }
     endpoint.set_default_client_config(tls);
+    let path_events = Arc::default();
     let carrier = match datapath {
         Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
         #[cfg(target_os = "macos")]
         Datapath::NetworkFramework => Carrier::Flows(
-            nw::Flows::new(&endpoint, &sockets, server)
+            nw::Flows::new(&endpoint, &sockets, &path_events, server)
                 .context("failed to open the client's first Network.framework flow")?,
         ),
         #[cfg(not(target_os = "macos"))]
@@ -60,6 +62,7 @@ pub(crate) fn client_endpoint(
         endpoint,
         sockets,
         carrier,
+        path_events,
     })
 }
 
@@ -138,6 +141,8 @@ pub(crate) struct ClientEndpoint {
     pub(super) endpoint: quicapi::Endpoint,
     pub(super) sockets: ClientSockets,
     carrier: Carrier,
+    /// Advanced by the Network.framework supervisor (`nw`): see [`ClientEndpoint::path_events`].
+    path_events: Arc<AtomicU64>,
 }
 
 /// What carries a client endpoint's packets, as built.
@@ -172,7 +177,11 @@ impl ClientEndpoint {
                 )
             }
             #[cfg(target_os = "macos")]
-            Carrier::Flows(flows) => flows.retarget(&self.endpoint, &self.sockets, target).await,
+            Carrier::Flows(flows) => {
+                flows
+                    .retarget(&self.endpoint, &self.sockets, &self.path_events, target)
+                    .await
+            }
         }
     }
 
@@ -183,6 +192,19 @@ impl ClientEndpoint {
             #[cfg(target_os = "macos")]
             Carrier::Flows(flows) => flows.datapath(),
         }
+    }
+
+    /// How many path events the endpoint has seen: reports of a Network.framework flow under it
+    /// that it is ready or viable. The count never moves on a plain socket, which includes the
+    /// socket after a fallback.
+    pub(crate) fn path_events(&self) -> u64 {
+        self.path_events.load(Ordering::Relaxed)
+    }
+
+    /// The count behind [`ClientEndpoint::path_events`], for a test to advance.
+    #[cfg(test)]
+    pub(crate) fn path_event_counter(&self) -> Arc<AtomicU64> {
+        self.path_events.clone()
     }
 }
 
@@ -316,6 +338,7 @@ mod plain_retarget {
                 ipv6: false,
                 interface: None,
             })),
+            path_events: Arc::default(),
         };
         let (lo0, other) = (index("lo0"), another_interface());
         let v4 = |last| SocketAddr::from(([127, 0, 0, last], 443));
