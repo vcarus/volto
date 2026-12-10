@@ -290,15 +290,20 @@ fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
 }
 
 /// A flow that names no interface, to this machine's own address on an interface that is not
-/// loopback, waits. Only the loopback interface reaches that address, and a flow to an address that
-/// is not loopback must not run over it. The interface is not point-to-point either, because the
-/// framework sends to the own address of a tunnel interface over that tunnel.
+/// loopback, never becomes ready on a loopback interface: a flow to an address that is not loopback
+/// must not run over one. Before the shim prohibited the loopback type, the flow was ready on `lo0`.
+///
+/// The system usually routes an own address over `lo0` alone, so the flow waits. That is the
+/// system's choice and not the rule: the same flow has also been seen ready on `en0`, twice in more
+/// than a thousand runs on the development Mac, with no cause found. Either outcome keeps the rule,
+/// so the test takes both. The interface is not point-to-point, because the framework sends to the
+/// own address of a tunnel interface over that tunnel.
 #[tokio::test]
-async fn a_flow_with_no_interface_to_an_own_address_waits_instead_of_taking_loopback() {
-    let own = nix::ifaddrs::getifaddrs().unwrap().find_map(|found| {
-        let flags = found.flags;
+async fn a_flow_with_no_interface_to_an_own_address_stays_off_loopback() {
+    let interfaces: Vec<_> = nix::ifaddrs::getifaddrs().unwrap().collect();
+    let own = interfaces.iter().find_map(|found| {
         let skip = InterfaceFlags::IFF_LOOPBACK | InterfaceFlags::IFF_POINTOPOINT;
-        if !flags.contains(InterfaceFlags::IFF_UP) || flags.intersects(skip) {
+        if !found.flags.contains(InterfaceFlags::IFF_UP) || found.flags.intersects(skip) {
             return None;
         }
         Some(found.address?.as_sockaddr_in()?.ip())
@@ -325,5 +330,14 @@ async fn a_flow_with_no_interface_to_an_own_address_waits_instead_of_taking_loop
     })
     .await
     .expect("a ready or waiting state within 5 s");
-    assert!(matches!(first, Event::Waiting(_)), "{first:?}");
+    let on_loopback = |path: &Path| {
+        interfaces.iter().any(|found| {
+            found.interface_name == path.interface
+                && found.flags.contains(InterfaceFlags::IFF_LOOPBACK)
+        })
+    };
+    assert!(
+        !matches!(&first, Event::Ready(path) if on_loopback(path)),
+        "{first:?}"
+    );
 }
