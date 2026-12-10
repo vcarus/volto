@@ -178,12 +178,17 @@ fn actions_besides_cmake_libclang(job: &str) -> Vec<String> {
         .collect()
 }
 
+/// The one install a macOS job of ci.yml runs. The hosted image's only bash is the 3.2 of macOS,
+/// and `it_installer` needs one that runs `command_not_found_handle`, which bash does from 4.0 on.
+const MACOS_BASH: &str = "brew install bash";
+
 /// The hosted macOS job runs what the development host runs before a push.
 ///
 /// The code under `cfg(target_os = "macos")` compiles on no Linux runner, so [`MACOS_TEST`] is the
-/// one CI job that runs it. It runs the crate's suite, with the scrub list the `test` job gets, and
-/// the tests and clippy of `nwflow/`, which is no workspace member, so the root `cargo test` does
-/// not reach them. It calls the actions `test` calls, at the same pins, except the cmake-libclang
+/// one CI job that runs it. It runs the crate's suite, with the scrub list the `test` job gets, the
+/// tests and clippy of `nwflow/`, which is no workspace member, so the root `cargo test` does not
+/// reach them, and the crate's clippy, which the `clippy` job runs only on Linux. Before them it
+/// installs a bash ([`MACOS_BASH`]). It calls the actions `test` calls, at the same pins, except the cmake-libclang
 /// action, and nothing in it skips a step or lets a failure through.
 #[test]
 fn the_macos_job_runs_what_the_development_host_runs() {
@@ -202,9 +207,11 @@ fn the_macos_job_runs_what_the_development_host_runs() {
     assert_eq!(
         one_line_runs(MACOS_TEST),
         [
+            MACOS_BASH,
             "cargo test --locked",
             "cargo test --manifest-path nwflow/Cargo.toml",
             "cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings",
+            "cargo clippy --all-targets --all-features --locked -- -D warnings",
         ],
         "the `{MACOS_TEST}` job of ci.yml no longer runs the suite of the development host"
     );
@@ -244,8 +251,8 @@ fn the_macos_job_runs_what_the_development_host_runs() {
 /// AWS-LC's libssl builds through cmake and bindgen loads libclang, and the Ubuntu image has
 /// neither. The action installs both with apt and keeps the packages in the Actions cache, so a job
 /// with an apt line of its own bypasses the cache. On macOS the action cannot run, and the image
-/// carries cmake and Xcode's libclang, so a macOS job installs nothing. No job of ci.yml runs
-/// `apt-get` or `brew install` itself.
+/// carries cmake and Xcode's libclang, so a macOS job installs nothing to build. No job of ci.yml
+/// runs `apt-get` or `brew install` itself, except the one bash of [`MACOS_TEST`] ([`MACOS_BASH`]).
 #[test]
 fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
     const COMPILES: [&str; 5] = [
@@ -275,6 +282,7 @@ fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
         let installs: Vec<&String> = code
             .iter()
             .filter(|line| line.contains("apt-get") || line.contains("brew install"))
+            .filter(|line| !(job == MACOS_TEST && line.ends_with(MACOS_BASH)))
             .collect();
         assert!(
             installs.is_empty(),

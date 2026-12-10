@@ -292,17 +292,18 @@ jobs:
     # datagrams go over Network.framework through `nwflow/`. The code under
     # `cfg(target_os = "macos")`, `src/quic/nw/` among it, compiles and runs on
     # no Linux runner. This job runs what the development host runs: the
-    # crate's suite, and the tests and clippy of `nwflow/`, which is no
-    # workspace member, so the root `cargo test` does not run its tests.
+    # crate's suite, the tests and clippy of `nwflow/`, which is no workspace
+    # member, so the root `cargo test` does not run its tests, and the crate's
+    # clippy.
     #
     # Cache, toolchain and timeout are those of `test`, and like `test` it runs
     # on every push and pull request. No `paths` filter: `on.paths` is
     # workflow-scoped, and the release gate needs a run of this workflow on
     # every push to main.
     #
-    # No install step. The cmake-libclang action is for Ubuntu. The hosted
-    # macOS image carries cmake, which AWS-LC's build runs, and Xcode, whose
-    # toolchain holds the libclang that bindgen loads.
+    # Nothing is installed to build. The cmake-libclang action is for Ubuntu.
+    # The hosted macOS image carries cmake, which AWS-LC's build runs, and
+    # Xcode, whose toolchain holds the libclang that bindgen loads.
     #
     # Not a required check of the branch protection. It holds a release
     # through the gate the header describes.
@@ -316,6 +317,12 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The image's only bash is the 3.2 of macOS. `it_installer` records the
+      # commands the installer finds missing through `command_not_found_handle`,
+      # which bash runs from 4.0 on, and fails by name on an older one.
+      - run: brew install bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
       - run: cargo test --locked
         env:
           # As in `test`: on a push to this repository the scrub gate fails
@@ -325,6 +332,9 @@ jobs:
       # resolve its one build dependency, `cc`, and cannot pass `--locked`.
       - run: cargo test --manifest-path nwflow/Cargo.toml
       - run: cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
+      # The `clippy` job lints on Linux, where the code under
+      # `cfg(target_os = "macos")` is not compiled.
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
   bauta-macos:
     # `bauta` is a macOS program first and no release carries it. This job

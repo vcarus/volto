@@ -262,7 +262,7 @@ cargo test --locked --test it_stress -- --ignored  # the heavy load tier
 
 `run-local.sh` lists what it needs in its header: Go, Python, OpenSSL, and a C toolchain with cmake for the curl build.
 
-CI runs the suite on both systems, in the `test` and `test-macos` jobs of `ci.yml`. `nwflow/` is no workspace member, so the root `cargo test` does not run its tests. The macOS job runs them, and clippy on that crate, by its own manifest:
+CI runs the suite on both systems, in the `test` and `test-macos` jobs of `ci.yml`. `nwflow/` is no workspace member, so the root `cargo test` does not run its tests. The macOS job runs them, and clippy on that crate, by its own manifest, and then the root crate's clippy, since the `clippy` job compiles no code under `cfg(target_os = "macos")`:
 
 ```sh
 cargo test --manifest-path nwflow/Cargo.toml
