@@ -234,7 +234,7 @@ fn bench_gate_cost_per_first_flight() {
         .expect("a self-signed certificate")
         .der()
         .clone();
-    let server = probe_server_config(&cert, &signing_key.serialize_der(), None)
+    let server = probe_server_config(&cert, &signing_key.serialize_der(), None, None)
         .expect("a server configuration");
     let client = rustls_quic_client(None, &surge, Some(&cert));
     let params = [0x01, 0x01, 0x00];

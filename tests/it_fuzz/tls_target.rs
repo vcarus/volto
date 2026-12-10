@@ -10,8 +10,9 @@ use super::*;
 // wrote for the server's own key, so that the mutations reach libssl's ECH decryption. Their
 // premise is that the unchanged ClientHello's ECH is accepted: if it were not, the modes would fuzz
 // the outer ClientHello alone and no oracle there would notice. The tests below drive
-// `ProbeSession` as the target does, from a fixture built the way the target builds its own, and
-// hold that premise.
+// `ProbeSession` as the target does, on a server with a fresh ECH key as the target's, and hold
+// that premise. The server here has one chain where the target's has two (D146), which ECH does
+// not read.
 
 use common::Offer;
 use volto::tls::{EchKey, ProbeSession, ServerConfig, probe_server_config};
@@ -27,6 +28,7 @@ fn ech_probe_server() -> (Arc<ServerConfig>, Vec<u8>) {
     let config = probe_server_config(
         issued.cert.der(),
         &issued.signing_key.serialize_der(),
+        None,
         Some(&key),
     )
     .expect("a server configuration");

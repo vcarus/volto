@@ -19,21 +19,25 @@ use crate::tls::Pair;
 /// certificate chain and a few small messages).
 pub const PROBE_HELD_LIMIT: usize = hello::MAX_INITIAL_FLIGHT + 64 * 1024;
 
-/// A server configuration for [`ProbeSession`]: the certificate and key as DER, ALPN `h3`, no gate
-/// list, and the ECH key if given, as the only key of its set. Everything else is what
-/// `server_config` builds.
+/// A server configuration for [`ProbeSession`]: the certificate and key as DER, the ML-DSA
+/// certificate and key beside them if given (D146), ALPN `h3`, no gate list, and the ECH key if
+/// given, as the only key of its set. Everything else is what `server_config` builds.
 pub fn probe_server_config(
     cert: &[u8],
     key: &[u8],
+    ml_dsa: Option<(&[u8], &[u8])>,
     ech: Option<&Arc<EchKey>>,
 ) -> Result<Arc<ServerConfig>> {
     let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
-    let chain = Chain {
-        pair: Pair::Classical,
+    let chain = |pair, cert: &[u8], key: &[u8]| Chain {
+        pair,
         certs: vec![cert.to_vec()],
         key: Zeroizing::new(key.to_vec()),
     };
-    Builder::new(vec![chain], ech).build().map(Arc::new)
+    let chains = std::iter::once(chain(Pair::Classical, cert, key))
+        .chain(ml_dsa.map(|(cert, key)| chain(Pair::MlDsa, cert, key)))
+        .collect();
+    Builder::new(chains, ech).build().map(Arc::new)
 }
 
 /// One server handshake driven by hand rather than by quinn.

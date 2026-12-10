@@ -1650,7 +1650,7 @@ fn a_key_that_is_not_the_ml_dsa_leafs_is_refused_by_that_name() {
 fn the_builder_defaults_keep_the_second_ech_line_on() {
     let id = identity();
     let key = ech_key(1);
-    let config = super::probe_server_config(&id.cert, &id.key, Some(&key)).expect("a server");
+    let config = super::probe_server_config(&id.cert, &id.key, None, Some(&key)).expect("a server");
     refused_before_anything(&run(config.clone(), Some(grease()), pq_first()), "GREASE");
     let outcome = run(config, Some(enable(&key.config_list())), pq_first());
     assert!(
@@ -1664,7 +1664,7 @@ fn the_builder_defaults_keep_the_second_ech_line_on() {
 fn a_probe_configuration_reports_its_ech_key() {
     let id = identity();
     let key = ech_key(7);
-    let config = super::probe_server_config(&id.cert, &id.key, Some(&key)).expect("a server");
+    let config = super::probe_server_config(&id.cert, &id.key, None, Some(&key)).expect("a server");
     assert!(
         config
             .ech()
