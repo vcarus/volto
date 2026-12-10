@@ -39,9 +39,9 @@ use crate::common::{ALLOW_PRIVATE, TIMEOUT, TempDir, TestServer, spawn_udp_echo_
 use crate::measure::{BAUTA_THREAD, Kind, Rep, Window, bauta_runtime, report, start_proxy};
 use crate::{
     Bench, EXCHANGE_REQUEST, EXCHANGE_RESPONSE, EchoRun, FLOW_ACK, FLOW_BURST, IN_FLIGHT,
-    UNMETERED, UPLINK_IN_FLIGHT, begin, cycles, echo_rep, env_u64, megabytes, paced_uplink,
-    packets, reps, seconds, sessions, spawn_tcp_responder, spawn_tcp_sink, spawn_tcp_source,
-    spawn_udp_burst_target, spawn_udp_sink, udp_direction,
+    SOURCE_SIGNAL, UNMETERED, UPLINK_IN_FLIGHT, begin, cycles, echo_rep, env_u64, megabytes,
+    paced_uplink, packets, reps, seconds, sessions, spawn_tcp_responder, spawn_tcp_sink,
+    spawn_tcp_source, spawn_udp_burst_target, spawn_udp_sink, udp_direction,
 };
 
 /// Whether the datagrams between `bauta` and the proxy are masked: on unless `VOLTO_BENCH_MASK`
@@ -108,8 +108,20 @@ async fn tcp_download(total: usize) -> Rep {
     let target = spawn_tcp_source(total).await;
     let mut socket = tcp_connect(&bauta, target).await;
     let mut buf = vec![0u8; 256 * 1024];
+    // `bauta` answers SOCKS5 before it sends the CONNECT, so the tunnel is up only once the
+    // target's signal is here.
+    let mut signal = [0u8; 1];
+    tokio::time::timeout(TIMEOUT, socket.read_exact(&mut signal))
+        .await
+        .expect("the target is connected")
+        .expect("read the target's signal");
+    assert_eq!(signal, SOURCE_SIGNAL, "the target is connected");
 
     let window = Window::open_with_bauta();
+    socket
+        .write_all(&SOURCE_SIGNAL)
+        .await
+        .expect("start the download");
     let received = tokio::time::timeout(Duration::from_secs(300), async {
         let mut received = 0usize;
         loop {

@@ -325,7 +325,18 @@ fn header() {
 // Targets
 // ---------------------------------------------------------------------------
 
-/// A TCP target that writes `total` bytes as fast as the socket takes them.
+/// The byte a [`spawn_tcp_source`] writes when a client is connected, and the byte the client
+/// writes back to start the transfer.
+const SOURCE_SIGNAL: [u8; 1] = [0x5a];
+
+/// A TCP target that writes [`SOURCE_SIGNAL`], waits for the client's, and then writes `total`
+/// bytes as fast as the socket takes them.
+///
+/// A client that has read the first signal has a tunnel that carries data to it. It opens its
+/// window and then writes its own signal, so no byte of `total` moves outside the window and the
+/// tunnel's setup stays out of it. The window holds the signal's one-way trip to the target. A
+/// target that wrote from the moment it was connected would race the window: the proxy connects
+/// before it answers the CONNECT, and `bauta` answers SOCKS5 before it sends the CONNECT.
 async fn spawn_tcp_source(total: usize) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind source");
     let addr = listener.local_addr().expect("source address");
@@ -333,6 +344,12 @@ async fn spawn_tcp_source(total: usize) -> SocketAddr {
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             tokio::spawn(async move {
+                let mut signal = [0u8; 1];
+                if socket.write_all(&SOURCE_SIGNAL).await.is_err()
+                    || socket.read_exact(&mut signal).await.is_err()
+                {
+                    return;
+                }
                 let chunk = vec![0x5au8; 64 * 1024];
                 let mut left = total;
                 while left > 0 {
@@ -457,9 +474,16 @@ async fn tcp_download(total: usize) -> Rep {
     let target = spawn_tcp_source(total).await;
     let mut client = H3Client::connect(&server).await;
     let mut stream = open_tcp_tunnel(&mut client, &target.to_string()).await;
+    let signal = read_at_least(&mut stream, SOURCE_SIGNAL.len()).await;
+    assert_eq!(signal[..], SOURCE_SIGNAL, "the target is connected");
 
-    // The clock starts after the 200: setting a tunnel up is scenario 4's subject, not this one's.
+    // The clock starts once the tunnel carries data: setting a tunnel up is scenario 4's subject,
+    // not this one's.
     let window = Window::open();
+    stream
+        .send_data(Bytes::from_static(&SOURCE_SIGNAL))
+        .await
+        .expect("start the download");
     let received = tokio::time::timeout(Duration::from_secs(300), async {
         let mut received = 0usize;
         while let Some(chunk) = stream.recv_data().await.expect("read the tunnel") {

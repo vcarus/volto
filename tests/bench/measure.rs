@@ -126,16 +126,16 @@ pub(crate) fn start_proxy(extra: &str) -> TestServer {
 
 /// On-CPU time in nanoseconds of each live thread named `name`, by thread id.
 ///
-/// A thread is selected by its name in `/proc/self/task/<tid>/comm`. Its time
-/// is the first field of `/proc/self/task/<tid>/schedstat`, the scheduler's
-/// `sum_exec_runtime`: user plus system time in nanoseconds, the quantity
-/// `getrusage` splits into `ru_utime` and `ru_stime`. The `utime` and `stime`
-/// fields of `/proc/self/task/<tid>/stat` count clock ticks of 10 ms, which
-/// is too coarse for a window of under a second summed over a dozen threads.
-/// The kernel brings `sum_exec_runtime` up to date at a scheduler tick or a
-/// context switch, so a thread that is running at the moment of a read can be
-/// short by up to one tick. At both ends of a window the proxy and `bauta` are
-/// normally idle.
+/// A thread is selected by its name in `/proc/self/task/<tid>/comm`. Its time is the first field of
+/// `/proc/self/task/<tid>/schedstat`, the scheduler's `sum_exec_runtime`: user plus system time in
+/// nanoseconds, the quantity `getrusage` splits into `ru_utime` and `ru_stime`. The `utime` and
+/// `stime` fields of `/proc/self/task/<tid>/stat` count clock ticks of 10 ms, which is too coarse
+/// for a window of under a second summed over a dozen threads. The kernel brings
+/// `sum_exec_runtime` up to date at a scheduler tick or a context switch, so a thread that is
+/// running at the moment of a read can be short by up to one tick. Each scenario opens its window
+/// with nothing it counts in flight, and closes it once the last unit it counts has arrived. So at
+/// either end the proxy and `bauta` run at most an acknowledgement, a keep-alive, the end of a
+/// stream or the start of a request.
 ///
 /// `None` if a file cannot be read, which includes a kernel built without `CONFIG_SCHED_INFO`.
 #[cfg(target_os = "linux")]
@@ -170,9 +170,8 @@ use mach::threads;
 /// A thread that records its own port needs no listing of the process's threads: `proc_pidinfo`
 /// would need `PROC_PIDLISTTHREADS`, which `libc` 0.2.191 lacks, and `task_threads` hands back
 /// port rights and memory to release. A worker reading its own `CLOCK_THREAD_CPUTIME_ID` at each
-/// park would need no FFI, but it has no current figure while it runs, and a window can open while
-/// the proxy and `bauta` still carry a transfer that started at connect (`tcp_download` in
-/// `bench/bauta.rs`).
+/// park would need no FFI, but it has no current figure while it runs, and a thread of the proxy or
+/// `bauta` can be running at either end of a window.
 #[cfg(not(target_os = "linux"))]
 mod mach {
     use std::collections::HashMap;
