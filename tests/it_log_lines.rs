@@ -532,6 +532,7 @@ const ACCOUNTED: &[Accounted] = &[
             "path",
             "users",
             "cert",
+            "ml_dsa_cert",
             "ech",
             "ech_config_id",
             "ech_previous_config_id",

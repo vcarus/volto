@@ -241,6 +241,11 @@ impl ReloadHandle {
             path = %path.display(),
             users = config.auth.users.len(),
             cert = %config.server.cert.display(),
+            // The second chain, served only to a client that offers ML-DSA alone, so this field is
+            // the operator's one sign that a reload loaded it.
+            ml_dsa_cert = %crate::logfmt::or_dash(
+                config.server.ml_dsa_cert.as_deref().map(Path::display)
+            ),
             // The ECH keys in force from now on: the current key, and the previous key a rotation
             // still accepts. The public name is one the key file's check accepted, an LDH host
             // name, so `Display` is safe.

@@ -289,7 +289,7 @@ openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -fingerprint -sha256   # for 
 openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -enddate               # note the expiry
 ```
 
-Then set `ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"` and `ml_dsa_key = "/etc/volto/ml-dsa-key.pem"` under `[server]` and reload. The points under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning) hold for this pair too.
+Then set `ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"` and `ml_dsa_key = "/etc/volto/ml-dsa-key.pem"` under `[server]` and reload. Check that the journal says `configuration reloaded` with `ml_dsa_cert=/etc/volto/ml-dsa-cert.pem` right after `cert=`. The field is `ml_dsa_cert=-` when no pair is set, so a reload that removes the pair shows the dash. A pair the service cannot load is refused by the reload, which keeps the chains in force and logs `configuration reload failed`. The startup line `accepting QUIC connections` does not name either chain. The points under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning) hold for this pair too.
 
 ## Encrypted Client Hello
 

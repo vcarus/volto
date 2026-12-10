@@ -58,6 +58,18 @@ fn reload_capturing_logs(server: &TestServer) -> (anyhow::Result<()>, String) {
     (result, logs.contents())
 }
 
+/// The one `configuration reloaded` line in `logs`.
+fn reloaded_line(logs: &str) -> &str {
+    let mut lines = logs
+        .lines()
+        .filter(|line| line.contains("configuration reloaded"));
+    let line = lines
+        .next()
+        .unwrap_or_else(|| panic!("no reload line; log was:\n{logs}"));
+    assert!(lines.next().is_none(), "one reload line; log was:\n{logs}");
+    line
+}
+
 /// Sends a CONNECT with credentials and returns the response.
 async fn connect_as(
     client: &mut H3Client,
@@ -580,7 +592,8 @@ async fn handshakes(endpoint: &quicapi::Endpoint, server: &TestServer) -> bool {
 /// `server.ml_dsa_cert` and `server.ml_dsa_key` are reloadable (D146). A reload that adds the pair
 /// serves its chain to a client that offers ML-DSA alone, and one that removes it stops doing so. A
 /// pair whose key is not the certificate's is refused and leaves the running chain in force. A
-/// plain client is served throughout.
+/// plain client is served throughout. The reload line's `ml_dsa_cert` names the chain's path while
+/// the pair is set and is a dash once it is removed.
 #[tokio::test]
 async fn a_reload_adds_and_removes_the_ml_dsa_chain() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
@@ -612,7 +625,14 @@ async fn a_reload_adds_and_removes_the_ml_dsa_chain() {
 
     assert!(!handshakes(&ml_dsa, &server).await, "no ML-DSA chain yet");
     server.rewrite_config(&with_pair("ml-dsa-key.pem"));
-    server.reload().expect("the ML-DSA pair applies");
+    let (reloaded, logs) = reload_capturing_logs(&server);
+    reloaded.expect("the ML-DSA pair applies");
+    let line = reloaded_line(&logs);
+    let cert_path = dir.join("ml-dsa-cert.pem");
+    assert!(
+        line.contains(&format!(" ml_dsa_cert={} ech=", cert_path.display())),
+        "the reload line names the added chain: {line}"
+    );
     assert!(
         handshakes(&ml_dsa, &server).await,
         "the added chain is served"
@@ -635,7 +655,13 @@ async fn a_reload_adds_and_removes_the_ml_dsa_chain() {
     );
 
     server.rewrite_config(ALLOW_PRIVATE);
-    server.reload().expect("the pair's removal applies");
+    let (reloaded, logs) = reload_capturing_logs(&server);
+    reloaded.expect("the pair's removal applies");
+    let line = reloaded_line(&logs);
+    assert!(
+        line.contains(" ml_dsa_cert=- ech="),
+        "the reload line says no chain is set: {line}"
+    );
     assert!(
         !handshakes(&ml_dsa, &server).await,
         "the removed chain is not served"
