@@ -39,10 +39,10 @@ pub(super) const WINDOW: u32 = 120;
 /// most [`WINDOW`] ahead of the clock when it is admitted, and it leaves once the clock is
 /// [`WINDOW`] past its time and past the time of every tail before it, each of which was admitted
 /// no later. 4096 tails in 240 seconds are 17 admitted first datagrams per second. The `bauta`s of
-/// one key send one or two per connection attempt, and as many again each time quinn sends its
-/// first flight again: a ClientHello in two datagrams is two more tails. That is far fewer. The set
-/// takes about 220 KiB at most: a `VecDeque` of 4096 entries of 20 bytes, about 80 KiB, and a
-/// `HashSet` of 8192 buckets of 17 bytes, about 136 KiB.
+/// one key send one or two per connection attempt, four with an ML-DSA pin, and as many again each
+/// time quinn sends its first flight again: a ClientHello in two datagrams is two more tails. That
+/// is far fewer. The set takes about 220 KiB at most: a `VecDeque` of 4096 entries of 20 bytes,
+/// about 80 KiB, and a `HashSet` of 8192 buckets of 17 bytes, about 136 KiB.
 pub(super) const MAX_TAILS: usize = 4096;
 
 impl Keys {

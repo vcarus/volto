@@ -77,9 +77,9 @@
 //!
 //! The tail and not the connection ID tells a replay. A client sends its first Initial again under
 //! the same connection ID with a new packet number, and a ClientHello with a post-quantum key share
-//! spans two datagrams under one connection ID. Both end in other tails. A replay ends in the same
-//! one. An Initial addressed to one of the server's own connection IDs belongs to a handshake the
-//! server already admitted, and is not judged again.
+//! spans two datagrams under one connection ID, four with an ML-DSA pin. Each ends in another tail.
+//! A replay ends in the same one. An Initial addressed to one of the server's own connection IDs
+//! belongs to a handshake the server already admitted, and is not judged again.
 //!
 //! The time is the wall clock, the one reading of it in this crate: [`unix_seconds`] says why.
 //!

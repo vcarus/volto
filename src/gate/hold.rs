@@ -63,7 +63,8 @@ pub const HOLD_HELLO_BYTES: usize = hello::MAX_INITIAL_FLIGHT;
 ///
 /// The largest ClientHello the hold reassembles ([`HOLD_HELLO_BYTES`]) takes about fifteen Initial
 /// packets of 1200 bytes, which with its reassembly buffer is about 40 KiB; this leaves room above
-/// that for duplicates. A ClientHello of a client this server serves is under 2 KiB in two packets.
+/// that for duplicates. A ClientHello of a client this server serves is under 2 KiB in two packets,
+/// or under 4 KiB in four from `bauta` with an ML-DSA pin.
 /// A flight that would grow past it is dropped. Our own value. The heap behind a flight is more
 /// than its count; [`HOLD_TOTAL_BYTES`] says how much more.
 pub const HOLD_FLIGHT_BYTES: usize = 64 * 1024;

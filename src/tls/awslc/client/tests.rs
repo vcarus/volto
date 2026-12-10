@@ -505,3 +505,84 @@ fn the_server_name_becomes_sni_only_when_it_is_a_dns_name() {
         Err(quicapi::ConnectError::InvalidServerName(_))
     ));
 }
+
+/// Transport parameters quinn-proto reads: max_idle_timeout 0, initial_max_data 100 and
+/// active_connection_id_limit 2.
+const PARAMS: [u8; 10] = [0x01, 0x01, 0x00, 0x04, 0x02, 0x40, 0x64, 0x0e, 0x01, 0x02];
+
+/// The `quic_transport_parameters` extension type (RFC 9001 §8.2).
+const EXT_TRANSPORT_PARAMETERS: u16 = 0x39;
+
+/// The ClientHello a client on `settings` writes for `server_name` with [`PARAMS`], and the data of
+/// its transport parameters extension.
+fn first_hello(settings: ClientSettings, server_name: &str) -> (Vec<u8>, Vec<u8>) {
+    let mut client =
+        super::super::ProbeSession::client(settings, server_name, &PARAMS).expect("a session");
+    let mut out = client.write();
+    assert_eq!(out.len(), 1, "one ClientHello at the Initial level");
+    let (level, hello) = out.remove(0);
+    assert_eq!(level, 0);
+    let body = crate::hello::client_hello_body(&hello).expect("a whole ClientHello");
+    let parameters = crate::hello::extensions(body)
+        .expect("an extension block")
+        .into_iter()
+        .find(|(kind, _)| *kind == EXT_TRANSPORT_PARAMETERS)
+        .map(|(_, range)| body[range].to_vec())
+        .expect("transport parameters");
+    (hello, parameters)
+}
+
+/// A client with the classical pin sends the transport parameters quinn wrote, byte for byte, with
+/// ECH and without.
+#[test]
+fn a_classical_client_sends_the_transport_parameters_as_written() {
+    for ech in [None, Some(ech_key(4).config_list())] {
+        let settings = ClientSettings {
+            ech_config_list: ech,
+            ..ClientSettings::new([7; 32])
+        };
+        let (_, parameters) = first_hello(settings, "localhost");
+        assert_eq!(parameters, PARAMS);
+    }
+}
+
+/// A client with the ML-DSA pin sends quinn's transport parameters followed by the reserved padding
+/// parameter, so that its ClientHello is at least `ML_DSA_HELLO_LEN` bytes, and longer than that by
+/// no more than the server name's extension. quinn-proto reads the parameters as a server does and
+/// ignores the padding. This holds with ECH and without, and for no name, a short name and a long
+/// one.
+#[test]
+fn an_ml_dsa_client_pads_its_hello_with_a_reserved_transport_parameter() {
+    let long = format!("{}.{}.example", "a".repeat(60), "b".repeat(60));
+    for ech in [None, Some(ech_key(4).config_list())] {
+        for name in ["127.0.0.1", "localhost", long.as_str()] {
+            let settings = ClientSettings {
+                ech_config_list: ech.clone(),
+                ..ClientSettings::ml_dsa([7; 32])
+            };
+            let (hello, parameters) = first_hello(settings, name);
+            let sni = if name.parse::<std::net::IpAddr>().is_ok() {
+                0
+            } else {
+                9 + name.len()
+            };
+            assert!(
+                (super::ML_DSA_HELLO_LEN..=super::ML_DSA_HELLO_LEN + sni).contains(&hello.len()),
+                "ech {}, {name}: {} bytes",
+                ech.is_some(),
+                hello.len()
+            );
+            let (quinn, padding) = parameters.split_at(PARAMS.len());
+            assert_eq!(quinn, PARAMS);
+            let (id, rest) = padding.split_at(2);
+            assert_eq!(id, super::PADDING_PARAMETER);
+            let length = usize::from(u16::from_be_bytes([rest[0], rest[1]]) & 0x3fff);
+            assert_eq!(length, rest.len() - 2);
+            let read = quicapi::crypto::TransportParameters::read(
+                quicapi::crypto::Side::Server,
+                &mut std::io::Cursor::new(&parameters),
+            );
+            assert!(read.is_ok(), "{read:?}");
+        }
+    }
+}

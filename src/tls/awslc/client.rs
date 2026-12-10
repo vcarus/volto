@@ -6,6 +6,11 @@
 //! and no others (D137), and uses no session tickets, no session cache and no early data. With an
 //! ECHConfigList it offers ECH and fails every handshake on which the server did not accept it.
 //! Without one it sends no ECH extension, not even a GREASE one.
+//!
+//! With an ML-DSA pin the client lengthens its ClientHello with a reserved transport parameter, so
+//! that the server may send its ML-DSA chain without waiting a round trip
+//! ([`ML_DSA_FIRST_DATAGRAMS`]). With the classical pin the transport parameters are quinn's, as
+//! written.
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +49,85 @@ const ML_DSA: [u16; 3] = [0x0906, 0x0905, 0x0904];
 const _: () = assert!(sys::SSL_SIGN_MLDSA87 == 0x0906);
 const _: () = assert!(sys::SSL_SIGN_MLDSA65 == 0x0905);
 const _: () = assert!(sys::SSL_SIGN_MLDSA44 == 0x0904);
+
+/// The fewest Initial datagrams a client with [`Pin::MlDsa`] sends its ClientHello in.
+///
+/// Before a server has validated the client's address it sends at most three times the bytes it
+/// has received (RFC 9000 §8.1). quinn-proto counts every datagram routed to the connection,
+/// padding included, and starts a datagram while what it has sent is below that limit
+/// (`PathData::anti_amplification_blocked`). A client pads each datagram that carries an Initial
+/// packet to 1200 bytes (RFC 9000 §14.1), and `bauta`'s datagrams start at that size, so each one
+/// adds 3600 bytes to the server's budget. What the budget does not cover waits for the client's
+/// first Handshake packet, one round trip later.
+///
+/// The rule: enough datagrams for the whole first flight of a server whose ML-DSA chain is one
+/// self-signed ML-DSA-87 leaf for one name. That flight is a ServerHello of 1178 bytes with its
+/// X25519MLKEM768 share, then EncryptedExtensions, a Certificate with a leaf of about 7.4 kB, a
+/// CertificateVerify with a signature of 4627 bytes, and Finished: 13.3 kB of TLS, which reach the
+/// client as 14166 bytes of datagrams (`it_client_tls`), 12 datagrams. Four client datagrams allow
+/// 14400 bytes, so that leaf may grow by about 230 bytes before the flight needs a thirteenth
+/// datagram, and three would allow 10800. The flights for leaves of ML-DSA-65 and ML-DSA-44 are
+/// 10739 and 8227 bytes. A chain with an intermediate does not fit, nor does a leaf with many more
+/// names. The handshake then completes one round trip later, as it does without this.
+///
+/// The cost: a ClientHello with a post-quantum key share takes two datagrams, and this takes four,
+/// so two more datagrams of 1200 bytes leave at the start of every new connection, and the server
+/// sends its flight only once all four have arrived. A lost one costs a probe timeout, as a lost
+/// datagram of the first two does. A client that returns from the same address with a token from
+/// the server's NEW_TOKEN frames is validated at once and gains nothing from them. The TLS layer
+/// does not see the token, so it pads every ClientHello.
+const ML_DSA_FIRST_DATAGRAMS: usize = 4;
+
+/// The size of a datagram that carries an Initial packet of this client.
+const INITIAL_DATAGRAM: usize = 1200;
+
+/// The shortest ClientHello a client with [`Pin::MlDsa`] sends: one byte more than
+/// `ML_DSA_FIRST_DATAGRAMS - 1` datagrams can carry, since a datagram of [`INITIAL_DATAGRAM`] bytes
+/// holds fewer CRYPTO bytes than that after its packet header, its AEAD tag and the frame header.
+///
+/// The upper side has room. With quinn's 20-byte first Destination Connection ID, its 8-byte Source
+/// Connection ID and a validation token, a 1200-byte Initial datagram still carries over 1070
+/// CRYPTO bytes, so four of them hold over 4280. That covers the server name's extension, at most
+/// 262 bytes, which [`pad_parameters`] does not count.
+const ML_DSA_HELLO_LEN: usize = (ML_DSA_FIRST_DATAGRAMS - 1) * INITIAL_DATAGRAM + 1;
+
+/// The identifier of the transport parameter that lengthens the ClientHello, in its two-byte
+/// variable-length encoding: 3127, which is 31 * 100 + 27. RFC 9000 §18.1 reserves identifiers of
+/// the form 31 * N + 27 to exercise the rule that a receiver ignores a transport parameter it does
+/// not know; such a parameter has no meaning and may carry any value. quinn-proto also writes one
+/// reserved parameter, under a random identifier, which is this one about once in 2^57
+/// connections.
+const PADDING_PARAMETER: [u8; 2] = (0x4000 | (31 * 100 + 27_u16)).to_be_bytes();
+
+/// The bytes of [`PADDING_PARAMETER`] before its value: the identifier and a two-byte length.
+const PADDING_HEADER_LEN: usize = 4;
+
+// The padding parameter's length fits the two-byte variable-length encoding it is written in.
+const _: () = assert!(ML_DSA_HELLO_LEN < 1 << 14);
+
+/// `encoded` with [`PADDING_PARAMETER`] after it, long enough that a ClientHello of `hello_base`
+/// bytes plus the parameters is at least [`ML_DSA_HELLO_LEN`] bytes long, or `encoded` alone when
+/// it already is.
+///
+/// `hello_base` is the length of the ClientHello the configuration check wrote, less its
+/// transport parameters ([`ClientConfig::new`]). libssl writes the parameters as one extension
+/// whose length grows byte for byte with theirs. Under ECH they are in the outer ClientHello, in
+/// clear, and the encrypted inner ClientHello does not grow, because libssl writes the inner one's
+/// copy as a reference to the outer extension. The server name is not counted, so the ClientHello
+/// is longer than the minimum by the name's extension when it has one.
+fn pad_parameters(encoded: &[u8], hello_base: usize) -> Vec<u8> {
+    let mut padded = encoded.to_vec();
+    let short = ML_DSA_HELLO_LEN.saturating_sub(hello_base.saturating_add(encoded.len()));
+    if short > 0 {
+        let value = short.saturating_sub(PADDING_HEADER_LEN);
+        // `value` is below 2^14 (the assertion above), so the two bytes hold it.
+        let [high, low] = u16::try_from(value).unwrap_or_default().to_be_bytes();
+        padded.extend_from_slice(&PADDING_PARAMETER);
+        padded.extend_from_slice(&[0x40 | high, low]);
+        padded.resize(padded.len() + value, 0);
+    }
+    padded
+}
 
 /// The server certificate a client accepts: the SHA-256 fingerprint of its leaf, taken over the
 /// leaf's DER encoding, and the signature algorithms the client offers to get that certificate.
@@ -110,6 +194,10 @@ pub(super) struct ClientConfig {
     pub(super) ctx: SslCtx,
     fingerprint: [u8; FINGERPRINT_LEN],
     ech_config_list: Option<Vec<u8>>,
+    /// With [`Pin::MlDsa`], the length of a ClientHello on this configuration without its
+    /// transport parameters and server name, which [`pad_parameters`] pads from. `None` otherwise,
+    /// and the transport parameters go out as quinn wrote them.
+    hello_base: Option<usize>,
 }
 
 /// The ALPN list the client offers, in its wire form: `h3` after its length byte. The client speaks
@@ -180,17 +268,19 @@ impl ClientConfig {
         }
 
         let (Pin::Any(fingerprint) | Pin::MlDsa(fingerprint)) = settings.pin;
-        let config = Arc::new(Self {
+        let mut config = Arc::new(Self {
             ctx,
             fingerprint,
             ech_config_list: settings.ech_config_list,
+            hello_base: None,
         });
         // One session, started and dropped, runs every per-session call on this configuration, so a
         // list libssl refuses fails here.
         let session = Session::client(config.clone(), Version::V1, None, &CHECK_PARAMS)
             .context("the client configuration cannot start a session")?;
+        let first = lock(&session.shared).out[Level::Initial.index()].clone();
+        drop(session);
         if config.offers_ech() {
-            let first = lock(&session.shared).out[Level::Initial.index()].clone();
             let offered = hello::client_hello_body(&first)
                 .and_then(hello::ech_outer)
                 .is_some();
@@ -200,7 +290,13 @@ impl ClientConfig {
                  ECH"
             );
         }
-        drop(session);
+        if let Pin::MlDsa(_) = settings.pin {
+            // The session is dropped, and nothing else holds the configuration yet.
+            let Some(unique) = Arc::get_mut(&mut config) else {
+                bail!("the client configuration is shared before it is built");
+            };
+            unique.hello_base = Some(first.len().saturating_sub(CHECK_PARAMS.len()));
+        }
         Ok(config)
     }
 
@@ -270,6 +366,10 @@ impl Session {
             pinned: Some(config.fingerprint),
             ..Shared::default()
         };
+        let padded = config
+            .hello_base
+            .map(|hello_base| pad_parameters(encoded, hello_base));
+        let encoded = padded.as_deref().unwrap_or(encoded);
         let session = start(Origin::Client(config.clone()), shared, version, encoded)?;
         let ssl = session.ssl.as_ptr();
         // SAFETY: `ssl` is fresh, owned by `session`, and set up as a client. Every pointer passed
