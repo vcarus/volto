@@ -518,12 +518,14 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert_eq!(keylog, log.keylog);
 
     // `listen`, `cert` and `key` are the operator's own and have no default to be compared against;
-    // `alpn` and `shutdown_grace` do, and `ech_key`, `ech_previous_key` and `obfuscation_key`
-    // default to none.
+    // `alpn` and `shutdown_grace` do, and `ml_dsa_cert`, `ml_dsa_key`, `ech_key`,
+    // `ech_previous_key` and `obfuscation_key` default to none.
     let Server {
         listen: _,
         cert: _,
         key: _,
+        ml_dsa_cert,
+        ml_dsa_key,
         alpn,
         shutdown_grace,
         ech_key,
@@ -546,6 +548,10 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert!(
         obfuscation_key.is_some(),
         "the example documents server.obfuscation_key with a value"
+    );
+    assert!(
+        ml_dsa_cert.is_some() && ml_dsa_key.is_some() && ml_dsa_cert != ml_dsa_key,
+        "the example documents server.ml_dsa_cert and server.ml_dsa_key with a path each"
     );
 }
 

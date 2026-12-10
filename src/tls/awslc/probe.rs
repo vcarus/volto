@@ -6,11 +6,12 @@ use anyhow::Result;
 use zeroize::Zeroizing;
 
 use super::keys::Version;
-use super::server::{Builder, ServerConfig};
+use super::server::{Builder, Chain, ServerConfig};
 use super::session::Session;
 use super::{EchKey, EchKeySet};
 use crate::hello;
 use crate::quicapi::crypto;
+use crate::tls::Pair;
 
 /// The ceiling on what one probed handshake may hold in this provider's own buffers: the outer
 /// ClientHello copy, bounded by libssl's Initial flight limit `hello::MAX_INITIAL_FLIGHT`, plus the
@@ -27,9 +28,12 @@ pub fn probe_server_config(
     ech: Option<&Arc<EchKey>>,
 ) -> Result<Arc<ServerConfig>> {
     let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
-    Builder::new(vec![cert.to_vec()], Zeroizing::new(key.to_vec()), ech)
-        .build()
-        .map(Arc::new)
+    let chain = Chain {
+        pair: Pair::Classical,
+        certs: vec![cert.to_vec()],
+        key: Zeroizing::new(key.to_vec()),
+    };
+    Builder::new(vec![chain], ech).build().map(Arc::new)
 }
 
 /// One server handshake driven by hand rather than by quinn.

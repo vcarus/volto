@@ -126,7 +126,7 @@ Two kinds of client cannot connect. One speaks CONNECT-IP (RFC 9484): sing-box's
 | Choice | Recommended | Why |
 |---|---|---|
 | Key exchange | X25519MLKEM768 | It is the one hybrid group that RFC 10024 registers as recommended, and Surge and sing-box offer it first with its key share, so the handshake takes no extra round trip and the client needs no setting. The server follows the client's order. A client under a policy that asks for P-384 with ML-KEM-1024 can offer SecP384r1MLKEM1024 instead. |
-| Certificate key | EC P-384, signed with SHA-384 | The installer and the commands under [Certificates](#certificates) make this pair. An RSA chain can exceed what QUIC lets a server send before the client's address is validated. A post-quantum ML-DSA certificate is not recommended yet: Surge for Mac 6.13.0 refuses one, because it offers no ML-DSA signature algorithm. |
+| Certificate key | EC P-384, signed with SHA-384 | The installer and the commands under [Certificates](#certificates) make this pair. An RSA chain can exceed what QUIC lets a server send before the client's address is validated. A post-quantum ML-DSA certificate is not recommended yet: Surge for Mac 6.13.0 refuses one, because it offers no ML-DSA signature algorithm. One can be served beside this pair to a client that asks for it: see [A second chain for ML-DSA](#a-second-chain-for-ml-dsa). |
 | Trust | A pinned fingerprint for your own devices, a public CA when you own a domain | See [Certificates](#certificates). Never `skip-cert-verify`. |
 | Encrypted Client Hello | On, with `require_ech = true` once every client holds the list | The name the client asks for is then encrypted, and the port answers nobody without the list. See [Encrypted Client Hello](#encrypted-client-hello). |
 | Client versions | Surge for Mac 6.13.0, sing-box 1.15.0 or newer | These are the versions tested against this release. |
@@ -266,6 +266,30 @@ What pinning changes, and why each point matters:
 - **There is no revocation.** If the key may have leaked, the only remedy is regenerating (`--force`) and updating the fingerprint on every client by hand.
 - **Track the expiry date yourself.** A pinning client usually skips validity and hostname checks, so an expired certificate may fail silently and only surface after a client update. The installer prints the date; put it in a calendar.
 - **Never use `skip-cert-verify` instead of pinning.** It disables the server's identity check, and Basic credentials are sent on *every* request, so a man in the middle collects the username and password on first use.
+
+### A second chain for ML-DSA
+
+The server can hold a second chain, whose leaf has an ML-DSA key, beside the one in `server.cert`. A third-party client is served as before: it offers a signature algorithm the key in `server.key` signs with, so it gets the chain in `server.cert`, byte for byte the same. Only a client that offers ML-DSA and nothing else gets the second chain. Generating a self-signed ML-DSA-87 pair takes OpenSSL 3.5 or later:
+
+```sh
+sudo openssl req -x509 -newkey ML-DSA-87 \
+  -keyout /etc/volto/ml-dsa-key.pem -out /etc/volto/ml-dsa-cert.pem \
+  -days 3650 -nodes \
+  -subj "/CN=volto.internal" \
+  -addext "subjectAltName=DNS:volto.internal" \
+  -addext "basicConstraints=critical,CA:FALSE" \
+  -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=serverAuth"
+
+sudo chown root:volto /etc/volto/ml-dsa-cert.pem /etc/volto/ml-dsa-key.pem
+sudo chmod 0644 /etc/volto/ml-dsa-cert.pem
+sudo chmod 0640 /etc/volto/ml-dsa-key.pem
+
+openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -fingerprint -sha256   # for the client
+openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -enddate               # note the expiry
+```
+
+Then set `ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"` and `ml_dsa_key = "/etc/volto/ml-dsa-key.pem"` under `[server]` and reload. The points under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning) hold for this pair too.
 
 ## Encrypted Client Hello
 

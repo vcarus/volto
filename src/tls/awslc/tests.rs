@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 
 use super::ech::pem_block;
 use super::ffi::{self, OpensslBytes};
-use super::server::Builder;
+use super::server::{Builder, Chain};
 use super::{
     EchKey, EchKeySet, HandshakeData, OP_NO_TICKET, ProbeSession, ServerConfig, Session, Version,
     keys,
@@ -38,6 +38,7 @@ use crate::hello::{self, EXT_ECH};
 use crate::names::Names;
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
+use crate::tls::Pair;
 use crate::varint::peek_varint;
 
 /// The bytes a hex string spells, whitespace ignored, for the RFC test vectors the tests here and
@@ -65,6 +66,35 @@ fn identity() -> Identity {
         cert: issued.cert.der().to_vec(),
         key: issued.signing_key.serialize_der(),
     }
+}
+
+/// A chain of `pair`: `certs`, leaf first, and `key`.
+pub(super) fn chain(pair: Pair, certs: &[impl AsRef<[u8]>], key: &[u8]) -> Chain {
+    Chain {
+        pair,
+        certs: certs.iter().map(|cert| cert.as_ref().to_vec()).collect(),
+        key: Zeroizing::new(key.to_vec()),
+    }
+}
+
+/// A certificate chain, leaf first, and the leaf's key, as DER.
+pub(super) type Issued = (Vec<Vec<u8>>, Vec<u8>);
+
+/// A two-certificate chain on new keys of `alg`: a leaf for `localhost` and the CA that issued it.
+pub(super) fn issued(alg: &'static rcgen::SignatureAlgorithm) -> Issued {
+    let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_key = rcgen::KeyPair::generate_for(alg).expect("a key");
+    let ca = rcgen::CertifiedIssuer::self_signed(ca, ca_key).expect("a CA");
+    let key = rcgen::KeyPair::generate_for(alg).expect("a key");
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("leaf parameters")
+        .signed_by(&key, &ca)
+        .expect("a leaf");
+    (
+        vec![leaf.der().to_vec(), ca.der().to_vec()],
+        key.serialize_der(),
+    )
 }
 
 /// A self-signed certificate for `localhost` on a key of the given algorithm.
@@ -130,7 +160,7 @@ fn built(
             names: Names::new(&names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()),
             refuse_unaccepted_ech,
             require_ech,
-            ..Builder::new(vec![id.cert.clone()], Zeroizing::new(id.key.clone()), ech)
+            ..Builder::new(vec![chain(Pair::Classical, &[&id.cert], &id.key)], ech)
         }
         .build()
         .expect("build the provider"),
@@ -141,6 +171,8 @@ fn built(
 #[derive(Debug, Default)]
 struct Recorder {
     seen: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The signature schemes the client offers, or `None` for the provider's own list.
+    offered: Option<Vec<SignatureScheme>>,
 }
 
 impl ServerCertVerifier for Recorder {
@@ -183,9 +215,11 @@ impl ServerCertVerifier for Recorder {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        provider::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.offered.clone().unwrap_or_else(|| {
+            provider::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        })
     }
 }
 
@@ -277,6 +311,8 @@ struct Outcome {
     retry_configs: Option<Vec<u8>>,
     /// Whether the server sent a Certificate message.
     certificate_sent: bool,
+    /// The body of the server's Certificate message.
+    certificate: Option<Vec<u8>>,
     server_error: Option<String>,
     client_error: Option<rustls::Error>,
     ech_accepted: bool,
@@ -437,6 +473,7 @@ impl Outcome {
             }
             if kind == CERTIFICATE {
                 self.certificate_sent = true;
+                self.certificate = Some(body.to_vec());
             }
             if kind == NEW_SESSION_TICKET {
                 self.tickets.push(body.to_vec());
@@ -1307,7 +1344,7 @@ fn through_load_key(label: &str, der: &[u8]) -> Zeroizing<Vec<u8>> {
     let dir = super::super::tests::scratch();
     let path = dir.join("server.key");
     std::fs::write(&path, text).expect("write the key");
-    let key = super::super::load_key(&path).expect("load_key reads it");
+    let key = super::super::load_key(Pair::Classical, &path).expect("load_key reads it");
     std::fs::remove_dir_all(&dir).expect("clean up");
     key
 }
@@ -1436,8 +1473,7 @@ fn a_leaf_webpki_cannot_parse_is_refused_at_build() {
     let x509 = ffi::x509_from_der(&cert).expect("AWS-LC reads it");
     drop(x509);
     let error = Builder::new(
-        vec![cert.to_vec()],
-        Zeroizing::new(key.secret_pkcs8_der().to_vec()),
+        vec![chain(Pair::Classical, &[&cert], key.secret_pkcs8_der())],
         None,
     )
     .build()
@@ -1481,7 +1517,7 @@ fn a_key_that_does_not_match_the_certificate_is_refused_by_that_name() {
             ),
         ),
     ] {
-        let error = Builder::new(vec![id.cert.clone()], Zeroizing::new(key), None)
+        let error = Builder::new(vec![chain(Pair::Classical, &[&id.cert], &key)], None)
             .build()
             .expect_err(what);
         let message = format!("{error:#}");
@@ -1489,6 +1525,119 @@ fn a_key_that_does_not_match_the_certificate_is_refused_by_that_name() {
             message.starts_with(crate::tls::UNUSABLE_PAIR)
                 && message.contains(call)
                 && message.contains(reason),
+            "{what}: {message}"
+        );
+    }
+}
+
+/// The certificates of a TLS 1.3 Certificate message body, leaf first: a request context, then
+/// `certificate_list<0..2^24-1>` of `cert_data<1..2^24-1>` and `extensions<0..2^16-1>` (RFC 8446
+/// §4.4.2).
+fn certificate_list(body: &[u8]) -> Vec<Vec<u8>> {
+    let u24 = |at: usize| {
+        usize::from(body[at]) << 16 | usize::from(body[at + 1]) << 8 | usize::from(body[at + 2])
+    };
+    let mut at = 1 + usize::from(body[0]) + 3;
+    let mut certs = Vec::new();
+    while at < body.len() {
+        let len = u24(at);
+        certs.push(body[at + 3..at + 3 + len].to_vec());
+        at += 3 + len;
+        at += 2 + usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+    }
+    certs
+}
+
+/// A server holding the classical chain `classical`, and `ml_dsa` beside it when given.
+fn holding(classical: &Issued, ml_dsa: Option<&Issued>) -> Arc<ServerConfig> {
+    let mut chains = vec![chain(Pair::Classical, &classical.0, &classical.1)];
+    chains.extend(ml_dsa.map(|(certs, key)| chain(Pair::MlDsa, certs, key)));
+    Arc::new(Builder::new(chains, None).build().expect("a server"))
+}
+
+/// With both chains loaded, a client that offers the provider's whole list of signature schemes
+/// gets the classical chain with its own CA, in a Certificate message that is byte for byte the
+/// one a server without the ML-DSA chain sends (D146).
+#[test]
+fn a_client_offering_a_classical_algorithm_gets_the_classical_chain_unchanged() {
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let ml_dsa = issued(&rcgen::PKCS_ML_DSA_87);
+    let alone = run(holding(&classical, None), None, pq_first());
+    let beside = run(holding(&classical, Some(&ml_dsa)), None, pq_first());
+    assert!(beside.server_done && beside.client_done, "{beside:?}");
+    assert!(alone.certificate.is_some(), "{alone:?}");
+    assert_eq!(beside.certificate, alone.certificate);
+    let certificate = beside
+        .certificate
+        .as_deref()
+        .expect("a Certificate message");
+    assert_eq!(certificate_list(certificate), classical.0);
+}
+
+/// With both chains loaded, a client that offers ML-DSA alone gets the ML-DSA chain with its own CA
+/// and not the classical one, and verifies the ML-DSA key's signature (D146).
+#[test]
+fn a_client_offering_ml_dsa_alone_gets_the_ml_dsa_chain() {
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let ml_dsa = issued(&rcgen::PKCS_ML_DSA_87);
+    let recorder = Arc::new(Recorder {
+        offered: Some(vec![
+            SignatureScheme::ML_DSA_87,
+            SignatureScheme::ML_DSA_65,
+            SignatureScheme::ML_DSA_44,
+        ]),
+        ..Recorder::default()
+    });
+    let client = Arc::new(client_config(None, pq_first(), recorder.clone()));
+    let outcome = handshake(
+        holding(&classical, Some(&ml_dsa)),
+        client,
+        &recorder,
+        &untouched,
+    )
+    .outcome;
+    assert!(outcome.server_done && outcome.client_done, "{outcome:?}");
+    let certificate = outcome
+        .certificate
+        .as_deref()
+        .expect("a Certificate message");
+    assert_eq!(certificate_list(certificate), ml_dsa.0);
+}
+
+/// A key that is not the ML-DSA leaf's is refused at build with the ML-DSA pair's words: another
+/// ML-DSA key, the classical chain's own key, which would pair with the certificate in its own
+/// slot, and a key of a third type.
+#[test]
+fn a_key_that_is_not_the_ml_dsa_leafs_is_refused_by_that_name() {
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let (ml_dsa, _) = issued(&rcgen::PKCS_ML_DSA_87);
+    let other = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("ML-DSA-87");
+    let ed25519 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("Ed25519");
+    for (what, key, reason) in [
+        (
+            "another ML-DSA key",
+            other.serialize_der(),
+            "KEY_VALUES_MISMATCH",
+        ),
+        (
+            "the classical chain's key",
+            classical.1.clone(),
+            "KEY_TYPE_MISMATCH",
+        ),
+        (
+            "an Ed25519 key",
+            ed25519.serialize_der(),
+            "NO_CERTIFICATE_ASSIGNED",
+        ),
+    ] {
+        let chains = vec![
+            chain(Pair::Classical, &classical.0, &classical.1),
+            chain(Pair::MlDsa, &ml_dsa, &key),
+        ];
+        let error = Builder::new(chains, None).build().expect_err(what);
+        let message = format!("{error:#}");
+        assert!(
+            message.starts_with(Pair::MlDsa.unusable()) && message.contains(reason),
             "{what}: {message}"
         );
     }
@@ -1607,7 +1756,7 @@ fn a_failed_ex_data_index_is_an_error_and_not_an_abort() {
     let config = server(&id, None, &[]);
     EX_INDEX_FAILS.set(true);
     let session = Session::new(config.clone(), Version::V1, &PARAMS).err();
-    let build = Builder::new(vec![id.cert.clone()], Zeroizing::new(id.key.clone()), None)
+    let build = Builder::new(vec![chain(Pair::Classical, &[&id.cert], &id.key)], None)
         .build()
         .err();
     EX_INDEX_FAILS.set(false);

@@ -198,6 +198,16 @@ pub(super) fn x509_from_der(der: &[u8]) -> Result<X509> {
     X509::from_ptr(ptr, "d2i_X509")
 }
 
+/// The `EVP_PKEY_*` type of the public key in `cert`, or `None` when libssl could not parse it.
+pub(super) fn public_key_type(cert: &X509) -> Option<c_int> {
+    // SAFETY: `cert` owns a parsed certificate. X509_get0_pubkey returns the key it holds, without
+    // a new reference, or null, and EVP_PKEY_id only reads that key.
+    unsafe {
+        let key = sys::X509_get0_pubkey(cert.as_ptr());
+        (!key.is_null()).then(|| sys::EVP_PKEY_id(key))
+    }
+}
+
 /// Parses a DER private key: PKCS#8, or a bare PKCS#1 RSA or SEC1 EC key.
 ///
 /// `d2i_AutoPrivateKey` tells the three apart itself, which is what keeps the three PEM forms

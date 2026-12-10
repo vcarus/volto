@@ -186,9 +186,9 @@ impl ReloadHandle {
         let (quic_config, ech, policy) = server_config(&config)
             .context("the new configuration's certificate and key are not usable")?;
 
-        // Rendered before the guard is taken, because it opens and parses `server.cert` a second
-        // time (see `Config::warnings`), and the drain waits for the guard. The strings are logged
-        // after the swap.
+        // Rendered before the guard is taken, because it opens and parses the certificate chains a
+        // second time (see `Config::warnings`), and the drain waits for the guard. The strings are
+        // logged after the swap.
         let warnings = config.warnings();
 
         // One value for the slot and the endpoint's copy (see `server_config`), so the two cannot

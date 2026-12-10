@@ -23,6 +23,14 @@ listen = "0.0.0.0:443"
 cert = "/etc/volto/fullchain.pem"
 key = "/etc/volto/privkey.pem"
 
+# A second certificate chain and its key, both PEM, whose leaf has an ML-DSA
+# key. Served only to a client that offers ML-DSA and no signature algorithm
+# the key above signs with; every other client gets the chain above, as
+# before. Set both or neither. Not set by default. Reloadable.
+# docs/deployment.md#a-second-chain-for-ml-dsa
+#ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"
+#ml_dsa_key = "/etc/volto/ml-dsa-key.pem"
+
 # ALPN identifiers to advertise, in preference order.
 # Default: ["h3"], which is what Surge speaks. Change only for interop debugging.
 #alpn = ["h3"]

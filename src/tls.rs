@@ -30,24 +30,74 @@ pub use awslc::{
     probe_server_config,
 };
 
-/// What an operator is told when the two configured files do not pair up.
+/// What an operator is told when `server.cert` and `server.key` do not pair up.
 ///
 /// Kept word for word: it is the text of the startup, reload and `--check-config` error.
 pub(crate) const UNUSABLE_PAIR: &str =
     "server.cert and server.key do not form a usable certificate/key pair";
 
-/// Refuses a leaf certificate webpki cannot parse.
+/// One configured certificate chain and its private key, which every error about them names by
+/// their two configuration keys (D146).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pair {
+    /// `server.cert` and `server.key`, whose leaf must not have an ML-DSA key.
+    Classical,
+    /// `server.ml_dsa_cert` and `server.ml_dsa_key`, whose leaf must have an ML-DSA key.
+    MlDsa,
+}
+
+impl Pair {
+    /// The key that names the certificate chain's file.
+    pub(crate) fn cert(self) -> &'static str {
+        match self {
+            Self::Classical => "server.cert",
+            Self::MlDsa => "server.ml_dsa_cert",
+        }
+    }
+
+    /// The key that names the private key's file.
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Classical => "server.key",
+            Self::MlDsa => "server.ml_dsa_key",
+        }
+    }
+
+    /// What an operator is told when the two files do not pair up.
+    pub(crate) fn unusable(self) -> &'static str {
+        match self {
+            Self::Classical => UNUSABLE_PAIR,
+            Self::MlDsa => {
+                "server.ml_dsa_cert and server.ml_dsa_key do not form a usable certificate/key pair"
+            }
+        }
+    }
+}
+
+/// Refuses a leaf certificate webpki cannot parse, and a leaf whose key type is not the one `pair`
+/// takes.
 ///
 /// AWS-LC's `d2i_X509` reads certificates webpki refuses, an X.509 version 1 certificate for one,
 /// so without this such a certificate would bind, [`names_not_covered`] would report nothing for
 /// it, and a client that verifies it would refuse every handshake. Called where the provider is
 /// built and where the configuration is checked, so startup, a reload and `--check-config` refuse
 /// the same leaf with the same words.
-pub(crate) fn check_leaf(leaf: &CertificateDer<'_>) -> Result<()> {
+pub(crate) fn check_leaf(pair: Pair, leaf: &CertificateDer<'_>) -> Result<()> {
     webpki::EndEntityCert::try_from(leaf)
         .map(drop)
         .context("invalid leaf certificate")
-        .context(UNUSABLE_PAIR)
+        .context(pair.unusable())?;
+    match (pair, awslc::has_ml_dsa_key(leaf).context(pair.unusable())?) {
+        (Pair::Classical, true) => bail!(
+            "the leaf certificate in server.cert has an ML-DSA key: an ML-DSA chain goes in \
+             server.ml_dsa_cert, and server.cert holds the chain every other client is served"
+        ),
+        (Pair::MlDsa, false) => bail!(
+            "the leaf certificate in server.ml_dsa_cert does not have an ML-DSA key: \
+             server.ml_dsa_cert takes an ML-DSA chain, and any other goes in server.cert"
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The names in `names` that the leaf certificate `cert` is not valid for.
@@ -78,32 +128,31 @@ pub(crate) fn names_not_covered(cert: &CertificateDer<'_>, names: &[String]) -> 
         .collect()
 }
 
-/// Loads a PEM certificate chain, leaf first.
-pub(crate) fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open server.cert = {}", path.display()))?;
+/// Loads the PEM certificate chain of `pair`, leaf first.
+pub(crate) fn load_certs(pair: Pair, path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+    let name = pair.cert();
+    let file =
+        File::open(path).with_context(|| format!("failed to open {name} = {}", path.display()))?;
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(file)
         .collect::<std::result::Result<_, _>>()
-        .with_context(|| format!("failed to parse server.cert = {}", path.display()))?;
+        .with_context(|| format!("failed to parse {name} = {}", path.display()))?;
 
     if certs.is_empty() {
-        bail!(
-            "server.cert = {} contains no CERTIFICATE block",
-            path.display()
-        );
+        bail!("{name} = {} contains no CERTIFICATE block", path.display());
     }
 
     Ok(certs)
 }
 
-/// Loads the first private key in a PEM file (PKCS#8, PKCS#1 or SEC1), as DER.
+/// Loads the first private key in the PEM file of `pair` (PKCS#8, PKCS#1 or SEC1), as DER.
 ///
 /// The file's text and the parsed key are cleared before they are freed. One copy is not: the PEM
 /// parser's base64 buffer, which rustls-pki-types drops without clearing and gives no way to reach.
-fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+fn load_key(pair: Pair, path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let name = pair.key();
     let text = Zeroizing::new(
         std::fs::read(path)
-            .with_context(|| format!("failed to open server.key = {}", path.display()))?,
+            .with_context(|| format!("failed to open {name} = {}", path.display()))?,
     );
     // `PrivateKeyDer` accepts PKCS#8, PKCS#1 and SEC1 sections and skips any other PEM object on
     // the way, so a bundle file works too.
@@ -114,12 +163,11 @@ fn load_key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
             key.zeroize();
             Ok(der)
         }
-        Err(pem::Error::NoItemsFound) => bail!(
-            "server.key = {} contains no PRIVATE KEY block",
-            path.display()
-        ),
+        Err(pem::Error::NoItemsFound) => {
+            bail!("{name} = {} contains no PRIVATE KEY block", path.display())
+        }
         Err(error) => {
-            Err(error).with_context(|| format!("failed to parse server.key = {}", path.display()))
+            Err(error).with_context(|| format!("failed to parse {name} = {}", path.display()))
         }
     }
 }

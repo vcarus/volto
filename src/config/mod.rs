@@ -554,6 +554,17 @@ pub struct Server {
     pub cert: PathBuf,
     /// PEM file holding the private key (PKCS#8, PKCS#1 or SEC1).
     pub key: PathBuf,
+    /// PEM file holding a second certificate chain (leaf first), whose leaf has an ML-DSA key, or
+    /// none (D146).
+    ///
+    /// Served only to a client that offers ML-DSA and no signature algorithm the key in
+    /// [`Server::key`] signs with; every other client gets [`Server::cert`]. Given together with
+    /// `ml_dsa_key` or not at all, and read at the same times as `cert`.
+    #[serde(default)]
+    pub(crate) ml_dsa_cert: Option<PathBuf>,
+    /// PEM file holding the private key of [`Server::ml_dsa_cert`], or none.
+    #[serde(default)]
+    pub(crate) ml_dsa_key: Option<PathBuf>,
     /// ALPN identifiers to advertise, in preference order.
     #[serde(default = "default_alpn")]
     pub(crate) alpn: Vec<String>,
@@ -816,6 +827,14 @@ impl Server {
     /// The shutdown grace period as a duration.
     pub(crate) fn shutdown_grace(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.shutdown_grace)
+    }
+
+    /// Each configured certificate chain with its key file: `cert` and `key`, then
+    /// `ml_dsa_cert` and `ml_dsa_key` when both are set (D146).
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (crate::tls::Pair, &Path, &Path)> {
+        let ml_dsa = self.ml_dsa_cert.as_deref().zip(self.ml_dsa_key.as_deref());
+        std::iter::once((crate::tls::Pair::Classical, &*self.cert, &*self.key))
+            .chain(ml_dsa.map(|(cert, key)| (crate::tls::Pair::MlDsa, cert, key)))
     }
 }
 

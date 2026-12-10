@@ -185,6 +185,12 @@ fn checked_index(index: c_int) -> Result<c_int> {
     Ok(index)
 }
 
+/// Whether the DER certificate `der` has an ML-DSA key.
+pub(crate) fn has_ml_dsa_key(der: &[u8]) -> Result<bool> {
+    let cert = ffi::x509_from_der(der)?;
+    Ok(ffi::public_key_type(&cert) == Some(sys::EVP_PKEY_PQDSA))
+}
+
 /// The keys a QUIC v1 client protects its Initial packets with, derived from its Destination
 /// Connection ID (RFC 9001 §5.2), for the socket gate, which opens a first Initial with them before
 /// quinn sees it. The key code is the one every handshake of the server runs; the server's own half

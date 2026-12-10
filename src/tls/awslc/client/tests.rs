@@ -9,14 +9,14 @@ use std::time::Duration;
 
 use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use zeroize::Zeroizing;
 
 use super::super::server::Builder;
-use super::super::tests::hex;
+use super::super::tests::{chain, hex};
 use super::super::{EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
 use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
+use crate::tls::Pair;
 
 /// The ceiling on any one exchange in these tests. Loopback handshakes take milliseconds; this only
 /// fails a test that hangs.
@@ -79,7 +79,7 @@ fn our_server(
     let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
     let config: ServerConfig = Builder {
         refuse_unaccepted_ech,
-        ..Builder::new(vec![id.cert.clone()], Zeroizing::new(id.key.clone()), ech)
+        ..Builder::new(vec![chain(Pair::Classical, &[&id.cert], &id.key)], ech)
     }
     .build()
     .expect("build the server");

@@ -24,6 +24,7 @@ impl Config {
         validate_security(&self.security)?;
         validate_require_ech(&self.security, &self.server)?;
         validate_ech_previous_key(&self.server)?;
+        validate_ml_dsa_pair(&self.server)?;
         validate_certificate_paths(&self.server)?;
 
         Ok(())
@@ -58,6 +59,24 @@ fn validate_ech_previous_key(server: &Server) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// `server.ml_dsa_cert` and `server.ml_dsa_key` are set together or not at all (D146).
+///
+/// One without the other is a chain with no key or a key with no chain, which the server could
+/// only ignore.
+fn validate_ml_dsa_pair(server: &Server) -> Result<()> {
+    match (&server.ml_dsa_cert, &server.ml_dsa_key) {
+        (Some(_), None) => bail!(
+            "server.ml_dsa_cert needs server.ml_dsa_key: the ML-DSA certificate chain and its \
+             private key are set together or not at all"
+        ),
+        (None, Some(_)) => bail!(
+            "server.ml_dsa_key needs server.ml_dsa_cert: the ML-DSA certificate chain and its \
+             private key are set together or not at all"
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Validates `[server]` apart from the certificate and key paths, which
@@ -318,24 +337,27 @@ fn validate_security(security: &Security) -> Result<()> {
     Ok(())
 }
 
-/// Checks that `server.cert` and `server.key` name files, that the leaf certificate is one the
-/// server's TLS takes, and that `server.ech_key` and `server.ech_previous_key`, when set, are
-/// usable ECH key files with different config_ids. The only check that touches the filesystem, so
-/// [`Config::validate`] runs it last.
+/// Checks that each certificate chain and key (`server.cert` and `server.key`, and the ML-DSA pair
+/// when set) name files, that each leaf certificate is one the server's TLS takes, and that
+/// `server.ech_key` and `server.ech_previous_key`, when set, are usable ECH key files with
+/// different config_ids. The only check that touches the filesystem, so [`Config::validate`] runs
+/// it last.
 fn validate_certificate_paths(server: &Server) -> Result<()> {
-    if !server.cert.is_file() {
-        bail!("server.cert = {} is not a file", server.cert.display());
-    }
-    if !server.key.is_file() {
-        bail!("server.key = {} is not a file", server.key.display());
-    }
-    // A leaf the server's TLS would refuse at startup is refused here too, in the same words
-    // (`tls::check_leaf`). A file that does not read as a certificate chain at all is left to
-    // startup, which reports it.
-    if let Ok(certs) = crate::tls::load_certs(&server.cert)
-        && let Some(leaf) = certs.first()
-    {
-        crate::tls::check_leaf(leaf)?;
+    for (pair, cert, key) in server.pairs() {
+        if !cert.is_file() {
+            bail!("{} = {} is not a file", pair.cert(), cert.display());
+        }
+        if !key.is_file() {
+            bail!("{} = {} is not a file", pair.key(), key.display());
+        }
+        // A leaf the server's TLS would refuse at startup is refused here too, in the same words
+        // (`tls::check_leaf`). A file that does not read as a certificate chain at all is left to
+        // startup, which reports it.
+        if let Ok(certs) = crate::tls::load_certs(pair, cert)
+            && let Some(leaf) = certs.first()
+        {
+            crate::tls::check_leaf(pair, leaf)?;
+        }
     }
     // Read and checked whole, not only found: the private key, the ECHConfig, the public name and
     // that the two halves belong together. A client holds this ECHConfigList as typed in, so a file

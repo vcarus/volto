@@ -606,6 +606,78 @@ fn missing_cert_file_is_reported_with_the_path() {
     assert!(msg.contains("/nonexistent/volto/cert.pem"), "{msg}");
 }
 
+/// One ML-DSA key without the other is refused, naming both; the two together pass (D146).
+#[test]
+fn the_ml_dsa_cert_and_key_are_set_together_or_not_at_all() {
+    let message = rejected("ml_dsa_cert = \"/tmp/m.pem\"", "server.ml_dsa_cert");
+    assert!(message.contains("needs server.ml_dsa_key"), "{message}");
+    let message = rejected("ml_dsa_key = \"/tmp/mk.pem\"", "server.ml_dsa_key");
+    assert!(message.contains("needs server.ml_dsa_cert"), "{message}");
+    assert_valid_apart_from_certs(
+        &parse("ml_dsa_cert = \"/tmp/m.pem\"\nml_dsa_key = \"/tmp/mk.pem\""),
+        "both ML-DSA keys",
+    );
+}
+
+/// A self-signed certificate for `localhost` on a new key of `alg`, written with its key into
+/// `dir` as `{name}.pem` and `{name}-key.pem`.
+fn minted(
+    dir: &std::path::Path,
+    name: &str,
+    alg: &'static rcgen::SignatureAlgorithm,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let key = rcgen::KeyPair::generate_for(alg).expect("a key");
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .expect("certificate parameters")
+        .self_signed(&key)
+        .expect("a certificate");
+    let paths = (
+        dir.join(format!("{name}.pem")),
+        dir.join(format!("{name}-key.pem")),
+    );
+    std::fs::write(&paths.0, cert.pem()).expect("write the certificate");
+    std::fs::write(&paths.1, key.serialize_pem()).expect("write the key");
+    paths
+}
+
+/// The leaf in `server.cert` must not have an ML-DSA key and the leaf in `server.ml_dsa_cert` must,
+/// and each refusal says which file takes which chain (D146).
+#[test]
+fn each_certificate_key_takes_the_leaf_of_its_own_kind() {
+    let dir = std::env::temp_dir().join(format!("volto-ml-dsa-validate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the directory");
+    let p384 = minted(&dir, "p384", &rcgen::PKCS_ECDSA_P384_SHA384);
+    let ml_dsa = minted(&dir, "ml-dsa", &rcgen::PKCS_ML_DSA_87);
+    let validate =
+        |(cert, key): &(std::path::PathBuf, std::path::PathBuf),
+         (ml_cert, ml_key): &(std::path::PathBuf, std::path::PathBuf)| {
+            toml::from_str::<Config>(&format!(
+                "[server]\nlisten = \"127.0.0.1:4433\"\ncert = {:?}\nkey = {:?}\n\
+             ml_dsa_cert = {:?}\nml_dsa_key = {:?}\n",
+                cert.display().to_string(),
+                key.display().to_string(),
+                ml_cert.display().to_string(),
+                ml_key.display().to_string(),
+            ))
+            .expect("parses")
+            .validate()
+            .map_err(|error| format!("{error:#}"))
+        };
+
+    assert_eq!(validate(&p384, &ml_dsa), Ok(()));
+    let message = validate(&ml_dsa, &ml_dsa).expect_err("an ML-DSA leaf in server.cert");
+    assert!(
+        message.contains("the leaf certificate in server.cert has an ML-DSA key"),
+        "{message}"
+    );
+    let message = validate(&p384, &p384).expect_err("a P-384 leaf in server.ml_dsa_cert");
+    assert!(
+        message.contains("the leaf certificate in server.ml_dsa_cert does not have an ML-DSA key"),
+        "{message}"
+    );
+    std::fs::remove_dir_all(&dir).expect("clean up");
+}
+
 proptest! {
     /// Property 1: validation answers. It never panics (D86).
     ///

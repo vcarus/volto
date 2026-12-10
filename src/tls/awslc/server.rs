@@ -4,10 +4,12 @@
 use std::ffi::{CStr, c_int, c_void};
 use std::fs::File;
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, ensure};
 use aws_lc_sys as sys;
+use rustls_pki_types::CertificateDer;
 use tracing::debug;
 use zeroize::Zeroizing;
 
@@ -23,7 +25,7 @@ use crate::hello;
 use crate::names::Names;
 use crate::quicapi::ConnectionId;
 use crate::quicapi::crypto::{self, Keys, Side, TransportParameters, UnsupportedVersion};
-use crate::tls::UNUSABLE_PAIR;
+use crate::tls::Pair;
 
 /// What the configuration-level callbacks read.
 struct CtxData {
@@ -75,8 +77,10 @@ impl ServerConfig {
 /// alone (`Config::validate`).
 pub(crate) fn server_config(config: &config::Config) -> Result<ServerConfig> {
     let server = &config.server;
-    let certs = super::super::load_certs(&server.cert)?;
-    let key = super::super::load_key(&server.key)?;
+    let chains = server
+        .pairs()
+        .map(|(pair, cert, key)| Chain::load(pair, cert, key))
+        .collect::<Result<_>>()?;
     let ech = server
         .ech_key
         .as_deref()
@@ -88,19 +92,97 @@ pub(crate) fn server_config(config: &config::Config) -> Result<ServerConfig> {
         names: Names::new(&config.security.expected_sni),
         require_ech: config.security.require_ech,
         keylog: config.log.keylog.then(KeyLog::from_env).flatten(),
-        ..Builder::new(
-            certs.iter().map(|c| c.as_ref().to_vec()).collect(),
-            key,
-            ech,
-        )
+        ..Builder::new(chains, ech)
     }
     .build()
 }
 
-/// Everything [`ServerConfig`] is built from, already decoded.
-pub(super) struct Builder {
+/// One configured certificate chain, leaf first, and its private key, already decoded.
+pub(super) struct Chain {
+    pub(super) pair: Pair,
     pub(super) certs: Vec<Vec<u8>>,
     pub(super) key: Zeroizing<Vec<u8>>,
+}
+
+impl Chain {
+    /// Reads the chain of `pair` from the file `cert` and its key from the file `key`.
+    fn load(pair: Pair, cert: &Path, key: &Path) -> Result<Self> {
+        Ok(Self {
+            pair,
+            certs: super::super::load_certs(pair, cert)?
+                .iter()
+                .map(|c| c.as_ref().to_vec())
+                .collect(),
+            key: super::super::load_key(pair, key)?,
+        })
+    }
+
+    /// Puts the chain into `ctx`: the leaf, then the intermediates, then the key.
+    ///
+    /// libssl holds one chain and key per key type, in the slot of that type, and puts a
+    /// certificate or a key into the slot of its own key's type (`ssl_cert.cc`).
+    /// `SSL_CTX_add1_chain_cert` appends to the slot of the certificate or key set last
+    /// (`ssl_cert_append_cert` takes `cert_private_key_idx`, which `SSL_CTX_use_certificate` sets).
+    /// So the intermediates go in right after their own leaf, and each chain keeps its own.
+    ///
+    /// # Safety
+    ///
+    /// `ctx` must be an SSL_CTX that no SSL has been made from and no other thread can see.
+    unsafe fn install(&self, ctx: &SslCtx) -> Result<()> {
+        let (name, unusable) = (self.pair.cert(), self.pair.unusable());
+        let leaf = ffi::x509_from_der(&self.certs[0])
+            .with_context(|| format!("the first certificate in {name} does not parse"))?;
+        // SAFETY: `ctx` is unshared, by the contract. Every pointer passed is valid for the
+        // duration of its call, and AWS-LC takes its own reference to what it keeps.
+        unsafe {
+            ffi::check(
+                sys::SSL_CTX_use_certificate(ctx.as_ptr(), leaf.as_ptr()),
+                "SSL_CTX_use_certificate",
+            )
+            .context(unusable)?;
+            for (index, der) in self.certs[1..].iter().enumerate() {
+                let cert = ffi::x509_from_der(der).with_context(|| {
+                    format!("certificate {} in {name} does not parse", index + 2)
+                })?;
+                // `add1` takes its own reference, so `cert` is freed on drop.
+                ffi::check(
+                    sys::SSL_CTX_add1_chain_cert(ctx.as_ptr(), cert.as_ptr()),
+                    "SSL_CTX_add1_chain_cert",
+                )?;
+            }
+            let key = ffi::private_key_from_der(&self.key).context(unusable)?;
+            // A key whose slot holds a certificate is checked against the leaf set last, this one
+            // (`ssl_set_pkey`), so it is refused unless it is this leaf's key: KEY_VALUES_MISMATCH
+            // for a key of the leaf's type, KEY_TYPE_MISMATCH for another chain's key. A key whose
+            // slot is empty goes there, and `SSL_CTX_check_private_key` below, which checks that
+            // slot, refuses it (NO_CERTIFICATE_ASSIGNED).
+            ffi::check(
+                sys::SSL_CTX_use_PrivateKey(ctx.as_ptr(), key.as_ptr()),
+                "SSL_CTX_use_PrivateKey",
+            )
+            .context(unusable)?;
+            ffi::check(
+                sys::SSL_CTX_check_private_key(ctx.as_ptr()),
+                "SSL_CTX_check_private_key",
+            )
+            .context(unusable)
+        }
+    }
+}
+
+/// Everything [`ServerConfig`] is built from, already decoded.
+pub(super) struct Builder {
+    /// The classical chain, then the ML-DSA chain when one is configured.
+    ///
+    /// Our rule (D146): with both loaded, a client whose `signature_algorithms` holds an algorithm
+    /// the classical key can sign with in TLS 1.3 receives the classical chain, the same bytes as
+    /// with the ML-DSA chain unset. Only a client that offers ML-DSA and nothing the classical key
+    /// signs receives the ML-DSA chain. The server sets no signing list, because libssl's default
+    /// gives that order: `tls1_choose_signature_algorithm` walks `kSignSignatureAlgorithms`, which
+    /// lists every algorithm a classical key can sign with in TLS 1.3 before `SSL_SIGN_MLDSA44`,
+    /// and takes the first that a held key signs and the client offered. It then serves the chain
+    /// of that key (`ssl_cert_private_keys_supports_signature_algorithm` switches the slot).
+    pub(super) chains: Vec<Chain>,
     pub(super) alpn: Vec<Vec<u8>>,
     pub(super) names: Names,
     pub(super) ech: Option<Arc<EchKeySet>>,
@@ -110,17 +192,11 @@ pub(super) struct Builder {
 }
 
 impl Builder {
-    /// A builder for `certs`, `key` and `ech` with everything else at its default: ALPN `h3`, no
-    /// gate list, the second ECH line on whenever there is an ECH key, no `require_ech` and no
-    /// keylog.
-    pub(super) fn new(
-        certs: Vec<Vec<u8>>,
-        key: Zeroizing<Vec<u8>>,
-        ech: Option<Arc<EchKeySet>>,
-    ) -> Self {
+    /// A builder for `chains` and `ech` with everything else at its default: ALPN `h3`, no gate
+    /// list, the second ECH line on whenever there is an ECH key, no `require_ech` and no keylog.
+    pub(super) fn new(chains: Vec<Chain>, ech: Option<Arc<EchKeySet>>) -> Self {
         Self {
-            certs,
-            key,
+            chains,
             alpn: vec![b"h3".to_vec()],
             names: Names::new(&[]),
             refuse_unaccepted_ech: ech.is_some(),
@@ -131,11 +207,12 @@ impl Builder {
     }
 
     pub(super) fn build(self) -> Result<ServerConfig> {
-        ensure!(!self.certs.is_empty(), "no certificate to present");
-        // Before libssl reads it, because libssl reads leaves webpki does not.
-        super::super::check_leaf(&rustls_pki_types::CertificateDer::from(
-            self.certs[0].as_slice(),
-        ))?;
+        ensure!(!self.chains.is_empty(), "no certificate to present");
+        for chain in &self.chains {
+            let leaf = chain.certs.first().context("no certificate to present")?;
+            // Before libssl reads it, because libssl reads leaves webpki does not.
+            super::super::check_leaf(chain.pair, &CertificateDer::from(leaf.as_slice()))?;
+        }
         ffi::clear_errors();
         // Here as well as in `start`, so that startup and a reload fail with the reason rather than
         // every connection.
@@ -187,39 +264,9 @@ impl Builder {
             )?;
             sys::SSL_CTX_set_session_cache_mode(ctx.as_ptr(), sys::SSL_SESS_CACHE_OFF);
 
-            // The chain, leaf first, as `server.cert` holds it.
-            let leaf = ffi::x509_from_der(&self.certs[0])
-                .context("the first certificate in server.cert does not parse")?;
-            ffi::check(
-                sys::SSL_CTX_use_certificate(ctx.as_ptr(), leaf.as_ptr()),
-                "SSL_CTX_use_certificate",
-            )
-            .context(UNUSABLE_PAIR)?;
-            for (index, der) in self.certs[1..].iter().enumerate() {
-                let cert = ffi::x509_from_der(der).with_context(|| {
-                    format!("certificate {} in server.cert does not parse", index + 2)
-                })?;
-                // `add1` takes its own reference, so `cert` is freed on drop.
-                ffi::check(
-                    sys::SSL_CTX_add1_chain_cert(ctx.as_ptr(), cert.as_ptr()),
-                    "SSL_CTX_add1_chain_cert",
-                )?;
+            for chain in &self.chains {
+                chain.install(&ctx)?;
             }
-            let key = ffi::private_key_from_der(&self.key).context(UNUSABLE_PAIR)?;
-            // Refuses a key of the leaf's type that is not the leaf's key (KEY_VALUES_MISMATCH). A
-            // key of another type goes to the certificate slot of its own type, which holds no
-            // certificate, so it passes here, and `SSL_CTX_check_private_key` below refuses it
-            // (NO_CERTIFICATE_ASSIGNED).
-            ffi::check(
-                sys::SSL_CTX_use_PrivateKey(ctx.as_ptr(), key.as_ptr()),
-                "SSL_CTX_use_PrivateKey",
-            )
-            .context(UNUSABLE_PAIR)?;
-            ffi::check(
-                sys::SSL_CTX_check_private_key(ctx.as_ptr()),
-                "SSL_CTX_check_private_key",
-            )
-            .context(UNUSABLE_PAIR)?;
 
             // The address of the `CtxData` allocation. It stays valid for as long as any SSL made
             // from this context can call back: the `ServerConfig` returned below owns this `Arc`,

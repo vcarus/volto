@@ -27,9 +27,9 @@ impl Config {
     /// exists and so they can be asserted on in tests. A warning logged during `load()` would be
     /// written to a subscriber that has not been installed yet, which is nowhere.
     ///
-    /// This opens and parses `server.cert` when `security.expected_sni` is not empty, so it is a
-    /// blocking file read and not only a walk over the parsed configuration. `ReloadHandle::reload`
-    /// calls it before it takes the `ConfigSwap` guard for that reason.
+    /// This opens and parses each certificate chain when `security.expected_sni` is not empty, so
+    /// it is a blocking file read and not only a walk over the parsed configuration.
+    /// `ReloadHandle::reload` calls it before it takes the `ConfigSwap` guard for that reason.
     ///
     /// The warnings come in groups, each from its own function, in this order.
     pub fn warnings(&self) -> Vec<String> {
@@ -118,23 +118,26 @@ impl Config {
         }
 
         // A typo in `expected_sni` makes the server silent, and silence is what the gate is for, so
-        // this is the one place the mistake can be noticed. The certificate is read here because
+        // this is the one place the mistake can be noticed. The certificates are read here because
         // this runs before the TLS configuration exists; one that cannot be read is left for the
         // bind to refuse, loudly. `first()` rather than an index keeps the reliance on `load_certs`
         // refusing an empty chain local.
-        if !self.security.expected_sni.is_empty()
-            && let Ok(certs) = crate::tls::load_certs(&self.server.cert)
-            && let Some(leaf) = certs.first()
-        {
-            for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
-                warnings.push(format!(
-                    "security.expected_sni names \"{name}\", which server.cert = {} does not \
-                     cover: a client that verifies the certificate by that name fails its \
-                     handshake, and one that sends any other name is dropped by the SNI gate \
-                     without a reply. Check the name for a typo, or that the certificate was \
-                     issued for it.",
-                    self.server.cert.display()
-                ));
+        for (pair, cert, _) in self.server.pairs() {
+            if !self.security.expected_sni.is_empty()
+                && let Ok(certs) = crate::tls::load_certs(pair, cert)
+                && let Some(leaf) = certs.first()
+            {
+                for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
+                    warnings.push(format!(
+                        "security.expected_sni names \"{name}\", which {} = {} does not \
+                         cover: a client that verifies the certificate by that name fails its \
+                         handshake, and one that sends any other name is dropped by the SNI \
+                         gate without a reply. Check the name for a typo, or that the \
+                         certificate was issued for it.",
+                        pair.cert(),
+                        cert.display()
+                    ));
+                }
             }
         }
     }
