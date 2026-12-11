@@ -1,0 +1,68 @@
+name: bauta universal build
+description: Build bauta for both Mac architectures, join the two into one universal binary, sign it ad hoc and check it.
+
+# The universal `bauta`, in one place. The `bauta-macos` job of macos.yml and
+# the `build` job of bauta-release.yml both call this action after checkout,
+# so a green macos.yml run on a commit is evidence about the build a
+# `bauta-v*` tag releases and not about a copy of it.
+#
+# The caller installs the stable toolchain with the targets
+# `aarch64-apple-darwin` and `x86_64-apple-darwin` before it. --locked builds
+# the committed lockfile and nothing else. The action calls no other action,
+# so Dependabot has nothing to watch in it.
+#
+# The binary is left at `dist/bauta` for the caller.
+
+runs:
+  using: composite
+  steps:
+    # Without MACOSX_DEPLOYMENT_TARGET, rustc declares its own floor for each
+    # target (10.12 for x86_64, 11.0 for aarch64), while cc and cmake compile
+    # `nwflow/shim.c` and AWS-LC for the SDK of the build host, so the binary
+    # declares a minimum its C code was not compiled for. 11.0 is the lowest
+    # value aarch64 accepts, and it is above the 10.14 that the
+    # Network.framework calls of the shim need. nwflow/build.rs turns warnings
+    # into errors, so a call newer than this target fails the build.
+    - name: Build for aarch64
+      shell: bash
+      env:
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
+      run: cargo build --release --locked --bin bauta --target aarch64-apple-darwin
+
+    - name: Build for x86_64
+      shell: bash
+      env:
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
+      run: cargo build --release --locked --bin bauta --target x86_64-apple-darwin
+
+    # `lipo -archs` proves that both slices are there, and `--version` that
+    # the runner's own slice starts; the run of `--version` cannot see a slice
+    # missing from the join.
+    #
+    # An arm64 Mac starts no code that carries no signature, and the binary
+    # has no Developer ID to be signed with, so it is signed ad hoc: a
+    # signature with no identity, which names exactly this file. The linker
+    # signs the arm64 slice ad hoc and leaves the x86_64 slice unsigned, so
+    # the joined file is signed again, and every slice then carries the same
+    # kind of signature. `codesign` signs every slice of a universal file, and
+    # `--verify` checks every slice unless `--architecture` names one (man
+    # codesign, `--all-architectures`), so the check fails on a slice without
+    # a valid signature.
+    - name: Join, sign and check the universal binary
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p dist
+        lipo -create \
+          target/aarch64-apple-darwin/release/bauta \
+          target/x86_64-apple-darwin/release/bauta \
+          -output dist/bauta
+        archs="$(lipo -archs dist/bauta)"
+        case "$archs" in
+          "x86_64 arm64" | "arm64 x86_64") ;;
+          *) echo "::error::the universal bauta carries ${archs}, not x86_64 and arm64" >&2; exit 1 ;;
+        esac
+        codesign --force --sign - dist/bauta
+        codesign --verify --strict dist/bauta
+        file dist/bauta
+        dist/bauta --version

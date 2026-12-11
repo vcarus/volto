@@ -96,11 +96,11 @@ jobs:
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
   bauta-macos:
-    # `bauta` is a macOS program first and no release carries it. This job
-    # builds it in the release profile for both Mac architectures, joins the
-    # two into one universal binary, runs it, and keeps it as an artifact of
-    # the run. release.yml does not read the artifact, and no release, no
-    # SHA256SUMS and no signature covers it.
+    # On every push and pull request this job builds the universal `bauta`
+    # with .github/actions/bauta-universal and keeps it as an artifact of the
+    # run. No release, SHA256SUMS or signature covers that artifact. A release
+    # of `bauta` is built by bauta-release.yml on a `bauta-v*` tag, from the
+    # same action.
     #
     # A job beside `test-macos` rather than steps in it, so the two release
     # builds run in parallel with the suite rather than after it.
@@ -112,15 +112,6 @@ jobs:
     # AWS-LC, the crate and the link. The runner is assumed to take as long
     # per target, so two cold targets come near 15 minutes.
     timeout-minutes: 30
-    env:
-      # Without it, rustc declares its own floor for each target (10.12 for
-      # x86_64, 11.0 for aarch64), while cc and cmake compile `nwflow/shim.c`
-      # and AWS-LC for the SDK of the build host, so the binary declares a
-      # minimum its C code was not compiled for. 11.0 is the lowest value
-      # aarch64 accepts, and it is above the 10.14 that the Network.framework
-      # calls of the shim need. nwflow/build.rs turns warnings into errors, so
-      # a call newer than this target fails the build.
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -128,26 +119,11 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release --locked --bin bauta --target aarch64-apple-darwin
-      - run: cargo build --release --locked --bin bauta --target x86_64-apple-darwin
-      # The runner starts its own architecture's slice, so `--version` proves
-      # that one runs, and `lipo -archs` that both slices are there. The
-      # archive keeps the executable bit, which the artifact upload drops.
-      - name: Join, check and pack the universal binary
+      - uses: ./.github/actions/bauta-universal
+      # The archive keeps the executable bit, which the artifact upload drops.
+      - name: Pack the universal binary
         run: |
           set -euo pipefail
-          mkdir -p dist
-          lipo -create \
-            target/aarch64-apple-darwin/release/bauta \
-            target/x86_64-apple-darwin/release/bauta \
-            -output dist/bauta
-          archs="$(lipo -archs dist/bauta)"
-          case "$archs" in
-            "x86_64 arm64" | "arm64 x86_64") ;;
-            *) echo "::error::the universal bauta carries ${archs}, not x86_64 and arm64" >&2; exit 1 ;;
-          esac
-          file dist/bauta
-          dist/bauta --version
           tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -355,61 +355,90 @@ fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
 /// The id of the job in [`MACOS_WORKFLOW`] that builds the universal `bauta`.
 const BAUTA_MACOS: &str = "bauta-macos";
 
-/// The release profile builds `bauta` for both Mac architectures, and the job joins the two into
-/// one universal binary, checks that both slices are in it, runs it, and keeps it as an artifact of
-/// the run.
+/// The composite action that builds, joins, signs and checks the universal `bauta`.
+const BAUTA_UNIVERSAL: &str = "bauta-universal";
+
+/// The `uses:` reference of a step that calls [`BAUTA_UNIVERSAL`].
+const BAUTA_UNIVERSAL_USES: &str = "./.github/actions/bauta-universal";
+
+/// The workflows and jobs that call [`BAUTA_UNIVERSAL`].
+const BAUTA_UNIVERSAL_CALLERS: [(&str, &str); 1] = [(MACOS_WORKFLOW, BAUTA_MACOS)];
+
+/// The universal `bauta` is built in one place, [`BAUTA_UNIVERSAL`], and [`BAUTA_MACOS`] keeps it
+/// as an artifact of the run.
 ///
+/// The action builds the release profile for both Mac architectures, joins the two, checks that
+/// both slices are in the join, signs the join ad hoc, verifies the signature, and runs the binary.
 /// The check is `lipo -archs`, because a slice missing from the join is invisible to the run of
-/// `--version`, which starts the runner's own slice. Every slice is compiled for the one
-/// `MACOSX_DEPLOYMENT_TARGET` the job sets. Without it, cc and cmake compile the C code for the
-/// build host's SDK while rustc declares an older floor. The artifact is not a release asset, so
-/// release.yml never names `bauta`.
+/// `--version`, which starts the runner's own slice. An arm64 Mac starts no unsigned code, and the
+/// linker signs the arm64 slice alone, so the join is signed again and `codesign --verify` checks
+/// every slice. Every slice is compiled for the one `MACOSX_DEPLOYMENT_TARGET` both builds set.
+/// Without it, cc and cmake compile the C code for the build host's SDK while rustc declares an
+/// older floor. Each caller installs both targets, calls the action once, and has no `cargo build`
+/// or `lipo` of its own, so a green run of [`MACOS_WORKFLOW`] is evidence about the build every
+/// caller ships. The `bauta` of [`MACOS_WORKFLOW`] is an artifact of the run and no release asset,
+/// and release.yml, which releases the server, never names `bauta`: `script/deploy.sh` refuses a
+/// `SHA256SUMS` that lists an archive not named `volto-`.
 #[test]
 fn the_universal_bauta_is_built_checked_and_kept() {
-    let keys = job_keys(MACOS_WORKFLOW, BAUTA_MACOS);
-    for key in ["runs-on: macos-latest", "timeout-minutes: 30"] {
-        assert!(
-            keys.iter().any(|line| line == key),
-            "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer carries `{key}`: {keys:?}"
-        );
-    }
-    let code = job_code(MACOS_WORKFLOW, BAUTA_MACOS);
-    for line in [
-        "MACOSX_DEPLOYMENT_TARGET: \"11.0\"",
-        "targets: aarch64-apple-darwin, x86_64-apple-darwin",
-    ] {
-        assert!(
-            code.iter().any(|code| code == line),
-            "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer carries `{line}`"
-        );
-    }
+    let action = format!(".github/actions/{BAUTA_UNIVERSAL}/action.yml");
+    let steps = composite_steps(BAUTA_UNIVERSAL);
+    let action_code: Vec<String> = yaml_code(&action)
+        .iter()
+        .map(|line| line.trim().to_owned())
+        .collect();
 
+    // The two builds, each a one-line run in bash with the deployment target of its own step.
+    let builds: Vec<&Vec<String>> = steps
+        .iter()
+        .filter(|step| {
+            step.iter()
+                .any(|line| line.starts_with("run: ") && line != "run: |")
+        })
+        .collect();
+    let commands: Vec<&str> = builds
+        .iter()
+        .filter_map(|step| step.iter().find_map(|line| line.strip_prefix("run: ")))
+        .collect();
     assert_eq!(
-        one_line_runs(MACOS_WORKFLOW, BAUTA_MACOS),
+        commands,
         [
             "cargo build --release --locked --bin bauta --target aarch64-apple-darwin",
             "cargo build --release --locked --bin bauta --target x86_64-apple-darwin",
         ],
-        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer builds both Mac targets in the \
-         release profile"
+        "{action} no longer builds both Mac targets in the release profile"
     );
+    for step in &builds {
+        for line in ["shell: bash", "MACOSX_DEPLOYMENT_TARGET: \"11.0\""] {
+            assert!(
+                step.iter().any(|code| code == line),
+                "a build step of {action} no longer carries `{line}`: {step:#?}"
+            );
+        }
+    }
 
-    // The join and its checks, in this order, as whole lines of a block that stops on the first
-    // failure.
-    let steps = job_steps(MACOS_WORKFLOW, BAUTA_MACOS);
+    // The join and its checks, after the builds, in this order, as whole lines of a block in bash
+    // that stops on the first failure.
     let join_at = steps
         .iter()
         .position(|step| step.iter().any(|line| line.starts_with("lipo -create")))
-        .unwrap_or_else(|| {
-            panic!("the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer runs `lipo -create`")
-        });
+        .unwrap_or_else(|| panic!("{action} no longer runs `lipo -create`"));
+    assert_eq!(
+        join_at,
+        steps.len() - 1,
+        "the join step of {action} is not the last step, after both builds"
+    );
     let join = &steps[join_at];
     let text = join.join("\n");
+    assert!(
+        join.iter().any(|line| line == "shell: bash"),
+        "the join step of {action} no longer runs in bash:\n{text}"
+    );
     let run = run_block(join);
     assert_eq!(
         run.first().map(String::as_str),
         Some("set -euo pipefail"),
-        "the join step of the `{BAUTA_MACOS}` job must stop on the first failure:\n{text}"
+        "the join step of {action} must stop on the first failure:\n{text}"
     );
     let mut from = 0;
     for line in [
@@ -421,8 +450,10 @@ fn the_universal_bauta_is_built_checked_and_kept() {
         "*) echo \"::error::the universal bauta carries ${archs}, not x86_64 and arm64\" >&2; \
          exit 1 ;;",
         "esac",
+        "codesign --force --sign - dist/bauta",
+        "codesign --verify --strict dist/bauta",
+        "file dist/bauta",
         "dist/bauta --version",
-        "tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta",
     ] {
         // A command folded from continuation lines keeps their indentation, so words are compared.
         let at = run[from..]
@@ -430,16 +461,111 @@ fn the_universal_bauta_is_built_checked_and_kept() {
             .map(|code| code.split_whitespace().collect::<Vec<_>>().join(" "))
             .position(|code| code == line)
             .unwrap_or_else(|| {
-                panic!(
-                    "the join step of the `{BAUTA_MACOS}` job no longer runs `{line}` in its \
-                     place:\n{text}"
-                )
+                panic!("the join step of {action} no longer runs `{line}` in its place:\n{text}")
             });
         from += at + 1;
     }
+    assert!(
+        !run.iter().any(|line| line.contains("||")),
+        "the join step of {action} lets a failure through:\n{text}"
+    );
 
-    // The upload comes after the join and fails when the archive is missing.
-    let upload_at = steps
+    // The action calls no other action, and nothing in it skips a step or lets a failure through.
+    let loose: Vec<&String> = action_code
+        .iter()
+        .filter(|line| {
+            line.starts_with("uses:")
+                || line.starts_with("- uses:")
+                || line.starts_with("if:")
+                || line.starts_with("continue-on-error")
+        })
+        .collect();
+    assert!(
+        loose.is_empty(),
+        "{action} calls an action, skips a step or lets a failure through: {loose:?}"
+    );
+
+    for (workflow, job) in BAUTA_UNIVERSAL_CALLERS {
+        let code = job_code(workflow, job);
+        assert!(
+            code.iter()
+                .any(|line| line == "targets: aarch64-apple-darwin, x86_64-apple-darwin"),
+            "the `{job}` job of {workflow} no longer installs both Mac targets before it calls \
+             {action}"
+        );
+        let caller_steps = job_steps(workflow, job);
+        let calls: Vec<usize> = caller_steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step_uses(step) == Some(BAUTA_UNIVERSAL_USES))
+            .map(|(at, _)| at)
+            .collect();
+        let [call] = calls[..] else {
+            panic!(
+                "the `{job}` job of {workflow} calls {action} {} times where once is expected",
+                calls.len()
+            );
+        };
+        assert_eq!(
+            caller_steps[call].len(),
+            1,
+            "the step of the `{job}` job of {workflow} that calls {action} carries more than its \
+             call: {:#?}",
+            caller_steps[call]
+        );
+        let toolchain = caller_steps
+            .iter()
+            .position(|step| {
+                step_uses(step).is_some_and(|uses| uses.starts_with("dtolnay/rust-toolchain@"))
+            })
+            .unwrap_or_else(|| panic!("the `{job}` job of {workflow} installs no toolchain"));
+        assert!(
+            toolchain < call,
+            "the `{job}` job of {workflow} calls {action} before it installs the toolchain"
+        );
+        let own: Vec<String> = workflow_code(workflow)
+            .into_iter()
+            .filter(|line| line.contains("cargo build") || line.contains("lipo"))
+            .collect();
+        assert!(
+            own.is_empty(),
+            "{workflow} builds or joins `bauta` itself; the build is the one in {action}: {own:?}"
+        );
+        let loose: Vec<&String> = code
+            .iter()
+            .filter(|line| line.starts_with("if:") || line.starts_with("continue-on-error"))
+            .collect();
+        assert!(
+            loose.is_empty(),
+            "the `{job}` job of {workflow} can skip a step or let a failure through: {loose:?}"
+        );
+    }
+
+    let keys = job_keys(MACOS_WORKFLOW, BAUTA_MACOS);
+    for key in ["runs-on: macos-latest", "timeout-minutes: 30"] {
+        assert!(
+            keys.iter().any(|line| line == key),
+            "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer carries `{key}`: {keys:?}"
+        );
+    }
+
+    // The pack comes after the call, and the upload after the pack fails when the archive is
+    // missing.
+    let steps = job_steps(MACOS_WORKFLOW, BAUTA_MACOS);
+    let call = steps
+        .iter()
+        .position(|step| step_uses(step) == Some(BAUTA_UNIVERSAL_USES))
+        .expect("the call was found above");
+    let pack = steps
+        .iter()
+        .position(|step| {
+            step.iter()
+                .any(|line| line == "tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta")
+        })
+        .unwrap_or_else(|| {
+            panic!("the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} no longer packs dist/bauta")
+        });
+    let upload = steps
         .iter()
         .position(|step| {
             step_uses(step).is_some_and(|uses| uses.starts_with("actions/upload-artifact@"))
@@ -448,35 +574,26 @@ fn the_universal_bauta_is_built_checked_and_kept() {
             panic!("the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} uploads no artifact")
         });
     assert!(
-        join_at < upload_at,
-        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} uploads before it joins"
+        call < pack && pack < upload,
+        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} does not build, pack and upload in that order"
     );
     for line in [
         "path: bauta-universal-apple-darwin.tar.gz",
         "if-no-files-found: error",
     ] {
         assert!(
-            steps[upload_at].iter().any(|code| code == line),
+            steps[upload].iter().any(|code| code == line),
             "the upload of the `{BAUTA_MACOS}` job no longer carries `{line}`: {:#?}",
-            steps[upload_at]
+            steps[upload]
         );
     }
 
-    let loose: Vec<&String> = code
-        .iter()
-        .filter(|line| line.starts_with("if:") || line.starts_with("continue-on-error"))
-        .collect();
-    assert!(
-        loose.is_empty(),
-        "the `{BAUTA_MACOS}` job of {MACOS_WORKFLOW} can skip a step or let a failure through: \
-         {loose:?}"
-    );
     assert!(
         !workflow_code("release.yml")
             .iter()
             .any(|line| line.contains("bauta")),
-        "release.yml names bauta; the universal build is an artifact of {MACOS_WORKFLOW} and no \
-         release asset"
+        "release.yml names bauta; it releases the server, whose SHA256SUMS deploy.sh refuses when \
+         a line names an archive not named `volto-`"
     );
 }
 
