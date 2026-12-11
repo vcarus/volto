@@ -54,7 +54,7 @@ volto does not implement CONNECT-IP (RFC 9484) or a web admin panel. Its one for
 |---|---|
 | **Surge** (iOS, macOS) | A `masque` policy. The installer prints the line. Tested with Surge for Mac 6.13.0. |
 | **sing-box** 1.15.0 or newer | An `http` outbound with `"version": 3`. The installer prints the outbound. |
-| [**bauta**](docs/bauta.md) (macOS) | This repository's own client: a SOCKS5 listener that Surge's `external` policy starts. It sends a new tunnel's first bytes without waiting for the server's answer. Built from source. |
+| [**bauta**](docs/bauta.md) (macOS) | This repository's own client: a SOCKS5 listener that Surge's `external` policy starts. It sends a new tunnel's first bytes without waiting for the server's answer. Released as a universal macOS binary under `bauta-v*` tags, or built from source. |
 
 Do not connect: sing-box's `masque-client` and Xray's `masque` (both speak CONNECT-IP), and any client whose TLS has no ML-KEM group (volto accepts post-quantum key exchange only).
 
@@ -119,7 +119,7 @@ Only `[server]` is required. [script/config.example.toml](script/config.example.
 | [The manual](https://vcarus.github.io/volto/) | The four pages below as one searchable book, rebuilt from `main` on every push. |
 | [docs/deployment.md](docs/deployment.md) | Installing, clients, certificates, ECH, relays, updating and rollback, systemd, firewall, reloads, resource limits, fail2ban, building from source. |
 | [docs/configuration.md](docs/configuration.md) | Every key, its default, and what it costs to change. Log lines, `--check-config` and `--diagnostics`. |
-| [docs/bauta.md](docs/bauta.md) | The client `bauta`: building it, setting it up under Surge, its configuration file and its log. |
+| [docs/bauta.md](docs/bauta.md) | The client `bauta`: getting it, setting it up under Surge, its configuration file and its log. |
 | [docs/architecture.md](docs/architecture.md) | How a request becomes a tunnel, the in-tree HTTP/3 layer, and how the code is tested. |
 | [API docs](https://vcarus.github.io/volto/api/) | The crate's rustdoc, rebuilt from `main` on every push. |
 | [SECURITY.md](SECURITY.md) | How to report a vulnerability privately. |

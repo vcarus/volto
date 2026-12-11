@@ -141,30 +141,6 @@ const MACOS_TEST: &str = "test-macos";
 /// How a step calls the composite action that installs cmake and libclang with apt.
 const CMAKE_LIBCLANG_USES: &str = "uses: ./.github/actions/cmake-libclang";
 
-/// The ids of the jobs of `.github/workflows/<name>`, in order.
-fn job_ids(name: &str) -> Vec<String> {
-    let code = workflow_code(name);
-    let at = code
-        .iter()
-        .position(|line| line == "jobs:")
-        .unwrap_or_else(|| panic!(".github/workflows/{name} has no `jobs:`"));
-    nested(&code, at)
-        .iter()
-        .filter(|line| indentation(line) == 2)
-        .filter_map(|line| line.trim().strip_suffix(':'))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// The keys directly under `job` in `.github/workflows/<name>`, each trimmed.
-fn job_keys(name: &str, job: &str) -> Vec<String> {
-    job_lines(name, job)
-        .iter()
-        .filter(|line| indentation(line) == 4)
-        .map(|line| line.trim().to_owned())
-        .collect()
-}
-
 /// The commands of the one-line `- run:` steps of `job` in `.github/workflows/<name>`, in order.
 fn one_line_runs(name: &str, job: &str) -> Vec<String> {
     job_steps(name, job)
@@ -359,10 +335,13 @@ const BAUTA_MACOS: &str = "bauta-macos";
 const BAUTA_UNIVERSAL: &str = "bauta-universal";
 
 /// The `uses:` reference of a step that calls [`BAUTA_UNIVERSAL`].
-const BAUTA_UNIVERSAL_USES: &str = "./.github/actions/bauta-universal";
+pub(super) const BAUTA_UNIVERSAL_USES: &str = "./.github/actions/bauta-universal";
 
 /// The workflows and jobs that call [`BAUTA_UNIVERSAL`].
-const BAUTA_UNIVERSAL_CALLERS: [(&str, &str); 1] = [(MACOS_WORKFLOW, BAUTA_MACOS)];
+const BAUTA_UNIVERSAL_CALLERS: [(&str, &str); 2] = [
+    (MACOS_WORKFLOW, BAUTA_MACOS),
+    (super::bauta_release::BAUTA_RELEASE, "build"),
+];
 
 /// The universal `bauta` is built in one place, [`BAUTA_UNIVERSAL`], and [`BAUTA_MACOS`] keeps it
 /// as an artifact of the run.
@@ -376,9 +355,10 @@ const BAUTA_UNIVERSAL_CALLERS: [(&str, &str); 1] = [(MACOS_WORKFLOW, BAUTA_MACOS
 /// Without it, cc and cmake compile the C code for the build host's SDK while rustc declares an
 /// older floor. Each caller installs both targets, calls the action once, and has no `cargo build`
 /// or `lipo` of its own, so a green run of [`MACOS_WORKFLOW`] is evidence about the build every
-/// caller ships. The `bauta` of [`MACOS_WORKFLOW`] is an artifact of the run and no release asset,
-/// and release.yml, which releases the server, never names `bauta`: `script/deploy.sh` refuses a
-/// `SHA256SUMS` that lists an archive not named `volto-`.
+/// caller ships. The `bauta` of [`MACOS_WORKFLOW`] is an artifact of the run and no release asset.
+/// `bauta` is released by bauta-release.yml on tags of its own, and release.yml, which releases the
+/// server, never names it: `script/deploy.sh` refuses a `SHA256SUMS` that lists an archive not
+/// named `volto-`.
 #[test]
 fn the_universal_bauta_is_built_checked_and_kept() {
     let action = format!(".github/actions/{BAUTA_UNIVERSAL}/action.yml");
@@ -592,8 +572,8 @@ fn the_universal_bauta_is_built_checked_and_kept() {
         !workflow_code("release.yml")
             .iter()
             .any(|line| line.contains("bauta")),
-        "release.yml names bauta; it releases the server, whose SHA256SUMS deploy.sh refuses when \
-         a line names an archive not named `volto-`"
+        "release.yml names bauta; bauta is released by bauta-release.yml on tags of its own, and \
+         deploy.sh refuses a SHA256SUMS of the server that names an archive not named `volto-`"
     );
 }
 

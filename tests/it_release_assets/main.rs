@@ -5,6 +5,7 @@
 #[path = "../common/scripts.rs"]
 mod scripts;
 
+mod bauta_release;
 mod ci;
 mod fuzz;
 mod manifests;
@@ -83,6 +84,30 @@ fn job_lines(name: &str, job: &str) -> Vec<String> {
         .position(|line| *line == header)
         .unwrap_or_else(|| panic!(".github/workflows/{name} has no `{job}` job"));
     nested(&code, at).to_vec()
+}
+
+/// The ids of the jobs of `.github/workflows/<name>`, in order.
+fn job_ids(name: &str) -> Vec<String> {
+    let code = workflow_code(name);
+    let at = code
+        .iter()
+        .position(|line| line == "jobs:")
+        .unwrap_or_else(|| panic!(".github/workflows/{name} has no `jobs:`"));
+    nested(&code, at)
+        .iter()
+        .filter(|line| indentation(line) == 2)
+        .filter_map(|line| line.trim().strip_suffix(':'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The keys directly under `job` in `.github/workflows/<name>`, each trimmed.
+fn job_keys(name: &str, job: &str) -> Vec<String> {
+    job_lines(name, job)
+        .iter()
+        .filter(|line| indentation(line) == 4)
+        .map(|line| line.trim().to_owned())
+        .collect()
 }
 
 /// The code lines of `job` in `.github/workflows/<name>`, each trimmed.

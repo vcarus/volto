@@ -942,7 +942,8 @@ struct Reference {
 
 /// The files outside `src/` and `tests/` whose comments point at a doc section: every file in
 /// `script/`, which ships in the release tarball and keeps one line per key or directive plus a
-/// pointer (R8-D3), and the two workflows that build that tarball.
+/// pointer (R8-D3), the two workflows that build that tarball, and the workflow that releases
+/// `bauta`.
 fn asset_files() -> Vec<PathBuf> {
     let root = repo_root();
     let mut files: Vec<PathBuf> = fs::read_dir(root.join("script"))
@@ -955,6 +956,7 @@ fn asset_files() -> Vec<PathBuf> {
         [
             ".github/workflows/release.yml",
             ".github/workflows/cross.yml",
+            ".github/workflows/bauta-release.yml",
         ]
         .map(|path| root.join(path)),
     );

@@ -6,13 +6,49 @@
 
 What it changes is when the first bytes of a new tunnel leave. `bauta` answers its SOCKS5 client before the server has answered the CONNECT. The first bytes of a new TCP connection then travel right behind the request, and the wait for the server's answer, one round trip to the server, is not spent. UDP payloads also go out before the CONNECT-UDP response. For a `CONNECT`, when no connection to the server is open, the SOCKS5 answer waits until one is, so a server that cannot be reached is a SOCKS5 failure. A `UDP ASSOCIATE` is answered at once. When the server cannot be reached, the association's datagrams are dropped. A CONNECT the server refuses, such as a 407 or a 502, reaches the SOCKS5 client as a reset connection, because the SOCKS5 success answer has already gone out.
 
-## Building
+## Getting it
 
-There is no release asset for `bauta`, so it is built from source, with the requirements under [Building](deployment.md#building):
+### The release archive
+
+A release of `bauta` is on the [releases page](https://github.com/vcarus/volto/releases) under a tag `bauta-v<version>`. The server's releases are on the same page under tags `v<version>`, and the page's "latest" link names a server release, so look for `bauta` in the list. The archive is `bauta-<version>-universal-apple-darwin.tar.gz`, and it unpacks to a directory of that name with the binary `bauta`, `LICENSE` and `docs/`. The binary is universal: it runs on macOS 11 or later, on Apple silicon and on Intel Macs.
+
+Each release carries `SHA256SUMS`, which lists the archive's digest, and `SHA256SUMS.sig`, a signature over it made with the release key that also signs the server's releases. The signature uses the namespace `bauta-release`, where the server's releases use `volto-release`, so a signature of one cannot pass as a signature of the other. The public half of the key is the `RELEASE_SIGNER` line of `script/deploy.sh`. To download and check a release:
+
+```sh
+version=0.3.1                  # whatever the releases page shows
+name="bauta-${version}-universal-apple-darwin"
+base="https://github.com/vcarus/volto/releases/download/bauta-v${version}"
+
+curl -fsSLO "$base/$name.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+curl -fsSLO "$base/SHA256SUMS.sig"
+curl -fsSL "https://raw.githubusercontent.com/vcarus/volto/bauta-v${version}/script/deploy.sh" |
+  sed -n "s/^RELEASE_SIGNER='\(.*\)'\$/release namespaces=\"bauta-release\" \1/p" > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I release -n bauta-release -s SHA256SUMS.sig < SHA256SUMS
+shasum -a 256 -c SHA256SUMS
+
+tar xzf "$name.tar.gz"
+```
+
+The `sed` line turns the `RELEASE_SIGNER` line into the one line of an allowed-signers file, and `ssh-keygen` prints `Good "bauta-release" signature` and exits 0 when the signature is the release key's. The copy of `deploy.sh` is the one at the release's own tag, because a release of `bauta` is signed with the key that line holds at the tagged commit, and the key can change between releases as [The release signature](deployment.md#the-release-signature) describes. The copy comes from the repository, so this check trusts the repository for the key. `shasum -a 256 -c` then checks the archive against the signed list.
+
+The binary is signed ad hoc and not notarized. An archive downloaded with a browser carries the quarantine attribute, `tar` passes it on to the files it unpacks, and macOS refuses to start a binary that carries it. Remove it in the directory the archive unpacked to:
+
+```sh
+xattr -d com.apple.quarantine bauta
+```
+
+An archive fetched with `curl`, as above, carries no quarantine attribute, so nothing needs to be removed. Put the binary where the `exec` of the [Surge](#surge) policy line points.
+
+### From source
+
+The build needs the requirements under [Building](deployment.md#building):
 
 ```sh
 cargo build --release --locked --bin bauta   # target/release/bauta
 ```
+
+This builds for the Mac it runs on. The release archive's universal binary is built for both architectures with `MACOSX_DEPLOYMENT_TARGET=11.0` and joined with `lipo`, as `.github/actions/bauta-universal/action.yml` shows.
 
 ## Setting it up
 
@@ -97,7 +133,7 @@ A good file prints one line on stdout and exits 0. A bad one prints the reason o
 
 ## Version
 
-`bauta` has a version number of its own, separate from the server's. `bauta --version` prints it, and the `bauta is listening for SOCKS5 clients` line written at start carries it as `version=`. While it is below 1.0, a configuration key may change between minor versions.
+`bauta` has a version number of its own, separate from the server's. `bauta --version` prints it, and the `bauta is listening for SOCKS5 clients` line written at start carries it as `version=`. A release of `bauta` is the tag `bauta-v<version>`, and the release workflow refuses a tag whose version is not the one the binary prints. While the version is below 1.0, a configuration key may change between minor versions.
 
 ## Logs
 

@@ -199,7 +199,7 @@ The `interop` CI job drives volto with the sing-box release that `tests/interop/
 
 ### bauta
 
-`bauta` is the client this repository builds, for Surge on a Mac. [bauta](bauta.md) covers building it, setting it up and its configuration file.
+`bauta` is the client this repository builds, for Surge on a Mac. [bauta](bauta.md) covers getting it, setting it up and its configuration file.
 
 ## Certificates
 
