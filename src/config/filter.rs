@@ -342,7 +342,7 @@ mod tests {
             let subscriber = tracing_subscriber::registry().with(env_filter);
             // A callsite's target is a literal, so the modules are a fixed few: every module a
             // filter below names, and one below it.
-            let through = tracing::subscriber::with_default(subscriber, || {
+            let through = crate::logfmt::with_subscriber(subscriber, || {
                 [
                     tracing::enabled!(target: "volto", tracing::Level::ERROR),
                     tracing::enabled!(target: "volto::quic", tracing::Level::ERROR),

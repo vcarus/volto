@@ -1732,12 +1732,12 @@ fn the_outer_client_hello_is_kept_only_for_the_debug_line() {
             .expect("half a ClientHello is read");
         session.initial.len()
     };
-    let off = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), held);
+    let off = crate::logfmt::with_subscriber(tracing::subscriber::NoSubscriber::default(), held);
     let debug = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(std::io::sink)
         .finish();
-    let on = tracing::subscriber::with_default(debug, held);
+    let on = crate::logfmt::with_subscriber(debug, held);
     assert_eq!((off, on), (0, half.len()));
 }
 

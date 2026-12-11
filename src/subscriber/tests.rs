@@ -52,7 +52,7 @@ where
 
     // A scoped subscriber rather than the global one: this binary's tests all share a process, and
     // a global default can only be installed once.
-    tracing::subscriber::with_default(subscriber, || {
+    crate::logfmt::with_subscriber(subscriber, || {
         error!("an error");
         warn!("a warning");
         info!("some information");
@@ -167,7 +167,7 @@ fn an_accepted_filter_with_spaces_enables_this_servers_lines() {
 
     let enables_own_info = |filter: tracing_subscriber::EnvFilter| {
         let subscriber = tracing_subscriber::registry().with(filter);
-        tracing::subscriber::with_default(
+        crate::logfmt::with_subscriber(
             subscriber,
             || tracing::enabled!(target: "volto", tracing::Level::INFO),
         )
@@ -253,7 +253,7 @@ fn own_levels() -> (bool, bool) {
 #[test]
 fn a_reloaded_level_replaces_the_filter_log_level_chose() {
     let (mut log_filter, subscriber, buffer) = reloadable("warn", None);
-    tracing::subscriber::with_default(subscriber, || {
+    crate::logfmt::with_subscriber(subscriber, || {
         assert_eq!(own_levels(), (false, true), "the filter starts on warn");
 
         log_filter.apply("info");
@@ -305,7 +305,7 @@ fn a_reloaded_level_leaves_the_filter_rust_log_chose() {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    tracing::subscriber::with_default(subscriber, || {
+    crate::logfmt::with_subscriber(subscriber, || {
         assert_eq!(own_levels(), (true, true));
 
         log_filter.apply("error");
@@ -351,7 +351,7 @@ fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
             .filter(|line| line.contains("log_id=\"u0squu9v\""))
             .count()
     };
-    tracing::subscriber::with_default(subscriber, || {
+    crate::logfmt::with_subscriber(subscriber, || {
         log_filter.apply("volto=notalevel");
         assert_eq!(own_levels(), (true, true), "the filter in force stays");
         assert_eq!(errors(&buffer), 1, "log was:\n{}", buffer.contents());
@@ -364,7 +364,7 @@ fn a_level_that_cannot_be_applied_leaves_the_filter_in_force() {
     let (mut orphan, subscriber, _) = reloadable("info", None);
     drop(subscriber);
     let (_, witness, buffer) = reloadable("info", None);
-    tracing::subscriber::with_default(witness, || orphan.apply("warn"));
+    crate::logfmt::with_subscriber(witness, || orphan.apply("warn"));
     let logged = buffer.contents();
     assert_eq!(errors(&buffer), 1, "log was:\n{logged}");
     assert!(

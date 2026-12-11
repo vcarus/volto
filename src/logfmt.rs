@@ -264,6 +264,30 @@ pub(crate) fn addresses(list: &[std::net::SocketAddr]) -> impl fmt::Display + '_
     })
 }
 
+/// Runs `body` with `subscriber` as this thread's default: the one way a unit test under `src/`
+/// installs a subscriber of its own.
+///
+/// tracing caches, per line, whether any subscriber wants it. While at most one dispatcher is
+/// registered, tracing-core 0.1.36 takes that answer from the default of the thread that reaches
+/// the line first (`Rebuilder::JustOne` in its `callsite.rs`), without a lock. Unit tests run on
+/// threads of their own, most of them with no subscriber, so their answer is "never". When such a
+/// test reaches a line first while another test's subscriber is the one dispatcher, that test
+/// reads the line as disabled, or captures nothing. `tests/it_reload.rs` met this on a hosted
+/// runner. So two dispatchers without a subscriber stay registered for the life of the process:
+/// with two or more, tracing asks every registered dispatcher, under the lock a new one registers
+/// with. One kept dispatcher would not do, because alone it is the single-dispatcher case again.
+#[cfg(test)]
+pub(crate) fn with_subscriber<T>(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+    body: impl FnOnce() -> T,
+) -> T {
+    static KEPT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+    });
+    tracing::subscriber::with_default(subscriber, body)
+}
+
 /// What `body` logs under a subscriber that `filter` configures as an `EnvFilter` directive, as the
 /// plain text the fmt layer writes, colours off. For the unit tests that read a log line.
 #[cfg(test)]
@@ -289,7 +313,7 @@ pub(crate) fn captured(filter: &str, body: impl FnOnce()) -> String {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, body);
+    with_subscriber(subscriber, body);
 
     let bytes = buffer.0.lock().expect("buffer lock").clone();
     String::from_utf8(bytes).expect("the fmt layer writes UTF-8")
@@ -516,5 +540,19 @@ mod tests {
         let reported = (0..65_536).filter(|_| sampler.record().is_some()).count();
 
         assert_eq!(reported, 17, "65536 occurrences, in seventeen lines");
+    }
+
+    /// A capture holds a line that a thread without a subscriber reached first.
+    #[test]
+    fn a_capture_holds_a_line_another_thread_reached_first() {
+        fn reach() {
+            tracing::info!("reached by two threads");
+        }
+
+        let logs = super::captured("info", || {
+            std::thread::spawn(reach).join().expect("the other thread");
+            reach();
+        });
+        assert!(logs.contains("reached by two threads"), "log was:\n{logs}");
     }
 }

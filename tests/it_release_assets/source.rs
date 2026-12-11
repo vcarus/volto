@@ -430,6 +430,52 @@ fn only_the_facade_names_quinn() {
     );
 }
 
+/// A unit test under `src/` installs a subscriber of its own through `logfmt::with_subscriber`.
+///
+/// That function first keeps two dispatchers registered. Without them a test can read a line that
+/// another test reached first as disabled, or capture nothing of it; the function's doc comment has
+/// the reason. A bare `with_default` or `set_default` skips that step.
+#[test]
+fn a_scoped_subscriber_in_src_is_installed_by_one_function() {
+    const HELPER: &str = "logfmt.rs";
+    const BARE: [&str; 4] = [
+        "subscriber::with_default",
+        "subscriber::set_default",
+        "dispatcher::with_default",
+        "dispatcher::set_default",
+    ];
+    let root = source_root();
+    let mut outside = Vec::new();
+    let mut in_helper = 0;
+    for path in rust_files(&root) {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
+            let Some(line) = line else { continue };
+            if !BARE.iter().any(|name| line.contains(name)) {
+                continue;
+            }
+            if relative == HELPER {
+                in_helper += 1;
+            } else {
+                outside.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        outside.is_empty(),
+        "these lines install a subscriber without `logfmt::with_subscriber`:\n{}",
+        outside.join("\n")
+    );
+    assert!(
+        in_helper >= 1,
+        "src/{HELPER} no longer names the call this test looks for, so it holds nothing"
+    );
+}
+
 /// Whether `code` holds the keyword `unsafe` rather than `unsafe_code`.
 fn has_unsafe_keyword(code: &str) -> bool {
     code.match_indices("unsafe").any(|(at, _)| {
