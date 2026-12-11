@@ -985,28 +985,60 @@ fn code_references() -> Vec<Reference> {
             .to_string();
 
         for (number, line) in text.lines().enumerate() {
-            let mut rest = line;
-            while let Some(at) = rest.find("docs/") {
-                let tail = &rest[at + "docs/".len()..];
-                if let Some((page, after)) = tail.split_once(".md#") {
-                    let anchor: String = after
-                        .chars()
-                        .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
-                        .collect();
-                    if !page.is_empty() && !anchor.is_empty() {
-                        found.push(Reference {
-                            source: format!("{source}:{}", number + 1),
-                            page: format!("docs/{page}.md"),
-                            anchor,
-                        });
-                    }
-                }
-                rest = tail;
+            for (page, anchor) in page_anchors_in(line) {
+                found.push(Reference {
+                    source: format!("{source}:{}", number + 1),
+                    page,
+                    anchor,
+                });
             }
         }
     }
 
     found
+}
+
+/// The `docs/<page>.md#<anchor>` references in `line`, each as the page and the anchor.
+///
+/// The page name is the run of letters, digits, `-`, `_` and `/` after `docs/`, and `.md#` must
+/// follow it at once. A `docs/` that names a page with no anchor is skipped, so its name never
+/// runs on to the `.md#` of a later reference on the same line.
+fn page_anchors_in(line: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("docs/") {
+        let tail = &rest[at + "docs/".len()..];
+        let page_end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/')))
+            .unwrap_or(tail.len());
+        let page = &tail[..page_end];
+        if let Some(after) = tail[page_end..].strip_prefix(".md#") {
+            let anchor: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                .collect();
+            if !page.is_empty() && !anchor.is_empty() {
+                found.push((format!("docs/{page}.md"), anchor));
+            }
+        }
+        rest = tail;
+    }
+    found
+}
+
+/// A markdown link whose text names a page under docs/ is read by its URL alone.
+///
+/// The text of the link names the page with no anchor, and the URL names it with one. The reader
+/// once took everything from the first `docs/` to the first `.md#` as the page name, and so read
+/// `bauta.md](https://...docs/bauta` as a page.
+#[test]
+fn a_link_whose_text_names_a_page_is_read_by_its_url() {
+    assert_eq!(
+        page_anchors_in(
+            "[docs/bauta.md](https://github.com/vcarus/volto/blob/main/docs/bauta.md#the-release-archive)"
+        ),
+        [("docs/bauta.md".to_owned(), "the-release-archive".to_owned())]
+    );
 }
 
 /// The `](...#anchor)` links the documentation writes to itself.
