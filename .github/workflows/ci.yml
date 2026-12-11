@@ -250,8 +250,10 @@ jobs:
 
   test:
     # Linux is the deployment target and the only platform a release is built
-    # for. The suite on macOS runs in macos.yml, whose header says why it is
-    # not here. The job keeps the name the branch protection requires.
+    # for. On macOS the suite is judged by the local run on the development
+    # host. What only a Mac can check about the client runs in bauta.yml,
+    # whose header says why it is not here. The job keeps the name the branch
+    # protection requires.
     name: test (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -289,8 +291,8 @@ jobs:
     # around: it drives bauta, the crate's own client, against a quic-go server.
     #
     # Linux only: this is about the protocol on the wire, not about the host, and
-    # the platforms are covered by the `test` job above and by the macOS suite
-    # in macos.yml.
+    # the platforms are covered by the `test` job above and by the client's
+    # macOS checks in bauta.yml.
     #
     # The name lists no client, so adding one does not change it. Branch
     # protection names this string as a required check, and a job under any

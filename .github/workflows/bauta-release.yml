@@ -74,13 +74,13 @@ jobs:
 
   build:
     # A hosted macOS runner is sometimes never acquired (the header of
-    # macos.yml has the measurement). The job then fails and nothing is
+    # bauta.yml has the measurement). The job then fails and nothing is
     # published; re-run this workflow from the Actions tab.
     name: build (universal macOS)
     needs: ci-passed
     runs-on: macos-latest
-    # The limit of the `bauta-macos` job of macos.yml, whose comment says why
-    # two release builds need it. No cache is restored, so both are cold.
+    # The limit of the `bauta` job of bauta.yml, whose comment says why two
+    # release builds need it. No cache is restored, so both are cold.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,8 +89,9 @@ jobs:
           toolchain: stable
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      # The build, the join, the ad hoc signature and their checks. macos.yml
-      # calls the same action on every push and pull request.
+      # The build, the join, the ad hoc signature and their checks. bauta.yml
+      # calls the same action on each push and pull request that can change
+      # `bauta`.
       - uses: ./.github/actions/bauta-universal
 
       - name: Package

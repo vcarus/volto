@@ -16,8 +16,8 @@
 # a release.
 #
 # Every dependency PR passes the full CI suite (Linux) before it is merged.
-# The suite on macOS runs in macos.yml, which is no required check, and macOS
-# is also judged by the local suite on the dev host.
+# The suite on macOS is judged by the local run on the dev host. The client's
+# macOS checks run in bauta.yml, which is no required check.
 #
 # A pull request that changes only the manifests of the three interop clients
 # is merged by GitHub once the required checks pass

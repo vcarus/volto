@@ -1,10 +1,10 @@
 name: bauta universal build
 description: Build bauta for both Mac architectures, join the two into one universal binary, sign it ad hoc and check it.
 
-# The universal `bauta`, in one place. The `bauta-macos` job of macos.yml and
-# the `build` job of bauta-release.yml both call this action after checkout,
-# so a green macos.yml run on a commit is evidence about the build a
-# `bauta-v*` tag releases and not about a copy of it.
+# The universal `bauta`, in one place. The `bauta` job of bauta.yml and the
+# `build` job of bauta-release.yml both call this action after checkout, so a
+# green bauta.yml run on a commit is evidence about the build a `bauta-v*` tag
+# releases and not about a copy of it.
 #
 # The caller installs the stable toolchain with the targets
 # `aarch64-apple-darwin` and `x86_64-apple-darwin` before it. --locked builds

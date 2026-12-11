@@ -1,0 +1,133 @@
+name: bauta
+
+# The checks of the client `bauta` that only a Mac can run, on one hosted macOS
+# runner. The server is deployed on Linux only, so what a Mac adds is the
+# client: the code under `cfg(target_os = "macos")`, `src/quic/nw/` among it,
+# the crate `nwflow/`, the client's tests, in which each `bauta` runs on
+# Network.framework, the default datapath on macOS, and the universal build.
+#
+# The whole suite does not run here. On macOS it is judged by the local run on
+# the development host, and the `test` job of ci.yml runs it on Linux on every
+# push and pull request.
+#
+# One job, so a pull request asks for one hosted macOS runner and not two.
+#
+# This workflow is not in ci.yml, because release.yml publishes a tag only
+# when the push run of ci.yml on the tagged commit concluded `success`, and a
+# job that is never started fails its run.
+#
+# On 2026-12-10 and 2026-12-11 the macOS jobs ran in ci.yml. The suite passed
+# in about 8 minutes and the universal build in about 3 with a warm cache.
+# Five of thirteen macOS jobs were never started: GitHub cancelled each after
+# 15 minutes or more with the annotation "The job was not acquired by Runner
+# of type hosted even after multiple attempts" and the notice "Due to capacity
+# constraints, jobs targeting macOS arm64 runners may experience longer queue
+# times." At that rate about every second push to main had a red ci.yml run,
+# and the release gate refused a tag for a reason that was not a defect.
+#
+# In this workflow the supply of hosted macOS runners cannot hold a release or
+# turn ci.yml red. A macOS failure is the red run of this workflow on the
+# commit. Neither release.yml nor bauta-release.yml reads it.
+
+# Both triggers carry the same `paths`, so a change that cannot change `bauta`
+# starts no macOS runner. A commit with no run builds the same `bauta` as the
+# last commit before it that has one. The list is the root crate's sources and
+# manifests, the shared test code, each test file the job runs, the action and
+# this file; a test in tests/it_release_assets/ holds it. The root crate has
+# no build script.
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/**
+      - nwflow/**
+      - Cargo.toml
+      - Cargo.lock
+      - tests/common/**
+      - tests/it_bauta_tcp.rs
+      - tests/it_bauta_udp.rs
+      - tests/it_props.rs
+      - tests/it_reload.rs
+      - .github/actions/bauta-universal/**
+      - .github/workflows/bauta.yml
+  pull_request:
+    paths:
+      - src/**
+      - nwflow/**
+      - Cargo.toml
+      - Cargo.lock
+      - tests/common/**
+      - tests/it_bauta_tcp.rs
+      - tests/it_bauta_udp.rs
+      - tests/it_props.rs
+      - tests/it_reload.rs
+      - .github/actions/bauta-universal/**
+      - .github/workflows/bauta.yml
+
+# As in ci.yml: a new push to a pull request supersedes its running check, and
+# on main every commit keeps its own run, so the run of a commit is never
+# cancelled by a later push.
+concurrency:
+  group: bauta-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+# Actions are pinned to full commit SHAs, as in ci.yml, whose header says why.
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in ci.yml: nothing here is an incremental rebuild, and the cache is
+  # smaller without the artefacts.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bauta:
+    # Nothing is installed to build. The cmake-libclang action is for Ubuntu.
+    # The hosted macOS image carries cmake, which AWS-LC's build runs, and
+    # Xcode, whose toolchain holds the libclang that bindgen loads.
+    #
+    # Not a required check of the branch protection. The header says why.
+    name: bauta (macOS)
+    runs-on: macos-latest
+    # The release profile is fat LTO with one codegen unit, and the two
+    # targets share no build artefact. On a 4-core Intel development host, the
+    # x86_64 target took 6 min 31 s with only its small crates already built:
+    # AWS-LC, the crate and the link. The runner is assumed to take as long
+    # per target, so two cold targets come near 15 minutes. The lints and the
+    # tests before them took part of the 8 minutes of the whole suite.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The `clippy` job of ci.yml lints on Linux, where the code under
+      # `cfg(target_os = "macos")` is not compiled, so this is its only lint.
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      # `nwflow/` is no workspace member, so the root `cargo test` does not run
+      # its tests. It commits no Cargo.lock (.gitignore says why), so these two
+      # resolve its one build dependency, `cc`, and cannot pass `--locked`.
+      - run: cargo clippy --manifest-path nwflow/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path nwflow/Cargo.toml
+      # The unit tests, and each test file that drives the client. A test in
+      # tests/it_release_assets/ fails on such a file that is not listed.
+      - run: cargo test --locked --lib --test it_bauta_tcp --test it_bauta_udp --test it_props --test it_reload
+      # The build, the join, the ad hoc signature and their checks.
+      # bauta-release.yml calls the same action on a `bauta-v*` tag. No
+      # release, SHA256SUMS or signature covers the artifact of this run.
+      - uses: ./.github/actions/bauta-universal
+      # The archive keeps the executable bit, which the artifact upload drops.
+      - name: Pack the universal binary
+        run: |
+          set -euo pipefail
+          tar -C dist -czf bauta-universal-apple-darwin.tar.gz bauta
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bauta-universal-apple-darwin
+          path: bauta-universal-apple-darwin.tar.gz
+          if-no-files-found: error
