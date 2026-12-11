@@ -476,9 +476,8 @@ fn hpke_key(private: &[u8; X25519_KEY_LEN]) -> Result<HpkeKey> {
 
 mod file;
 
-#[cfg(test)]
-pub(super) use file::pem_block;
 use file::{ConfigFields, check_public_name};
+pub(super) use file::{pem_block, pem_block_len};
 
 #[cfg(test)]
 mod tests;

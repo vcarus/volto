@@ -104,6 +104,18 @@ owned!(
     sys::EVP_PKEY_free
 );
 owned!(
+    /// The state of one key generation.
+    KeyCtx,
+    sys::EVP_PKEY_CTX,
+    sys::EVP_PKEY_CTX_free
+);
+owned!(
+    /// One certificate extension, which `X509_add_ext` copies into the certificate.
+    Extension,
+    sys::X509_EXTENSION,
+    sys::X509_EXTENSION_free
+);
+owned!(
     /// An HPKE private key, the secret half of the ECH key.
     HpkeKey,
     sys::EVP_HPKE_KEY,

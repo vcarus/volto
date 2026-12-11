@@ -12,7 +12,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 use super::super::server::Builder;
 use super::super::tests::{Issued, chain, hex, holding, issued};
-use super::super::{EchKey, EchKeySet, HandshakeData, ServerConfig, Version};
+use super::super::{EchKey, EchKeySet, HandshakeData, MlDsaIdentity, ServerConfig, Version};
 use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
@@ -369,6 +369,32 @@ async fn an_ml_dsa_client_and_a_server_without_ml_dsa_both_fail() {
     for text in [&text, &server_text] {
         assert!(text.contains("NO_COMMON_SIGNATURE_ALGORITHMS"), "{text}");
     }
+}
+
+/// The pair `volto ml-dsa-keygen` writes is one the server loads from its files and serves to an
+/// ML-DSA client pinned to the fingerprint the command prints.
+#[tokio::test]
+async fn the_written_ml_dsa_pair_serves_a_client_pinned_to_the_printed_fingerprint() {
+    let identity = MlDsaIdentity::generate("volto.internal", 30).expect("a certificate");
+    let dir = crate::tls::tests::scratch();
+    let (cert, key) = (dir.join("ml-dsa-cert.pem"), dir.join("ml-dsa-key.pem"));
+    crate::tls::write_new_ml_dsa_files(&cert, &key, &identity).expect("both files written");
+    let certs = crate::tls::load_certs(Pair::MlDsa, &cert).expect("the certificate file");
+    let ml_dsa = (
+        certs.iter().map(|cert| cert.to_vec()).collect(),
+        crate::tls::load_key(Pair::MlDsa, &key)
+            .expect("the key file")
+            .to_vec(),
+    );
+    std::fs::remove_dir_all(&dir).expect("clean up");
+
+    let classical = issued(&rcgen::PKCS_ECDSA_P384_SHA384);
+    let server = quicapi::ServerConfig::with_crypto(holding(&classical, Some(&ml_dsa)));
+    let pin = hex(&identity.fingerprint().replace(':', ""));
+    let client = client_config(ClientSettings::ml_dsa(pin.try_into().expect("32 bytes")));
+    let ends = handshake(server, client.expect("a client configuration"), false).await;
+    let connection = ends.client.as_ref().expect("the ML-DSA client completes");
+    assert_eq!(data_of(connection).signature, Some("mldsa87"));
 }
 
 /// An ML-DSA client pinned to another ML-DSA certificate refuses the server's, as a classical client

@@ -269,24 +269,22 @@ What pinning changes, and why each point matters:
 
 ### A second chain for ML-DSA
 
-The server can hold a second chain, whose leaf has an ML-DSA key, beside the one in `server.cert`. A third-party client is served as before: it offers a signature algorithm the key in `server.key` signs with, so it gets the chain in `server.cert`, byte for byte the same. Only a client that offers ML-DSA and nothing else gets the second chain. Generating a self-signed ML-DSA-87 pair takes OpenSSL 3.5 or later:
+The server can hold a second chain, whose leaf has an ML-DSA key, beside the one in `server.cert`. A third-party client is served as before: it offers a signature algorithm the key in `server.key` signs with, so it gets the chain in `server.cert`, byte for byte the same. Only a client that offers ML-DSA and nothing else gets the second chain. `volto ml-dsa-keygen` generates a self-signed ML-DSA-87 pair on the host. It uses the AWS-LC that is built into the binary, so the version of the host's OpenSSL does not matter:
 
 ```sh
-sudo openssl req -x509 -newkey ML-DSA-87 \
-  -keyout /etc/volto/ml-dsa-key.pem -out /etc/volto/ml-dsa-cert.pem \
-  -days 3650 -nodes \
-  -subj "/CN=volto.internal" \
-  -addext "subjectAltName=DNS:volto.internal" \
-  -addext "basicConstraints=critical,CA:FALSE" \
-  -addext "keyUsage=critical,digitalSignature" \
-  -addext "extendedKeyUsage=serverAuth"
+sudo volto ml-dsa-keygen --name volto.internal \
+  --cert /etc/volto/ml-dsa-cert.pem --key /etc/volto/ml-dsa-key.pem
+```
 
-sudo chown root:volto /etc/volto/ml-dsa-cert.pem /etc/volto/ml-dsa-key.pem
-sudo chmod 0644 /etc/volto/ml-dsa-cert.pem
-sudo chmod 0640 /etc/volto/ml-dsa-key.pem
+The certificate has the profile of the `openssl req` command under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning): the name in `--name` as its CN and its one DNS subjectAltName, `CA:FALSE`, `digitalSignature` and `serverAuth`. It is valid for 3650 days, or for the number of days `--days` gives. The key file is PEM PKCS#8. Run as root in `/etc/volto`, the command creates the key file `root:volto` 0640 and the certificate 0644, so no `chown` or `chmod` is needed. It never replaces an existing file, and when either file exists it writes nothing.
 
+The command prints the certificate's SHA-256 fingerprint on stdout, the value for the client, and the expiry date on stderr. Put the date in a calendar, as for the classical certificate.
+
+To read the two values again later, `openssl x509` of any version in use will do, because it reads the certificate without using its key:
+
+```sh
 openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -fingerprint -sha256   # for the client
-openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -enddate               # note the expiry
+openssl x509 -in /etc/volto/ml-dsa-cert.pem -noout -enddate               # the expiry
 ```
 
 Then set `ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"` and `ml_dsa_key = "/etc/volto/ml-dsa-key.pem"` under `[server]` and reload. Check that the journal says `configuration reloaded` with `ml_dsa_cert=/etc/volto/ml-dsa-cert.pem` right after `cert=`. The field is `ml_dsa_cert=-` when no pair is set, so a reload that removes the pair shows the dash. A pair the service cannot load is refused by the reload, which keeps the chains in force and logs `configuration reload failed`. The startup line `accepting QUIC connections` carries the same two fields, so a restart shows it too. The points under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning) hold for this pair too.

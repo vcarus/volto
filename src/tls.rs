@@ -12,6 +12,7 @@
 //! the certificate applies this code.
 
 use std::fs::File;
+use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -26,8 +27,8 @@ mod awslc;
 pub(crate) use awslc::server_config;
 pub(crate) use awslc::{ClientInitialKeys, HandshakeData, client_initial_keys};
 pub use awslc::{
-    ClientSettings, EchKey, EchKeySet, PROBE_HELD_LIMIT, ProbeSession, ServerConfig, client_config,
-    probe_server_config,
+    ClientSettings, EchKey, EchKeySet, MlDsaIdentity, PROBE_HELD_LIMIT, ProbeSession, ServerConfig,
+    client_config, probe_server_config,
 };
 
 /// What an operator is told when `server.cert` and `server.key` do not pair up.
@@ -184,7 +185,49 @@ pub fn random_bytes(out: &mut [u8]) -> Result<()> {
 /// Refuses a path that exists: the file is a credential a client was given, and overwriting it
 /// would lock every such client out without a word.
 pub fn write_new_key_file(path: &Path, key: &EchKey) -> Result<()> {
-    use std::io::Write as _;
+    write_new_file(path, key_readers(path), |file| {
+        file.write_all(key.to_pem().as_bytes())
+    })
+}
+
+/// Writes the certificate of `identity` to a new file at `cert`, mode 0644, and its private key to
+/// a new file at `key`, under the rule [`write_new_key_file`] follows.
+///
+/// Refuses before it writes anything when either path exists. When the certificate cannot be
+/// written, the key file written just before is removed, so that no half of a pair is left behind.
+pub fn write_new_ml_dsa_files(cert: &Path, key: &Path, identity: &MlDsaIdentity) -> Result<()> {
+    if let Some(existing) = [cert, key]
+        .into_iter()
+        .find(|path| path.symlink_metadata().is_ok())
+    {
+        bail!(
+            "{} exists, and an existing file is never replaced",
+            existing.display()
+        );
+    }
+    write_new_file(key, key_readers(key), |file| {
+        file.write_all(identity.key_pem().as_bytes())
+    })?;
+    let Err(error) = write_new_file(cert, Readers::Everyone, |file| {
+        file.write_all(identity.certificate_pem().as_bytes())
+    }) else {
+        return Ok(());
+    };
+    Err(match std::fs::remove_file(key) {
+        Ok(()) => error.context(format!(
+            "removed {} again, because the certificate could not be written",
+            key.display()
+        )),
+        Err(cause) => error.context(format!(
+            "failed to remove {} after the certificate could not be written: {cause}",
+            key.display()
+        )),
+    })
+}
+
+/// Who may read a new private key file at `path`: its owner, or its owner and the group
+/// [`shared_group`] names.
+fn key_readers(path: &Path) -> Readers {
     use std::os::unix::fs::MetadataExt as _;
 
     let directory = match path.parent() {
@@ -193,14 +236,27 @@ pub fn write_new_key_file(path: &Path, key: &EchKey) -> Result<()> {
     };
     // A directory that cannot be read is no reason to refuse: the file is then created for its
     // owner only, and `create_new` reports the real error.
-    let group = std::fs::metadata(directory).ok().and_then(|directory| {
-        shared_group(
-            rustix::process::geteuid().is_root(),
-            directory.mode(),
-            directory.gid(),
-        )
-    });
-    write_new_file(path, group, |file| file.write_all(key.to_pem().as_bytes()))
+    std::fs::metadata(directory)
+        .ok()
+        .and_then(|directory| {
+            shared_group(
+                rustix::process::geteuid().is_root(),
+                directory.mode(),
+                directory.gid(),
+            )
+        })
+        .map_or(Readers::Owner, Readers::Group)
+}
+
+/// Who besides its owner may read a file [`write_new_file`] creates.
+#[derive(Debug, Clone, Copy)]
+enum Readers {
+    /// Nobody: mode 0600.
+    Owner,
+    /// The group with this id: mode 0640.
+    Group(u32),
+    /// Every user: mode 0644, for a certificate, which holds nothing secret.
+    Everyone,
 }
 
 /// The group a new key file is given read access to, or `None` to leave it readable by its owner
@@ -217,17 +273,18 @@ fn shared_group(root: bool, directory_mode: u32, directory_gid: u32) -> Option<u
     (root && directory_mode & 0o007 == 0 && directory_mode & 0o010 != 0).then_some(directory_gid)
 }
 
-/// Creates `path`, which must not exist yet, readable by its owner only, or by its owner and
-/// `group` at mode 0640 when one is given, lets `fill` write it, and syncs it to disk.
+/// Creates `path`, which must not exist yet, readable by `readers`, lets `fill` write it, and syncs
+/// it to disk.
 ///
-/// The file is created 0600 and given the group before anything is written, so the key is never
-/// readable by more than the two. When that, `fill` or the sync fails (a full disk, say), the file
-/// is removed again. It is ours to remove, because `create_new` made it a moment earlier, and
+/// The file is created 0600 and given its group and mode before anything is written, so a key is
+/// never readable by more than `readers`. Modes 0640 and 0644 are set on the open file, so the
+/// umask does not narrow them. When that step, `fill` or the sync fails (a full disk, say), the
+/// file is removed again. It is ours to remove, because `create_new` made it a moment earlier, and
 /// leaving the partial file would make the next attempt at the same path fail, since an existing
 /// file is never replaced.
 fn write_new_file(
     path: &Path,
-    group: Option<u32>,
+    readers: Readers,
     fill: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -243,12 +300,13 @@ fn write_new_file(
                 path.display()
             )
         })?;
-    let shared = |file: &mut File| match group {
-        Some(gid) => {
+    let shared = |file: &mut File| match readers {
+        Readers::Owner => Ok(()),
+        Readers::Group(gid) => {
             std::os::unix::fs::fchown(&*file, None, Some(gid))?;
             file.set_permissions(std::fs::Permissions::from_mode(0o640))
         }
-        None => Ok(()),
+        Readers::Everyone => file.set_permissions(std::fs::Permissions::from_mode(0o644)),
     };
     let Err(error) = shared(&mut file)
         .and_then(|()| fill(&mut file))
@@ -273,7 +331,6 @@ fn write_new_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     /// A fresh directory for one test, named by process and a counter. The test removes it.
     /// `awslc`'s tests use it too.
@@ -292,7 +349,7 @@ mod tests {
     fn a_failed_write_leaves_no_partial_file_behind() {
         let dir = scratch();
         let path = dir.join("ech.pem");
-        let error = write_new_file(&path, None, |file| {
+        let error = write_new_file(&path, Readers::Owner, |file| {
             file.write_all(b"-----BEGIN PRIVATE KEY-----\n")?;
             Err(std::io::Error::other("no space left on the test device"))
         })
@@ -345,7 +402,7 @@ mod tests {
         let path = dir.join("ech.pem");
         let gid = rustix::process::getegid().as_raw();
         let key = EchKey::generate("public.example", 7, 0).expect("a key");
-        write_new_file(&path, Some(gid), |file| {
+        write_new_file(&path, Readers::Group(gid), |file| {
             let metadata = file.metadata()?;
             assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
             assert_eq!(metadata.gid(), gid);
@@ -357,6 +414,24 @@ mod tests {
         assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
         assert_eq!(metadata.gid(), gid);
         assert!(EchKey::load(&path).is_ok());
+        std::fs::remove_dir_all(&dir).expect("clean up");
+    }
+
+    /// When the certificate cannot be written, the key file written before it is removed, and the
+    /// error says so.
+    #[test]
+    fn an_ml_dsa_key_is_not_left_without_its_certificate() {
+        let dir = scratch();
+        let key = dir.join("ml-dsa-key.pem");
+        let cert = dir.join("absent").join("ml-dsa-cert.pem");
+        let identity = MlDsaIdentity::generate("volto.internal", 1).expect("a certificate");
+        let error = write_new_ml_dsa_files(&cert, &key, &identity).expect_err("no directory");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("removed") && message.contains("ml-dsa-key.pem"),
+            "{message}"
+        );
+        assert!(!key.exists(), "the key was left behind");
         std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }

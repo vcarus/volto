@@ -275,7 +275,7 @@ pub(super) fn check_public_name(name: &str) -> Result<()> {
 
 /// How many bytes [`pem_block`] writes for `der_len` bytes under `label`: the two boundary lines,
 /// and the base64 text in lines of 64 characters, each with its newline.
-fn pem_block_len(label: &str, der_len: usize) -> usize {
+pub(in super::super) fn pem_block_len(label: &str, der_len: usize) -> usize {
     let text = der_len.div_ceil(3) * 4;
     let boundaries = "-----BEGIN -----\n".len() + "-----END -----\n".len() + 2 * label.len();
     boundaries + text + text.div_ceil(64)

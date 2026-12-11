@@ -25,6 +25,10 @@
 //! inside the subscriber `main` installs, and under systemd the journal stamps its own besides.
 //! Neither is anything this crate reads back.
 //!
+//! A certificate's validity is a date as well. `volto ml-dsa-keygen` leaves it to AWS-LC, which
+//! stamps notBefore from its own clock (`X509_gmtime_adj`), and counts notAfter from the value
+//! written there. The dates go into a file and no deadline in this crate is built on them.
+//!
 //! # What is scanned, and what is not
 //!
 //! Every `.rs` file under `src/`, comments excluded — so the paragraph you are reading does not

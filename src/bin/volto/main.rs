@@ -29,9 +29,9 @@ use crate::signals::{Signals, watch_for_reload};
 #[global_allocator]
 static GLOBAL: volto::alloc::Global = volto::alloc::GLOBAL;
 
-// Serving takes `--config`; the two ECH subcommands take none, because they read or write one key
-// file and touch nothing else. `subcommand_negates_reqs` is what lets `--config` be required
-// everywhere except there.
+// Serving takes `--config`; the subcommands take none, because they read or write their own files
+// and touch nothing else. `subcommand_negates_reqs` is what lets `--config` be required everywhere
+// except there.
 /// Command line arguments.
 #[derive(Debug, Parser)]
 #[command(
@@ -63,7 +63,7 @@ struct Cli {
     command: Option<Command>,
 }
 
-/// The subcommands, which manage the ECH key file instead of serving.
+/// The subcommands, which make or read key files instead of serving.
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Generate a new ECH key file and print its ECHConfigList.
@@ -104,6 +104,33 @@ enum Command {
         /// The key file, as `server.ech_key` names it.
         #[arg(value_name = "FILE")]
         file: PathBuf,
+    },
+    /// Generate a self-signed ML-DSA-87 certificate and its private key, and print the
+    /// certificate's SHA-256 fingerprint.
+    ///
+    /// Point `server.ml_dsa_cert` and `server.ml_dsa_key` at the two files. The fingerprint printed
+    /// on stdout is the value `bauta`'s `server.ml_dsa_certificate_sha256` takes, and the expiry
+    /// goes to stderr. An existing file is never overwritten.
+    MlDsaKeygen {
+        /// The certificate's subject common name and its one DNS subjectAltName.
+        #[arg(long, value_name = "NAME")]
+        name: String,
+        /// Where to write the certificate, in PEM, with mode 0644.
+        #[arg(long, value_name = "FILE")]
+        cert: PathBuf,
+        /// Where to write the private key, in PEM PKCS#8. Created with mode 0600, or 0640 with the
+        /// directory's group when root writes it into a directory closed to other users, such as
+        /// /etc/volto.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+        /// How many days from now the certificate is valid for.
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 3650,
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        days: u16,
     },
 }
 
@@ -197,11 +224,11 @@ fn start() -> Result<()> {
     served
 }
 
-/// Runs one of the ECH subcommands.
+/// Runs one of the subcommands.
 ///
 /// Like `--check-config`, these come before any runtime or subscriber exists and print to stdout,
-/// so nothing goes through `tracing`. The key file's private half is written once, to the file, and
-/// never printed.
+/// so nothing goes through `tracing`. A private key is written once, to its file, and never
+/// printed.
 fn run_command(command: &Command) -> Result<()> {
     match command {
         Command::EchKeygen {
@@ -257,6 +284,26 @@ fn run_command(command: &Command) -> Result<()> {
         Command::EchConfig { file } => {
             let key = volto::tls::EchKey::load(file)?;
             to_stdout(|stdout| writeln!(stdout, "{}", key.config_list_base64()));
+        }
+        Command::MlDsaKeygen {
+            name,
+            cert,
+            key,
+            days,
+        } => {
+            ensure!(cert != key, "--cert and --key name the same file");
+            let identity = volto::tls::MlDsaIdentity::generate(name, *days)?;
+            volto::tls::write_new_ml_dsa_files(cert, key, &identity)?;
+            to_stderr(|err| {
+                writeln!(
+                    err,
+                    "wrote {} and {}: ML-DSA-87, DNS name {name}, valid until {}",
+                    cert.display(),
+                    key.display(),
+                    identity.not_after()
+                )
+            });
+            to_stdout(|stdout| writeln!(stdout, "{}", identity.fingerprint()));
         }
     }
     Ok(())

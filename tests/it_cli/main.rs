@@ -17,10 +17,10 @@
 //! with the reason on stderr, and an unknown *argument* fails a different way than an unknown *key*
 //! — the misreading that would turn "your volto is too old to check" into "your config is broken".
 //!
-//! The tests are in three modules: [`reports`] for `--help`, `--check-config` and `--diagnostics`,
-//! [`ech`] for the ECH subcommands and the checks of the key and certificate files, and [`serving`]
-//! for a server that runs, takes signals and talks to the service manager. This file holds what
-//! they share.
+//! The tests are in four modules: [`reports`] for `--help`, `--check-config` and `--diagnostics`,
+//! [`ech`] for the ECH subcommands and the checks of the key and certificate files, [`ml_dsa`] for
+//! `ml-dsa-keygen`, and [`serving`] for a server that runs, takes signals and talks to the service
+//! manager. This file holds what they share.
 
 // For the QUIC client that shows a server started under a notification socket nobody listens on
 // still serves.
@@ -30,6 +30,7 @@ mod common;
 mod scripts;
 
 mod ech;
+mod ml_dsa;
 mod reports;
 mod serving;
 
