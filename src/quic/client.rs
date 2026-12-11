@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
@@ -16,7 +17,8 @@ use super::{obfuscation, transport};
 use crate::quicapi;
 
 /// A QUIC client endpoint for a server at `server`, or for a server named by a host name when it is
-/// `None`, with the client's transport parameters and `tls`, whose packets `datapath` carries.
+/// `None`, with the client's transport parameters, of which `initial_rtt` is the one a file sets,
+/// and `tls`, whose packets `datapath` carries.
 ///
 /// It starts on a [`client_socket`] of `server`'s family, IPv4 for a name, on no interface. It has
 /// no SNI gate, which is the server's. Without `obfuscation` the endpoint configuration is quinn's
@@ -28,6 +30,7 @@ pub(crate) fn client_endpoint(
     mut tls: quicapi::ClientConfig,
     datapath: Datapath,
     obfuscation: Option<&crate::config::ObfuscationKey>,
+    initial_rtt: Duration,
 ) -> Result<ClientEndpoint> {
     let bound = Binding {
         ipv6: server.is_some_and(|server| server.is_ipv6()),
@@ -42,7 +45,7 @@ pub(crate) fn client_endpoint(
     let mut endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
-    tls.transport_config(Arc::new(transport::client_transport_config()?));
+    tls.transport_config(Arc::new(transport::client_transport_config(initial_rtt)?));
     if let Some(keys) = &sockets.keys {
         tls.initial_dst_cid_provider(keys.first_ids());
     }

@@ -183,7 +183,7 @@ pub const DEFAULT_INITIAL_RTT_MS: u64 = 333;
 /// Below 10 ms the timer is tighter than ordinary scheduling jitter even on a LAN; past 10 s the
 /// seed is slower than any real path and only delays handshake recovery beyond what the default
 /// already risks.
-const INITIAL_RTT_RANGE_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+pub(crate) const INITIAL_RTT_RANGE_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
 
 /// Largest accepted `max_idle_timeout`, `udp_session_timeout` and `connect_timeout`, in seconds.
 ///

@@ -93,6 +93,33 @@ fn network_framework_is_refused_away_from_macos() {
     assert!(error.contains("needs macOS"), "{error}");
 }
 
+/// `server.initial_rtt_ms` is the server's default when left out, reaches the configuration when
+/// set, and is held to the server's range.
+#[test]
+fn the_initial_rtt_is_the_default_or_a_value_in_the_servers_range() {
+    use std::time::Duration;
+
+    let initial_rtt = |line: &str| parse(&file(line, "")).expect("a valid file").initial_rtt;
+    assert_eq!(
+        initial_rtt(""),
+        Duration::from_millis(crate::config::DEFAULT_INITIAL_RTT_MS)
+    );
+    assert_eq!(
+        initial_rtt("initial_rtt_ms = 150"),
+        Duration::from_millis(150)
+    );
+
+    for outside in [9, 10_001] {
+        let error = refusal(&file(&format!("initial_rtt_ms = {outside}"), ""));
+        assert!(
+            error.contains(&format!(
+                "server.initial_rtt_ms = {outside} must be between 10 and 10000 milliseconds"
+            )),
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn the_log_table_and_ech_may_be_left_out() {
     let text = file("", "").replace("[log]\nlevel = \"debug\"\n", "");

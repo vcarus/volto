@@ -40,7 +40,7 @@ use link::Link;
 ///
 /// It moves independently of the crate's version, which is the server's. It is never sent to the
 /// server.
-pub const VERSION: &str = "0.3.1";
+pub const VERSION: &str = "0.4.0";
 
 /// The pause after a failed accept, so that a listener out of file descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -88,6 +88,7 @@ impl Client {
             config.tls,
             config.datapath,
             config.obfuscation_key.as_ref(),
+            config.initial_rtt,
         )?;
         let listener = TcpListener::bind(config.listen)
             .await

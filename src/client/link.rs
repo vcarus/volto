@@ -308,9 +308,14 @@ mod tests {
         let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
             .expect("the server's endpoint");
         let address = server.local_addr().expect("the server's address");
-        let endpoint =
-            crate::quic::client_endpoint(Some(address), client_config, Datapath::Socket, None)
-                .expect("the client's endpoint");
+        let endpoint = crate::quic::client_endpoint(
+            Some(address),
+            client_config,
+            Datapath::Socket,
+            None,
+            crate::config::Limits::default().initial_rtt(),
+        )
+        .expect("the client's endpoint");
         let path_events = endpoint.path_event_counter();
         let attempts = Arc::new(AtomicUsize::new(0));
         tokio::spawn({

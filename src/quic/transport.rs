@@ -109,12 +109,17 @@ pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quicapi
 /// * the server may open no bidirectional stream, because HTTP/3 gives it none (RFC 9114 §6.1);
 /// * the two receive windows, which set the download ceiling; see [`CLIENT_STREAM_RECEIVE_WINDOW`];
 /// * the idle timeout and the keep-alive; see [`CLIENT_IDLE_TIMEOUT`] and
-///   [`CLIENT_KEEP_ALIVE_INTERVAL`].
+///   [`CLIENT_KEEP_ALIVE_INTERVAL`];
+/// * `initial_rtt`, which is the client's own `server.initial_rtt_ms`. Each end times the packets
+///   it sends, so the server's value does nothing for a client's first flight.
 ///
 /// The unidirectional allowance stays [`MAX_PEER_UNI_STREAMS`], which covers the three streams a
 /// server opens.
-pub(super) fn client_transport_config() -> Result<quicapi::TransportConfig> {
+pub(super) fn client_transport_config(
+    initial_rtt: std::time::Duration,
+) -> Result<quicapi::TransportConfig> {
     let mut transport = transport_config(&crate::config::Limits::default())?;
+    transport.initial_rtt(initial_rtt);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
     transport.receive_window(CLIENT_CONNECTION_RECEIVE_WINDOW);
     transport.stream_receive_window(CLIENT_STREAM_RECEIVE_WINDOW);

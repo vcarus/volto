@@ -341,6 +341,7 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
         tls: client_config,
         datapath: Datapath::NetworkFramework,
         obfuscation_key: None,
+        initial_rtt: crate::config::Limits::default().initial_rtt(),
         credentials: Fields::new(),
         listen: "127.0.0.1:0".parse().unwrap(),
         log_level: "info".to_owned(),

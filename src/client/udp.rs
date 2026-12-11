@@ -451,8 +451,14 @@ mod tests {
     async fn association(client: SocketAddr) -> (Association, mpsc::Receiver<Reply>) {
         let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
         let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-        let endpoint = crate::quic::client_endpoint(Some(server), tls, Datapath::Socket, None)
-            .expect("the client's endpoint");
+        let endpoint = crate::quic::client_endpoint(
+            Some(server),
+            tls,
+            Datapath::Socket,
+            None,
+            crate::config::Limits::default().initial_rtt(),
+        )
+        .expect("the client's endpoint");
         let link = Link::new(
             endpoint,
             ServerAddress::Ip(server),

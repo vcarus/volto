@@ -310,9 +310,14 @@ mod tests {
                 }
             }
         });
-        let endpoint =
-            crate::quic::client_endpoint(Some(address), client_config, Datapath::Socket, None)
-                .expect("the client's endpoint");
+        let endpoint = crate::quic::client_endpoint(
+            Some(address),
+            client_config,
+            Datapath::Socket,
+            None,
+            crate::config::Limits::default().initial_rtt(),
+        )
+        .expect("the client's endpoint");
         let link = Link::new(
             endpoint,
             Address::Ip(address),

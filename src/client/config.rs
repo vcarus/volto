@@ -11,6 +11,7 @@
 //! ech_config = "AEX+DQBB..."   # optional
 //! datapath = "socket"          # optional; default "network-framework" on macOS
 //! obfuscation_key = "AAEC..."  # optional; the server's key
+//! initial_rtt_ms = 150         # optional; default 333
 //!
 //! [auth]
 //! username = "user1"
@@ -35,11 +36,12 @@ mod tests;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::config::ObfuscationKey;
+use crate::config::{DEFAULT_INITIAL_RTT_MS, INITIAL_RTT_RANGE_MS, ObfuscationKey};
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
 use crate::quicapi;
@@ -90,6 +92,14 @@ struct Server {
     /// The key the server's `[server] obfuscation_key` also holds, or none.
     #[serde(default)]
     obfuscation_key: Option<ObfuscationKey>,
+    /// The round-trip time assumed before the first measurement, in milliseconds. The server's
+    /// `limits.initial_rtt_ms` is the same key for the other direction.
+    #[serde(default = "default_initial_rtt_ms")]
+    initial_rtt_ms: u64,
+}
+
+fn default_initial_rtt_ms() -> u64 {
+    DEFAULT_INITIAL_RTT_MS
 }
 
 /// `[auth]`: the HTTP Basic credentials every CONNECT carries.
@@ -186,6 +196,9 @@ pub struct Config {
     pub(crate) datapath: Datapath,
     /// The key that masks every datagram to and from the server, or none.
     pub(crate) obfuscation_key: Option<ObfuscationKey>,
+    /// The round-trip time the client assumes until it has measured one. Until the server's first
+    /// packet arrives, a first flight that draws no answer is sent again after three times this.
+    pub(crate) initial_rtt: Duration,
     /// The fields every CONNECT carries: `proxy-authorization` with the credentials.
     pub(crate) credentials: Fields,
     /// The SOCKS5 listener's address, a loopback one.
@@ -276,6 +289,15 @@ impl Config {
              Give \"socket\" or leave the key out",
             server.datapath
         );
+        ensure!(
+            INITIAL_RTT_RANGE_MS.contains(&server.initial_rtt_ms),
+            "server.initial_rtt_ms = {} must be between {} and {} milliseconds; it times the resend \
+             of the first flight, and a value below the real round-trip time sends again packets \
+             that were not lost",
+            server.initial_rtt_ms,
+            INITIAL_RTT_RANGE_MS.start(),
+            INITIAL_RTT_RANGE_MS.end()
+        );
 
         let credentials = basic_credentials(&file.auth)?;
 
@@ -295,6 +317,7 @@ impl Config {
             tls,
             datapath: server.datapath,
             obfuscation_key: server.obfuscation_key,
+            initial_rtt: Duration::from_millis(server.initial_rtt_ms),
             credentials,
             listen,
             log_level: file.log.level,

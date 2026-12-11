@@ -1,5 +1,7 @@
 use super::*;
 
+use std::time::Duration;
+
 use proptest::prelude::*;
 
 use crate::quic::tests::loopback_pair;
@@ -99,10 +101,11 @@ fn a_loss_is_declared_by_age_alone() {
 fn a_client_takes_the_server_transport_with_its_own_windows_and_timers() {
     let rendered = format!(
         "{:?}",
-        client_transport_config().expect("the client transport")
+        client_transport_config(Duration::from_millis(150)).expect("the client transport")
     );
 
     for expected in [
+        "initial_rtt: 150ms,",
         "max_concurrent_bidi_streams: 0,",
         &format!("max_concurrent_uni_streams: {MAX_PEER_UNI_STREAMS},"),
         ", receive_window: 67108864,",
@@ -115,6 +118,57 @@ fn a_client_takes_the_server_transport_with_its_own_windows_and_timers() {
     ] {
         assert!(rendered.contains(expected), "{expected} in {rendered}");
     }
+}
+
+/// A client that hears nothing sends its first flight again after three times its initial RTT.
+///
+/// RFC 9002 §6.2.1 has "PTO = smoothed_rtt + max(4*rttvar, kGranularity) + max_ack_delay", and
+/// before a sample the two are the initial RTT and half of it. At 50 ms that is 150 ms. At the
+/// default it is a second (§6.2.2: "This results in handshakes starting with a PTO of 1 second"),
+/// which the upper bound here excludes.
+#[tokio::test]
+async fn a_client_that_hears_nothing_sends_again_after_three_initial_rtts() {
+    use std::time::Instant;
+
+    use crate::quic::{Datapath, client_endpoint};
+
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("a socket that answers nothing");
+    let address = silent.local_addr().expect("its address");
+    let (_, client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let client = client_endpoint(
+        Some(address),
+        client_config,
+        Datapath::Socket,
+        None,
+        Duration::from_millis(50),
+    )
+    .expect("a client");
+    let _attempt = client.connect(address, "localhost").expect("an attempt");
+
+    let mut datagram = [0; 2048];
+    let mut receive = async || {
+        tokio::time::timeout(Duration::from_secs(5), silent.recv_from(&mut datagram))
+            .await
+            .expect("a datagram in time")
+            .expect("a datagram");
+    };
+    receive().await;
+    let first = Instant::now();
+    // The rest of the first flight arrives with its first datagram, so a datagram a tenth of a
+    // second later is a resend.
+    let resent = loop {
+        receive().await;
+        if first.elapsed() >= Duration::from_millis(100) {
+            break first.elapsed();
+        }
+    };
+    assert!(
+        resent < Duration::from_millis(900),
+        "the resend came after {resent:?}, which is the default's wait and not three times 50 ms"
+    );
 }
 
 /// quinn's own defaults still agree with what this module says about them.
