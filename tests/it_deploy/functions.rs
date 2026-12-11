@@ -1,33 +1,24 @@
-//! Single functions of the script run on their own: the `RUST_LOG` reader the two scripts share and
-//! the automatic-downgrade rule.
+//! Single functions of the script run on their own: the `RUST_LOG` reader and the terminal
+//! questions the two scripts share, and the automatic-downgrade rule.
 
 use super::*;
 
-/// Opens the RUST_LOG reader both scripts carry.
-const RUST_LOG_READER_OPEN: &str =
-    "# >>> mirrored RUST_LOG reader (deploy.sh <-> install-selfsigned.sh) >>>\n";
-/// And closes it.
-const RUST_LOG_READER_CLOSE: &str =
-    "# <<< mirrored RUST_LOG reader (deploy.sh <-> install-selfsigned.sh) <<<\n";
-
-/// The text between the RUST_LOG reader's markers in `script`, which must open and close the block
-/// once each.
-fn rust_log_reader(script: &str) -> String {
+/// The text between the markers of the block `name` that both scripts carry, in `script`, which
+/// must open and close the block once each.
+fn mirrored_block(script: &str, name: &str) -> String {
+    let open = format!("# >>> mirrored {name} (deploy.sh <-> install-selfsigned.sh) >>>\n");
+    let close = format!("# <<< mirrored {name} (deploy.sh <-> install-selfsigned.sh) <<<\n");
     let text = fs::read_to_string(repo_root().join(script)).expect("the script must be readable");
-    for marker in [RUST_LOG_READER_OPEN, RUST_LOG_READER_CLOSE] {
+    for marker in [&open, &close] {
         assert_eq!(
-            text.matches(marker).count(),
+            text.matches(marker.as_str()).count(),
             1,
             "{script} must carry the marker {marker:?} once"
         );
     }
-    let start =
-        text.find(RUST_LOG_READER_OPEN).expect("counted above") + RUST_LOG_READER_OPEN.len();
-    let end = text.find(RUST_LOG_READER_CLOSE).expect("counted above");
-    assert!(
-        start < end,
-        "{script} closes the RUST_LOG reader before it opens it"
-    );
+    let start = text.find(&open).expect("counted above") + open.len();
+    let end = text.find(&close).expect("counted above");
+    assert!(start < end, "{script} closes the {name} before it opens it");
     text[start..end].to_owned()
 }
 
@@ -39,8 +30,8 @@ fn rust_log_reader(script: &str) -> String {
 /// made in one copy fails here until the other matches.
 #[test]
 fn both_scripts_carry_the_same_rust_log_reader() {
-    let deploy = rust_log_reader("script/deploy.sh");
-    let installer = rust_log_reader("script/install-selfsigned.sh");
+    let deploy = mirrored_block("script/deploy.sh", "RUST_LOG reader");
+    let installer = mirrored_block("script/install-selfsigned.sh", "RUST_LOG reader");
     assert!(
         deploy.contains("\nread_unit_rust_log() {\n")
             && deploy.contains("\ncheck_config_as_the_unit() {\n"),
@@ -50,6 +41,31 @@ fn both_scripts_carry_the_same_rust_log_reader() {
         deploy, installer,
         "the RUST_LOG reader in script/install-selfsigned.sh has drifted from the \
          one in script/deploy.sh"
+    );
+}
+
+/// The terminal questions of `--interactive` are the same in both scripts, comments included, for
+/// the reason the RUST_LOG reader is: `deploy.sh` asks its timer question with the functions the
+/// installer asks the rest with, so the two read and write the terminal the same way.
+#[test]
+fn both_scripts_carry_the_same_terminal_questions() {
+    let deploy = mirrored_block("script/deploy.sh", "terminal questions");
+    let installer = mirrored_block("script/install-selfsigned.sh", "terminal questions");
+    assert!(
+        [
+            "\nopen_terminal() {\n",
+            "\nask() {\n",
+            "\nshow_problem() {\n",
+            "\ncheck_yes_no() {\n"
+        ]
+        .iter()
+        .all(|function| deploy.contains(function)),
+        "the marked block must hold the four functions: {deploy}"
+    );
+    assert_eq!(
+        deploy, installer,
+        "the terminal questions in script/install-selfsigned.sh have drifted from the \
+         ones in script/deploy.sh"
     );
 }
 

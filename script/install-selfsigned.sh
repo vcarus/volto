@@ -29,26 +29,44 @@
 # install path decides the config on -- within reach of tests/it_installer/.
 # VOLTO_INSTALL_ROOT prefixes every path this script installs into, so a
 # temporary directory can stand in for /etc and /usr/local, the same way
-# VOLTO_DEPLOY_ROOT works for deploy.sh.
+# VOLTO_DEPLOY_ROOT works for deploy.sh. VOLTO_TTY replaces the terminal that
+# --interactive asks on, for the same tests.
 
 set -euo pipefail
 
 # --- defaults ---------------------------------------------------------------
 
 BINARY="${BINARY:-./target/release/volto}"
-# Remembered so an unset name can be asked for interactively later; an explicit
-# --sni or a SNI in the environment must never be second-guessed.
+# Whether each value was given is remembered apart from the value: the old
+# prompt asks for an unset name, --interactive asks for every value the
+# command line and the environment left open, and a value given there must
+# never be second-guessed.
 SNI_GIVEN=0
 [ -z "${SNI:-}" ] || SNI_GIVEN=1
 SNI="${SNI:-volto.internal}"
+PORT_GIVEN=0
+[ -z "${PORT:-}" ] || PORT_GIVEN=1
 PORT="${PORT:-443}"
+USERNAME_GIVEN=0
+[ -z "${USERNAME:-}" ] || USERNAME_GIVEN=1
 USERNAME="${USERNAME:-surge}"
+# Empty means generate one, so an empty password is one not given.
 PASSWORD="${PASSWORD:-}"
 # Empty means no ECH. Whether it was given is remembered apart from the value,
 # so that an empty name on the command line is refused and not read as no ECH.
 ECH_GIVEN=0
 [ -z "${ECH_PUBLIC_NAME:-}" ] || ECH_GIVEN=1
 ECH_PUBLIC_NAME="${ECH_PUBLIC_NAME:-}"
+# The yes-or-no choices of a first install: 1 for yes and 0 for no. Empty is a
+# choice nobody gave, which --interactive asks for and every other run takes
+# as no, so each is tested as `= 1`.
+ML_DSA="${ML_DSA:-}"
+OBFUSCATION_KEY="${OBFUSCATION_KEY:-}"
+SNI_GATE="${SNI_GATE:-}"
+REQUIRE_ECH="${REQUIRE_ECH:-}"
+# The key --obfuscation-key generates, once it has been generated.
+OBFUSCATION_VALUE=""
+INTERACTIVE=0
 FORCE=0
 REPLACE_BINARY=0
 PRINT_CONFIG=0
@@ -68,6 +86,8 @@ CONF="$CONF_DIR/config.toml"
 CERT="$CONF_DIR/cert.pem"
 KEY="$CONF_DIR/key.pem"
 ECH_KEY="$CONF_DIR/ech.pem"
+ML_DSA_CERT="$CONF_DIR/ml-dsa-cert.pem"
+ML_DSA_KEY="$CONF_DIR/ml-dsa-key.pem"
 SERVICE_NAME=volto
 BIN="$ROOT/usr/local/bin/volto"
 UNIT="$ROOT/etc/systemd/system/$SERVICE_NAME.service"
@@ -79,7 +99,8 @@ Usage: sudo script/install-selfsigned.sh [options]
 
 Installs volto with a freshly generated self-signed certificate, a systemd unit
 and one user, then prints the Surge policy line and a sing-box outbound (for
-sing-box 1.15.0 or newer) to paste into your client's config.
+sing-box 1.15.0 or newer) to paste into your client's config, and a bauta
+configuration file when the config holds an obfuscation key.
 
 Options:
   -b, --binary PATH    volto binary to install   (default: ./target/release/volto)
@@ -98,6 +119,29 @@ Options:
                        The public name is the one name an observer still
                        sees, so choose a host name that says nothing about
                        this server. Needs volto 1.6.0 or newer
+      --require-ech    also drop every handshake without ECH on a first install:
+                       write require_ech = true under [security]. Needs
+                       --ech-public-name. A client without the ech-config can
+                       then not connect at all
+      --sni-gate       also turn on the SNI gate on a first install: write
+                       expected_sni with the certificate name under [security],
+                       so the port answers only a client that sends that name
+                       as SNI and looks closed to everybody else
+      --ml-dsa         also generate an ML-DSA certificate for the certificate
+                       name on a first install: /etc/volto/ml-dsa-cert.pem and
+                       ml-dsa-key.pem, named by ml_dsa_cert and ml_dsa_key under
+                       [server]. The report prints its pin for bauta. Needs
+                       volto 2.4.0 or newer
+      --obfuscation-key
+                       also generate an obfuscation key on a first install and
+                       write it as obfuscation_key under [server]. The report
+                       prints a bauta configuration file with the key, since
+                       bauta is the one client that uses it
+  -i, --interactive    on a first install, ask for every choice that neither
+                       the options nor the environment gave, show the choices,
+                       and ask before anything is written. The questions go
+                       through the terminal (/dev/tty), so they work under
+                       curl | bash too. On an installed host it asks nothing
   -f, --force          regenerate the certificate even if one exists, and
                        reload the service so it serves the new one
       --replace-binary on a host that already has /etc/volto/config.toml,
@@ -114,9 +158,12 @@ Options:
   -h, --help           show this help
 
 Every option can also be given as an environment variable: BINARY, SNI, PORT,
-USERNAME, PASSWORD, ECH_PUBLIC_NAME. VOLTO_INSTALL_ROOT prefixes every path
-this script installs into (/etc/volto, /etc/systemd/system, /usr/local/bin); it
-exists for the tests.
+USERNAME, PASSWORD, ECH_PUBLIC_NAME, and ML_DSA, OBFUSCATION_KEY, SNI_GATE and
+REQUIRE_ECH as 1 for yes or 0 for no. A 0 is a choice given, so --interactive
+does not ask for it. VOLTO_INSTALL_ROOT prefixes every path this script
+installs into (/etc/volto, /etc/systemd/system, /usr/local/bin), and VOLTO_TTY
+names a file --interactive reads its answers from and appends its questions
+to in place of /dev/tty; both exist for the tests.
 
 The username must not contain a colon (RFC 7617) and must be at most 32 bytes.
 That bound is volto's, not this script's -- the binary refuses a longer user-id
@@ -146,10 +193,12 @@ installed. --force regenerates the certificate only; it never rewrites
 config.toml, so edits you made there survive. Note that regenerating the
 certificate changes the fingerprint, so every client has to be updated.
 --replace-binary is the one way this script replaces an installed binary.
---ech-public-name writes nothing on such a host either: the run prints the
-steps that add an ECH key to an existing config. Once the config names an ECH
-key, every run prints the policy line with its ech-config and the sing-box
-outbound with its ech object.
+--ech-public-name, --require-ech, --sni-gate, --ml-dsa and --obfuscation-key
+write nothing on such a host either: the run prints the steps that add each to
+an existing config. Once the config names an ECH key, every run prints the
+policy line with its ech-config and the sing-box outbound with its ech object.
+Once it holds an obfuscation key, every run prints the bauta configuration
+file, with the ML-DSA pin when the config names an ML-DSA certificate.
 USAGE
 }
 
@@ -160,6 +209,17 @@ die() {
 
 note() {
     echo "  $*"
+}
+
+# Says that the first-install option $1 wrote nothing on a host that has a
+# config, and prints how to $2 by hand, one step per argument after it.
+by_hand() {
+    note "$1 writes nothing on a host that has a config. To $2:"
+    shift 2
+    local step
+    for step in "$@"; do
+        note "  $step"
+    done
 }
 
 # Prints $1 as a JSON string (RFC 8259, section 7): a quotation mark and a
@@ -185,43 +245,6 @@ json_string() {
     printf '"%s"' "$text"
 }
 
-# Rejects credentials that the generated config or the Surge policy line could
-# not carry as written.
-#
-# Called from the two flags that stop after generating a config as well as from
-# the preflight, because they run the same generator.
-check_credentials() {
-    # A username with a colon cannot be expressed in HTTP Basic (RFC 7617), and
-    # volto rejects one at startup. Catch it here, where the message can be
-    # clearer.
-    case "$USERNAME" in
-        *:*) die "username must not contain a colon (RFC 7617)" ;;
-        '')  die "username must not be empty" ;;
-    esac
-    # Bytes, not characters: ${#var} counts characters in some shells, and the
-    # limit volto enforces is a byte length.
-    if [ "$(printf %s "$USERNAME" | wc -c)" -gt "$MAX_USERNAME_BYTES" ]; then
-        die "username must be at most $MAX_USERNAME_BYTES bytes"
-    fi
-    case "$USERNAME$PASSWORD" in
-        # Both would need an escape in the double-quoted TOML string and in the
-        # policy line printed at the end, and the report reads the pair back out
-        # of the config by its quotes. Refused rather than escaped, so what is
-        # installed and printed is exactly what was asked for.
-        *'"'*|*\\*) die "username and password must not contain quotes or backslashes" ;;
-        # A TOML basic string cannot carry them as written.
-        *[[:cntrl:]]*) die "username and password must not contain control characters" ;;
-    esac
-    # The Surge policy line carries the pair as `username=..., password=...` on
-    # one line, so a comma or any whitespace cannot be expressed there.
-    case "$USERNAME" in
-        *[[:space:]]*|*,*) die "username must not contain a comma or whitespace" ;;
-    esac
-    case "$PASSWORD" in
-        *[[:space:]]*|*,*) die "password must not contain a comma or whitespace" ;;
-    esac
-}
-
 # Whether $1 is a host name by this script's rule: dot-separated labels of
 # ASCII letters, digits and inner hyphens, each at most 63 bytes, at most 253
 # in all, and a last label that is not all digits, so no IPv4 address passes.
@@ -232,18 +255,209 @@ is_host_name() {
     [ "${#1}" -le 253 ] && [[ "$1" =~ ^($label\.)*$label$ ]] && ! [[ "${1##*.}" =~ ^[0-9]+$ ]]
 }
 
+# >>> mirrored terminal questions (deploy.sh <-> install-selfsigned.sh) >>>
+# The questions of --interactive go through the terminal and not through stdin
+# and stdout: under `curl ... | sudo bash` stdin is this script. VOLTO_TTY
+# names a file to use in its place, and exists for the tests: they write the
+# answers into it, and the questions are appended after them.
+TERMINAL="${VOLTO_TTY:-/dev/tty}"
+ANSWER=""
+PROBLEM=""
+
+# Opens the terminal: descriptor 3 reads the answers and descriptor 4 writes
+# the questions. Ends the run when there is no terminal to open, which is the
+# case under cloud-init, CI and a session without one.
+open_terminal() {
+    # shellcheck disable=SC2094  # Reads from the start, appends at the end.
+    { exec 3<"$TERMINAL" 4>>"$TERMINAL"; } 2>/dev/null ||
+        die "--interactive needs a terminal, and $TERMINAL cannot be opened -- give the choices as options instead (--help lists them)"
+}
+
+# Writes the line $1, unless it is empty, and the question $2 with the default
+# $3 in brackets, then reads the answer into ANSWER. An empty answer is the
+# default: $4 when there is a fourth argument, $3 otherwise. With -s before
+# the arguments the answer is not echoed.
+ask() {
+    local silent=0
+    if [ "$1" = -s ]; then
+        silent=1
+        shift
+    fi
+    [ -z "$1" ] || printf '\n%s\n' "$1" >&4
+    printf '%s [%s]: ' "$2" "$3" >&4
+    if [ "$silent" -eq 1 ]; then
+        IFS= read -r -s -u 3 ANSWER || die "the terminal closed before the question was answered"
+        # The Enter that ended the answer was not echoed either.
+        printf '\n' >&4
+    else
+        IFS= read -r -u 3 ANSWER || die "the terminal closed before the question was answered"
+    fi
+    [ -n "$ANSWER" ] || ANSWER="${4-$3}"
+}
+
+# Writes PROBLEM, the reason a check gave for refusing an answer, before the
+# question is asked again. A question is asked in a loop of the form
+# `until ask ... && check_x "$ANSWER"; do show_problem; done`, where a check
+# takes the answer as $1 and returns 1 with PROBLEM set when it refuses it.
+show_problem() {
+    printf '%s\n' "$PROBLEM" >&4
+}
+
+# Accepts yes or no, and leaves 1 or 0 in ANSWER.
+check_yes_no() {
+    case "$1" in
+        [Yy] | [Yy][Ee][Ss]) ANSWER=1 ;;
+        [Nn] | [Nn][Oo]) ANSWER=0 ;;
+        *) PROBLEM="answer yes or no"; return 1 ;;
+    esac
+}
+# <<< mirrored terminal questions (deploy.sh <-> install-selfsigned.sh) <<<
+
+# --- checks -----------------------------------------------------------------
+
+# Each check_* function below accepts or refuses one value, its $1, or one
+# choice. A refusal returns 1 and leaves the reason in PROBLEM. A value given
+# as an option or in the environment that is refused ends the run with that
+# reason (require); an answer to --interactive that is refused is asked for
+# again with the same reason (show_problem).
+require() {
+    "$@" || die "$PROBLEM"
+}
+
+check_port() {
+    case "$1" in
+        ''|*[!0-9]*) PROBLEM="port must be a number, got: $1"; return 1 ;;
+    esac
+    if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
+        PROBLEM="port out of range: $1"
+        return 1
+    fi
+}
+
+# The certificate name goes into openssl's -subj and -addext arguments, into
+# the printed policy line, and with --sni-gate into the config. A comma would
+# add a second subjectAltName entry (an IP address among them) and a slash a
+# subject field. So it must be a host name by our rule, which is_host_name
+# states.
+check_sni() {
+    is_host_name "$1" && return 0
+    PROBLEM="the certificate name must be a host name (letters, digits, hyphens and dots, not ending in a number), got: $1"
+    return 1
+}
+
+# A name the key generator would refuse stops the run before the certificate
+# is made. `volto ech-keygen` applies its own rule when it writes the key (RFC
+# 9849, section 6.1.7); the second test below is the part of that rule the
+# host-name rule does not have, a last label that reads as a hexadecimal
+# number.
+check_ech_public_name() {
+    if is_host_name "$1" && ! [[ "${1##*.}" =~ ^0[xX][0-9A-Fa-f]*$ ]]; then
+        return 0
+    fi
+    PROBLEM="the ECH public name must be a host name (letters, digits, hyphens and dots, not ending in a number), got: $1"
+    return 1
+}
+
+# Rejects a username that the generated config or the Surge policy line could
+# not carry as written.
+check_username() {
+    # A username with a colon cannot be expressed in HTTP Basic (RFC 7617), and
+    # volto rejects one at startup. Catch it here, where the message can be
+    # clearer.
+    case "$1" in
+        *:*) PROBLEM="username must not contain a colon (RFC 7617)"; return 1 ;;
+        '')  PROBLEM="username must not be empty"; return 1 ;;
+    esac
+    # Bytes, not characters: ${#var} counts characters in some shells, and the
+    # limit volto enforces is a byte length.
+    if [ "$(printf %s "$1" | wc -c)" -gt "$MAX_USERNAME_BYTES" ]; then
+        PROBLEM="username must be at most $MAX_USERNAME_BYTES bytes"
+        return 1
+    fi
+    check_credential_characters "$1" || return 1
+    # The Surge policy line carries the pair as `username=..., password=...` on
+    # one line, so a comma or any whitespace cannot be expressed there.
+    case "$1" in
+        *[[:space:]]*|*,*) PROBLEM="username must not contain a comma or whitespace"; return 1 ;;
+    esac
+}
+
+# Rejects a password that the generated config or the Surge policy line could
+# not carry as written. An empty one is accepted: it is generated later.
+check_password() {
+    check_credential_characters "$1" || return 1
+    case "$1" in
+        *[[:space:]]*|*,*) PROBLEM="password must not contain a comma or whitespace"; return 1 ;;
+    esac
+}
+
+# The characters neither credential may hold.
+check_credential_characters() {
+    case "$1" in
+        # Both would need an escape in the double-quoted TOML string and in the
+        # policy line printed at the end, and the report reads the pair back out
+        # of the config by its quotes. Refused rather than escaped, so what is
+        # installed and printed is exactly what was asked for.
+        *'"'*|*\\*) PROBLEM="username and password must not contain quotes or backslashes"; return 1 ;;
+        # A TOML basic string cannot carry them as written.
+        *[[:cntrl:]]*) PROBLEM="username and password must not contain control characters"; return 1 ;;
+    esac
+}
+
+# A yes-or-no choice from the environment, named by $1, is 1, 0 or unset. The
+# value is not quoted back, because OBFUSCATION_KEY may hold a key somebody
+# meant to pass, and this script generates the key itself.
+check_choice() {
+    case "${!1}" in
+        '' | 0 | 1) ;;
+        *) PROBLEM="$1 must be 1 or 0 when it is set"; return 1 ;;
+    esac
+}
+
+# volto refuses require_ech without an ech_key (docs/configuration.md), so the
+# combination is refused here, before anything is written.
+check_require_ech() {
+    if [ "$REQUIRE_ECH" != 1 ] || [ "$ECH_GIVEN" -eq 1 ]; then
+        return 0
+    fi
+    PROBLEM="--require-ech needs --ech-public-name: without an ECH key every client would be dropped, so add --ech-public-name NAME"
+    return 1
+}
+
+# A first install with --ech-public-name has $BINARY generate the key, and one
+# with --ml-dsa the ML-DSA pair. A volto from before the subcommand cannot, and
+# is refused before the certificate is made. The help text is read for a flag
+# of the subcommand, the way ask_binary reads it for --check-config: an old
+# binary may exit 0 on arguments it does not know.
+check_ech_keygen() {
+    [[ "$("$BINARY" ech-keygen --help 2>/dev/null || true)" == *--public-name* ]] && return 0
+    PROBLEM="$BINARY has no ech-keygen subcommand, so it cannot generate an ECH key: --ech-public-name needs volto 1.6.0 or newer"
+    return 1
+}
+
+check_ml_dsa_keygen() {
+    [[ "$("$BINARY" ml-dsa-keygen --help 2>/dev/null || true)" == *--cert*--key* ]] && return 0
+    PROBLEM="$BINARY has no ml-dsa-keygen subcommand, so it cannot generate an ML-DSA certificate: --ml-dsa needs volto 2.4.0 or newer"
+    return 1
+}
+
 # --- arguments --------------------------------------------------------------
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -b|--binary)   [ $# -ge 2 ] || die "$1 needs a value"; BINARY="$2"; shift 2 ;;
         -s|--sni)      [ $# -ge 2 ] || die "$1 needs a value"; SNI="$2"; SNI_GIVEN=1; shift 2 ;;
-        -p|--port)     [ $# -ge 2 ] || die "$1 needs a value"; PORT="$2"; shift 2 ;;
-        -u|--username) [ $# -ge 2 ] || die "$1 needs a value"; USERNAME="$2"; shift 2 ;;
+        -p|--port)     [ $# -ge 2 ] || die "$1 needs a value"; PORT="$2"; PORT_GIVEN=1; shift 2 ;;
+        -u|--username) [ $# -ge 2 ] || die "$1 needs a value"; USERNAME="$2"; USERNAME_GIVEN=1; shift 2 ;;
         -w|--password) [ $# -ge 2 ] || die "$1 needs a value"; PASSWORD="$2"; shift 2 ;;
         -e|--ech-public-name)
                        [ $# -ge 2 ] || die "$1 needs a value"
                        ECH_PUBLIC_NAME="$2"; ECH_GIVEN=1; shift 2 ;;
+        --require-ech) REQUIRE_ECH=1; shift ;;
+        --sni-gate)    SNI_GATE=1; shift ;;
+        --ml-dsa)      ML_DSA=1; shift ;;
+        --obfuscation-key) OBFUSCATION_KEY=1; shift ;;
+        -i|--interactive) INTERACTIVE=1; shift ;;
         -f|--force)    FORCE=1; shift ;;
         --replace-binary) REPLACE_BINARY=1; shift ;;
         --print-config) PRINT_CONFIG=1; shift ;;
@@ -261,16 +475,19 @@ UNIT_SRC="$SCRIPT_DIR/masque.service"
 EXAMPLE_SRC="$SCRIPT_DIR/config.example.toml"
 
 # Derives the installed config from the shipped example, so the generated file
-# keeps every comment explaining the keys it does not touch. Only four lines are
-# replaced, each matched from the start of the line so a value cannot match a
-# comment or the commented-out second user. With --ech-public-name a fifth is:
-# the example's commented `#ech_key` line becomes the key this run generates.
+# keeps every comment explaining the keys it does not touch. Four lines are
+# always replaced, each matched from the start of the line so a value cannot
+# match a comment or the commented-out second user. Each first-install option
+# that is on turns the example's commented line of its key into the value it
+# sets: --ech-public-name `#ech_key`, --ml-dsa `#ml_dsa_cert` and
+# `#ml_dsa_key`, --obfuscation-key `#obfuscation_key`, --sni-gate
+# `#expected_sni` and --require-ech `#require_ech`.
 #
-# Shell builtins only, here and in verify_config: the password must never be
-# an argument of another program, because every local user can read a
-# process's arguments in /proc/<pid>/cmdline. `read` and `printf` run inside
-# this shell, and a value is written as data, so no character in it has a
-# meaning to the generator.
+# Shell builtins only, here and in verify_config: the password and the
+# obfuscation key must never be an argument of another program, because every
+# local user can read a process's arguments in /proc/<pid>/cmdline. `read`,
+# `printf` and replace_if run inside this shell, and a value is written as
+# data, so no character in it has a meaning to the generator.
 generate_config() {
     local line
     while IFS= read -r line || [ -n "$line" ]; do
@@ -280,20 +497,32 @@ generate_config() {
             'key = '*) printf 'key = "%s"\n' "$KEY" ;;
             '  { username = '*)
                 printf '  { username = "%s", password = "%s" },\n' "$USERNAME" "$PASSWORD" ;;
-            '#ech_key = '*)
-                if [ "$ECH_GIVEN" -eq 1 ]; then
-                    printf 'ech_key = "%s"\n' "$ECH_KEY"
-                else
-                    printf '%s\n' "$line"
-                fi ;;
+            '#ech_key = '*) replace_if "$ECH_GIVEN" "$line" "ech_key = \"$ECH_KEY\"" ;;
+            '#ml_dsa_cert = '*) replace_if "$ML_DSA" "$line" "ml_dsa_cert = \"$ML_DSA_CERT\"" ;;
+            '#ml_dsa_key = '*) replace_if "$ML_DSA" "$line" "ml_dsa_key = \"$ML_DSA_KEY\"" ;;
+            '#obfuscation_key = '*)
+                replace_if "$OBFUSCATION_KEY" "$line" "obfuscation_key = \"$OBFUSCATION_VALUE\"" ;;
+            '#expected_sni = '*) replace_if "$SNI_GATE" "$line" "expected_sni = [\"$SNI\"]" ;;
+            '#require_ech = '*) replace_if "$REQUIRE_ECH" "$line" "require_ech = true" ;;
             *) printf '%s\n' "$line" ;;
         esac
     done <"$EXAMPLE_SRC"
 }
 
+# Prints the line $3 when the choice $1 is 1, and the example's line $2 as it
+# is otherwise.
+replace_if() {
+    if [ "$1" = 1 ]; then
+        printf '%s\n' "$3"
+    else
+        printf '%s\n' "$2"
+    fi
+}
+
 # Every replacement must have taken: a silent miss would leave the example's
-# placeholder password in a live config. The file is matched as text, with
-# every quoted part of a pattern taken literally.
+# placeholder password in a live config, or install a config without a key an
+# option asked for. The file is matched as text, with every quoted part of a
+# pattern taken literally.
 verify_config() {
     local text
     text=$'\n'"$(<"$1")"$'\n'
@@ -304,6 +533,14 @@ verify_config() {
         die "failed to set the user in the config"
     [ "$ECH_GIVEN" -eq 0 ] || [[ "$text" == *$'\n'"ech_key = \"$ECH_KEY\""$'\n'* ]] ||
         die "failed to set ech_key in the config"
+    [ "$ML_DSA" != 1 ] || [[ "$text" == *$'\n'"ml_dsa_cert = \"$ML_DSA_CERT\""$'\n'"ml_dsa_key = \"$ML_DSA_KEY\""$'\n'* ]] ||
+        die "failed to set ml_dsa_cert and ml_dsa_key in the config"
+    [ "$OBFUSCATION_KEY" != 1 ] || [[ "$text" == *$'\n'"obfuscation_key = \"$OBFUSCATION_VALUE\""$'\n'* ]] ||
+        die "failed to set obfuscation_key in the config"
+    [ "$SNI_GATE" != 1 ] || [[ "$text" == *$'\n'"expected_sni = [\"$SNI\"]"$'\n'* ]] ||
+        die "failed to set expected_sni in the config"
+    [ "$REQUIRE_ECH" != 1 ] || [[ "$text" == *$'\n'"require_ech = true"$'\n'* ]] ||
+        die "failed to set require_ech in the config"
     [[ "$text" != *'replace-me-with-something-long'* ]] ||
         die "the example placeholder password survived; refusing to install this config"
 }
@@ -311,7 +548,7 @@ verify_config() {
 # Asks the volto binary whether it can load the config generated in $1, and ends
 # the run when it cannot.
 #
-# verify_config above only checks that the four substitutions landed. The rest
+# verify_config above only checks that the substitutions landed. The rest
 # of the file is the shipped example, and a binary older than one of its
 # keys refuses the whole file (docs/configuration.md#version-compatibility). On a
 # first install there is no running service to fall back to, so this is the
@@ -337,7 +574,7 @@ check_generated_config() {
                 echo "$ASK_OUTPUT"
                 note "no configuration was written and the service was not started"
                 note "the position above is a line of $EXAMPLE_SRC, which is this"
-                note "config with four values substituted into it"
+                note "config with the values of this run substituted into it"
                 note "(docs/configuration.md, version compatibility, says which key arrived when)"
             } >&2
             die "refusing to install a config volto cannot load"
@@ -518,36 +755,43 @@ check_existing_config() {
     esac
 }
 
-# The port is validated here rather than in the preflight below, because both
-# flags that stop after generating a config reach that generation, and a config
-# naming a port the install path would refuse must not be printed or loaded as
-# if it were installable.
-case "$PORT" in
-    ''|*[!0-9]*) die "port must be a number, got: $PORT" ;;
-esac
-if [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
-    die "port out of range: $PORT"
-fi
+# Every value given is checked here, before the preflight, for two reasons.
+# Both flags that stop after generating a config reach that generation, and a
+# config naming a value the install path would refuse must not be printed or
+# loaded as if it were installable. And --interactive asks its questions only
+# after the values it does not ask for have passed.
+require check_port "$PORT"
+[ "$SNI_GIVEN" -eq 0 ] || require check_sni "$SNI"
+[ "$ECH_GIVEN" -eq 0 ] || require check_ech_public_name "$ECH_PUBLIC_NAME"
+require check_username "$USERNAME"
+require check_password "$PASSWORD"
+for choice in ML_DSA OBFUSCATION_KEY SNI_GATE REQUIRE_ECH; do
+    require check_choice "$choice"
+done
+# An interactive run may still be given the ECH public name, so it makes this
+# check once its questions are answered.
+[ "$INTERACTIVE" -eq 1 ] || require check_require_ech
 
-# The public name is checked here for the same reason, and so that a name the
-# key generator would refuse stops the run before the certificate is made.
-# `volto ech-keygen` applies its own rule when it writes the key (RFC 9849,
-# section 6.1.7); the second test below is the part of that rule the host-name
-# rule above does not have, a last label that reads as a hexadecimal number.
-if [ "$ECH_GIVEN" -eq 1 ]; then
-    if ! is_host_name "$ECH_PUBLIC_NAME" || [[ "${ECH_PUBLIC_NAME##*.}" =~ ^0[xX][0-9A-Fa-f]*$ ]]; then
-        die "the ECH public name must be a host name (letters, digits, hyphens and dots, not ending in a number), got: $ECH_PUBLIC_NAME"
-    fi
-fi
+# A new obfuscation key, base64 of exactly 32 random bytes, which is what the
+# server takes (docs/configuration.md#obfuscation). Into OBFUSCATION_VALUE
+# without a subshell, so a failure ends the run.
+generate_obfuscation_key() {
+    OBFUSCATION_VALUE="$(openssl rand -base64 32)" ||
+        die "openssl failed to generate the obfuscation key"
+    [[ "$OBFUSCATION_VALUE" =~ ^[A-Za-z0-9+/]{43}=$ ]] ||
+        die "openssl printed an obfuscation key that is not base64 of 32 bytes"
+}
 
 # Both flags below stop after the config has been generated, and both reach it
 # through the same temporary file the install path writes. That is what puts
 # generate_config, verify_config and check_generated_config within reach of the
 # test suite, which cannot run the rest of the script.
 if [ "$PRINT_CONFIG" -eq 1 ] || [ "$CHECK_CONFIG" -eq 1 ]; then
+    [ "$INTERACTIVE" -eq 0 ] ||
+        die "--interactive asks the questions of an install; --print-config and --check-config take the choices as options"
     [ -f "$EXAMPLE_SRC" ] || die "missing $EXAMPLE_SRC"
-    check_credentials
     [ -n "$PASSWORD" ] || PASSWORD="$(openssl rand -base64 18)"
+    [ "$OBFUSCATION_KEY" != 1 ] || generate_obfuscation_key
 
     tmp="$(mktemp)"
     # shellcheck disable=SC2064  # $tmp must expand now, not at trap time.
@@ -577,9 +821,8 @@ command -v apt-get >/dev/null 2>&1 ||
 command -v systemctl >/dev/null 2>&1 || die "systemd is required"
 command -v openssl >/dev/null 2>&1 || die "openssl is required (apt install openssl)"
 
-# PORT was validated above, before the flags branch. Both of those paths stop
-# after generating a config, so the check cannot wait until here.
-check_credentials
+# Every value given was checked above, before the flags branch. Both of those
+# paths stop after generating a config, so the checks cannot wait until here.
 
 [ -f "$BINARY" ] || die "no volto binary at $BINARY -- pass --binary PATH (a release tarball unpacks it as ./volto) or build it first: cargo build --release"
 [ -x "$BINARY" ] || die "$BINARY is not executable"
@@ -603,13 +846,128 @@ if [ "$HAD_CONFIG" -eq 1 ] && [ "$PLACE_BINARY" -eq 1 ]; then
     check_existing_config
 fi
 
-# A first install with --ech-public-name has $BINARY generate the key. A volto
-# from before `ech-keygen` cannot, and is refused here, before the certificate
-# is made. The help text is read for the flag, the way ask_binary reads it for
-# --check-config: an old binary may exit 0 on arguments it does not know.
-if [ "$ECH_GIVEN" -eq 1 ] && [ "$HAD_CONFIG" -eq 0 ]; then
-    [[ "$("$BINARY" ech-keygen --help 2>/dev/null || true)" == *--public-name* ]] ||
-        die "$BINARY has no ech-keygen subcommand, so it cannot generate an ECH key: --ech-public-name needs volto 1.6.0 or newer"
+# --- choices ----------------------------------------------------------------
+
+# Yes or no, for the summary.
+yes_no() {
+    if [ "$1" = 1 ]; then echo yes; else echo no; fi
+}
+
+# The questions of --interactive, for every choice of a first install that the
+# options and the environment left open, then the summary and the question
+# whether to go on. Each answer is checked as the option would be, and asked
+# for again with the same reason when it is refused. The answers set the same
+# variables the options set, so the run after this is the one the options
+# would have made.
+ask_choices() {
+    open_terminal
+    printf '%s\n' "==> questions for the install; Enter takes the default in brackets" >&4
+    if [ "$SNI_GIVEN" -eq 0 ]; then
+        until ask "The name on the certificate. Clients send it as SNI. It need not resolve." \
+            "Certificate name (SNI)" "$SNI" && check_sni "$ANSWER"; do show_problem; done
+        SNI="$ANSWER"
+        SNI_GIVEN=1
+    fi
+    if [ "$PORT_GIVEN" -eq 0 ]; then
+        until ask "The UDP port the server listens on." \
+            "UDP port" "$PORT" && check_port "$ANSWER"; do show_problem; done
+        PORT="$ANSWER"
+    fi
+    if [ "$USERNAME_GIVEN" -eq 0 ]; then
+        until ask "The name clients log in with." \
+            "Username" "$USERNAME" && check_username "$ANSWER"; do show_problem; done
+        USERNAME="$ANSWER"
+    fi
+    if [ -z "$PASSWORD" ]; then
+        until ask -s "The password clients log in with. Enter generates one. What you type is not shown." \
+            "Password" generated "" && check_password "$ANSWER"; do show_problem; done
+        PASSWORD="$ANSWER"
+    fi
+    if [ "$ECH_GIVEN" -eq 0 ]; then
+        until ask "With ECH an observer sees this public name and not the certificate name. Enter sets up no ECH." \
+            "ECH public name" none "" && check_ech_answer "$ANSWER"; do show_problem; done
+        if [ -n "$ANSWER" ]; then
+            ECH_PUBLIC_NAME="$ANSWER"
+            ECH_GIVEN=1
+        fi
+    fi
+    if [ "$ECH_GIVEN" -eq 1 ] && [ -z "$REQUIRE_ECH" ]; then
+        until ask "Drop every handshake without ECH. A client then needs the ech-config to connect." \
+            "Require ECH?" no && check_yes_no "$ANSWER"; do show_problem; done
+        REQUIRE_ECH="$ANSWER"
+    fi
+    if [ -z "$SNI_GATE" ]; then
+        until ask "Answer only clients that send the certificate name as SNI. To anyone else the port looks closed." \
+            "Turn on the SNI gate?" no && check_yes_no "$ANSWER"; do show_problem; done
+        SNI_GATE="$ANSWER"
+    fi
+    if [ -z "$ML_DSA" ]; then
+        until ask "Also make an ML-DSA certificate, which a bauta client can pin in place of the classical one." \
+            "Generate an ML-DSA certificate?" no && check_ml_dsa_answer "$ANSWER"; do show_problem; done
+        ML_DSA="$ANSWER"
+    fi
+    if [ -z "$OBFUSCATION_KEY" ]; then
+        until ask "Make a key that keeps bauta's datagrams from looking like QUIC. Only bauta uses it." \
+            "Generate an obfuscation key?" no && check_yes_no "$ANSWER"; do show_problem; done
+        OBFUSCATION_KEY="$ANSWER"
+    fi
+
+    {
+        echo
+        echo "==> the install will use:"
+        note "certificate name: $SNI"
+        note "UDP port:         $PORT"
+        note "username:         $USERNAME"
+        if [ -n "$PASSWORD" ]; then
+            note "password:         as typed"
+        else
+            note "password:         generated"
+        fi
+        note "ECH public name:  ${ECH_PUBLIC_NAME:-none}"
+        note "require ECH:      $(yes_no "$REQUIRE_ECH")"
+        note "SNI gate:         $(yes_no "$SNI_GATE")"
+        note "ML-DSA pair:      $(yes_no "$ML_DSA")"
+        note "obfuscation key:  $(yes_no "$OBFUSCATION_KEY")"
+    } >&4
+    until ask "" "Install with these choices?" yes && check_yes_no "$ANSWER"; do show_problem; done
+    [ "$ANSWER" -eq 1 ] || die "nothing was installed: the choices were not confirmed"
+}
+
+# The answer to the ECH question: empty for no ECH, which --require-ech given
+# beside --interactive refuses, or a public name the binary can make a key for.
+check_ech_answer() {
+    if [ -z "$1" ]; then
+        check_require_ech
+    else
+        check_ech_public_name "$1" && check_ech_keygen
+    fi
+}
+
+# The answer to the ML-DSA question: a yes needs a binary that can make the
+# pair.
+check_ml_dsa_answer() {
+    check_yes_no "$1" || return 1
+    [ "$ANSWER" -eq 0 ] || check_ml_dsa_keygen
+}
+
+# The questions come here: after the checks that need no answer, so a run that
+# would be refused is refused before anything is asked, and before anything is
+# written. The configuration is written on a first install only, so a host
+# that has one is asked nothing.
+if [ "$INTERACTIVE" -eq 1 ]; then
+    if [ "$HAD_CONFIG" -eq 1 ]; then
+        note "--interactive asks nothing here: $CONF exists, and no run rewrites it"
+    else
+        ask_choices
+    fi
+fi
+
+# After the questions, so an answered run is checked the way a run with the
+# same options is.
+require check_require_ech
+if [ "$HAD_CONFIG" -eq 0 ]; then
+    [ "$ECH_GIVEN" -eq 0 ] || require check_ech_keygen
+    [ "$ML_DSA" != 1 ] || require check_ml_dsa_keygen
 fi
 
 # A run with no terminal on stdout is the update timer's (its output goes to
@@ -634,12 +992,10 @@ if [ "$SNI_GIVEN" -eq 0 ] && [ -t 0 ]; then
     [ -z "$answer" ] || SNI="$answer"
 fi
 
-# The name goes into openssl's -subj and -addext arguments and into the printed
-# policy line, where a comma adds a second subjectAltName entry (an IP address
-# among them) and a slash a subject field. So it must be a host name by our
-# rule, which is_host_name states.
-is_host_name "$SNI" ||
-    die "the certificate name must be a host name (letters, digits, hyphens and dots, not ending in a number), got: $SNI"
+# A given name was checked with the other values, and an answered one by
+# ask_choices; this check is for the name typed at the prompt above, and for
+# the default.
+require check_sni "$SNI"
 
 echo "==> installing volto (self-signed, sni=$SNI, port=$PORT)"
 
@@ -844,16 +1200,42 @@ if [ -f "$CONF" ]; then
     # Its content is kept; its owner and mode become those of the new layout.
     chown root:volto "$CONF"
     chmod 0640 "$CONF"
+    # Each first-install option is then a set of steps to make by hand: what
+    # the option does to a new config, as commands for this one.
     if [ "$ECH_GIVEN" -eq 1 ]; then
-        note "--ech-public-name writes nothing on a host that has a config. To add ECH to it:"
-        note "  volto ech-keygen --public-name $ECH_PUBLIC_NAME --out $ECH_KEY"
-        note "  chgrp volto $ECH_KEY && chmod 0640 $ECH_KEY"
-        note "  set ech_key = \"$ECH_KEY\" under [server] in $CONF"
-        note "  systemctl reload $SERVICE_NAME"
+        by_hand --ech-public-name "add ECH to it" \
+            "volto ech-keygen --public-name $ECH_PUBLIC_NAME --out $ECH_KEY" \
+            "chgrp volto $ECH_KEY && chmod 0640 $ECH_KEY" \
+            "set ech_key = \"$ECH_KEY\" under [server] in $CONF" \
+            "systemctl reload $SERVICE_NAME"
         note "then run this script again: it prints the policy line with ech-config"
+    fi
+    if [ "$REQUIRE_ECH" = 1 ]; then
+        by_hand --require-ech "drop every handshake without ECH, once every client has the ech-config" \
+            "set require_ech = true under [security] in $CONF (it needs ech_key)" \
+            "systemctl reload $SERVICE_NAME"
+    fi
+    if [ "$SNI_GATE" = 1 ]; then
+        by_hand --sni-gate "turn on the SNI gate, once every client sends $SNI as SNI" \
+            "set expected_sni = [\"$SNI\"] under [security] in $CONF" \
+            "systemctl reload $SERVICE_NAME"
+    fi
+    if [ "$ML_DSA" = 1 ]; then
+        by_hand --ml-dsa "add an ML-DSA certificate to it" \
+            "volto ml-dsa-keygen --name $SNI --cert $ML_DSA_CERT --key $ML_DSA_KEY" \
+            "set ml_dsa_cert = \"$ML_DSA_CERT\" and ml_dsa_key = \"$ML_DSA_KEY\" under [server] in $CONF" \
+            "systemctl reload $SERVICE_NAME"
+        note "then run this script again: it prints the ML-DSA pin with the bauta configuration file"
+    fi
+    if [ "$OBFUSCATION_KEY" = 1 ]; then
+        by_hand --obfuscation-key "add an obfuscation key to it" \
+            "set obfuscation_key = \"<the output of: openssl rand -base64 32>\" under [server] in $CONF" \
+            "systemctl restart $SERVICE_NAME (a reload does not change the key)"
+        note "then run this script again: it prints the bauta configuration file with the key"
     fi
 else
     [ -n "$PASSWORD" ] || PASSWORD="$(openssl rand -base64 18)"
+    [ "$OBFUSCATION_KEY" != 1 ] || generate_obfuscation_key
 
     # The ECH key comes before the config, because the config names it and the
     # binary is asked below whether it can load that config. A key file left by
@@ -876,6 +1258,26 @@ else
         # file would leave the key unused, and every client that sends ECH out.
         note "$ECH_KEY exists and the new config will not name it, so ECH is off;"
         note "run with --ech-public-name to keep that key in use (the key keeps its own name)"
+    fi
+
+    # The ML-DSA pair comes before the config for the same reason, and a pair
+    # left by an earlier run is kept the same way. ml-dsa-keygen never replaces
+    # a file, so with only one of the two in place it refuses, and the run ends
+    # here. The fingerprint it prints is discarded: the report reads it out of
+    # the certificate, on this run and on every later one.
+    if [ "$ML_DSA" = 1 ]; then
+        refuse_unsafe_entry "$ML_DSA_CERT"
+        refuse_unsafe_entry "$ML_DSA_KEY"
+        if [ -f "$ML_DSA_CERT" ] && [ -f "$ML_DSA_KEY" ]; then
+            note "ML-DSA certificate already exists, keeping it with the name it was made for"
+        else
+            "$BINARY" ml-dsa-keygen --name "$SNI" --cert "$ML_DSA_CERT" --key "$ML_DSA_KEY" >/dev/null ||
+                die "volto ml-dsa-keygen could not write $ML_DSA_CERT and $ML_DSA_KEY; no configuration was written"
+            note "generated an ML-DSA certificate for $SNI"
+        fi
+        chown root:volto "$ML_DSA_CERT" "$ML_DSA_KEY"
+        chmod 0644 "$ML_DSA_CERT"
+        chmod 0640 "$ML_DSA_KEY"
     fi
 
     tmp="$(mktemp)"
@@ -1068,20 +1470,28 @@ if [ -z "$conf_username" ] || [ -z "$conf_password" ]; then
     [ -n "$conf_password" ] || conf_password="<unknown>"
 fi
 
-# The ECH key the config names, if it names one, read the way the user line
-# is. A commented line starts with `#` and does not match, and `ech_previous_key`
-# does not either. The list itself is as private as the password, so the
-# installed binary is asked for it only when a terminal will show it. Anything
-# but a base64 value, which an installed binary from before `ech-config` or an
-# unreadable key file gives, prints as the command that produces the list.
-conf_ech_key=""
-ech_key_line='^[[:space:]]*ech_key[[:space:]]*=[[:space:]]*"([^"]*)"'
-while IFS= read -r line || [ -n "$line" ]; do
-    if [[ "$line" =~ $ech_key_line ]]; then
-        conf_ech_key="${BASH_REMATCH[1]}"
-        break
-    fi
-done <"$CONF" || true
+# Sets CONF_VALUE to the quoted value of the key $1 on the first line of the
+# config that sets it, or to nothing, read the way the user line is. A
+# commented line starts with `#` and does not match, and a key whose name ends
+# in $1, such as `ech_previous_key` for `ech_key`, does not either.
+conf_string() {
+    local line pattern="^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\""
+    CONF_VALUE=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ $pattern ]]; then
+            CONF_VALUE="${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <"$CONF" || true
+}
+
+# The ECH key the config names, if it names one. The list itself is as private
+# as the password, so the installed binary is asked for it only when a terminal
+# will show it. Anything but a base64 value, which an installed binary from
+# before `ech-config` or an unreadable key file gives, prints as the command
+# that produces the list.
+conf_string ech_key
+conf_ech_key="$CONF_VALUE"
 ech_part=""
 if [ -n "$conf_ech_key" ]; then
     ech_list=""
@@ -1090,11 +1500,28 @@ if [ -n "$conf_ech_key" ]; then
     ech_part="ech-config=$ech_list, "
 fi
 
+# The ML-DSA certificate the config names, for its pin. openssl reads the
+# certificate without using its key, so a version that does not know ML-DSA
+# prints the fingerprint too.
+conf_string ml_dsa_cert
+ml_dsa_fingerprint=""
+if [ -n "$CONF_VALUE" ]; then
+    ml_dsa_fingerprint="$(openssl x509 -in "$CONF_VALUE" -noout -fingerprint -sha256 2>/dev/null || true)"
+    [ -n "$ml_dsa_fingerprint" ] || ml_dsa_fingerprint="<unknown>"
+fi
+
+# The obfuscation key the config holds. It is as private as the password, so it
+# is printed under the same rule. A value that is not the base64 of 32 bytes,
+# from a config edited by hand, is a pointer to the config as well.
+conf_string obfuscation_key
+conf_obfuscation_key="$CONF_VALUE"
+
 echo
 echo "==> done"
 echo "service:     $SERVICE_NAME is $status  (journalctl -u $SERVICE_NAME -f)"
 echo "certificate: $fingerprint"
 echo "expires:     $expiry"
+[ -z "$ml_dsa_fingerprint" ] || echo "ml-dsa cert: $ml_dsa_fingerprint"
 echo
 echo "Surge policy line (replace the address if this host is behind a relay):"
 echo
@@ -1123,9 +1550,9 @@ echo
 # SHA-256 the fingerprint above shows in hex, and with a pin it checks nothing
 # else about the certificate.
 #
-# Every value goes through json_string. check_credentials refuses every
-# character a JSON string would need escaped, so for a credential this run
-# accepted the escape changes nothing.
+# Every value goes through json_string. check_username and check_password
+# refuse every character a JSON string would need escaped, so for a credential
+# this run accepted the escape changes nothing.
 fingerprint_b64="<unknown>"
 fingerprint_hex="${fingerprint#*=}"
 if [[ "$fingerprint_hex" =~ ^([0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$ ]]; then
@@ -1159,6 +1586,49 @@ fi
 echo "    }"
 echo "  }"
 echo
+
+# bauta is the one client that uses the obfuscation key, so its configuration
+# file is printed when the config holds one. Each value is one the policy line
+# above shows, under the name bauta's file gives it (docs/bauta.md). None needs
+# a TOML escape: the credentials hold no quote or backslash, and every other
+# value is a host name, hex, base64 or a pointer. bauta takes exactly one of
+# the two pins, so the ML-DSA one is a comment to swap in.
+if [ -n "$conf_obfuscation_key" ]; then
+    shown_obfuscation_key="<as in $CONF>"
+    if [ -t 1 ] && [[ "$conf_obfuscation_key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        shown_obfuscation_key="$conf_obfuscation_key"
+    fi
+    case "$address" in
+        *:*) bauta_address="[$address]:$PORT" ;;
+        *) bauta_address="$address:$PORT" ;;
+    esac
+    echo "bauta configuration file (save it with mode 0600; replace the address if this host is behind a relay):"
+    echo
+    echo "  [server]"
+    echo "  address = \"$bauta_address\""
+    echo "  sni = \"$SNI\""
+    echo "  certificate_sha256 = \"$fingerprint_hex\""
+    [ -z "$ml_dsa_fingerprint" ] ||
+        echo "  # ml_dsa_certificate_sha256 = \"${ml_dsa_fingerprint#*=}\""
+    [ -z "$conf_ech_key" ] || echo "  ech_config = \"$ech_list\""
+    echo "  obfuscation_key = \"$shown_obfuscation_key\""
+    echo
+    echo "  [auth]"
+    echo "  username = \"$shown_username\""
+    echo "  password = \"$shown_password\""
+    echo
+    echo "  [socks5]"
+    echo "  listen = \"127.0.0.1:1080\""
+    echo
+    if [ -n "$ml_dsa_fingerprint" ]; then
+        echo "certificate_sha256 pins the classical certificate and is the default. On a path"
+        echo "with little loss, ml_dsa_certificate_sha256 can take its place: the server's"
+        echo "ML-DSA flight is about twelve datagrams, and each one lost delays the handshake."
+        echo "Set one of the two, not both."
+        echo
+    fi
+fi
+
 echo "Security notes:"
 echo "  * The fingerprint above IS the trust anchor. Carry it to your device over a"
 echo "    channel you trust and type it in yourself. Never use skip-cert-verify instead."
@@ -1168,6 +1638,10 @@ if [ -n "$conf_ech_key" ]; then
     echo "  * Keep the ech-config value as private as the password. The server never"
     echo "    publishes it, and with [security] require_ech = true it answers only a"
     echo "    client that holds it."
+fi
+if [ -n "$conf_obfuscation_key" ]; then
+    echo "  * Keep the obfuscation key as private as the password, and give each server"
+    echo "    a key of its own."
 fi
 echo
 

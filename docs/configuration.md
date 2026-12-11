@@ -73,7 +73,7 @@ The TLS layer refuses the same ClientHellos a second time, in case the gate ever
 
 ### Obfuscation
 
-With `obfuscation_key` set, every UDP datagram between `bauta` and the server is masked, so that a pattern matcher on the path cannot recognise the datagrams as QUIC. After a long header the mask covers every byte but the last 16. After a short header it covers the first 32 bytes, which hold the whole header, and the bytes after them are already the output of QUIC's encryption. No QUIC version, packet type or connection ID stays readable, and every byte on the wire is either masked or already ciphertext. Nothing is added, so a masked datagram has the length of the QUIC datagram it carries. The server tells a masked datagram from a plain one by the datagram itself, so the same port goes on serving every other client as before. A server without the key builds none of this.
+With `obfuscation_key` set, every UDP datagram between `bauta` and the server is masked, so that a pattern matcher on the path cannot recognise the datagrams as QUIC. After a long header the mask covers every byte but the last 16. After a short header it covers the first 32 bytes, which hold the whole header, and the bytes after them are already the output of QUIC's encryption. No QUIC version, packet type or connection ID stays readable, and every byte on the wire is either masked or already ciphertext. Nothing is added, so a masked datagram has the length of the QUIC datagram it carries. The server tells a masked datagram from a plain one by the datagram itself, so the same port goes on serving every other client as before. A server without the key builds none of this. On a first install, `--obfuscation-key` generates the key, writes it and prints a `bauta` configuration file that holds it.
 
 It is not a security layer. Confidentiality and integrity stay those of QUIC and TLS. Someone who learns the key learns only that the datagrams are QUIC.
 
@@ -248,6 +248,8 @@ Each range is refused with a 403 while `allow_private_networks` is `false`. An I
 `expected_sni` is the one key here that changes what an outsider sees rather than what a client may reach. With it set, the UDP port stops answering anybody who cannot name the host: the check runs on the datagram itself, under the QUIC layer, and a handshake that fails it is discarded rather than refused. There is no reply of any kind, no Version Negotiation packet, no `CONNECTION_CLOSE` and no TLS alert, so a scan of the address finds a closed port. The one exception is the TLS alert described under "A name is checked twice" below.
 
 What it is for is a deployment whose address is not the name, such as volto behind a relay, where the port is on an IP that nothing else advertises. What it is *not* is traffic obfuscation: it says nothing about what a connection looks like once one is open, and it does not stop a probe that already knows the name.
+
+On a first install, `--sni-gate` sets `expected_sni` to the certificate name.
 
 **Turning it on is a two-sided change.** Set it to the name on the certificate, and make sure every client sends that name as SNI. Surge does when the policy line names the host; when the policy points at a relay's IP instead, that is the `sni=` parameter (with `server-cert-verify-name=`), which such a deployment already needs. A client that sends the wrong name, or none, gets silence, and silence is indistinguishable from the server being down: no error appears anywhere but this server's debug log. So the two halves belong in the same change window.
 

@@ -25,6 +25,8 @@ mod scripts;
 
 mod config;
 mod ech;
+mod interactive;
+mod options;
 mod report;
 mod secrets;
 mod service;
@@ -52,9 +54,10 @@ fn installer_script() -> PathBuf {
 /// `bash script`, run from the checkout with a null stdin and without any variable the installer
 /// reads from its environment.
 ///
-/// The installer takes `BINARY`, `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME` from
-/// the environment, and `VOLTO_INSTALL_ROOT` relocates it, so a shell that exports one of them
-/// would change every run. A caller sets what it means.
+/// The installer takes `BINARY`, `SNI`, `PORT`, `USERNAME`, `PASSWORD`, `ECH_PUBLIC_NAME`, `ML_DSA`,
+/// `OBFUSCATION_KEY`, `SNI_GATE` and `REQUIRE_ECH` from the environment, `VOLTO_INSTALL_ROOT`
+/// relocates it and `VOLTO_TTY` replaces its terminal, so a shell that exports one of them would
+/// change every run. A caller sets what it means.
 fn installer(script: &Path) -> Command {
     let mut command = Command::new(real_tool("bash"));
     command.arg(script);
@@ -73,7 +76,12 @@ fn in_the_checkout_without_installer_variables(command: &mut Command) {
         "USERNAME",
         "PASSWORD",
         "ECH_PUBLIC_NAME",
+        "ML_DSA",
+        "OBFUSCATION_KEY",
+        "SNI_GATE",
+        "REQUIRE_ECH",
         "VOLTO_INSTALL_ROOT",
+        "VOLTO_TTY",
         "RUST_LOG",
         "JOURNAL_STREAM",
     ] {
@@ -230,6 +238,22 @@ fn configured_root(name: &str, body: &str) -> Scratch {
     root
 }
 
+/// What is in `root`'s `/etc/volto`, by file name.
+fn conf_dir_entries(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root.join("etc/volto"))
+        .expect("the config directory must be readable")
+        .map(|entry| {
+            entry
+                .expect("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 /// The installed binary and unit [`configured_root`] plants.
 const OLD_BINARY: &str = "#!/bin/sh\necho 'volto 0.0.1'\n";
 const OLD_UNIT: &str = "# the installed unit\n";
@@ -331,8 +355,14 @@ fn the_script_documents_itself() {
         "--check-config",
         "--replace-binary",
         "--ech-public-name",
+        "--require-ech",
+        "--sni-gate",
+        "--ml-dsa",
+        "--obfuscation-key",
+        "--interactive",
         "Re-running is safe",
         "sing-box outbound",
+        "bauta configuration file",
     ] {
         assert!(
             usage.contains(expected),

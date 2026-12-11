@@ -3,22 +3,6 @@
 
 use super::*;
 
-/// What is in `root`'s `/etc/volto`, by file name.
-fn conf_dir_entries(root: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(root.join("etc/volto"))
-        .expect("the config directory must be readable")
-        .map(|entry| {
-            entry
-                .expect("a directory entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 /// `--ech-public-name` turns the example's commented `ech_key` line into one that names the key
 /// file the install writes. Without the option the line stays a comment and the config sets no key.
 #[test]

@@ -24,6 +24,7 @@ mod scripts;
 mod decision;
 mod functions;
 mod host;
+mod options;
 mod rollout;
 mod signature;
 mod text;
@@ -47,13 +48,19 @@ fn deploy_script() -> PathBuf {
 
 /// The variables `deploy.sh` reads from its environment or hands on to the bundled installer, which
 /// a run clears so that an operator's shell cannot change it.
-const DEPLOY_ENVIRONMENT: [&str; 12] = [
+const DEPLOY_ENVIRONMENT: [&str; 18] = [
     "TAG",
     "REPO",
     "PASSWORD",
     "SNI",
     "PORT",
     "USERNAME",
+    "ECH_PUBLIC_NAME",
+    "ML_DSA",
+    "OBFUSCATION_KEY",
+    "SNI_GATE",
+    "REQUIRE_ECH",
+    "VOLTO_TTY",
     "BINARY",
     "RUST_LOG",
     "JOURNAL_STREAM",
@@ -184,6 +191,11 @@ fn the_script_documents_itself() {
         "--verify-signature",
         "--sni",
         "--ech-public-name",
+        "--require-ech",
+        "--sni-gate",
+        "--ml-dsa",
+        "--obfuscation-key",
+        "--interactive",
         "Re-running is safe",
     ] {
         assert!(

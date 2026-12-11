@@ -1,0 +1,397 @@
+//! `--interactive`: the questions, their defaults and their checks, the summary and its
+//! confirmation, and the runs that ask nothing.
+//!
+//! The terminal is a file named by `VOLTO_TTY`. A test writes the answers into it, one per line,
+//! and the installer appends its questions after them, so what follows the answers is what the run
+//! wrote to the terminal. A test gives exactly the answers its questions take: past the last one
+//! the installer would read its own questions back as answers. A terminal echoes each answer and
+//! the Enter after it, and a file does not, so there the reason for a refused answer follows the
+//! question's `]: ` on the same line.
+
+use super::*;
+
+/// The question each choice is asked with, in the order they are asked.
+const QUESTIONS: [&str; 10] = [
+    "Certificate name (SNI) [",
+    "UDP port [",
+    "Username [",
+    "Password [",
+    "ECH public name [",
+    "Require ECH? [",
+    "Turn on the SNI gate? [",
+    "Generate an ML-DSA certificate? [",
+    "Generate an obfuscation key? [",
+    "Install with these choices? [",
+];
+
+/// Writes `answers` into the file the run takes for its terminal, runs a full install with
+/// `--interactive`, `args` and `environment` under `root`, and returns the run and what it wrote to
+/// the terminal.
+fn run_interactive(
+    root: &Path,
+    binary: &Path,
+    args: &[&str],
+    environment: &[(&str, &str)],
+    answers: &str,
+) -> (Output, String) {
+    let stubs = plant_root_stubs(root, 0, "active");
+    let terminal = root.join("terminal");
+    fs::write(&terminal, answers).expect("the terminal file must be writable");
+    let mut command = installer(&installer_script());
+    command
+        .args([
+            "--binary",
+            binary.to_str().expect("a UTF-8 path to the binary"),
+            "--interactive",
+        ])
+        .args(args)
+        .env("VOLTO_INSTALL_ROOT", root)
+        .env("VOLTO_TTY", &terminal)
+        .env("PATH", path_with_stubs(&stubs));
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    let output = run_within_deadline(&mut command);
+    let text = fs::read_to_string(&terminal).expect("the terminal file must be readable");
+    let written = text
+        .strip_prefix(answers)
+        .unwrap_or_else(|| panic!("the answers must stay at the start of the file:\n{text}"))
+        .to_owned();
+    (output, written)
+}
+
+/// The installed config of `root`.
+fn installed_config(root: &Path) -> String {
+    fs::read_to_string(root.join("etc/volto/config.toml")).expect("the installed config")
+}
+
+/// The questions of [`QUESTIONS`] that `written` asks, in the order it first asks them.
+fn questions_asked(written: &str) -> Vec<&'static str> {
+    let mut asked: Vec<(usize, &str)> = QUESTIONS
+        .iter()
+        .filter_map(|question| written.find(question).map(|at| (at, *question)))
+        .collect();
+    asked.sort_unstable();
+    asked.into_iter().map(|(_, question)| question).collect()
+}
+
+/// `config` with the password of its user line replaced, so two configs that differ only in a
+/// generated password compare equal.
+fn without_the_password(config: &str) -> String {
+    config
+        .lines()
+        .map(|line| match line.find(", password = \"") {
+            Some(at) if line.starts_with("  { username = ") => {
+                format!("{}, password = <>", &line[..at])
+            }
+            _ => line.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Every question answered: each is asked once, in order, and the install is the one the same
+/// values given as options make. The password is read without being written back, and the summary
+/// does not show it.
+#[test]
+fn every_answer_is_taken_as_the_option_would_be() {
+    let root = host_root("interactive-all");
+
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &[],
+        &[],
+        "volto.test\n4433\nalice\ncorrect-horse-battery\npublic.example\nyes\ny\nYes\nYES\n\n",
+    );
+
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    assert_eq!(questions_asked(&written), QUESTIONS, "{written}");
+    assert!(
+        !written.contains("correct-horse-battery"),
+        "the password was written to the terminal:\n{written}"
+    );
+    for line in [
+        "  password:         as typed",
+        "  ECH public name:  public.example",
+        "  require ECH:      yes",
+        "  ML-DSA pair:      yes",
+    ] {
+        assert!(
+            written.lines().any(|printed| printed == line),
+            "{line:?}:\n{written}"
+        );
+    }
+
+    let config = installed_config(&root);
+    let parsed: Config = toml::from_str(&config).expect("the installed config parses");
+    assert_eq!(parsed.server.listen.port(), 4433);
+    assert_eq!(parsed.auth.users[0].username, "alice");
+    assert_eq!(parsed.auth.users[0].password, "correct-horse-battery");
+    assert_eq!(
+        parsed.server.ech_key.as_deref(),
+        Some(root.join("etc/volto/ech.pem").as_path())
+    );
+    assert!(parsed.security.require_ech);
+    assert_eq!(parsed.security.expected_sni, ["volto.test"]);
+    for prefix in ["ml_dsa_cert = ", "ml_dsa_key = ", "obfuscation_key = "] {
+        assert!(
+            config.lines().any(|line| line.starts_with(prefix)),
+            "no {prefix:?} line:\n{config}"
+        );
+    }
+}
+
+/// Enter on every question installs exactly the config a run with no options installs, apart from
+/// the generated password. `Require ECH?` is not asked, because no ECH was chosen.
+#[test]
+fn enter_on_every_question_is_the_run_without_options() {
+    let root = host_root("interactive-enter");
+    let (output, written) = run_interactive(&root, &real_binary(), &[], &[], &"\n".repeat(9));
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    let mut expected = QUESTIONS.to_vec();
+    expected.retain(|question| *question != "Require ECH? [");
+    assert_eq!(questions_asked(&written), expected, "{written}");
+
+    let plain = host_root("interactive-plain");
+    let stubs = plant_root_stubs(&plain, 0, "active");
+    let output = run_within_deadline(
+        installer(&installer_script())
+            .args([
+                "--binary",
+                real_binary().to_str().expect("a UTF-8 path to the binary"),
+            ])
+            .env("VOLTO_INSTALL_ROOT", &plain)
+            .env("PATH", path_with_stubs(&stubs)),
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+
+    let answered = installed_config(&root).replace(&root.display().to_string(), "<root>");
+    let given = installed_config(&plain).replace(&plain.display().to_string(), "<root>");
+    assert_eq!(
+        without_the_password(&answered),
+        without_the_password(&given)
+    );
+    assert_ne!(
+        answered, given,
+        "each run must generate a password of its own"
+    );
+}
+
+/// A choice given on the command line or in the environment is not asked for again, a 0 in the
+/// environment included; only the rest is.
+#[test]
+fn a_choice_given_is_not_asked_again() {
+    let root = host_root("interactive-mix");
+
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &["--sni", "volto.test", "-u", "alice", "--ml-dsa"],
+        &[("SNI_GATE", "0")],
+        &"\n".repeat(5),
+    );
+
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    assert_eq!(
+        questions_asked(&written),
+        [
+            "UDP port [",
+            "Password [",
+            "ECH public name [",
+            "Generate an obfuscation key? [",
+            "Install with these choices? [",
+        ],
+        "{written}"
+    );
+    let config = installed_config(&root);
+    assert!(
+        config
+            .lines()
+            .any(|line| line.starts_with("ml_dsa_cert = ")),
+        "{config}"
+    );
+    assert!(
+        config.lines().any(|line| line == "#expected_sni = []"),
+        "{config}"
+    );
+    assert!(
+        installed_config(&root).contains("{ username = \"alice\", password = "),
+        "{config}"
+    );
+}
+
+/// The reason an option's value is refused with, out of the run's standard error.
+fn refusal(args: &[&str]) -> String {
+    let (ok, _, stderr) = print_config(args);
+    assert!(!ok, "{args:?} must be refused");
+    stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("error: "))
+        .unwrap_or_else(|| panic!("{args:?}: no error line: {stderr}"))
+        .to_owned()
+}
+
+/// An answer the option's check refuses is asked for again, after the reason that check gives an
+/// option, and the run goes on with the answer that passes.
+#[test]
+fn a_refused_answer_is_asked_again_with_the_options_reason() {
+    let root = host_root("interactive-again");
+
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &[],
+        &[],
+        "a..b\nvolto.test\n99999\nabc\n4433\na:b\nalice\n\n192.0.2.1\n\nmaybe\nno\n\n\n\n",
+    );
+
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    for (args, again) in [
+        (
+            &["--sni", "a..b", "--print-config"][..],
+            "Certificate name (SNI) [",
+        ),
+        (&["-p", "99999"][..], "UDP port ["),
+        (&["-p", "abc"][..], "UDP port ["),
+        (&["-u", "a:b"][..], "Username ["),
+        (&["--ech-public-name", "192.0.2.1"][..], "ECH public name ["),
+    ] {
+        let reason = refusal(args);
+        let at = written
+            .find(&format!("]: {reason}\n"))
+            .unwrap_or_else(|| panic!("the answer refused as {reason:?} was not:\n{written}"));
+        assert!(
+            written[at..].contains(again),
+            "{again} must be asked again after {reason:?}:\n{written}"
+        );
+    }
+    assert!(written.contains("]: answer yes or no\n"), "{written}");
+    assert_eq!(written.matches("UDP port [").count(), 3, "{written}");
+    let parsed: Config = toml::from_str(&installed_config(&root)).expect("parses");
+    assert_eq!(parsed.server.listen.port(), 4433);
+    assert_eq!(parsed.auth.users[0].username, "alice");
+}
+
+/// `--require-ech` given beside `--interactive` makes an empty answer to the ECH question one the
+/// run refuses, with the reason the option gives without it, and an ML-DSA yes on a binary without
+/// `ml-dsa-keygen` is refused with the reason `--ml-dsa` gets there.
+#[test]
+fn an_answer_that_the_other_choices_rule_out_is_asked_again() {
+    let root = host_root("interactive-require-ech");
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &["--require-ech"],
+        &[],
+        &format!("\n\n\n\n\n{ECH_PUBLIC_NAME}\n\n\n\n\n"),
+    );
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    let reason = refusal(&["--require-ech"]);
+    assert!(
+        written.contains(&format!("]: {reason}\n")),
+        "{reason:?}:\n{written}"
+    );
+    assert!(!written.contains("Require ECH? ["), "{written}");
+    let parsed: Config = toml::from_str(&installed_config(&root)).expect("parses");
+    assert!(parsed.security.require_ech && parsed.server.ech_key.is_some());
+
+    let root = host_root("interactive-old-binary");
+    let old = plant_binary_without_the_flag(&root, "volto-old");
+    let (output, written) = run_interactive(
+        &root,
+        &old,
+        &["--sni", "volto.test", "-u", "alice", "-w", "hunter2"],
+        &[],
+        "\n\n\nyes\nno\n\n\n",
+    );
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    assert!(
+        written.contains("no ml-dsa-keygen subcommand")
+            && written.contains("needs volto 2.4.0 or newer"),
+        "{written}"
+    );
+    assert_eq!(
+        written.matches("Generate an ML-DSA certificate? [").count(),
+        2,
+        "{written}"
+    );
+    assert!(
+        installed_config(&root).contains("\n#ml_dsa_cert = "),
+        "the answer that passed was no"
+    );
+}
+
+/// No at the confirmation ends the run before anything is written.
+#[test]
+fn no_at_the_confirmation_writes_nothing() {
+    let root = host_root("interactive-no");
+
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &[],
+        &[],
+        &format!("{}no\n", "\n".repeat(8)),
+    );
+
+    assert!(!output.status.success(), "{}", stdout_of(&output));
+    assert!(written.contains("==> the install will use:"), "{written}");
+    assert!(
+        stderr_of(&output).contains("nothing was installed: the choices were not confirmed"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert_eq!(conf_dir_entries(&root), Vec::<String>::new());
+    assert!(!root.join("usr/local/bin/volto").exists());
+    assert!(!root.join("etc/systemd/system/volto.service").exists());
+}
+
+/// Without a terminal `--interactive` is refused before anything is written, with the way out.
+#[test]
+fn without_a_terminal_interactive_is_refused() {
+    let root = host_root("interactive-no-terminal");
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_within_deadline(
+        installer(&installer_script())
+            .args([
+                "--binary",
+                real_binary().to_str().expect("a UTF-8 path to the binary"),
+                "--interactive",
+            ])
+            .env("VOLTO_INSTALL_ROOT", &root)
+            .env("VOLTO_TTY", root.join("no-such-directory/terminal"))
+            .env("PATH", path_with_stubs(&stubs)),
+    );
+
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{}", stdout_of(&output));
+    assert!(
+        stderr.contains("--interactive needs a terminal")
+            && stderr.contains("give the choices as options instead"),
+        "{stderr}"
+    );
+    assert_eq!(conf_dir_entries(&root), Vec::<String>::new());
+}
+
+/// On a host that has a config, `--interactive` asks nothing, says so, and the run goes on as one
+/// without it. With `--print-config` it is refused, because that flag takes its choices as options.
+#[test]
+fn a_configured_host_and_the_print_flag_ask_nothing() {
+    let root = configured_root("interactive-configured", "");
+    let (output, written) = run_interactive(&root, &real_binary(), &[], &[], "");
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(written, "", "nothing may be asked");
+    assert!(
+        stdout_of(&output).contains("--interactive asks nothing here"),
+        "{}",
+        stdout_of(&output)
+    );
+
+    let (ok, config, stderr) = print_config(&["--interactive"]);
+    assert!(
+        !ok && config.is_empty() && stderr.contains("take the choices as options"),
+        "{stderr}"
+    );
+}

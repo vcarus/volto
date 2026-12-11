@@ -54,6 +54,23 @@ pub(crate) enum Candidate {
     HasNoInterpreter,
 }
 
+/// How the stand-in installer inside a published release answers `--help`, which `deploy.sh` reads
+/// for the options it is about to pass on.
+#[derive(Clone, Copy)]
+pub(crate) enum Installer {
+    /// With the usage text of the checkout's installer.
+    Current,
+    /// With the options of the installer in release v2.3.1, the last one before `--ml-dsa`,
+    /// `--obfuscation-key`, `--sni-gate`, `--require-ech` and `--interactive`.
+    V2_3_1,
+}
+
+/// The option lines of the usage text of `script/install-selfsigned.sh` in release v2.3.1, without
+/// their descriptions.
+const V2_3_1_INSTALLER_OPTIONS: &str = "  -b, --binary PATH\n  -s, --sni NAME\n  -p, --port PORT\n  \
+     -u, --username NAME\n  -w, --password PASS\n  -e, --ech-public-name NAME\n  -f, --force\n      \
+     --replace-binary\n      --print-config\n      --check-config\n  -h, --help";
+
 /// A host for a run of the real install path of `script/deploy.sh`.
 ///
 /// `root` is `VOLTO_DEPLOY_ROOT`. `stubs` holds the commands that need root, a Linux host, systemd
@@ -254,6 +271,18 @@ impl Host {
         mode: u32,
         target: &str,
     ) -> String {
+        self.publish_with_installer(tag, candidate, mode, target, Installer::Current)
+    }
+
+    /// [`Host::publish_for`], with the stand-in installer answering `--help` as `installer` says.
+    pub(crate) fn publish_with_installer(
+        &self,
+        tag: &str,
+        candidate: Candidate,
+        mode: u32,
+        target: &str,
+        installer: Installer,
+    ) -> String {
         let version = tag.trim_start_matches('v');
         let name = format!("volto-{version}-{target}");
         let unpacked = self.staging.join(&name);
@@ -322,10 +351,21 @@ impl Host {
             "# the unit inside the release archive\n",
         )
         .expect("the unit must be writable");
+        // `--help` is a question `deploy.sh` asks before the run, so it is answered and not
+        // recorded: the log holds the runs.
+        let help = match installer {
+            Installer::Current => format!(
+                "exec bash '{}' --help",
+                repo_root().join("script/install-selfsigned.sh").display()
+            ),
+            Installer::V2_3_1 => format!("printf '%s\\n' '{V2_3_1_INSTALLER_OPTIONS}'; exit 0"),
+        };
         write_executable(
             &unpacked.join("script/install-selfsigned.sh"),
             &format!(
-                "#!/bin/sh\nprintf 'VOLTO_INSTALL_ROOT=%s %s\\n' \"$VOLTO_INSTALL_ROOT\" \"$*\" >> '{}'\n\
+                "#!/bin/sh\n\
+                 if [ \"$1\" = --help ]; then {help}; fi\n\
+                 printf 'VOLTO_INSTALL_ROOT=%s %s\\n' \"$VOLTO_INSTALL_ROOT\" \"$*\" >> '{}'\n\
                  printf '%s\\n' \"$PASSWORD\" >> '{}'\n",
                 self.logs.join("installer").display(),
                 self.logs.join("installer-password").display()

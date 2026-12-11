@@ -102,6 +102,10 @@ TAG_WAS_RESOLVED=0
 RELEASE_IS_SIGNED=0
 SIGNED_BY=""
 INSTALL_ARGS=()
+# The options among INSTALL_ARGS, without their values, which the installer of
+# the release is asked about before it is run.
+INSTALL_OPTIONS=()
+INTERACTIVE=0
 # The first-install password, from -w or the environment. It reaches the
 # installer through that call's environment, never through its arguments:
 # /proc/<pid>/cmdline is readable by every local user, /proc/<pid>/environ only
@@ -158,6 +162,22 @@ Options:
                        which then sets up Encrypted Client Hello too. The
                        installer of a release up to v1.8.7 does not know the
                        option and refuses it
+      --require-ech, --sni-gate, --ml-dsa, --obfuscation-key
+                       first install only: passed to install-selfsigned.sh,
+                       which then also requires ECH, turns on the SNI gate,
+                       generates an ML-DSA certificate, or generates an
+                       obfuscation key and prints a bauta configuration file
+                       (install-selfsigned.sh --help says more). The installer
+                       of a release up to v2.3.1 does not know these options,
+                       and this script then stops before it installs anything
+  -i, --interactive    on a first install, ask whether to enable the timer
+                       unless --enable-timer was given, and pass the option to
+                       install-selfsigned.sh, which asks for every choice the
+                       options and the environment left open and asks before
+                       it writes anything. The questions go through the
+                       terminal, so they work under curl | bash. On an
+                       installed host it asks nothing. The installer of a
+                       release up to v2.3.1 does not know the option either
   -w, --password PASS  first install only: passed to install-selfsigned.sh in
                        its environment. On this command line every local user
                        can read it while the run lasts, and sudo records the
@@ -167,10 +187,12 @@ Options:
 
 REPO and TAG can also be given as environment variables, as can the
 install-selfsigned.sh variables (SNI, PORT, USERNAME, PASSWORD,
-ECH_PUBLIC_NAME) on a first install. VOLTO_DEPLOY_ROOT prefixes every install
-path (/usr/local/bin, /etc/volto, /etc/systemd/system) and
-VOLTO_DEPLOY_CANDIDATE names the binary the config check runs; both exist for
---dry-run tests.
+ECH_PUBLIC_NAME, ML_DSA, OBFUSCATION_KEY, SNI_GATE, REQUIRE_ECH) on a first
+install. VOLTO_DEPLOY_ROOT prefixes every install path (/usr/local/bin,
+/etc/volto, /etc/systemd/system) and VOLTO_DEPLOY_CANDIDATE names the binary
+the config check runs; both exist for --dry-run tests. VOLTO_TTY names a file
+--interactive reads its answers from and appends its questions to in place of
+/dev/tty, and exists for the tests too.
 
 Re-running is safe: the version check turns a run with nothing new into a
 no-op, and the first-install path inherits install-selfsigned.sh's guarantees
@@ -559,6 +581,64 @@ check_config_as_the_unit() {
 }
 # <<< mirrored RUST_LOG reader (deploy.sh <-> install-selfsigned.sh) <<<
 
+# >>> mirrored terminal questions (deploy.sh <-> install-selfsigned.sh) >>>
+# The questions of --interactive go through the terminal and not through stdin
+# and stdout: under `curl ... | sudo bash` stdin is this script. VOLTO_TTY
+# names a file to use in its place, and exists for the tests: they write the
+# answers into it, and the questions are appended after them.
+TERMINAL="${VOLTO_TTY:-/dev/tty}"
+ANSWER=""
+PROBLEM=""
+
+# Opens the terminal: descriptor 3 reads the answers and descriptor 4 writes
+# the questions. Ends the run when there is no terminal to open, which is the
+# case under cloud-init, CI and a session without one.
+open_terminal() {
+    # shellcheck disable=SC2094  # Reads from the start, appends at the end.
+    { exec 3<"$TERMINAL" 4>>"$TERMINAL"; } 2>/dev/null ||
+        die "--interactive needs a terminal, and $TERMINAL cannot be opened -- give the choices as options instead (--help lists them)"
+}
+
+# Writes the line $1, unless it is empty, and the question $2 with the default
+# $3 in brackets, then reads the answer into ANSWER. An empty answer is the
+# default: $4 when there is a fourth argument, $3 otherwise. With -s before
+# the arguments the answer is not echoed.
+ask() {
+    local silent=0
+    if [ "$1" = -s ]; then
+        silent=1
+        shift
+    fi
+    [ -z "$1" ] || printf '\n%s\n' "$1" >&4
+    printf '%s [%s]: ' "$2" "$3" >&4
+    if [ "$silent" -eq 1 ]; then
+        IFS= read -r -s -u 3 ANSWER || die "the terminal closed before the question was answered"
+        # The Enter that ended the answer was not echoed either.
+        printf '\n' >&4
+    else
+        IFS= read -r -u 3 ANSWER || die "the terminal closed before the question was answered"
+    fi
+    [ -n "$ANSWER" ] || ANSWER="${4-$3}"
+}
+
+# Writes PROBLEM, the reason a check gave for refusing an answer, before the
+# question is asked again. A question is asked in a loop of the form
+# `until ask ... && check_x "$ANSWER"; do show_problem; done`, where a check
+# takes the answer as $1 and returns 1 with PROBLEM set when it refuses it.
+show_problem() {
+    printf '%s\n' "$PROBLEM" >&4
+}
+
+# Accepts yes or no, and leaves 1 or 0 in ANSWER.
+check_yes_no() {
+    case "$1" in
+        [Yy] | [Yy][Ee][Ss]) ANSWER=1 ;;
+        [Nn] | [Nn][Oo]) ANSWER=0 ;;
+        *) PROBLEM="answer yes or no"; return 1 ;;
+    esac
+}
+# <<< mirrored terminal questions (deploy.sh <-> install-selfsigned.sh) <<<
+
 # Refuses the install when the binary in $1 cannot load this host's config.
 #
 # A binary older than a key in the file refuses the whole file and does not
@@ -699,7 +779,11 @@ while [ $# -gt 0 ]; do
                         VERIFY_ONLY=1; VERIFY_SUMS="$2"; VERIFY_SIG="$3"; shift 3 ;;
         -s|--sni|-p|--port|-u|--username|-e|--ech-public-name)
                         [ $# -ge 2 ] || die "$1 needs a value"
-                        INSTALL_ARGS+=("$1" "$2"); shift 2 ;;
+                        INSTALL_ARGS+=("$1" "$2"); INSTALL_OPTIONS+=("$1"); shift 2 ;;
+        --require-ech|--sni-gate|--ml-dsa|--obfuscation-key)
+                        INSTALL_ARGS+=("$1"); INSTALL_OPTIONS+=("$1"); shift ;;
+        -i|--interactive)
+                        INTERACTIVE=1; INSTALL_ARGS+=("$1"); INSTALL_OPTIONS+=("$1"); shift ;;
         -w|--password)  [ $# -ge 2 ] || die "$1 needs a value"; PASSWORD="$2"; shift 2 ;;
         -h|--help)      usage; exit 0 ;;
         *)              usage >&2; die "unknown option: $1" ;;
@@ -820,6 +904,17 @@ if is_older_version "$VERSION" "$INSTALLED"; then
     note "latest release within a day ('systemctl disable --now $TIMER_NAME.timer' holds it)"
 fi
 
+# --interactive asks about a first install only, which is the run that writes
+# the config. The terminal is opened now, before anything is downloaded, so a
+# run that has none is refused before it has done anything.
+if [ "$INTERACTIVE" -eq 1 ]; then
+    if [ -f "$CONF" ]; then
+        note "--interactive asks nothing here: $CONF exists, and no run rewrites it"
+    elif [ "$DRY_RUN" -eq 0 ]; then
+        open_terminal
+    fi
+fi
+
 # --- download and verify -----------------------------------------------------
 
 # The source this script re-installs itself from; a downloaded release carries a
@@ -858,6 +953,11 @@ elif [ "$DRY_RUN" -eq 1 ]; then
 
     if [ ! -f "$CONF" ]; then
         echo "dry-run: would install $TAG$MISSING"
+        # The installer's first-install options, which a real run passes on.
+        # The password is not among them: it goes in the installer's
+        # environment.
+        [ "${#INSTALL_ARGS[@]}" -eq 0 ] ||
+            echo "dry-run: install-selfsigned.sh would get: ${INSTALL_ARGS[*]}"
     elif [ "$FORCE" -eq 1 ] && [ "$INSTALLED" = "$VERSION" ] && [ -z "$MISSING" ]; then
         # The only decision --force adds: everything else it reaches is already
         # an install or an update, and is reported as one.
@@ -929,6 +1029,30 @@ else
 
     if [ ! -f "$CONF" ]; then
         echo "==> no existing install, running the bundled self-signed installer"
+        # The installer of an older release refuses an option it does not
+        # know only after printing its whole usage text, and the message does
+        # not say that the release is the cause. So its --help is read for
+        # each option first, the way check_config_with reads the binary's, and
+        # an option it does not list ends the run here, before the timer
+        # question and before anything is installed. A long option is listed
+        # followed by a space, a short one by a comma.
+        if [ "${#INSTALL_OPTIONS[@]}" -gt 0 ]; then
+            installer_help="$(bash "$SRC/script/install-selfsigned.sh" --help 2>&1 || true)"
+            for option in "${INSTALL_OPTIONS[@]}"; do
+                [[ "$installer_help" =~ (^|[[:space:]])"$option"([[:space:],]|$) ]] ||
+                    die "the installer in $TAG does not know $option, so nothing was installed -- leave $option out, or name a release whose installer has it with --tag"
+            done
+        fi
+
+        # deploy.sh's own question. The installer asks the rest, then shows its
+        # choices and asks before it writes anything, so an answer of no there
+        # ends this run before the timer is enabled.
+        if [ "$INTERACTIVE" -eq 1 ] && [ "$ENABLE_TIMER" -eq 0 ]; then
+            until ask "A daily timer runs this script again and installs each new release." \
+                "Enable the daily update timer?" yes && check_yes_no "$ANSWER"; do show_problem; done
+            ENABLE_TIMER="$ANSWER"
+        fi
+
         # VOLTO_DEPLOY_ROOT prefixes every path this script decides; the
         # installer has the same seam under its own name, and without this the
         # first-install branch of a run with the deploy root set would write to

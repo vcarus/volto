@@ -8,14 +8,24 @@ Two scripts ship in `script/` and in every release archive. [`script/deploy.sh`]
 
 ### With deploy.sh
 
-On a fresh host, pipe `deploy.sh` from the repository and let it do the downloading. It resolves the newest release, downloads the archive for the host's architecture, verifies the release signature and the checksum, and runs the installer that the archive carries:
+On a fresh host, pipe `deploy.sh` from the repository and let it do the downloading. It resolves the newest release, downloads the archive for the host's architecture, verifies the release signature and the checksum, and runs the installer that the archive carries. The easy way is to have it ask:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
-  sudo bash -s -- --enable-timer --username yourname
+  sudo bash -s -- --interactive
 ```
 
-With stdin a pipe the script never prompts, so each first-install option is either a flag or its default:
+`--interactive` asks for each choice of the table below, with its default in brackets, so Enter on every question installs the defaults. It reads the answers from the terminal, because stdin is the piped script. The password is not echoed. It then shows the choices and asks before anything is written. A run without a terminal is refused with `--interactive`, and an installed host is asked nothing.
+
+The same install can be given as options, with no questions, which is the form for cloud-init and for scripts:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh |
+  sudo bash -s -- --enable-timer --sni volto.internal --username yourname \
+    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key
+```
+
+The two forms mix: `--interactive` asks only for the choices the options and the environment left open. Without `--interactive` the script never prompts, so each first-install option is either a flag or its default:
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -24,9 +34,14 @@ With stdin a pipe the script never prompts, so each first-install option is eith
 | `--username NAME` | `surge` | The proxy user. |
 | `--password PASS` | generated | The proxy password. Leave it out; see below. |
 | `--ech-public-name NAME` | none | Also set up [Encrypted Client Hello](#encrypted-client-hello), with this public name. |
-| `--enable-timer` | off | Install `volto-deploy` and a daily timer that keeps the host on the newest release. |
+| `--require-ech` | off | Drop every handshake without ECH, as under [Requiring ECH](#requiring-ech). Needs `--ech-public-name`. |
+| `--sni-gate` | off | Turn on the [SNI gate](configuration.md#the-sni-gate) for the certificate name. |
+| `--ml-dsa` | off | Also generate [a second chain for ML-DSA](#a-second-chain-for-ml-dsa), for `bauta`. |
+| `--obfuscation-key` | off | Generate an [obfuscation key](configuration.md#obfuscation), and print a `bauta` configuration file with it. |
+| `--enable-timer` | off | Install `volto-deploy` and a daily timer that keeps the host on the newest release. With `--interactive` the default is on. |
+| `--interactive` | off | Ask for every choice above that was not given. |
 
-Each of the first five can also come from the environment as `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME`. `deploy.sh --help` lists every flag.
+The first five can also come from the environment as `SNI`, `PORT`, `USERNAME`, `PASSWORD` and `ECH_PUBLIC_NAME`, and the four yes-or-no choices after them as `REQUIRE_ECH`, `SNI_GATE`, `ML_DSA` and `OBFUSCATION_KEY`, set to `1` for yes or `0` for no. `deploy.sh --help` lists every flag. The installer of a release up to v2.3.1 does not know `--require-ech`, `--sni-gate`, `--ml-dsa`, `--obfuscation-key` or `--interactive`. Given one of them with such a release, `deploy.sh` names the flag and stops before it installs anything. It cannot do the same for the environment variables, which such an installer ignores.
 
 The run ends with the certificate's SHA-256 fingerprint and expiry date, a Surge policy line, and the same server as a sing-box outbound:
 
@@ -35,6 +50,8 @@ volto = masque, 203.0.113.10, 443, sni=volto.internal, server-cert-fingerprint-s
 ```
 
 Paste the line into Surge's `[Proxy]` section, or the JSON object into the `outbounds` array of a sing-box configuration. [Clients](#clients) says what each field does.
+
+With `--obfuscation-key` the run also prints a [`bauta` configuration file](bauta.md#the-configuration-file) for this server. With `--ml-dsa` that file has the ML-DSA pin as a commented second line. The classical pin is the default. The ML-DSA pin suits a path with little loss, because the server's ML-DSA flight is about twelve datagrams. The obfuscation key in that file is printed only to a terminal, as the password is.
 
 **Leave the password out.** The installer then generates 18 random bytes (144 bits, 24 characters) and prints them in the policy line and the outbound when its output is a terminal. Without a terminal (a log file, the journal) both name `/etc/volto/config.toml` in place of the password. A `--password` on the command line is readable by every local user in `/proc/<pid>/cmdline` while the run lasts, and `sudo` records it in its log. To choose a password without that, set it in the environment of a root shell (`sudo -i`, then `read -rs PASSWORD && export PASSWORD`).
 
@@ -85,7 +102,7 @@ To install without the installer, follow the manual steps under [systemd](#syste
 
 ### What the installer does
 
-`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and a terminal is attached, it asks for the certificate name.
+`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and a terminal is attached, it asks for the certificate name. `--interactive` asks for every first-install choice instead, on `/dev/tty`.
 
 It refuses input it cannot carry through unchanged:
 
@@ -97,7 +114,7 @@ Before it installs the generated `config.toml`, it asks the binary being install
 
 `/etc/volto` belongs to root, and the service reads it through its group: the directory is `root:volto` 0750, the config and the key are `root:volto` 0640, and the certificate is `root:volto` 0644. The service user can change nothing in it. Releases before v1.6.0 gave the directory to the `volto` user. `deploy.sh` moves such a host to the new layout on the run after the first update to v1.6.0 or later, because the first update still runs the old copy of the script. A host that stays on the old copy keeps the old layout, which still works.
 
-Re-running is safe. On a host that already has `/etc/volto/config.toml`, the config, the certificate, the user, the binary and the unit are kept, and the service is not restarted. Only a missing binary or unit is installed. Two flags change that:
+Re-running is safe. On a host that already has `/etc/volto/config.toml`, the config, the certificate, the user, the binary and the unit are kept, and the service is not restarted. Only a missing binary or unit is installed. The first-install options from `--ech-public-name` on write nothing there, and the run prints the steps that do the same by hand. Two flags change what a re-run does:
 
 - `--force` regenerates the certificate and reloads the service. It never rewrites `config.toml`, so hand edits survive. The fingerprint changes, and every client has to be given the new one.
 - `--replace-binary` replaces the installed binary. It asks the new binary whether it can load the existing config, keeps the current binary and unit as `.prev`, restarts the service, and puts both back if the service does not stay up. On a host the timer keeps updated, `volto-deploy --tag` is the usual way to change the binary.
@@ -278,6 +295,8 @@ sudo volto ml-dsa-keygen --name volto.internal \
 
 The certificate has the profile of the `openssl req` command under [Self-signed with fingerprint pinning](#self-signed-with-fingerprint-pinning): the name in `--name` as its CN and its one DNS subjectAltName, `CA:FALSE`, `digitalSignature` and `serverAuth`. It is valid for 3650 days, or for the number of days `--days` gives. The key file is PEM PKCS#8. Run as root in `/etc/volto`, the command creates the key file `root:volto` 0640 and the certificate 0644, so no `chown` or `chmod` is needed. It never replaces an existing file, and when either file exists it writes nothing.
 
+On a first install, `--ml-dsa` runs this command with the certificate name and writes `ml_dsa_cert` and `ml_dsa_key`, and the report prints the ML-DSA pin beside the classical one.
+
 The command prints the certificate's SHA-256 fingerprint on stdout, the value for the client, and the expiry date on stderr. Put the date in a calendar, as for the classical certificate.
 
 To read the two values again later, `openssl x509` of any version in use will do, because it reads the certificate without using its key:
@@ -348,6 +367,8 @@ With `[security].require_ech = true`, a handshake that carries no ECH extension 
 
 1. Configure every client with `ech-config` and check that each one connects. The startup and reload lines report `ech=true` once the key is loaded, and each `connection established` line reports `ech=true` for a client that used the list and `ech=false` for one that did not. Wait until no `ech=false` line is left.
 2. Set `require_ech = true` and reload. The reload line then reports `require_ech=true`.
+
+On a first install, `--require-ech` with `--ech-public-name` sets it from the start, which suits a host whose clients all get the list with the rest of their configuration.
 
 A client without `ech-config` then times out without an error message on either side, except this server's debug log, which names the reason for each dropped handshake. That includes every client that cannot be given the list at all: leave `require_ech` off while one of those uses the server. `require_ech` without `server.ech_key` is refused at startup, by `--check-config` and on reload, and so is a reload that removes the key while it is on. A rotation under `require_ech` follows the same steps, and a client holding either key's list connects throughout it.
 

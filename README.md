@@ -89,7 +89,7 @@ The script downloads the newest release for the host's architecture and verifies
 volto = masque, 203.0.113.10, 443, sni=volto.internal, server-cert-fingerprint-sha256=AA:BB:…:FF, username=yourname, password=…
 ```
 
-`--sni`, `--port` and `--password` change the defaults; [Installing](docs/deployment.md#installing) lists every flag, and the routes from a release tarball and from source.
+`--sni`, `--port` and `--password` change the defaults, and `--interactive` asks for each choice in turn instead. [Installing](docs/deployment.md#installing) lists every flag, and the routes from a release tarball and from source.
 
 - **Carry the fingerprint to each client over a channel you trust.** It is the only trust anchor. Never replace it with `skip-cert-verify`. For a certificate from a public CA, see [Certificates](docs/deployment.md#certificates).
 - **Open the UDP port** in any firewall or cloud security group in front of the host.

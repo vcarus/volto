@@ -13,6 +13,9 @@
 # drop-ins only.
 #
 # The checks:
+#   0. The install with every first-install option makes the ECH key, the
+#      ML-DSA pair and the config with their owner and modes, and the report
+#      reads the ML-DSA fingerprint with the host's openssl.
 #   1. `systemctl restart` returns 0, the service is active, and the UDP port
 #      is bound at the moment it returns.
 #   2. With NOTIFY_SOCKET unset by a drop-in, the start fails at the start
@@ -73,10 +76,36 @@ remove_dropin() {
 
 systemctl --version | head -n 1
 
-echo "==> installing $BINARY with script/install-selfsigned.sh"
-sudo env PASSWORD=systemd-check-not-a-secret script/install-selfsigned.sh \
-    --binary "$BINARY" --sni localhost --port "$PORT" --username check
+echo "==> installing $BINARY with script/install-selfsigned.sh and every first-install option"
+# Every option, so the files they make get the real chown and chmod, and the
+# unit's sandbox reads them at start. The checks below need no client, so the
+# SNI gate and require_ech change none of them.
+report="$(sudo env PASSWORD=systemd-check-not-a-secret script/install-selfsigned.sh \
+    --binary "$BINARY" --sni localhost --port "$PORT" --username check \
+    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key)"
+printf '%s\n' "$report"
 active || fail "the service is not active after the install"
+
+echo "==> 0. the options made their files and their keys"
+for entry in "ech.pem 640" "ml-dsa-cert.pem 644" "ml-dsa-key.pem 640" "config.toml 640"; do
+    file="/etc/volto/${entry% *}"
+    got="$(sudo stat -c '%a %U:%G' "$file")" || fail "$file is missing"
+    [ "$got" = "${entry#* } root:volto" ] || fail "$file is $got, not ${entry#* } root:volto"
+done
+config="$(sudo cat /etc/volto/config.toml)"
+for line in 'ech_key = "/etc/volto/ech.pem"' 'ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"' \
+    'ml_dsa_key = "/etc/volto/ml-dsa-key.pem"' 'expected_sni = ["localhost"]' \
+    'require_ech = true'; do
+    grep -qxF "$line" <<<"$config" || fail "the config has no line $line"
+done
+grep -qE '^obfuscation_key = "[A-Za-z0-9+/]{43}="$' <<<"$config" ||
+    fail "the config has no generated obfuscation key"
+# The host's openssl prints the ML-DSA fingerprint. A version that cannot read
+# the certificate would leave <unknown> in the report.
+grep -qE '^ml-dsa cert: (sha256|SHA256) Fingerprint=([0-9A-F]{2}:){31}[0-9A-F]{2}$' <<<"$report" ||
+    fail "the report has no ML-DSA fingerprint"
+grep -qF '  # ml_dsa_certificate_sha256 = "' <<<"$report" ||
+    fail "the report has no bauta file with the ML-DSA pin"
 
 echo "==> 1. systemctl restart returns once the listener is bound"
 sudo systemctl restart "$UNIT" || fail "systemctl restart failed"
