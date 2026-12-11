@@ -52,6 +52,54 @@ struct Path {
     loss_ppm: u32,
 }
 
+/// What one leg did with each packet offered to it: microseconds since `origin`, the length, and
+/// whether the tail drop admitted it.
+#[derive(Clone)]
+struct Record {
+    origin: Instant,
+    packets: Arc<Mutex<Vec<(u64, usize, bool)>>>,
+}
+
+impl Record {
+    fn new(origin: Instant) -> Self {
+        Self {
+            origin,
+            packets: Arc::default(),
+        }
+    }
+
+    /// The share of the bytes offered from `from` to `to` that the tail drop refused.
+    fn dropped_share(&self, from: Instant, to: Instant) -> f64 {
+        // Microseconds of a test run, far inside a `u64`.
+        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+        let window = (from.saturating_duration_since(self.origin).as_micros() as u64)
+            ..(to.saturating_duration_since(self.origin).as_micros() as u64);
+        let (mut offered, mut dropped) = (0, 0);
+        for (at, length, admitted) in self.packets.lock().expect("record lock").iter() {
+            if window.contains(at) {
+                offered += length;
+                if !admitted {
+                    dropped += length;
+                }
+            }
+        }
+        // Byte counts of a test run, far inside an `f64`'s exact range.
+        #[allow(clippy::as_conversions)]
+        let share = dropped as f64 / offered.max(1) as f64;
+        share
+    }
+
+    fn note(&self, length: usize, admitted: bool) {
+        // Microseconds of a test run, far inside a `u64`.
+        #[allow(clippy::as_conversions, clippy::cast_possible_truncation)]
+        let at = self.origin.elapsed().as_micros() as u64;
+        self.packets
+            .lock()
+            .expect("record lock")
+            .push((at, length, admitted));
+    }
+}
+
 /// One leg: loss, a tail-drop queue, a pacer at `path.rate`, then a delay line. `carried` counts
 /// the bytes that leave the delay line.
 fn leg(
@@ -60,6 +108,7 @@ fn leg(
     out: Arc<UdpSocket>,
     to: impl Fn() -> Option<SocketAddr> + Send + 'static,
     carried: Arc<AtomicUsize>,
+    record: Record,
 ) -> mpsc::UnboundedSender<Vec<u8>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (paced_tx, mut paced_rx) = mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
@@ -79,8 +128,10 @@ fn leg(
                     continue;
                 }
                 if queued.load(Ordering::Relaxed) + packet.len() > path.queue {
+                    record.note(packet.len(), false);
                     continue;
                 }
+                record.note(packet.len(), true);
                 queued.fetch_add(packet.len(), Ordering::Relaxed);
                 if in_tx.send(packet).is_err() {
                     return;
@@ -126,21 +177,34 @@ fn leg(
     tx
 }
 
-/// A shaped path in front of `server`; returns the address the client uses and the count of bytes
-/// the path has handed to the client.
-async fn shaper(server: SocketAddr, path: Path) -> (SocketAddr, Arc<AtomicUsize>) {
+/// A shaped path in front of `server`.
+struct Shaped {
+    /// The address the client uses.
+    addr: SocketAddr,
+    /// Bytes the path has handed to the client.
+    delivered: Arc<AtomicUsize>,
+    /// What the leg towards the server did with each packet.
+    up: Record,
+    /// What the leg towards the client did with each packet.
+    down: Record,
+}
+
+async fn shaper(server: SocketAddr, path: Path, origin: Instant) -> Shaped {
     let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind front"));
     let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind back"));
     let addr = front.local_addr().expect("front address");
     let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
 
     let delivered = Arc::new(AtomicUsize::new(0));
+    let up_record = Record::new(origin);
+    let down_record = Record::new(origin);
     let up = leg(
         path,
         0x9e37_79b9_7f4a_7c15,
         back.clone(),
         move || Some(server),
         Arc::default(),
+        up_record.clone(),
     );
     let down = leg(
         path,
@@ -151,6 +215,7 @@ async fn shaper(server: SocketAddr, path: Path) -> (SocketAddr, Arc<AtomicUsize>
             move || *client.lock().expect("client lock")
         },
         delivered.clone(),
+        down_record.clone(),
     );
 
     tokio::spawn(async move {
@@ -170,7 +235,12 @@ async fn shaper(server: SocketAddr, path: Path) -> (SocketAddr, Arc<AtomicUsize>
             }
         }
     });
-    (addr, delivered)
+    Shaped {
+        addr,
+        delivered,
+        up: up_record,
+        down: down_record,
+    }
 }
 
 /// A TCP target that writes without end, as fast as the socket takes it.
@@ -219,6 +289,17 @@ struct Cell {
     bulk_bytes: usize,
     /// Bytes the path handed to the client while the probes ran.
     path_bytes: usize,
+    /// The share of the bytes the server sent while the probes ran that the path dropped.
+    ///
+    /// The client's wait follows this share and not the server's write. A 200 in a dropped packet
+    /// is sent again only when quinn declares that packet lost, 1.25 round trips after it left,
+    /// which is about 225 ms on the regression path. On that path the controller holds its window
+    /// at the 240 kB floor, above the 90 kB of delay and queue the path holds, so about half of
+    /// what the server sends is dropped. The share is printed so a slow client wait can be read
+    /// against it.
+    dropped: f64,
+    /// The same share on the leg towards the server, which carries the requests.
+    dropped_up: f64,
     /// How long the probes ran.
     seconds: f64,
 }
@@ -240,8 +321,9 @@ async fn cell(setup: Setup) -> Cell {
         "[limits]\nmax_targets_per_conn = 512\n{ALLOW_PRIVATE}"
     ))
     .await;
-    let delivered;
-    (server.addr, delivered) = shaper(server.addr, setup.path).await;
+    let shaped = shaper(server.addr, setup.path, Instant::now()).await;
+    server.addr = shaped.addr;
+    let delivered = shaped.delivered;
     let source = spawn_endless_source().await;
     let echo = spawn_echo_target().await;
 
@@ -305,6 +387,8 @@ async fn cell(setup: Setup) -> Cell {
     let seconds = started.elapsed().as_secs_f64();
     let bulk_bytes = received.load(Ordering::Relaxed) - before;
     let path_bytes = delivered.load(Ordering::Relaxed) - delivered_before;
+    let dropped = shaped.down.dropped_share(started, Instant::now());
+    let dropped_up = shaped.up.dropped_share(started, Instant::now());
     for reader in readers {
         reader.abort();
     }
@@ -327,6 +411,8 @@ async fn cell(setup: Setup) -> Cell {
         timeouts,
         bulk_bytes,
         path_bytes,
+        dropped,
+        dropped_up,
         seconds,
     }
 }
@@ -338,7 +424,7 @@ fn report(name: &str, cell: &Cell) {
     #[allow(clippy::as_conversions)]
     let carried = cell.path_bytes as f64 / cell.seconds / 1e6;
     println!(
-        "{name:<36} server 200 write: n={:<3} median {:>4} p90 {:>4} max {:>5} ms, >=5ms {:>2} | client CONNECT to 200: median {:>4} p90 {:>4} max {:>5} | timeouts {} | bulk {goodput:.2} MB/s | path {carried:.2} MB/s",
+        "{name:<36} server 200 write: n={:<3} median {:>4} p90 {:>4} max {:>5} ms, >=5ms {:>2} | client CONNECT to 200: median {:>4} p90 {:>4} max {:>5} | timeouts {} | bulk {goodput:.2} MB/s | path {carried:.2} MB/s | dropped to client {:.0} %, to server {:.0} %",
         cell.writes.len(),
         at(&cell.writes, 0.5),
         at(&cell.writes, 0.9),
@@ -348,6 +434,8 @@ fn report(name: &str, cell: &Cell) {
         at(&cell.waits, 0.9),
         cell.waits.last().copied().unwrap_or(0),
         cell.timeouts,
+        cell.dropped * 100.0,
+        cell.dropped_up * 100.0,
     );
 }
 
