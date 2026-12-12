@@ -357,13 +357,77 @@ fn every_network_call_and_the_timer_service_are_bounded() {
     );
 }
 
-/// A systemd time span in whole minutes (`15min`) or seconds (`15s`, `15`).
+/// A systemd time span in whole hours (`3h`), minutes (`15min`) or seconds (`15s`, `15`).
 fn systemd_seconds(value: &str) -> u64 {
+    if let Some(hours) = value.strip_suffix('h') {
+        return hours.parse::<u64>().expect("whole hours") * 3600;
+    }
     match value.strip_suffix("min") {
         Some(minutes) => minutes.parse::<u64>().expect("whole minutes") * 60,
         None => value
             .trim_end_matches('s')
             .parse()
-            .unwrap_or_else(|_| panic!("{value} is not whole minutes or seconds")),
+            .unwrap_or_else(|_| panic!("{value} is not whole hours, minutes or seconds")),
     }
+}
+
+/// The value of `key=` in the unit text `unit`.
+fn unit_value<'a>(unit: &'a str, key: &str) -> &'a str {
+    unit.lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("the timer service sets no {key}: {unit}"))
+}
+
+/// The timer's service runs again after a run the network did not answer, and only after such a
+/// run, and the retries end.
+///
+/// `RestartForceExitStatus=` names the status the script keeps for that failure, so the two must
+/// agree. There is no `Restart=`: a refusal or a rolled-back update waits for a person. systemd
+/// refuses the start after `StartLimitBurst` starts inside `StartLimitIntervalSec`. A run and the
+/// wait after it take at most `TimeoutStartSec` plus `RestartSec`, so the retries end when the
+/// burst times that sum fits inside the interval. The interval stays under 23 hours, the shortest
+/// time between two timer runs (`OnCalendar=daily` with `RandomizedDelaySec=1h`), so one day's
+/// retries never refuse the next day's run.
+#[test]
+fn the_timer_service_retries_a_network_failure_and_the_retries_end() {
+    let text = fs::read_to_string(repo_root().join("script/deploy.sh"))
+        .expect("the deploy script must be readable");
+    let status = text
+        .lines()
+        .find_map(|line| line.strip_prefix("TEMPORARY_FAILURE="))
+        .expect("the script names the status of a run the network did not answer");
+
+    let start = text
+        .find("cat >\"$TIMER_SERVICE.new\" <<'EOF'\n")
+        .expect("the script writes the timer service from a heredoc");
+    let heredoc = &text[start..];
+    let unit = &heredoc[..heredoc
+        .find("\nEOF")
+        .expect("the timer service heredoc must be closed")];
+
+    assert_eq!(
+        unit_value(unit, "RestartForceExitStatus"),
+        status,
+        "the service must run again after the script's own status for a network failure"
+    );
+    assert!(
+        !unit.lines().any(|line| line.starts_with("Restart=")),
+        "a Restart= line would run every failed update again: {unit}"
+    );
+
+    let burst: u64 = unit_value(unit, "StartLimitBurst")
+        .parse()
+        .expect("StartLimitBurst is a count");
+    let interval = systemd_seconds(unit_value(unit, "StartLimitIntervalSec"));
+    let one_try = systemd_seconds(unit_value(unit, "TimeoutStartSec"))
+        + systemd_seconds(unit_value(unit, "RestartSec"));
+    assert!(
+        burst * one_try < interval,
+        "{burst} runs of at most {one_try} s each do not fit inside StartLimitIntervalSec \
+         ({interval} s), so the start limit would never end the retries"
+    );
+    assert!(
+        interval < 23 * 3600,
+        "StartLimitIntervalSec ({interval} s) reaches the next day's timer run"
+    );
 }

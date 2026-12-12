@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # The shipped unit under a real systemd: readiness, the start timeout and the
-# watchdog (D124).
+# watchdog (D124). Then the update timer's service: which failed runs systemd
+# runs again, and where the retries end.
 #
 # No cargo test can reach these. They need systemd as PID 1, the unit's sandbox
 # and root, so this runs in the `interop` job of .github/workflows/ci.yml, after
@@ -29,6 +30,10 @@
 #      NRestarts grows, and the service is active again under a new main PID.
 #   6. With `WatchdogSec=0` in a drop-in the server's environment has
 #      NOTIFY_SOCKET and no WATCHDOG_USEC.
+#   7. The timer service that script/deploy.sh writes, with a stand-in for the
+#      script and a short RestartSec from a drop-in: after status 75 systemd
+#      runs it again, after status 1 it does not, and with status 75 every time
+#      the start limit ends the runs at StartLimitBurst.
 # On any failure the script prints `systemctl status` and the unit's journal.
 #
 # Usage: tests/systemd-check.sh BINARY
@@ -188,5 +193,83 @@ if grep -q '^WATCHDOG_USEC=' <<<"$environment"; then
     fail "WatchdogSec=0 still gives the server $(grep '^WATCHDOG_USEC=' <<<"$environment")"
 fi
 remove_dropin no-watchdog
+
+echo "==> 7. the update timer's service runs again after status 75 and no other, up to the start limit"
+# From here on `fail` prints this unit. The text is the heredoc of
+# script/deploy.sh, so the settings under test are the ones a host gets. The
+# stand-in counts its runs and exits with its first argument until the run
+# named by its second, and with 0 from then on.
+UNIT=volto-deploy-check
+RETRY_UNIT_FILE=/etc/systemd/system/$UNIT.service
+RETRY_STUB=/usr/local/sbin/volto-deploy-check
+RETRY_COUNT=/run/volto-deploy-check.count
+DROPINS=/etc/systemd/system/$UNIT.service.d
+awk '/TIMER_SERVICE\.new" <<.EOF.$/ { f = 1; next } /^EOF$/ { f = 0 } f' script/deploy.sh |
+    sudo tee "$RETRY_UNIT_FILE" >/dev/null
+grep -q '^RestartForceExitStatus=' "$RETRY_UNIT_FILE" ||
+    fail "the timer service read out of script/deploy.sh has no RestartForceExitStatus"
+status="$(sed -n 's/^TEMPORARY_FAILURE=//p' script/deploy.sh)"
+burst="$(sed -n 's/^StartLimitBurst=//p' "$RETRY_UNIT_FILE")"
+[ -n "$status" ] || fail "script/deploy.sh names no TEMPORARY_FAILURE"
+[ -n "$burst" ] || fail "the timer service sets no StartLimitBurst"
+sudo tee "$RETRY_STUB" >/dev/null <<STUB
+#!/bin/sh
+runs=\$(cat $RETRY_COUNT 2>/dev/null || echo 0)
+runs=\$((runs + 1))
+echo "\$runs" > $RETRY_COUNT
+[ "\$runs" -ge "\$2" ] || exit "\$1"
+STUB
+sudo chmod 0755 "$RETRY_STUB"
+
+runs() { cat "$RETRY_COUNT" 2>/dev/null || echo 0; }
+state() { systemctl show -p ActiveState --value "$UNIT"; }
+result() { systemctl show -p Result --value "$UNIT"; }
+# Sets the stand-in's arguments $1 and $2, clears the run count and the start
+# limit's count, and starts the service. The start reports the first run, which
+# fails in every case here.
+start_retry_unit() {
+    write_dropin stand-in "ExecStart=
+ExecStart=$RETRY_STUB $1 $2
+RestartSec=1"
+    sudo rm -f "$RETRY_COUNT"
+    sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+    sudo systemctl start "$UNIT" || true
+}
+
+start_retry_unit "$status" 2
+deadline=$((SECONDS + 20))
+until [ "$(runs)" = 2 ] && [ "$(state)" = inactive ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+        fail "after status $status the service did not run a second time and end inactive within 20s: $(runs) run(s), $(state)"
+    sleep 1
+done
+# NRestarts is 0 again once the second run has ended, so the run count is the evidence.
+[ "$(result)" = success ] || fail "the second run ended with Result=$(result) and not success"
+echo "status $status: $(runs) runs, $(state), Result=$(result)"
+
+start_retry_unit 1 2
+sleep 5
+[ "$(runs)" = 1 ] || fail "after status 1 the service ran $(runs) times and not once"
+[ "$(state)" = failed ] || fail "after status 1 the service is $(state) and not failed"
+echo "status 1: $(runs) run, $(state)"
+
+start_retry_unit "$status" 1000
+deadline=$((SECONDS + 2 * burst + 20))
+until [ "$(runs)" -ge "$burst" ] && [ "$(state)" = failed ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+        fail "with status $status every time the service did not reach $burst runs and end failed within $((2 * burst + 20))s: $(runs) run(s), $(state)"
+    sleep 1
+done
+# Three more restart delays: a service that were still being run again would have run by now.
+# Result= stays exit-code on systemd 259, so the run count and the state are the evidence.
+sleep 3
+[ "$(runs)" = "$burst" ] ||
+    fail "the start limit ended the runs at $(runs) and not at StartLimitBurst=$burst"
+[ "$(state)" = failed ] || fail "after the start limit the service is $(state) and not failed"
+echo "status $status every time: $(runs) runs, $(state)"
+
+sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+sudo rm -rf "$DROPINS" "$RETRY_UNIT_FILE" "$RETRY_STUB" "$RETRY_COUNT"
+sudo systemctl daemon-reload
 
 echo "==> every check passed"

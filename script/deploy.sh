@@ -198,12 +198,28 @@ Re-running is safe: the version check turns a run with nothing new into a
 no-op, and the first-install path inherits install-selfsigned.sh's guarantees
 (an existing config file, certificate or user is kept as it is). --force is the
 one way to get past that no-op.
+
+Exit status: 0 on success, 75 when the latest-release lookup or a download got
+no answer, which is before anything on the host has changed, and 1 on every
+other failure. The timer's service runs again 10 minutes after a 75, at most 6
+runs in 3 hours.
 USAGE
 }
 
 die() {
     echo "error: $*" >&2
     exit 1
+}
+
+# The status of a run the network did not answer: EX_TEMPFAIL of sysexits.h. The
+# timer's service runs again after this status and after no other
+# (RestartForceExitStatus=), so it is used only before the first change to the
+# host, for a failure that a later run can be free of.
+TEMPORARY_FAILURE=75
+
+die_temporary() {
+    echo "error: $*" >&2
+    exit "$TEMPORARY_FAILURE"
 }
 
 note() {
@@ -863,7 +879,7 @@ else
     # think about on a timer.
     location="$(curl -fsSLI --connect-timeout 10 --max-time 30 -o /dev/null \
         -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" ||
-        die "could not reach github.com to resolve the latest release"
+        die_temporary "could not reach github.com to resolve the latest release"
     TAG="${location##*/}"
     TAG_WAS_RESOLVED=1
     case "$TAG" in
@@ -997,10 +1013,10 @@ else
     echo "==> downloading $NAME.tar.gz ($TAG)"
     curl -fsSL --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 300 \
         -o "$TMP/$NAME.tar.gz" "$BASE/$NAME.tar.gz" ||
-        die "download failed: $BASE/$NAME.tar.gz"
+        die_temporary "download failed: $BASE/$NAME.tar.gz"
     curl -fsSL --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 60 \
         -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" ||
-        die "download failed: $BASE/SHA256SUMS"
+        die_temporary "download failed: $BASE/SHA256SUMS"
 
     # A failed download leaves no file, and verify_release reads that as a
     # release without a signature.
@@ -1189,6 +1205,15 @@ if [ "$ENABLE_TIMER" -eq 1 ] || [ -f "$TIMER_UNIT" ]; then
     # a network download. Without a bound a stalled path holds the daily run
     # indefinitely, and the next tick cannot start.
     #
+    # The timer runs once a day, so a run the network did not answer would
+    # leave the host a day behind. Such a run ends with TEMPORARY_FAILURE, and
+    # RestartForceExitStatus= runs the service again after RestartSec=. There is
+    # no Restart=: a refusal or a rolled-back update waits for a person. The
+    # start limit ends the retries: a run and the wait after it take at most
+    # TimeoutStartSec= plus RestartSec=, 25 minutes, so the seventh start falls
+    # inside the 3 hours and is refused. `systemctl reset-failed` clears the
+    # count for a start by hand.
+    #
     # Both units are written beside their target and renamed over it, as the
     # service's unit is. systemd loads no file whose name ends in .new.
     cat >"$TIMER_SERVICE.new" <<'EOF'
@@ -1196,11 +1221,15 @@ if [ "$ENABLE_TIMER" -eq 1 ] || [ -f "$TIMER_UNIT" ]; then
 Description=Deploy or update volto from the latest GitHub release
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=3h
+StartLimitBurst=6
 
 [Service]
 Type=oneshot
 TimeoutStartSec=15min
 ExecStart=/usr/local/sbin/volto-deploy
+RestartForceExitStatus=75
+RestartSec=10min
 EOF
 
     cat >"$TIMER_UNIT.new" <<'EOF'

@@ -527,7 +527,8 @@ jobs:
 
       # The unit under a real systemd: the start waits for READY=1, a start
       # without it fails at the start timeout, keep-alives pass the unit's
-      # sandbox, and a stopped process is restarted by the watchdog. No cargo
+      # sandbox, a stopped process is restarted by the watchdog, and the update
+      # timer's service runs again after status 75 alone. No cargo
       # test can reach these, and the dev host has no systemd. It needs root,
       # which sudo gives on the runner without a password, and the debug
       # binary `cargo build` above has built. It runs here rather than in the

@@ -1327,3 +1327,80 @@ fn a_looked_up_release_older_than_the_install_is_refused_before_the_download() {
         "the lookup must be the only request: {stderr}"
     );
 }
+
+/// A run the network did not answer ends with status 75, which the timer's service runs again, and
+/// it ends before anything on the host has changed.
+///
+/// The timer runs once a day, so a host whose network is down at that minute would otherwise wait a
+/// day for the release. Two hosts show the two places: one whose latest-release lookup fails, and
+/// one told `--tag` whose download fails. A third shows that a refusal is not such a run: the older
+/// latest release ends with status 1, which the service does not run again.
+#[test]
+fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
+    let lookup = Host::new("retry-lookup", Service::ComesUp);
+    lookup.plant_install();
+    let previous_binary =
+        fs::read_to_string(lookup.bin()).expect("the planted binary must be readable");
+
+    let output = lookup.run(&[]);
+
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(75),
+        "a failed lookup must end with the status the timer's service retries: {stderr}"
+    );
+    assert!(
+        stderr.contains("could not reach github.com to resolve the latest release"),
+        "the run must say what it could not reach: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(lookup.bin()).ok(),
+        Some(previous_binary.clone()),
+        "the installed binary must be untouched: {stderr}"
+    );
+    assert_eq!(
+        lookup.calls("systemctl"),
+        "",
+        "the service must be left alone"
+    );
+
+    let download = Host::new("retry-download", Service::ComesUp);
+    download.plant_install();
+
+    let output = download.run(&["--tag", UNSIGNED_TAG]);
+
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(75),
+        "a failed download must end with the status the timer's service retries: {stderr}"
+    );
+    assert!(
+        stderr.contains("download failed: "),
+        "the run must name the download: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(download.bin()).ok(),
+        Some(previous_binary),
+        "the installed binary must be untouched: {stderr}"
+    );
+    assert_eq!(
+        download.calls("systemctl"),
+        "",
+        "the service must be left alone"
+    );
+
+    let refused = Host::new("retry-refusal", Service::ComesUp);
+    refused.plant_install();
+    refused.mark_latest("v1.3.5");
+
+    let output = refused.run(&[]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a refusal is not a network failure and must not be retried: {}",
+        stderr_of(&output)
+    );
+}
