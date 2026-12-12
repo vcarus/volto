@@ -342,6 +342,39 @@ fn an_expected_name_the_certificate_does_not_cover_is_warned_about() {
     );
 }
 
+/// A name the ML-DSA chain does not cover draws no warning, while the same name missing from the
+/// classical chain still does. Only `bauta` asks for the ML-DSA chain, and it checks a fingerprint
+/// and no name (D146).
+#[test]
+fn a_name_the_ml_dsa_chain_does_not_cover_is_not_warned_about() {
+    let classical = &minted_certificate(&["proxy.example"]);
+    let identity = crate::tls::MlDsaIdentity::generate("other.example", 1).expect("a certificate");
+    let ml_dsa_cert = classical.dir.join("ml-dsa-cert.pem");
+    let ml_dsa_key = classical.dir.join("ml-dsa-key.pem");
+    crate::tls::write_new_ml_dsa_files(&ml_dsa_cert, &ml_dsa_key, &identity)
+        .expect("write the ML-DSA pair");
+    let warnings = parse_with_certificate(
+        &classical.cert,
+        &classical.key,
+        &format!(
+            "ml_dsa_cert = {:?}\nml_dsa_key = {:?}\n\
+             [security]\nexpected_sni = [\"proxy.example\", \"porxy.example\"]",
+            ml_dsa_cert.display().to_string(),
+            ml_dsa_key.display().to_string(),
+        ),
+    )
+    .warnings();
+    let about_names: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.contains("does not cover"))
+        .collect();
+    assert_eq!(about_names.len(), 1, "{warnings:?}");
+    assert!(
+        about_names[0].contains("\"porxy.example\"") && about_names[0].contains("server.cert ="),
+        "{warnings:?}"
+    );
+}
+
 /// Covered names, in any case and with the root dot the gate also ignores, draw nothing; and a
 /// certificate that is not there is the bind's complaint, not this one's.
 #[test]

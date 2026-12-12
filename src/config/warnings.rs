@@ -27,8 +27,8 @@ impl Config {
     /// exists and so they can be asserted on in tests. A warning logged during `load()` would be
     /// written to a subscriber that has not been installed yet, which is nowhere.
     ///
-    /// This opens and parses each certificate chain when `security.expected_sni` is not empty, so
-    /// it is a blocking file read and not only a walk over the parsed configuration.
+    /// This opens and parses `server.cert` when `security.expected_sni` is not empty, so it is a
+    /// blocking file read and not only a walk over the parsed configuration.
     /// `ReloadHandle::reload` calls it before it takes the `ConfigSwap` guard for that reason.
     ///
     /// The warnings come in groups, each from its own function, in this order.
@@ -118,11 +118,19 @@ impl Config {
         }
 
         // A typo in `expected_sni` makes the server silent, and silence is what the gate is for, so
-        // this is the one place the mistake can be noticed. The certificates are read here because
+        // this is the one place the mistake can be noticed. The certificate is read here because
         // this runs before the TLS configuration exists; one that cannot be read is left for the
         // bind to refuse, loudly. `first()` rather than an index keeps the reliance on `load_certs`
         // refusing an empty chain local.
-        for (pair, cert, _) in self.server.pairs() {
+        //
+        // The ML-DSA chain is not judged. Only a client that offers ML-DSA alone gets it (D146),
+        // and the one client that does, `bauta`, checks the leaf's fingerprint and no name, so a
+        // name that chain does not cover fails no handshake.
+        let classical = self
+            .server
+            .pairs()
+            .filter(|&(pair, ..)| pair == crate::tls::Pair::Classical);
+        for (pair, cert, _) in classical {
             if !self.security.expected_sni.is_empty()
                 && let Ok(certs) = crate::tls::load_certs(pair, cert)
                 && let Some(leaf) = certs.first()
