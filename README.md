@@ -7,7 +7,7 @@
 **A MASQUE proxy server in Rust: TCP and UDP tunnels over one HTTP/3 connection, for [Surge](https://nssurge.com)'s `masque` policy and [sing-box](https://sing-box.sagernet.org)'s HTTP/3 `http` outbound.**
 
 [![CI](https://github.com/vcarus/volto/actions/workflows/ci.yml/badge.svg)](https://github.com/vcarus/volto/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/badge/release-v2.4.0-blue)](https://github.com/vcarus/volto/releases/latest)
+[![Release](https://img.shields.io/badge/release-v2.5.0-blue)](https://github.com/vcarus/volto/releases/latest)
 [![MSRV](https://img.shields.io/badge/rust-1.100%2B-blue)](docs/deployment.md#building)
 [![Docs](https://img.shields.io/badge/docs-manual-8da0cb)](https://vcarus.github.io/volto/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
