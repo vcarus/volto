@@ -9,7 +9,7 @@ use super::code::key;
 use super::encoder::Encoder;
 use super::gf::{inverse, mul};
 use super::rule::need;
-use super::{Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, SEQ_MASK, add, distance};
+use super::{Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, Repair, SEQ_MASK, add, distance};
 
 /// A splitmix64 generator, so a test's inputs follow from its seed.
 pub(super) struct Rng(u64);
@@ -133,14 +133,29 @@ impl<'a> Sender<'a> {
             self.next += 1;
             self.now += spacing();
         }
-        for repair in self.encoder.close(self.now, self.age) {
-            let first = usize::try_from(distance(self.start, repair.first)).expect("small");
-            self.sent.push(Sent::Repair {
-                first,
-                size: repair.size,
-                index: repair.index,
-                symbol: repair.symbol.to_vec(),
-            });
+        let start = self.start;
+        let repairs = self.encoder.close(self.now, self.age);
+        self.sent
+            .extend(repairs.map(|repair| Sent::repair(start, &repair)));
+    }
+
+    /// Sends the repairs the last close left for the flow going quiet.
+    fn quiet(&mut self) {
+        let start = self.start;
+        let repairs = self.encoder.quiet();
+        self.sent
+            .extend(repairs.map(|repair| Sent::repair(start, &repair)));
+    }
+}
+
+impl Sent {
+    /// `repair` of a sender from sequence number `start`.
+    fn repair(start: u32, repair: &Repair<'_>) -> Self {
+        Self::Repair {
+            first: usize::try_from(distance(start, repair.first)).expect("small"),
+            size: repair.size,
+            index: repair.index,
+            symbol: repair.symbol.to_vec(),
         }
     }
 }
@@ -326,11 +341,13 @@ impl<'a> Receiver<'a> {
 }
 
 /// Random traffic over a lossy line that reorders: bursts of 1 to 32 sources, R from 1 to 32,
-/// sources outside any burst now and then, ages that cut the window, the sequence numbers across
-/// the wrap. After every delivery the decoder has handed out exactly what the oracle determines.
+/// after some closes the repairs left for the flow going quiet, sources outside any burst now and
+/// then, ages that cut the window, the sequence numbers across the wrap. After every delivery the
+/// decoder has handed out exactly what the oracle determines.
 #[test]
 fn the_decoder_recovers_exactly_what_the_oracle_determines() {
     let ages = [0, 2, 10, 40, 1000].map(Duration::from_millis);
+    let mut quiet_sent = 0;
     for seed in 0..9 {
         let mut rng = Rng::new(seed);
         let count = 2500;
@@ -343,6 +360,7 @@ fn the_decoder_recovers_exactly_what_the_oracle_determines() {
         let start = SEQ_MASK - u32::try_from(rng.within(0..=count)).expect("small");
         let age = ages[rng.within(0..=ages.len() - 1)];
         let mut sender = Sender::new(&datagrams, start, age);
+        let mut quiet = 0;
         while sender.next < count {
             if rng.chance(30) {
                 sender.unprotected();
@@ -352,6 +370,11 @@ fn the_decoder_recovers_exactly_what_the_oracle_determines() {
             let planned = u8::try_from(rng.within(1..=MAX_BURST)).expect("at most 32");
             let spacing = || Duration::from_micros(500 * (seed % 5));
             sender.burst(size, planned, spacing);
+            if rng.chance(300) {
+                let before = sender.sent.len();
+                sender.quiet();
+                quiet += sender.sent.len() - before;
+            }
         }
         // Each datagram is lost at the seed's rate, and delayed by up to 24 places.
         let loss = [50, 150, 300][usize::try_from(seed % 3).expect("small")];
@@ -369,10 +392,13 @@ fn the_decoder_recovers_exactly_what_the_oracle_determines() {
             receiver.take(datagram);
         }
         println!(
-            "seed {seed}: {} of {count} missing at {loss} per mille lost, age {age:?}",
+            "seed {seed}: {} of {count} missing at {loss} per mille lost, age {age:?}, {quiet} \
+             repairs after the close",
             receiver.missing()
         );
+        quiet_sent += quiet;
     }
+    assert!(quiet_sent > 0);
 }
 
 /// A burst alone in its window, k sources and r repairs for k up to 6, under every loss pattern:
@@ -502,10 +528,16 @@ fn a_loss_is_recovered_by_the_next_burst_within_the_age_and_the_run() {
     );
 }
 
-/// Over random schedules of an honest sender, no two repairs whose windows share a source have the
-/// same key, and every window ends with the last source of its burst.
+/// Over random schedules of an honest sender, no two repairs of closes whose windows share a source
+/// have the same key, and every window ends with the last source of its burst.
+///
+/// A repair sent after the close ([`Encoder::quiet`]) can have the key of a repair of the burst
+/// before, whose window meets its own, so it is not sent here. Its equation is still true over its
+/// own window: both ends draw its coefficients from that window's last source and its index. So a
+/// shared key gives at most an equation that depends on the others, never a wrong datagram, which
+/// [`the_decoder_recovers_exactly_what_the_oracle_determines`] holds with such repairs.
 #[test]
-fn repairs_whose_windows_meet_have_distinct_keys() {
+fn the_repairs_of_closes_whose_windows_meet_have_distinct_keys() {
     for seed in 0..20 {
         let mut rng = Rng::new(seed);
         let datagrams: Vec<Vec<u8>> = (0..3000).map(|_| vec![1; 8]).collect();
@@ -667,9 +699,10 @@ fn a_close_whose_window_reaches_back_leaves_repairs_for_the_flow_going_quiet() {
 }
 
 /// A burst sends at most the R the peer asked, at its close and when the flow goes quiet together,
-/// and at least `ceil(R * k / 32)`: for every R from 1 to 32 and every burst size, alone in its
-/// window from the flow's start or after the age, and reaching back over 1 to 63 older sources. So
-/// a full burst at R = 20, which no candidate is, sends 20 and leaves no quiet repair.
+/// at least `ceil(R * k / 32)`, and each index once and below 32: for every R from 1 to 32 and
+/// every burst size, alone in its window from the flow's start or after the age, and reaching back
+/// over 1 to 63 older sources. So a full burst at R = 20, which no candidate is, sends 20 and
+/// leaves no quiet repair.
 #[test]
 fn a_burst_sends_at_most_r_repairs_at_its_close_and_after_it() {
     let (now, age) = (Instant::now(), Duration::from_millis(25));
@@ -692,13 +725,23 @@ fn a_burst_sends_at_most_r_repairs_at_its_close_and_after_it() {
                 let mut encoder = Encoder::default();
                 older(&mut encoder, planned, before, at);
                 pushed(&mut encoder, planned, before, k, now);
-                let sent = closed(&mut encoder, now, age).len() + encoder.quiet().count();
+                let mut indexes: Vec<u8> = closed(&mut encoder, now, age)
+                    .into_iter()
+                    .map(|(_, _, index, _)| index)
+                    .collect();
+                indexes.extend(encoder.quiet().map(|repair| repair.index));
+                let sent = indexes.len();
                 let share =
                     (usize::from(planned) * usize::try_from(k).expect("small")).div_ceil(MAX_BURST);
                 let r = usize::from(planned);
+                let case = format!("R = {planned}, k = {k} after {before} older: {indexes:?}");
+                assert!((share..=r).contains(&sent), "{case}");
+                indexes.sort_unstable();
+                indexes.dedup();
+                assert_eq!(indexes.len(), sent, "distinct: {case}");
                 assert!(
-                    (share..=r).contains(&sent),
-                    "R = {planned}, k = {k} after {before} older: {sent}"
+                    indexes.iter().all(|&index| usize::from(index) < MAX_BURST),
+                    "{case}"
                 );
             }
         }

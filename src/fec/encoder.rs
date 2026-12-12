@@ -170,6 +170,10 @@ impl Encoder {
     /// is at most R, so the burst sends at most R repairs, at the close and after it together, and
     /// no index past 31.
     ///
+    /// The sources of the last burst gain from these repairs fully. A repair of the burst before
+    /// can have the same key (`code::key`), and when its window starts at the same source, a repair
+    /// here adds nothing for that burst's sources unless that earlier repair was lost.
+    ///
     /// The symbols are still in the history, since only a push overwrites a slot, and a push
     /// clears what the close left.
     pub(crate) fn quiet(&mut self) -> impl Iterator<Item = Repair<'_>> {

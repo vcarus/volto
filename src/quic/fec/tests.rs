@@ -1228,6 +1228,60 @@ async fn a_ceiling_of_no_depth_protects_no_burst() {
     assert_eq!((counts.bursts_closed, counts.repairs_sent), (0, 0));
 }
 
+/// Sends a burst of sources of `lens` bytes every `every` for 3 seconds at R = 32, under a ceiling
+/// of 100 KB filled at 200 KB a second, with an age of 10 ms that leaves each burst alone in its
+/// window. The socket refuses the repairs when `refuse` is set. Returns when the first source went
+/// over the ceiling, if one did.
+async fn first_over(lens: &[usize], every: Duration, refuse: bool) -> Option<Duration> {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    on_server.set_ceiling(100_000, 200_000);
+    on_server.set_age(Duration::ZERO);
+    let mut rng = Rng(49);
+    let mut id = 0;
+    let mut elapsed = Duration::ZERO;
+    while elapsed < Duration::from_secs(3) {
+        server.wire.refuse.store(false, Ordering::Relaxed);
+        for &len in lens {
+            id += 1;
+            server
+                .send(CLIENT, &[datagram(&mut rng, id, len)])
+                .expect("the send");
+        }
+        if on_server.tally().counts().sources_over > 0 {
+            return Some(elapsed);
+        }
+        server.wire.refuse.store(refuse, Ordering::Relaxed);
+        tokio::time::advance(every).await;
+        settle().await;
+        server.wire.take();
+        elapsed += every;
+    }
+    None
+}
+
+/// The repairs of a burst drain the ceiling by the bytes they take beyond its sources, which take
+/// 150 KB a second in each case here, under a rate of 200 KB. Bursts of three sources of 1000 bytes
+/// every 20 ms get need(3, 32) = 6 repairs, 3 past their sources, so the bucket loses 100 KB a
+/// second and the flow goes over after about one. Refused, those repairs drain nothing. Full bursts
+/// of 1000 bytes get 32 repairs as long as their sources and drain nothing either. Full bursts of
+/// 31 sources of 100 bytes and one of 1400 get 32 repairs of 1400 bytes, which take 40 KB beyond
+/// their sources, and go over at once.
+#[tokio::test(start_paused = true)]
+async fn repairs_beyond_their_bursts_sources_drain_the_ceiling() {
+    let millis = Duration::from_millis;
+    let over = first_over(&[1000; 3], millis(20), false).await;
+    assert!(
+        over.is_some_and(|over| (millis(900)..=millis(1100)).contains(&over)),
+        "{over:?}"
+    );
+    assert_eq!(first_over(&[1000; 3], millis(20), true).await, None);
+    assert_eq!(first_over(&[1000; 32], millis(200), false).await, None);
+    let mut mixed = [100; 32];
+    mixed[7] = 1400;
+    let over = first_over(&mixed, millis(30), false).await;
+    assert!(over.is_some_and(|over| over <= millis(200)), "{over:?}");
+}
+
 /// A full burst, a burst of three whose repairs the socket refuses, five sources with R = 0 and
 /// four over a ceiling of no depth. The full burst's 32 repairs each cover its 32 sources.
 #[tokio::test(start_paused = true)]
@@ -1490,6 +1544,55 @@ async fn a_burst_that_opens_during_the_quiet_wait_closes_on_time() {
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
     assert_eq!(opened(&on_server, &server.wire.take()).1, [(0, 36, 0)]);
+}
+
+/// A flow dropped while its quiet repairs are pending sends nothing more: its timer ends with it.
+#[tokio::test(start_paused = true)]
+async fn a_flow_dropped_with_quiet_repairs_pending_sends_nothing_more() {
+    let (server, _client, on_server, _on_client) = pair(32, 32);
+    let mut rng = Rng(46);
+    short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
+    drop(on_server);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert!(server.wire.take().is_empty());
+}
+
+/// The close fixes how many quiet repairs follow it: with R set to 0 or to 8 before they are due,
+/// the two it left still go.
+#[tokio::test(start_paused = true)]
+async fn the_quiet_repairs_keep_the_count_their_close_left() {
+    for repairs in [0, 8] {
+        let (server, _client, on_server, _on_client) = pair(32, 32);
+        let mut rng = Rng(47);
+        short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
+        on_server.set_repairs(repairs);
+        tokio::time::advance(Duration::from_millis(25)).await;
+        settle().await;
+        assert_eq!(
+            opened(&on_server, &server.wire.take()).1,
+            [(0, 35, 3), (0, 35, 4)],
+            "R = {repairs}"
+        );
+    }
+}
+
+/// Quiet repairs the socket refuses are counted as refused, and neither as sent nor as extra.
+#[tokio::test(start_paused = true)]
+async fn refused_quiet_repairs_are_counted_as_refused_alone() {
+    let (server, _client, on_server, _on_client) = pair(32, 32);
+    let mut rng = Rng(48);
+    short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
+    server.wire.refuse.store(true, Ordering::Relaxed);
+    tokio::time::advance(Duration::from_millis(25)).await;
+    settle().await;
+    let counts = on_server.tally().counts();
+    let repairs = (
+        counts.repairs_sent,
+        counts.repairs_extra,
+        counts.repairs_refused,
+    );
+    assert_eq!(repairs, (35, 0, 2));
 }
 
 /// On an end that puts no datagram longer than 1400 bytes on the wire, a source of 1386 bytes is

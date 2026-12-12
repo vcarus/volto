@@ -263,22 +263,26 @@ fn peek(flow: &Flow) -> Option<u8> {
     answer
 }
 
-/// A flow that receives 30 sources a [`SETTLING_PERIOD`] from its start, too few for any to settle
-/// within one tick, is read every [`SETTLING_PERIOD`] until its rule answers, and the first answer
-/// is asked for within a [`SETTLING_PERIOD`] of the fates that made it.
+/// A flow that receives 10 sources a [`SETTLING_PERIOD`] from its start, just above
+/// [`SETTLING_SOURCES`] and too few for any to settle within one tick, is read every
+/// [`SETTLING_PERIOD`] until its rule answers, and the first answer is asked for within a
+/// [`SETTLING_PERIOD`] of the fates that made it.
+///
+/// Each batch arrives half a period after a tick, at a fixed instant: a sleep rounds up to the
+/// timer's millisecond, and sleeps of their own would drift onto a tick before the rule answers.
 #[tokio::test]
 async fn a_flow_receiving_slowly_from_its_start_is_read_every_settling_period() {
     let (flow, task) = paused_client_loop().await;
     let start = Instant::now();
     let mut next = 0;
     let answer = loop {
-        tokio::time::sleep(SETTLING_PERIOD / 2).await;
-        arrive(&flow, next..next + 30, 10);
-        next += 30;
+        let halves = 2 * next / 10 + 1;
+        tokio::time::sleep_until(start + SETTLING_PERIOD * halves / 2).await;
+        arrive(&flow, next..next + 10, 10);
+        next += 10;
         if let Some(answer) = peek(&flow) {
             break answer;
         }
-        tokio::time::sleep(SETTLING_PERIOD / 2).await;
     };
     assert_ne!(answer, 0);
     let fed = Instant::now();
@@ -309,6 +313,32 @@ async fn the_first_answer_is_asked_for_within_a_settling_period_then_once_a_peri
     let after = asked_at(&flow, second).await - answered;
     assert!(after.abs_diff(PERIOD) <= STEP, "{after:?}");
     task.abort();
+}
+
+/// A flow whose peer sends 8 datagrams a second, too few for its rule to answer within a minute,
+/// is read once a [`PERIOD`], though a newer source arrived before each tick.
+#[tokio::test]
+async fn a_flow_receiving_8_datagrams_a_second_is_read_once_a_period() {
+    let (flow, task) = paused_client_loop().await;
+    for seq in 1..=80 {
+        tokio::time::sleep(PERIOD / 8).await;
+        arrive(&flow, seq..seq + 1, 10);
+    }
+    let read = readings(&flow);
+    assert!((10..=12).contains(&read), "{read}");
+    task.abort();
+}
+
+/// The advance of the newest source is counted modulo the sequence space, and from the flow's
+/// first source, 0, when none arrived before.
+#[test]
+fn the_settling_rate_is_read_across_the_wrap() {
+    let last = (1 << crate::fec::SEQ_BITS) - 1;
+    assert!(settling(Some(last - 3), Some(4), SETTLING_PERIOD));
+    assert!(!settling(Some(last - 3), Some(3), SETTLING_PERIOD));
+    assert!(settling(None, Some(79), PERIOD));
+    assert!(!settling(None, Some(78), PERIOD));
+    assert!(!settling(None, None, SETTLING_PERIOD));
 }
 
 /// A number the client cannot join ends the extension, not the connection.

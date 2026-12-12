@@ -68,11 +68,15 @@ impl Fields {
                 size,
                 index,
                 length,
-            } => (
-                length,
-                1,
-                u64::from(size - 1) << INDEX_BITS | u64::from(index),
-            ),
+            } => {
+                // An index of 32 or more would spill into the size field and name another window.
+                debug_assert!(usize::from(index) < MAX_BURST, "index {index}");
+                (
+                    length,
+                    1,
+                    u64::from(size - 1) << INDEX_BITS | u64::from(index),
+                )
+            }
         };
         let mut word = kind;
         word = word << FLOW_BITS | u64::from(self.flow);

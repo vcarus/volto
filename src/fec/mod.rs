@@ -61,7 +61,7 @@ fn sub(seq: u32, n: u32) -> u32 {
 }
 
 /// How many sequence numbers `later` is past `earlier`, modulo the sequence space.
-fn distance(earlier: u32, later: u32) -> u32 {
+pub(crate) fn distance(earlier: u32, later: u32) -> u32 {
     later.wrapping_sub(earlier) & SEQ_MASK
 }
 

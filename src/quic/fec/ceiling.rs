@@ -1,10 +1,18 @@
-//! The ceiling on the rate a flow's repairs protect: a token bucket over the flow's own sources.
+//! The ceiling on a flow's repairs: a token bucket over the flow's sources and over the bytes its
+//! repairs take beyond them.
 //!
 //! The bucket holds at most its depth in bytes, fills at its rate and is drained by every source
-//! the flow sends, never below zero. The flow is over the ceiling from the moment a source finds
-//! the bucket short of its length until the bucket holds half its depth again. A burst opens only
-//! while the flow is not over the ceiling. Each flow has its own depth and rate, [`DEPTH`] and
-//! [`RATE`] until the caller sets others.
+//! the flow sends, never below zero. The repairs of a burst, at its close and after it, drain it by
+//! the bytes they take beyond those of the burst's own sources. A burst's share of repairs is at
+//! most its count of sources, so only the repairs past the share, or repairs as long as an older,
+//! longer source of their window, drain it. A refused repair drains nothing. The flow is over the
+//! ceiling from the moment a drain finds the bucket short of its length until the bucket holds half
+//! its depth again. A burst opens only while the flow is not over the ceiling. Each flow has its
+//! own depth and rate, [`DEPTH`] and [`RATE`] until the caller sets others.
+//!
+//! So a flow's repair bytes are at most the bytes the bucket let through: its depth, and its rate
+//! from then on, with the slack of one burst. That is the burst open when the bucket ran short,
+//! whose later sources and repairs still go out and drain only what the bucket holds.
 //!
 //! Half the depth bounds how long a flow over the ceiling must stay under the rate before it is
 //! protected again: `depth / 2 / rate` seconds from empty with nothing sent. A pause shorter than
@@ -58,8 +66,8 @@ impl Bucket {
         self.bytes = self.bytes.min(self.depth);
     }
 
-    /// Drains a source of `len` bytes sent at `now`, and returns whether the flow is over the
-    /// ceiling with it.
+    /// Drains `len` bytes sent at `now`, and returns whether the flow is over the ceiling with
+    /// them.
     pub(super) fn drain(&mut self, len: usize, now: Instant) -> bool {
         self.fill(now);
         let len = f64::from(u32::try_from(len).unwrap_or(u32::MAX));

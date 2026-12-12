@@ -14,11 +14,13 @@
 //! back its repairs reach ([`Flow::set_age`]), and the connection's remote address, at once at the
 //! start and again whenever it changed. It sends a [`Message::Report`] when its rule's answer
 //! ([`Flow::reading`]) changed. The first tick is at once and the second [`SETTLING_PERIOD`]
-//! later. Each one after is [`SETTLING_PERIOD`] later while the rule has not yet answered and a
-//! newer source of the peer's arrived since the tick before, and [`PERIOD`] later otherwise. So
-//! an idle flow, or one whose rule answered, wakes once a [`PERIOD`], and a flow that starts
-//! receiving is read every [`SETTLING_PERIOD`] from the next tick until its rule first answers. The
-//! rule is read on the tick and never from the receive path, which stays free of the stream.
+//! later. Each one after is [`SETTLING_PERIOD`] later while the rule has not yet answered and the
+//! peer's newest source advanced since the tick before by [`SETTLING_SOURCES`] or more for each
+//! [`SETTLING_PERIOD`] between the two, and [`PERIOD`] later otherwise. So a flow is read every
+//! [`SETTLING_PERIOD`] only while its peer sends fast enough for the rule to answer within
+//! seconds, and only until it first answers. An idle flow, a sparse one, and one whose rule
+//! answered wake once a [`PERIOD`]. The rule is read on the tick and never from the receive path,
+//! which stays free of the stream.
 //!
 //! The client's first REPORT goes at once, with the count its table remembers ([`Flow::first_ask`])
 //! and the ceiling it asks for what it receives. The server remembers nothing of a client. The
@@ -50,13 +52,18 @@ pub(crate) use super::message::PROTOCOL;
 /// [`SETTLING_PERIOD`] applies.
 const PERIOD: Duration = Duration::from_secs(1);
 
-/// How often a loop reads them while its rule has not yet answered and a newer source of the peer's
-/// arrived since the last tick. It bounds the time from the rule's first answer to the REPORT that
-/// carries it: at 700 datagrams a second, at most 70 datagrams on a flow that was already
-/// receiving, and at most one [`PERIOD`] more when the traffic began after a silence. Its cost: a
-/// flow whose rule has not answered and whose peer sends only a keep-alive every few seconds gets
-/// one tick of this period after each, and is back at [`PERIOD`] after it.
+/// How often a loop reads them while its rule has not yet answered and the peer's sources arrive
+/// at [`SETTLING_SOURCES`] a period or faster. It bounds the time from the rule's first answer to
+/// the REPORT that carries it: at 700 datagrams a second, at most 70 datagrams on a flow that was
+/// already receiving, and at most one [`PERIOD`] more when the traffic began after a silence. A
+/// flow whose peer sends fewer is read once a [`PERIOD`], however long its rule takes.
 const SETTLING_PERIOD: Duration = Duration::from_millis(100);
+
+/// The fewest of the peer's sources per [`SETTLING_PERIOD`] that keep a loop at that period. The
+/// rule answers from 512 settled fates (`MIN_FATES` of `crate::fec`'s rule), which at this rate
+/// take 6.4 seconds and settle within about 7. So the rule of a flow below it needs more than six
+/// seconds, and a tick a [`PERIOD`] delays its first answer by under a sixth of that.
+const SETTLING_SOURCES: u32 = 8;
 
 /// How long an end waits for a write of a message, and the client for the server's FLOW. A message
 /// is a few bytes, so a peer that takes none in this time is not reading the stream.
@@ -261,9 +268,9 @@ impl<'a> Control<'a> {
         let stopped = self.writer.stopped();
         tokio::pin!(stopped);
         let mut tick = ticks(Instant::now(), PERIOD);
-        // Whether the rule has answered, and the newest source at the last tick: `None` before the
-        // first tick, so the loop starts fast.
-        let (mut answered, mut newest) = (false, None);
+        // Whether the rule has answered, and the time and the newest source of the last tick:
+        // `None` before the first tick, so the loop starts fast.
+        let (mut answered, mut last) = (false, None);
         let mut peer = None;
         // Whether the client holds the flow: on the server, from the client's first REPORT on.
         let mut held = matches!(end, End::Client(_));
@@ -276,15 +283,18 @@ impl<'a> Control<'a> {
                     }
                     let reading = flow.reading();
                     answered |= reading.repairs.is_some();
-                    let grew = newest != Some(reading.newest);
-                    let period = if !answered && grew {
+                    let now = Instant::now();
+                    let fast = last.is_none_or(|(at, newest)| {
+                        settling(newest, reading.newest, now - at)
+                    });
+                    let period = if !answered && fast {
                         SETTLING_PERIOD
                     } else {
                         PERIOD
                     };
-                    newest = Some(reading.newest);
+                    last = Some((now, reading.newest));
                     if period != tick.period() {
-                        tick = ticks(Instant::now() + period, period);
+                        tick = ticks(now + period, period);
                     }
                     let changed = reading.repairs.filter(|&repairs| asked != Some(repairs));
                     if let Some(repairs) = changed {
@@ -359,6 +369,18 @@ impl<'a> Control<'a> {
         self.writer.reset(code);
         self.reader.stop_receiving(code);
     }
+}
+
+/// Whether the peer's newest source went from `before` to `after` in `elapsed` at a rate of
+/// [`SETTLING_SOURCES`] a [`SETTLING_PERIOD`] or more. A flow's first source is 0, so `None`
+/// stands for the number before it; the count is taken modulo the sequence space.
+fn settling(before: Option<u32>, after: Option<u32>, elapsed: Duration) -> bool {
+    let advanced = match (before, after) {
+        (_, None) => 0,
+        (None, Some(after)) => after + 1,
+        (Some(before), Some(after)) => crate::fec::distance(before, after),
+    };
+    SETTLING_PERIOD * advanced >= elapsed * SETTLING_SOURCES
 }
 
 /// Ticks every `period` from `start`; a late tick moves the ones after it.

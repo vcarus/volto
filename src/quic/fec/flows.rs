@@ -497,10 +497,12 @@ impl Shared {
                 sender.burst = Some(Burst {
                     opened: now,
                     route: route.clone(),
+                    paid: 0,
                 });
                 self.opened.notify_one();
             }
-            if sender.burst.is_some() {
+            if let Some(burst) = &mut sender.burst {
+                burst.paid += datagram.len();
                 sender.encoder.push(sender.next, datagram, now);
                 sender.counts.sources_protected += 1;
                 if sender.encoder.is_full() {
@@ -537,7 +539,7 @@ impl Shared {
             sender.close(self, now);
         }
         if sender.quiet.as_ref().is_some_and(|quiet| quiet.due <= now) {
-            sender.quiet(self);
+            sender.quiet(self, now);
         }
     }
 }
@@ -577,18 +579,22 @@ pub(super) struct Route {
 pub(super) struct Burst {
     opened: Instant,
     route: Route,
+    /// The bytes of the burst's sources, which its repairs may take without draining the ceiling.
+    paid: usize,
 }
 
-/// The repairs a close left for the flow going quiet: when they go unless a source goes first, and
-/// the route of the burst they belong to.
+/// The repairs a close left for the flow going quiet: when they go unless a source goes first, the
+/// route of the burst they belong to, and what the close's repairs left of the burst's `paid`.
 struct Quiet {
     due: Instant,
     route: Route,
+    paid: usize,
 }
 
 /// The repairs of one call, framed in the sender's `scratch`.
 struct Framed {
-    /// The length of each on the wire, 0 when there are none.
+    /// The length of each on the wire, 0 when there are none: its trailer and a body as long as
+    /// the longest source of its window.
     each: usize,
     /// The sources their window covers.
     size: u8,
@@ -635,36 +641,41 @@ impl Sender {
     /// through the socket of its last source. If the close left repairs for the flow going quiet,
     /// they are due one age after `now`, the age this close used for its window.
     fn close(&mut self, flow: &Shared, now: Instant) {
-        let Some(Burst { route, .. }) = self.burst.take() else {
+        let Some(Burst {
+            route, mut paid, ..
+        }) = self.burst.take()
+        else {
             return;
         };
         self.counts.bursts_closed += 1;
         let framed = frame_repairs(flow, self.encoder.close(now, self.age), &mut self.scratch);
-        self.transmit(&route, &framed);
+        self.transmit(&route, &framed, &mut paid, now);
         if self.encoder.has_quiet() {
             let due = now + self.age;
-            self.quiet = Some(Quiet { due, route });
+            self.quiet = Some(Quiet { due, route, paid });
         }
     }
 
-    /// Sends the repairs the last close left for the flow going quiet, through the route of their
-    /// burst.
-    ///
-    /// The ceiling bounds them as it bounds a close's repairs. The bucket drains only by sources,
-    /// and a close sends its repairs whatever the bucket holds by then: the bound is that a burst
-    /// opens only while the flow is not over the ceiling. These repairs belong to such a burst, at
-    /// most two more for it, so they are not drained either.
-    fn quiet(&mut self, flow: &Shared) {
-        let Some(Quiet { route, .. }) = self.quiet.take() else {
+    /// Sends the repairs the last close left for the flow going quiet at `now`, through the route
+    /// of their burst.
+    fn quiet(&mut self, flow: &Shared, now: Instant) {
+        let Some(Quiet {
+            route, mut paid, ..
+        }) = self.quiet.take()
+        else {
             return;
         };
         let framed = frame_repairs(flow, self.encoder.quiet(), &mut self.scratch);
-        self.transmit(&route, &framed);
+        self.transmit(&route, &framed, &mut paid, now);
     }
 
-    /// Sends the repairs framed in `scratch` through `route`, as one transmit of equal segments
-    /// where the socket takes several. A repair the socket refuses is counted and dropped.
-    fn transmit(&mut self, route: &Route, framed: &Framed) {
+    /// Sends the repairs framed in `scratch` through `route` at `now`, as one transmit of equal
+    /// segments where the socket takes several. A repair the socket refuses is counted and dropped.
+    /// The bodies of those the socket takes are paid from `paid` as far as it goes, and drain the
+    /// ceiling by the rest (`super::ceiling`). They go out whatever the bucket holds: a drain that
+    /// finds it short puts the flow over the ceiling, so no burst opens after this one until it
+    /// refills, and the ceiling's bound allows for the one burst.
+    fn transmit(&mut self, route: &Route, framed: &Framed, paid: &mut usize, now: Instant) {
         let each = framed.each;
         if each == 0 {
             return;
@@ -683,8 +694,13 @@ impl Sender {
             let ordinary = framed.ordinary.saturating_sub(before).min(count);
             let extra = u64::try_from(count - ordinary).unwrap_or(u64::MAX);
             before += count;
+            let bodies = count * (each - TRAILER_LEN);
             let count = u64::try_from(count).unwrap_or(u64::MAX);
             if route.socket.try_send(&transmit).is_ok() {
+                if bodies > *paid {
+                    self.ceiling.drain(bodies - *paid, now);
+                }
+                *paid = paid.saturating_sub(bodies);
                 self.counts.repairs_sent += count;
                 self.counts.repairs_extra += extra;
                 self.counts.covered += count * u64::from(framed.size);
