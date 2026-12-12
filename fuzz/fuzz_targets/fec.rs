@@ -13,6 +13,13 @@
 //!
 //! Oracles beyond "no panic": a recovered datagram is 1 to 1500 bytes long, and no sequence number
 //! is recovered twice or after its source arrived.
+//!
+//! The same records also reach the receive path of the socket layer, `volto::quic::FecReceiving`,
+//! each as one datagram framed for the layer's one flow. A record the layer cannot frame (a body
+//! too short to end in a nonce, a k of 0 or above 32, an index of 32 or more) goes in as its raw
+//! bytes, which carry no trailer. Bit 1 of the header sends any record raw. The oracle: the layer
+//! hands up a raw datagram unchanged, a framed source without its trailer, no framed repair, and
+//! then exactly what a second decoder fed only the framed records recovers, in its order.
 
 #![no_main]
 
@@ -20,6 +27,7 @@ use std::collections::HashSet;
 
 use libfuzzer_sys::fuzz_target;
 use volto::FecDecoder;
+use volto::quic::FecReceiving;
 
 /// The size of the 25-bit sequence space.
 const SPACE: u32 = 1 << 25;
@@ -32,21 +40,44 @@ const MAX_DATAGRAM: usize = 1500;
 
 fuzz_target!(|data: &[u8]| {
     let mut decoder = FecDecoder::default();
+    let mut mirror = FecDecoder::default();
+    let mut layer = FecReceiving::new();
     let mut seen = HashSet::new();
     let mut input = data;
     while let Some((&header, rest)) = input.split_first() {
         input = rest;
         let seq = (BASE + u32::from(u16(&mut input))) % SPACE;
+        let raw = header & 2 != 0;
         let recovered = if header & 1 == 0 {
             let datagram = bytes(&mut input);
             if (1..=MAX_DATAGRAM).contains(&datagram.len()) {
                 seen.insert(seq);
             }
+            let mut expected = vec![datagram.to_vec()];
+            let mut wire = datagram.to_vec();
+            if !raw && datagram.len() >= FecReceiving::NONCE_LEN {
+                wire = layer.source(seq, datagram);
+                expected.extend(mirror.source(seq, datagram).map(|(_, d)| d.to_vec()));
+            }
+            assert_eq!(through(&mut layer, wire), up(expected));
             decoder.source(seq, datagram).collect::<Vec<_>>()
         } else {
             let k = byte(&mut input);
             let index = byte(&mut input);
             let symbol = bytes(&mut input);
+            let frames = !raw
+                && symbol.len() >= FecReceiving::REPAIR_MIN
+                && (1..=32).contains(&k)
+                && index < 32;
+            let (mut wire, mut expected) = (symbol.to_vec(), vec![symbol.to_vec()]);
+            if frames {
+                wire = layer.repair(seq, k, index, symbol);
+                expected = mirror
+                    .repair(seq, k, index, symbol)
+                    .map(|(_, d)| d.to_vec())
+                    .collect();
+            }
+            assert_eq!(through(&mut layer, wire), up(expected));
             decoder.repair(seq, k, index, symbol).collect::<Vec<_>>()
         };
         for (seq, datagram) in recovered {
@@ -62,6 +93,17 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 });
+
+/// What the layer hands up for `wire`, received as one datagram.
+fn through(layer: &mut FecReceiving, mut wire: Vec<u8>) -> Vec<Vec<u8>> {
+    let stride = wire.len().max(1);
+    layer.receive(&mut wire, stride)
+}
+
+/// What goes up for `expected`: an empty datagram is no datagram.
+fn up(expected: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    expected.into_iter().filter(|d| !d.is_empty()).collect()
+}
 
 fn byte(input: &mut &[u8]) -> u8 {
     let Some((&first, rest)) = input.split_first() else {

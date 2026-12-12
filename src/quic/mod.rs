@@ -5,6 +5,7 @@
 mod cid;
 mod client;
 mod close;
+mod fec;
 #[cfg(target_os = "macos")]
 mod nw;
 mod obfuscation;
@@ -15,6 +16,8 @@ mod socket;
 mod transport;
 
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
+#[doc(hidden)]
+pub use fec::FecReceiving;
 #[doc(hidden)]
 pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;

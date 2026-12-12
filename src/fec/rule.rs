@@ -29,7 +29,7 @@ const TARGET_PERCENT: usize = 2;
 const REPAIRS_PER_RECOVERY: usize = 12;
 
 /// The most repairs per full block: one per source, so any half of a block's symbols recover it.
-const MOST: u8 = 32;
+pub(crate) const MOST: u8 = 32;
 
 /// The repairs per full block the rule chooses from, smallest first and `MOST` last; steps of 8
 /// above 16, where the loss of the lines sits, and halvings below.
@@ -50,6 +50,8 @@ pub(crate) struct Fates {
     fates: VecDeque<bool>,
     /// When each batch of `fates` was recorded and how many it holds, oldest first.
     batches: VecDeque<(Instant, usize)>,
+    /// The sequence numbers settled as arrived and as lost since the start, never reset.
+    settled: (u64, u64),
 }
 
 impl Fates {
@@ -58,6 +60,7 @@ impl Fates {
             pending: None,
             fates: VecDeque::with_capacity(KEPT),
             batches: VecDeque::new(),
+            settled: (0, 0),
         }
     }
 
@@ -85,9 +88,17 @@ impl Fates {
         let ahead = distance(pending.highest, seq);
         let before = self.fates.len();
         for d in (REORDER.saturating_sub(ahead)..pending.known).rev() {
-            self.fates.push_back(pending.arrived >> d & 1 == 1);
+            let arrived = pending.arrived >> d & 1 == 1;
+            self.fates.push_back(arrived);
+            if arrived {
+                self.settled.0 += 1;
+            } else {
+                self.settled.1 += 1;
+            }
         }
-        let skipped = usize::try_from(ahead.saturating_sub(REORDER)).map_or(KEPT, |n| n.min(KEPT));
+        let skipped = ahead.saturating_sub(REORDER);
+        self.settled.1 += u64::from(skipped);
+        let skipped = usize::try_from(skipped).map_or(KEPT, |n| n.min(KEPT));
         self.fates.extend(std::iter::repeat_n(false, skipped));
         pending.arrived = pending.arrived.checked_shl(ahead).unwrap_or(0) | 1;
         pending.known = REORDER.min(pending.known + ahead);
@@ -109,6 +120,12 @@ impl Fates {
                 self.batches.pop_front();
             }
         }
+    }
+
+    /// How many sequence numbers were settled as arrived and as lost since the start. A source the
+    /// decoder recovered did not arrive by itself, so it is among the lost.
+    pub(crate) fn settled(&self) -> (u64, u64) {
+        self.settled
     }
 
     /// The fates recorded at most `MAX_AGE` before `now`, oldest first.

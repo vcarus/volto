@@ -128,15 +128,18 @@ fn carry(
     mut fates: impl Iterator<Item = bool>,
 ) -> usize {
     let mut receiver = Receiver::new(sent, start);
-    let mut encoder = Encoder::new(repairs);
+    let mut encoder = Encoder::default();
     let (mut first, mut target) = (start, size());
     for (seq, datagram) in (0..).map(|n| add(start, n)).zip(sent) {
+        if encoder.sources() == 0 {
+            encoder.open(repairs);
+        }
         encoder.push(datagram);
         if fates.next().expect("enough fates") {
             receiver.source(seq);
         }
         if usize::from(encoder.sources()) == target {
-            for repair in encoder.close(repairs) {
+            for repair in encoder.close() {
                 if fates.next().expect("enough fates") {
                     receiver.repair(first, repair.k, repair.index, repair.symbol);
                 }
@@ -181,12 +184,13 @@ proptest! {
 fn block(sent: &[Vec<u8>], r: u8, survives: impl Fn(u8) -> bool) {
     let k = u8::try_from(sent.len()).expect("at most 32");
     let planned = u8::try_from(usize::from(r) * MAX_K / usize::from(k)).expect("at most 32");
-    let mut encoder = Encoder::new(planned);
+    let mut encoder = Encoder::default();
+    encoder.open(planned);
     for datagram in sent {
         encoder.push(datagram);
     }
     let repairs: Vec<(u8, Vec<u8>)> = encoder
-        .close(0)
+        .close()
         .map(|repair| {
             assert_eq!(repair.k, k);
             (repair.index, repair.symbol.to_vec())
@@ -274,14 +278,15 @@ fn datagrams(count: usize, seed: u64) -> Vec<Vec<u8>> {
 #[ignore = "a measurement, not a check"]
 fn encode_speed() {
     let datagram = vec![0x5a; 1400];
-    let mut encoder = Encoder::new(32);
+    let mut encoder = Encoder::default();
     let blocks = 2000;
     let begin = std::time::Instant::now();
     for _ in 0..blocks {
+        encoder.open(32);
         for _ in 0..MAX_K {
             encoder.push(&datagram);
         }
-        std::hint::black_box(encoder.close(32).count());
+        std::hint::black_box(encoder.close().count());
     }
     let seconds = begin.elapsed().as_secs_f64();
     let megabytes = f64::from(blocks * 32 * 1400) / 1e6;

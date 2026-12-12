@@ -8,12 +8,13 @@ use super::*;
 
 /// Encodes `sent` as one block that plans `planned` repairs, and returns them as index and symbol.
 fn encode(sent: &[Vec<u8>], planned: u8) -> Vec<(u8, Vec<u8>)> {
-    let mut encoder = Encoder::new(planned);
+    let mut encoder = Encoder::default();
+    encoder.open(planned);
     for datagram in sent {
         encoder.push(datagram);
     }
     encoder
-        .close(0)
+        .close()
         .map(|repair| (repair.index, repair.symbol.to_vec()))
         .collect()
 }

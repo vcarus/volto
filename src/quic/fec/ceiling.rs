@@ -1,0 +1,73 @@
+//! The ceiling on the rate a flow's repairs protect: a token bucket over the flow's own sources.
+//!
+//! The bucket holds at most its depth in bytes, fills at its rate and is drained by every source
+//! the flow sends, never below zero. The flow is over the ceiling from the moment a source finds
+//! the bucket short of its length until the bucket holds half its depth again. A block opens only
+//! while the flow is not over the ceiling. Each flow has its own depth and rate, [`DEPTH`] and
+//! [`RATE`] until the caller sets others.
+//!
+//! Half the depth bounds how long a flow over the ceiling must stay under the rate before it is
+//! protected again: `depth / 2 / rate` seconds from empty with nothing sent. A pause shorter than
+//! that inside a download does not bring protection back.
+
+use std::time::Instant;
+
+/// The depth a flow starts with: the size of a burst that stays protected whole when the flow
+/// starts from rest. A page load of a few megabytes does; a download does not.
+pub(super) const DEPTH: u32 = 4_000_000;
+
+/// The rate in bytes a second a flow starts with: the sustained rate under which a flow stays
+/// protected.
+pub(super) const RATE: u32 = 1_000_000;
+
+#[derive(Debug)]
+pub(super) struct Bucket {
+    depth: f64,
+    rate: f64,
+    bytes: f64,
+    at: Instant,
+    over: bool,
+}
+
+impl Bucket {
+    /// A full bucket of [`DEPTH`] filled at [`RATE`], at `now`.
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            depth: f64::from(DEPTH),
+            rate: f64::from(RATE),
+            bytes: f64::from(DEPTH),
+            at: now,
+            over: false,
+        }
+    }
+
+    /// Makes the bucket `depth` bytes deep, filled at `rate` bytes a second from `now`; what it
+    /// holds is cut to the new depth. A depth of 0 protects no block.
+    pub(super) fn set(&mut self, depth: u32, rate: u32, now: Instant) {
+        self.fill(now);
+        self.depth = f64::from(depth);
+        self.rate = f64::from(rate);
+        self.bytes = self.bytes.min(self.depth);
+    }
+
+    /// Drains a source of `len` bytes sent at `now`, and returns whether the flow is over the
+    /// ceiling with it.
+    pub(super) fn drain(&mut self, len: usize, now: Instant) -> bool {
+        self.fill(now);
+        let len = f64::from(u32::try_from(len).unwrap_or(u32::MAX));
+        if self.bytes >= self.depth / 2.0 {
+            self.over = false;
+        }
+        if self.bytes < len {
+            self.over = true;
+        }
+        self.bytes = (self.bytes - len).max(0.0);
+        self.over
+    }
+
+    fn fill(&mut self, now: Instant) {
+        let filled = now.saturating_duration_since(self.at).as_secs_f64() * self.rate;
+        self.bytes = (self.bytes + filled).min(self.depth);
+        self.at = self.at.max(now);
+    }
+}

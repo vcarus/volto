@@ -8,11 +8,6 @@
 //! turns those fates into the repairs per full block the sender should plan. The code is in
 //! [`code`], over the field in [`gf`].
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the socket layer of the next commit uses it")
-)]
-
 mod code;
 mod decoder;
 mod encoder;
@@ -22,25 +17,27 @@ mod rule;
 mod tests;
 
 pub use decoder::Decoder;
+pub(crate) use encoder::Encoder;
+pub(crate) use rule::{Fates, MOST, repairs};
 
 /// The width of a sequence number. The wire trailer packs a type bit, a 12-bit flow number, the
 /// sequence number and, for a repair, k - 1 and the repair index (5 bits each) into 48 bits.
-const SEQ_BITS: u32 = 25;
+pub(crate) const SEQ_BITS: u32 = 25;
 
 /// The largest sequence number; sequence numbers wrap to 0 after it.
 const SEQ_MASK: u32 = (1 << SEQ_BITS) - 1;
 
 /// The most sources in a block.
-const MAX_K: usize = 32;
+pub(crate) const MAX_K: usize = 32;
 
 /// The longest datagram, above any path MTU the flow is carried on.
-const MAX_DATAGRAM: usize = 1500;
+pub(crate) const MAX_DATAGRAM: usize = 1500;
 
 /// The longest symbol: the longest datagram and its length field.
 const MAX_SYMBOL: usize = MAX_DATAGRAM + 2;
 
 /// `seq` plus `n`, modulo the sequence space.
-fn add(seq: u32, n: u32) -> u32 {
+pub(crate) fn add(seq: u32, n: u32) -> u32 {
     seq.wrapping_add(n) & SEQ_MASK
 }
 

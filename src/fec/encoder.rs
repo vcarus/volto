@@ -3,12 +3,12 @@
 use super::code::{coefficient, fold};
 use super::{MAX_DATAGRAM, MAX_K};
 
-/// The open block of a sender: one accumulator per planned repair, and no source.
+/// The open block of a sender: one accumulator per planned repair.
 ///
 /// Each source is folded into every accumulator as it is pushed, so a block costs `MAX_K` buffers
 /// of at most `MAX_SYMBOL` bytes, about 47 KiB, whatever its sources.
 pub(crate) struct Encoder {
-    /// The repairs the open block plans if it fills, 0..=32.
+    /// The repairs the open block plans if it fills, 0..=32; 0 until a block is opened.
     repairs: u8,
     /// The sources pushed into the open block.
     sources: u8,
@@ -27,18 +27,26 @@ pub(crate) struct Repair<'a> {
     pub(crate) symbol: &'a [u8],
 }
 
-impl Encoder {
-    /// An encoder whose first block plans `repairs` repairs when full.
-    pub(crate) fn new(repairs: u8) -> Self {
-        assert!(usize::from(repairs) <= MAX_K);
+impl Default for Encoder {
+    fn default() -> Self {
         Self {
-            repairs,
+            repairs: 0,
             sources: 0,
             rows: vec![Vec::new(); MAX_K],
         }
     }
+}
+
+impl Encoder {
+    /// Opens a block that plans `repairs` repairs, 1 to 32, when full; the open block holds no
+    /// source.
+    pub(crate) fn open(&mut self, repairs: u8) {
+        assert!(self.sources == 0 && (1..=MAX_K).contains(&usize::from(repairs)));
+        self.repairs = repairs;
+    }
 
     /// The sources the open block holds.
+    #[cfg(test)]
     pub(crate) fn sources(&self) -> u8 {
         self.sources
     }
@@ -64,14 +72,13 @@ impl Encoder {
         self.sources += 1;
     }
 
-    /// Closes the open block and opens the next, which plans `next` repairs when full.
+    /// Closes the open block; the next is opened by [`Encoder::open`].
     ///
     /// A block of k sources yields `ceil(repairs * k / 32)` repairs, which is at most k.
-    pub(crate) fn close(&mut self, next: u8) -> impl Iterator<Item = Repair<'_>> {
-        assert!(usize::from(next) <= MAX_K);
+    pub(crate) fn close(&mut self) -> impl Iterator<Item = Repair<'_>> {
         let k = std::mem::take(&mut self.sources);
-        let count = (usize::from(self.repairs) * usize::from(k)).div_ceil(MAX_K);
-        self.repairs = next;
+        let count =
+            (usize::from(std::mem::take(&mut self.repairs)) * usize::from(k)).div_ceil(MAX_K);
         (0..)
             .zip(&self.rows[..count])
             .map(move |(index, row)| Repair {

@@ -124,6 +124,15 @@ const CLIENT_IDS_LABEL: &[u8] = b"volto obfuscation client connection ids";
 /// The HKDF label of the HMAC key of `bauta`'s first connection IDs.
 const FIRST_IDS_LABEL: &[u8] = b"volto obfuscation first connection ids";
 
+/// The HKDF label of the AES-256 key that masks the fields of an FEC trailer (`super::fec`).
+const FEC_FIELDS_LABEL: &[u8] = b"volto fec trailer fields";
+
+/// The HKDF label of the AES-256 key of an FEC trailer's check.
+const FEC_CHECK_LABEL: &[u8] = b"volto fec trailer check";
+
+/// The HKDF label of the AES-256 key that masks the body of an FEC repair.
+const FEC_BODY_LABEL: &[u8] = b"volto fec repair body";
+
 /// Longer than any endpoint lives, and short enough that quinn's `last + min_reset_interval` cannot
 /// overflow. std's `Instant` on macOS and on Linux holds the seconds since boot in an `i64`
 /// (`CLOCK_UPTIME_RAW` and `CLOCK_MONOTONIC`), and this adds 2^32 seconds, about 136 years, to it.
@@ -140,6 +149,12 @@ pub(crate) struct Keys {
     client_ids: u64,
     /// The HMAC-SHA256 key of `bauta`'s first connection IDs.
     first_ids: hmac::Key,
+    /// The AES-256 key that masks the fields of an FEC trailer.
+    pub(super) fec_fields: EncryptingKey,
+    /// The AES-256 key of an FEC trailer's check.
+    pub(super) fec_check: EncryptingKey,
+    /// The AES-256 key that masks the body of an FEC repair.
+    pub(super) fec_body: EncryptingKey,
 }
 
 impl Keys {
@@ -149,23 +164,21 @@ impl Keys {
     }
 
     /// The keys derived from the bytes of a configured key, as [`Keys::new`] derives them.
-    fn derive(key: &[u8; OBFUSCATION_KEY_LEN]) -> Self {
+    pub(super) fn derive(key: &[u8; OBFUSCATION_KEY_LEN]) -> Self {
         // No salt: the configured key is uniformly random already, so the extraction has nothing to
         // even out.
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(key);
-        let mut mask = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
-        expand(&prk, MASK_LABEL, &mut *mask);
         let mut clients = Zeroizing::new([0; 8]);
         expand(&prk, CLIENT_IDS_LABEL, &mut *clients);
         let mut first = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
         expand(&prk, FIRST_IDS_LABEL, &mut *first);
-        let mask = UnboundCipherKey::new(&AES_256, &*mask)
-            .and_then(EncryptingKey::ctr)
-            .expect("32 bytes are an AES-256 key");
         Self {
-            mask,
+            mask: aes_256_ctr(&prk, MASK_LABEL),
             client_ids: u64::from_le_bytes(*clients),
             first_ids: hmac::Key::new(hmac::HMAC_SHA256, &*first),
+            fec_fields: aes_256_ctr(&prk, FEC_FIELDS_LABEL),
+            fec_check: aes_256_ctr(&prk, FEC_CHECK_LABEL),
+            fec_body: aes_256_ctr(&prk, FEC_BODY_LABEL),
         }
     }
 
@@ -212,6 +225,15 @@ impl fmt::Debug for Keys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Keys(<redacted>)")
     }
+}
+
+/// The AES-256 counter-mode key HKDF-Expand of `prk` under `label` gives.
+fn aes_256_ctr(prk: &hkdf::Prk, label: &[u8]) -> EncryptingKey {
+    let mut key = Zeroizing::new([0; OBFUSCATION_KEY_LEN]);
+    expand(prk, label, &mut *key);
+    UnboundCipherKey::new(&AES_256, &*key)
+        .and_then(EncryptingKey::ctr)
+        .expect("32 bytes are an AES-256 key")
 }
 
 /// HKDF-Expand of `prk` under `label` into `out`.

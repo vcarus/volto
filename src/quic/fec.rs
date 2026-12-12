@@ -1,0 +1,338 @@
+//! Forward error correction on the wire between `bauta` and the server: the socket layer that
+//! frames the datagrams of protected flows, sends repairs for them, and recovers what the path
+//! lost.
+//!
+//! The layer sits on the runtime's socket, under the mask of `super::obfuscation`, on both ends. It
+//! sees the datagrams as they go on the wire and knows nothing of QUIC. The code itself, its blocks
+//! and the rule for how many repairs to ask for are `crate::fec`.
+//!
+//! # On the wire
+//!
+//! Every datagram of a protected flow ends in a trailer of [`TRAILER_LEN`] bytes: eight masked
+//! bytes, then six bytes of check. Before masking, the eight are two bytes that are zero in a
+//! source and hold a repair's length field, then one big-endian 48-bit number: a type bit (0
+//! source, 1 repair), the flow number (12 bits), the sequence number (25 bits), then 10 bits that
+//! are zero in a source and hold k - 1 and the repair's index (5 bits each) in a repair. They are
+//! XORed with the first eight bytes of the AES-256-CTR keystream whose IV is the nonce, the
+//! [`NONCE_LEN`] bytes before the trailer. The check is the first six bytes of the keystream, under
+//! a second key, whose IV is the nonce XORed with the eight plain bytes followed by eight zero
+//! bytes. The keys are derived from the obfuscation key by HKDF, with labels of their own.
+//!
+//! A source on the wire is the datagram the layer above sent, then its trailer. A repair is its
+//! symbol without the length field (as long as the block's longest source), masked under a third
+//! key ([`trailer::mask_body`] says why), then a trailer that carries the length field and whose
+//! sequence number is that of the block's first source. So a repair is exactly as long on the wire
+//! as the longest source of its block: the path is validated only for the sizes of sources, and a
+//! repair one byte longer could be lost wherever the path limits the size. A datagram shorter than
+//! `NONCE_LEN + TRAILER_LEN` bytes has no trailer.
+//!
+//! The receiver tells a framed datagram by its check alone, for every datagram it receives while a
+//! flow is registered. A datagram whose check fails is not framed and goes up unchanged, so a
+//! client without a flow, or another client on the server's port, sees the layer as absent; a
+//! random datagram passes the check once in 2^48. A source that passes goes up without its trailer,
+//! whether or not its flow number is registered, since the two ends register a flow at slightly
+//! different moments. A source whose first two masked bytes are not zero is not framed. A repair
+//! that passes never goes up.
+//!
+//! # Flows
+//!
+//! A flow is one protected connection, both directions. The caller registers it after an
+//! authenticated request ([`Flows::assign`] on the server, which picks the number, and
+//! [`Flows::join`] on the client, under the number the server gave) and holds a [`Flow`], whose
+//! drop ends it. The table is shared by every layer over a socket of the endpoint, so a flow
+//! outlives a move of the client's endpoint to a new socket. The send path finds a flow by the
+//! destination of a transmit, which is the peer address the caller set; the receive path finds it
+//! by the flow number in the trailer. Two connections on one address pair share that address, and
+//! it belongs to the flow that set it last: the other sends unframed and still receives.
+//!
+//! # The sender
+//!
+//! A transmit to a flow's peer has every segment framed with the next sequence number, and goes out
+//! as one transmit with segments [`TRAILER_LEN`] bytes longer. Only once the inner socket took it
+//! are the sequence numbers consumed and the segments counted against the ceiling and added to the
+//! open block, so a refused transmit that quinn sends again carries the same numbers. A transmit
+//! with a segment shorter than [`NONCE_LEN`] or longer than 1500 bytes goes out unframed.
+//!
+//! A block exists only while it is protected. A source opens one when no block is open, the repair
+//! count R that the peer asked for is above 0, and the flow's own rate is not over its ceiling
+//! ([`ceiling`], set per flow by [`Flow::set_ceiling`]); any other source takes its sequence number
+//! and nothing else. An open block takes every source until it holds 32 or
+//! [`BLOCK_TIME`](flows::BLOCK_TIME) has passed since its first, whatever the ceiling does
+//! meanwhile; a tokio task per flow, woken when a block opens, closes it on time. [`Counts`] says
+//! how many sources went into blocks and how many were over the ceiling. A closed block of k
+//! sources sends `ceil(R * k / 32)` repairs at once through the socket that carried its last
+//! source. A repair the socket refuses is dropped and counted, and never holds up a source.
+//!
+//! # The receiver
+//!
+//! A source of a registered flow goes to the flow's decoder, and its sequence number to the fates
+//! the rule reads ([`Flow::wanted`]). A repair goes to the decoder. A recovered datagram goes up as
+//! if it had arrived from the flow's peer address. The fates also give [`Counts`] the peer's
+//! sources that arrived and those lost, so the close of a connection can report the line's loss and
+//! what repair left of it.
+//!
+//! What goes up does not always keep the shape of the buffers it arrived in: quinn's receive call
+//! has a fixed number of slots, and a slot's datagrams are of one size but the last. A buffer keeps
+//! in place every datagram up to the first that breaks that shape, so a buffer of sources of one
+//! size stays one buffer with a shorter stride. The rest, and every recovered datagram, wait in a
+//! queue ([`queue::Queue`]) and go up one per slot: in free slots of the same call, or at the start
+//! of the next call, before the inner socket is polled. A batch with no framed datagram goes up
+//! untouched.
+//!
+//! # Bounds
+//!
+//! At most 4096 flows. Each holds a decoder (`crate::fec::Decoder`: 128 sources and 128 repairs of
+//! at most 1502 bytes), an encoder (32 repair symbols of at most 1502 bytes, grown only by a
+//! protected block), the fates of 2048 sequence numbers and one task. Nothing is allocated for a
+//! number that is not registered. The queue holds at most [`queue::RECOVERED`] recovered datagrams,
+//! and datagrams that arrived only as many as one receive call held.
+
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "the next commit wires the layer into both endpoints"
+    )
+)]
+
+mod ceiling;
+mod flows;
+mod queue;
+mod seam;
+mod trailer;
+
+use std::fmt;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use std::time::Instant;
+
+use crate::fec::MAX_DATAGRAM;
+use crate::quicapi::udp::{RecvMeta, Transmit};
+use crate::quicapi::{AsyncUdpSocket, UdpPoller};
+use flows::Route;
+pub(crate) use flows::{Counts, Flow, Flows};
+use queue::Queue;
+#[doc(hidden)]
+pub use seam::FecReceiving;
+use trailer::{Fields, Kind, NONCE_LEN, TRAILER_LEN, frame, open};
+
+/// The layer's clock: tokio's, which is std's `Instant` except under a paused test runtime.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+/// A UDP socket with forward error correction for the registered flows between it and the layers
+/// above; the module documentation says what it does.
+///
+/// Everything but sending and receiving is passed to the inner socket, including the capability
+/// answers, for the reason `crate::gate::Gate` gives.
+pub(crate) struct Protected {
+    inner: Arc<dyn AsyncUdpSocket>,
+    flows: Flows,
+    /// The framed copy of a transmit, kept so that a send allocates nothing once it has grown to
+    /// the largest transmit.
+    scratch: Mutex<Vec<u8>>,
+    queue: Mutex<Queue>,
+}
+
+impl Protected {
+    /// `inner`, protecting the flows of `flows`.
+    pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, flows: Flows) -> Self {
+        Self {
+            inner,
+            flows,
+            scratch: Mutex::default(),
+            queue: Mutex::default(),
+        }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Names the inner socket.
+impl fmt::Debug for Protected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Protected")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncUdpSocket for Protected {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let segment = transmit
+            .segment_size
+            .unwrap_or(transmit.contents.len())
+            .max(1);
+        let frames = || {
+            !transmit.contents.is_empty()
+                && transmit
+                    .contents
+                    .chunks(segment)
+                    .all(|datagram| (NONCE_LEN..=MAX_DATAGRAM).contains(&datagram.len()))
+        };
+        let Some(flow) = self
+            .flows
+            .by_peer(transmit.destination)
+            .filter(|_| frames())
+        else {
+            return self.inner.try_send(transmit);
+        };
+        let mut state = flow.state();
+        let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+        scratch.clear();
+        for (n, datagram) in (0..).zip(transmit.contents.chunks(segment)) {
+            let fields = Fields {
+                flow: flow.number(),
+                seq: crate::fec::add(state.next, n),
+                kind: Kind::Source,
+            };
+            frame(self.flows.keys(), datagram, fields, &mut scratch);
+        }
+        self.inner.try_send(&Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            contents: &scratch,
+            segment_size: transmit.segment_size.map(|size| size + TRAILER_LEN),
+            src_ip: transmit.src_ip,
+        })?;
+        let route = Route {
+            socket: self.inner.clone(),
+            destination: transmit.destination,
+            src_ip: transmit.src_ip,
+        };
+        flow.sent(&mut state, transmit.contents.chunks(segment), &route, now());
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        // The queue goes first and alone: quinn calls again after every `Ready`, and the inner
+        // socket is polled only once the queue is empty, which bounds what can join it.
+        let mut queue = self.queue();
+        if !queue.is_empty() {
+            let delivered = queue.deliver(bufs, metas, 0);
+            if delivered > 0 {
+                return Poll::Ready(Ok(delivered));
+            }
+        }
+        drop(queue);
+        let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
+        if !self.flows.any() {
+            return Poll::Ready(Ok(count));
+        }
+        let mut queue = self.queue();
+        let now = now();
+        for (meta, buf) in metas.iter_mut().zip(bufs.iter_mut()).take(count) {
+            receive(&self.flows, &mut queue, meta, buf, now);
+        }
+        Poll::Ready(Ok(queue.deliver(bufs, metas, count)))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// Judges every datagram of one received buffer, `meta.stride` bytes apart, as the module
+/// documentation says, and rewrites the buffer and `meta` only if one of them was framed.
+///
+/// What stays is compacted towards the start of the buffer. A datagram is written only over bytes
+/// already judged, since everything kept before it is no longer than what it came from.
+fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8], now: Instant) {
+    let len = meta.len.min(buf.len());
+    let stride = meta.stride.max(1);
+    let (mut start, mut kept, mut framed) = (0, 0, false);
+    // The length of the first datagram kept in place, and whether the next may join it.
+    let (mut shape, mut open_shape) = (None, true);
+    while start < len {
+        let end = (start + stride).min(len);
+        let fields = open(flows.keys(), &buf[start..end]);
+        framed |= fields.is_some();
+        let keep = match fields {
+            None => start..end,
+            Some(fields) => {
+                let body = start..end - TRAILER_LEN;
+                judge(flows, queue, meta, fields, &buf[body.clone()], now);
+                match fields.kind {
+                    Kind::Source => body,
+                    Kind::Repair { .. } => {
+                        start = end;
+                        continue;
+                    }
+                }
+            }
+        };
+        let size = keep.len();
+        if open_shape && shape.is_none_or(|shape| size <= shape) {
+            if keep.start != kept {
+                buf.copy_within(keep, kept);
+            }
+            kept += size;
+            open_shape = size == *shape.get_or_insert(size);
+        } else {
+            open_shape = false;
+            queue.arrived(meta, &buf[keep]);
+        }
+        start = end;
+    }
+    if framed {
+        meta.len = kept;
+        meta.stride = shape.unwrap_or(stride);
+    }
+}
+
+/// Gives a framed datagram's body to its flow, if the flow is registered, and queues what that
+/// recovered.
+fn judge(
+    flows: &Flows,
+    queue: &mut Queue,
+    meta: &RecvMeta,
+    fields: Fields,
+    body: &[u8],
+    now: Instant,
+) {
+    let Some(flow) = flows.by_number(fields.flow) else {
+        return;
+    };
+    let mut state = flow.state();
+    let from = RecvMeta {
+        addr: state.peer.unwrap_or(meta.addr),
+        ecn: None,
+        ..*meta
+    };
+    let recovered = |datagram: &[u8]| queue.recovered(from, datagram);
+    match fields.kind {
+        Kind::Source => state.source(fields.seq, body, now, recovered),
+        Kind::Repair { .. } => state.repair(flows.keys(), fields, body, recovered),
+    }
+}
+
+#[cfg(test)]
+mod tests;
