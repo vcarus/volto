@@ -1003,3 +1003,77 @@ async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
         "the client's STOP_SENDING"
     );
 }
+
+/// A reply larger than a UDP socket's default send buffer on macOS, 9216 bytes, reaches the SOCKS5
+/// client: the association's socket is given a send buffer that holds the largest reply.
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in the test above,
+/// because volto drops a target's packet too large for a QUIC datagram rather than send it as a
+/// capsule (RFC 9298 §6.1). It answers the one request 200 and writes two DATAGRAM capsules on the
+/// request stream, of 10000 and 60000 bytes of payload, then holds the stream until the client
+/// closes.
+#[tokio::test]
+async fn a_reply_larger_than_the_default_send_buffer_reaches_the_client() {
+    const SIZES: [usize; 2] = [10_000, 60_000];
+
+    let (endpoint, ca) = common::h3_server_endpoint();
+    let addr = endpoint.local_addr().expect("the server's address");
+    let server = tokio::spawn(async move {
+        let quic = endpoint
+            .accept()
+            .await
+            .expect("an incoming connection")
+            .await
+            .expect("the QUIC handshake");
+        let mut connection = Connection::handshake(
+            quic.clone(),
+            TIMEOUT,
+            volto::quic::SEND_WINDOW,
+            Arc::default(),
+            false,
+        )
+        .await
+        .expect("the HTTP/3 handshake");
+        let (_request, mut stream) = connection
+            .accept()
+            .await
+            .expect("a request")
+            .resolve()
+            .await
+            .expect("the request's headers");
+        let _inbound = stream.datagrams().expect("the first claim");
+        stream
+            .respond_within(Status::OK, Fields::default())
+            .await
+            .expect("the 200");
+        let (mut writer, reader) = stream.split();
+        for size in SIZES {
+            let mut block = BytesMut::zeroed(DATA_HEADER_ROOM);
+            block.extend_from_slice(&capsule::encode_datagram(0, &vec![0x5a; size]));
+            writer
+                .send_data_in_place(block)
+                .await
+                .expect("write a capsule");
+        }
+        let _closed = quic.closed().await;
+        drop((writer, reader, connection, endpoint));
+    });
+
+    let bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    // The server half connects to no target, so any address will do.
+    let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53));
+    send(&socket, relay, target, b"open").await;
+
+    for size in SIZES {
+        let (from, payload) = receive(&socket, relay).await;
+        assert_eq!(from, target);
+        assert!(
+            payload.len() == size && payload.iter().all(|&byte| byte == 0x5a),
+            "the reply of {size} bytes arrived as {} bytes",
+            payload.len()
+        );
+    }
+    server.abort();
+}

@@ -22,6 +22,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -43,7 +44,8 @@ use crate::tls::HandshakeData;
 /// handshakes.
 ///
 /// A request that finds no connection waits this long at most before its SOCKS5 client is told the
-/// server cannot be reached.
+/// server cannot be reached: it runs one attempt, or it waits for the attempt in flight and takes
+/// that attempt's result (`Link::connection`).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wait after a failed attempt before the next one, unless a path event has come since the
@@ -70,6 +72,9 @@ pub(super) struct Link {
     /// Held across an attempt, so that requests arriving during it wait for its result instead of
     /// starting attempts of their own. Shared with the task [`Link::release_after_goaway`] starts.
     state: Arc<Mutex<State>>,
+    /// How many attempts have failed, advanced under `state`'s lock. A request reads it before it
+    /// waits for the lock, so it can tell that an attempt failed while it waited.
+    failures: AtomicU64,
     /// One permit for each UDP flow that may be open, over every association:
     /// [`super::MAX_UDP_FLOWS`].
     udp_flows: Arc<Semaphore>,
@@ -109,6 +114,7 @@ impl Link {
             server,
             sni,
             state: Arc::default(),
+            failures: AtomicU64::new(0),
             udp_flows: Arc::new(Semaphore::new(super::MAX_UDP_FLOWS)),
         }
     }
@@ -137,12 +143,23 @@ impl Link {
     ///
     /// The count of path events is read before the attempt, not at its failure, because the event
     /// may come while the attempt is in flight.
+    ///
+    /// A request that waited for the lock while an attempt failed takes that failure and starts no
+    /// attempt, whatever the path did. Only a request that arrives after the failure may use a path
+    /// event to try at once. Otherwise, with a path event during every attempt, each request queued
+    /// behind a failing attempt would run a whole attempt of its own, one after another, and the
+    /// queue would grow for as long as the server stays unreachable.
     pub(super) async fn connection(&self) -> Option<Arc<ClientConnection>> {
+        // Read before the wait. The lock orders the read after the wait with the increment.
+        let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
         if let Some(current) = &state.current
             && current.takes_requests()
         {
             return Some(current.clone());
+        }
+        if self.failures.load(Ordering::Relaxed) != failures {
+            return None;
         }
         let path_events = self.endpoint.path_events();
         state.retry = state.retry.filter(|&(_, _, seen)| seen == path_events);
@@ -162,6 +179,7 @@ impl Link {
                 Some(connection)
             }
             Err(failure) => {
+                self.failures.fetch_add(1, Ordering::Relaxed);
                 let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last, _)| {
                     (last * 2).min(LAST_RETRY_DELAY)
                 });
@@ -405,5 +423,25 @@ mod tests {
         assert!(link.connection().await.is_none());
         assert!(link.connection().await.is_none());
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    }
+
+    /// Requests that wait behind a failing attempt take its failure, even when a path event came
+    /// during it: they start no attempts of their own, one after another.
+    #[tokio::test]
+    async fn requests_waiting_through_a_failed_attempt_take_its_failure() {
+        let (link, attempts, _) = refused_link(true);
+        let results = tokio::join!(
+            link.connection(),
+            link.connection(),
+            link.connection(),
+            link.connection(),
+        );
+        assert!(results.0.is_none() && results.1.is_none());
+        assert!(results.2.is_none() && results.3.is_none());
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "one attempt for four requests that arrived together"
+        );
     }
 }

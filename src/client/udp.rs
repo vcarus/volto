@@ -65,10 +65,21 @@ const QUEUE: usize = 64;
 /// batches of 16. In a bulk download through `bauta` with this cap, the mean batch was 4.6 to 6.0.
 const BATCH: usize = 8;
 
+/// The least send buffer the association's socket is given: one reply of the largest size, a
+/// payload of [`MAX_UDP_PAYLOAD`] behind a header that names a domain of [`socks5::MAX_DOMAIN`]
+/// bytes.
+///
+/// macOS gives a UDP socket a send buffer of 9216 bytes by default (`net.inet.udp.maxdgram`), and
+/// refuses a datagram larger than the buffer with `EMSGSIZE`, so a larger reply from the server
+/// would be lost. The socket option lifts that. Linux gives a larger buffer by default, which the
+/// socket keeps.
+const SEND_BUFFER: usize = 3 + 1 + 1 + socks5::MAX_DOMAIN + 2 + MAX_UDP_PAYLOAD;
+
 /// Serves one `UDP ASSOCIATE` on `local`, whose request has been read.
 pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
     let bound = async {
         let socket = UdpSocket::bind(SocketAddr::new(local.local_addr()?.ip(), 0)).await?;
+        hold_the_largest_reply(&socket);
         let address = socket.local_addr()?;
         std::io::Result::Ok((socket, address))
     };
@@ -118,6 +129,22 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
         dropped_unsent = dropped.unsent,
         "udp association ended"
     );
+}
+
+/// Gives `socket` a send buffer of at least [`SEND_BUFFER`], and never makes it smaller.
+///
+/// A failure leaves the system's buffer, and only a reply larger than it is lost.
+fn hold_the_largest_reply(socket: &UdpSocket) {
+    let socket = socket2::SockRef::from(socket);
+    if socket
+        .send_buffer_size()
+        .is_ok_and(|size| size >= SEND_BUFFER)
+    {
+        return;
+    }
+    if let Err(error) = socket.set_send_buffer_size(SEND_BUFFER) {
+        debug!(%error, "the association's UDP socket keeps the system's send buffer");
+    }
 }
 
 /// A running association.

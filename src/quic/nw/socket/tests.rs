@@ -341,3 +341,27 @@ async fn a_flow_with_no_interface_to_an_own_address_stays_off_loopback() {
         "{first:?}"
     );
 }
+
+/// A flow that names no interface, to an IPv4-mapped loopback address, becomes ready. The address
+/// reaches 127.0.0.1, which only the loopback interface carries, so a flow kept off that interface
+/// would wait for ever.
+#[tokio::test]
+async fn a_flow_with_no_interface_to_a_mapped_loopback_address_becomes_ready() {
+    let (reports, mut inbox) = mpsc::unbounded_channel();
+    let target = Target {
+        remote: "[::ffff:127.0.0.1]:9".parse().unwrap(),
+        interface: None,
+    };
+    let _socket = NwSocket::open(target, FIRST_FLOW, reports).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, report) = inbox.recv().await.expect("the socket is open");
+            if let Report::Event(event @ (Event::Ready(_) | Event::Waiting(_))) = report {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a ready or waiting state within 5 s");
+    assert!(matches!(first, Event::Ready(_)), "{first:?}");
+}

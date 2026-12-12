@@ -3,7 +3,8 @@
 //!
 //! An [`NwSocket`] is one flow to a [`Target`] for its whole life: the server's address, and the
 //! interface the flow is held to, if any. A flow held to no interface is kept off the loopback
-//! interface unless the server's address is a loopback address, so with no network it waits.
+//! interface unless the server's address is a loopback address, so with no network it waits. An
+//! IPv4-mapped address in 127.0.0.0/8 counts as loopback there, as the address it carries does.
 //! `try_send` copies a datagram into a bounded queue and returns; a drain on the flow's queue sends
 //! what is queued in one batch, so no send runs under quinn's connection lock. The flow's queue
 //! copies each received datagram into a bounded ring, and `poll_recv` copies it out. A datagram for

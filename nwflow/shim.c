@@ -188,12 +188,16 @@ static int require_interface_type(nw_parameters_t params, unsigned index) {
     return 1;
 }
 
-/* Whether ip is in 127.0.0.0/8 or is ::1. */
+/* Whether ip is in 127.0.0.0/8, is ::1, or is an IPv4-mapped address in 127.0.0.0/8. A mapped
+ * address reaches the IPv4 address it carries, so a mapped loopback address is reachable over the
+ * loopback interface only, and a flow to it kept off that interface would wait for ever. */
 static int is_loopback(const char *ip) {
     struct in_addr v4;
     struct in6_addr v6;
     if (inet_pton(AF_INET, ip, &v4) == 1) return (ntohl(v4.s_addr) >> 24) == 127;
-    return inet_pton(AF_INET6, ip, &v6) == 1 && IN6_IS_ADDR_LOOPBACK(&v6);
+    if (inet_pton(AF_INET6, ip, &v6) != 1) return 0;
+    if (IN6_IS_ADDR_LOOPBACK(&v6)) return 1;
+    return IN6_IS_ADDR_V4MAPPED(&v6) && v6.s6_addr[12] == 127;
 }
 
 nwshim *nwshim_open(const char *remote_ip, uint16_t remote_port, unsigned interface,

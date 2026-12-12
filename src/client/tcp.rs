@@ -104,11 +104,14 @@ impl Drop for Local {
 
 /// What one tunnel carried, for its log line.
 struct Tunnel {
-    /// When the request was sent, the start of every time on the log line.
+    /// When the tunnel began, after the SOCKS5 answer went out and before the request is sent: the
+    /// start of every time on the log line. A request refused after a GOAWAY asks the link for a
+    /// connection again before it is sent (`send_connect`), so the times then include that second
+    /// `Link::connection`, an attempt to connect included.
     started: Instant,
-    /// The time from the request to its response.
+    /// The time from `started` to the response.
     answered: Option<Duration>,
-    /// The time from the request to the first byte from the server written to the local client.
+    /// The time from `started` to the first byte from the server written to the local client.
     first_byte: Option<Duration>,
     /// Bytes from the local client to the server.
     sent: usize,
@@ -127,7 +130,7 @@ enum Failure {
 }
 
 impl Tunnel {
-    /// A tunnel whose request is sent now.
+    /// A tunnel that begins now, before its request is sent.
     fn new() -> Self {
         Self {
             started: Instant::now(),
