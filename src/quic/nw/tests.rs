@@ -36,7 +36,7 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
         remote: address,
         interface: None,
     };
-    let sockets = ClientSockets::new(None).unwrap();
+    let sockets = ClientSockets::new(None, None).unwrap();
     let supervisor =
         Supervisor::new(&client, &sockets, target, reports.clone(), Arc::default()).unwrap();
     let (_targets, retargets) = mpsc::unbounded_channel();
@@ -120,7 +120,7 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
         )
     };
     let first = at(4443, None);
-    let sockets = ClientSockets::new(None).unwrap();
+    let sockets = ClientSockets::new(None, None).unwrap();
     let mut supervisor =
         Supervisor::new(&client, &sockets, first, reports, Arc::default()).unwrap();
 
@@ -161,7 +161,7 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
 async fn a_ready_or_viable_flow_advances_the_count_of_path_events() {
     let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let (reports, _inbox) = mpsc::unbounded_channel();
-    let sockets = ClientSockets::new(None).unwrap();
+    let sockets = ClientSockets::new(None, None).unwrap();
     let target = Target {
         remote: SERVER,
         interface: None,
@@ -199,7 +199,7 @@ async fn a_ready_or_viable_flow_advances_the_count_of_path_events() {
 async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
     let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let (reports, _inbox) = mpsc::unbounded_channel();
-    let sockets = ClientSockets::new(None).unwrap();
+    let sockets = ClientSockets::new(None, None).unwrap();
     let on_loopback = Target {
         remote: SERVER,
         interface: None,
@@ -329,6 +329,7 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
                 Duration::from_secs(5),
                 crate::quic::SEND_WINDOW,
                 Arc::default(),
+                false,
             )
             .await;
             halves.push(half);
@@ -341,6 +342,7 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
         tls: client_config,
         datapath: Datapath::NetworkFramework,
         obfuscation_key: None,
+        fec: None,
         initial_rtt: crate::config::Limits::default().initial_rtt(),
         credentials: Fields::new(),
         listen: "127.0.0.1:0".parse().unwrap(),

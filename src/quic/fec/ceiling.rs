@@ -14,11 +14,19 @@ use std::time::Instant;
 
 /// The depth a flow starts with: the size of a burst that stays protected whole when the flow
 /// starts from rest. A page load of a few megabytes does; a download does not.
-pub(super) const DEPTH: u32 = 4_000_000;
+pub(crate) const DEPTH: u32 = 4_000_000;
 
 /// The rate in bytes a second a flow starts with: the sustained rate under which a flow stays
 /// protected.
-pub(super) const RATE: u32 = 1_000_000;
+pub(crate) const RATE: u32 = 1_000_000;
+
+/// The deepest bucket a server sets for a client, whatever the client asks: four times [`DEPTH`],
+/// so a client cannot have the server spend its uplink on a burst larger than a large page.
+pub(crate) const MOST_DEPTH: u32 = 16_000_000;
+
+/// The fastest rate a server sets for a client, whatever the client asks: four times [`RATE`], so
+/// that repairs never take more than this share of the server's uplink for one flow.
+pub(crate) const MOST_RATE: u32 = 4_000_000;
 
 #[derive(Debug)]
 pub(super) struct Bucket {

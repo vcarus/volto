@@ -5,7 +5,7 @@
 mod cid;
 mod client;
 mod close;
-mod fec;
+pub(crate) mod fec;
 #[cfg(target_os = "macos")]
 mod nw;
 mod obfuscation;
@@ -17,7 +17,7 @@ mod transport;
 
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
 #[doc(hidden)]
-pub use fec::FecReceiving;
+pub use fec::{FecReceiving, fec_messages};
 #[doc(hidden)]
 pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;
@@ -58,6 +58,15 @@ pub enum Stopped {
 #[doc(hidden)]
 pub fn unmask(key: &crate::config::ObfuscationKey, datagram: &mut [u8]) {
     obfuscation::Keys::new(key).unmask(datagram);
+}
+
+/// The flow number in the trailer of `datagram`, as it is on the wire, under `key` (`fec`), or
+/// `None` when it carries none, for the tests that read the wire between `bauta` and the server.
+/// The trailer is added under the mask, so it is read before any unmasking. Nothing in the crate
+/// calls it.
+#[doc(hidden)]
+pub fn fec_flow(key: &crate::config::ObfuscationKey, datagram: &[u8]) -> Option<u16> {
+    fec::flow_of(&obfuscation::Keys::new(key), datagram)
 }
 
 #[cfg(test)]

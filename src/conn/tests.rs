@@ -235,13 +235,15 @@ async fn connected() -> (Client, h3api::Connection, Context) {
             quic.clone(),
             idle,
             crate::quic::SEND_WINDOW,
-            Arc::default()
+            Arc::default(),
+            false,
         ),
         h3api::Connection::handshake(
             server.clone(),
             idle,
             crate::quic::SEND_WINDOW,
-            Arc::default()
+            Arc::default(),
+            false,
         ),
     );
     let client = Client {
@@ -351,6 +353,7 @@ async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
         Arc::default(),
         Counts::default(),
         AuthGate::closed(),
+        None,
     );
     let mut handled = std::pin::pin!(handled);
 
@@ -396,4 +399,85 @@ async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
         ),
         "the accept loop must return the peer's close: {handled:?}"
     );
+}
+
+/// The first capsule on `reader`, which must be FLOW: the flow's number.
+async fn flow_number(reader: &mut h3api::Reader) -> u64 {
+    let mut chunk = tokio::time::timeout(PROMPTLY, reader.recv_data())
+        .await
+        .expect("FLOW in time")
+        .expect("a chunk")
+        .expect("not the end");
+    let mut take = || crate::varint::take_varint(&mut chunk).expect("a varint");
+    assert_eq!(take(), 0x1c15_24d8, "the first capsule is FLOW");
+    let _length = take();
+    take()
+}
+
+/// A peer that offers the extension and authenticates gets 200 and then FLOW. A second request
+/// while the flow is open gets 409. Ending the first stream drops the flow, so its number is free
+/// again and the next request gets a flow. The connection's closing counts are its last flow's.
+#[tokio::test]
+async fn a_connection_has_one_flow_at_a_time_and_its_stream_ends_it() {
+    let (quic, server) = crate::quic::tests::default_loopback_pair().await;
+    let (_trigger, shutdown) = crate::shutdown::channel();
+    let flows = Flows::for_tests();
+    let counts = Counts::default();
+    let _handled = tokio::spawn(handle(
+        server,
+        generation(),
+        shutdown,
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        Arc::default(),
+        counts.clone(),
+        AuthGate::closed(),
+        Some(flows.clone()),
+    ));
+    let client = h3api::ClientConnection::handshake(
+        quic.clone(),
+        PROMPTLY,
+        crate::quic::SEND_WINDOW,
+        Arc::default(),
+        true,
+    )
+    .await
+    .expect("the client handshake");
+    let ask = || async {
+        let request = client
+            .extended_connect(fec::PROTOCOL, "localhost", "/", &h3api::Fields::new())
+            .await
+            .expect("the request");
+        let answered = tokio::time::timeout(PROMPTLY, request.response.response())
+            .await
+            .expect("the answer in time")
+            .expect("an answer");
+        (request.writer, answered)
+    };
+
+    let (mut writer, answered) = ask().await;
+    assert_eq!(answered.status, Status::OK);
+    let mut reader = answered.tunnel.expect("the stream's receiving half");
+    let number = flow_number(&mut reader).await;
+    let number = u16::try_from(number).expect("a flow number");
+    assert!(flows.join(number).is_none(), "the server holds the flow");
+    assert!(counts.fec().is_some(), "the closing line reads the flow");
+
+    let (_second, refused) = ask().await;
+    assert_eq!(refused.status, Status::CONFLICT);
+
+    writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
+    reader.stop_receiving(h3api::Code::H3_REQUEST_CANCELLED);
+    tokio::time::timeout(PROMPTLY, async {
+        while flows.join(number).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the flow is dropped with its stream");
+
+    let (_third, answered) = ask().await;
+    assert_eq!(answered.status, Status::OK);
+    let mut reader = answered.tunnel.expect("the stream's receiving half");
+    let _ = flow_number(&mut reader).await;
+    assert!(quic.close_reason().is_none(), "the connection goes on");
 }

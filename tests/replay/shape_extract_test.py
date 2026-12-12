@@ -26,9 +26,10 @@ import shape_extract  # noqa: E402
 # The first connection carries a tunnel of each kind, an oversize drop and an
 # eviction, and is closed by its peer; the second is closed by this server for
 # a protocol violation; the third is sent a GOAWAY and then closed by its peer
-# with H3_GENERAL_PROTOCOL_ERROR.
+# with H3_GENERAL_PROTOCOL_ERROR. The first connection had a flow of forward
+# error correction, so its close line carries the counts of that flow.
 FIXTURE = """\
-2026-12-05T10:00:00.000000Z  INFO volto::quic::server: accepting QUIC connections log_id="77jqt7xj" version="2.1.0" listen=0.0.0.0:443 alpn=["h3"] expected_sni=[] grace_secs=5 so_rcvbuf=7340032 so_sndbuf=7340032 cert=/etc/volto/cert.pem ml_dsa_cert=- ech=true ech_config_id=7 ech_previous_config_id=- ech_public_name=public.example require_ech=true obfuscation=false
+2026-12-05T10:00:00.000000Z  INFO volto::quic::server: accepting QUIC connections log_id="77jqt7xj" version="2.1.0" listen=0.0.0.0:443 alpn=["h3"] expected_sni=[] grace_secs=5 so_rcvbuf=7340032 so_sndbuf=7340032 cert=/etc/volto/cert.pem ml_dsa_cert=- ech=true ech_config_id=7 ech_previous_config_id=- ech_public_name=public.example require_ech=true obfuscation=false fec=false
 2026-12-05T10:00:01.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.10:40000 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=80
 2026-12-05T10:00:01.100000Z  INFO volto::tunnel::tcp: tcp tunnel established log_id="rr3u3t70" remote=192.0.2.10:40000 stream_id=0 authority="www.example:443" target=198.51.100.7:443 resolve_ms=3 connect_ms=12 attempts=1 setup_ms=16
 2026-12-05T10:00:01.200000Z  INFO volto::tunnel::udp::setup: udp session established log_id="uemzs420" remote=192.0.2.10:40000 stream_id=4 quarter_stream_id=1 host="dns.example" port=853 target=198.51.100.8:853 datagrams_at_setup=true resolve_ms=2 setup_ms=3
@@ -36,7 +37,7 @@ FIXTURE = """\
 2026-12-05T10:00:01.400000Z  INFO volto::tunnel::admit: every address of the target is prohibited by policy; further refusals on this connection are logged at debug level until the count doubles log_id="ucmaf4w6" remote=192.0.2.10:40000 stream_id=12 host="mail.example" port=25 addresses=[198.51.100.9:25, 198.51.100.10:25] refusals=1
 2026-12-05T10:00:01.500000Z  INFO volto::tunnel::udp::path: target packet too large for a QUIC datagram, dropping; further drops on this session are logged at debug level until the count doubles log_id="ybux2nd9" remote=192.0.2.10:40000 quarter_stream_id=1 encoded_len=1400 limit=1180 mtu=1252 drops=1
 2026-12-05T10:00:01.600000Z  INFO volto::tunnel::udp::path: QUIC datagram send buffer full, older datagrams evicted; further evictions on this session are logged at debug level until the count doubles log_id="zh8bm6bi" remote=192.0.2.10:40000 stream_id=4 quarter_stream_id=1 space=100 len=1200 evictions=1
-2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.10:40000 remote_now=192.0.2.10:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=4 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0
+2026-12-05T10:00:02.000000Z  INFO volto::quic::close: connection closed log_id="8ro19wv6" remote=192.0.2.10:40000 remote_now=192.0.2.10:40000 reason="peer_close" rtt_ms=80 mtu=1350 mtu_black_holes=0 tunnels=4 dropped_datagrams=0 tx_bytes=52000 rx_bytes=31000 sent_packets=60 lost_packets=1 failed_resolves=0 failed_connects=0 failed_setup_ms=0 fec_sent=900 fec_protected=640 fec_over=0 fec_blocks=40 fec_repairs_sent=160 fec_repairs_refused=0 fec_arrived=1180 fec_lost=20 fec_recovered=18 fec_repairs_received=150 fec_asked=8 fec_asked_most=8
 2026-12-05T10:00:03.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.11:50001 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=90
 2026-12-05T10:00:04.000000Z  WARN volto::quic::close: connection closed with error log_id="9pds6tk6" remote=192.0.2.11:50001 remote_now=192.0.2.11:50001 error=closed by this server: H3_FRAME_UNEXPECTED: a frame a request stream may not carry rtt_ms=90 mtu=1350 mtu_black_holes=0 tunnels=0 dropped_datagrams=0 tx_bytes=4000 rx_bytes=3000 sent_packets=9 lost_packets=0 failed_resolves=0 failed_connects=0 failed_setup_ms=0
 2026-12-05T10:00:05.000000Z  INFO volto::quic::server: connection established log_id="7l4svyo3" remote=192.0.2.12:50002 alpn=h3 server_name=proxy.example ech=true group=X25519MLKEM768 rtt_ms=85
@@ -242,6 +243,11 @@ class FixtureLinesAreTheSourceLines(unittest.TestCase):
     So a message reworded or a field renamed, added or moved in src/ fails
     here, and the fixture has to be brought back to what the server writes
     before the extractor is checked against it again.
+
+    The `fec_` fields of a close line are the counts of the connection's flow
+    of forward error correction. The server writes all of them for a connection
+    that had a flow and none for one that had not, so a fixture line carries
+    all or none.
     """
 
     def test_every_fixture_line_matches_its_statement(self):
@@ -251,10 +257,13 @@ class FixtureLinesAreTheSourceLines(unittest.TestCase):
                 self.assertIsNotNone(match, line)
                 message, fields = shape_extract.split_fields(match.group("rest"))
                 log_id = shape_extract.unquote(fields["log_id"])
+                level, target, text, names = statement(log_id)
+                if not any(name.startswith("fec_") for name in fields):
+                    names = [name for name in names if not name.startswith("fec_")]
                 with self.subTest(log_id=log_id):
                     self.assertEqual(
                         (match.group("level"), match.group("target"), message, list(fields)),
-                        statement(log_id),
+                        (level, target, text, names),
                     )
 
     def test_every_message_the_extractor_reads_has_a_fixture_line(self):

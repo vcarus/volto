@@ -463,3 +463,33 @@ fn encode_unknown(capsule_type: u64, value: &[u8]) -> Bytes {
     buf.put_slice(value);
     buf.freeze()
 }
+
+/// A decoder that keeps two private types returns them whole, at any split, and skips DATAGRAM, a
+/// type it does not keep, and a kept type whose value is past its bound.
+#[test]
+fn a_keeping_decoder_returns_its_types_and_skips_the_rest() {
+    const KEPT: &[u64] = &[0x41, 0x4242];
+    let long = vec![7; usize::try_from(MAX_KEPT_VALUE).expect("small") + 1];
+    let mut wire = BytesMut::new();
+    wire.extend_from_slice(&encode_datagram(0, b"skipped"));
+    wire.extend_from_slice(&encode_unknown(0x41, b"one"));
+    wire.extend_from_slice(&encode_unknown(0x99, b"skipped"));
+    wire.extend_from_slice(&encode_unknown(0x4242, &long));
+    wire.extend_from_slice(&encode_unknown(0x4242, b""));
+    let wire = wire.freeze();
+
+    for split in 0..=wire.len() {
+        let mut decoder = CapsuleDecoder::keeping(KEPT);
+        let mut kept = Vec::new();
+        for part in [wire.slice(..split), wire.slice(split..)] {
+            decoder.push(part);
+            kept.extend(std::iter::from_fn(|| decoder.next_kept()));
+        }
+        assert_eq!(
+            kept,
+            [(0x41, Bytes::from_static(b"one")), (0x4242, Bytes::new())],
+            "split at {split}"
+        );
+        assert!(decoder.at_capsule_boundary(), "split at {split}");
+    }
+}

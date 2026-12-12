@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Waker;
 use std::time::Duration;
 
+use super::flows::Flow;
 use super::*;
 use crate::config::OBFUSCATION_KEY_LEN;
 use crate::fec::SEQ_BITS;
@@ -173,8 +174,12 @@ impl Sent {
     }
 }
 
+/// The most datagrams a [`Link`] joins into one received buffer, and so the most a [`Wire`] says
+/// it delivers in one unless a test sets fewer.
+const GRO_SEGMENTS: usize = 8;
+
 /// A socket that records what it sends, receives what a test queues for it, and refuses to send
-/// while `refuse` is set.
+/// while `refuse` is set. It cuts a received buffer to the caller's buffer, as a socket does.
 struct Wire {
     local: SocketAddr,
     segments: usize,
@@ -183,6 +188,8 @@ struct Wire {
     /// Buffers for the next receive calls, one per slot.
     incoming: Mutex<VecDeque<(RecvMeta, Vec<u8>)>>,
     polls: AtomicUsize,
+    /// What the socket answers for `max_receive_segments`.
+    receive_segments: AtomicUsize,
 }
 
 impl Wire {
@@ -194,6 +201,7 @@ impl Wire {
             sent: Mutex::default(),
             incoming: Mutex::default(),
             polls: AtomicUsize::new(0),
+            receive_segments: AtomicUsize::new(GRO_SEGMENTS),
         })
     }
 
@@ -253,8 +261,9 @@ impl AsyncUdpSocket for Wire {
             let Some((next, bytes)) = incoming.pop_front() else {
                 break;
             };
-            buf[..bytes.len()].copy_from_slice(&bytes);
-            *meta = next;
+            let len = bytes.len().min(buf.len());
+            buf[..len].copy_from_slice(&bytes[..len]);
+            *meta = RecvMeta { len, ..next };
             count += 1;
         }
         if count == 0 {
@@ -270,6 +279,10 @@ impl AsyncUdpSocket for Wire {
 
     fn max_transmit_segments(&self) -> usize {
         self.segments
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.receive_segments.load(Ordering::Relaxed)
     }
 }
 
@@ -303,7 +316,12 @@ impl End {
     /// Every datagram the layer hands up, through `slots` slots per call, until it is pending; each
     /// with the address it came from.
     fn receive(&self, slots: usize) -> Vec<(SocketAddr, Vec<u8>)> {
-        let mut storage = vec![vec![0; 1 << 16]; slots];
+        self.receive_into(slots, 1 << 16)
+    }
+
+    /// [`Self::receive`], through slots of `size` bytes.
+    fn receive_into(&self, slots: usize, size: usize) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut storage = vec![vec![0; size]; slots];
         let mut received = Vec::new();
         let mut cx = Context::from_waker(Waker::noop());
         loop {
@@ -390,7 +408,7 @@ impl Link {
                 Some((stride, buf))
                     if self.gro
                         && buf.len().is_multiple_of(*stride)
-                        && buf.len() / *stride < 8
+                        && buf.len() / *stride < GRO_SEGMENTS
                         && datagram.len() <= *stride =>
                 {
                     buf.extend_from_slice(&datagram);
@@ -480,7 +498,7 @@ async fn back_to_back(file: &str, bursts: usize, shape: Shape) -> f64 {
     // up to the highest that arrived and any lost after it. A recovered source is among the lost or
     // not settled yet, unless reordering brought it after its recovery.
     for (from, to) in [(&on_server, &on_client), (&on_client, &on_server)] {
-        let (sent, got) = (from.counts(), to.counts());
+        let (sent, got) = (from.tally().counts(), to.tally().counts());
         let settled = got.sources_arrived + got.sources_lost;
         assert!((sent.sources_sent - 128..=sent.sources_sent).contains(&settled));
         let open = sent.sources_sent - settled;
@@ -725,7 +743,7 @@ async fn a_refused_send_changes_nothing() {
     let first: Vec<Vec<u8>> = (0..4).map(|id| datagram(&mut rng, id, 1000)).collect();
     server.wire.refuse.store(true, Ordering::Relaxed);
     server.send(CLIENT, &first).expect_err("refused");
-    assert_eq!(on_server.counts(), Counts::default());
+    assert_eq!(on_server.tally().counts(), Counts::default());
     server.wire.refuse.store(false, Ordering::Relaxed);
     server.send(CLIENT, &first).expect("the retry");
     let rest: Vec<Vec<u8>> = (4..32).map(|id| datagram(&mut rng, id, 1000)).collect();
@@ -739,7 +757,7 @@ async fn a_refused_send_changes_nothing() {
     assert_eq!(sources, (0..32).collect::<Vec<_>>());
     assert_eq!(repairs.len(), 32);
     assert!(repairs.iter().all(|&(first, k, _)| (first, k) == (0, 32)));
-    assert_eq!(on_server.counts().sources_sent, 32);
+    assert_eq!(on_server.tally().counts().sources_sent, 32);
 
     // Each source went into the code once: the client recovers the first four from the repairs.
     for (n, sent) in sent.iter().enumerate() {
@@ -782,7 +800,7 @@ async fn a_block_of_three_gets_its_repairs_five_ms_after_its_first_source() {
     let sent = server.wire.take();
     assert_eq!(sent.len(), 1, "one transmit of three segments");
     assert_eq!(opened(&sent).1, [(0, 3, 0), (0, 3, 1), (0, 3, 2)]);
-    assert_eq!(on_server.counts().repairs_sent, 3);
+    assert_eq!(on_server.tally().counts().repairs_sent, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -811,7 +829,7 @@ async fn a_block_that_fills_first_is_closed_once() {
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
     assert_eq!(opened(&server.wire.take()).1, [(32, 1, 0)]);
-    assert_eq!(on_server.counts().repairs_sent, 33);
+    assert_eq!(on_server.tally().counts().repairs_sent, 33);
 }
 
 /// Sends `count` datagrams of `len` bytes `every` apart, and returns the bytes sent, counted from
@@ -826,14 +844,14 @@ async fn steady(
     let mut rng = Rng(12);
     let mut protected = Vec::new();
     for id in 0..count {
-        let repairs = flow.counts().repairs_sent;
+        let repairs = flow.tally().counts().repairs_sent;
         server
             .send(CLIENT, &[datagram(&mut rng, id, len)])
             .expect("the send");
         tokio::time::advance(every).await;
         settle().await;
         server.wire.take();
-        if flow.counts().repairs_sent > repairs {
+        if flow.tally().counts().repairs_sent > repairs {
             protected.push(id * len);
         }
     }
@@ -864,7 +882,7 @@ async fn under_the_ceiling_every_block_is_protected() {
     steady(&server, &on_server, 1500, 1000, spacing(1000, 0.5)).await;
     tokio::time::advance(Duration::from_millis(10)).await;
     settle().await;
-    let counts = on_server.counts();
+    let counts = on_server.tally().counts();
     assert_eq!(counts.repairs_sent, counts.sources_sent);
 }
 
@@ -916,10 +934,10 @@ async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_r
         server.wire.take();
         elapsed += every;
         if after_empty.is_none() && elapsed >= empty + Duration::from_millis(200) {
-            after_empty = Some(on_server.counts().repairs_sent);
+            after_empty = Some(on_server.tally().counts().repairs_sent);
         }
     }
-    let repairs = on_server.counts().repairs_sent;
+    let repairs = on_server.tally().counts().repairs_sent;
     assert!(repairs > 0, "the first burst is protected");
     assert_eq!(Some(repairs), after_empty, "no repair for 5 seconds");
 
@@ -928,13 +946,17 @@ async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_r
     send(&server, 1);
     tokio::time::advance(Duration::from_millis(10)).await;
     settle().await;
-    let not_yet = on_server.counts().repairs_sent;
+    let not_yet = on_server.tally().counts().repairs_sent;
     assert_eq!(not_yet, repairs, "not before RESUME");
     tokio::time::advance(filling(100_000)).await;
     send(&server, 1);
     tokio::time::advance(Duration::from_millis(10)).await;
     settle().await;
-    assert_eq!(on_server.counts().repairs_sent, repairs + 1, "at RESUME");
+    assert_eq!(
+        on_server.tally().counts().repairs_sent,
+        repairs + 1,
+        "at RESUME"
+    );
 }
 
 #[test]
@@ -982,7 +1004,7 @@ async fn set_ceiling_moves_when_a_flow_goes_over_and_comes_back() {
         "protected up to {last} bytes"
     );
     let mut rng = Rng(19);
-    let repairs = on_server.counts().repairs_sent;
+    let repairs = on_server.tally().counts().repairs_sent;
     for (wait, more) in [(900_usize, 0), (200, 1)] {
         tokio::time::advance(Duration::from_millis(u64::try_from(wait).expect("fits"))).await;
         server
@@ -991,7 +1013,7 @@ async fn set_ceiling_moves_when_a_flow_goes_over_and_comes_back() {
         tokio::time::advance(Duration::from_millis(10)).await;
         settle().await;
         assert_eq!(
-            on_server.counts().repairs_sent,
+            on_server.tally().counts().repairs_sent,
             repairs + more,
             "after {wait} ms more"
         );
@@ -1003,7 +1025,7 @@ async fn a_ceiling_of_no_depth_protects_no_block() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
     on_server.set_ceiling(0, ceiling::RATE);
     steady(&server, &on_server, 100, 1000, Duration::from_millis(100)).await;
-    let counts = on_server.counts();
+    let counts = on_server.tally().counts();
     assert_eq!(
         (
             counts.sources_sent,
@@ -1041,7 +1063,7 @@ async fn the_senders_counts_say_what_the_ceiling_and_the_timer_did() {
     on_server.set_repairs(32);
     on_server.set_ceiling(0, ceiling::RATE);
     send(4);
-    let counts = on_server.counts();
+    let counts = on_server.tally().counts();
     let sender = (
         counts.sources_sent,
         counts.sources_protected,
@@ -1070,7 +1092,7 @@ async fn the_receivers_counts_say_what_the_line_did() {
         }
         client.receive(4);
     }
-    let counts = on_client.counts();
+    let counts = on_client.tally().counts();
     let receiver = (
         counts.sources_arrived,
         counts.sources_lost,
@@ -1096,7 +1118,7 @@ async fn with_no_repair_asked_no_block_opens() {
     }
     assert_eq!(on_server.shared().wakes.load(Ordering::Relaxed), 0);
     assert_eq!(opened(&server.wire.take()).0.len(), 1000);
-    let counts = on_server.counts();
+    let counts = on_server.tally().counts();
     assert_eq!((counts.sources_sent, counts.repairs_sent), (1000, 0));
 }
 
@@ -1157,9 +1179,67 @@ async fn recovered_datagrams_wait_for_free_slots() {
         1,
         "the queue went first"
     );
-    assert_eq!(on_client.counts().recovered, 32);
-    assert_eq!(on_client.counts().repairs_received, 32);
+    assert_eq!(on_client.tally().counts().recovered, 32);
+    assert_eq!(on_client.tally().counts().repairs_received, 32);
     assert!(client.receive(1).is_empty());
+}
+
+/// A client's endpoint takes datagrams no longer than the size it advertises, and its buffers hold
+/// that size for each segment the socket delivers in one. The server's datagrams of that size
+/// arrive longer by the trailer, alone or as many as the socket joins, and each comes up whole, the
+/// one the path lost too.
+#[tokio::test]
+async fn full_size_datagrams_come_up_whole_in_buffers_of_the_advertised_size() {
+    const ADVERTISED: usize = 1422;
+    for joined in [1, GRO_SEGMENTS] {
+        let (server, client, _on_server, on_client) = pair(32, 32);
+        client
+            .wire
+            .receive_segments
+            .store(joined, Ordering::Relaxed);
+        let mut rng = Rng(16);
+        let sent: Vec<Vec<u8>> = (0..32)
+            .map(|id| datagram(&mut rng, id, ADVERTISED))
+            .collect();
+        server.send(CLIENT, &sent).expect("the send");
+        let mut wire: Vec<Vec<u8>> = Vec::new();
+        for transmit in server.wire.take() {
+            wire.extend(transmit.datagrams().map(<[u8]>::to_vec));
+        }
+        assert_eq!(wire.len(), 64, "32 sources and 32 repairs");
+        assert!(
+            wire.iter()
+                .all(|datagram| datagram.len() == ADVERTISED + TRAILER_LEN)
+        );
+        wire.remove(5);
+        for batch in wire.chunks(joined) {
+            client
+                .wire
+                .arrive(SERVER, batch.concat(), ADVERTISED + TRAILER_LEN);
+        }
+        let mut received: Vec<Vec<u8>> = client
+            .receive_into(2, ADVERTISED * joined)
+            .into_iter()
+            .map(|(addr, datagram)| {
+                assert_eq!(addr, SERVER);
+                datagram
+            })
+            .collect();
+        received.sort();
+        let mut expected = sent.clone();
+        expected.sort();
+        let whole = received
+            .iter()
+            .filter(|datagram| sent.contains(datagram))
+            .count();
+        assert!(
+            received == expected,
+            "{joined} joined: {} came up, {whole} of them as sent, of {} sent",
+            received.len(),
+            sent.len()
+        );
+        assert_eq!(on_client.tally().counts().recovered, 1);
+    }
 }
 
 #[test]
@@ -1207,7 +1287,7 @@ async fn the_rule_answers_from_the_fates_of_the_peers_sources() {
         }
     }
     assert_eq!(on_client.wanted(), Some(0));
-    let counts = on_client.counts();
+    let counts = on_client.tally().counts();
     assert_eq!(counts.repairs_received, 0);
     assert_eq!(counts.sources_lost, 0);
     assert_eq!(
@@ -1284,4 +1364,105 @@ fn receive_check_cost() {
     }
     let nanos = begin.elapsed().as_secs_f64() * 1e9 / f64::from(rounds * 1024);
     println!("{nanos:.0} ns per datagram that is not framed");
+}
+
+/// A socket that receives `datagram` from [`OTHER`] in every buffer of every call, for the cost of
+/// the receive path.
+#[derive(Debug)]
+struct Repeating {
+    datagram: Vec<u8>,
+}
+
+impl AsyncUdpSocket for Repeating {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        unimplemented!("the test polls by hand")
+    }
+
+    fn try_send(&self, _: &Transmit) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let len = self.datagram.len();
+        for (buf, meta) in bufs.iter_mut().zip(metas.iter_mut()) {
+            buf[..len].copy_from_slice(&self.datagram);
+            *meta = RecvMeta {
+                addr: OTHER,
+                len,
+                stride: len,
+                ..RecvMeta::default()
+            };
+        }
+        Poll::Ready(Ok(bufs.len()))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SERVER)
+    }
+}
+
+/// What a datagram that is not framed costs a server with one flow, which reads it into its own
+/// buffer, checks it and copies it up, next to one with no flow, which passes it up as it is; and
+/// of that, the copy up and the clock read alone. Release mode: `cargo test --release --lib quic::fec::tests::receive_copy_cost -- --ignored
+/// --nocapture`.
+#[tokio::test]
+#[ignore = "a measurement, not a check"]
+async fn receive_copy_cost() {
+    let flows = Flows::new(keys());
+    let layer = Protected::new(
+        Arc::new(Repeating {
+            datagram: Rng(17).bytes(1200),
+        }),
+        flows.clone(),
+    );
+    let mut storage = vec![0; 1472 * BATCH_SIZE];
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut per_datagram = || {
+        let rounds = 2_000_000 / BATCH_SIZE;
+        let begin = std::time::Instant::now();
+        for _ in 0..rounds {
+            let mut chunks = storage.chunks_mut(1472);
+            let mut bufs: [IoSliceMut<'_>; BATCH_SIZE] =
+                std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
+            let mut metas = [RecvMeta::default(); BATCH_SIZE];
+            let Poll::Ready(Ok(_)) = layer.poll_recv(&mut cx, &mut bufs, &mut metas) else {
+                panic!("a datagram in every call");
+            };
+            std::hint::black_box(&metas);
+        }
+        begin.elapsed().as_secs_f64() * 1e9
+            / f64::from(u32::try_from(rounds * BATCH_SIZE).expect("fits"))
+    };
+    let alone = per_datagram();
+    let _flow = flows.assign().expect("a free number");
+    let with_a_flow = per_datagram();
+    let rounds = 2_000_000;
+    let each = |begin: std::time::Instant| begin.elapsed().as_secs_f64() * 1e9 / f64::from(rounds);
+    let (own, mut buf) = (Rng(18).bytes(1200), vec![0; 1472]);
+    let begin = std::time::Instant::now();
+    for _ in 0..rounds {
+        let mut meta = RecvMeta {
+            len: 1200,
+            stride: 1200,
+            ..RecvMeta::default()
+        };
+        hand_up(&mut meta, std::hint::black_box(&own), &mut buf);
+        std::hint::black_box((&meta, &buf));
+    }
+    let copy = each(begin);
+    let begin = std::time::Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(now());
+    }
+    let clock = each(begin);
+    println!(
+        "{alone:.0} ns per datagram with no flow, {with_a_flow:.0} ns with one, {:.0} ns more; \
+         the copy up {copy:.0} ns, the clock {clock:.0} ns",
+        with_a_flow - alone
+    );
 }

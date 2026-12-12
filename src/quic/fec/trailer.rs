@@ -7,7 +7,7 @@ use super::super::obfuscation::Keys;
 use crate::fec::{MAX_K, SEQ_BITS};
 
 /// The bytes a trailer adds to a datagram.
-pub(super) const TRAILER_LEN: usize = MASKED + CHECK;
+pub(crate) const TRAILER_LEN: usize = MASKED + CHECK;
 
 /// The bytes before a trailer that are its nonce. A datagram shorter than this and a trailer has
 /// none, so the sender frames only datagrams at least this long.

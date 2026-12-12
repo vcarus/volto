@@ -18,6 +18,9 @@
 //!
 //! Length is a varint and so may declare up to 2^62 bytes, so a known type's value is bounded
 //! ([`MAX_DATAGRAM_CAPSULE_VALUE`]) and an unknown type's is discarded as it arrives.
+//!
+//! A decoder reads DATAGRAM capsules, or, built with `CapsuleDecoder::keeping`, the capsules of a
+//! few private types whose values are a handful of varints, and skips every other type.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
@@ -128,6 +131,10 @@ pub(crate) enum UdpCapsule {
     OtherContext(u64),
 }
 
+/// The longest value a decoder built with [`CapsuleDecoder::keeping`] takes of a type it keeps:
+/// room for eight varints of the longest form. A longer one is skipped as an unknown type is.
+pub(crate) const MAX_KEPT_VALUE: u64 = 64;
+
 /// Where the decoder is in the capsule sequence.
 #[derive(Debug)]
 enum State {
@@ -135,6 +142,7 @@ enum State {
     Header,
     /// Collecting the value of a capsule we intend to act on.
     Value {
+        capsule_type: u64,
         /// Total value length.
         length: usize,
     },
@@ -165,6 +173,9 @@ pub struct CapsuleDecoder {
     /// The start of a DATAGRAM value that an earlier chunk ended inside.
     partial: BytesMut,
     state: State,
+    /// The types other than DATAGRAM it returns, whose DATAGRAM capsules it then skips; empty for a
+    /// decoder of DATAGRAM capsules.
+    kept: &'static [u64],
 }
 
 impl Default for CapsuleDecoder {
@@ -181,6 +192,17 @@ impl CapsuleDecoder {
             header: TypeLength::default(),
             partial: BytesMut::new(),
             state: State::Header,
+            kept: &[],
+        }
+    }
+
+    /// A decoder that returns the capsules of `types` alone, each with a value of at most
+    /// [`MAX_KEPT_VALUE`] bytes, through [`Self::next_kept`], and skips every other type, DATAGRAM
+    /// among them.
+    pub(crate) fn keeping(types: &'static [u64]) -> Self {
+        Self {
+            kept: types,
+            ..Self::new()
         }
     }
 
@@ -230,6 +252,27 @@ impl CapsuleDecoder {
     /// `Ok(None)` means more bytes are needed, not an error. Unknown capsule types are consumed
     /// internally and never returned.
     pub fn next_capsule(&mut self) -> Result<Option<Capsule>, Error> {
+        // A decoder built with `new` keeps DATAGRAM capsules and nothing else.
+        let Some((_, mut value)) = self.next_value()? else {
+            return Ok(None);
+        };
+        let context_id = varint::take_varint(&mut value).ok_or(Error::MalformedDatagram)?;
+        Ok(Some(Capsule::Datagram {
+            context_id,
+            payload: value,
+        }))
+    }
+
+    /// The type and value of the next capsule of a type the decoder keeps ([`Self::keeping`]).
+    ///
+    /// `None` means more bytes are needed, as for [`Self::next_capsule`]. Such a decoder skips every
+    /// DATAGRAM capsule, so it meets none of the errors that type has.
+    pub(crate) fn next_kept(&mut self) -> Option<(u64, Bytes)> {
+        self.next_value().ok().flatten()
+    }
+
+    /// The next capsule the decoder keeps, as its type and value.
+    fn next_value(&mut self) -> Result<Option<(u64, Bytes)>, Error> {
         let next = self.decode();
         // An empty slice still refers to the chunk it was cut from, and would keep that whole chunk
         // allocated.
@@ -274,7 +317,7 @@ impl CapsuleDecoder {
         }
     }
 
-    fn decode(&mut self) -> Result<Option<Capsule>, Error> {
+    fn decode(&mut self) -> Result<Option<(u64, Bytes)>, Error> {
         loop {
             match self.state {
                 State::Skip { remaining } => {
@@ -297,38 +340,43 @@ impl CapsuleDecoder {
                         return Ok(None);
                     };
 
-                    if capsule_type == CAPSULE_TYPE_DATAGRAM {
-                        let Some(value) = usize::try_from(length)
-                            .ok()
-                            .filter(|_| length <= MAX_DATAGRAM_CAPSULE_VALUE)
-                        else {
-                            return Err(Error::DatagramTooLarge { length });
-                        };
-                        self.state = State::Value { length: value };
+                    let (keeps, bound) = if self.kept.is_empty() {
+                        (
+                            capsule_type == CAPSULE_TYPE_DATAGRAM,
+                            MAX_DATAGRAM_CAPSULE_VALUE,
+                        )
                     } else {
-                        self.state = State::Skip { remaining: length };
-                    }
+                        (self.kept.contains(&capsule_type), MAX_KEPT_VALUE)
+                    };
+                    let within = usize::try_from(length).ok().filter(|_| length <= bound);
+                    self.state = match within {
+                        _ if !keeps => State::Skip { remaining: length },
+                        Some(value) => State::Value {
+                            capsule_type,
+                            length: value,
+                        },
+                        None if self.kept.is_empty() => {
+                            return Err(Error::DatagramTooLarge { length });
+                        }
+                        None => State::Skip { remaining: length },
+                    };
                 }
 
-                State::Value { length } => {
-                    let Some(mut value) = self.take_value(length) else {
+                State::Value {
+                    capsule_type,
+                    length,
+                } => {
+                    let Some(value) = self.take_value(length) else {
                         return Ok(None);
                     };
                     self.state = State::Header;
-
-                    let context_id =
-                        varint::take_varint(&mut value).ok_or(Error::MalformedDatagram)?;
-
-                    return Ok(Some(Capsule::Datagram {
-                        context_id,
-                        payload: value,
-                    }));
+                    return Ok(Some((capsule_type, value)));
                 }
             }
         }
     }
 
-    /// Takes a DATAGRAM value of `length` bytes once all of it is here.
+    /// Takes a value of `length` bytes once all of it is here.
     ///
     /// A value inside the chunk is cut out of it. A value the chunk ends inside is collected in
     /// `partial`, which is allocated at the declared length when its first byte arrives and handed

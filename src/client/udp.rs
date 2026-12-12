@@ -456,6 +456,7 @@ mod tests {
             tls,
             Datapath::Socket,
             None,
+            false,
             crate::config::Limits::default().initial_rtt(),
         )
         .expect("the client's endpoint");
@@ -464,6 +465,7 @@ mod tests {
             ServerAddress::Ip(server),
             "localhost".to_owned(),
             &Fields::new(),
+            None,
         );
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind a socket");
         let (replies, returned) = mpsc::channel(QUEUE);

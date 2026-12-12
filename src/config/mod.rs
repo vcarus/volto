@@ -127,7 +127,7 @@ pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: u64 = 20;
 pub(crate) const DEFAULT_INITIAL_MTU: u16 = 1200;
 
 /// The smallest `initial_mtu` QUIC permits (RFC 9000 §14).
-const MIN_INITIAL_MTU: u16 = 1200;
+pub(crate) const MIN_INITIAL_MTU: u16 = 1200;
 
 /// The largest `initial_mtu` this server accepts, in bytes.
 ///
@@ -596,6 +596,11 @@ pub struct Server {
     /// only; see [`ObfuscationKey`].
     #[serde(default)]
     pub(crate) obfuscation_key: Option<ObfuscationKey>,
+    /// Whether a `bauta` that asks may protect its connection with forward error correction
+    /// (`crate::quic::fec`, D150). Off by default, and refused without `obfuscation_key`, from
+    /// which the keys of the layer's trailer are derived. Read at startup only, as that key is.
+    #[serde(default)]
+    pub(crate) fec: bool,
 }
 
 /// `[server] obfuscation_key`: 32 bytes, written in the file as base64, which the server and

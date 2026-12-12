@@ -1,0 +1,342 @@
+use std::fmt;
+use std::io::{self, IoSliceMut};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
+use super::*;
+use crate::h3api::{Connection, Status};
+use crate::quic::SEND_WINDOW;
+use crate::quic::fec::{Protected, flow_of};
+use crate::quicapi::udp::{RecvMeta, Transmit};
+use crate::quicapi::{AsyncUdpSocket, UdpPoller};
+
+/// How long any one step may take before the test fails rather than waits.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+const CEILING: Ceiling = Ceiling {
+    depth: 2_000_000,
+    rate: 500_000,
+};
+
+/// A connection on loopback whose client half offers the extension and whose server half offers it
+/// when `fec` is set: the client's half, its QUIC connection, and the server's half.
+async fn pair(fec: bool) -> (Arc<ClientConnection>, quicapi::Connection, Connection) {
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    halves(client, server, fec).await
+}
+
+/// The HTTP/3 halves of `client` and `server`, as [`pair`] returns them.
+async fn halves(
+    client: quicapi::Connection,
+    server: quicapi::Connection,
+    fec: bool,
+) -> (Arc<ClientConnection>, quicapi::Connection, Connection) {
+    let (client_half, server_half) = tokio::join!(
+        ClientConnection::handshake(client.clone(), TIMEOUT, SEND_WINDOW, Arc::default(), true),
+        Connection::handshake(server, TIMEOUT, SEND_WINDOW, Arc::default(), fec),
+    );
+    let client_half = client_half.expect("the client half");
+    (
+        Arc::new(client_half),
+        client,
+        server_half.expect("the server half"),
+    )
+}
+
+/// The client's task on `connection`, asking for [`CEILING`] with no credentials. The caller holds
+/// the connection, as the link does: the task lets go of it after the response, and the last
+/// holder's drop closes it.
+fn protecting(
+    connection: &Arc<ClientConnection>,
+    quic: quicapi::Connection,
+    flows: &Flows,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(protect(
+        connection.clone(),
+        quic,
+        flows.clone(),
+        CEILING,
+        "localhost".to_owned(),
+        Fields::new(),
+    ))
+}
+
+/// Accepts the client's request on `server` and answers it 200: the stream's two halves.
+async fn answered(server: &mut Connection) -> (Writer, Reader) {
+    let resolver = server.accept().await.expect("a request");
+    let (request, mut stream) = resolver.resolve().await.expect("an extended CONNECT");
+    assert_eq!(request.protocol.as_deref(), Some(PROTOCOL));
+    stream
+        .respond_within(Status::OK, Fields::new())
+        .await
+        .expect("the response");
+    stream.split()
+}
+
+/// The next message on `reader`.
+async fn next(reader: &mut Reader, decoder: &mut CapsuleDecoder) -> Message {
+    loop {
+        if let Some((capsule_type, value)) = decoder.next_kept() {
+            return Message::decode(capsule_type, value).expect("a message");
+        }
+        let chunk = reader
+            .recv_data()
+            .await
+            .expect("a chunk")
+            .expect("not the end");
+        decoder.push(chunk);
+    }
+}
+
+/// The client joins the flow the server names, reports a count of 0 with its ceiling at once, and
+/// drops the flow when the server ends the stream. The connection goes on.
+#[tokio::test]
+async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
+    let (connection, quic, mut server) = pair(true).await;
+    let flows = Flows::for_tests();
+    let task = protecting(&connection, quic.clone(), &flows);
+    let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+        .await
+        .expect("the request in time");
+    writer
+        .send_data_in_place(Message::Flow(5).encode())
+        .await
+        .expect("the FLOW");
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("the first REPORT in time");
+    assert_eq!(
+        first,
+        Message::Report {
+            repairs: 0,
+            ceiling: Some(CEILING)
+        }
+    );
+    assert!(flows.join(5).is_none(), "the client holds flow 5");
+
+    writer.reset(Code::H3_REQUEST_CANCELLED);
+    reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
+    tokio::time::timeout(TIMEOUT, task)
+        .await
+        .expect("the task ends with the stream")
+        .expect("the task");
+    assert!(flows.join(5).is_some(), "the flow was dropped");
+    assert!(quic.close_reason().is_none(), "the connection goes on");
+}
+
+/// A number the client cannot join ends the extension, not the connection.
+#[tokio::test]
+async fn a_number_that_cannot_be_joined_ends_only_the_extension() {
+    let (connection, quic, mut server) = pair(true).await;
+    let flows = Flows::for_tests();
+    let _taken = flows.join(9).expect("a free number");
+    let task = protecting(&connection, quic.clone(), &flows);
+    let (mut writer, _reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+        .await
+        .expect("the request in time");
+    for number in [9, 1 << 20] {
+        let _ = writer
+            .send_data_in_place(Message::Flow(number).encode())
+            .await;
+    }
+    tokio::time::timeout(TIMEOUT, task)
+        .await
+        .expect("the task ends")
+        .expect("the task");
+    assert!(quic.close_reason().is_none(), "the connection goes on");
+}
+
+/// Against a server whose SETTINGS do not offer the extension the client sends no request.
+#[tokio::test]
+async fn a_client_asks_nothing_of_a_server_that_does_not_offer() {
+    let (connection, quic, mut server) = pair(false).await;
+    let task = protecting(&connection, quic, &Flows::for_tests());
+    tokio::time::timeout(TIMEOUT, task)
+        .await
+        .expect("the task ends")
+        .expect("the task");
+    let request = tokio::time::timeout(Duration::from_millis(300), server.accept()).await;
+    assert!(request.is_err(), "no request arrived");
+}
+
+/// A client's socket that counts the datagrams that arrive with a trailer under the keys of
+/// `flows`, and passes everything on.
+struct Counting {
+    inner: Arc<dyn AsyncUdpSocket>,
+    flows: Flows,
+    framed: AtomicUsize,
+}
+
+impl fmt::Debug for Counting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Counting")
+    }
+}
+
+impl AsyncUdpSocket for Counting {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
+        for (meta, buf) in metas.iter().zip(bufs.iter()).take(count) {
+            let framed = buf[..meta.len]
+                .chunks(meta.stride.max(1))
+                .filter(|datagram| flow_of(self.flows.keys(), datagram).is_some())
+                .count();
+            self.framed.fetch_add(framed, Ordering::Relaxed);
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+/// A loopback connection whose server's socket is protected with `flows` and whose client has no
+/// layer and counts what arrives framed: [`pair`]'s three, the server's QUIC connection and the
+/// client's socket.
+async fn protected_pair(
+    flows: &Flows,
+) -> (
+    Arc<ClientConnection>,
+    quicapi::Connection,
+    Connection,
+    quicapi::Connection,
+    Arc<Counting>,
+) {
+    let (server_config, client_config) =
+        crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let runtime = quicapi::default_runtime().expect("a runtime");
+    let socket = || {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
+        runtime
+            .wrap_udp_socket(socket)
+            .expect("the runtime's socket")
+    };
+    let server = quicapi::Endpoint::new_with_abstract_socket(
+        quicapi::EndpointConfig::default(),
+        Some(server_config),
+        Arc::new(Protected::new(socket(), flows.clone())),
+        runtime.clone(),
+    )
+    .expect("the server's endpoint");
+    let counting = Arc::new(Counting {
+        inner: socket(),
+        flows: flows.clone(),
+        framed: AtomicUsize::new(0),
+    });
+    let mut client = quicapi::Endpoint::new_with_abstract_socket(
+        quicapi::EndpointConfig::default(),
+        None,
+        counting.clone(),
+        runtime.clone(),
+    )
+    .expect("the client's endpoint");
+    client.set_default_client_config(client_config);
+    let addr = server.local_addr().expect("the server's address");
+    let (connection, accepted) = tokio::join!(
+        client.connect(addr, "localhost").expect("start connecting"),
+        async {
+            server
+                .accept()
+                .await
+                .expect("an incoming connection")
+                .await
+                .expect("the server side of the handshake")
+        }
+    );
+    let quic = connection.expect("the client side of the handshake");
+    let (connection, quic, server_half) = halves(quic, accepted.clone(), true).await;
+    (connection, quic, server_half, accepted, counting)
+}
+
+/// The client's side of an answered request on `connection`: the writer and the reader.
+async fn requested(connection: &ClientConnection) -> (Writer, Reader) {
+    let request = connection
+        .extended_connect(PROTOCOL, "localhost", PATH, &Fields::new())
+        .await
+        .expect("the request");
+    let answered = request.response.response().await.expect("the response");
+    (request.writer, answered.tunnel.expect("a 200"))
+}
+
+/// The server sends nothing framed before the client's first REPORT, which the client sends once it
+/// holds the flow: a client without the flow would hand a framed datagram up with its trailer, and
+/// its QUIC would discard it. The client here never joins. It writes on the stream, so the server
+/// acknowledges, and only its REPORT turns the trailer on.
+#[tokio::test]
+async fn the_server_frames_nothing_before_the_clients_first_report() {
+    let flows = Flows::for_tests();
+    let (connection, _quic, mut server, server_quic, counting) = protected_pair(&flows).await;
+    let ((mut writer, mut reader), (server_writer, server_reader)) =
+        tokio::time::timeout(TIMEOUT, async {
+            tokio::join!(requested(&connection), answered(&mut server))
+        })
+        .await
+        .expect("the request in time");
+    let flow = flows.assign().expect("a free number");
+    let number = u64::from(flow.number());
+    tokio::spawn(async move { serve(flow, server_writer, server_reader, &server_quic).await });
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("the FLOW in time");
+    assert_eq!(first, Message::Flow(number));
+
+    // A FLOW from the client is passed over, and its packets are acknowledged.
+    for _ in 0..60 {
+        writer
+            .send_data_in_place(Message::Flow(0).encode())
+            .await
+            .expect("a write");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(counting.framed.load(Ordering::Relaxed), 0);
+
+    writer
+        .send_data_in_place(
+            Message::Report {
+                repairs: 0,
+                ceiling: None,
+            }
+            .encode(),
+        )
+        .await
+        .expect("the REPORT");
+    tokio::time::timeout(TIMEOUT, async {
+        while counting.framed.load(Ordering::Relaxed) == 0 {
+            let _ = writer.send_data_in_place(Message::Flow(0).encode()).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a framed datagram after the REPORT");
+}

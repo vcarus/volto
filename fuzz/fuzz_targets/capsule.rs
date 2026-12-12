@@ -1,6 +1,11 @@
-//! Two modes on the RFC 9297 capsule decoder, chosen by the first byte.
+//! Three modes on the RFC 9297 capsule decoder, chosen by the first byte.
 //!
-//! Even inputs: arbitrary bytes pushed in varying chunks and read with `next_capsule`; an error
+//! Inputs whose two low bits are 2: arbitrary bytes pushed in varying chunks into the decoder that
+//! keeps the two control messages of forward error correction, `volto::quic::fec_messages`. The
+//! oracle: the messages read, encoded again and read again, give the same encodings, so a message
+//! survives its round trip whatever value carried it.
+//!
+//! Other even inputs: arbitrary bytes pushed in varying chunks and read with `next_capsule`; an error
 //! ends the stream, as `handle_stream_chunk` in `src/tunnel/udp/session.rs` ends it. The tunnel
 //! reads with `next_udp_capsule`, which is `next_capsule` with RFC 9298 §5's length rule for a
 //! Context ID 0 payload added. That rule is not driven here.
@@ -15,12 +20,24 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use std::assert_matches;
 use volto::capsule::{self, Capsule, CapsuleDecoder, MAX_DATAGRAM_CAPSULE_VALUE};
+use volto::quic::fec_messages;
 use volto::varint::{VARINT_MAX, varint_len};
 
 fuzz_target!(|data: &[u8]| {
     let Some((&mode, rest)) = data.split_first() else {
         return;
     };
+
+    if mode & 3 == 2 {
+        let all = Bytes::copy_from_slice(rest);
+        let chunk_len = 1 + usize::from(mode >> 2) % 16;
+        let chunks = (0..all.len())
+            .step_by(chunk_len)
+            .map(|start| all.slice(start..all.len().min(start + chunk_len)));
+        let read = fec_messages(chunks);
+        assert_eq!(fec_messages(read.iter().cloned()), read, "a message survives its trip");
+        return;
+    }
 
     if mode & 1 == 0 {
         let mut decoder = CapsuleDecoder::new();

@@ -289,6 +289,7 @@ async fn a_drained_stream_is_not_a_reset_to_the_watcher() {
         TIMEOUT,
         volto::quic::SEND_WINDOW,
         Default::default(),
+        false,
     )
     .await
     .expect("the HTTP/3 handshake");

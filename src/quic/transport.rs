@@ -115,10 +115,13 @@ pub(super) fn transport_config(limits: &crate::config::Limits) -> Result<quicapi
 ///
 /// The unidirectional allowance stays [`MAX_PEER_UNI_STREAMS`], which covers the three streams a
 /// server opens.
+///
+/// With `fec` the packets are smaller by the trailer the layer adds ([`client_limits`]).
 pub(super) fn client_transport_config(
     initial_rtt: std::time::Duration,
+    fec: bool,
 ) -> Result<quicapi::TransportConfig> {
-    let mut transport = transport_config(&crate::config::Limits::default())?;
+    let mut transport = transport_config(&client_limits(fec))?;
     transport.initial_rtt(initial_rtt);
     transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
     transport.receive_window(CLIENT_CONNECTION_RECEIVE_WINDOW);
@@ -128,6 +131,25 @@ pub(super) fn client_transport_config(
     ));
     transport.keep_alive_interval(Some(CLIENT_KEEP_ALIVE_INTERVAL));
     Ok(transport)
+}
+
+/// The limits the client's transport is built from: the server's defaults, except that with `fec`
+/// the initial MTU and the search's upper bound are lower by the trailer of the layer
+/// (`fec::TRAILER_LEN`), so that a protected datagram is no larger than the one it replaces. The
+/// initial MTU stays at least the 1200 bytes QUIC requires (RFC 9000 §14). The server's packets
+/// are capped at the same upper bound by the client's `max_udp_payload_size`
+/// (`super::client::client_endpoint`).
+pub(super) fn client_limits(fec: bool) -> crate::config::Limits {
+    let mut limits = crate::config::Limits::default();
+    if fec {
+        let less = u16::try_from(super::fec::TRAILER_LEN).expect("the trailer is a few bytes");
+        limits.mtu_upper_bound = Some(limits.mtu_upper_bound() - less);
+        limits.initial_mtu = limits
+            .initial_mtu
+            .saturating_sub(less)
+            .max(crate::config::MIN_INITIAL_MTU);
+    }
+    limits
 }
 
 /// The per-stream receive window of a client, in bytes: the download ceiling of one tunnel.

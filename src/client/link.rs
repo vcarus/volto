@@ -12,6 +12,10 @@
 //! connection with no tunnel would stay open on its keep-alive, and a server that waits for its
 //! clients to close would never finish its drain.
 //!
+//! With `server.fec`, each connection asks the server for forward error correction once the
+//! server's SETTINGS offer it (`crate::quic::fec`). The extension's task ends with the connection,
+//! and the connection does not wait on it.
+//!
 //! When the server's address is a host name, each attempt first asks Surge for the name's address
 //! and the interface to send through, and has the endpoint send there. For an IP address each
 //! attempt names that address, which moves the endpoint only after a failed fallback (`quic::nw`).
@@ -30,7 +34,9 @@ use super::config::Address;
 use super::{surge, udp};
 use crate::h3api::{self, ClientConnection, Code, Fields};
 use crate::logfmt::or_dash;
+use crate::quic::fec::{self, Ceiling};
 use crate::quic::{ClientEndpoint, Target};
+use crate::quicapi;
 use crate::tls::HandshakeData;
 
 /// How long an attempt may take: the questions to Surge for a name, and the QUIC and HTTP/3
@@ -58,6 +64,9 @@ pub(super) struct Link {
     proxy: String,
     /// The fields of every CONNECT-UDP request, after the pseudo-header fields.
     udp_fields: Fields,
+    /// With `server.fec`, the ceiling the client asks for, and the fields of the request that asks
+    /// for it: the credentials.
+    fec: Option<(Ceiling, Fields)>,
     /// Held across an attempt, so that requests arriving during it wait for its result instead of
     /// starting attempts of their own. Shared with the task [`Link::release_after_goaway`] starts.
     state: Arc<Mutex<State>>,
@@ -83,17 +92,20 @@ struct State {
 }
 
 impl Link {
-    /// A link to `server` over `endpoint`, sending `sni`, whose requests carry `credentials`.
+    /// A link to `server` over `endpoint`, sending `sni`, whose requests carry `credentials`, and
+    /// which asks for forward error correction under `fec` when the endpoint protects.
     pub(super) fn new(
         endpoint: ClientEndpoint,
         server: Address,
         sni: String,
         credentials: &Fields,
+        fec: Option<Ceiling>,
     ) -> Self {
         Self {
             endpoint,
             proxy: format!("{sni}:{}", server.port()),
             udp_fields: udp::request_fields(credentials),
+            fec: fec.map(|ceiling| (ceiling, credentials.clone())),
             server,
             sni,
             state: Arc::default(),
@@ -139,9 +151,10 @@ impl Link {
         }
 
         match self.open().await {
-            Ok(connection) => {
+            Ok((connection, quic)) => {
                 self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
+                self.protect(&connection, quic);
                 *state = State {
                     current: Some(connection.clone()),
                     ..State::default()
@@ -208,53 +221,70 @@ impl Link {
         });
     }
 
+    /// Starts the task that asks the server to protect `connection`, whose QUIC connection is
+    /// `quic`, when the client asks for it and the endpoint protects.
+    fn protect(&self, connection: &Arc<ClientConnection>, quic: quicapi::Connection) {
+        if let (Some(flows), Some((ceiling, fields))) = (self.endpoint.fec(), &self.fec) {
+            tokio::spawn(fec::protect(
+                connection.clone(),
+                quic,
+                flows.clone(),
+                *ceiling,
+                self.sni.clone(),
+                fields.clone(),
+            ));
+        }
+    }
+
     /// Runs one attempt within [`HANDSHAKE_TIMEOUT`]. For a name it asks Surge where the server is
     /// and has the endpoint send there through that interface; then it runs the QUIC and the HTTP/3
     /// handshakes.
-    async fn open(&self) -> Result<ClientConnection> {
-        let (connection, handshake, route, took) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let (remote, route) = match &self.server {
-                // The target never changes. On Network.framework, an endpoint whose fallback could
-                // not open its socket opens it here; otherwise this moves nothing.
-                Address::Ip(address) => {
-                    self.endpoint
-                        .retarget(Target {
-                            remote: *address,
-                            interface: None,
-                        })
-                        .await?;
-                    (*address, None)
-                }
-                Address::Name { name, port, cli } => {
-                    let route = surge::route(cli, name).await?;
-                    let remote = SocketAddr::new(route.address, *port);
-                    let interface = crate::quic::interface_index(&route.interface)?;
-                    self.endpoint
-                        .retarget(Target {
-                            remote,
-                            interface: Some(interface),
-                        })
-                        .await?;
-                    (remote, Some(route))
-                }
-            };
-            let started = Instant::now();
-            let quic = self.endpoint.connect(remote, &self.sni)?.await?;
-            let handshake = quic
-                .handshake_data()
-                .and_then(|data| data.downcast::<HandshakeData>().ok());
-            let connection = ClientConnection::handshake(
-                quic,
-                crate::quic::CLIENT_IDLE_TIMEOUT,
-                crate::quic::SEND_WINDOW,
-                Arc::default(),
-            )
+    async fn open(&self) -> Result<(ClientConnection, quicapi::Connection)> {
+        let (connection, quic, handshake, route, took) =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                let (remote, route) = match &self.server {
+                    // The target never changes. On Network.framework, an endpoint whose fallback could
+                    // not open its socket opens it here; otherwise this moves nothing.
+                    Address::Ip(address) => {
+                        self.endpoint
+                            .retarget(Target {
+                                remote: *address,
+                                interface: None,
+                            })
+                            .await?;
+                        (*address, None)
+                    }
+                    Address::Name { name, port, cli } => {
+                        let route = surge::route(cli, name).await?;
+                        let remote = SocketAddr::new(route.address, *port);
+                        let interface = crate::quic::interface_index(&route.interface)?;
+                        self.endpoint
+                            .retarget(Target {
+                                remote,
+                                interface: Some(interface),
+                            })
+                            .await?;
+                        (remote, Some(route))
+                    }
+                };
+                let started = Instant::now();
+                let quic = self.endpoint.connect(remote, &self.sni)?.await?;
+                let handshake = quic
+                    .handshake_data()
+                    .and_then(|data| data.downcast::<HandshakeData>().ok());
+                let connection = ClientConnection::handshake(
+                    quic.clone(),
+                    crate::quic::CLIENT_IDLE_TIMEOUT,
+                    crate::quic::SEND_WINDOW,
+                    Arc::default(),
+                    self.endpoint.fec().is_some(),
+                )
+                .await
+                .map_err(AsClient)?;
+                anyhow::Ok((connection, quic, handshake, route, started.elapsed()))
+            })
             .await
-            .map_err(AsClient)?;
-            anyhow::Ok((connection, handshake, route, started.elapsed()))
-        })
-        .await
-        .context("the attempt did not finish in time")??;
+            .context("the attempt did not finish in time")??;
 
         info!(
             log_id = "rz70dow1",
@@ -268,7 +298,7 @@ impl Link {
             signature = %or_dash(handshake.and_then(|data| data.signature)),
             "connected to the server"
         );
-        Ok(connection)
+        Ok((connection, quic))
     }
 
     /// Closes every connection the link has opened with H3_NO_ERROR: the current one, and any that
@@ -313,6 +343,7 @@ mod tests {
             client_config,
             Datapath::Socket,
             None,
+            false,
             crate::config::Limits::default().initial_rtt(),
         )
         .expect("the client's endpoint");
@@ -339,6 +370,7 @@ mod tests {
             Address::Ip(address),
             "localhost".to_owned(),
             &Fields::new(),
+            None,
         );
         (link, attempts, path_events)
     }

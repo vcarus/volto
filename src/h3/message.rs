@@ -35,6 +35,9 @@ impl Status {
     pub const FORBIDDEN: Self = Self(*b"403");
     /// 407 Proxy Authentication Required (RFC 9110 §15.5.8).
     pub const PROXY_AUTHENTICATION_REQUIRED: Self = Self(*b"407");
+    /// 409 Conflict: a request for forward error correction on a connection that already has a
+    /// flow (RFC 9110 §15.5.10).
+    pub(crate) const CONFLICT: Self = Self(*b"409");
     /// 431 Request Header Fields Too Large (RFC 6585 §5, RFC 9114 §4.2.2).
     pub(crate) const REQUEST_HEADER_FIELDS_TOO_LARGE: Self = Self(*b"431");
     /// 500 Internal Server Error: a fault on this side of the tunnel.

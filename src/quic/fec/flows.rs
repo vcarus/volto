@@ -55,6 +55,14 @@ impl Flows {
         }))
     }
 
+    /// A table under a fixed key, for the tests outside `crate::quic` that need one.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::new(Arc::new(Keys::derive(
+            &[7; crate::config::OBFUSCATION_KEY_LEN],
+        )))
+    }
+
     /// The server's registration: a flow under a free number, or `None` when all 4096 are taken.
     /// Needs a tokio runtime, which runs the flow's timer.
     pub(crate) fn assign(&self) -> Option<Flow> {
@@ -164,14 +172,16 @@ impl Flow {
         repairs(self.shared.state().fates.recent(now()))
     }
 
-    pub(crate) fn counts(&self) -> Counts {
-        let state = self.shared.state();
-        let (sources_arrived, sources_lost) = state.fates.settled();
-        Counts {
-            sources_arrived,
-            sources_lost,
-            ..state.counts
-        }
+    /// Records that this end asked the peer for `repairs` per full block.
+    pub(crate) fn asked(&self, repairs: u8) {
+        let counts = &mut self.shared.state().counts;
+        counts.asked = repairs;
+        counts.asked_most = counts.asked_most.max(repairs);
+    }
+
+    /// What the flow did so far, read when the caller asks and still readable after the flow ends.
+    pub(crate) fn tally(&self) -> Tally {
+        Tally(self.shared.clone())
     }
 
     /// The flow's state, for the layer's tests.
@@ -206,9 +216,32 @@ fn release(registry: &mut Registry, peer: SocketAddr, shared: &Arc<Shared>) {
     }
 }
 
+/// The counts of one flow, readable for as long as the caller holds it, after the flow ended too.
+#[derive(Clone)]
+pub(crate) struct Tally(Arc<Shared>);
+
+/// Shows the counts.
+impl std::fmt::Debug for Tally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.counts().fmt(f)
+    }
+}
+
+impl Tally {
+    pub(crate) fn counts(&self) -> Counts {
+        let state = self.0.state();
+        let (sources_arrived, sources_lost) = state.fates.settled();
+        Counts {
+            sources_arrived,
+            sources_lost,
+            ..state.counts
+        }
+    }
+}
+
 /// What a flow did so far: this end as the sender, then the peer's sources as this end received
-/// them. Sources sent with R = 0 are `sources_sent - sources_protected - sources_over`, and the
-/// mean block is `sources_protected / blocks_closed`.
+/// them, then what this end asked of the peer. Sources sent with R = 0 are `sources_sent -
+/// sources_protected - sources_over`, and the mean block is `sources_protected / blocks_closed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     // This end as the sender.
@@ -233,6 +266,11 @@ pub(crate) struct Counts {
     pub(crate) recovered: u64,
     /// Repairs that arrived.
     pub(crate) repairs_received: u64,
+    // What this end asked of the peer.
+    /// The repairs per full block this end asked for last.
+    pub(crate) asked: u8,
+    /// The most repairs per full block this end asked for.
+    pub(crate) asked_most: u8,
 }
 
 /// A flow as the layers and its timer reach it.

@@ -41,6 +41,7 @@ users = [{ username = "user1", password = "…" }]
 | `ech_key` | path | none | ECH key file written by `volto ech-keygen`. Without it the server is plain TLS 1.3; with it the server also accepts Encrypted Client Hello, and drops a handshake whose ECH extension no configured key opens without any reply. See [Encrypted Client Hello](#encrypted-client-hello) |
 | `ech_previous_key` | path | none | The previous ECH key file during a key rotation, in the format `ech_key` takes. A handshake under this key is still accepted, and its ECHConfigList is not sent to anyone. Needs `ech_key` and a config_id other than that key's, and is refused otherwise, at startup, by `--check-config` and on reload. Reloadable. See [Rotating the key](#rotating-the-key) |
 | `obfuscation_key` | string | none | A key shared with `bauta`: base64 of exactly 32 bytes. With it, every datagram between `bauta` and the server is masked so that a pattern matcher on the path cannot recognise it as QUIC. Other clients on the same port are served as before. A value that is not base64 of 32 bytes is refused at startup, by `--check-config` and on reload, and the error does not quote it. Read at startup only: a reload that finds it changed, set or removed keeps the key the server started with and logs that a restart is needed. The clocks of both hosts must agree within two minutes. See [Obfuscation](#obfuscation) |
+| `fec` | bool | `false` | Lets a `bauta` that asks for it protect its connection with forward error correction. A `bauta` with `fec` receives packets 14 bytes smaller than other clients: it asks for them in the handshake, so that the trailer brings no datagram over 1436 bytes, the default `mtu_upper_bound`. Needs `obfuscation_key`, and is refused at startup without it. Read at startup only: a reload that finds it changed keeps what the server started with and logs that a restart is needed. See [Forward error correction](#forward-error-correction) |
 
 ### Encrypted Client Hello
 
@@ -84,6 +85,16 @@ It is not a security layer. Confidentiality and integrity stay those of QUIC and
 **Both clocks must agree within two minutes.** This check is the one place volto reads the wall clock. When the clocks of `bauta`'s host and the server differ by more than two minutes, `bauta` cannot connect: each attempt fails as if the server were down. Connections already open are not affected, and neither is any other client. With the server's log at `debug`, each refused first datagram writes `refusing a masked first Initial` with `reason=` and the remote address. A wrong clock writes `reason="time"` and `server_ahead_seconds=`, the number of seconds the server's clock is ahead of `bauta`'s, negative when it is behind. A replay writes `reason="replay"`. A `bauta` with another key writes none of these lines, because the server does not recognise its datagrams as masked.
 
 **What stays visible.** The sizes of the datagrams, and the times they are sent: a handshake has a recognisable sequence of sizes and directions, and an idle connection sends a keep-alive at a fixed interval. A long flow of datagrams whose bytes are uniformly random is itself recognisable as such a flow.
+
+### Forward error correction
+
+With `fec = true`, a `bauta` whose own `server.fec` is on may ask the server to protect its connection. The server then adds a 14-byte trailer to every datagram it sends on that connection, and after each burst of up to 32 datagrams it sends repair datagrams from which `bauta` rebuilds datagrams lost on the way. `bauta` does the same in the other direction. Each end measures the loss it sees and tells the other how many repairs to send per burst, from none to 32, once a second when the number changes. A path without loss gets no repairs.
+
+**What it costs.** Upload: each repair is as long as the longest datagram of its burst, and the server sends at most what `bauta` asked for, never more than a burst of 16 MB and 4 MB/s per connection. The server bounds each connection at that ceiling whatever the client asks. Memory: at most about 450 KB per protected connection, and at most 4096 of them. Every datagram carries the 14-byte trailer, and neither end sends a datagram longer than without it: `bauta` makes its own packets 14 bytes smaller, and asks the server for packets of at most 1422 bytes through QUIC's `max_udp_payload_size` from the handshake on, so the server's packets to that client are 14 bytes smaller too and its datagrams stay within 1436 bytes on the wire.
+
+**Who gets it.** Only a `bauta` that has the same `obfuscation_key`, has `server.fec = true`, sends the server's own HTTP/3 setting for it, and asks with an authenticated request. Every other client is served as before: the one change it can see is one more setting in the server's HTTP/3 SETTINGS frame, which RFC 9114 §7.2.4 says a peer ignores. A request that asks for the extension from a client that did not send the setting is answered `501`, as any protocol the server does not serve. A connection holds one protected flow at a time: a second request while one is open is answered `409`, and a request when all 4096 are in use is answered `503`. The flow ends with its request stream, and the connection and its tunnels go on without it.
+
+**What it writes.** The start line carries `fec=true`. The `connection closed` line of a protected connection carries the counts of its flow: `fec_sent=`, the datagrams the server sent on the flow, `fec_protected=` and `fec_over=`, those that went into a burst and those over the ceiling, `fec_blocks=`, `fec_repairs_sent=` and `fec_repairs_refused=`, `fec_arrived=` and `fec_lost=`, the client's datagrams that arrived and those lost, `fec_recovered=` and `fec_repairs_received=`, and `fec_asked=` and `fec_asked_most=`, the repairs per burst the server asked of the client last and at most. A connection without a flow has none of these fields.
 
 ## `[auth]`
 
@@ -399,6 +410,7 @@ which is what `script/deploy.sh` does on your behalf, but only for a release tha
 | `[limits].answer_before_connect` | v1.9.0 |
 | `[server].obfuscation_key` | v2.1.0 |
 | `[server].ml_dsa_cert`, `[server].ml_dsa_key` | v2.3.0 |
+| `[server].fec` | v2.5.0 |
 
 Everything else has been there since v0.1.0. `mtu_upper_bound` is the one that matters in practice, because the shipped example sets it and every install made by `install-selfsigned.sh` is derived from that example, so a host first installed at v0.4.5 or later carries it whether or not anyone chose it.
 

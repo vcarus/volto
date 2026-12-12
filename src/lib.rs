@@ -22,7 +22,8 @@
 //! * `congestion`: the default `bbr` controller, volto's own (a private module).
 //! * `fec`: forward error correction for the datagrams of a protected flow: the block code, the
 //!   sender's and the receiver's state, and the rule for how many repairs to send (a private
-//!   module).
+//!   module). The socket layer that uses it, and the extension that turns it on for one
+//!   connection, are in [`quic`].
 //! * [`shutdown`]: the graceful-shutdown signal shared by endpoint and connections.
 //! * [`subscriber`]: the log subscriber both binaries install.
 //! * [`systemd`]: the service manager's notification protocol: readiness and the watchdog's

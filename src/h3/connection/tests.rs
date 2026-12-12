@@ -41,7 +41,7 @@ async fn settings_that_were_read_are_not_waited_for() {
     let shared = Shared::default();
     let start = tokio::time::Instant::now();
     let settings = shared.peer_settings(start + PEER_SETTINGS_WAIT);
-    shared.settings_arrived(true);
+    shared.settings_arrived(true, false);
 
     settings.read().await;
 
@@ -63,12 +63,13 @@ async fn the_wait_ends_when_the_settings_are_read() {
         let reader = shared.clone();
         tokio::spawn(async move {
             tokio::time::sleep(LATER).await;
-            reader.settings_arrived(datagrams);
+            reader.settings_arrived(datagrams, !datagrams);
         });
         settings.read().await;
 
         assert_eq!(start.elapsed(), LATER, "datagrams: {datagrams}");
         assert_eq!(settings.datagrams(), datagrams);
+        assert_eq!(settings.fec(), !datagrams);
     }
 }
 

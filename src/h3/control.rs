@@ -257,7 +257,7 @@ impl Control {
                 if settings.connect_protocol == 1 {
                     shared.connect_protocol_arrived();
                 }
-                shared.settings_arrived(settings.datagrams);
+                shared.settings_arrived(settings.datagrams, settings.fec);
                 Ok(())
             }
 

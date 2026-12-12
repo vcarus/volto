@@ -331,6 +331,78 @@ fn an_obfuscation_key_loads_and_a_malformed_one_is_refused_unquoted() {
     }
 }
 
+/// `fec` is off by default. On, it needs `obfuscation_key`, and its two keys default to the layer's
+/// own ceiling: 4 MB and 8 Mbit/s.
+#[test]
+fn fec_is_off_by_default_and_on_needs_the_key() {
+    assert!(parse(&file("", "")).expect("valid").fec.is_none());
+    let key = crate::config::tests::OBFUSCATION_KEY;
+    let masked = |extra: &str| file(&format!("obfuscation_key = \"{key}\"\n{extra}"), "");
+    let ceiling = parse(&masked("fec = true")).expect("valid").fec;
+    assert_eq!(
+        ceiling,
+        Some(Ceiling {
+            depth: 4_000_000,
+            rate: 1_000_000
+        })
+    );
+    let ceiling = parse(&masked("fec = true\nfec_burst_mb = 16\nfec_rate_mbps = 1"))
+        .expect("valid")
+        .fec;
+    assert_eq!(
+        ceiling,
+        Some(Ceiling {
+            depth: 16_000_000,
+            rate: 125_000
+        })
+    );
+    assert!(parse(&masked("fec = false")).expect("valid").fec.is_none());
+    let error = refusal(&file("fec = true", ""));
+    assert!(
+        error.contains("server.fec = true needs server.obfuscation_key"),
+        "{error}"
+    );
+}
+
+/// The two ceiling keys need `fec`, and each is a whole number from 1 to what the server would set.
+#[test]
+fn the_fec_ceiling_keys_are_refused_out_of_range_or_without_fec() {
+    let key = crate::config::tests::OBFUSCATION_KEY;
+    let masked = |extra: &str| file(&format!("obfuscation_key = \"{key}\"\n{extra}"), "");
+    for extra in ["fec_burst_mb = 4", "fec = false\nfec_rate_mbps = 8"] {
+        let error = refusal(&masked(extra));
+        assert!(
+            error.contains("needs server.fec = true"),
+            "{extra}: {error}"
+        );
+    }
+    for (extra, expected) in [
+        (
+            "fec_burst_mb = 0",
+            "server.fec_burst_mb = 0 must be between 1 and 16",
+        ),
+        (
+            "fec_burst_mb = 17",
+            "server.fec_burst_mb = 17 must be between 1 and 16",
+        ),
+        ("fec_burst_mb = 4294967295", "between 1 and 16"),
+        (
+            "fec_rate_mbps = 0",
+            "server.fec_rate_mbps = 0 must be between 1 and 32",
+        ),
+        (
+            "fec_rate_mbps = 33",
+            "server.fec_rate_mbps = 33 must be between 1 and 32",
+        ),
+    ] {
+        let error = refusal(&masked(&format!("fec = true\n{extra}")));
+        assert!(error.contains(expected), "{extra}: {error}");
+    }
+    // Not a whole number of the type: refused by the parser.
+    refusal(&masked("fec = true\nfec_rate_mbps = -1"));
+    refusal(&masked("fec = true\nfec_rate_mbps = 1.5"));
+}
+
 #[test]
 fn a_parse_error_does_not_quote_the_password() {
     let text = file("", "").replace("\"s3cret\"", "s3cret");

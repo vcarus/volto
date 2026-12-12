@@ -37,14 +37,14 @@ const GREASE: u64 = 0x21;
 
 /// The client half on `quic`.
 async fn client_on(quic: quicapi::Connection) -> ClientConnection {
-    ClientConnection::handshake(quic, IDLE, WINDOW, Arc::default())
+    ClientConnection::handshake(quic, IDLE, WINDOW, Arc::default(), false)
         .await
         .expect("the client handshake")
 }
 
 /// The server half on `quic`.
 async fn server_on(quic: quicapi::Connection) -> Connection {
-    Connection::handshake(quic, IDLE, WINDOW, Arc::default())
+    Connection::handshake(quic, IDLE, WINDOW, Arc::default(), false)
         .await
         .expect("the server handshake")
 }

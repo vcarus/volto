@@ -101,7 +101,7 @@ fn a_loss_is_declared_by_age_alone() {
 fn a_client_takes_the_server_transport_with_its_own_windows_and_timers() {
     let rendered = format!(
         "{:?}",
-        client_transport_config(Duration::from_millis(150)).expect("the client transport")
+        client_transport_config(Duration::from_millis(150), false).expect("the client transport")
     );
 
     for expected in [
@@ -143,6 +143,7 @@ async fn a_client_that_hears_nothing_sends_again_after_three_initial_rtts() {
         client_config,
         Datapath::Socket,
         None,
+        false,
         Duration::from_millis(50),
     )
     .expect("a client");

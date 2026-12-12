@@ -11,7 +11,7 @@ Each target does more than "does not crash": where an encoder exists, odd-number
 | `frame` | `h3::frame` — the RFC 9114 §7 frame state machine, including the SETTINGS payload on a control stream, under each of the six `StreamKind`s | any QUIC stream: the server's reading of a client's, and `bauta`'s reading of the server's control and response streams |
 | `qpack` | `h3::qpack` — field sections against the static table, and the RFC 7541 prefixed integers and string literals under them | a HEADERS frame |
 | `huffman` | `h3::huffman` — RFC 7541 Appendix B decoding | a Huffman-coded QPACK string literal |
-| `capsule` | `capsule` — the RFC 9297 §3 incremental capsule stream | the body of a CONNECT-UDP stream |
+| `capsule` | `capsule` — the RFC 9297 §3 incremental capsule stream, and the control capsules of forward error correction read from it | the body of a CONNECT-UDP stream, and of the stream that turns forward error correction on |
 | `datagram` | `datagram` — Quarter Stream ID and Context ID varints (RFC 9297 §2.1) | a QUIC datagram |
 | `request` | `h3::request::build_request` and the `h3::message` syntax rules under it — RFC 9114 §4.1.2's malformed verdict | a decoded field section |
 | `authority` | `tunnel::tcp::split_authority` and `tunnel::udp::parse_target` — the two routes a client names a target by | `:authority`, or the RFC 9298 §2 URI template in `:path` |

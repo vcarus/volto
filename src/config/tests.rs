@@ -172,6 +172,27 @@ fn an_obfuscation_key_loads_and_debug_hides_it() {
     );
 }
 
+/// `fec` is off by default, and on it needs `obfuscation_key`, with an error that says why.
+#[test]
+fn fec_needs_an_obfuscation_key() {
+    assert!(!parse("").server.fec);
+    let refused = parse("fec = true")
+        .validate()
+        .expect_err("fec without a key is refused")
+        .to_string();
+    assert!(
+        refused.contains("server.fec = true needs server.obfuscation_key")
+            && refused.contains("derived from it"),
+        "{refused}"
+    );
+    let cfg = parse(&format!(
+        "fec = true\nobfuscation_key = \"{OBFUSCATION_KEY}\""
+    ));
+    assert!(cfg.server.fec);
+    assert_valid_apart_from_certs(&cfg, "fec with a key");
+    assert_valid_apart_from_certs(&parse("fec = false"), "fec off without a key");
+}
+
 /// A value that is not base64 of exactly 32 bytes is refused with an error that names the key and
 /// does not quote the value.
 #[test]
@@ -518,7 +539,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert_eq!(keylog, log.keylog);
 
     // `listen`, `cert` and `key` are the operator's own and have no default to be compared against;
-    // `alpn` and `shutdown_grace` do, and `ml_dsa_cert`, `ml_dsa_key`, `ech_key`,
+    // `alpn`, `shutdown_grace` and `fec` do, and `ml_dsa_cert`, `ml_dsa_key`, `ech_key`,
     // `ech_previous_key` and `obfuscation_key` default to none.
     let Server {
         listen: _,
@@ -531,10 +552,12 @@ fn the_example_documents_every_key_and_pins_every_default() {
         ech_key,
         ech_previous_key,
         obfuscation_key,
+        fec,
     } = cfg.server.clone();
 
     assert_eq!(alpn, default_alpn());
     assert_eq!(shutdown_grace, DEFAULT_SHUTDOWN_GRACE);
+    assert!(!fec, "the example writes fec off, as the default is");
     // No default to compare a path against: the example names a path and the default is none. What
     // is pinned is that the key exists at all.
     assert!(

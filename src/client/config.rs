@@ -11,6 +11,9 @@
 //! ech_config = "AEX+DQBB..."   # optional
 //! datapath = "socket"          # optional; default "network-framework" on macOS
 //! obfuscation_key = "AAEC..."  # optional; the server's key
+//! fec = true                   # optional; default false, needs obfuscation_key
+//! fec_burst_mb = 4             # optional with fec; default 4
+//! fec_rate_mbps = 8            # optional with fec; default 8
 //! initial_rtt_ms = 150         # optional; default 333
 //!
 //! [auth]
@@ -44,11 +47,18 @@ use serde::Deserialize;
 use crate::config::{DEFAULT_INITIAL_RTT_MS, INITIAL_RTT_RANGE_MS, ObfuscationKey};
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
+use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 use crate::quicapi;
 use crate::tls::ClientSettings;
 
 /// The log filter when `[log] level` is absent, as on the server.
 const DEFAULT_LOG_LEVEL: &str = "info";
+
+/// The bytes in a megabyte of `server.fec_burst_mb`.
+const MEGABYTE: u32 = 1_000_000;
+
+/// The bytes a second in a megabit a second of `server.fec_rate_mbps`.
+const MEGABIT_PER_SECOND: u32 = 125_000;
 
 /// Where Surge installs its command line program.
 const DEFAULT_SURGE_CLI: &str = "/Applications/Surge.app/Contents/Applications/surge-cli";
@@ -92,6 +102,16 @@ struct Server {
     /// The key the server's `[server] obfuscation_key` also holds, or none.
     #[serde(default)]
     obfuscation_key: Option<ObfuscationKey>,
+    /// Whether the client asks the server to protect the connection with forward error correction
+    /// (D150).
+    #[serde(default)]
+    fec: bool,
+    /// The burst of repairs the server may send, in megabytes, with `fec`.
+    #[serde(default)]
+    fec_burst_mb: Option<u32>,
+    /// The rate of repairs the server may send, in megabits a second, with `fec`.
+    #[serde(default)]
+    fec_rate_mbps: Option<u32>,
     /// The round-trip time assumed before the first measurement, in milliseconds. The server's
     /// `limits.initial_rtt_ms` is the same key for the other direction.
     #[serde(default = "default_initial_rtt_ms")]
@@ -196,6 +216,9 @@ pub struct Config {
     pub(crate) datapath: Datapath,
     /// The key that masks every datagram to and from the server, or none.
     pub(crate) obfuscation_key: Option<ObfuscationKey>,
+    /// With `server.fec`, the ceiling on the repairs the client asks of the server, which it also
+    /// sets on its own repairs to the server; `None` without.
+    pub(crate) fec: Option<Ceiling>,
     /// The round-trip time the client assumes until it has measured one. Until the server's first
     /// packet arrives, a first flight that draws no answer is sent again after three times this.
     pub(crate) initial_rtt: Duration,
@@ -299,6 +322,8 @@ impl Config {
             INITIAL_RTT_RANGE_MS.end()
         );
 
+        let fec = fec_ceiling(&server)?;
+
         let credentials = basic_credentials(&file.auth)?;
 
         let listen = file.socks5.listen;
@@ -317,6 +342,7 @@ impl Config {
             tls,
             datapath: server.datapath,
             obfuscation_key: server.obfuscation_key,
+            fec,
             initial_rtt: Duration::from_millis(server.initial_rtt_ms),
             credentials,
             listen,
@@ -324,6 +350,58 @@ impl Config {
             warnings: Vec::new(),
         })
     }
+}
+
+/// The ceiling of `server.fec_burst_mb` and `server.fec_rate_mbps` with `server.fec`, or `None`
+/// without it. Each needs `fec`, and `fec` needs `obfuscation_key`. A value is at least 1 and at
+/// most what the server would clamp it to, so the client sets on itself what the server sets on it.
+fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
+    if !server.fec {
+        for (key, value) in [
+            ("fec_burst_mb", server.fec_burst_mb),
+            ("fec_rate_mbps", server.fec_rate_mbps),
+        ] {
+            ensure!(
+                value.is_none(),
+                "server.{key} needs server.fec = true: it bounds the repairs of forward error \
+                 correction, which is off"
+            );
+        }
+        return Ok(None);
+    }
+    ensure!(
+        server.obfuscation_key.is_some(),
+        "server.fec = true needs server.obfuscation_key: the trailer that forward error correction \
+         adds to each datagram is sealed under keys derived from it"
+    );
+    // An absent key is the layer's own default, which is a whole number of units.
+    let within = |key: &str, value: Option<u32>, unit: u32, most: u32, default: u32| {
+        let value = value.unwrap_or(default / unit);
+        let bytes = value.checked_mul(unit).filter(|&bytes| bytes <= most);
+        match bytes {
+            Some(bytes) if value > 0 => Ok(bytes),
+            _ => Err(anyhow::anyhow!(
+                "server.{key} = {value} must be between 1 and {}; the server sets no more than that",
+                most / unit
+            )),
+        }
+    };
+    Ok(Some(Ceiling {
+        depth: within(
+            "fec_burst_mb",
+            server.fec_burst_mb,
+            MEGABYTE,
+            MOST_DEPTH,
+            DEPTH,
+        )?,
+        rate: within(
+            "fec_rate_mbps",
+            server.fec_rate_mbps,
+            MEGABIT_PER_SECOND,
+            MOST_RATE,
+            RATE,
+        )?,
+    }))
 }
 
 /// `server.address` as an IP address and a port, or as a host name and a port. A host name takes

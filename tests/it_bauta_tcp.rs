@@ -451,6 +451,7 @@ async fn after_goaway_the_client_closes_the_connection_no_tunnel_holds() {
             TIMEOUT,
             volto::quic::SEND_WINDOW,
             Arc::default(),
+            false,
         )
         .await
         .expect("the HTTP/3 handshake");

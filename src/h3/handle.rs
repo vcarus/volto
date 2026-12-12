@@ -63,6 +63,9 @@ pub struct PeerSettings {
     /// Whether the peer advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`. The connection's own
     /// flag, [`Shared::peer_connect_protocol`].
     connect_protocol: Arc<AtomicBool>,
+    /// Whether the peer advertised `SETTING_VOLTO_FEC = 1`. The connection's own flag,
+    /// [`Shared::peer_fec`].
+    fec: Arc<AtomicBool>,
     /// True once the peer's SETTINGS frame has been read, whatever it said.
     read: watch::Receiver<bool>,
     /// When [`Self::read`] stops waiting: [`PEER_SETTINGS_WAIT`] after the handshake.
@@ -102,6 +105,12 @@ impl PeerSettings {
         self.connect_protocol.load(Ordering::Relaxed)
     }
 
+    /// Whether the peer advertised our own `SETTING_VOLTO_FEC = 1` (`super::settings`): it takes
+    /// forward error correction (D150). Until the peer's SETTINGS have been read it is `false`.
+    pub(crate) fn fec(&self) -> bool {
+        self.fec.load(Ordering::Relaxed)
+    }
+
     /// Waits until the peer's SETTINGS frame has been read, or until the connection's bound on that
     /// wait has passed, whichever comes first.
     ///
@@ -136,6 +145,7 @@ impl PeerSettings {
         Self {
             datagrams: Arc::new(AtomicBool::new(datagrams)),
             connect_protocol: Arc::new(AtomicBool::new(false)),
+            fec: Arc::new(AtomicBool::new(false)),
             read,
             wait_until: tokio::time::Instant::now(),
         }
@@ -154,6 +164,8 @@ impl PeerSettings {
 pub(crate) struct Shared {
     /// Which end of the connection this endpoint is. The default is the server.
     pub(super) role: Role,
+    /// Whether this endpoint sends `SETTING_VOLTO_FEC = 1` (`super::settings`).
+    fec: bool,
     /// Whether the peer's SETTINGS enabled HTTP Datagrams (RFC 9297 §2.1.1).
     ///
     /// Its own `Arc` because every [`PeerSettings`] holds it.
@@ -163,6 +175,9 @@ pub(crate) struct Shared {
     /// Both roles write it when the peer's SETTINGS carry the value 1. Only the client reads it.
     /// Its own `Arc` because every [`PeerSettings`] holds it.
     peer_connect_protocol: Arc<AtomicBool>,
+    /// Whether the peer's SETTINGS carried `SETTING_VOLTO_FEC = 1`. Its own `Arc` because every
+    /// [`PeerSettings`] holds it.
+    peer_fec: Arc<AtomicBool>,
     /// The identifier of the last GOAWAY the peer sent, if it sent one.
     ///
     /// The one record of it: the control stream's rule that the identifier never grows reads it
@@ -212,6 +227,7 @@ impl Shared {
         PeerSettings {
             datagrams: self.peer_datagrams.clone(),
             connect_protocol: self.peer_connect_protocol.clone(),
+            fec: self.peer_fec.clone(),
             read: self.settings_read.subscribe(),
             wait_until,
         }
@@ -240,12 +256,16 @@ impl Shared {
         *self.peer_goaway.borrow()
     }
 
-    /// Records that the peer's SETTINGS frame has been read, and whether it enabled HTTP Datagrams.
+    /// Records that the peer's SETTINGS frame has been read, and whether it enabled HTTP Datagrams
+    /// and forward error correction.
     ///
-    /// The datagram flag starts false, so it is written only when `datagrams` is true.
-    pub(super) fn settings_arrived(&self, datagrams: bool) {
+    /// The flags start false, so each is written only when it is true.
+    pub(super) fn settings_arrived(&self, datagrams: bool, fec: bool) {
         if datagrams {
             self.peer_datagrams.store(true, Ordering::Relaxed);
+        }
+        if fec {
+            self.peer_fec.store(true, Ordering::Relaxed);
         }
         // After the flag, so a request this wakes reads the flag as the frame set it.
         self.settings_read.send_replace(true);
@@ -455,7 +475,7 @@ impl Handle {
     async fn open_critical_streams(&self) -> Result<[quicapi::SendStream; 3], ConnectionError> {
         // The control stream goes out first, so that a peer reading streams in the order they
         // arrive sees SETTINGS before anything else.
-        let settings = super::settings::settings_payload(self.shared.role);
+        let settings = super::settings::settings_payload(self.shared.role, self.shared.fec);
         let mut preface = BytesMut::with_capacity(settings.len() + 2 * VARINT_MAX_LEN);
         put_varint(&mut preface, STREAM_CONTROL);
         frame::put_header(&mut preface, frame::SETTINGS, len_u64(settings.len()));
@@ -476,7 +496,8 @@ impl Handle {
     }
 
     /// The part of the HTTP/3 handshake that both halves share: a handle with `role` in its state,
-    /// and this endpoint's three critical streams opened with the SETTINGS of that role.
+    /// and this endpoint's three critical streams opened with the SETTINGS of that role, which offer
+    /// forward error correction when `fec` is true.
     ///
     /// `within` bounds the opening, for the reason [`Connection::handshake`] gives under "The
     /// deadline", and is the handle's idle bound afterwards. `send_window` and `dropped_datagrams`
@@ -487,6 +508,7 @@ impl Handle {
         send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
         role: Role,
+        fec: bool,
     ) -> Result<(Self, [quicapi::SendStream; 3]), ConnectionError> {
         let handle = Self {
             quic,
@@ -494,6 +516,7 @@ impl Handle {
             send_window,
             shared: Arc::new(Shared {
                 role,
+                fec,
                 router: Arc::new(Router::new(dropped_datagrams)),
                 ..Shared::default()
             }),
@@ -562,17 +585,18 @@ impl Established {
     /// both.
     ///
     /// `settings_wait_until` is when a wait for the peer's SETTINGS ends, which each half chooses
-    /// for itself.
+    /// for itself. `fec` is whether this end's SETTINGS offer forward error correction.
     pub(super) async fn start(
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
         role: Role,
+        fec: bool,
         settings_wait_until: tokio::time::Instant,
     ) -> Result<Self, ConnectionError> {
         let (handle, [control, encoder, decoder]) =
-            Handle::start(quic, within, send_window, dropped_datagrams, role).await?;
+            Handle::start(quic, within, send_window, dropped_datagrams, role, fec).await?;
 
         let stopped = stop_requested(control.stopped(), encoder.stopped(), decoder.stopped());
         let peer = match role {

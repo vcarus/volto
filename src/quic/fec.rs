@@ -71,6 +71,14 @@
 //! sources that arrived and those lost, so the close of a connection can report the line's loss and
 //! what repair left of it.
 //!
+//! While a flow is registered the inner socket reads into the layer's own buffers, since a framed
+//! datagram is longer by the trailer than what the layer above takes, and `bauta`'s endpoint sizes
+//! its buffers for the packets it asked the server for (`super::client::client_endpoint`). Each of
+//! them holds as many framed datagrams of the largest size the layer frames as the inner socket
+//! delivers in one buffer. What the layer keeps is copied up into the caller's buffers in the
+//! shape it has, and a datagram that does not fit there is dropped. With no flow registered the
+//! inner socket reads into the caller's buffers, and nothing is copied.
+//!
 //! What goes up does not always keep the shape of the buffers it arrived in: quinn's receive call
 //! has a fixed number of slots, and a slot's datagrams are of one size but the last. A buffer keeps
 //! in place every datagram up to the first that breaks that shape, so a buffer of sources of one
@@ -85,19 +93,14 @@
 //! at most 1502 bytes), an encoder (32 repair symbols of at most 1502 bytes, grown only by a
 //! protected block), the fates of 2048 sequence numbers and one task. Nothing is allocated for a
 //! number that is not registered. The queue holds at most [`queue::RECOVERED`] recovered datagrams,
-//! and datagrams that arrived only as many as one receive call held.
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "the next commit wires the layer into both endpoints"
-    )
-)]
+//! and datagrams that arrived only as many as one receive call held. The layer's own receive
+//! buffers are allocated by the first receive while a flow is registered, and kept: [`BATCH_SIZE`]
+//! buffers of 1514 bytes for every datagram the inner socket delivers in one.
 
 mod ceiling;
+mod control;
 mod flows;
+mod message;
 mod queue;
 mod seam;
 mod trailer;
@@ -111,14 +114,28 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use crate::fec::MAX_DATAGRAM;
-use crate::quicapi::udp::{RecvMeta, Transmit};
+use crate::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
+pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
+pub(crate) use control::{PROTOCOL, protect, serve};
+#[cfg(doc)]
+use flows::Flow;
 use flows::Route;
-pub(crate) use flows::{Counts, Flow, Flows};
+pub(crate) use flows::{Counts, Flows, Tally};
+pub(crate) use message::Ceiling;
+#[doc(hidden)]
+pub use message::fec_messages;
 use queue::Queue;
 #[doc(hidden)]
 pub use seam::FecReceiving;
-use trailer::{Fields, Kind, NONCE_LEN, TRAILER_LEN, frame, open};
+pub(crate) use trailer::TRAILER_LEN;
+
+/// The flow number in the trailer of `datagram` under `keys`; `None` when it carries no trailer.
+/// See `crate::quic::fec_flow`.
+pub(super) fn flow_of(keys: &crate::quic::obfuscation::Keys, datagram: &[u8]) -> Option<u16> {
+    open(keys, datagram).map(|fields| fields.flow)
+}
+use trailer::{Fields, Kind, NONCE_LEN, frame, open};
 
 /// The layer's clock: tokio's, which is std's `Instant` except under a paused test runtime.
 fn now() -> Instant {
@@ -136,6 +153,9 @@ pub(crate) struct Protected {
     /// The framed copy of a transmit, kept so that a send allocates nothing once it has grown to
     /// the largest transmit.
     scratch: Mutex<Vec<u8>>,
+    /// The buffers the inner socket reads into while a flow is registered, grown once to
+    /// [`BATCH_SIZE`] of the largest a received buffer can be ([`Protected::slot`]).
+    received: Mutex<Vec<u8>>,
     queue: Mutex<Queue>,
 }
 
@@ -146,8 +166,15 @@ impl Protected {
             inner,
             flows,
             scratch: Mutex::default(),
+            received: Mutex::default(),
             queue: Mutex::default(),
         }
+    }
+
+    /// The largest buffer the inner socket can deliver: as many framed datagrams of the largest
+    /// size the layer frames as it joins in one buffer.
+    fn slot(&self) -> usize {
+        (MAX_DATAGRAM + TRAILER_LEN) * self.inner.max_receive_segments().max(1)
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
@@ -231,14 +258,32 @@ impl AsyncUdpSocket for Protected {
             }
         }
         drop(queue);
-        let count = std::task::ready!(self.inner.poll_recv(cx, bufs, metas))?;
         if !self.flows.any() {
-            return Poll::Ready(Ok(count));
+            return self.inner.poll_recv(cx, bufs, metas);
         }
+        // A framed datagram is longer than what the layer above takes by the trailer, so the
+        // caller's buffers may have no room for it: the inner socket reads into the layer's own.
+        let slot = self.slot();
+        let slots = bufs.len().min(BATCH_SIZE);
+        let mut received = self.received.lock().unwrap_or_else(PoisonError::into_inner);
+        if received.len() < slot * slots {
+            received.resize(slot * BATCH_SIZE, 0);
+        }
+        let mut chunks = received.chunks_mut(slot);
+        let mut owned: [IoSliceMut<'_>; BATCH_SIZE] =
+            std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
+        let owned = &mut owned[..slots];
+        let count = std::task::ready!(self.inner.poll_recv(cx, owned, metas))?;
         let mut queue = self.queue();
         let now = now();
-        for (meta, buf) in metas.iter_mut().zip(bufs.iter_mut()).take(count) {
-            receive(&self.flows, &mut queue, meta, buf, now);
+        for ((meta, own), buf) in metas
+            .iter_mut()
+            .zip(owned.iter_mut())
+            .zip(bufs.iter_mut())
+            .take(count)
+        {
+            receive(&self.flows, &mut queue, meta, own, now);
+            hand_up(meta, own, buf);
         }
         Poll::Ready(Ok(queue.deliver(bufs, metas, count)))
     }
@@ -306,6 +351,17 @@ fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8]
         meta.len = kept;
         meta.stride = shape.unwrap_or(stride);
     }
+}
+
+/// Copies what `receive` kept in `own` into the caller's `buf`, in the same shape. Datagrams that do
+/// not fit are dropped from the end, as the queue drops one longer than its slot: the layer above
+/// would have taken no datagram longer than its buffer.
+fn hand_up(meta: &mut RecvMeta, own: &[u8], buf: &mut [u8]) {
+    if meta.len > buf.len() {
+        let stride = meta.stride.max(1);
+        meta.len = buf.len() / stride * stride;
+    }
+    buf[..meta.len].copy_from_slice(&own[..meta.len]);
 }
 
 /// Gives a framed datagram's body to its flow, if the flow is registered, and queues what that

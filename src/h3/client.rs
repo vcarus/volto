@@ -33,12 +33,14 @@ impl ClientConnection {
     /// Performs the HTTP/3 handshake as a client on an established QUIC connection.
     ///
     /// From then on the connection is closed on the first bidirectional stream the server opens
-    /// (`refuse_server_streams`).
+    /// (`refuse_server_streams`). With `fec` the SETTINGS offer forward error correction, as the
+    /// server's do (`super::connection::Connection::handshake`).
     pub async fn handshake(
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
+        fec: bool,
     ) -> Result<Self, ConnectionError> {
         let settings_wait_until = tokio::time::Instant::now() + within;
 
@@ -48,6 +50,7 @@ impl ClientConnection {
             send_window,
             dropped_datagrams,
             Role::Client,
+            fec,
             settings_wait_until,
         )
         .await?;

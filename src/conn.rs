@@ -10,8 +10,8 @@
 //! The accept loop is also where graceful shutdown is observed: see [`handle`] for the GOAWAY and
 //! drain sequence.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::task::JoinSet;
@@ -21,9 +21,10 @@ use crate::auth;
 use crate::h3api::{self, FieldValue, Request, Status};
 use crate::logfmt::bounded;
 use crate::quic::AuthGate;
+use crate::quic::fec::{self, Flows, Tally};
 use crate::quicapi;
 use crate::shutdown::Shutdown;
-use crate::tunnel::{self, Context, ProxyError, Route, udp};
+use crate::tunnel::{self, Context, Pending, ProxyError, Route, udp};
 
 /// What one connection counts for its closing line.
 ///
@@ -37,6 +38,16 @@ pub(crate) struct Counts {
     pub(crate) failed_setups: Arc<tunnel::FailedSetups>,
     /// Inbound HTTP Datagrams the connection's router dropped.
     pub(crate) dropped_datagrams: Arc<AtomicU64>,
+    /// The counts of the connection's last flow of forward error correction, if it had one.
+    pub(crate) fec: Arc<Mutex<Option<Tally>>>,
+}
+
+impl Counts {
+    /// The counts of the connection's last flow, if it had one.
+    pub(crate) fn fec(&self) -> Option<fec::Counts> {
+        let tally = self.fec.lock().unwrap_or_else(PoisonError::into_inner);
+        tally.as_ref().map(Tally::counts)
+    }
 }
 
 /// Drives one QUIC connection until the peer stops sending requests.
@@ -114,8 +125,17 @@ pub(crate) struct Counts {
 /// `authenticated` is that state, and it belongs to [`crate::quic`] for the same reason `counts`
 /// does: the accept loop reads it after this has been handed the connection, to decide which
 /// connection loses its slot when the server is full. Of `counts`, the tunnel counter and the
-/// failed setups go to every request through the context, and `dropped_datagrams` is handed on to
-/// the HTTP/3 connection, whose datagram router is the thing that drops.
+/// failed setups go to every request through the context, `dropped_datagrams` is handed on to the
+/// HTTP/3 connection, whose datagram router is the thing that drops, and `fec` to the request that
+/// opens a flow.
+///
+/// `fec` is the server's table of flows when `[server] fec` is on. Only then do the SETTINGS offer
+/// forward error correction and is a request for it served ([`Fec`]); without it the connection is
+/// served as it was before the key existed (D139).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is one connection's share of a different server-wide thing"
+)]
 pub(crate) async fn handle(
     quic: quicapi::Connection,
     generation: Arc<tunnel::Generation>,
@@ -124,12 +144,21 @@ pub(crate) async fn handle(
     slow_addresses: Arc<tunnel::SlowAddresses>,
     counts: Counts,
     authenticated: AuthGate,
+    fec: Option<Flows>,
 ) -> Result<(), h3api::ConnectionError> {
     let Counts {
         tunnels,
         failed_setups,
         dropped_datagrams,
+        fec: tally,
     } = counts;
+    let fec = fec.map(|flows| {
+        Arc::new(Fec {
+            flows,
+            open: AtomicBool::new(false),
+            tally,
+        })
+    });
     // Cloned before the handshake, which takes ownership of the connection. The context needs the
     // connection itself, not only its datagram half: a UDP session sends datagrams on it and asks
     // it per packet how large one may be and how far behind the send queue is, and the first
@@ -148,9 +177,14 @@ pub(crate) async fn handle(
     let idle = generation.config.limits.max_idle_timeout();
     // The send window `quic/transport.rs` gives every connection, which the HTTP/3 layer raises
     // while an answer is written and then restores (D136).
-    let mut connection =
-        h3api::Connection::handshake(quic, idle, crate::quic::SEND_WINDOW, dropped_datagrams)
-            .await?;
+    let mut connection = h3api::Connection::handshake(
+        quic,
+        idle,
+        crate::quic::SEND_WINDOW,
+        dropped_datagrams,
+        fec.is_some(),
+    )
+    .await?;
 
     // The view of the peer's SETTINGS handed to the context is the connection's own state rather
     // than a copy of it; `h3api::Connection::peer_settings` says why.
@@ -202,10 +236,8 @@ pub(crate) async fn handle(
                     // [`crate::tunnel::quota::Pending`]).
                     let pending = context.quota.enter();
                     let context = Arc::clone(&context);
-                    requests.spawn(async move {
-                        let _pending = pending;
-                        handle_request(resolver, context).await;
-                    });
+                    let fec = fec.clone();
+                    requests.spawn(handle_request(resolver, context, fec, pending));
                 }
                 NextRequest::Failed(error) => break Err(error),
 
@@ -385,8 +417,17 @@ async fn next_request(
 ///
 /// Four phases, in this order, and each may answer the request and end it: the checks on the
 /// message, the credentials, the route, and the connection's tunnel quota. The tunnel the route
-/// names runs once the slot is taken.
-async fn handle_request(resolver: h3api::Resolver, context: Arc<Context>) {
+/// names runs once the slot is taken. A request for forward error correction that `fec` takes
+/// leaves before the route ([`Fec::takes`]).
+///
+/// `pending` is held for the task's life, so the drain counts a request whose headers are still
+/// arriving (see [`Pending`]); a flow lets go of it.
+async fn handle_request(
+    resolver: h3api::Resolver,
+    context: Arc<Context>,
+    fec: Option<Arc<Fec>>,
+    pending: Pending,
+) {
     let Some((req, mut stream)) = resolve(resolver).await else {
         return;
     };
@@ -400,6 +441,14 @@ async fn handle_request(resolver: h3api::Resolver, context: Arc<Context>) {
     }
 
     if !authenticate(&req, &context, &mut stream).await {
+        return;
+    }
+
+    if let Some(fec) = fec
+        && fec.takes(&req, &context).await
+    {
+        drop(pending);
+        fec.serve(stream, &context).await;
         return;
     }
 
@@ -578,6 +627,83 @@ async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stre
             .await;
             false
         }
+    }
+}
+
+/// A connection's forward error correction, when `[server] fec` is on (D150).
+///
+/// The request stream of a flow is not a tunnel: it opens no socket and takes no tunnel slot, and
+/// it does not hold the drain after GOAWAY, which ends it with the connection. One flow per
+/// connection bounds it, after the credentials check every request passes.
+struct Fec {
+    flows: Flows,
+    /// Set while the connection's flow is open.
+    open: AtomicBool,
+    /// Where the closing line reads the counts of the connection's last flow.
+    tally: Arc<Mutex<Option<Tally>>>,
+}
+
+impl Fec {
+    /// Whether `req` is a request for forward error correction from a peer whose SETTINGS offer it.
+    /// Every other request takes the route it took before the key existed, so a request for the
+    /// protocol from any other peer is refused as an unknown protocol (D139).
+    ///
+    /// The peer's SETTINGS are waited for within their bound, as a UDP session waits (D119): `bauta`
+    /// sends this request only after reading the server's, which follow its own.
+    async fn takes(&self, req: &h3api::Request, context: &Context) -> bool {
+        if req.method != h3api::Method::Connect || req.protocol.as_deref() != Some(fec::PROTOCOL) {
+            return false;
+        }
+        context.peer_settings.read().await;
+        context.peer_settings.fec()
+    }
+
+    /// Serves an authenticated request for a flow until its stream or the connection ends.
+    ///
+    /// A connection has one flow at a time: a second request while it is open is refused with 409,
+    /// the status for a request that conflicts with the state of its target, here the connection's
+    /// flow. With every flow number taken the answer is 503, as for any other limit of this server.
+    async fn serve(&self, mut stream: h3api::Stream, context: &Context) {
+        let stream_id = stream.id();
+        if self.open.swap(true, Ordering::AcqRel) {
+            debug!(
+                stream_id,
+                "a second fec request while the connection's flow is open"
+            );
+            tunnel::refuse(&mut stream, Status::CONFLICT).await;
+            return;
+        }
+        let _open = Open(&self.open);
+        let Some(flow) = self.flows.assign() else {
+            debug!(stream_id, "every fec flow number is taken");
+            tunnel::refuse(&mut stream, Status::SERVICE_UNAVAILABLE).await;
+            return;
+        };
+        let mut fields = h3api::Fields::new();
+        fields.append("capsule-protocol", FieldValue::from_static("?1"));
+        if !tunnel::respond(
+            &mut stream,
+            Status::OK,
+            fields,
+            "failed to send 200 for a fec flow",
+            "gave up on a 200 the peer would not take for a fec flow",
+        )
+        .await
+        {
+            return;
+        }
+        *self.tally.lock().unwrap_or_else(PoisonError::into_inner) = Some(flow.tally());
+        let (writer, reader) = stream.split();
+        fec::serve(flow, writer, reader, &context.quic).await;
+    }
+}
+
+/// Clears the flag of an open flow when the flow's request ends, however it ends.
+struct Open<'a>(&'a AtomicBool);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 

@@ -1,5 +1,6 @@
 //! The client's endpoint and what carries its datagrams: a plain UDP socket, or Network.framework
-//! flows on macOS, each masked when the client masks.
+//! flows on macOS, each masked when the client masks, and protected under the mask when the client
+//! asks for forward error correction.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
+use super::fec::{Flows, Protected};
 #[cfg(target_os = "macos")]
 use super::nw;
 use super::socket::SocketBuffers;
@@ -25,27 +27,39 @@ use crate::quicapi;
 /// default: the reason the server's differs is the server's (`cid`). With it, every socket under
 /// the endpoint is masked, the configuration is the one `obfuscation::Keys::client_endpoint_config`
 /// gives, and the connection ID of a first Initial is the one `obfuscation::Keys::first_ids` makes.
+///
+/// With `fec` as well, every socket is protected under the mask, on one table of flows, and the
+/// packets of both ends leave room for the trailer: `transport::client_limits` says how for the
+/// client's, and [`endpoint_config`] for the server's. `fec` without `obfuscation` is refused by
+/// the configuration, and builds nothing here.
 pub(crate) fn client_endpoint(
     server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
     datapath: Datapath,
     obfuscation: Option<&crate::config::ObfuscationKey>,
+    fec: bool,
     initial_rtt: Duration,
 ) -> Result<ClientEndpoint> {
     let bound = Binding {
         ipv6: server.is_some_and(|server| server.is_ipv6()),
         interface: None,
     };
-    let sockets = ClientSockets::new(obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key))))?;
-    let config = sockets.keys.as_deref().map_or_else(
-        quicapi::EndpointConfig::default,
-        obfuscation::Keys::client_endpoint_config,
-    );
+    let keys = obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key)));
+    let flows = keys
+        .as_ref()
+        .filter(|_| fec)
+        .map(|keys| Flows::new(keys.clone()));
+    let sockets = ClientSockets::new(keys, flows)?;
+    let fec = sockets.flows.is_some();
+    let config = endpoint_config(sockets.keys.as_deref(), fec)?;
     let socket = sockets.open(bound)?;
     let mut endpoint =
         quicapi::Endpoint::new_with_abstract_socket(config, None, socket, sockets.runtime.clone())
             .context("failed to build the client's QUIC endpoint")?;
-    tls.transport_config(Arc::new(transport::client_transport_config(initial_rtt)?));
+    tls.transport_config(Arc::new(transport::client_transport_config(
+        initial_rtt,
+        fec,
+    )?));
     if let Some(keys) = &sockets.keys {
         tls.initial_dst_cid_provider(keys.first_ids());
     }
@@ -69,8 +83,29 @@ pub(crate) fn client_endpoint(
     })
 }
 
+/// The endpoint configuration of [`client_endpoint`]: quinn's default without `keys`, the one
+/// `obfuscation::Keys::client_endpoint_config` gives with them. With `fec` its
+/// `max_udp_payload_size` is the client's own upper bound, 14 bytes under the path's 1436. That
+/// value is the transport parameter that caps the server's packets from the handshake on (RFC 9000
+/// §18.2), so the server's are as small as the client's, and the trailer brings neither over 1436.
+/// quinn sizes the endpoint's receive buffers from the same value; the layer reads into buffers of
+/// its own while a flow is registered (`fec::Protected`).
+fn endpoint_config(keys: Option<&obfuscation::Keys>, fec: bool) -> Result<quicapi::EndpointConfig> {
+    let mut config = keys.map_or_else(
+        quicapi::EndpointConfig::default,
+        obfuscation::Keys::client_endpoint_config,
+    );
+    if fec {
+        config
+            .max_udp_payload_size(transport::client_limits(fec).mtu_upper_bound())
+            .context("the client's largest UDP payload")?;
+    }
+    Ok(config)
+}
+
 /// The one place that puts a socket under the client's endpoint, masked by `obfuscation` when
-/// `[server] obfuscation_key` is set, and as it is otherwise.
+/// `[server] obfuscation_key` is set, protected under the mask by `fec` when `[server] fec` is set
+/// too, and as it is otherwise.
 ///
 /// Every socket the endpoint takes comes through it: the first one, the new socket of a retarget
 /// ([`rebind_socket`]), each Network.framework flow and the socket of the fallback (`nw`). Without
@@ -81,21 +116,33 @@ pub(crate) fn client_endpoint(
 pub(crate) struct ClientSockets {
     runtime: Arc<dyn quicapi::Runtime>,
     keys: Option<Arc<obfuscation::Keys>>,
+    /// The one table of flows every socket's layer shares, so a connection keeps its flow when it
+    /// moves to another socket.
+    flows: Option<Flows>,
 }
 
 impl ClientSockets {
-    /// On quinn's runtime, masking under `keys` if there are any.
-    pub(super) fn new(keys: Option<Arc<obfuscation::Keys>>) -> Result<Self> {
+    /// On quinn's runtime, masking under `keys` if there are any, and protecting the flows of
+    /// `flows` under the mask if there are.
+    pub(super) fn new(keys: Option<Arc<obfuscation::Keys>>, flows: Option<Flows>) -> Result<Self> {
         let runtime = quicapi::default_runtime()
             .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
-        Ok(Self { runtime, keys })
+        Ok(Self {
+            runtime,
+            keys,
+            flows,
+        })
     }
 
-    /// `socket`, masked if the client masks.
+    /// `socket`, protected and masked if the client does each.
     pub(super) fn wrap(
         &self,
         socket: Arc<dyn quicapi::AsyncUdpSocket>,
     ) -> Arc<dyn quicapi::AsyncUdpSocket> {
+        let socket: Arc<dyn quicapi::AsyncUdpSocket> = match &self.flows {
+            None => socket,
+            Some(flows) => Arc::new(Protected::new(socket, flows.clone())),
+        };
         match &self.keys {
             None => socket,
             Some(keys) => Arc::new(obfuscation::Obfuscated::client(socket, keys.clone())),
@@ -195,6 +242,12 @@ impl ClientEndpoint {
             #[cfg(target_os = "macos")]
             Carrier::Flows(flows) => flows.datapath(),
         }
+    }
+
+    /// The table of flows of forward error correction every socket under the endpoint shares, when
+    /// the client asks for it.
+    pub(crate) fn fec(&self) -> Option<&Flows> {
+        self.sockets.flows.as_ref()
     }
 
     /// How many path events the endpoint has seen: reports of a Network.framework flow under it
@@ -307,6 +360,50 @@ pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
 
 /// The retarget of the plain datapath, and the socket it binds. macOS only, as a server named by a
 /// host name is.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without `fec` a client sends what it did before the layer existed: an initial MTU of 1200
+    /// and a search up to 1436. With it the bound is 14 bytes smaller, and the initial MTU stays at
+    /// QUIC's floor.
+    #[test]
+    fn a_client_with_fec_leaves_room_for_the_trailer() {
+        for (fec, upper_bound) in [(false, 1436), (true, 1422)] {
+            let limits = transport::client_limits(fec);
+            assert_eq!(
+                (limits.initial_mtu, limits.mtu_upper_bound()),
+                (1200, upper_bound)
+            );
+            let transport = format!(
+                "{:?}",
+                transport::client_transport_config(Duration::from_millis(150), fec)
+                    .expect("the client transport")
+            );
+            assert!(transport.contains("initial_mtu: 1200,"), "{transport}");
+            assert!(
+                transport.contains(&format!("upper_bound: {upper_bound},")),
+                "{transport}"
+            );
+        }
+        let keys = obfuscation::Keys::derive(&[7; crate::config::OBFUSCATION_KEY_LEN]);
+        for (keys, fec, advertised) in [
+            (None, false, 1472),
+            (Some(&keys), false, 1472),
+            (Some(&keys), true, 1422),
+        ] {
+            let config = format!(
+                "{:?}",
+                endpoint_config(keys, fec).expect("the configuration")
+            );
+            assert!(
+                config.contains(&format!("max_udp_payload_size: {advertised},")),
+                "{config}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod plain_retarget {
     use super::*;
@@ -336,7 +433,7 @@ mod plain_retarget {
         let endpoint = ClientEndpoint {
             endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
                 .expect("an endpoint"),
-            sockets: ClientSockets::new(None).expect("a runtime"),
+            sockets: ClientSockets::new(None, None).expect("a runtime"),
             carrier: Carrier::Socket(std::sync::Mutex::new(Binding {
                 ipv6: false,
                 interface: None,

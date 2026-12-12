@@ -23,6 +23,7 @@ impl Config {
         validate_auth(&self.auth)?;
         validate_security(&self.security)?;
         validate_require_ech(&self.security, &self.server)?;
+        validate_fec(&self.server)?;
         validate_ech_previous_key(&self.server)?;
         validate_ml_dsa_pair(&self.server)?;
         validate_certificate_paths(&self.server)?;
@@ -40,6 +41,18 @@ fn validate_require_ech(security: &Security, server: &Server) -> Result<()> {
         bail!(
             "security.require_ech = true needs server.ech_key: without an ECH key no \
              handshake can carry ECH, so every client would be dropped without a reply"
+        );
+    }
+    Ok(())
+}
+
+/// `server.fec` needs `server.obfuscation_key`, from which the keys of the layer's trailer are
+/// derived.
+fn validate_fec(server: &Server) -> Result<()> {
+    if server.fec && server.obfuscation_key.is_none() {
+        bail!(
+            "server.fec = true needs server.obfuscation_key: the trailer that forward error \
+             correction adds to each datagram is sealed under keys derived from it"
         );
     }
     Ok(())

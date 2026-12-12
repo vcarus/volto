@@ -40,7 +40,7 @@ use link::Link;
 ///
 /// It moves independently of the crate's version, which is the server's. It is never sent to the
 /// server.
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 
 /// The pause after a failed accept, so that a listener out of file descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
@@ -88,6 +88,7 @@ impl Client {
             config.tls,
             config.datapath,
             config.obfuscation_key.as_ref(),
+            config.fec.is_some(),
             config.initial_rtt,
         )?;
         let listener = TcpListener::bind(config.listen)
@@ -100,6 +101,7 @@ impl Client {
                 config.server,
                 config.sni,
                 &config.credentials,
+                config.fec,
             )),
             credentials: Arc::new(config.credentials),
         };
@@ -109,6 +111,8 @@ impl Client {
             listen = %client.local_addr()?,
             // Whether every datagram to the server is masked.
             obfuscation,
+            // Whether the client asks the server for forward error correction.
+            fec = config.fec.is_some(),
             "bauta is listening for SOCKS5 clients"
         );
         Ok(client)

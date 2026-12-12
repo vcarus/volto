@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
+use super::fec::{Flows, Protected};
 use super::reload::{ConfigSwap, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{RequestedBuffers, SocketBuffers, warn_if_fd_budget_is_tight};
@@ -85,6 +86,9 @@ pub struct Server {
     /// What that key expands into, shared with the socket's layer, for
     /// [`Server::admitted_by_obfuscation`].
     obfuscation_keys: Option<Arc<obfuscation::Keys>>,
+    /// The flows of forward error correction, shared with the socket's layer, with `[server]
+    /// fec`. Taken at bind, as the layer is, so a reload cannot change it.
+    fec: Option<Flows>,
 }
 
 impl Server {
@@ -107,7 +111,10 @@ impl Server {
     ///
     /// With `[server] obfuscation_key`, the layer of `obfuscation` sits between the runtime's
     /// socket and the gate, and the endpoint's connection ID generator is keyed with the value that
-    /// layer tells the server's own connection IDs by. Without the key neither is built.
+    /// layer tells the server's own connection IDs by. Without the key neither is built. With
+    /// `[server] fec` as well, the layer of `fec` sits under the mask: it adds its trailer to the
+    /// masked datagram, and the trailer masks its own fields. Without the key the stack is the one
+    /// before it.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
         let (quic_config, ech, policy) = server_config(&config)?;
         // The other copy, the one every accept runs a connection on. Taken here so the slot and the
@@ -136,6 +143,15 @@ impl Server {
         let obfuscation_keys = obfuscation
             .as_ref()
             .map(|key| Arc::new(obfuscation::Keys::new(key)));
+        // Validation refuses `fec` without the key, so the layer exists only under a mask.
+        let fec = obfuscation_keys
+            .as_ref()
+            .filter(|_| config.server.fec)
+            .map(|keys| Flows::new(keys.clone()));
+        let socket: Arc<dyn quicapi::AsyncUdpSocket> = match &fec {
+            None => socket,
+            Some(flows) => Arc::new(Protected::new(socket, flows.clone())),
+        };
         let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation_keys {
             None => (socket, None),
             Some(keys) => {
@@ -176,6 +192,7 @@ impl Server {
             ech,
             obfuscation,
             obfuscation_keys,
+            fec,
             live: Arc::new(RwLock::new(live)),
             roster: Roster::new(),
             resolver,
@@ -217,6 +234,7 @@ impl Server {
             requested_buffers: self.requested_buffers,
             listen: self.listen,
             obfuscation: self.obfuscation.clone(),
+            fec: self.fec.is_some(),
         }
     }
 
@@ -304,6 +322,8 @@ impl Server {
             require_ech = config.security.require_ech,
             // Whether the datagrams of `bauta` are masked (`obfuscation`).
             obfuscation = self.obfuscation.is_some(),
+            // Whether a `bauta` may protect its connection with forward error correction (`fec`).
+            fec = self.fec.is_some(),
             "accepting QUIC connections"
         );
 
@@ -531,6 +551,7 @@ impl Server {
         let grace_expired = self.grace_expired.clone();
         let resolver = self.resolver.per_connection();
         let slow_addresses = self.slow_addresses.clone();
+        let fec = self.fec.clone();
 
         let handshake_deadline = handshake_deadline(&generation.config.limits);
 
@@ -578,6 +599,7 @@ impl Server {
                         slow_addresses,
                         counts.clone(),
                         authenticated,
+                        fec,
                     )
                     .await;
                     let closed = match handled {

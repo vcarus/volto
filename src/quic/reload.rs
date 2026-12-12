@@ -138,6 +138,9 @@ pub struct ReloadHandle {
     /// The `[server] obfuscation_key` the socket was built with, which a reload cannot change
     /// either.
     pub(super) obfuscation: Option<crate::config::ObfuscationKey>,
+    /// Whether the socket was built with the layer of `[server] fec`, which a reload cannot change
+    /// either.
+    pub(super) fec: bool,
 }
 
 impl ReloadHandle {
@@ -286,6 +289,17 @@ impl ReloadHandle {
                 "server.obfuscation_key changed, but a reload cannot change the key the \
                  socket was built with; the server keeps the key it started with. Restart \
                  to apply it."
+            );
+        }
+
+        // The same again: the layer of forward error correction is built with the socket.
+        if config.server.fec != self.fec {
+            warn!(
+                log_id = "c7nw2ref",
+                bound = self.fec,
+                configured = config.server.fec,
+                "server.fec changed, but a reload cannot add or remove the layer the socket \
+                 was built with; the server keeps what it started with. Restart to apply it."
             );
         }
 

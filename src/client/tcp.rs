@@ -302,7 +302,7 @@ mod tests {
         let serving = tokio::spawn(async move {
             while let Some(incoming) = server.accept().await {
                 let quic = incoming.await.expect("the server side of the handshake");
-                let half = Connection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default())
+                let half = Connection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default(), false)
                     .await
                     .expect("the server half's handshake");
                 if halves.send(half).is_err() {
@@ -315,6 +315,7 @@ mod tests {
             client_config,
             Datapath::Socket,
             None,
+            false,
             crate::config::Limits::default().initial_rtt(),
         )
         .expect("the client's endpoint");
@@ -323,6 +324,7 @@ mod tests {
             Address::Ip(address),
             "localhost".to_owned(),
             &Fields::new(),
+            None,
         );
         (link, accepted, serving)
     }

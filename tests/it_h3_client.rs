@@ -28,7 +28,7 @@ const SEND_WINDOW: u64 = 10_000_000;
 /// alive.
 async fn client_for(server: &TestServer) -> (quicapi::Endpoint, ClientConnection) {
     let (endpoint, quic) = connect_quic(server).await;
-    let client = ClientConnection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default())
+    let client = ClientConnection::handshake(quic, TIMEOUT, SEND_WINDOW, Arc::default(), false)
         .await
         .expect("the client handshake");
     (endpoint, client)

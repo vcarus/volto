@@ -1,0 +1,490 @@
+//! Forward error correction between `bauta` and the server (D150), and the server's behaviour
+//! towards a peer that does not ask for it (D139).
+//!
+//! The raw-stream tests read the server's answers byte for byte. They never open a flow: a raw
+//! client does not take the trailer off what the server sends once a flow exists, so the server's
+//! side of a flow is tested in `conn`'s unit tests instead. The end-to-end tests put a `bauta` in
+//! front of a server through a relay that records every datagram, so a test reads the trailer off
+//! the wire.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::bauta::{
+    Bauta, OBFUSCATION_KEY, associate, client_socket, config_text, obfuscation, start_bauta_with,
+    tcp_connect, udp_datagram, with_obfuscation,
+};
+use common::rawstream::{
+    FRAME_HEADERS, SETTINGS_H3_DATAGRAM, STREAM_CONTROL, headers_frame, open_uni_stream,
+    read_frame, settings_frame, status_of,
+};
+use common::{
+    ALLOW_PRIVATE, Leg, Relayed, SharedBuffer, TIMEOUT, TempDir, TestServer, auth_section,
+    basic_credentials, connect_quic, field_text, numeric_field, spawn_echo_target,
+    spawn_tcp_target, spawn_udp_echo_target, udp_relay,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use volto::quicapi;
+
+/// Our own SETTINGS identifier, transcribed rather than taken from the server.
+const SETTING_VOLTO_FEC: u64 = 0x208b_74dd;
+
+/// The credentials the raw-stream servers accept.
+const USER: (&str, &str) = ("user1", "s3cret");
+
+/// The log of every test in this binary.
+fn log() -> SharedBuffer {
+    SharedBuffer::shared("volto=debug")
+}
+
+/// A server with `obfuscation_key`, `fec` as given, and [`USER`] as its one user.
+async fn raw_server(fec: bool) -> TestServer {
+    TestServer::start_with(&format!(
+        "{}{}{}{ALLOW_PRIVATE}",
+        obfuscation(OBFUSCATION_KEY),
+        if fec { "fec = true\n" } else { "" },
+        auth_section(&[USER]),
+    ))
+    .await
+}
+
+/// A connection to `server` whose SETTINGS allow datagrams and carry our own identifier when `fec`
+/// is set: the endpoint, the connection and the control stream, all held for the connection's life.
+async fn raw_connection(
+    server: &TestServer,
+    fec: bool,
+) -> (quicapi::Endpoint, quicapi::Connection, quicapi::SendStream) {
+    let (endpoint, connection) = connect_quic(server).await;
+    let mut pairs = vec![(SETTINGS_H3_DATAGRAM, 1)];
+    if fec {
+        pairs.push((SETTING_VOLTO_FEC, 1));
+    }
+    let control = open_uni_stream(&connection, STREAM_CONTROL, &settings_frame(&pairs)).await;
+    (endpoint, connection, control)
+}
+
+/// The fields of an extended CONNECT for forward error correction, as `bauta` sends it, with
+/// `credentials`.
+fn fec_request(credentials: &str) -> Vec<u8> {
+    headers_frame([
+        (b":method".as_slice(), b"CONNECT".as_slice()),
+        (b":protocol", b"volto-fec"),
+        (b":scheme", b"https"),
+        (b":path", b"/"),
+        (b":authority", b"localhost"),
+        (b"proxy-authorization", credentials.as_bytes()),
+    ])
+}
+
+/// Sends `request` on a new stream of `connection` and reads the first frame of the answer: the
+/// stream's halves and the frame.
+async fn ask(
+    connection: &quicapi::Connection,
+    request: &[u8],
+) -> (quicapi::SendStream, quicapi::RecvStream, (u64, Vec<u8>)) {
+    let (mut send, mut recv) = connection.open_bi().await.expect("a request stream");
+    send.write_all(request).await.expect("send the request");
+    let answer = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
+        .await
+        .expect("the answer in time");
+    (send, recv, answer)
+}
+
+/// The status of a first frame, which must be a response.
+fn status((kind, payload): &(u64, Vec<u8>)) -> String {
+    assert_eq!(*kind, FRAME_HEADERS, "a response");
+    status_of(payload)
+}
+
+/// The first frames of the server's answers to a client without our identifier: a CONNECT, a
+/// CONNECT-UDP, a request for forward error correction, and each of the last with wrong
+/// credentials.
+async fn answers_without_the_identifier(server: &TestServer) -> Vec<(u64, Vec<u8>)> {
+    let tcp = spawn_echo_target().await.to_string();
+    let udp = spawn_udp_echo_target().await;
+    let (_endpoint, connection, _control) = raw_connection(server, false).await;
+    let good = basic_credentials(USER.0, USER.1);
+    let bad = basic_credentials(USER.0, "wrong");
+    let connect = |credentials: &str| {
+        headers_frame([
+            (b":method".as_slice(), b"CONNECT".as_slice()),
+            (b":authority", tcp.as_bytes()),
+            (b"proxy-authorization", credentials.as_bytes()),
+        ])
+    };
+    let path = format!("/.well-known/masque/udp/{}/{}/", udp.ip(), udp.port());
+    let connect_udp = headers_frame([
+        (b":method".as_slice(), b"CONNECT".as_slice()),
+        (b":protocol", b"connect-udp"),
+        (b":scheme", b"https"),
+        (b":authority", b"localhost"),
+        (b":path", path.as_bytes()),
+        (b"capsule-protocol", b"?1"),
+        (b"proxy-authorization", good.as_bytes()),
+    ]);
+    let mut answers = Vec::new();
+    // Held, so no stream ends before the last answer.
+    let mut streams = Vec::new();
+    for request in [
+        connect(&good),
+        connect_udp,
+        fec_request(&good),
+        connect(&bad),
+        fec_request(&bad),
+    ] {
+        let (send, recv, answer) = ask(&connection, &request).await;
+        answers.push(answer);
+        streams.push((send, recv));
+    }
+    answers
+}
+
+/// A client that does not send our identifier gets the same bytes from a server with `fec` on as
+/// from one with it off, for every kind of request, our own protocol and wrong credentials
+/// included.
+#[tokio::test]
+async fn a_client_without_the_identifier_is_answered_the_same_byte_for_byte() {
+    let off = answers_without_the_identifier(&raw_server(false).await).await;
+    let on = answers_without_the_identifier(&raw_server(true).await).await;
+    let statuses: Vec<String> = off.iter().map(status).collect();
+    assert_eq!(statuses, ["200", "200", "501", "407", "407"]);
+    assert_eq!(on, off);
+}
+
+/// A client that sends our identifier and a request without valid credentials gets the answer any
+/// such request gets, and the connection has no flow: its closing line carries no counts of one.
+#[tokio::test]
+async fn an_unauthenticated_request_for_fec_is_refused_as_usual_and_opens_no_flow() {
+    let log = log();
+    let server = raw_server(true).await;
+    let (endpoint, connection, _control) = raw_connection(&server, true).await;
+    let mark = log.mark();
+    let bad = basic_credentials(USER.0, "wrong");
+    let (_send, _recv, refused) = ask(&connection, &fec_request(&bad)).await;
+    let (_send, _recv, anonymous) = ask(
+        &connection,
+        &headers_frame([
+            (b":method".as_slice(), b"CONNECT".as_slice()),
+            (b":protocol", b"volto-fec"),
+            (b":scheme", b"https"),
+            (b":path", b"/"),
+            (b":authority", b"localhost"),
+        ]),
+    )
+    .await;
+    let usual = answers_without_the_identifier(&raw_server(false).await).await;
+    assert_eq!(refused, usual[4], "the answer to wrong credentials");
+    assert_eq!(status(&anonymous), "407");
+
+    connection.close(0u32.into(), b"done");
+    let line = log
+        .wait_for_own_line(
+            mark,
+            endpoint.local_addr().expect("the local address"),
+            &["connection closed"],
+        )
+        .await;
+    assert!(!line.contains("fec_"), "{line}");
+}
+
+/// Every datagram a relay read, with the leg it came on and whether the relay carried it on.
+type Record = Arc<Mutex<Vec<(Leg, Vec<u8>, bool)>>>;
+
+/// A relay to `server` that records every datagram and, past the first 100 of each leg, loses one
+/// in `lose_one_in` of them (none for 0).
+async fn recording_relay(server: SocketAddr, lose_one_in: usize) -> (common::Relay, Record) {
+    let record: Record = Arc::default();
+    let relay = udp_relay(server, {
+        let record = record.clone();
+        let mut counts = [0_usize; 2];
+        move |leg, datagram| {
+            let count = &mut counts[usize::from(matches!(leg, Leg::FromServer))];
+            *count += 1;
+            let lost = lose_one_in > 0 && *count > 100 && *count % lose_one_in == 0;
+            record
+                .lock()
+                .expect("the record")
+                .push((leg, datagram.to_vec(), !lost));
+            if lost {
+                Relayed::Drop
+            } else {
+                Relayed::Forward
+            }
+        }
+    })
+    .await;
+    (relay, record)
+}
+
+/// The flow number in the trailer of `datagram` under [`OBFUSCATION_KEY`], read off the datagram as
+/// it was on the wire: the trailer is outside the mask.
+fn trailer(datagram: &[u8]) -> Option<u16> {
+    let key = {
+        use serde::Deserialize as _;
+        let text =
+            serde::de::value::StrDeserializer::<serde::de::value::Error>::new(OBFUSCATION_KEY);
+        volto::config::ObfuscationKey::deserialize(text).expect("a key")
+    };
+    volto::quic::fec_flow(&key, datagram)
+}
+
+/// The flow numbers in the trailers recorded on `leg`.
+fn trailers(record: &Record, leg: Leg) -> Vec<u16> {
+    record
+        .lock()
+        .expect("the record")
+        .iter()
+        .filter(|(on, _, _)| *on == leg)
+        .filter_map(|(_, datagram, _)| trailer(datagram))
+        .collect()
+}
+
+/// A masked `bauta` in front of `addr`, with `fec` as given.
+async fn masked_bauta(addr: SocketAddr, server: &TestServer, fec: bool) -> Bauta {
+    let text = with_obfuscation(
+        &config_text(addr, &server.ca, "unused", "127.0.0.1:0"),
+        OBFUSCATION_KEY,
+    );
+    let text = if fec {
+        text.replacen("[server]\n", "[server]\nfec = true\n", 1)
+    } else {
+        text
+    };
+    start_bauta_with(TempDir::new("bauta-fec"), &text).await
+}
+
+/// A masked server with no users, so every request authenticates, and `fec` as given.
+async fn open_server(fec: bool) -> TestServer {
+    TestServer::start_with(&format!(
+        "{}{}{ALLOW_PRIVATE}",
+        obfuscation(OBFUSCATION_KEY),
+        if fec { "fec = true\n" } else { "" },
+    ))
+    .await
+}
+
+/// Sends `size` bytes through a TCP tunnel of `bauta` to an echo and reads them back. The bytes go
+/// in chunks of 16 KB a few milliseconds apart, so the relay keeps up and loses only what it is
+/// told to.
+async fn echo_through(bauta: &Bauta, target: SocketAddr, size: usize) {
+    let mut tunnel = tcp_connect(bauta, target).await;
+    let payload: Vec<u8> = (0..size)
+        .map(|i| u8::try_from(i % 251).expect("below 251"))
+        .collect();
+    let (mut read, mut write) = tunnel.split();
+    let sent = async {
+        for chunk in payload.chunks(16_000) {
+            write.write_all(chunk).await.expect("write");
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+    };
+    let mut back = vec![0; size];
+    let received = async {
+        read.read_exact(&mut back).await.expect("read the echo");
+    };
+    tokio::time::timeout(TIMEOUT * 3, async { tokio::join!(sent, received) })
+        .await
+        .expect("the echo in time");
+    assert!(back == payload, "the echo is the payload");
+}
+
+/// Reads `size` bytes through a TCP tunnel of `bauta` from a target that sends them in chunks of
+/// 16 KB a few milliseconds apart, as [`echo_through`] paces them.
+async fn download_through(bauta: &Bauta, size: usize) {
+    let payload: Arc<Vec<u8>> = Arc::new(
+        (0..size)
+            .map(|i| u8::try_from(i % 251).expect("below 251"))
+            .collect(),
+    );
+    let target = spawn_tcp_target({
+        let payload = payload.clone();
+        move |mut socket| {
+            let payload = payload.clone();
+            async move {
+                for chunk in payload.chunks(16_000) {
+                    if socket.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                }
+            }
+        }
+    })
+    .await;
+    let mut tunnel = tcp_connect(bauta, target).await;
+    let mut back = vec![0; size];
+    tokio::time::timeout(TIMEOUT * 3, tunnel.read_exact(&mut back))
+        .await
+        .expect("the download in time")
+        .expect("read the download");
+    assert!(back == *payload, "the download is the payload");
+}
+
+/// One datagram through a UDP association of `bauta` to an echo, and back.
+async fn udp_echo_through(bauta: &Bauta, target: SocketAddr) {
+    let (_control, relay) = associate(bauta).await;
+    let socket = client_socket().await;
+    let mut datagram = vec![0; 2048];
+    for _ in 0..10 {
+        socket
+            .send_to(&udp_datagram(target, b"protected"), relay)
+            .await
+            .expect("send");
+        if let Ok(Ok((length, _))) =
+            tokio::time::timeout(Duration::from_millis(500), socket.recv_from(&mut datagram)).await
+        {
+            assert!(datagram[..length].ends_with(b"protected"));
+            return;
+        }
+    }
+    panic!("no datagram came back");
+}
+
+/// Stops `bauta` and waits for its task, so its connection closes.
+async fn stop(mut bauta: Bauta) {
+    let _ = bauta.stop.take().expect("not stopped").send(());
+    let _ = tokio::time::timeout(TIMEOUT, &mut bauta.task).await;
+}
+
+/// With both ends on, a relay that loses one datagram in 20 each way: TCP and UDP tunnels carry
+/// their bytes, the trailer of one flow is on the wire both ways, and each end's REPORT reaches the
+/// other, which then sends repairs. The loss drives the rule, so the counts are real.
+#[tokio::test]
+async fn both_ends_on_protect_the_connection_both_ways() {
+    let log = log();
+    let server = open_server(true).await;
+    let (relay, record) = recording_relay(server.addr, 20).await;
+    let mark = log.mark();
+    let bauta = masked_bauta(relay.addr, &server, true).await;
+    let tcp = spawn_echo_target().await;
+    let udp = spawn_udp_echo_target().await;
+
+    echo_through(&bauta, tcp, 1_500_000).await;
+    udp_echo_through(&bauta, udp).await;
+    // A tick of each loop, then a REPORT on the wire.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    echo_through(&bauta, tcp, 1_500_000).await;
+
+    let up = trailers(&record, Leg::FromClient);
+    let down = trailers(&record, Leg::FromServer);
+    assert!(!up.is_empty() && !down.is_empty(), "the trailer both ways");
+    assert!(
+        up.iter().chain(&down).all(|&flow| flow == up[0]),
+        "one flow"
+    );
+
+    stop(bauta).await;
+    let client = log
+        .wait_for_line(mark, &["fec flow ended", &format!("remote={}", relay.addr)])
+        .await;
+    let server_line = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    assert_eq!(numeric_field(&client, "flow"), u64::from(up[0]));
+    for line in [&client, &server_line] {
+        assert!(numeric_field(line, "fec_asked_most") > 0, "{line}");
+        assert!(numeric_field(line, "fec_repairs_sent") > 0, "{line}");
+        assert!(numeric_field(line, "fec_repairs_received") > 0, "{line}");
+        assert!(numeric_field(line, "fec_lost") > 0, "{line}");
+    }
+}
+
+/// With both ends on, a download long enough for the server's search for the path's MTU to end:
+/// no datagram on the wire is longer than 1436 bytes either way, the server's largest is that
+/// long, the client counts no more of the server's datagrams lost than the relay dropped, and the
+/// server's connection settles on 1422 bytes at most.
+#[tokio::test]
+async fn a_protected_download_stays_within_1436_bytes_on_the_wire() {
+    let log = log();
+    let server = open_server(true).await;
+    let (relay, record) = recording_relay(server.addr, 20).await;
+    let mark = log.mark();
+    let bauta = masked_bauta(relay.addr, &server, true).await;
+    download_through(&bauta, 4_000_000).await;
+    stop(bauta).await;
+    let client = log
+        .wait_for_line(mark, &["fec flow ended", &format!("remote={}", relay.addr)])
+        .await;
+    let server_line = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+
+    let record = record.lock().expect("the record");
+    let longest = |leg: Leg| {
+        record
+            .iter()
+            .filter(|(on, _, _)| *on == leg)
+            .map(|(_, datagram, _)| datagram.len())
+            .max()
+            .expect("a datagram")
+    };
+    assert!(
+        longest(Leg::FromClient) <= 1436,
+        "{}",
+        longest(Leg::FromClient)
+    );
+    assert_eq!(longest(Leg::FromServer), 1436);
+    let dropped = record
+        .iter()
+        .filter(|(on, datagram, carried)| {
+            *on == Leg::FromServer && !carried && trailer(datagram).is_some()
+        })
+        .count();
+    let lost = numeric_field(&client, "fec_lost");
+    assert!(lost > 0, "{client}");
+    assert!(
+        lost <= u64::try_from(dropped).expect("fits"),
+        "{dropped} dropped: {client}"
+    );
+    assert!(numeric_field(&server_line, "mtu") <= 1422, "{server_line}");
+}
+
+/// A `bauta` with `fec` in front of a server without it works unprotected: it sends no request for
+/// the extension, and no datagram carries a trailer.
+#[tokio::test]
+async fn a_client_with_fec_works_with_a_server_without_it() {
+    let log = log();
+    let server = open_server(false).await;
+    let (relay, record) = recording_relay(server.addr, 0).await;
+    let mark = log.mark();
+    let bauta = masked_bauta(relay.addr, &server, true).await;
+    echo_through(&bauta, spawn_echo_target().await, 100_000).await;
+    log.wait_for_line(
+        mark,
+        &[
+            "the server does not offer fec",
+            &format!("remote={}", relay.addr),
+        ],
+    )
+    .await;
+    assert!(trailers(&record, Leg::FromClient).is_empty());
+    assert!(trailers(&record, Leg::FromServer).is_empty());
+    stop(bauta).await;
+    let line = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    assert!(!line.contains("fec_"), "{line}");
+}
+
+/// A `bauta` without `fec` in front of a server with it is served unprotected: nothing is
+/// registered, and no datagram carries a trailer.
+#[tokio::test]
+async fn a_client_without_fec_is_served_unprotected_by_a_server_with_it() {
+    let log = log();
+    let server = open_server(true).await;
+    let (relay, record) = recording_relay(server.addr, 0).await;
+    let mark = log.mark();
+    let bauta = masked_bauta(relay.addr, &server, false).await;
+    echo_through(&bauta, spawn_echo_target().await, 100_000).await;
+    assert!(trailers(&record, Leg::FromClient).is_empty());
+    assert!(trailers(&record, Leg::FromServer).is_empty());
+    stop(bauta).await;
+    let line = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    assert!(!line.contains("fec_"), "{line}");
+    assert_eq!(field_text(&line, "reason"), "\"peer_close\"");
+}

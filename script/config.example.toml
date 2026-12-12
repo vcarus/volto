@@ -73,6 +73,14 @@ key = "/etc/volto/privkey.pem"
 # The value below is a placeholder, which the server refuses.
 #obfuscation_key = "replace-me-with-the-output-of-openssl-rand"
 
+# Lets a bauta that asks protect its connection with forward error
+# correction: a repair datagram for every few datagrams of a burst, from which
+# the other end rebuilds one lost on the way. The bytes a repair carries are
+# extra upload, bounded per connection. Needs obfuscation_key. A client that
+# does not ask is served as before. Read at startup only.
+# Default: false
+#fec = false
+
 [auth]
 # Credentials accepted on every CONNECT request, as HTTP Basic.
 #

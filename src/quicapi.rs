@@ -72,7 +72,7 @@ pub mod udp {
     //! from.
 
     #[doc(no_inline)]
-    pub use quinn::udp::{RecvMeta, Transmit};
+    pub use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit};
 }
 
 pub mod congestion {

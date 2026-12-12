@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use tracing::{info, warn};
 
+use super::fec;
 use crate::quicapi;
 use crate::{conn, h3api};
 
@@ -141,6 +142,23 @@ pub(super) fn log_connection_closed(
     let tunnels = counts.tunnels.load(Ordering::Relaxed);
     let (failed_resolves, failed_connects, failed_setup_ms) = counts.failed_setups.read();
     let dropped_datagrams = counts.dropped_datagrams.load(Ordering::Relaxed);
+    // The counts of the connection's last flow of forward error correction. Every field is `None`
+    // without a flow, and tracing writes no field for `None`, so a connection without one has the
+    // line it had before the layer existed.
+    let fec = counts.fec();
+    let fec_field = |field: fn(&fec::Counts) -> u64| fec.as_ref().map(field);
+    let fec_sent = fec_field(|c| c.sources_sent);
+    let fec_protected = fec_field(|c| c.sources_protected);
+    let fec_over = fec_field(|c| c.sources_over);
+    let fec_blocks = fec_field(|c| c.blocks_closed);
+    let fec_repairs_sent = fec_field(|c| c.repairs_sent);
+    let fec_repairs_refused = fec_field(|c| c.repairs_refused);
+    let fec_arrived = fec_field(|c| c.sources_arrived);
+    let fec_lost = fec_field(|c| c.sources_lost);
+    let fec_recovered = fec_field(|c| c.recovered);
+    let fec_repairs_received = fec_field(|c| c.repairs_received);
+    let fec_asked = fec_field(|c| u64::from(c.asked));
+    let fec_asked_most = fec_field(|c| u64::from(c.asked_most));
 
     // One snapshot for every transport field below, so they all describe the same instant. It is
     // also the only read of them, so the counters cost nothing while the connection runs.
@@ -177,6 +195,18 @@ pub(super) fn log_connection_closed(
                 failed_resolves,
                 failed_connects,
                 failed_setup_ms,
+                fec_sent,
+                fec_protected,
+                fec_over,
+                fec_blocks,
+                fec_repairs_sent,
+                fec_repairs_refused,
+                fec_arrived,
+                fec_lost,
+                fec_recovered,
+                fec_repairs_received,
+                fec_asked,
+                fec_asked_most,
                 "connection closed"
             );
         }
@@ -198,6 +228,18 @@ pub(super) fn log_connection_closed(
                 failed_resolves,
                 failed_connects,
                 failed_setup_ms,
+                fec_sent,
+                fec_protected,
+                fec_over,
+                fec_blocks,
+                fec_repairs_sent,
+                fec_repairs_refused,
+                fec_arrived,
+                fec_lost,
+                fec_recovered,
+                fec_repairs_received,
+                fec_asked,
+                fec_asked_most,
                 "connection closed with error"
             );
         }

@@ -1,0 +1,333 @@
+//! The extension that turns the layer on for one connection (D150): the request `bauta` sends, the
+//! server's answer, and the loop each end runs on the request's stream for as long as it is open.
+//!
+//! The extension needs three things at once (D139): the server's `[server] fec`, our own SETTINGS
+//! identifier from both ends, and an authenticated request. `bauta` sends the request once the
+//! server's SETTINGS carry the identifier; the server routes it here only when its own key is on and
+//! the client's SETTINGS carry it too. The server answers 200 and names the flow in the first
+//! capsule ([`Message::Flow`]); the client registers the flow under that number.
+//!
+//! # The loop
+//!
+//! Once a [`PERIOD`] each end gives its flow the connection's remote address, at once at the start
+//! and again whenever it changed, and sends a [`Message::Report`] when its rule's answer
+//! ([`Flow::wanted`]) changed. The client's first REPORT goes at once, with a count of 0 and the
+//! ceiling it asks for what it receives. The client holds the flow when it sends it, so the server
+//! gives its flow the address only from that REPORT on, at once when it arrives: until the client
+//! holds the flow, its layer hands a framed datagram up with its trailer, and its QUIC discards it. A REPORT that arrives sets the repairs this end plans, and
+//! on the server the ceiling, clamped to [`MOST_DEPTH`] and [`MOST_RATE`]. The loop ends when the
+//! stream ends in either direction, when a frame on it is refused, or when the connection ends. The
+//! flow is dropped with it, and the connection and its tunnels go on unprotected.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use tracing::{debug, info};
+
+use super::ceiling::{MOST_DEPTH, MOST_RATE};
+use super::flows::{Flow, Flows};
+use super::message::{Ceiling, Message, TYPES};
+use crate::capsule::CapsuleDecoder;
+use crate::h3api::{ClientConnection, Code, Fields, Reader, StreamError, Writer};
+use crate::quicapi;
+
+pub(crate) use super::message::PROTOCOL;
+
+/// How often a loop reads the remote address and its rule's answer.
+const PERIOD: Duration = Duration::from_secs(1);
+
+/// How long an end waits for a write of a message, and the client for the server's FLOW. A message
+/// is a few bytes, so a peer that takes none in this time is not reading the stream.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The request stream's path. The codec requires one of an extended CONNECT, and the server reads
+/// none.
+const PATH: &str = "/";
+
+/// Which end runs a loop.
+#[derive(Clone, Copy)]
+enum End {
+    /// The server, which takes the ceiling from each of the client's REPORTs.
+    Server,
+    /// `bauta`, whose REPORTs carry the ceiling it asks for what it receives.
+    Client(Ceiling),
+}
+
+/// The server's half, after its 200: names `flow` in the first capsule, then runs the loop on the
+/// stream's two halves until it ends.
+pub(crate) async fn serve(
+    flow: Flow,
+    mut writer: Writer,
+    mut reader: Reader,
+    quic: &quicapi::Connection,
+) {
+    let mut stream = Control::new(&mut writer, &mut reader, quic);
+    let ended = match stream.send(Message::Flow(u64::from(flow.number()))).await {
+        Ok(()) => stream.run(End::Server, &flow).await,
+        Err(ended) => ended,
+    };
+    debug!(remote = %quic.remote_address(), flow = flow.number(), ended, "fec flow ended");
+}
+
+/// `bauta`'s half on `connection`, whose QUIC connection is `quic`: the request to `authority`
+/// with `fields`, once the server's SETTINGS offer the extension, then the flow under the number
+/// the server gives, with `ceiling` on what this end sends, and the loop. Writes the flow's counts
+/// when it ends.
+///
+/// The connection is held only until the response, so a connection that received GOAWAY is still
+/// closed by its last tunnel.
+pub(crate) async fn protect(
+    connection: std::sync::Arc<ClientConnection>,
+    quic: quicapi::Connection,
+    flows: Flows,
+    ceiling: Ceiling,
+    authority: String,
+    fields: Fields,
+) {
+    let settings = connection.peer_settings();
+    settings.read().await;
+    if !settings.fec() {
+        debug!(
+            remote = %quic.remote_address(),
+            "the server does not offer fec; the connection is not protected"
+        );
+        return;
+    }
+    let request = connection
+        .extended_connect(PROTOCOL, &authority, PATH, &fields)
+        .await;
+    drop(connection);
+    let (mut writer, response) = match request {
+        Ok(request) => (request.writer, request.response),
+        Err(error) => {
+            debug!(%error, "the fec request could not be sent");
+            return;
+        }
+    };
+    let mut reader = match response.response().await {
+        Ok(answered) => match answered.tunnel {
+            Some(reader) => reader,
+            None => {
+                debug!(
+                    status = answered.status.as_str(),
+                    "the server refused the fec request"
+                );
+                writer.reset(Code::H3_REQUEST_CANCELLED);
+                return;
+            }
+        },
+        Err(error) => {
+            debug!(%error, "the fec request has no response");
+            writer.reset(Code::H3_REQUEST_CANCELLED);
+            return;
+        }
+    };
+    let mut stream = Control::new(&mut writer, &mut reader, &quic);
+    let Some(flow) = stream.flow(&flows).await else {
+        return;
+    };
+    flow.set_ceiling(ceiling.depth, ceiling.rate);
+    let ended = stream.run(End::Client(ceiling), &flow).await;
+    let counts = flow.tally().counts();
+    info!(
+        log_id = "fq3c8x1e",
+        remote = %quic.remote_address(),
+        flow = flow.number(),
+        ended,
+        fec_sent = counts.sources_sent,
+        fec_protected = counts.sources_protected,
+        fec_over = counts.sources_over,
+        fec_blocks = counts.blocks_closed,
+        fec_repairs_sent = counts.repairs_sent,
+        fec_repairs_refused = counts.repairs_refused,
+        fec_arrived = counts.sources_arrived,
+        fec_lost = counts.sources_lost,
+        fec_recovered = counts.recovered,
+        fec_repairs_received = counts.repairs_received,
+        fec_asked = counts.asked,
+        fec_asked_most = counts.asked_most,
+        "fec flow ended"
+    );
+}
+
+/// The extension's request stream, from either end.
+struct Control<'a> {
+    writer: &'a mut Writer,
+    reader: &'a mut Reader,
+    quic: &'a quicapi::Connection,
+    /// The stream's capsules, of which it keeps the two types of [`Message`]. What it holds between
+    /// reads is bounded by `crate::capsule::MAX_KEPT_VALUE`.
+    decoder: CapsuleDecoder,
+}
+
+impl<'a> Control<'a> {
+    fn new(writer: &'a mut Writer, reader: &'a mut Reader, quic: &'a quicapi::Connection) -> Self {
+        Self {
+            writer,
+            reader,
+            quic,
+            decoder: CapsuleDecoder::keeping(TYPES),
+        }
+    }
+
+    /// Writes `message`, within [`PATIENCE`]. The error is the reason the stream ended.
+    async fn send(&mut self, message: Message) -> Result<(), &'static str> {
+        match tokio::time::timeout(PATIENCE, self.writer.send_data_in_place(message.encode())).await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("write_failed"),
+            Err(_elapsed) => {
+                self.end(Code::H3_REQUEST_CANCELLED);
+                Err("write_expired")
+            }
+        }
+    }
+
+    /// The client's wait for the server's first message, which names the flow: the flow joined
+    /// under that number, or `None` when the stream ends first, the message is not a FLOW, or the
+    /// number cannot be joined. Each `None` is logged.
+    async fn flow(&mut self, flows: &Flows) -> Option<Flow> {
+        let first = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Some(message) = self.next_message() {
+                    return Ok(message);
+                }
+                self.read().await?;
+            }
+        })
+        .await;
+        let joined = match first {
+            Ok(Ok(Message::Flow(number))) => u16::try_from(number)
+                .ok()
+                .and_then(|number| flows.join(number))
+                .ok_or("not_joined"),
+            Ok(Ok(Message::Report { .. })) => Err("no_flow"),
+            Ok(Err(ended)) => Err(ended),
+            Err(_elapsed) => Err("no_flow"),
+        };
+        joined
+            .inspect_err(|&ended| {
+                self.end(Code::H3_REQUEST_CANCELLED);
+                debug!(ended, "the server named no flow this end could join");
+            })
+            .ok()
+    }
+
+    /// The loop of the module documentation, for `end`'s side of `flow`. Returns why it ended.
+    async fn run(&mut self, end: End, flow: &Flow) -> &'static str {
+        let mut asked = None;
+        if let End::Client(ceiling) = end {
+            let first = Message::Report {
+                repairs: 0,
+                ceiling: Some(ceiling),
+            };
+            if let Err(ended) = self.send(first).await {
+                return ended;
+            }
+            flow.asked(0);
+            asked = Some(0);
+        }
+        let closed = self.quic.closed();
+        tokio::pin!(closed);
+        let stopped = self.writer.stopped();
+        tokio::pin!(stopped);
+        let mut tick = tokio::time::interval(PERIOD);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut peer = None;
+        // Whether the client holds the flow: on the server, from the client's first REPORT on.
+        let mut held = matches!(end, End::Client(_));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if held {
+                        self.follow(flow, &mut peer);
+                    }
+                    if let Some(repairs) = flow.wanted().filter(|&repairs| asked != Some(repairs)) {
+                        let ceiling = match end {
+                            End::Server => None,
+                            End::Client(ceiling) => Some(ceiling),
+                        };
+                        if let Err(ended) = self.send(Message::Report { repairs, ceiling }).await {
+                            return ended;
+                        }
+                        flow.asked(repairs);
+                        asked = Some(repairs);
+                    }
+                }
+                read = self.read() => {
+                    if let Err(ended) = read {
+                        return ended;
+                    }
+                    while let Some(message) = self.next_message() {
+                        held |= matches!(message, Message::Report { .. });
+                        apply(end, flow, message);
+                    }
+                    if held {
+                        self.follow(flow, &mut peer);
+                    }
+                }
+                _ = &mut stopped => {
+                    self.end(Code::H3_REQUEST_CANCELLED);
+                    return "stopped";
+                }
+                _ = &mut closed => return "connection_closed",
+            }
+        }
+    }
+
+    /// Gives `flow` the connection's remote address when it is not `peer`, the one given last.
+    fn follow(&self, flow: &Flow, peer: &mut Option<std::net::SocketAddr>) {
+        let remote = self.quic.remote_address();
+        if *peer != Some(remote) {
+            flow.set_peer(remote);
+            *peer = Some(remote);
+        }
+    }
+
+    /// Reads the next chunk of the stream into the decoder. The error is the reason it ended.
+    async fn read(&mut self) -> Result<(), &'static str> {
+        match self.reader.recv_data().await {
+            Ok(Some(chunk)) => {
+                self.decoder.push(chunk);
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = self.writer.finish();
+                Err("finished")
+            }
+            Err(StreamError::Connection(_)) => Err("connection_closed"),
+            Err(_) => {
+                self.end(Code::H3_REQUEST_CANCELLED);
+                Err("reset")
+            }
+        }
+    }
+
+    /// The next whole message the decoder holds; a capsule whose value is too short is passed over.
+    fn next_message(&mut self) -> Option<Message> {
+        std::iter::from_fn(|| self.decoder.next_kept())
+            .find_map(|(capsule_type, value): (u64, Bytes)| Message::decode(capsule_type, value))
+    }
+
+    /// Ends both directions of the stream with `code`.
+    fn end(&mut self, code: Code) {
+        self.writer.reset(code);
+        self.reader.stop_receiving(code);
+    }
+}
+
+/// Applies a message that arrived at `end`'s side of `flow`. A FLOW after the first is passed over,
+/// and so is a ceiling the server sends. A REPORT from a client without its ceiling leaves the last
+/// one in force.
+fn apply(end: End, flow: &Flow, message: Message) {
+    let Message::Report { repairs, ceiling } = message else {
+        return;
+    };
+    if let (End::Server, Some(ceiling)) = (end, ceiling) {
+        flow.set_ceiling(ceiling.depth.min(MOST_DEPTH), ceiling.rate.min(MOST_RATE));
+    }
+    flow.set_repairs(repairs);
+}
+
+#[cfg(test)]
+mod tests;

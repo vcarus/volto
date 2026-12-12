@@ -137,11 +137,15 @@ impl Connection {
     ///
     /// `send_window` is the send window the transport gave the connection. It is the value the
     /// window returns to after an answer has been written in the room above it (D136).
+    ///
+    /// With `fec` the SETTINGS also carry our own `SETTING_VOLTO_FEC = 1` (`super::settings`), and
+    /// are otherwise the same bytes.
     pub async fn handshake(
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
         dropped_datagrams: Arc<AtomicU64>,
+        fec: bool,
     ) -> Result<Self, ConnectionError> {
         // The peer's SETTINGS are due from here on: its handshake was over before this endpoint's
         // was.
@@ -153,6 +157,7 @@ impl Connection {
             send_window,
             dropped_datagrams,
             Role::Server,
+            fec,
             settings_wait_until,
         )
         .await?;

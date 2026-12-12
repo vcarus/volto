@@ -871,6 +871,7 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
             TIMEOUT,
             volto::quic::SEND_WINDOW,
             Arc::default(),
+            false,
         )
         .await
         .expect("the HTTP/3 handshake");
@@ -943,6 +944,7 @@ async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
             TIMEOUT,
             volto::quic::SEND_WINDOW,
             Arc::default(),
+            false,
         )
         .await
         .expect("the HTTP/3 handshake");
