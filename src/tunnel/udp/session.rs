@@ -52,8 +52,9 @@ pub(super) enum Ended {
     Finished,
     /// No packet crossed the proxy for one `udp_session_timeout`.
     IdleTimeout,
-    /// The request stream failed under the session. The client reset it or stopped reading it, it
-    /// took no DATAGRAM capsule for one `udp_session_timeout`, or the connection ended.
+    /// The request stream failed under the session. The client reset it or stopped reading it
+    /// while the session ran, it took no DATAGRAM capsule for one `udp_session_timeout`, no
+    /// acknowledgement of the stream's end arrived for one, or the connection ended.
     ClientAbort,
     /// The target socket failed with an error that ends the session.
     TargetError,
@@ -451,7 +452,8 @@ impl<'a> Session<'a> {
     }
 
     /// Waits until the client has acknowledged the request stream that was just finished, or until
-    /// a whole `udp_session_timeout` has passed in which nothing moved towards the client.
+    /// a whole `udp_session_timeout` has passed in which no acknowledgement arrived from the
+    /// client.
     ///
     /// `finish` only queues the FIN. What the stream still holds, the FIN and on the capsule path
     /// the last DATAGRAM capsules, is the transport's to deliver, and the transport sends nothing
@@ -466,12 +468,37 @@ impl<'a> Session<'a> {
     /// It is a bound on silence rather than on the wait's length because the capsule path can leave
     /// as much in the stream as the client's credit allowed. A lapsed wait is reset as a lapsed
     /// capsule write is.
+    ///
+    /// The acknowledgement and the client's STOP_SENDING keep the session's ending. After the end
+    /// of the session the server owes the client nothing but the end of the stream, so a client
+    /// that stops reading there has lost nothing, and `bauta` ends every flow that way. The silence
+    /// bound and the end of the connection replace the ending with the client abort, the one a
+    /// lapsed capsule write records: the client did not take the end of the session. The ending is
+    /// held back meanwhile, so that a task ended from outside during the wait is reported as cut,
+    /// as a TCP tunnel's is.
     async fn until_delivered(&mut self) {
+        let ended = self.record.ended.take();
         let delivered = self.writer.stopped();
         let silent = progress::silent_for(&self.ctx.quic, self.ctx.stall_budget);
         tokio::select! {
             biased;
-            _ = delivered => {}
+            error = delivered => {
+                // `Local` is what `Writer::stopped` makes of a finished stream that the client
+                // acknowledged whole. `RemoteTerminate` is the client's STOP_SENDING, which after
+                // the session's end gives up nothing but the end of the stream.
+                if matches!(
+                    error,
+                    h3api::StreamError::Local(_) | h3api::StreamError::RemoteTerminate { .. }
+                ) {
+                    self.record.ended = ended;
+                    return;
+                }
+                debug!(
+                    stream_id = self.stream_id,
+                    %error,
+                    "the connect-udp stream ended before its end was acknowledged"
+                );
+            }
             () = silent => {
                 debug!(
                     stream_id = self.stream_id,
@@ -481,6 +508,7 @@ impl<'a> Session<'a> {
                 self.writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
             }
         }
+        self.record.ended = Some(Ended::ClientAbort);
     }
 
     /// Handles one event from one of the three sources, or the stop.

@@ -19,16 +19,20 @@
 mod common;
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use bytes::Bytes;
+use common::forwarder::{Forwarder, Loss, half_closed_tunnel};
 use common::rawstream::{connect_headers_frame, connect_udp_headers_frame, withheld_200_is_reset};
 use common::{
-    ALLOW_PRIVATE, DELIBERATE, H3Client, RFC_ORDER, SharedBuffer, TestServer, close_and_drain,
-    closed_address, connect_request, echoes, field_text, numeric_field, open_tcp_tunnel,
-    open_udp_session, requests_for_no_tunnel, respond_to, send_udp_payload,
+    ALLOW_PRIVATE, ClientStream, DELIBERATE, H3Client, RFC_ORDER, SharedBuffer, TestServer,
+    close_and_drain, closed_address, connect_request, echoes, field_text, numeric_field,
+    open_tcp_tunnel, open_udp_session, requests_for_no_tunnel, respond_to, send_udp_payload,
     spawn_drain_then_reply_target, spawn_echo_target, spawn_reset_after_read_target,
     spawn_udp_target, udp_round_trip, unresolvable_host,
 };
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 use volto::h3api::{Code, Status};
 use volto::quicapi;
 
@@ -531,14 +535,11 @@ async fn tcp_closed(buffer: &SharedBuffer, mark: usize, target: SocketAddr) -> S
         .await
 }
 
-/// The `udp session closed` line of the one session on `client`'s connection, logged after `mark`.
-async fn udp_closed(buffer: &SharedBuffer, mark: usize, client: &H3Client) -> String {
+/// The `udp session closed` line of the one session on the connection whose client the server sees
+/// at `remote`, logged after `mark`.
+async fn udp_closed(buffer: &SharedBuffer, mark: usize, remote: impl std::fmt::Display) -> String {
     buffer
-        .wait_for_own_line(
-            mark,
-            client.local_addr(),
-            &[" DEBUG ", "udp session closed"],
-        )
+        .wait_for_own_line(mark, remote, &[" DEBUG ", "udp session closed"])
         .await
 }
 
@@ -687,7 +688,7 @@ async fn tunnels_ended_from_outside_still_report() {
         (vec![1000, 1000], "cut"),
         "line was:\n{tcp}"
     );
-    let udp = udp_closed(&buffer, mark, &client).await;
+    let udp = udp_closed(&buffer, mark, client.local_addr()).await;
     assert_eq!(
         figures(&udp, &UDP_COUNTS),
         (vec![1, 300, 1, 303], "cut"),
@@ -715,7 +716,7 @@ async fn a_finished_udp_session_reports_what_it_carried() {
     }
     stream.finish().expect("the session's stream is open");
 
-    let line = udp_closed(&buffer, mark, &client).await;
+    let line = udp_closed(&buffer, mark, client.local_addr()).await;
     assert_eq!(
         figures(&line, &UDP_COUNTS),
         (vec![3, 1210, 3, 1219], "finished"),
@@ -738,12 +739,160 @@ async fn a_udp_session_the_client_resets_reports_a_client_abort() {
     udp_round_trip(&client, qsid, &[2; 64]).await;
     stream.stop_stream(Code::H3_REQUEST_CANCELLED);
 
-    let line = udp_closed(&buffer, mark, &client).await;
+    let line = udp_closed(&buffer, mark, client.local_addr()).await;
     assert_eq!(
         figures(&line, &UDP_COUNTS),
         (vec![1, 64, 1, 64], "client_abort"),
         "line was:\n{line}"
     );
+}
+
+// -----------------------------------------------------------------------
+// The ending of the wait for the end to be acknowledged
+// -----------------------------------------------------------------------
+//
+// A tunnel or session that has finished its side waits until the client has acknowledged it
+// (D147). A wait cut by silence or by the end of the connection ends without the client having the
+// end, and the close line says `client_abort`, never `finished`. A UDP session whose client stops
+// the stream in the wait keeps its ending: after the session's end the server owes that client
+// nothing but the end of the stream. In each test the forwarder loses everything the server sends
+// from a moment before the end, so nothing of the end is acknowledged.
+
+/// Time for loopback to carry what a test just did and for the server to act on it, which takes
+/// microseconds.
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// Cuts the path to the client of a [`half_closed_tunnel`], then has its `target` send an answer
+/// and close, and gives the server the time to relay it, finish the stream and start to wait.
+///
+/// The cut comes after `SETTLE`, so the server's acknowledgement of the client's FIN has reached
+/// the client and the client has nothing to send again while the cut lasts.
+async fn answer_nobody_hears(forwarder: &Forwarder, mut target: TcpStream) {
+    tokio::time::sleep(SETTLE).await;
+    forwarder.cut_to_client(true);
+    target
+        .write_all(&[0x5a; 64 * 1024])
+        .await
+        .expect("send the answer");
+    drop(target);
+    tokio::time::sleep(SETTLE).await;
+}
+
+/// A TCP tunnel whose connection ends while it waits for its end to be acknowledged is not
+/// reported finished: the client did not take the end.
+///
+/// The wait reads the end of the connection as a client abort. The connection's task ends the
+/// tunnel's task as well, and if it runs first the line says `cut`, as
+/// `a_tcp_tunnel_open_when_its_client_leaves_still_reports` says. Either is accepted.
+#[tokio::test]
+async fn a_tcp_tunnel_whose_connection_ends_in_the_wait_is_not_reported_finished() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let mark = buffer.mark();
+    let (client, _stream, forwarder, target) = half_closed_tunnel(&server).await;
+    let authority = target.local_addr().expect("the target's address");
+    answer_nobody_hears(&forwarder, target).await;
+
+    client.quic.close(quicapi::VarInt::from_u32(0), b"");
+
+    let line = tcp_closed(&buffer, mark, authority).await;
+    let ended = field_text(&line, "ended");
+    assert!(
+        ["client_abort", "cut"].contains(&ended),
+        "line was:\n{line}"
+    );
+}
+
+/// A TCP tunnel whose client acknowledges nothing of its end for one budget is reset, and reports
+/// a client abort, as a write the client stalls for one budget does.
+#[tokio::test]
+async fn a_tcp_tunnel_whose_end_nothing_acknowledges_reports_a_client_abort() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with_udp_timeout(1).await;
+    let mark = buffer.mark();
+    let (_client, _stream, forwarder, target) = half_closed_tunnel(&server).await;
+    let authority = target.local_addr().expect("the target's address");
+    answer_nobody_hears(&forwarder, target).await;
+
+    let line = tcp_closed(&buffer, mark, authority).await;
+    assert_eq!(
+        figures(&line, &TCP_COUNTS),
+        (vec![0, 64 * 1024], "client_abort"),
+        "line was:\n{line}"
+    );
+}
+
+/// A UDP session through a forwarder, its request stream, and the forwarder, which loses
+/// everything the server sends from `SETTLE` after the session opened.
+async fn udp_session_nobody_hears(server: &TestServer) -> (H3Client, ClientStream, Forwarder) {
+    let target = spawn_udp_target(|packet| Some(packet.to_vec())).await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut client = H3Client::connect_via(server, forwarder.addr).await;
+    let (_, stream) = open_udp_session(&mut client, server, target).await;
+    tokio::time::sleep(SETTLE).await;
+    forwarder.cut_to_client(true);
+    (client, stream, forwarder)
+}
+
+/// A UDP session that idles out and whose client acknowledges nothing of its end for one budget is
+/// reset, and reports a client abort rather than the idle timeout that ended its traffic.
+///
+/// The session idles out one budget after it opened, which is more than `SETTLE` later.
+#[tokio::test]
+async fn a_udp_session_whose_end_nothing_acknowledges_reports_a_client_abort() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with_udp_timeout(1).await;
+    let mark = buffer.mark();
+    let (_client, _stream, forwarder) = udp_session_nobody_hears(&server).await;
+
+    let line = udp_closed(&buffer, mark, forwarder.server_side).await;
+    assert_eq!(
+        field_text(&line, "ended"),
+        "client_abort",
+        "line was:\n{line}"
+    );
+}
+
+/// A UDP session whose connection ends while it waits for its end to be acknowledged is not
+/// reported finished, and says `client_abort` or `cut` for the reason the TCP test above gives.
+///
+/// The session decides it finished before the wait starts, so this holds only while the wait keeps
+/// that ending back.
+#[tokio::test]
+async fn a_udp_session_whose_connection_ends_in_the_wait_is_not_reported_finished() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let mark = buffer.mark();
+    let (client, mut stream, forwarder) = udp_session_nobody_hears(&server).await;
+    stream.finish().expect("finish the request stream");
+    tokio::time::sleep(SETTLE).await;
+
+    client.quic.close(quicapi::VarInt::from_u32(0), b"");
+
+    let line = udp_closed(&buffer, mark, forwarder.server_side).await;
+    let ended = field_text(&line, "ended");
+    assert!(
+        ["client_abort", "cut"].contains(&ended),
+        "line was:\n{line}"
+    );
+}
+
+/// A UDP session whose client stops reading the request stream while the server waits for its end
+/// to be acknowledged keeps the ending it had: the client's FIN made it `finished`. Dropping the
+/// stream sends the STOP_SENDING, which is how `bauta` ends a flow.
+#[tokio::test]
+async fn a_udp_session_stopped_in_the_wait_keeps_its_ending() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let mark = buffer.mark();
+    let (_client, mut stream, forwarder) = udp_session_nobody_hears(&server).await;
+    stream.finish().expect("finish the request stream");
+    tokio::time::sleep(SETTLE).await;
+
+    drop(stream);
+
+    let line = udp_closed(&buffer, mark, forwarder.server_side).await;
+    assert_eq!(field_text(&line, "ended"), "finished", "line was:\n{line}");
 }
 
 /// D72: a request that names no tunnel this server serves is answered 501 before it takes a slot,

@@ -7,16 +7,24 @@
 //! sends what the server answers to the address the client last sent from. The server sees that
 //! socket as its peer, so a line the server logs for it names [`Forwarder::server_side`], which is
 //! [`Forwarder::addr`].
+//!
+//! [`half_closed_tunnel`] opens a TCP tunnel through a forwarder, for the tests of how its end is
+//! delivered.
 
 use std::net::SocketAddr;
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{Leg, Relayed, udp_relay};
+use super::{
+    ClientStream, H3Client, Leg, Relayed, TIMEOUT, TestServer, open_tcp_tunnel_at, udp_relay,
+};
 
 /// Which way a recorded datagram went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,5 +162,43 @@ impl Forwarder {
             .take_while(|(direction, _)| *direction == Direction::ToServer)
             .map(|(_, datagram)| datagram)
             .collect()
+    }
+}
+
+/// A TCP tunnel on `server` through a new forwarder, with the client's FIN already carried to the
+/// target: the client, its request stream, the forwarder, and the target's end of the connection.
+///
+/// The target reading the client's FIN proves the server has carried it, so the client -> target
+/// direction has ended cleanly and the bound on the wait for the end of the answer is armed.
+#[track_caller]
+pub fn half_closed_tunnel(
+    server: &TestServer,
+) -> impl Future<Output = (H3Client, ClientStream, Forwarder, TcpStream)> + '_ {
+    let caller = Location::caller();
+    async move {
+        let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+        let mut client = H3Client::connect_via(server, forwarder.addr).await;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the target");
+        let authority = listener
+            .local_addr()
+            .expect("the target's address")
+            .to_string();
+        let mut stream = open_tcp_tunnel_at(&mut client, &authority, caller).await;
+        let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+            .await
+            .unwrap_or_else(|_| panic!("the server connects to the target, at {caller}"))
+            .expect("accept the server's connection");
+
+        stream.finish().expect("finish the request stream");
+        let mut upload = Vec::new();
+        tokio::time::timeout(TIMEOUT, target.read_to_end(&mut upload))
+            .await
+            .unwrap_or_else(|_| panic!("the target reads the client's FIN, at {caller}"))
+            .expect("read the client's upload");
+        assert!(upload.is_empty(), "the client sent nothing, at {caller}");
+
+        (client, stream, forwarder, target)
     }
 }

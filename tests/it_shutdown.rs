@@ -462,6 +462,94 @@ async fn the_drain_waits_until_the_last_answer_is_delivered() {
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
+/// A target that resets after it ended its answer cleanly, while the client still uploads, does not
+/// cost the client the end of that answer during a drain.
+///
+/// The target sends its answer and its FIN while the forwarder loses everything the server sends,
+/// then resets. The client's next upload meets the reset in the server's write to the target, which
+/// fails. The answer is whole on the server, so that failure must not end the wait for its
+/// delivery: a tunnel that ended there would let the drain close the connection, and the answer
+/// would never reach the client once the cut is lifted, one second later.
+///
+/// `SETTLE` is the time the server has to read the answer and the target's FIN before the reset,
+/// which on loopback takes microseconds.
+#[tokio::test]
+async fn a_target_that_resets_after_its_answer_does_not_cut_the_answer() {
+    use common::forwarder::{Forwarder, Loss};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const ANSWER: usize = 256 * 1024;
+    const CUT: Duration = Duration::from_secs(1);
+    const SETTLE: Duration = Duration::from_millis(500);
+
+    let mut server =
+        TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut client = H3Client::connect_via(&server, forwarder.addr).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the target");
+    let authority = listener
+        .local_addr()
+        .expect("the target's address")
+        .to_string();
+    let mut stream = open_tcp_tunnel(&mut client, &authority).await;
+    let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .expect("the server connects to the target")
+        .expect("accept the server's connection");
+
+    server.shutdown();
+    client.await_goaway().await;
+
+    // The upload is open and carried, so the server's write to the target is what meets the reset.
+    stream
+        .send_data(Bytes::from_static(b"before"))
+        .await
+        .expect("upload before the answer");
+    let mut before = [0u8; 6];
+    tokio::time::timeout(TIMEOUT, target.read_exact(&mut before))
+        .await
+        .expect("the target reads the upload")
+        .expect("read the upload");
+
+    forwarder.cut_to_client(true);
+    let answer: Vec<u8> = (0..ANSWER)
+        .map(|at| u8::try_from(at % 251).expect("under 256"))
+        .collect();
+    target.write_all(&answer).await.expect("send the answer");
+    target.shutdown().await.expect("end the answer");
+    tokio::time::sleep(SETTLE).await;
+    target.set_zero_linger().expect("arm a reset");
+    drop(target);
+    stream
+        .send_data(Bytes::from_static(b"after"))
+        .await
+        .expect("upload after the reset");
+    tokio::time::sleep(CUT).await;
+    forwarder.cut_to_client(false);
+
+    let mut received = Vec::with_capacity(ANSWER);
+    let ending = loop {
+        match tokio::time::timeout(TIMEOUT, stream.recv_data()).await {
+            Ok(Ok(Some(data))) => received.extend_from_slice(&data),
+            Ok(Ok(None)) => break None,
+            Ok(Err(error)) => break Some(error.to_string()),
+            Err(_elapsed) => break Some(format!("nothing more within {TIMEOUT:?}")),
+        }
+    };
+    assert!(
+        ending.is_none(),
+        "the answer must end with the server's FIN; got {} of {ANSWER} bytes, then: {}",
+        received.len(),
+        ending.unwrap_or_default()
+    );
+    assert!(received == answer, "the answer arrived altered");
+
+    server.wait_until_stopped(PROMPT_STOP).await;
+}
+
 /// The end of the last UDP session reaches the client before the drain closes the connection.
 ///
 /// The session's counterpart of the test above. The client's FIN ends the session, and the server

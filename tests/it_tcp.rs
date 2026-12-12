@@ -8,6 +8,7 @@ use std::panic::Location;
 use std::time::Duration;
 
 use bytes::Bytes;
+use common::forwarder::{Direction, half_closed_tunnel};
 use common::h3client::{ends_with_no_body, ends_with_reset};
 use common::rawstream::{
     FRAME_DATA, FRAME_HEADERS, H3_CONNECT_ERROR, H3_FRAME_UNEXPECTED, H3_MESSAGE_ERROR,
@@ -1251,8 +1252,8 @@ async fn a_target_that_stops_reading_after_its_own_eof_is_cut() {
 //
 // After the target's EOF the response pump finishes the stream and waits until the client has
 // acknowledged the end of the answer (D147). Once the client has finished its own half, that wait
-// ends when a whole budget passes in which nothing moved towards the client. The forwarder of
-// `common::forwarder` makes the path slow or silent on purpose.
+// ends when a whole budget passes in which no acknowledgement arrived from the client. The
+// forwarder of `common::forwarder` makes the path slow or silent on purpose.
 
 /// The answer the tests below send: `len` bytes of a pattern that a gap or a reordering would
 /// break.
@@ -1262,68 +1263,62 @@ fn answer_of(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A tunnel through a forwarder, with the client's FIN already carried to the target: the client,
-/// its request stream, the forwarder, and the target's end of the connection.
-async fn half_closed_tunnel_via_forwarder(
-    server: &TestServer,
-) -> (
-    H3Client,
-    common::h3client::ClientStream,
-    common::forwarder::Forwarder,
-    tokio::net::TcpStream,
-) {
-    use common::forwarder::{Forwarder, Loss};
-
-    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
-    let mut client = H3Client::connect_via(server, forwarder.addr).await;
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind the target");
-    let authority = listener
-        .local_addr()
-        .expect("the target's address")
-        .to_string();
-    let mut stream = open_tcp_tunnel(&mut client, &authority).await;
-    let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
-        .await
-        .expect("the server connects to the target")
-        .expect("accept the server's connection");
-
-    // The target reading the client's FIN proves the server has carried it, so the client -> target
-    // direction has ended cleanly and the bound on the wait is armed.
-    stream.finish().expect("finish the request stream");
-    let mut upload = Vec::new();
-    tokio::time::timeout(TIMEOUT, target.read_to_end(&mut upload))
-        .await
-        .expect("the target reads the client's FIN")
-        .expect("read the client's upload");
-    assert!(upload.is_empty(), "the client sent nothing");
-
-    (client, stream, forwarder, target)
+/// A download that is still arriving several budgets after the client's FIN reaches the client
+/// whole, with the server's FIN, under the default controller.
+#[tokio::test]
+async fn a_slow_download_after_the_clients_fin_arrives_whole() {
+    slow_download_arrives_whole(TestServer::start_with_udp_timeout(1).await).await;
 }
 
-/// A download that is still arriving several budgets after the client's FIN reaches the client
-/// whole, with the server's FIN.
+/// The same download under a controller that fills the forwarder's queue.
+///
+/// Slow start meets no loss on the forwarder, so the server sends the whole answer within about the
+/// first half of its delivery and then sends no STREAM frame while the rest drains from the queue.
+/// Only the client's acknowledgements say that the answer is still arriving. A wait that also asked
+/// for STREAM frames sent resets this stream about one budget after the last one.
+#[tokio::test]
+async fn a_slow_download_that_waits_in_a_queue_arrives_whole() {
+    let server = TestServer::start_with(&format!(
+        "[limits]\nudp_session_timeout = 1\ncongestion_control = \"cubic\"\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    slow_download_arrives_whole(server).await;
+}
+
+/// Sends an answer through a tunnel on `server` whose client has finished its half, over a path
+/// that carries one datagram per `GAP`, and asserts that it arrives whole with the server's FIN.
 ///
 /// The answer is below the client's stream window and the server's send window, so the relay hands
 /// all of it to quinn at once and reaches the target's EOF while almost none of it has been
-/// delivered. The forwarder then carries the server's datagrams at one per `GAP`, which makes the
-/// delivery take about four budgets while something reaches the client in every one of them. A wait
-/// bounded by its own length resets this stream after one budget.
-#[tokio::test]
-async fn a_slow_download_after_the_clients_fin_arrives_whole() {
+/// delivered. The delivery then takes about four budgets while something reaches the client in
+/// every one of them. A wait bounded by its own length resets this stream after one budget.
+///
+/// The client reads only once the delivery is over. The forwarder keeps the server's order, so a
+/// reset sent after the last STREAM frame arrives behind every byte of the answer, and a client
+/// that read as the bytes came would have them all before it. quinn drops what a stream holds
+/// unread when its reset arrives, so a client that reads later sees the reset instead.
+async fn slow_download_arrives_whole(server: TestServer) {
     const ANSWER: usize = 512 * 1024;
     const GAP: Duration = Duration::from_millis(10);
+    /// When the client starts to read. The delivery takes at most 4.4 s, 437 datagrams of the
+    /// smallest size QUIC allows at one per `GAP`, so this leaves 3.6 s of margin.
+    const READ_AFTER: Duration = Duration::from_secs(8);
 
-    let server = TestServer::start_with_udp_timeout(1).await;
-    let (_client, mut stream, forwarder, mut target) =
-        half_closed_tunnel_via_forwarder(&server).await;
+    let (_client, mut stream, forwarder, mut target) = half_closed_tunnel(&server).await;
+    let to_client = || {
+        forwarder
+            .recorded()
+            .iter()
+            .filter(|(direction, _)| *direction == Direction::ToClient)
+            .count()
+    };
 
     forwarder.slow_to_client(Some(GAP));
-    let started = std::time::Instant::now();
+    let before = to_client();
     let answer = answer_of(ANSWER);
     target.write_all(&answer).await.expect("send the answer");
     drop(target);
+    tokio::time::sleep(READ_AFTER).await;
 
     let mut received = Vec::with_capacity(ANSWER);
     let ending = loop {
@@ -1334,15 +1329,16 @@ async fn a_slow_download_after_the_clients_fin_arrives_whole() {
             Err(_elapsed) => break Some(format!("nothing more within {TIMEOUT:?}")),
         }
     };
-    let took = started.elapsed();
     assert!(
         ending.is_none(),
-        "the answer must end with the server's FIN; got {} of {ANSWER} bytes in {took:?}, then: {}",
+        "the answer must end with the server's FIN; got {} of {ANSWER} bytes, then: {}",
         received.len(),
         ending.unwrap_or_default()
     );
     assert!(received == answer, "the answer arrived altered");
-    // Without this the test could pass by being too fast to reach the bound at all.
+    // Without this the test could pass by being too fast to reach the bound at all. The forwarder
+    // carries one datagram per `GAP`, so their count is the least time the delivery took.
+    let took = GAP * u32::try_from(to_client() - before).expect("a few hundred datagrams");
     assert!(
         took > 2 * HALF_CLOSED_BUDGET,
         "the answer must take more than two budgets to arrive to say anything: it took {took:?}"
@@ -1362,8 +1358,7 @@ async fn a_client_that_acknowledges_nothing_after_its_fin_is_cut() {
     const SETTLE: Duration = Duration::from_millis(200);
 
     let server = TestServer::start_with_udp_timeout(1).await;
-    let (_client, mut stream, forwarder, mut target) =
-        half_closed_tunnel_via_forwarder(&server).await;
+    let (_client, mut stream, forwarder, mut target) = half_closed_tunnel(&server).await;
 
     tokio::time::sleep(SETTLE).await;
     forwarder.cut_to_client(true);
@@ -1384,7 +1379,7 @@ async fn a_client_that_acknowledges_nothing_after_its_fin_is_cut() {
 }
 
 /// A STOP_SENDING that arrives while the server waits for the end of the answer to be acknowledged
-/// closes the target abortively (`Delivery::Stopped`).
+/// closes the target abortively (`Delivery::Abandoned`).
 ///
 /// The client's upload stays open, so the wait has no bound of its own and only the stop ends it.
 /// The forwarder loses everything the server sends once the 200 has arrived, so nothing of the

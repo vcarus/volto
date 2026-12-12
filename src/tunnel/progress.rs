@@ -1,4 +1,4 @@
-//! Whether a connection is still moving data towards its client, for the wait at the end of a
+//! Whether a client still acknowledges what its connection sends, for the wait at the end of a
 //! tunnel.
 //!
 //! A tunnel that has finished its side of the request stream waits until the client has
@@ -6,40 +6,34 @@
 //! hold as much as the client's credit allowed of data accepted and not yet delivered: up to the
 //! connection's send window of 10 MB. On a path that carries less than that per budget, a bound on
 //! the length of the whole wait would reset a download that is still arriving. So the wait is
-//! bounded by silence instead: it ends once one whole budget has passed in which nothing moved
-//! towards the client.
+//! bounded by silence instead: it ends once one whole budget has passed in which no acknowledgement
+//! arrived.
 //!
 //! # The signal
 //!
 //! quinn keeps no count of the bytes the peer acknowledged on one stream. What it keeps per
-//! connection is a count of every frame sent and received, by type, in `Connection::stats`. Two of
-//! them are read: the STREAM frames this end sent (`frame_tx.stream`) and the ACK frames it
-//! received (`frame_rx.acks`). Data moves towards the client only while both go on: the server puts
-//! stream data on the wire and the client says it got packets. So a budget in which either count
-//! stood still is silence, and [`silent_for`] resolves at the end of it.
+//! connection is a count of every frame received, by type, in `Connection::stats`, and the count of
+//! ACK frames (`frame_rx.acks`) is the one read. A STREAM frame sent is no sign of progress: once
+//! every byte of the stream has been sent and none is lost, no STREAM frame is sent while the tail
+//! is still on its way through a queue. An ACK frame is the client saying that packets arrive.
 //!
 //! What that does in the cases that matter:
 //!
-//! - **The tail is still being sent on a slow path.** Every round trip sends STREAM frames and
-//!   draws ACK frames, so both counts move and the wait goes on for as long as the transfer takes.
-//! - **The stream is blocked on the client's flow control, and no other stream is active.** No
-//!   STREAM frame is sent, so the wait ends after one budget, although the PINGs of the server's
-//!   keep-alive still draw ACK frames. A finished stream does not reach this state through its own
-//!   data: quinn accepts a write only within the client's stream and connection credit, so whatever
-//!   the stream holds once it is finished can be sent.
-//! - **The stream is blocked, and other streams of the connection are active.** Their STREAM frames
-//!   and the ACK frames they draw move both counts, so this wait goes on, and its tunnel slot is
-//!   held, while the others move. The slot and the connection belong to the same authenticated
-//!   client, which could hold the slot as long by leaving its own half of the stream open.
+//! - **The tail is still arriving.** Every packet that reaches the client draws acknowledgements,
+//!   so the wait goes on for as long as the delivery takes, through any depth of queue.
 //! - **The client acknowledges nothing.** No ACK frame arrives, and the wait ends after one budget.
-//!   A client that still sends but hears nothing repeats the ACK ranges it already sent in some of
-//!   its packets, and those frames are counted too. The STREAM count then moves only with quinn's
-//!   probe timeouts, whose interval doubles each time, so the wait still ends, at most about three
-//!   budgets after the client stopped hearing.
+//! - **The client hears nothing and still sends.** Its packets repeat the ACK ranges it already
+//!   sent, and those frames are counted too. The wait then lasts until the client gives up, stops
+//!   sending, and the connection's idle timeout ends the connection.
+//! - **The client acknowledges other packets and never this stream's.** The PINGs of the server's
+//!   keep-alive and the other streams of the connection draw ACK frames, so the wait goes on, and
+//!   its tunnel slot is held, while the connection lives. The slot and the connection belong to
+//!   the same authenticated client, which could hold the slot as long by leaving its own half of
+//!   the stream open.
 //! - **The client is gone.** The connection's idle timeout ends the connection, which ends the
 //!   wait.
 //!
-//! The counts are read [`READS_PER_BUDGET`] times per budget, and a move is dated at the read that
+//! The count is read [`READS_PER_BUDGET`] times per budget, and a move is dated at the read that
 //! saw it, never earlier than it happened. So the wait ends only after a whole budget of silence,
 //! and at most a quarter of a budget after that.
 
@@ -49,64 +43,38 @@ use tokio::time::Instant;
 
 use crate::quicapi;
 
-/// How many times per budget [`silent_for`] reads the connection's counts.
+/// How many times per budget [`silent_for`] reads the connection's count.
 ///
 /// Each read takes the connection's lock once, which costs nothing at four per budget. A lower
 /// number lets the wait run on longer past a whole budget of silence.
 const READS_PER_BUDGET: u32 = 4;
 
-/// The two counts the wait reads, at one moment.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Movement {
-    /// STREAM frames this end has sent on the connection, on every stream and including resends.
-    stream_frames_sent: u64,
-    /// ACK frames this end has received on the connection.
-    acks_received: u64,
-}
-
-impl Movement {
-    /// The counts of `quic` now.
-    fn of(quic: &quicapi::Connection) -> Self {
-        let stats = quic.stats();
-        Self {
-            stream_frames_sent: stats.frame_tx.stream,
-            acks_received: stats.frame_rx.acks,
-        }
-    }
-}
-
-/// Resolves once a whole `budget` has passed in which `quic` sent no STREAM frame or received no
-/// ACK frame, counted from the call. The module documentation says why those two.
+/// Resolves once a whole `budget` has passed in which `quic` received no ACK frame, counted from
+/// the call. The module documentation says why that count.
 pub(crate) async fn silent_for(quic: &quicapi::Connection, budget: Duration) {
-    silent(budget, || Movement::of(quic)).await;
+    silent(budget, || quic.stats().frame_rx.acks).await;
 }
 
-/// [`silent_for`] over any source of counts, so that its tests can move them by hand.
+/// [`silent_for`] over any source of the count, so that its tests can move it by hand.
 ///
-/// Each count keeps the time of the read that last saw it change. The wait sleeps until the older
-/// of the two is a whole budget old, or until the next read is due if that comes first, so a
-/// connection on which nothing moves is cut exactly one budget after the call.
-async fn silent(budget: Duration, mut read: impl FnMut() -> Movement) {
+/// The wait sleeps until the read that last saw the count change is a whole budget old, or until
+/// the next read is due if that comes first, so a connection on which nothing arrives is cut
+/// exactly one budget after the call.
+async fn silent(budget: Duration, mut acks: impl FnMut() -> u64) {
     let interval = budget / READS_PER_BUDGET;
-    let mut last = read();
-    let start = Instant::now();
-    let (mut sent_at, mut acked_at) = (start, start);
+    let mut last = acks();
+    let mut acked_at = Instant::now();
 
     loop {
-        let quiet_until = sent_at.min(acked_at) + budget;
-        tokio::time::sleep_until(quiet_until.min(Instant::now() + interval)).await;
+        tokio::time::sleep_until((acked_at + budget).min(Instant::now() + interval)).await;
 
         let now = Instant::now();
-        let seen = read();
-        if seen.stream_frames_sent != last.stream_frames_sent {
-            sent_at = now;
-        }
-        if seen.acks_received != last.acks_received {
+        let seen = acks();
+        if seen != last {
+            last = seen;
             acked_at = now;
         }
-        last = seen;
-
-        if now >= sent_at.min(acked_at) + budget {
+        if now >= acked_at + budget {
             return;
         }
     }
@@ -130,75 +98,57 @@ mod tests {
         took
     }
 
-    /// Counts that change at every read for as long as `moving` says, and the time of the last
-    /// read that changed them.
-    fn counts(
-        moving: impl Fn(Instant) -> (bool, bool),
+    /// A count that grows at every read for as long as `moving` says, and the time of the last read
+    /// that saw it grow.
+    fn acks(
+        moving: impl Fn(Instant) -> bool,
         last_move: &Cell<Option<Instant>>,
-    ) -> impl FnMut() -> Movement {
-        let mut now = Movement {
-            stream_frames_sent: 0,
-            acks_received: 0,
-        };
+    ) -> impl FnMut() -> u64 {
+        let mut count = 0;
         move || {
-            let (sent, acked) = moving(Instant::now());
-            now.stream_frames_sent += u64::from(sent);
-            now.acks_received += u64::from(acked);
-            if sent || acked {
+            if moving(Instant::now()) {
+                count += 1;
                 last_move.set(Some(Instant::now()));
             }
-            now
+            count
         }
     }
 
-    /// A connection on which nothing moves is cut one budget after the wait began, as a wait
-    /// bounded by its length alone was.
+    /// A connection on which no acknowledgement arrives is cut one budget after the wait began, and
+    /// not a read interval later.
     #[tokio::test(start_paused = true)]
-    async fn nothing_moving_ends_the_wait_after_exactly_one_budget() {
+    async fn no_acknowledgement_ends_the_wait_after_exactly_one_budget() {
         let last_move = Cell::new(None);
-        let took = time_to_end(silent(BUDGET, counts(|_| (false, false), &last_move))).await;
+        let took = time_to_end(silent(BUDGET, acks(|_| false, &last_move))).await;
         assert_eq!(took, BUDGET);
     }
 
-    /// A tail that is still being delivered is not cut, however long it takes.
+    /// A tail that is still being acknowledged is not cut, however long it takes.
     #[tokio::test(start_paused = true)]
-    async fn a_wait_on_which_both_counts_move_goes_on() {
+    async fn a_wait_on_which_acknowledgements_arrive_goes_on() {
         let last_move = Cell::new(None);
-        let wait = silent(BUDGET, counts(|_| (true, true), &last_move));
+        let wait = silent(BUDGET, acks(|_| true, &last_move));
         assert!(
             tokio::time::timeout(BUDGET * 10, wait).await.is_err(),
-            "a transfer that was still moving was cut"
+            "a transfer that was still acknowledged was cut"
         );
     }
 
-    /// Either count standing still for a whole budget is silence: stream data sent and never
-    /// acknowledged, or acknowledgements of something other than stream data, such as the PINGs of
-    /// a keep-alive.
+    /// The budget is counted from the last acknowledgement, not from the start of the wait: a
+    /// transfer that was acknowledged for a while and then not is cut one whole budget after its
+    /// last acknowledgement, and no earlier.
     #[tokio::test(start_paused = true)]
-    async fn either_count_standing_still_ends_the_wait() {
-        for (sent, acked) in [(true, false), (false, true)] {
-            let last_move = Cell::new(None);
-            let wait = silent(BUDGET, counts(move |_| (sent, acked), &last_move));
-            let took = time_to_end(wait).await;
-            assert_eq!(took, BUDGET, "sent {sent}, acked {acked}");
-        }
-    }
-
-    /// The budget is counted from the last move, not from the start of the wait: a transfer that
-    /// moved for a while and then stopped is cut one whole budget after its last move, and no
-    /// earlier.
-    #[tokio::test(start_paused = true)]
-    async fn the_wait_ends_one_budget_after_the_last_move() {
+    async fn the_wait_ends_one_budget_after_the_last_acknowledgement() {
         let start = Instant::now();
         let stop = start + BUDGET * 5 / 2;
         let last_move = Cell::new(None);
-        let wait = silent(BUDGET, counts(|now| (now < stop, now < stop), &last_move));
+        let wait = silent(BUDGET, acks(|now| now < stop, &last_move));
         let took = time_to_end(wait).await;
 
-        let last_move = last_move.get().expect("the counts moved");
+        let last_move = last_move.get().expect("the count moved");
         assert!(
             last_move > start + BUDGET * 2,
-            "the counts stopped too early"
+            "the count stopped too early"
         );
         assert_eq!(start + took, last_move + BUDGET);
     }
