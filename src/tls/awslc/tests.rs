@@ -68,15 +68,6 @@ fn identity() -> Identity {
     }
 }
 
-/// A chain of `pair`: `certs`, leaf first, and `key`.
-pub(super) fn chain(pair: Pair, certs: &[impl AsRef<[u8]>], key: &[u8]) -> Chain {
-    Chain {
-        pair,
-        certs: certs.iter().map(|cert| cert.as_ref().to_vec()).collect(),
-        key: Zeroizing::new(key.to_vec()),
-    }
-}
-
 /// A certificate chain, leaf first, and the leaf's key, as DER.
 pub(super) type Issued = (Vec<Vec<u8>>, Vec<u8>);
 
@@ -160,7 +151,10 @@ fn built(
             names: Names::new(&names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()),
             refuse_unaccepted_ech,
             require_ech,
-            ..Builder::new(vec![chain(Pair::Classical, &[&id.cert], &id.key)], ech)
+            ..Builder::new(
+                vec![Chain::from_der(Pair::Classical, &[&id.cert], &id.key)],
+                ech,
+            )
         }
         .build()
         .expect("build the provider"),
@@ -1230,7 +1224,7 @@ fn a_ticket_would_not_offer_early_data_either() {
     let id = identity();
     let server = server(&id, None, &[]);
     // SAFETY: the context has not been shared and no SSL has been made from it; these two calls
-    // undo the two ticket settings `Builder::build` made.
+    // undo the two ticket settings the server's context has.
     unsafe {
         sys::SSL_CTX_clear_options(server.ctx.as_ptr(), OP_NO_TICKET);
         ffi::check(
@@ -1473,7 +1467,11 @@ fn a_leaf_webpki_cannot_parse_is_refused_at_build() {
     let x509 = ffi::x509_from_der(&cert).expect("AWS-LC reads it");
     drop(x509);
     let error = Builder::new(
-        vec![chain(Pair::Classical, &[&cert], key.secret_pkcs8_der())],
+        vec![Chain::from_der(
+            Pair::Classical,
+            &[&cert],
+            key.secret_pkcs8_der(),
+        )],
         None,
     )
     .build()
@@ -1517,9 +1515,12 @@ fn a_key_that_does_not_match_the_certificate_is_refused_by_that_name() {
             ),
         ),
     ] {
-        let error = Builder::new(vec![chain(Pair::Classical, &[&id.cert], &key)], None)
-            .build()
-            .expect_err(what);
+        let error = Builder::new(
+            vec![Chain::from_der(Pair::Classical, &[&id.cert], &key)],
+            None,
+        )
+        .build()
+        .expect_err(what);
         let message = format!("{error:#}");
         assert!(
             message.starts_with(crate::tls::UNUSABLE_PAIR)
@@ -1550,8 +1551,8 @@ fn certificate_list(body: &[u8]) -> Vec<Vec<u8>> {
 
 /// A server holding the classical chain `classical`, and `ml_dsa` beside it when given.
 pub(super) fn holding(classical: &Issued, ml_dsa: Option<&Issued>) -> Arc<ServerConfig> {
-    let mut chains = vec![chain(Pair::Classical, &classical.0, &classical.1)];
-    chains.extend(ml_dsa.map(|(certs, key)| chain(Pair::MlDsa, certs, key)));
+    let mut chains = vec![Chain::from_der(Pair::Classical, &classical.0, &classical.1)];
+    chains.extend(ml_dsa.map(|(certs, key)| Chain::from_der(Pair::MlDsa, certs, key)));
     Arc::new(Builder::new(chains, None).build().expect("a server"))
 }
 
@@ -1631,8 +1632,8 @@ fn a_key_that_is_not_the_ml_dsa_leafs_is_refused_by_that_name() {
         ),
     ] {
         let chains = vec![
-            chain(Pair::Classical, &classical.0, &classical.1),
-            chain(Pair::MlDsa, &ml_dsa, &key),
+            Chain::from_der(Pair::Classical, &classical.0, &classical.1),
+            Chain::from_der(Pair::MlDsa, &ml_dsa, &key),
         ];
         let error = Builder::new(chains, None).build().expect_err(what);
         let message = format!("{error:#}");
@@ -1756,9 +1757,12 @@ fn a_failed_ex_data_index_is_an_error_and_not_an_abort() {
     let config = server(&id, None, &[]);
     EX_INDEX_FAILS.set(true);
     let session = Session::new(config.clone(), Version::V1, &PARAMS).err();
-    let build = Builder::new(vec![chain(Pair::Classical, &[&id.cert], &id.key)], None)
-        .build()
-        .err();
+    let build = Builder::new(
+        vec![Chain::from_der(Pair::Classical, &[&id.cert], &id.key)],
+        None,
+    )
+    .build()
+    .err();
     EX_INDEX_FAILS.set(false);
     for (what, error) in [("Session::new", session), ("Builder::build", build)] {
         let error = error.unwrap_or_else(|| panic!("{what} succeeded without an index"));

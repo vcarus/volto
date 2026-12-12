@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use zeroize::Zeroizing;
 
 use super::client::{ClientConfig, ClientSettings, sni};
 use super::keys::Version;
@@ -32,13 +31,8 @@ pub fn probe_server_config(
     ech: Option<&Arc<EchKey>>,
 ) -> Result<Arc<ServerConfig>> {
     let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
-    let chain = |pair, cert: &[u8], key: &[u8]| Chain {
-        pair,
-        certs: vec![cert.to_vec()],
-        key: Zeroizing::new(key.to_vec()),
-    };
-    let chains = std::iter::once(chain(Pair::Classical, cert, key))
-        .chain(ml_dsa.map(|(cert, key)| chain(Pair::MlDsa, cert, key)))
+    let chains = std::iter::once(Chain::from_der(Pair::Classical, &[cert], key))
+        .chain(ml_dsa.map(|(cert, key)| Chain::from_der(Pair::MlDsa, &[cert], key)))
         .collect();
     Builder::new(chains, ech).build().map(Arc::new)
 }

@@ -79,8 +79,8 @@ macro_rules! owned {
 }
 
 owned!(
-    /// An `SSL_CTX`: the configuration every handshake of one [`super::ServerConfig`] is created
-    /// from.
+    /// An `SSL_CTX`: the configuration every handshake of one server or client configuration is
+    /// created from.
     SslCtx,
     sys::SSL_CTX,
     sys::SSL_CTX_free
@@ -136,10 +136,11 @@ owned!(
 
 // SAFETY: AWS-LC's `ssl.h`, section "SSL contexts": "|SSL_CTX| are reference-counted and may be
 // shared by connections across multiple threads. Once shared, functions which change
-// the |SSL_CTX|'s configuration may not be used." `Builder::build` in `mod.rs` is the only code
-// that calls such a function, and it does so before the `SslCtx` leaves the function that created
-// it. After that the provider calls only `SSL_new` on it, which is how a context is shared by
-// connections.
+// the |SSL_CTX|'s configuration may not be used." The provider configures a context in
+// `tls13_ctx` (`mod.rs`), which creates it, and then in `Builder::build` and the `Chain::install`
+// it calls (`server.rs`) or in `ClientConfig::new` (`client.rs`). Each does so before the first
+// `SSL_new` on the context and before the `SslCtx` reaches another thread. After that the provider
+// calls only `SSL_new` on it, which is how a context is shared by connections.
 unsafe impl Send for SslCtx {}
 // SAFETY: as above.
 unsafe impl Sync for SslCtx {}
@@ -157,7 +158,7 @@ unsafe impl Sync for HpkeKey {}
 
 // SAFETY: `ssl.h`, section "SSL connections": "an |SSL| is not thread-safe and may only be used on
 // one thread at a time". It is not tied to the thread that created it. Every `Ssl` is owned by one
-// `Session` in `mod.rs`, which quinn boxes as the `crypto: Box<dyn crypto::Session>` field of
+// `Session` in `session.rs`, which quinn boxes as the `crypto: Box<dyn crypto::Session>` field of
 // quinn-proto's `Connection` (`src/connection/mod.rs`). quinn holds that `Connection` as the
 // `inner` field of its `State`, which it keeps in `ConnectionInner::state`, a `Mutex<State>` (quinn
 // `src/connection.rs`), and reaches the session only with that mutex held. So an `SSL` moves

@@ -16,10 +16,7 @@ use zeroize::Zeroizing;
 use super::ffi::{self, SslCtx};
 use super::keys::{self, Version};
 use super::session::{FailedSession, Session, on_keylog};
-use super::{
-    ALERT_HANDSHAKE_FAILURE, ALERT_UNRECOGNIZED_NAME, EchKeySet, GROUPS, OP_NO_TICKET, TLS13,
-    session_index,
-};
+use super::{ALERT_HANDSHAKE_FAILURE, ALERT_UNRECOGNIZED_NAME, EchKeySet, tls13_ctx};
 use crate::config;
 use crate::hello;
 use crate::names::Names;
@@ -115,6 +112,15 @@ impl Chain {
                 .collect(),
             key: super::super::load_key(pair, key)?,
         })
+    }
+
+    /// The chain of `pair` from `certs`, leaf first, and `key`, all as DER.
+    pub(super) fn from_der(pair: Pair, certs: &[impl AsRef<[u8]>], key: &[u8]) -> Self {
+        Self {
+            pair,
+            certs: certs.iter().map(|cert| cert.as_ref().to_vec()).collect(),
+            key: Zeroizing::new(key.to_vec()),
+        }
     }
 
     /// Puts the chain into `ctx`: the leaf, then the intermediates, then the key.
@@ -213,16 +219,7 @@ impl Builder {
             // Before libssl reads it, because libssl reads leaves webpki does not.
             super::super::check_leaf(chain.pair, &CertificateDer::from(leaf.as_slice()))?;
         }
-        ffi::clear_errors();
-        // Here as well as in `start`, so that startup and a reload fail with the reason rather than
-        // every connection.
-        session_index()?;
-        // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns a new context or
-        // null, which `from_ptr` turns into an error.
-        let ctx = SslCtx::from_ptr(
-            unsafe { sys::SSL_CTX_new(sys::TLS_method()) },
-            "SSL_CTX_new",
-        )?;
+        let ctx = tls13_ctx()?;
         let data = Arc::new(CtxData {
             alpn: self.alpn,
             names: self.names,
@@ -235,35 +232,11 @@ impl Builder {
         // passed is valid for the duration of its call; AWS-LC copies what it keeps, except the
         // callback `arg`, whose lifetime the comment at its call gives.
         unsafe {
-            // TLS 1.3 and nothing else. RFC 9001 §4.2: "An endpoint MUST terminate the connection
-            // if a version of TLS older than 1.3 is negotiated."
-            ffi::check(
-                sys::SSL_CTX_set_min_proto_version(ctx.as_ptr(), TLS13),
-                "SSL_CTX_set_min_proto_version",
-            )?;
-            ffi::check(
-                sys::SSL_CTX_set_max_proto_version(ctx.as_ptr(), TLS13),
-                "SSL_CTX_set_max_proto_version",
-            )?;
-            ffi::check(
-                sys::SSL_CTX_set1_group_ids(ctx.as_ptr(), GROUPS.as_ptr(), GROUPS.len()),
-                "SSL_CTX_set1_group_ids",
-            )?;
-
-            // 1-RTT only. No early data, which RFC 9001 §9.2 puts on the application protocol to
-            // justify, and this one does not use: "Disabling 0-RTT entirely is the most effective
-            // defense against replay attack." Every request here is a CONNECT carrying credentials.
-            // No session tickets either (D115 item 3), so 0-RTT is refused twice over;
-            // `tests::a_ticket_would_not_offer_early_data_either` pins the early-data switch on its
-            // own.
-            sys::SSL_CTX_set_early_data_enabled(ctx.as_ptr(), 0);
-            sys::SSL_CTX_set_options(ctx.as_ptr(), OP_NO_TICKET);
+            // A server's TLS 1.3 ticket count, zero beside `tls13_ctx`'s `SSL_OP_NO_TICKET`.
             ffi::check(
                 sys::SSL_CTX_set_num_tickets(ctx.as_ptr(), 0),
                 "SSL_CTX_set_num_tickets",
             )?;
-            sys::SSL_CTX_set_session_cache_mode(ctx.as_ptr(), sys::SSL_SESS_CACHE_OFF);
-
             for chain in &self.chains {
                 chain.install(&ctx)?;
             }

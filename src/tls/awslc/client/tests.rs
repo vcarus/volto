@@ -10,8 +10,8 @@ use std::time::Duration;
 use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
-use super::super::server::Builder;
-use super::super::tests::{Issued, chain, hex, holding, issued};
+use super::super::server::{Builder, Chain};
+use super::super::tests::{Issued, hex, holding, issued};
 use super::super::{EchKey, EchKeySet, HandshakeData, MlDsaIdentity, ServerConfig, Version};
 use super::{ClientConfig, ClientSettings, client_config};
 use crate::quicapi;
@@ -79,7 +79,10 @@ fn our_server(
     let ech = ech.map(|key| Arc::new(EchKeySet::new(key.clone())));
     let config: ServerConfig = Builder {
         refuse_unaccepted_ech,
-        ..Builder::new(vec![chain(Pair::Classical, &[&id.cert], &id.key)], ech)
+        ..Builder::new(
+            vec![Chain::from_der(Pair::Classical, &[&id.cert], &id.key)],
+            ech,
+        )
     }
     .build()
     .expect("build the server");

@@ -187,8 +187,8 @@
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -286,21 +286,20 @@ impl Gate {
     /// Judges one datagram under the policy in force, with the hold when the policy has an ECH key,
     /// and blinds it unless it passes.
     ///
-    /// `held` is the lock on the policy and the hold, taken at the first datagram of a batch and
-    /// kept for the rest of it, so the batch reads the policy only under the lock a reload swaps it
-    /// under ([`Expected::set`] says why). A policy that is off passes the datagram untouched.
+    /// `memory` is the policy and the hold, locked once for the whole batch, so the batch reads the
+    /// policy only under the lock a reload swaps it under ([`Expected::set`] says why). A policy
+    /// that is off passes the datagram untouched.
     ///
     /// Under a key, a first Initial is copied into the hold before it is blinded in the batch, so
     /// quinn never sees it there; if its flight is admitted, the copy is what quinn receives, from
     /// the next receive call. The clock is read the first time a batch has a first Initial in it.
-    fn screen_holding<'a>(
-        &'a self,
+    fn screen_holding(
+        &self,
         meta: &RecvMeta,
         datagram: &mut [u8],
-        held: &mut Option<MutexGuard<'a, Memory>>,
+        memory: &mut Memory,
         now: &mut Option<Instant>,
     ) {
-        let memory = held.get_or_insert_with(|| self.expected.memory());
         if !memory.policy.is_on() {
             return;
         }
@@ -527,11 +526,11 @@ impl AsyncUdpSocket for Gate {
             return Poll::Ready(Ok(count));
         }
 
-        let mut held = None;
+        let mut memory = self.expected.memory();
         let mut now = None;
         for (meta, buf) in metas.iter().zip(bufs.iter_mut()).take(count) {
             each_datagram(meta, buf, |datagram| {
-                self.screen_holding(meta, datagram, &mut held, &mut now);
+                self.screen_holding(meta, datagram, &mut memory, &mut now);
             });
         }
 
@@ -698,9 +697,12 @@ mod tests {
         // the rest arrives.
         let first = sealed_initial(&[0x51; 8], 0, &[0x06, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00]);
         let mut datagram = first.clone();
-        let (mut held, mut now) = (None, None);
-        gate.screen_holding(&meta(&first), &mut datagram, &mut held, &mut now);
-        drop(held);
+        gate.screen_holding(
+            &meta(&first),
+            &mut datagram,
+            &mut expected.memory(),
+            &mut None,
+        );
         assert_eq!(expected.memory().hold.flights(), 1, "the flight is held");
         assert_ne!(datagram, first, "a held datagram is blinded in the batch");
 
@@ -709,9 +711,12 @@ mod tests {
 
         let next = sealed_initial(&[0x52; 8], 0, &[0x06, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00]);
         let mut datagram = next.clone();
-        let (mut held, mut now) = (None, None);
-        gate.screen_holding(&meta(&next), &mut datagram, &mut held, &mut now);
-        drop(held);
+        gate.screen_holding(
+            &meta(&next),
+            &mut datagram,
+            &mut expected.memory(),
+            &mut None,
+        );
         assert_eq!(datagram, next, "the gate is off, so quinn gets it as sent");
         assert_eq!(expected.memory().hold.flights(), 0);
     }

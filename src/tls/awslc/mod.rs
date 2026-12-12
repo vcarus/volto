@@ -150,6 +150,50 @@ fn tls_error(alert: u8, reason: impl Into<String>) -> TransportError {
     }
 }
 
+/// A new `SSL_CTX` with what the server and the client share: TLS 1.3 alone, the post-quantum
+/// [`GROUPS`] alone (D137), no early data, no session tickets and no session cache, so nothing is
+/// kept from one connection to the next.
+///
+/// The caller configures the rest before its first `SSL_new` on the context.
+fn tls13_ctx() -> Result<ffi::SslCtx> {
+    ffi::clear_errors();
+    session_index()?;
+    // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns a new context or null,
+    // which `from_ptr` turns into an error.
+    let ctx = ffi::SslCtx::from_ptr(
+        unsafe { sys::SSL_CTX_new(sys::TLS_method()) },
+        "SSL_CTX_new",
+    )?;
+    // SAFETY (every call on `ctx` in this block): `ctx` is a valid SSL_CTX that no SSL has been
+    // made from and no other thread can see, so configuring it cannot race. Every pointer passed is
+    // valid for the duration of its call, and AWS-LC copies what it keeps.
+    unsafe {
+        // RFC 9001 §4.2: "An endpoint MUST terminate the connection if a version of TLS older than
+        // 1.3 is negotiated."
+        ffi::check(
+            sys::SSL_CTX_set_min_proto_version(ctx.as_ptr(), TLS13),
+            "SSL_CTX_set_min_proto_version",
+        )?;
+        ffi::check(
+            sys::SSL_CTX_set_max_proto_version(ctx.as_ptr(), TLS13),
+            "SSL_CTX_set_max_proto_version",
+        )?;
+        ffi::check(
+            sys::SSL_CTX_set1_group_ids(ctx.as_ptr(), GROUPS.as_ptr(), GROUPS.len()),
+            "SSL_CTX_set1_group_ids",
+        )?;
+        // 1-RTT only. RFC 9001 §9.2 puts early data on the application protocol to justify, and
+        // this one does not use it: "Disabling 0-RTT entirely is the most effective defense against
+        // replay attack." Every request here is a CONNECT carrying credentials. With no session
+        // tickets either (D115 item 3), 0-RTT is refused twice over; the test
+        // `a_ticket_would_not_offer_early_data_either` pins the early-data switch on its own.
+        sys::SSL_CTX_set_early_data_enabled(ctx.as_ptr(), 0);
+        sys::SSL_CTX_set_options(ctx.as_ptr(), OP_NO_TICKET);
+        sys::SSL_CTX_set_session_cache_mode(ctx.as_ptr(), sys::SSL_SESS_CACHE_OFF);
+    }
+    Ok(ctx)
+}
+
 /// The ex_data slot on each SSL that holds its session's [`Shared`] address, once [`session_index`]
 /// has obtained it.
 static SESSION_INDEX: OnceLock<c_int> = OnceLock::new();
@@ -158,10 +202,9 @@ static SESSION_INDEX: OnceLock<c_int> = OnceLock::new();
 ///
 /// `SSL_get_ex_new_index` returns -1 when its allocation fails, and `SSL_set_ex_data` aborts the
 /// process on a negative index (`CRYPTO_set_ex_data`). So a failure is an error here, and it is not
-/// cached: the next call asks again. Three callers return the error. `start` returns it before any
-/// SSL is given the index, and every session is made through `start`. `Builder::build` and
-/// `client::ClientConfig::new` return it earlier, so that a configuration fails with the reason
-/// rather than every connection.
+/// cached: the next call asks again. Two callers return the error. `start` returns it before any
+/// SSL is given the index, and every session is made through `start`. [`tls13_ctx`] returns it
+/// earlier, so that a configuration fails with the reason rather than every connection.
 fn session_index() -> Result<c_int> {
     #[cfg(test)]
     if tests::EX_INDEX_FAILS.with(std::cell::Cell::get) {

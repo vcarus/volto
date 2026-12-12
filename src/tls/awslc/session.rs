@@ -453,6 +453,24 @@ impl Session {
         ))
     }
 
+    /// One `SSL_do_handshake` call: `Some(true)` once the handshake is complete, `Some(false)`
+    /// while libssl waits for the peer's next bytes, and `None` for a failure, whose reason is on
+    /// the error queue.
+    pub(super) fn do_handshake(&mut self) -> Option<bool> {
+        // SAFETY: `self.ssl` is valid and used by this thread alone (`&mut self`). The callbacks
+        // run inside the call and lock `shared`, which is not held across it. SSL_get_error reads
+        // the SSL's last result.
+        unsafe {
+            let rc = sys::SSL_do_handshake(self.ssl.as_ptr());
+            if rc == 1 {
+                Some(true)
+            } else {
+                (sys::SSL_get_error(self.ssl.as_ptr(), rc) == sys::SSL_ERROR_WANT_READ)
+                    .then_some(false)
+            }
+        }
+    }
+
     /// Keeps Initial-level bytes until the outer ClientHello can be read.
     fn note_outer_hello(&mut self, buf: &[u8]) {
         if !self.debug_line || self.level != Level::Initial || self.outer.is_some() {
@@ -595,7 +613,7 @@ impl crypto::Session for Session {
     }
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
-        // 1-RTT only (see `Builder::build`).
+        // 1-RTT only (see `tls13_ctx`).
         None
     }
 
@@ -631,9 +649,10 @@ impl crypto::Session for Session {
         }
 
         if self.handshaking {
-            // SAFETY: as above.
-            let rc = unsafe { sys::SSL_do_handshake(self.ssl.as_ptr()) };
-            if rc == 1 {
+            let Some(complete) = self.do_handshake() else {
+                return Err(self.failure("SSL_do_handshake"));
+            };
+            if complete {
                 // A client whose ECH the server rejected never gets here: libssl fails it first
                 // (`ech_rejection`). The case left is an ECHConfigList that was never offered,
                 // which `client::ClientConfig::new` already refuses. This guard holds the rule even
@@ -647,12 +666,6 @@ impl crypto::Session for Session {
                 }
                 self.handshaking = false;
                 self.log_handshake();
-            } else {
-                // SAFETY: as above; SSL_get_error reads the SSL's last result.
-                let error = unsafe { sys::SSL_get_error(self.ssl.as_ptr(), rc) };
-                if error != sys::SSL_ERROR_WANT_READ {
-                    return Err(self.failure("SSL_do_handshake"));
-                }
             }
         } else {
             // SAFETY: as above.

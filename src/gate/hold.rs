@@ -17,7 +17,7 @@ use crate::hello;
 use crate::quicapi::ConnectionId;
 use crate::quicapi::udp::RecvMeta;
 
-use super::initial::{Packet, Refused, Stream};
+use super::initial::{Packet, Refused, Stream, fragment_range};
 use super::judge::judge_flight;
 use super::replay::Replay;
 use super::{Policy, Screened};
@@ -561,18 +561,15 @@ impl Hold {
 /// Where the CRYPTO stream of a flight ends once `fragments` have joined it, or `None` when one of
 /// them reaches past [`HOLD_HELLO_BYTES`].
 ///
-/// The limit test is [`Stream::insert`]'s own, applied to every fragment, empty ones included, so a
+/// The limit test is [`Stream::insert`]'s own, [`fragment_range`], applied to every fragment, so a
 /// datagram `insert` would refuse as too long is found here, before the hold makes room for it. An
 /// empty fragment does not move the end, because it does not grow the buffer.
 fn crypto_end(fragments: &[(u64, &[u8])]) -> Option<usize> {
     let mut end = 0usize;
     for (offset, bytes) in fragments {
-        let stop = usize::try_from(*offset).ok()?.checked_add(bytes.len())?;
-        if stop > HOLD_HELLO_BYTES {
-            return None;
-        }
-        if !bytes.is_empty() {
-            end = end.max(stop);
+        let range = fragment_range(*offset, bytes.len()).ok()?;
+        if !range.is_empty() {
+            end = end.max(range.end);
         }
     }
     Some(end)
@@ -622,21 +619,21 @@ impl Memory {
 
         let fragments = match fragments {
             Ok(fragments) => fragments,
-            Err(why) => return self.drop_found(found, from, why, report),
+            Err(why) => return self.drop_flight(found, from, why, report),
         };
         let numbers = match read_alike(
             found.and_then(|index| self.hold.flights.get(index)),
             arrival,
         ) {
             Ok(numbers) => numbers,
-            Err(why) => return self.drop_found(found, from, why, report),
+            Err(why) => return self.drop_flight(found, from, why, report),
         };
         let Some(end) = crypto_end(fragments) else {
-            return self.drop_found(found, from, Dropped::TooLong, report);
+            return self.drop_flight(found, from, Dropped::TooLong, report);
         };
         let after = self.hold.bytes_after(found, arrival.datagram.len(), end);
         if after > HOLD_FLIGHT_BYTES {
-            return self.drop_found(found, from, Dropped::TooBig, report);
+            return self.drop_flight(found, from, Dropped::TooBig, report);
         }
 
         let index = match found {
@@ -648,10 +645,10 @@ impl Memory {
         let growth = after - self.hold.flights[index].bytes();
         let index = match self.hold.make_room(index, growth, report) {
             Ok(index) => index,
-            Err(index) => return self.drop_flight(index, Dropped::Evicted, report),
+            Err(index) => return self.drop_flight(Some(index), from, Dropped::Evicted, report),
         };
         if let Err(why) = self.hold.write(index, arrival, fragments) {
-            return self.drop_flight(index, why, report);
+            return self.drop_flight(Some(index), from, why, report);
         }
         if let Some(numbers) = numbers {
             self.hold.flights[index].numbers = numbers;
@@ -664,27 +661,17 @@ impl Memory {
             &mut self.replay,
         ) {
             None => Screened::Held,
-            Some(Err(why)) => self.drop_flight(index, why, report),
+            Some(Err(why)) => self.drop_flight(Some(index), from, why, report),
             Some(Ok(())) => self.release(index),
         }
     }
 
-    /// Drops the flight at `index` and reports why.
-    fn drop_flight(
-        &mut self,
-        index: usize,
-        why: Dropped,
-        report: &mut dyn FnMut(SocketAddr, Dropped),
-    ) -> Screened {
-        if let Some(flight) = self.hold.remove(index) {
-            report(flight.from, why);
-        }
-        Screened::Dropped
-    }
-
     /// Drops the datagram from `from`, and with it the flight at `found` if one is held, and
     /// reports why once, whether or not a flight was held.
-    fn drop_found(
+    ///
+    /// The flight at `found` is the one from `from`, because [`Hold::find`] matches on the address
+    /// and [`Hold::open`] stores it.
+    fn drop_flight(
         &mut self,
         found: Option<usize>,
         from: SocketAddr,
@@ -700,13 +687,15 @@ impl Memory {
 
     /// Moves every datagram of the admitted flight at `index` to `released`, in the order they
     /// arrived, keeping the byte count.
+    ///
+    /// The flight is there: [`Memory::take`] passes the index of the flight it has just written
+    /// and judged, and removes no flight in between.
     fn release(&mut self, index: usize) -> Screened {
-        let Some(flight) = self.hold.remove(index) else {
-            return Screened::Dropped;
-        };
-        for datagram in flight.datagrams {
-            self.hold.bytes += datagram.bytes.len();
-            self.hold.released.push_back(datagram);
+        if let Some(flight) = self.hold.remove(index) {
+            for datagram in flight.datagrams {
+                self.hold.bytes += datagram.bytes.len();
+                self.hold.released.push_back(datagram);
+            }
         }
         Screened::Released
     }

@@ -247,10 +247,7 @@ pub(crate) fn keys(local: &Secret, remote: &Secret) -> Keys {
             local: Box::new(local.header_key()),
             remote: Box::new(remote.header_key()),
         },
-        packet: KeyPair {
-            local: Box::new(local.packet_key()),
-            remote: Box::new(remote.packet_key()),
-        },
+        packet: packet_keys(local, remote),
     }
 }
 

@@ -2,10 +2,10 @@
 //! the same [`Session`] as the server, as a client.
 //!
 //! The server's certificate is checked by its SHA-256 fingerprint and by nothing else
-//! ([`check_pin`]). The client speaks TLS 1.3 only, offers the post-quantum groups of [`GROUPS`]
-//! and no others (D137), and uses no session tickets, no session cache and no early data. With an
-//! ECHConfigList it offers ECH and fails every handshake on which the server did not accept it.
-//! Without one it sends no ECH extension, not even a GREASE one.
+//! ([`check_pin`]). The client's context starts as the server's does ([`super::tls13_ctx`]): TLS
+//! 1.3 only, the post-quantum groups and no others (D137), no session tickets, no session cache and
+//! no early data. With an ECHConfigList it offers ECH and fails every handshake on which the server
+//! did not accept it. Without one it sends no ECH extension, not even a GREASE one.
 //!
 //! With an ML-DSA pin the client lengthens its ClientHello with a reserved transport parameter, so
 //! that the server may send its ML-DSA chain without waiting a round trip
@@ -27,9 +27,7 @@ use tracing::warn;
 
 use super::ffi::{self, SslCtx};
 use super::keys::Version;
-use super::{
-    GROUPS, Level, OP_NO_TICKET, Origin, Session, Shared, TLS13, lock, session_index, shared, start,
-};
+use super::{Level, Origin, Session, Shared, lock, shared, start, tls13_ctx};
 use crate::hello;
 use crate::quicapi::crypto::{self, TransportParameters};
 use crate::quicapi::{self, ConnectError};
@@ -211,43 +209,12 @@ const CHECK_PARAMS: [u8; 3] = [0x01, 0x01, 0x00];
 
 impl ClientConfig {
     pub(super) fn new(settings: ClientSettings) -> Result<Arc<Self>> {
-        ffi::clear_errors();
-        // Here as well as in `start`, so that building the configuration fails with the reason
-        // rather than every connection.
-        session_index()?;
-        // SAFETY: TLS_method returns a static method table; SSL_CTX_new returns a new context or
-        // null, which `from_ptr` turns into an error.
-        let ctx = SslCtx::from_ptr(
-            unsafe { sys::SSL_CTX_new(sys::TLS_method()) },
-            "SSL_CTX_new",
-        )?;
-
+        let ctx = tls13_ctx()?;
         // SAFETY (every call on `ctx` in this block): `ctx` is a valid SSL_CTX that no SSL has been
         // made from and no other thread can see, so configuring it cannot race. Every pointer
         // passed is valid for the duration of its call, and AWS-LC copies what it keeps. The
         // callback is an `extern "C"` function that lives for the whole program.
         unsafe {
-            // TLS 1.3 and nothing else. RFC 9001 §4.2: "An endpoint MUST terminate the connection
-            // if a version of TLS older than 1.3 is negotiated."
-            ffi::check(
-                sys::SSL_CTX_set_min_proto_version(ctx.as_ptr(), TLS13),
-                "SSL_CTX_set_min_proto_version",
-            )?;
-            ffi::check(
-                sys::SSL_CTX_set_max_proto_version(ctx.as_ptr(), TLS13),
-                "SSL_CTX_set_max_proto_version",
-            )?;
-            // The server's groups, so the client offers post-quantum key agreement and nothing else
-            // (D137). A server without one of them cannot complete a handshake with this client.
-            ffi::check(
-                sys::SSL_CTX_set1_group_ids(ctx.as_ptr(), GROUPS.as_ptr(), GROUPS.len()),
-                "SSL_CTX_set1_group_ids",
-            )?;
-            // 1-RTT only, as on the server: no early data, no tickets, no session cache, so nothing
-            // is kept from one connection to the next.
-            sys::SSL_CTX_set_early_data_enabled(ctx.as_ptr(), 0);
-            sys::SSL_CTX_set_options(ctx.as_ptr(), OP_NO_TICKET);
-            sys::SSL_CTX_set_session_cache_mode(ctx.as_ptr(), sys::SSL_SESS_CACHE_OFF);
             // The certificate check replaces libssl's chain building and name check.
             // `SSL_VERIFY_PEER` makes a refusal end the handshake.
             sys::SSL_CTX_set_custom_verify(ctx.as_ptr(), sys::SSL_VERIFY_PEER, Some(check_pin));
@@ -370,7 +337,7 @@ impl Session {
             .hello_base
             .map(|hello_base| pad_parameters(encoded, hello_base));
         let encoded = padded.as_deref().unwrap_or(encoded);
-        let session = start(Origin::Client(config.clone()), shared, version, encoded)?;
+        let mut session = start(Origin::Client(config.clone()), shared, version, encoded)?;
         let ssl = session.ssl.as_ptr();
         // SAFETY: `ssl` is fresh, owned by `session`, and set up as a client. Every pointer passed
         // is valid for the duration of its call, and AWS-LC copies the name, the ALPN list and the
@@ -395,16 +362,9 @@ impl Session {
                 )?;
             }
         }
-        // SAFETY: `ssl` is valid and used by this thread alone. The QUIC method callbacks run
-        // inside the call and lock `shared`, which is not held here. The first call writes the
-        // ClientHello and returns to wait for the server.
-        let rc = unsafe { sys::SSL_do_handshake(ssl) };
-        if rc != 1 {
-            // SAFETY: as above; SSL_get_error reads the SSL's last result.
-            let error = unsafe { sys::SSL_get_error(ssl, rc) };
-            if error != sys::SSL_ERROR_WANT_READ {
-                bail!("SSL_do_handshake failed: {}", ffi::error_stack());
-            }
+        // The first call writes the ClientHello and returns to wait for the server.
+        if session.do_handshake().is_none() {
+            bail!("SSL_do_handshake failed: {}", ffi::error_stack());
         }
         Ok(session)
     }
@@ -441,13 +401,10 @@ pub(super) unsafe extern "C" fn check_pin(
         return sys::ssl_verify_result_t_ssl_verify_invalid;
     };
     let mut shared = lock(shared);
-    // SAFETY: `ssl` is the SSL being handshaken. The bytes are read before this callback returns,
-    // while libssl holds them.
-    let leaf = unsafe { leaf_certificate(ssl) };
+    // SAFETY: `ssl` is the SSL being handshaken.
+    let leaf = unsafe { leaf_sha256(ssl) };
     let matches = match (shared.pinned, leaf) {
-        (Some(pinned), Some(der)) => {
-            bool::from(digest::digest(&digest::SHA256, der).as_ref().ct_eq(&pinned))
-        }
+        (Some(pinned), Some(leaf)) => bool::from(leaf.ct_eq(&pinned)),
         _ => false,
     };
     if matches {
@@ -463,7 +420,7 @@ pub(super) unsafe extern "C" fn check_pin(
     sys::ssl_verify_result_t_ssl_verify_invalid
 }
 
-/// The DER bytes of the leaf certificate the peer sent, or `None` when it sent none.
+/// The SHA-256 of the DER bytes of the leaf certificate the peer sent, or `None` when it sent none.
 ///
 /// `SSL_get0_peer_certificates` is the call `ssl.h` names for a custom verify callback. The stack
 /// accessors `sk_CRYPTO_BUFFER_num` and `sk_CRYPTO_BUFFER_value` are inline C functions with no
@@ -472,12 +429,12 @@ pub(super) unsafe extern "C" fn check_pin(
 ///
 /// # Safety
 ///
-/// `ssl` must be a valid SSL in a handshake, and the bytes must not be used after the libssl call
-/// that runs the certificate callback returns.
-unsafe fn leaf_certificate<'a>(ssl: *const sys::SSL) -> Option<&'a [u8]> {
-    // SAFETY: per the contract. Every pointer read here is owned by the SSL's session and lives as
-    // long as the contract allows; a null at any step is `None`.
-    unsafe {
+/// `ssl` must be a valid SSL in a handshake.
+unsafe fn leaf_sha256(ssl: *const sys::SSL) -> Option<[u8; FINGERPRINT_LEN]> {
+    // SAFETY: per the contract. Every pointer read here is owned by the SSL's session, which
+    // libssl does not change during this call, and the bytes are hashed before it returns; a null
+    // at any step is `None`.
+    let der = unsafe {
         let chain = sys::SSL_get0_peer_certificates(ssl).cast::<sys::OPENSSL_STACK>();
         if chain.is_null() || sys::OPENSSL_sk_num(chain) == 0 {
             return None;
@@ -490,9 +447,10 @@ unsafe fn leaf_certificate<'a>(ssl: *const sys::SSL) -> Option<&'a [u8]> {
         if data.is_null() {
             return None;
         }
-        Some(std::slice::from_raw_parts(
-            data,
-            sys::CRYPTO_BUFFER_len(leaf),
-        ))
-    }
+        std::slice::from_raw_parts(data, sys::CRYPTO_BUFFER_len(leaf))
+    };
+    digest::digest(&digest::SHA256, der)
+        .as_ref()
+        .try_into()
+        .ok()
 }

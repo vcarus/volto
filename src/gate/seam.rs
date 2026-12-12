@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::initial::{INITIAL_PACKET_TYPE, LONG_HEADER_FORM, QUIC_V1};
+use super::initial::{INITIAL_PACKET_TYPE, LONG_HEADER_FORM, LONG_RESERVED_BITS, QUIC_V1};
 use super::{
     Classified, Dropped, MIN_INITIAL_DATAGRAM, Memory, Names, Policy, Screened, Verdict, classify,
     flight_fragments, follow, judge, screen_one,
@@ -192,7 +192,7 @@ impl SealedShape {
         Self {
             scid: HOLD_INPUT_SCIDS[usize::from(byte & 0x03)],
             token: HOLD_INPUT_TOKENS[usize::from((byte >> 2) & 0x03)],
-            reserved: (byte >> 2) & SEALED_RESERVED_BITS,
+            reserved: (byte >> 2) & LONG_RESERVED_BITS,
         }
     }
 }
@@ -246,10 +246,6 @@ pub fn hold_input_previous_key() -> EchKey {
 
 /// The Destination Connection IDs a sealed record of a hold input may be addressed to.
 const HOLD_INPUT_DCIDS: [[u8; 8]; 4] = [[0xaa; 8], [0xa1; 8], [0xa2; 8], [0xa3; 8]];
-
-/// The Reserved Bits of a long header's first byte (RFC 9000 §17.2), where a sealed record of a
-/// hold input puts the two its shape byte gives.
-const SEALED_RESERVED_BITS: u8 = 0x0c;
 
 /// The Source Connection IDs a sealed record of a hold input may carry: none, two of eight bytes,
 /// and one of the longest length QUIC version 1 allows.

@@ -116,19 +116,7 @@ impl EchKey {
         let hpke = hpke_key(private)?;
         let config = marshal_config(&hpke, config_id, public_name, max_name_length)?;
         let fields = ConfigFields::parse(&config)?;
-
-        let key = Self {
-            hpke,
-            private: Zeroizing::new(*private),
-            info: [INFO_LABEL.as_slice(), &config].concat(),
-            config_id,
-            public_name: public_name.to_owned(),
-            max_name_length,
-            suites: fields.suites,
-        };
-        // The same check `from_pem` makes, so a key made here is one this server will load.
-        key.keys()?;
-        Ok(key)
+        Self::assemble(hpke, Zeroizing::new(*private), &config, fields)
     }
 
     /// The ECHConfigList a client is given: a two-byte length and the one ECHConfig. RFC 9849 §4

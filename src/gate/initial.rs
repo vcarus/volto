@@ -29,7 +29,7 @@ pub(super) const INITIAL_PACKET_TYPE: u8 = 0x00;
 const RETRY_PACKET_TYPE: u8 = 0x30;
 
 /// The Reserved Bits of a long header's first byte, which header protection hides (RFC 9000 §17.2).
-const LONG_RESERVED_BITS: u8 = 0x0c;
+pub(super) const LONG_RESERVED_BITS: u8 = 0x0c;
 
 /// Offset of the Destination Connection ID Length field in a long header.
 ///
@@ -448,11 +448,7 @@ impl Stream {
     /// ClientHello judged by the gate the one quinn hands libssl, whatever order quinn's own
     /// reassembly takes the overlapping fragments in.
     pub(super) fn insert(&mut self, offset: u64, bytes: &[u8]) -> Result<(), Refused> {
-        let start = usize::try_from(offset).map_err(|_| Refused::TooLong)?;
-        let end = start.checked_add(bytes.len()).ok_or(Refused::TooLong)?;
-        if end > MAX_INITIAL_FLIGHT {
-            return Err(Refused::TooLong);
-        }
+        let Range { start, end } = fragment_range(offset, bytes.len())?;
         // An empty fragment carries nothing, and must not grow the buffer to its offset.
         if bytes.is_empty() {
             return Ok(());
@@ -508,6 +504,17 @@ impl Stream {
     pub(super) fn contiguous(&self) -> &[u8] {
         &self.data[..self.prefix]
     }
+}
+
+/// The bytes of a [`Stream`] that a CRYPTO fragment of `len` bytes at `offset` covers, or
+/// [`Refused::TooLong`] when it reaches past [`MAX_INITIAL_FLIGHT`], an empty fragment included.
+pub(super) fn fragment_range(offset: u64, len: usize) -> Result<Range<usize>, Refused> {
+    let start = usize::try_from(offset).map_err(|_| Refused::TooLong)?;
+    let end = start.checked_add(len).ok_or(Refused::TooLong)?;
+    if end > MAX_INITIAL_FLIGHT {
+        return Err(Refused::TooLong);
+    }
+    Ok(start..end)
 }
 
 /// How many zero bytes `bytes` starts with, compared eight at a time.

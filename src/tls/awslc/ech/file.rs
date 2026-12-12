@@ -8,7 +8,7 @@ use aws_lc_sys as sys;
 use rustls_pki_types::pem::{PemObject, SectionKind};
 use zeroize::Zeroizing;
 
-use super::super::ffi;
+use super::super::ffi::{self, HpkeKey};
 use super::{
     ECH_VERSION, EchKey, INFO_LABEL, KEM_X25519_HKDF_SHA256, X25519_KEY_LEN, X25519_PKCS8_PREFIX,
     hpke_key,
@@ -74,7 +74,22 @@ impl EchKey {
 
         let private = x25519_from_pkcs8(&key_der)?;
         let hpke = hpke_key(&private)?;
+        // `assemble` runs AWS-LC's check of the pair here, so that `--check-config` and a reload
+        // refuse what startup would refuse.
+        Self::assemble(hpke, private, config, fields)
+            .context("the PRIVATE KEY and the ECHCONFIG do not form a usable ECH key")
+    }
 
+    /// The key of `hpke`, whose raw private key is `private`, with the serialized ECHConfig
+    /// `config`, whose fields are `fields`, once AWS-LC has checked the two belong together: the
+    /// version, the KEM, every HPKE suite, every extension, and that the ECHConfig's public key is
+    /// the public half of the private key (`ECHServerConfig::Init`, which [`EchKey::keys`] runs).
+    pub(super) fn assemble(
+        hpke: HpkeKey,
+        private: Zeroizing<[u8; X25519_KEY_LEN]>,
+        config: &[u8],
+        fields: ConfigFields,
+    ) -> Result<Self> {
         let key = Self {
             hpke,
             private,
@@ -84,12 +99,7 @@ impl EchKey {
             max_name_length: fields.max_name_length,
             suites: fields.suites,
         };
-        // AWS-LC's own check of the pair: the version, the KEM, every HPKE suite, every extension,
-        // and that the ECHConfig's public key is the public half of the private key
-        // (`ECHServerConfig::Init`). Run here so that `--check-config` and a reload refuse what
-        // startup would refuse.
-        key.keys()
-            .context("the PRIVATE KEY and the ECHCONFIG do not form a usable ECH key")?;
+        key.keys()?;
         Ok(key)
     }
 
@@ -165,7 +175,7 @@ pub(super) struct ConfigFields {
     public_name: String,
     max_name_length: u8,
     /// `HpkeSymmetricCipherSuite cipher_suites<4..2^16-4>`, as (KDF, AEAD).
-    pub(super) suites: Vec<(u16, u16)>,
+    suites: Vec<(u16, u16)>,
 }
 
 impl ConfigFields {
