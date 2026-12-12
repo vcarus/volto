@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
-use super::fec::{Flows, Protected};
+use super::fec::Flows;
 #[cfg(target_os = "macos")]
 use super::nw;
 use super::socket::SocketBuffers;
@@ -45,10 +45,13 @@ pub(crate) fn client_endpoint(
         interface: None,
     };
     let keys = obfuscation.map(|key| Arc::new(obfuscation::Keys::new(key)));
+    // The bound the client's own packets were lowered from by the trailer, which a framed datagram
+    // keeps within.
+    let largest = transport::client_limits(false).mtu_upper_bound().into();
     let flows = keys
         .as_ref()
         .filter(|_| fec)
-        .map(|keys| Flows::new(keys.clone()));
+        .map(|keys| Flows::new(keys.clone(), largest));
     let sockets = ClientSockets::new(keys, flows)?;
     let fec = sockets.flows.is_some();
     let config = endpoint_config(sockets.keys.as_deref(), fec)?;
@@ -134,18 +137,18 @@ impl ClientSockets {
         })
     }
 
-    /// `socket`, protected and masked if the client does each.
+    /// `socket`, masked if the client masks, and protected under the mask if it protects.
     pub(super) fn wrap(
         &self,
         socket: Arc<dyn quicapi::AsyncUdpSocket>,
     ) -> Arc<dyn quicapi::AsyncUdpSocket> {
-        let socket: Arc<dyn quicapi::AsyncUdpSocket> = match &self.flows {
-            None => socket,
-            Some(flows) => Arc::new(Protected::new(socket, flows.clone())),
-        };
         match &self.keys {
             None => socket,
-            Some(keys) => Arc::new(obfuscation::Obfuscated::client(socket, keys.clone())),
+            Some(keys) => Arc::new(obfuscation::Obfuscated::client(
+                socket,
+                keys.clone(),
+                self.flows.clone(),
+            )),
         }
     }
 

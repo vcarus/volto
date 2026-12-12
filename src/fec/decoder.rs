@@ -65,6 +65,14 @@ impl Equation {
 /// the sources the equations name, and every held equation may rest on the same input, so all are
 /// dropped. That bounds the work garbage costs; it is no security check, since the layer above
 /// authenticates what it is handed.
+///
+/// A call's work grows with the equations held and the length of their symbols: a repair is
+/// reduced against every held equation, and a source that moves the ring past held equations
+/// drops them and pivots each other over the rest. Measured in release on the development host
+/// (`fec::tests::decode_cost` and `fec::tests::decode_worst_case`): about 20 us per repair at
+/// R = 32 with full windows and 27 percent of the sources missing; under garbage repairs of 1502
+/// bytes over windows of missing sources, a median call of 44 to 120 us and the largest of about
+/// 400 us, for 126 repairs over windows of 64 that slide by one.
 pub struct Decoder {
     newest: Option<u32>,
     slots: Vec<Slot>,

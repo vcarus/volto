@@ -14,7 +14,7 @@ use tokio::task::AbortHandle;
 
 use super::ceiling::Bucket;
 use super::now;
-use super::trailer::{FLOWS, Fields, Kind, TRAILER_LEN, frame, mask_body};
+use super::trailer::{Direction, FLOWS, Fields, Kind, Origin, TRAILER_LEN, frame, mask_body};
 use crate::fec::{Decoder, Encoder, Fates, MAX_DATAGRAM, MOST, add, repairs};
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::AsyncUdpSocket;
@@ -38,6 +38,8 @@ pub(crate) struct Flows(Arc<Table>);
 
 struct Table {
     keys: Arc<Keys>,
+    /// The largest datagram the end puts on the wire, trailer included ([`Flows::new`]).
+    largest: AtomicUsize,
     /// The registered flows, read without the lock so that a layer with none does nothing.
     count: AtomicUsize,
     registry: Mutex<Registry>,
@@ -55,47 +57,80 @@ struct Registry {
 }
 
 impl Flows {
-    /// An empty table whose trailers are sealed under `keys`.
-    pub(crate) fn new(keys: Arc<Keys>) -> Self {
+    /// An empty table whose trailers are sealed under `keys`, on an end that puts no datagram
+    /// longer than `largest` bytes on the wire.
+    pub(crate) fn new(keys: Arc<Keys>, largest: usize) -> Self {
         Self(Arc::new(Table {
             keys,
+            largest: AtomicUsize::new(largest),
             count: AtomicUsize::new(0),
             registry: Mutex::default(),
         }))
     }
 
-    /// A table under a fixed key, for the tests outside `crate::quic` that need one.
+    /// A table under a fixed key that frames datagrams of every length the code takes, for the
+    /// tests outside `crate::quic` that need one.
     #[cfg(test)]
     pub(crate) fn for_tests() -> Self {
-        Self::new(Arc::new(Keys::derive(
-            &[7; crate::config::OBFUSCATION_KEY_LEN],
-        )))
+        Self::new(
+            Arc::new(Keys::derive(&[7; crate::config::OBFUSCATION_KEY_LEN])),
+            MAX_DATAGRAM + TRAILER_LEN,
+        )
     }
 
-    /// The server's registration: a flow under a free number, or `None` when all 2048 are taken.
-    /// Needs a tokio runtime, which runs the flow's timer.
+    /// Lowers the largest datagram the end puts on the wire to `largest`, if that is lower. A
+    /// reload of the server's `mtu_upper_bound` calls it: a lower bound holds for every connection
+    /// from then on, and a higher one would not hold for the connections accepted before it.
+    pub(crate) fn lower_largest(&self, largest: usize) {
+        self.0.largest.fetch_min(largest, Ordering::Relaxed);
+    }
+
+    /// The longest datagram the layer frames: one that the trailer keeps within the end's largest,
+    /// and that the code takes.
+    pub(super) fn largest_source(&self) -> usize {
+        let largest = self.0.largest.load(Ordering::Relaxed);
+        largest.saturating_sub(TRAILER_LEN).min(MAX_DATAGRAM)
+    }
+
+    /// The server's registration: a flow under a free number and a salt drawn for it, or `None`
+    /// when all 2048 numbers are taken. Needs a tokio runtime, which runs the flow's timer.
+    ///
+    /// The salt is 62 random bits, the most a varint carries, and gives the flow keys of its own
+    /// ([`Direction`]): a datagram of an earlier flow under the same number, of another server
+    /// process, or from a holder of the obfuscation key alone fails the flow's check.
     pub(crate) fn assign(&self) -> Option<Flow> {
+        let mut salt = [0; 8];
+        crate::tls::random_bytes(&mut salt).expect("the system's random number generator");
+        let salt = u64::from_le_bytes(salt) >> 2;
         let mut registry = self.registry();
         let number = (0..FLOWS)
             .map(|offset| (registry.next + offset) % FLOWS)
             .find(|number| !registry.by_number.contains_key(number))?;
         registry.next = (number + 1) % FLOWS;
-        Some(self.register(&mut registry, number))
+        Some(self.register(&mut registry, number, salt, Origin::Server))
     }
 
-    /// The client's registration: a flow under the number the server gave, or `None` when the
-    /// number is 2048 or more or already registered. Needs a tokio runtime, as
+    /// The client's registration: a flow under the number and the salt the server gave, or `None`
+    /// when the number is 2048 or more or already registered. Needs a tokio runtime, as
     /// [`Flows::assign`] does.
-    pub(crate) fn join(&self, number: u16) -> Option<Flow> {
+    pub(crate) fn join(&self, number: u16, salt: u64) -> Option<Flow> {
         let mut registry = self.registry();
         (number < FLOWS && !registry.by_number.contains_key(&number))
-            .then(|| self.register(&mut registry, number))
+            .then(|| self.register(&mut registry, number, salt, Origin::Client))
     }
 
-    fn register(&self, registry: &mut Registry, number: u16) -> Flow {
+    /// Registers flow `number` of `salt` on the end that sends as `origin`.
+    fn register(&self, registry: &mut Registry, number: u16, salt: u64, origin: Origin) -> Flow {
+        let peer = match origin {
+            Origin::Server => Origin::Client,
+            Origin::Client => Origin::Server,
+        };
+        let keys = &self.0.keys;
         let shared = Arc::new(Shared {
             number,
-            keys: self.0.keys.clone(),
+            keys: keys.clone(),
+            sending: Direction::new(keys, salt, origin),
+            receiving: Direction::new(keys, salt, peer),
             sender: Mutex::new(Sender::new(now())),
             receiver: Mutex::new(Receiver::new()),
             opened: Notify::new(),
@@ -109,6 +144,8 @@ impl Flows {
             flows: self.clone(),
             shared,
             timer,
+            salt,
+            peer: Mutex::default(),
         }
     }
 
@@ -146,6 +183,10 @@ pub(crate) struct Flow {
     flows: Flows,
     shared: Arc<Shared>,
     timer: AbortHandle,
+    salt: u64,
+    /// The address set last, which the flow holds in the table unless a later flow set it. Taken
+    /// under the table's lock.
+    peer: Mutex<Option<SocketAddr>>,
 }
 
 impl Flow {
@@ -153,15 +194,23 @@ impl Flow {
         self.shared.number
     }
 
-    /// Sends the flow's datagrams to `peer` framed, and hands its recovered datagrams up as from
-    /// `peer`. The address belongs to the flow that set it last; another flow that set it before
-    /// sends unframed until it sets one again.
+    /// The salt the flow's keys are expanded with, which the server sends the client.
+    pub(crate) fn salt(&self) -> u64 {
+        self.salt
+    }
+
+    /// Sends the flow's masked datagrams to `peer` framed. The address belongs to the flow that set
+    /// it last; another flow that set it before sends unframed until it sets one again.
     pub(crate) fn set_peer(&self, peer: SocketAddr) {
         let mut registry = self.flows.registry();
-        if let Some(old) = self.shared.receiver().peer.replace(peer) {
+        if let Some(old) = self.peer().replace(peer) {
             release(&mut registry, old, &self.shared);
         }
         registry.by_peer.insert(peer, self.shared.clone());
+    }
+
+    fn peer(&self) -> MutexGuard<'_, Option<SocketAddr>> {
+        self.peer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sets the repairs a full burst plans, which the peer asked for; above 32 reads as 32. The
@@ -228,7 +277,7 @@ impl Drop for Flow {
             entry.remove();
             self.flows.0.count.fetch_sub(1, Ordering::Release);
         }
-        if let Some(peer) = self.shared.receiver().peer {
+        if let Some(peer) = *self.peer() {
             release(&mut registry, peer, &self.shared);
         }
     }
@@ -314,12 +363,20 @@ pub(crate) struct Counts {
 ///
 /// Its state is two halves, each under its own lock: the [`Sender`], which the send path and the
 /// timer take, and the [`Receiver`], which the receive path takes. A close does its arithmetic and
-/// sends its repairs under the sender's lock, so the receive path never waits on a close. No path
-/// holds both locks. The table's lock may be held while a half's lock is taken, as `Flow::set_peer`
-/// and the drop of a [`Flow`] do with the receiver's, and never the other way round.
+/// sends its repairs under the sender's lock and no other: a send that closes a burst took the
+/// table's lock only to find this flow and released it, and writes into a buffer of its own, not
+/// under a lock (`super::Protected::try_send`). So the receive path, and a send to another flow
+/// or to an address with no flow, never waits on a close. No path holds both locks, and none takes
+/// the table's lock while it holds one of them.
 pub(super) struct Shared {
     number: u16,
+    /// The fields key of every flow of the table.
     keys: Arc<Keys>,
+    /// The keys of what this end sends on the flow.
+    sending: Direction,
+    /// The keys of what the peer sends on the flow, which a received datagram's check is verified
+    /// under.
+    receiving: Direction,
     sender: Mutex<Sender>,
     receiver: Mutex<Receiver>,
     /// Woken when a burst opens, so that the timer closes it on time.
@@ -332,6 +389,14 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn number(&self) -> u16 {
         self.number
+    }
+
+    pub(super) fn sending(&self) -> &Direction {
+        &self.sending
+    }
+
+    pub(super) fn receiving(&self) -> &Direction {
+        &self.receiving
     }
 
     pub(super) fn sender(&self) -> MutexGuard<'_, Sender> {
@@ -366,7 +431,7 @@ impl Shared {
                 sender.encoder.push(sender.next, datagram, now);
                 sender.counts.sources_protected += 1;
                 if sender.encoder.is_full() {
-                    sender.close(&self.keys, self.number, now);
+                    sender.close(self, now);
                 }
             } else if over {
                 sender.counts.sources_over += 1;
@@ -395,7 +460,7 @@ impl Shared {
             .as_ref()
             .is_some_and(|burst| burst.opened + BURST_TIME <= now)
         {
-            sender.close(&self.keys, self.number, now);
+            sender.close(self, now);
         }
     }
 }
@@ -459,10 +524,10 @@ impl Sender {
         }
     }
 
-    /// Closes the open burst at `now` and sends its repairs through the socket of its last source,
-    /// as one transmit of equal segments where the socket takes several. A repair the socket
-    /// refuses is counted and dropped.
-    fn close(&mut self, keys: &Keys, flow: u16, now: Instant) {
+    /// Closes the open burst of `flow`, whose sender this is, at `now` and sends its repairs
+    /// through the socket of its last source, as one transmit of equal segments where the socket
+    /// takes several. A repair the socket refuses is counted and dropped.
+    fn close(&mut self, flow: &Shared, now: Instant) {
         let Some(Burst { route, .. }) = self.burst.take() else {
             return;
         };
@@ -479,11 +544,11 @@ impl Sender {
                 length: [length[0], length[1]],
             };
             let fields = Fields {
-                flow,
+                flow: flow.number,
                 seq: repair.first,
                 kind,
             };
-            frame(keys, body, fields, &mut self.scratch);
+            frame(&flow.keys, &flow.sending, body, fields, &mut self.scratch);
             (each, size) = (body.len() + TRAILER_LEN, repair.size);
         }
         if each == 0 {
@@ -512,8 +577,6 @@ impl Sender {
 
 /// The flow as this end receives it.
 pub(super) struct Receiver {
-    /// The address recovered datagrams go up from.
-    pub(super) peer: Option<SocketAddr>,
     decoder: Decoder,
     fates: Fates,
     /// The receiver's fields of [`Counts`] and what this end asked of the peer; the others stay 0.
@@ -523,7 +586,6 @@ pub(super) struct Receiver {
 impl Receiver {
     fn new() -> Self {
         Self {
-            peer: None,
             decoder: Decoder::default(),
             fates: Fates::new(),
             counts: Counts::default(),
@@ -546,12 +608,12 @@ impl Receiver {
         }
     }
 
-    /// Takes the peer's repair of `fields` whose masked body is `body`, and gives `recovered` each
-    /// datagram it let the decoder recover. The symbol is the length field from the trailer, then
-    /// the body unmasked; a body longer than any datagram is no symbol.
+    /// Takes the peer's repair of `fields` whose body is `body`, masked under `direction`, and
+    /// gives `recovered` each datagram it let the decoder recover. The symbol is the length field
+    /// from the trailer, then the body unmasked; a body longer than any datagram is no symbol.
     pub(super) fn repair(
         &mut self,
-        keys: &Keys,
+        direction: &Direction,
         fields: Fields,
         body: &[u8],
         mut recovered: impl FnMut(&[u8]),
@@ -572,7 +634,7 @@ impl Receiver {
         let (head, rest) = symbol.split_at_mut(2);
         head.copy_from_slice(&length);
         rest.copy_from_slice(body);
-        mask_body(keys, fields, rest);
+        mask_body(direction, fields, rest);
         for (_, datagram) in self.decoder.repair(fields.seq, size, index, symbol) {
             self.counts.recovered += 1;
             recovered(datagram);

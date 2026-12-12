@@ -60,10 +60,11 @@ pub fn unmask(key: &crate::config::ObfuscationKey, datagram: &mut [u8]) {
     obfuscation::Keys::new(key).unmask(datagram);
 }
 
-/// The flow number in the trailer of `datagram`, as it is on the wire, under `key` (`fec`), or
-/// `None` when it carries none, for the tests that read the wire between `bauta` and the server.
-/// The trailer is added under the mask, so it is read before any unmasking. Nothing in the crate
-/// calls it.
+/// The flow number in the trailer of `datagram`, as it is on the wire, under `key` (`fec`), when
+/// it reads as a source's, or `None`, for the tests that read the wire between `bauta` and the
+/// server. The trailer is added under the mask, so it is read before any unmasking. Its check is
+/// under the flow's own keys, which the wire does not show, so a datagram without a trailer reads
+/// as a source about once in 2^27. Nothing in the crate calls it.
 #[doc(hidden)]
 pub fn fec_flow(key: &crate::config::ObfuscationKey, datagram: &[u8]) -> Option<u16> {
     fec::flow_of(&obfuscation::Keys::new(key), datagram)

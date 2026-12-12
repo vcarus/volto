@@ -82,6 +82,31 @@ mod tests {
         assert_eq!(drawn, [37, 225, 177, 176, 21]);
     }
 
+    /// A key whose first draws hold a zero gives its draws with every zero passed over: RFC 8681
+    /// section 3.6, Figure 3, "coefficient 0 is avoided here in order to include all the source
+    /// symbols". Figure 9 holds no zero, so the key is ours, found by search.
+    #[test]
+    fn a_zero_draw_is_passed_over() {
+        const WINDOW: usize = 16;
+        let draws = |key: u16| {
+            let mut generator = TinyMt32::new(u32::from(key));
+            (0..2 * WINDOW)
+                .map(|_| generator.rand256())
+                .collect::<Vec<u8>>()
+        };
+        let key = (0..=u16::MAX)
+            .find(|&key| draws(key)[..WINDOW].contains(&0))
+            .expect("a key with a zero among its first draws");
+        let expected: Vec<u8> = draws(key)
+            .into_iter()
+            .filter(|&c| c != 0)
+            .take(WINDOW)
+            .collect();
+        let mut drawn = [0; WINDOW];
+        coefficients(key, &mut drawn);
+        assert_eq!(drawn.to_vec(), expected, "key {key}");
+    }
+
     #[test]
     fn the_key_is_the_low_16_bits_of_the_source_the_index_counts_back_to() {
         assert_eq!(key(0x1_2345, 0), 0x2345);

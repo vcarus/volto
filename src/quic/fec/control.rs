@@ -4,8 +4,9 @@
 //! The extension needs three things at once (D139): the server's `[server] fec`, our own SETTINGS
 //! identifier from both ends, and an authenticated request. `bauta` sends the request once the
 //! server's SETTINGS carry the identifier; the server routes it here only when its own key is on and
-//! the client's SETTINGS carry it too. The server answers 200 and names the flow in the first
-//! capsule ([`Message::Flow`]); the client registers the flow under that number.
+//! the client's SETTINGS carry it too. The server answers 200 and names the flow and its salt in the
+//! first capsule ([`Message::Flow`]); the client registers the flow under that number and salt. The
+//! capsule travels on the request stream, inside QUIC, so only the two ends know the salt.
 //!
 //! # The loop
 //!
@@ -17,9 +18,11 @@
 //! server gives its flow the address only from that REPORT on, at once when it arrives: until the
 //! client holds the flow, its layer hands a framed datagram up with its trailer, and its QUIC
 //! discards it. A REPORT that arrives sets the repairs this end plans, and on the server the
-//! ceiling, clamped to [`MOST_DEPTH`] and [`MOST_RATE`]. The loop ends when the stream ends in
-//! either direction, when a frame on it is refused, or when the connection ends. The flow is
-//! dropped with it, and the connection and its tunnels go on unprotected.
+//! ceiling, clamped to [`MOST_DEPTH`] and [`MOST_RATE`]. A capsule of another type is skipped, and
+//! a message whose value is too short for its fields is ignored. The loop ends when the stream ends
+//! in either direction, when a write on it fails or takes longer than [`PATIENCE`], or when the
+//! connection ends. The flow is dropped with it, and the connection and its tunnels go on
+//! unprotected.
 
 use std::time::Duration;
 
@@ -55,8 +58,8 @@ enum End {
     Client(Ceiling),
 }
 
-/// The server's half, after its 200: names `flow` in the first capsule, then runs the loop on the
-/// stream's two halves until it ends.
+/// The server's half, after its 200: names `flow` and its salt in the first capsule, then runs the
+/// loop on the stream's two halves until it ends.
 pub(crate) async fn serve(
     flow: Flow,
     mut writer: Writer,
@@ -64,7 +67,11 @@ pub(crate) async fn serve(
     quic: &quicapi::Connection,
 ) {
     let mut stream = Control::new(&mut writer, &mut reader, quic);
-    let ended = match stream.send(Message::Flow(u64::from(flow.number()))).await {
+    let first = Message::Flow {
+        number: u64::from(flow.number()),
+        salt: flow.salt(),
+    };
+    let ended = match stream.send(first).await {
         Ok(()) => stream.run(End::Server, &flow).await,
         Err(ended) => ended,
     };
@@ -187,8 +194,8 @@ impl<'a> Control<'a> {
     }
 
     /// The client's wait for the server's first message, which names the flow: the flow joined
-    /// under that number, or `None` when the stream ends first, the message is not a FLOW, or the
-    /// number cannot be joined. Each `None` is logged.
+    /// under that number and salt, or `None` when the stream ends first, the message is not a FLOW,
+    /// or the number cannot be joined. Each `None` is logged.
     async fn flow(&mut self, flows: &Flows) -> Option<Flow> {
         let first = tokio::time::timeout(PATIENCE, async {
             loop {
@@ -200,9 +207,9 @@ impl<'a> Control<'a> {
         })
         .await;
         let joined = match first {
-            Ok(Ok(Message::Flow(number))) => u16::try_from(number)
+            Ok(Ok(Message::Flow { number, salt })) => u16::try_from(number)
                 .ok()
-                .and_then(|number| flows.join(number))
+                .and_then(|number| flows.join(number, salt))
                 .ok_or("not_joined"),
             Ok(Ok(Message::Report { .. })) => Err("no_flow"),
             Ok(Err(ended)) => Err(ended),

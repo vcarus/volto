@@ -11,19 +11,23 @@ use std::sync::Arc;
 use super::flows::{Flow, Flows};
 use super::queue::Queue;
 use super::receive;
-use super::trailer::{Fields, Kind, NONCE_LEN, frame};
+use super::trailer::{Direction, Fields, Kind, NONCE_LEN, Origin, TRAILER_LEN, frame};
+use crate::fec::MAX_DATAGRAM;
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::udp::RecvMeta;
 
-/// The address every datagram comes from, and the flow's peer.
+/// The address every datagram comes from.
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 
-/// One layer's receive path under a fixed key, with flow [`FecReceiving::FLOW`] registered.
+/// One layer's receive path under a fixed key, with flow [`FecReceiving::FLOW`] registered as
+/// `bauta` registers it.
 #[doc(hidden)]
 pub struct FecReceiving {
     /// Dropped before the runtime it was registered in.
     _flow: Flow,
     flows: Flows,
+    /// The keys the server frames the flow's datagrams under.
+    server: Direction,
     queue: Queue,
     _runtime: tokio::runtime::Runtime,
 }
@@ -31,6 +35,8 @@ pub struct FecReceiving {
 impl FecReceiving {
     /// The registered flow's number.
     pub const FLOW: u16 = 7;
+    /// The registered flow's salt.
+    const SALT: u64 = 0x1234_5678_9abc;
     /// The shortest source the layer frames.
     pub const NONCE_LEN: usize = NONCE_LEN;
     /// The shortest symbol the layer frames: its length field and a body of a nonce.
@@ -44,28 +50,30 @@ impl FecReceiving {
             .build()
             .expect("a runtime");
         let key = std::array::from_fn(|i| u8::try_from(i).unwrap_or_default());
-        let flows = Flows::new(Arc::new(Keys::derive(&key)));
+        let keys = Arc::new(Keys::derive(&key));
+        let flows = Flows::new(keys.clone(), MAX_DATAGRAM + TRAILER_LEN);
         let flow = {
             let _entered = runtime.enter();
-            flows.join(Self::FLOW).expect("an empty table")
+            flows.join(Self::FLOW, Self::SALT).expect("an empty table")
         };
-        flow.set_peer(PEER);
         Self {
             _flow: flow,
             flows,
+            server: Direction::new(&keys, Self::SALT, Origin::Server),
             queue: Queue::default(),
             _runtime: runtime,
         }
     }
 
-    /// `body`, of at least [`NONCE_LEN`] bytes, framed as source `seq` of the flow.
+    /// `body`, of at least [`NONCE_LEN`] bytes, framed as source `seq` of the flow, as the server
+    /// sends it.
     pub fn source(&self, seq: u32, body: &[u8]) -> Vec<u8> {
         self.framed(body, seq, Kind::Source)
     }
 
     /// `symbol`, of at least [`FecReceiving::REPAIR_MIN`] bytes, framed as repair `index` of the
-    /// flow over the window of `size` sources from `first`; the size is 1 to 64 and the index
-    /// below 32.
+    /// flow over the window of `size` sources from `first`, as the server sends it; the size is 1
+    /// to 64 and the index below 32.
     pub fn repair(&self, first: u32, size: u8, index: u8, symbol: &[u8]) -> Vec<u8> {
         let (length, body) = symbol.split_at(2);
         let length = [length[0], length[1]];
@@ -84,7 +92,7 @@ impl FecReceiving {
             kind,
         };
         let mut framed = Vec::new();
-        frame(self.flows.keys(), body, fields, &mut framed);
+        frame(self.flows.keys(), &self.server, body, fields, &mut framed);
         framed
     }
 

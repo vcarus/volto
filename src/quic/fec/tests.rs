@@ -1,15 +1,19 @@
 use std::collections::{HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Waker;
 use std::time::Duration;
 
 use super::flows::Flow;
+use super::trailer::{Direction, Origin, frame};
 use super::*;
 use crate::config::OBFUSCATION_KEY_LEN;
 use crate::fec::SEQ_BITS;
 use crate::quic::obfuscation::Keys;
+use crate::quicapi::UdpPoller;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
@@ -18,6 +22,28 @@ const OTHER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50001
 fn keys() -> Arc<Keys> {
     let bytes: [u8; OBFUSCATION_KEY_LEN] = std::array::from_fn(|i| u8::try_from(i).expect("< 32"));
     Arc::new(Keys::derive(&bytes))
+}
+
+/// The largest datagram the tests' ends put on the wire: every length the code takes, framed.
+const LARGEST: usize = MAX_DATAGRAM + TRAILER_LEN;
+
+/// An empty table under [`keys`] that frames every length the code takes.
+fn flows() -> Flows {
+    Flows::new(keys(), LARGEST)
+}
+
+/// The salt of the flow the trailer tests frame for.
+const SALT: u64 = 0x5a17_0000_0001;
+
+/// The keys of what the server sends on the flow of [`SALT`].
+fn from_server() -> Direction {
+    Direction::new(&keys(), SALT, Origin::Server)
+}
+
+/// The fields of `datagram`'s trailer when its check passes under `direction`, as the receive path
+/// opens it.
+fn open(keys: &Keys, direction: &Direction, datagram: &[u8]) -> Option<Fields> {
+    read(keys, datagram).filter(|&fields| verify(direction, datagram, fields))
 }
 
 /// A splitmix64 generator, so a test's inputs follow from its seed.
@@ -53,15 +79,15 @@ fn datagram(rng: &mut Rng, id: usize, len: usize) -> Vec<u8> {
 // The trailer
 // ---------------------------------------------------------------------------
 
-fn framed(keys: &Keys, body: &[u8], fields: Fields) -> Vec<u8> {
+fn framed(keys: &Keys, direction: &Direction, body: &[u8], fields: Fields) -> Vec<u8> {
     let mut framed = Vec::new();
-    frame(keys, body, fields, &mut framed);
+    frame(keys, direction, body, fields, &mut framed);
     framed
 }
 
 #[test]
 fn every_field_round_trips_at_its_bounds() {
-    let keys = keys();
+    let (keys, direction) = (keys(), from_server());
     let body = Rng(1).bytes(40);
     let last_seq = (1 << SEQ_BITS) - 1;
     for flow in [0, trailer::FLOWS - 1] {
@@ -85,7 +111,8 @@ fn every_field_round_trips_at_its_bounds() {
                 },
             ] {
                 let fields = Fields { flow, seq, kind };
-                assert_eq!(open(&keys, &framed(&keys, &body, fields)), Some(fields));
+                let datagram = framed(&keys, &direction, &body, fields);
+                assert_eq!(open(&keys, &direction, &datagram), Some(fields));
             }
         }
     }
@@ -127,7 +154,7 @@ fn a_source_is_read_only_with_zero_low_bits_and_length() {
 
 #[test]
 fn one_flipped_bit_in_the_nonce_or_the_trailer_fails_the_check() {
-    let keys = keys();
+    let (keys, direction) = (keys(), from_server());
     let body = Rng(2).bytes(100);
     let fields = Fields {
         flow: 9,
@@ -138,30 +165,34 @@ fn one_flipped_bit_in_the_nonce_or_the_trailer_fails_the_check() {
             length: [1, 2],
         },
     };
-    let datagram = framed(&keys, &body, fields);
+    let datagram = framed(&keys, &direction, &body, fields);
     let checked = datagram.len() - NONCE_LEN - TRAILER_LEN;
     for byte in checked..datagram.len() {
         for bit in 0..8 {
             let mut flipped = datagram.clone();
             flipped[byte] ^= 1 << bit;
-            assert_eq!(open(&keys, &flipped), None, "byte {byte} bit {bit}");
+            assert_eq!(
+                open(&keys, &direction, &flipped),
+                None,
+                "byte {byte} bit {bit}"
+            );
         }
     }
 }
 
 #[test]
 fn random_datagrams_do_not_pass_the_check() {
-    let keys = keys();
+    let (keys, direction) = (keys(), from_server());
     let mut rng = Rng(3);
     for _ in 0..100_000 {
         let len = rng.within(0..=1500);
-        assert_eq!(open(&keys, &rng.bytes(len)), None);
+        assert_eq!(open(&keys, &direction, &rng.bytes(len)), None);
     }
 }
 
 #[test]
 fn equal_fields_under_two_nonces_give_two_trailers() {
-    let keys = keys();
+    let (keys, direction) = (keys(), from_server());
     let fields = Fields {
         flow: 1,
         seq: 2,
@@ -169,7 +200,10 @@ fn equal_fields_under_two_nonces_give_two_trailers() {
     };
     let mut rng = Rng(4);
     let (a, b) = (rng.bytes(16), rng.bytes(16));
-    let (a, b) = (framed(&keys, &a, fields), framed(&keys, &b, fields));
+    let (a, b) = (
+        framed(&keys, &direction, &a, fields),
+        framed(&keys, &direction, &b, fields),
+    );
     let (a, b) = (&a[NONCE_LEN..], &b[NONCE_LEN..]);
     assert_ne!(a[..8], b[..8], "the masked bytes");
     assert_ne!(a[8..], b[8..], "the check");
@@ -177,15 +211,36 @@ fn equal_fields_under_two_nonces_give_two_trailers() {
 
 #[test]
 fn shorter_than_a_nonce_and_a_trailer_is_not_framed() {
-    let keys = keys();
+    let (keys, direction) = (keys(), from_server());
     let fields = Fields {
         flow: 0,
         seq: 0,
         kind: Kind::Source,
     };
-    let datagram = framed(&keys, &[7; NONCE_LEN], fields);
-    assert_eq!(open(&keys, &datagram), Some(fields));
-    assert_eq!(open(&keys, &datagram[1..]), None);
+    let datagram = framed(&keys, &direction, &[7; NONCE_LEN], fields);
+    assert_eq!(open(&keys, &direction, &datagram), Some(fields));
+    assert_eq!(open(&keys, &direction, &datagram[1..]), None);
+}
+
+/// The same fields and nonce under the keys of another salt or of the other end give another
+/// check, and the fields themselves are read alike under every flow's keys.
+#[test]
+fn the_check_is_the_flows_and_the_ends_own() {
+    let keys = keys();
+    let fields = Fields {
+        flow: 3,
+        seq: 77,
+        kind: Kind::Source,
+    };
+    let datagram = framed(&keys, &from_server(), &Rng(27).bytes(200), fields);
+    assert_eq!(read(&keys, &datagram), Some(fields));
+    assert!(verify(&from_server(), &datagram, fields));
+    for other in [
+        Direction::new(&keys, SALT + 1, Origin::Server),
+        Direction::new(&keys, SALT, Origin::Client),
+    ] {
+        assert!(!verify(&other, &datagram, fields));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -197,8 +252,6 @@ struct Sent {
     contents: Vec<u8>,
     segment_size: Option<usize>,
     destination: SocketAddr,
-    /// Where the contents were, to tell a transmit passed on from a copy.
-    at: usize,
 }
 
 impl Sent {
@@ -302,7 +355,6 @@ impl AsyncUdpSocket for Wire {
             contents: transmit.contents.to_vec(),
             segment_size: transmit.segment_size,
             destination: transmit.destination,
-            at: transmit.contents.as_ptr().addr(),
         });
         Ok(())
     }
@@ -354,22 +406,34 @@ struct End {
 
 impl End {
     fn new(local: SocketAddr, segments: usize) -> Self {
+        Self::with(local, segments, flows())
+    }
+
+    /// An end whose layer protects the flows of `flows`.
+    fn with(local: SocketAddr, segments: usize, flows: Flows) -> Self {
         let wire = Wire::new(local, segments);
-        let flows = Flows::new(keys());
         let layer = Protected::new(wire.clone(), flows.clone());
         Self { wire, layer, flows }
     }
 
-    /// Sends `datagrams` to `to` as one transmit, in segments of the first one's length.
+    /// Sends `datagrams` to `to` as one transmit, in segments of the first one's length, as the
+    /// mask sends it with a mask that changes nothing: framed by the layer, or else as it is.
     fn send(&self, to: SocketAddr, datagrams: &[Vec<u8>]) -> io::Result<()> {
         let contents = datagrams.concat();
-        self.layer.try_send(&Transmit {
+        let transmit = Transmit {
             destination: to,
             ecn: None,
             contents: &contents,
             segment_size: (datagrams.len() > 1).then(|| datagrams[0].len()),
             src_ip: None,
-        })
+        };
+        self.frame(&transmit)
+            .unwrap_or_else(|| self.wire.try_send(&transmit))
+    }
+
+    /// What the layer does with `transmit`, under a mask that changes nothing.
+    fn frame(&self, transmit: &Transmit) -> Option<io::Result<()>> {
+        self.layer.try_send(transmit, |_| {}, &mut Vec::new())
     }
 
     /// Every datagram the layer hands up, through `slots` slots per call, until it is pending; each
@@ -405,7 +469,10 @@ impl End {
 fn pair(segments: usize, repairs: u8) -> (End, End, Flow, Flow) {
     let (server, client) = (End::new(SERVER, segments), End::new(CLIENT, segments));
     let on_server = server.flows.assign().expect("a free number");
-    let on_client = client.flows.join(on_server.number()).expect("the number");
+    let on_client = client
+        .flows
+        .join(on_server.number(), on_server.salt())
+        .expect("the number");
     on_server.set_peer(CLIENT);
     on_client.set_peer(SERVER);
     on_server.set_repairs(repairs);
@@ -616,8 +683,8 @@ async fn segments_gro_mixed_sizes_and_reordering_deliver_only_what_was_sent() {
 // What the layer leaves alone
 // ---------------------------------------------------------------------------
 
-/// A datagram for an address with no flow goes out as quinn gave it, the same bytes at the same
-/// place, and a datagram with no trailer comes up unchanged, with its buffer's shape.
+/// The layer frames no datagram for an address with no flow, and sends nothing for it, so the mask
+/// sends it unframed; a datagram with no trailer comes up unchanged, with its buffer's shape.
 #[tokio::test]
 async fn a_client_without_a_flow_passes_both_paths_unchanged() {
     let (server, _client, _on_server, _on_client) = pair(1, 32);
@@ -628,20 +695,15 @@ async fn a_client_without_a_flow_passes_both_paths_unchanged() {
         rng.bytes(len)
     }));
     for input in inputs.iter().filter(|input| !input.is_empty()) {
-        server
-            .layer
-            .try_send(&Transmit {
-                destination: OTHER,
-                ecn: None,
-                contents: input,
-                segment_size: None,
-                src_ip: None,
-            })
-            .expect("the send");
-        let sent = server.wire.take();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].contents, *input);
-        assert_eq!(sent[0].at, input.as_ptr().addr(), "passed on, not copied");
+        let transmit = Transmit {
+            destination: OTHER,
+            ecn: None,
+            contents: input,
+            segment_size: None,
+            src_ip: None,
+        };
+        assert!(server.frame(&transmit).is_none());
+        assert!(server.wire.take().is_empty());
     }
     for input in &inputs {
         // A stride longer than the datagram, which a buffer of one keeps as it arrived.
@@ -673,6 +735,7 @@ fn with_no_flow_the_layer_does_nothing() {
     let body = Rng(8).bytes(100);
     let framed = framed(
         &keys,
+        &from_server(),
         &body,
         Fields {
             flow: 0,
@@ -682,28 +745,28 @@ fn with_no_flow_the_layer_does_nothing() {
     );
     end.wire.arrive(OTHER, framed.clone(), framed.len());
     assert_unchanged(&end, &framed, framed.len());
-    end.layer
-        .try_send(&Transmit {
-            destination: OTHER,
-            ecn: None,
-            contents: &body,
-            segment_size: None,
-            src_ip: None,
-        })
-        .expect("the send");
-    assert_eq!(end.wire.take()[0].at, body.as_ptr().addr());
+    let transmit = Transmit {
+        destination: OTHER,
+        ecn: None,
+        contents: &body,
+        segment_size: None,
+        src_ip: None,
+    };
+    assert!(end.frame(&transmit).is_none());
+    assert!(end.wire.take().is_empty());
 }
 
 // ---------------------------------------------------------------------------
 // The sender
 // ---------------------------------------------------------------------------
 
-/// The sequence numbers of the sources `sent` carries, and the repairs as (first, size, index).
-fn opened(sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
+/// The sequence numbers of the sources of `flow` that `sent` carries, and the repairs as (first,
+/// size, index).
+fn opened(flow: &Flow, sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
     let keys = keys();
     let (mut sources, mut repairs) = (Vec::new(), Vec::new());
     for datagram in sent.iter().flat_map(Sent::datagrams) {
-        let fields = open(&keys, datagram).expect("framed");
+        let fields = open(&keys, flow.shared().sending(), datagram).expect("framed");
         match fields.kind {
             Kind::Source => sources.push(fields.seq),
             Kind::Repair { size, index, .. } => repairs.push((fields.seq, size, index)),
@@ -717,7 +780,7 @@ fn opened(sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
 /// the size the path was validated for.
 #[tokio::test(start_paused = true)]
 async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
-    let (server, _client, _on_server, _on_client) = pair(1, 32);
+    let (server, _client, on_server, _on_client) = pair(1, 32);
     let mut rng = Rng(22);
     let mut id = 0;
     for k in 1..=32 {
@@ -735,7 +798,7 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
     let mut sources = std::collections::HashMap::new();
     let mut repairs = 0;
     for sent in server.wire.take() {
-        let fields = open(&keys, &sent.contents).expect("framed");
+        let fields = open(&keys, on_server.shared().sending(), &sent.contents).expect("framed");
         match fields.kind {
             Kind::Source => {
                 sources.insert(fields.seq, sent.contents.len());
@@ -759,7 +822,7 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
 async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
     let keys = keys();
     for k in [1, 32] {
-        let (server, client, _on_server, _on_client) = pair(1, 32);
+        let (server, client, on_server, _on_client) = pair(1, 32);
         let mut rng = Rng(23);
         let sent: Vec<Vec<u8>> = (0..k).map(|id| datagram(&mut rng, id, 400)).collect();
         for datagram in &sent {
@@ -786,7 +849,7 @@ async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
             .map(|sent| sent.contents)
             .filter(|datagram| {
                 matches!(
-                    open(&keys, datagram).map(|f| f.kind),
+                    open(&keys, on_server.shared().sending(), datagram).map(|f| f.kind),
                     Some(Kind::Repair { .. })
                 )
             })
@@ -819,7 +882,7 @@ async fn a_refused_send_changes_nothing() {
             .expect("the send");
     }
     let sent = server.wire.take();
-    let (sources, repairs) = opened(&sent);
+    let (sources, repairs) = opened(&on_server, &sent);
     assert_eq!(sources, (0..32).collect::<Vec<_>>());
     assert_eq!(repairs.len(), 32);
     assert!(
@@ -864,12 +927,19 @@ async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
     settle().await;
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
-    assert_eq!(opened(&server.wire.take()).1.len(), 0, "not at 4 ms");
+    assert_eq!(
+        opened(&on_server, &server.wire.take()).1.len(),
+        0,
+        "not at 4 ms"
+    );
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
     let sent = server.wire.take();
     assert_eq!(sent.len(), 1, "one transmit of three segments");
-    assert_eq!(opened(&sent).1, [(0, 3, 0), (0, 3, 1), (0, 3, 2)]);
+    assert_eq!(
+        opened(&on_server, &sent).1,
+        [(0, 3, 0), (0, 3, 1), (0, 3, 2)]
+    );
     assert_eq!(on_server.tally().counts().repairs_sent, 3);
 }
 
@@ -884,7 +954,11 @@ async fn a_burst_that_fills_first_is_closed_once() {
         // The timer now waits for the deadline of the burst that is about to fill.
         settle().await;
     }
-    assert_eq!(opened(&server.wire.take()).1.len(), 32, "at once");
+    assert_eq!(
+        opened(&on_server, &server.wire.take()).1.len(),
+        32,
+        "at once"
+    );
     tokio::time::advance(Duration::from_millis(1)).await;
     server
         .send(CLIENT, &[datagram(&mut rng, 32, 500)])
@@ -892,14 +966,14 @@ async fn a_burst_that_fills_first_is_closed_once() {
     tokio::time::advance(Duration::from_millis(4)).await;
     settle().await;
     assert_eq!(
-        opened(&server.wire.take()).1,
+        opened(&on_server, &server.wire.take()).1,
         [],
         "the full burst's deadline closes nothing"
     );
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
     // The second burst's window reaches back over the first, sent 6 ms before its close.
-    assert_eq!(opened(&server.wire.take()).1, [(0, 33, 0)]);
+    assert_eq!(opened(&on_server, &server.wire.take()).1, [(0, 33, 0)]);
     assert_eq!(on_server.tally().counts().repairs_sent, 33);
 }
 
@@ -930,7 +1004,7 @@ async fn the_window_reaches_back_only_as_far_as_the_age() {
     }
     tokio::time::advance(Duration::from_millis(4)).await;
     settle().await;
-    let repairs = opened(&server.wire.take()).1;
+    let repairs = opened(&on_server, &server.wire.take()).1;
     assert_eq!(repairs, [(0, 1, 0), (1, 1, 0)]);
     tokio::time::advance(Duration::from_millis(1)).await;
     server
@@ -938,7 +1012,7 @@ async fn the_window_reaches_back_only_as_far_as_the_age() {
         .expect("the send");
     tokio::time::advance(flows::BURST_TIME).await;
     settle().await;
-    assert_eq!(opened(&server.wire.take()).1, [(1, 2, 0)]);
+    assert_eq!(opened(&on_server, &server.wire.take()).1, [(1, 2, 0)]);
 }
 
 /// Sends `count` datagrams of `len` bytes `every` apart, and returns the bytes sent, counted from
@@ -1227,43 +1301,249 @@ async fn with_no_repair_asked_no_burst_opens() {
         settle().await;
     }
     assert_eq!(on_server.shared().wakes.load(Ordering::Relaxed), 0);
-    assert_eq!(opened(&server.wire.take()).0.len(), 1000);
+    assert_eq!(opened(&on_server, &server.wire.take()).0.len(), 1000);
     let counts = on_server.tally().counts();
     assert_eq!((counts.sources_sent, counts.repairs_sent), (1000, 0));
+}
+
+/// On an end that puts no datagram longer than 1400 bytes on the wire, a source of 1386 bytes is
+/// framed to exactly 1400. One of 1387, alone or as a segment of a transmit, goes out as it came and
+/// takes no sequence number.
+#[tokio::test]
+async fn a_datagram_the_trailer_would_bring_over_the_largest_goes_out_unframed() {
+    let server = End::with(SERVER, 4, Flows::new(keys(), 1400));
+    let flow = server.flows.assign().expect("a free number");
+    flow.set_peer(CLIENT);
+    let mut rng = Rng(35);
+    server
+        .send(CLIENT, &[datagram(&mut rng, 0, 1386)])
+        .expect("the send");
+    let sent = server.wire.take();
+    assert_eq!(sent[0].contents.len(), 1400);
+    assert_eq!(opened(&flow, &sent).0, [0]);
+    for count in [1, 2] {
+        let over: Vec<Vec<u8>> = (0..count)
+            .map(|id| datagram(&mut rng, id + 1, 1387))
+            .collect();
+        server.send(CLIENT, &over).expect("the send");
+        assert_eq!(server.wire.take()[0].contents, over.concat(), "{count}");
+    }
+    assert_eq!(flow.tally().counts().sources_sent, 1);
+    server
+        .send(CLIENT, &[datagram(&mut rng, 9, 1386)])
+        .expect("the send");
+    assert_eq!(opened(&flow, &server.wire.take()).0, [1]);
 }
 
 // ---------------------------------------------------------------------------
 // The receiver
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn an_unknown_flow_number_is_stripped_and_its_repairs_dropped() {
-    let (server, _client, on_server, _on_client) = pair(1, 32);
-    let other = End::new(CLIENT, 1);
-    let _flow = other.flows.join(on_server.number() + 1).expect("a number");
-    let mut rng = Rng(13);
+/// The server's sources and repairs of a flow, each as it went on the wire, for 32 datagrams of 300
+/// bytes from `seed` sent one at a time with R = 32: what was sent, then the wire.
+fn one_burst(server: &End, seed: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut rng = Rng(seed);
     let sent: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 300)).collect();
     for datagram in &sent {
         server
             .send(CLIENT, std::slice::from_ref(datagram))
             .expect("the send");
     }
-    for transmit in server.wire.take() {
-        other.wire.arrive(SERVER, transmit.contents, 1500);
+    let wire = server.wire.take().into_iter().map(|t| t.contents).collect();
+    (sent, wire)
+}
+
+/// A framed datagram whose flow number the receiving end does not hold is not framed for it: it
+/// goes up with its trailer, a repair as well.
+#[tokio::test]
+async fn a_datagram_of_a_flow_this_end_does_not_hold_goes_up_unchanged() {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    let other = End::new(CLIENT, 1);
+    let _flow = other
+        .flows
+        .join(on_server.number() + 1, on_server.salt())
+        .expect("a number");
+    let (_, wire) = one_burst(&server, 13);
+    assert_eq!(wire.len(), 64);
+    for datagram in &wire {
+        other.wire.arrive(SERVER, datagram.clone(), 1500);
     }
     let received: Vec<Vec<u8>> = other.receive(4).into_iter().map(|(_, d)| d).collect();
-    assert_eq!(received, sent);
-    assert!(other.flows.by_number(on_server.number()).is_none());
+    assert_eq!(received, wire);
+}
+
+/// Flow 0 of two tables under one key, as after a restart of the server, and both directions of
+/// one flow: equal repairs never have equal bodies on the wire, since each flow and direction masks
+/// under a key of its own. Under one key their IVs would be equal, and so would the bodies.
+#[tokio::test]
+async fn no_two_flows_or_directions_share_a_body_keystream() {
+    let (server, client, on_server, on_client) = pair(1, 32);
+    let (restarted, _, on_restarted, _) = pair(1, 32);
+    assert_eq!(on_server.number(), on_restarted.number(), "one number");
+    let bodies = |end: &End, to: SocketAddr, flow: &Flow| -> Vec<Vec<u8>> {
+        let mut rng = Rng(28);
+        for id in 0..32 {
+            end.send(to, &[datagram(&mut rng, id, 300)])
+                .expect("the send");
+        }
+        let keys = keys();
+        let sending = flow.shared().sending();
+        end.wire
+            .take()
+            .into_iter()
+            .filter_map(|sent| {
+                let datagram = sent.contents;
+                let fields = open(&keys, sending, &datagram)?;
+                let body = &datagram[..datagram.len() - TRAILER_LEN];
+                matches!(fields.kind, Kind::Repair { .. }).then(|| body.to_vec())
+            })
+            .collect()
+    };
+    let first = bodies(&server, CLIENT, &on_server);
+    let again = bodies(&restarted, CLIENT, &on_restarted);
+    let back = bodies(&client, SERVER, &on_client);
+    assert_eq!((first.len(), again.len(), back.len()), (32, 32, 32));
+    for (index, body) in first.iter().enumerate() {
+        assert_ne!(*body, again[index], "repair {index} of two flows");
+        assert_ne!(*body, back[index], "repair {index} of two directions");
+    }
+}
+
+/// A source framed for the flow's number under another salt, as an earlier flow under the number
+/// or a holder of the obfuscation key alone would frame it, goes up unchanged and reaches neither
+/// the decoder nor the fates: it is far ahead, and the burst it precedes is still recovered whole,
+/// with nothing settled lost.
+#[tokio::test]
+async fn a_source_under_another_salt_touches_neither_decoder_nor_fates() {
+    let (server, client, on_server, on_client) = pair(1, 32);
+    let forged = framed(
+        &keys(),
+        &Direction::new(&keys(), on_server.salt() ^ 1, Origin::Server),
+        &Rng(29).bytes(300),
+        Fields {
+            flow: on_server.number(),
+            seq: (1 << 24) - 1,
+            kind: Kind::Source,
+        },
+    );
+    let (sent, wire) = one_burst(&server, 30);
+    client.wire.arrive(SERVER, forged.clone(), 1500);
+    for (n, datagram) in wire.into_iter().enumerate() {
+        if n != 5 {
+            client.wire.arrive(SERVER, datagram, 1500);
+        }
+    }
+    let mut received: Vec<Vec<u8>> = client.receive(4).into_iter().map(|(_, d)| d).collect();
+    assert_eq!(received.remove(0), forged, "up unchanged");
+    received.sort();
+    let mut expected = sent;
+    expected.sort();
+    assert_eq!(received, expected, "the lost source recovered");
+    let counts = on_client.tally().counts();
+    assert_eq!((counts.recovered, counts.sources_lost), (1, 0));
+}
+
+/// A datagram the server sent, which arrives back at the server, goes up unchanged: its check is
+/// under the keys of what the server sends, and the server verifies under the client's.
+#[tokio::test]
+async fn a_datagram_of_this_ends_own_direction_goes_up_unchanged() {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    let (_, wire) = one_burst(&server, 31);
+    for datagram in &wire {
+        server.wire.arrive(CLIENT, datagram.clone(), 1500);
+    }
+    let received: Vec<Vec<u8>> = server.receive(4).into_iter().map(|(_, d)| d).collect();
+    assert_eq!(received, wire);
+    let counts = on_server.tally().counts();
+    assert_eq!((counts.repairs_received, counts.recovered), (0, 0));
+}
+
+/// A source 2^24 - 1 past the last, the farthest the fates read as ahead, under the flow's own
+/// keys: only the flow's own peer can send it, and the receiver does what its code says. The source
+/// goes up, every sequence number it passes but the last 64 is settled as lost, and the rule, which
+/// then reads 2048 losses that no repair recovered, answers 0.
+#[tokio::test]
+async fn a_source_far_ahead_from_the_flows_own_peer_settles_what_it_passes_as_lost() {
+    let (server, client, on_server, on_client) = pair(1, 0);
+    let mut rng = Rng(32);
+    let (near, far) = (datagram(&mut rng, 0, 100), datagram(&mut rng, 1, 100));
+    server
+        .send(CLIENT, std::slice::from_ref(&near))
+        .expect("the send");
+    on_server.shared().sender().next = (1 << 24) - 1;
+    server
+        .send(CLIENT, std::slice::from_ref(&far))
+        .expect("the send");
+    for transmit in server.wire.take() {
+        client.wire.arrive(SERVER, transmit.contents, 1500);
+    }
+    let received: Vec<Vec<u8>> = client.receive(4).into_iter().map(|(_, d)| d).collect();
+    assert_eq!(received, [near, far]);
+    let counts = on_client.tally().counts();
+    assert_eq!(
+        (counts.sources_arrived, counts.sources_lost),
+        (1, (1 << 24) - 1 - 64)
+    );
+    assert_eq!(on_client.wanted(), Some(0));
+}
+
+/// A recovered datagram goes up from the address and to the local address of the datagram whose
+/// arrival recovered it, not from the address the flow was given: after a migration the repairs
+/// arrive from the new address first.
+#[tokio::test]
+async fn a_recovered_datagram_goes_up_from_the_address_that_completed_it() {
+    let (server, client, _on_server, on_client) = pair(1, 32);
+    let (sent, wire) = one_burst(&server, 33);
+    let (sources, repairs) = wire.split_at(32);
+    for (n, datagram) in sources.iter().enumerate() {
+        if n != 5 {
+            client.wire.arrive(SERVER, datagram.clone(), 1500);
+        }
+    }
+    let local = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+    let meta = RecvMeta {
+        addr: OTHER,
+        len: repairs[0].len(),
+        stride: repairs[0].len(),
+        dst_ip: Some(local),
+        ..RecvMeta::default()
+    };
+    client
+        .wire
+        .incoming
+        .lock()
+        .expect("the queue")
+        .push_back((meta, repairs[0].clone()));
+    let mut recovered = Vec::new();
+    let mut storage = vec![0; 1 << 16];
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        let mut bufs = [IoSliceMut::new(&mut storage)];
+        let mut metas = [RecvMeta::default()];
+        let Poll::Ready(count) = client.layer.poll_recv(&mut cx, &mut bufs, &mut metas) else {
+            break;
+        };
+        if count.expect("the receive") == 1 && bufs[0][..metas[0].len] == sent[5] {
+            recovered.push(metas[0]);
+        }
+    }
+    assert_eq!(recovered.len(), 1, "the lost source, once");
+    let meta = recovered[0];
+    assert_eq!((meta.addr, meta.dst_ip), (OTHER, Some(local)));
+    assert_eq!(on_client.tally().counts().recovered, 1);
 }
 
 #[tokio::test]
 async fn recovered_datagrams_wait_for_free_slots() {
-    let (server, client, _on_server, on_client) = pair(32, 32);
+    let (server, client, on_server, on_client) = pair(32, 32);
     let mut rng = Rng(14);
     let sent: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 300)).collect();
     server.send(CLIENT, &sent).expect("the send");
     let repairs = server.wire.take().pop().expect("the repairs");
-    assert_eq!(opened(std::slice::from_ref(&repairs)).1.len(), 32);
+    assert_eq!(
+        opened(&on_server, std::slice::from_ref(&repairs)).1.len(),
+        32
+    );
     client
         .wire
         .arrive(SERVER, repairs.contents, 300 + TRAILER_LEN);
@@ -1413,10 +1693,10 @@ async fn the_rule_answers_from_the_fates_of_the_peers_sources() {
 
 #[tokio::test]
 async fn dropping_the_handle_ends_the_timer_and_frees_the_number() {
-    let flows = Flows::new(keys());
+    let flows = flows();
     let flow = flows.assign().expect("a number");
     let number = flow.number();
-    assert!(flows.join(number).is_none(), "taken");
+    assert!(flows.join(number, 0).is_none(), "taken");
     flow.set_peer(CLIENT);
     let shared: Weak<flows::Shared> = Arc::downgrade(flow.shared());
     drop(flow);
@@ -1424,12 +1704,12 @@ async fn dropping_the_handle_ends_the_timer_and_frees_the_number() {
     assert!(shared.upgrade().is_none(), "the timer let go of the flow");
     assert!(!flows.any());
     assert!(flows.by_peer(CLIENT).is_none());
-    assert!(flows.join(number).is_some());
+    assert!(flows.join(number, 0).is_some());
 }
 
 #[tokio::test]
 async fn the_address_belongs_to_the_flow_that_set_it_last() {
-    let flows = Flows::new(keys());
+    let flows = flows();
     let (old, new) = (flows.assign().expect("one"), flows.assign().expect("two"));
     assert_ne!(old.number(), new.number());
     old.set_peer(CLIENT);
@@ -1445,7 +1725,7 @@ async fn the_address_belongs_to_the_flow_that_set_it_last() {
 
 #[tokio::test]
 async fn the_server_gives_every_number_before_it_reuses_one() {
-    let flows = Flows::new(keys());
+    let flows = flows();
     let all: Vec<Flow> = (0..trailer::FLOWS)
         .map(|_| flows.assign().expect("a number"))
         .collect();
@@ -1453,28 +1733,65 @@ async fn the_server_gives_every_number_before_it_reuses_one() {
     assert!(flows.assign().is_none(), "2048 at most");
     let numbers: HashSet<u16> = all.iter().map(Flow::number).collect();
     assert_eq!(numbers.len(), usize::from(trailer::FLOWS));
-    assert!(flows.join(trailer::FLOWS).is_none());
+    assert!(flows.join(trailer::FLOWS, 0).is_none());
 }
 
-/// Release mode: `cargo test --release --lib quic::fec::tests::receive_check_cost -- --ignored
+/// What judging a datagram that is not framed costs while one flow is registered: the fields read
+/// under one AES block, and for the half of random datagrams whose fields unpack, the table's
+/// lookup, then a second block only for the one in 2048 that names the registered flow; next to a
+/// datagram whose fields name the registered flow, which always takes the second block. Release
+/// mode: `cargo test --release --lib quic::fec::tests::receive_check_cost -- --ignored
 /// --nocapture`.
-#[test]
+#[tokio::test]
 #[ignore = "a measurement, not a check"]
-fn receive_check_cost() {
-    let keys = keys();
-    let datagrams: Vec<Vec<u8>> = {
+async fn receive_check_cost() {
+    let flows = flows();
+    let flow = flows.assign().expect("a free number");
+    let judge = |datagram: &[u8]| {
+        read(flows.keys(), datagram).and_then(|fields| {
+            let flow = flows.by_number(fields.flow)?;
+            verify(flow.receiving(), datagram, fields).then_some(fields)
+        })
+    };
+    let random: Vec<Vec<u8>> = {
         let mut rng = Rng(15);
         (0..1024).map(|_| rng.bytes(1200)).collect()
     };
-    let rounds = 2000;
-    let begin = std::time::Instant::now();
-    for _ in 0..rounds {
-        for datagram in &datagrams {
-            std::hint::black_box(open(&keys, std::hint::black_box(datagram)));
+    // Framed for the flow under the server's own keys, which the server verifies under the
+    // client's, so every check is computed and fails.
+    let named: Vec<Vec<u8>> = {
+        let mut rng = Rng(34);
+        (0..1024)
+            .map(|seq| {
+                let fields = Fields {
+                    flow: flow.number(),
+                    seq,
+                    kind: Kind::Source,
+                };
+                framed(
+                    flows.keys(),
+                    flow.shared().sending(),
+                    &rng.bytes(1186),
+                    fields,
+                )
+            })
+            .collect()
+    };
+    let per_datagram = |datagrams: &[Vec<u8>]| {
+        let rounds = 2000;
+        let begin = std::time::Instant::now();
+        for _ in 0..rounds {
+            for datagram in datagrams {
+                assert!(judge(std::hint::black_box(datagram)).is_none());
+            }
         }
-    }
-    let nanos = begin.elapsed().as_secs_f64() * 1e9 / f64::from(rounds * 1024);
-    println!("{nanos:.0} ns per datagram that is not framed");
+        begin.elapsed().as_secs_f64() * 1e9 / f64::from(rounds * 1024)
+    };
+    let (random, named) = (per_datagram(&random), per_datagram(&named));
+    println!(
+        "{random:.0} ns per random datagram that is not framed, {named:.0} ns per one whose \
+         fields name the flow"
+    );
 }
 
 /// While a close of the server's flow is inside the socket's send of its first repair, a source
@@ -1540,6 +1857,82 @@ async fn neither_the_receive_path_nor_another_flow_waits_for_a_close() {
     );
 }
 
+/// The same on the real stack: two flows whose sends go through one mask with the layer, as on
+/// `bauta`. While the close of the first flow's burst is inside the socket's send of its first
+/// repair, a masked send of the second flow completes, and so does a masked send to an address
+/// with no flow: the close holds only its own flow's sender lock, and nothing of the mask's.
+#[tokio::test]
+async fn a_close_holds_up_no_other_send_through_the_mask() {
+    const ELSEWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 7)), 9);
+    let wire = Wire::new(CLIENT, 1);
+    let flows = flows();
+    let socket =
+        crate::quic::obfuscation::Obfuscated::client(wire.clone(), keys(), Some(flows.clone()));
+    let closing = flows.join(1, SALT).expect("a free number");
+    closing.set_peer(SERVER);
+    closing.set_repairs(32);
+    let other = flows.join(2, SALT + 1).expect("a free number");
+    other.set_peer(OTHER);
+    other.set_repairs(32);
+    let send = |to: SocketAddr, datagram: &[u8]| {
+        socket.try_send(&Transmit {
+            destination: to,
+            ecn: None,
+            contents: datagram,
+            segment_size: None,
+            src_ip: None,
+        })
+    };
+    let mut rng = Rng(36);
+    let burst: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 500)).collect();
+    for datagram in &burst[..31] {
+        send(SERVER, datagram).expect("the send");
+    }
+    let (entered, in_close) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *wire.gate.lock().expect("the gate") = Some(Gate {
+        pass: 1,
+        entered,
+        release: released,
+    });
+    let wait = Duration::from_secs(2);
+    let (send, burst) = (&send, &burst);
+    let (to_the_other_flow, to_no_flow) = std::thread::scope(|scope| {
+        scope.spawn(|| send(SERVER, &burst[31]).expect("the send"));
+        in_close
+            .recv_timeout(wait)
+            .expect("the close reaches its send");
+        let (done, sent) = std::sync::mpsc::channel();
+        for to in [OTHER, ELSEWHERE] {
+            let done = done.clone();
+            scope.spawn(move || {
+                let _ = done.send((to, send(to, &burst[0]).is_ok()));
+            });
+        }
+        let mut finished = [sent.recv_timeout(wait), sent.recv_timeout(wait)];
+        release.send(()).expect("the close waits");
+        finished.sort_by_key(|done| done.as_ref().map(|(to, _)| *to == ELSEWHERE).ok());
+        let [first, second] = finished;
+        (first, second)
+    });
+    assert_eq!(
+        to_the_other_flow,
+        Ok((OTHER, true)),
+        "the other flow's send"
+    );
+    assert_eq!(to_no_flow, Ok((ELSEWHERE, true)), "the send to no flow");
+    assert_eq!(
+        other.tally().counts().sources_sent,
+        1,
+        "framed for its flow"
+    );
+    assert_eq!(
+        wire.take().len(),
+        32 + 2 + 32,
+        "the burst, the two sends, the repairs"
+    );
+}
+
 /// How long the send that fills a burst takes, which closes it: R = 32 over a full window of
 /// sources of 1400 bytes, each sent alone, under a ceiling no burst reaches. The repairs go to a
 /// socket double that copies them. Release mode: `cargo test --release --lib
@@ -1582,11 +1975,12 @@ async fn close_cost() {
     );
 }
 
-/// A socket that receives `datagram` from [`OTHER`] in every buffer of every call, for the cost of
-/// the receive path.
+/// A socket that receives one of `datagrams` from [`OTHER`] in every buffer of every call, each in
+/// turn, for the cost of the receive path.
 #[derive(Debug)]
 struct Repeating {
-    datagram: Vec<u8>,
+    datagrams: Vec<Vec<u8>>,
+    next: AtomicUsize,
 }
 
 impl AsyncUdpSocket for Repeating {
@@ -1604,9 +1998,11 @@ impl AsyncUdpSocket for Repeating {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let len = self.datagram.len();
         for (buf, meta) in bufs.iter_mut().zip(metas.iter_mut()) {
-            buf[..len].copy_from_slice(&self.datagram);
+            let next = self.next.fetch_add(1, Ordering::Relaxed);
+            let datagram = &self.datagrams[next % self.datagrams.len()];
+            let len = datagram.len();
+            buf[..len].copy_from_slice(datagram);
             *meta = RecvMeta {
                 addr: OTHER,
                 len,
@@ -1622,17 +2018,19 @@ impl AsyncUdpSocket for Repeating {
     }
 }
 
-/// What a datagram that is not framed costs a server with one flow, which reads it into its own
-/// buffer, checks it and copies it up, next to one with no flow, which passes it up as it is; and
-/// of that, the copy up and the clock read alone. Release mode: `cargo test --release --lib quic::fec::tests::receive_copy_cost -- --ignored
-/// --nocapture`.
+/// What a random datagram that is not framed costs a server with one flow, which reads it into its
+/// own buffer, judges it and copies it up, next to one with no flow, which passes it up as it is;
+/// and of that, the copy up and the clock read alone. Release mode: `cargo test --release --lib
+/// quic::fec::tests::receive_copy_cost -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore = "a measurement, not a check"]
 async fn receive_copy_cost() {
-    let flows = Flows::new(keys());
+    let flows = flows();
+    let mut rng = Rng(17);
     let layer = Protected::new(
         Arc::new(Repeating {
-            datagram: Rng(17).bytes(1200),
+            datagrams: (0..1024).map(|_| rng.bytes(1200)).collect(),
+            next: AtomicUsize::new(0),
         }),
         flows.clone(),
     );

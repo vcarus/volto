@@ -603,6 +603,34 @@ fn the_recorded_lines_with_bursts_of_random_size() {
     }
 }
 
+/// Datagrams of 1490 to 1500 bytes, the longest the code takes, through the encoder and the
+/// decoder in full bursts that plan 16 repairs, with one datagram in five lost, sources and repairs
+/// alike: every lost source comes back byte for byte, as the oracle says.
+#[test]
+fn full_size_datagrams_are_recovered_byte_for_byte() {
+    let mut rng = Rng::new(12);
+    let datagrams: Vec<Vec<u8>> = (0..4 * MAX_BURST)
+        .map(|i| rng.bytes(MAX_DATAGRAM - 10 + i % 11))
+        .collect();
+    let start = SEQ_MASK - 40;
+    let mut sender = Sender::new(&datagrams, start, Duration::ZERO);
+    for _ in 0..4 {
+        sender.burst(MAX_BURST, 16, || Duration::ZERO);
+    }
+    let mut receiver = Receiver::new(&datagrams, start, true);
+    for (place, datagram) in sender.sent.iter().enumerate() {
+        if place % 5 != 2 {
+            receiver.take(datagram);
+        }
+    }
+    assert_eq!(receiver.missing(), 0);
+    assert!(
+        receiver.recovered.len() > 20,
+        "{}",
+        receiver.recovered.len()
+    );
+}
+
 /// `count` datagrams of lengths up to 400, so a long run stays quick in a debug build.
 fn datagrams(count: usize, seed: u64) -> Vec<Vec<u8>> {
     let mut rng = Rng::new(seed);
@@ -636,6 +664,68 @@ fn encode_speed() {
     let seconds = begin.elapsed().as_secs_f64();
     let megabytes = f64::from(bursts * 32 * 1400) / 1e6;
     println!("{:.0} MB of source per second", megabytes / seconds);
+}
+
+/// A garbage repair of [`decode_worst_case`]: the first source of its window, the window's size and
+/// its index.
+type Garbage = (u32, u8, u8);
+
+/// The longest single call of the decoder under the worst inputs we could build: garbage repairs
+/// of the longest symbol over windows of missing sources, which the decoder holds as equations and
+/// reduces against each other, then a source 128 past the last window, which expires every slot and
+/// pivots each held equation over the others. The windows are three: 63 repairs over one window of
+/// 64 (32 keys, so half reduce to nothing), 126 repairs over windows of 64 sliding by one, and 64
+/// over two windows of 64 that meet in one source. The median and the largest of every call, then
+/// of the far source's call alone. Release mode: `cargo test --release --lib
+/// fec::tests::decode_worst_case -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn decode_worst_case() {
+    let schedules: [(&str, Vec<Garbage>); 3] = [
+        ("one window", (0..63_u8).map(|n| (0, 64, n % 32)).collect()),
+        (
+            "sliding windows",
+            (0..=64)
+                .flat_map(|first| [(first, 64, 0), (first, 64, 1)])
+                .take(126)
+                .collect(),
+        ),
+        (
+            "two windows meeting in one",
+            (0..32).flat_map(|i| [(0, 64, i), (63, 64, i)]).collect(),
+        ),
+    ];
+    let mut rng = Rng::new(13);
+    let micros = |d: Duration| d.as_secs_f64() * 1e6;
+    for (name, repairs) in &schedules {
+        let (mut calls, mut far) = (Vec::new(), Vec::new());
+        for _ in 0..50 {
+            let mut decoder = Decoder::default();
+            let mut last = 0;
+            for &(first, size, index) in repairs {
+                let symbol = rng.bytes(MAX_DATAGRAM + 2);
+                let begin = Instant::now();
+                std::hint::black_box(decoder.repair(first, size, index, &symbol).count());
+                calls.push(begin.elapsed());
+                last = last.max(first + u32::from(size) - 1);
+            }
+            let source = rng.bytes(MAX_DATAGRAM);
+            let begin = Instant::now();
+            std::hint::black_box(decoder.source(last + 128, &source).count());
+            far.push(begin.elapsed());
+        }
+        calls.extend(&far);
+        calls.sort_unstable();
+        far.sort_unstable();
+        println!(
+            "{name}: every call median {:.1} us, largest {:.1} us; the far source median {:.1} \
+             us, largest {:.1} us",
+            micros(calls[calls.len() / 2]),
+            micros(calls[calls.len() - 1]),
+            micros(far[far.len() / 2]),
+            micros(far[far.len() - 1]),
+        );
+    }
 }
 
 /// The receiver's cost per repair at R = 32 with full windows and 27 percent of the sources

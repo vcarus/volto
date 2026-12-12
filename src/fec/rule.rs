@@ -45,6 +45,9 @@ struct Pending {
 }
 
 /// The fates of a flow's sequence numbers, oldest first: whether each arrived by itself.
+///
+/// It holds at most `KEPT` fates of a byte and `KEPT` batches of 24 bytes, one per call that
+/// settled any, so about 50 KiB in a steady flow; the queues' growth may hold up to twice that.
 pub(crate) struct Fates {
     pending: Option<Pending>,
     fates: VecDeque<bool>,
@@ -65,6 +68,12 @@ impl Fates {
     }
 
     /// Notes that `seq` arrived by itself at `now`, and records the fates it settles.
+    ///
+    /// A sequence number ahead of the highest by less than half the sequence space is after it,
+    /// however far: every number it passes but the last `REORDER` is settled as lost, up to 2^24
+    /// at once, of which the newest `KEPT` are kept, and the rule then answers 0 until real fates
+    /// replace them. Only the flow's own peer reaches this, since a datagram must pass the check
+    /// under the flow's keys first, and a peer that skips numbers loses its own protection.
     pub(crate) fn arrived(&mut self, seq: u32, now: Instant) {
         if seq > SEQ_MASK {
             return;
@@ -148,12 +157,13 @@ impl Fates {
 /// sources lost, and `MOST` if none does. It stands only if its replay recovered a source for every
 /// `REPAIRS_PER_RECOVERY` repairs sent; otherwise the answer is 0.
 ///
-/// The replay is our own model of the code: disjoint blocks of `MAX_BURST` sources, each followed
-/// by its r repairs and recovered when at most r of its symbols are lost. The window code recovers
-/// at least what that model does wherever the repairs outnumber the losses, but for the rare draw
-/// of coefficients that leaves a system short of rank, since its repairs also reach back into
-/// earlier bursts. So the answer errs towards more repair, and the counts of the close line say on
-/// real lines whether a smaller answer would do.
+/// The replay is our own model: disjoint blocks of `MAX_BURST` sources, each followed by its r
+/// repairs and recovered when at most r of its symbols are lost. It is not a bound on the window
+/// code in either direction. The window code's repairs also reach back into earlier bursts, which
+/// recovers losses the model counts as lost. The same reach adds the sources an earlier burst left
+/// missing to the unknowns of a later burst's repairs, which can leave unrecovered a burst the
+/// model counts as recovered. The counts of the close line say on a real line whether the answer
+/// fits.
 pub(crate) fn repairs(fates: impl Iterator<Item = bool> + Clone) -> Option<u8> {
     if fates.clone().count() < MIN_FATES {
         return None;

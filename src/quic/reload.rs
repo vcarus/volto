@@ -138,9 +138,10 @@ pub struct ReloadHandle {
     /// The `[server] obfuscation_key` the socket was built with, which a reload cannot change
     /// either.
     pub(super) obfuscation: Option<crate::config::ObfuscationKey>,
-    /// Whether the socket was built with the layer of `[server] fec`, which a reload cannot change
-    /// either.
-    pub(super) fec: bool,
+    /// The flows of the layer of `[server] fec`, if the socket was built with it, which a reload
+    /// cannot change either. A reload that lowers `mtu_upper_bound` lowers the largest datagram the
+    /// layer puts on the wire with it ([`super::fec::Flows::lower_largest`]).
+    pub(super) fec: Option<super::fec::Flows>,
 }
 
 impl ReloadHandle {
@@ -214,7 +215,11 @@ impl ReloadHandle {
         }
 
         // Past this point nothing can fail, so the swaps cannot half-apply. The gate's policy goes
-        // first; "The order of the swaps" above says why each goes where it does.
+        // first; "The order of the swaps" above says why each goes where it does. The bound of the
+        // FEC layer goes before them all: lowered early, it only frames less.
+        if let Some(flows) = &self.fec {
+            flows.lower_largest(config.limits.mtu_upper_bound().into());
+        }
         self.expected.set(policy);
         // The slot goes second, as one write, so an accept reads the old pair or the new pair.
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = live.clone();
@@ -293,10 +298,10 @@ impl ReloadHandle {
         }
 
         // The same again: the layer of forward error correction is built with the socket.
-        if config.server.fec != self.fec {
+        if config.server.fec != self.fec.is_some() {
             warn!(
                 log_id = "c7nw2ref",
-                bound = self.fec,
+                bound = self.fec.is_some(),
                 configured = config.server.fec,
                 "server.fec changed, but a reload cannot add or remove the layer the socket \
                  was built with; the server keeps what it started with. Restart to apply it."

@@ -27,8 +27,9 @@ pub(crate) const TYPES: &[u64] = &[FLOW, REPORT];
 /// One control message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Message {
-    /// From the server, once and first: the number of the flow it registered for the connection.
-    Flow(u64),
+    /// From the server, once and first: the number of the flow it registered for the connection,
+    /// and the salt its keys are expanded with.
+    Flow { number: u64, salt: u64 },
     /// From either end: the repairs per full burst this end asks of the other, 0 to 32 with a
     /// larger count read as 32. A client's carries the ceiling it asks for what it receives, which
     /// a server's leaves out.
@@ -51,7 +52,7 @@ impl Message {
     /// `Writer::send_data_in_place` takes it.
     pub(crate) fn encode(self) -> BytesMut {
         let (capsule_type, fields) = match self {
-            Self::Flow(number) => (FLOW, vec![number]),
+            Self::Flow { number, salt } => (FLOW, vec![number, salt]),
             Self::Report { repairs, ceiling } => {
                 let mut fields = vec![u64::from(repairs)];
                 fields.extend(
@@ -73,12 +74,15 @@ impl Message {
     }
 
     /// The message a capsule of `capsule_type` with `value` carries, or `None` for a value too
-    /// short for its fields. A REPORT that ends after its count, or after the depth, has no
-    /// ceiling.
+    /// short for its fields: a FLOW needs its number and its salt. A REPORT that ends after its
+    /// count, or after the depth, has no ceiling.
     pub(crate) fn decode(capsule_type: u64, mut value: Bytes) -> Option<Self> {
         let first = take_varint(&mut value)?;
         match capsule_type {
-            FLOW => Some(Self::Flow(first)),
+            FLOW => Some(Self::Flow {
+                number: first,
+                salt: take_varint(&mut value)?,
+            }),
             REPORT => {
                 let repairs = u8::try_from(first.min(u64::from(crate::fec::MOST))).ok()?;
                 let saturated = |field: u64| u32::try_from(field).unwrap_or(u32::MAX);
@@ -148,7 +152,10 @@ mod tests {
             rate: 1_000_000,
         };
         let messages = [
-            Message::Flow(4095),
+            Message::Flow {
+                number: 4095,
+                salt: (1 << 62) - 1,
+            },
             Message::Report {
                 repairs: 0,
                 ceiling: Some(ceiling),
@@ -165,7 +172,10 @@ mod tests {
     #[test]
     fn fields_past_the_known_ones_are_ignored() {
         let (kind, value) = capsule(FLOW, &[7, 1, 2]);
-        assert_eq!(Message::decode(kind, value), Some(Message::Flow(7)));
+        assert_eq!(
+            Message::decode(kind, value),
+            Some(Message::Flow { number: 7, salt: 1 })
+        );
         let (kind, value) = capsule(REPORT, &[8, 100, 10, 99]);
         assert_eq!(
             Message::decode(kind, value),
@@ -179,8 +189,8 @@ mod tests {
         );
     }
 
-    /// A value too short for its first field is ignored whole, a count above 32 reads as 32, and a
-    /// ceiling past `u32::MAX` as `u32::MAX`.
+    /// A value too short for the fields its type must have is ignored whole, a count above 32
+    /// reads as 32, and a ceiling past `u32::MAX` as `u32::MAX`.
     #[test]
     fn a_short_value_is_ignored_and_a_large_count_is_32() {
         for capsule_type in TYPES {
@@ -191,6 +201,12 @@ mod tests {
                 None
             );
         }
+        let (kind, value) = capsule(FLOW, &[7]);
+        assert_eq!(
+            Message::decode(kind, value),
+            None,
+            "a FLOW without its salt"
+        );
         let (kind, value) = capsule(REPORT, &[1000, 100]);
         assert_eq!(
             Message::decode(kind, value),

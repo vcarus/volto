@@ -1,15 +1,16 @@
 //! Forward error correction between `bauta` and the server (D150), and the server's behaviour
 //! towards a peer that does not ask for it (D139).
 //!
-//! The raw-stream tests read the server's answers byte for byte. They never open a flow: a raw
-//! client does not take the trailer off what the server sends once a flow exists, so the server's
-//! side of a flow is tested in `conn`'s unit tests instead. The end-to-end tests put a `bauta` in
-//! front of a server through a relay that records every datagram, so a test reads the trailer off
-//! the wire.
+//! The raw-stream tests read the server's answers byte for byte. A raw client never opens a flow,
+//! since it does not take the trailer off what the server sends on one, so the server's side of a
+//! flow is tested in `conn`'s unit tests instead; but one raw client runs from the address of a
+//! `bauta`'s flow. The end-to-end tests put a `bauta` in front of a server through a relay that
+//! records every datagram, so a test reads the trailer off the wire.
 
 mod common;
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,8 +24,8 @@ use common::rawstream::{
 };
 use common::{
     ALLOW_PRIVATE, Leg, Relayed, SharedBuffer, TIMEOUT, TempDir, TestServer, auth_section,
-    basic_credentials, connect_quic, field_text, numeric_field, spawn_echo_target,
-    spawn_tcp_target, spawn_udp_echo_target, udp_relay,
+    basic_credentials, client_endpoint, connect_quic, field_text, finish_connect, numeric_field,
+    spawn_echo_target, spawn_tcp_target, spawn_udp_echo_target, udp_relay,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use volto::quicapi;
@@ -58,6 +59,25 @@ async fn raw_connection(
     fec: bool,
 ) -> (quicapi::Endpoint, quicapi::Connection, quicapi::SendStream) {
     let (endpoint, connection) = connect_quic(server).await;
+    with_settings(endpoint, connection, fec).await
+}
+
+/// [`raw_connection`] to `server` through `via`, which forwards to it.
+async fn raw_connection_via(
+    server: &TestServer,
+    via: SocketAddr,
+) -> (quicapi::Endpoint, quicapi::Connection, quicapi::SendStream) {
+    let endpoint = client_endpoint(&server.ca, &["h3"]);
+    let connection = finish_connect(&endpoint, via).await.expect("handshake");
+    with_settings(endpoint, connection, false).await
+}
+
+/// The control stream of `connection`, as [`raw_connection`] opens it, with what it holds.
+async fn with_settings(
+    endpoint: quicapi::Endpoint,
+    connection: quicapi::Connection,
+    fec: bool,
+) -> (quicapi::Endpoint, quicapi::Connection, quicapi::SendStream) {
     let mut pairs = vec![(SETTINGS_H3_DATAGRAM, 1)];
     if fec {
         pairs.push((SETTING_VOLTO_FEC, 1));
@@ -103,9 +123,19 @@ fn status((kind, payload): &(u64, Vec<u8>)) -> String {
 /// CONNECT-UDP, a request for forward error correction, and each of the last with wrong
 /// credentials.
 async fn answers_without_the_identifier(server: &TestServer) -> Vec<(u64, Vec<u8>)> {
+    answers_on(raw_connection(server, false).await).await
+}
+
+/// [`answers_without_the_identifier`] on `connection`.
+async fn answers_on(
+    (_endpoint, connection, _control): (
+        quicapi::Endpoint,
+        quicapi::Connection,
+        quicapi::SendStream,
+    ),
+) -> Vec<(u64, Vec<u8>)> {
     let tcp = spawn_echo_target().await.to_string();
     let udp = spawn_udp_echo_target().await;
-    let (_endpoint, connection, _control) = raw_connection(server, false).await;
     let good = basic_credentials(USER.0, USER.1);
     let bad = basic_credentials(USER.0, "wrong");
     let connect = |credentials: &str| {
@@ -144,14 +174,50 @@ async fn answers_without_the_identifier(server: &TestServer) -> Vec<(u64, Vec<u8
 
 /// A client that does not send our identifier gets the same bytes from a server with `fec` on as
 /// from one with it off, for every kind of request, our own protocol and wrong credentials
-/// included.
+/// included. With `fec` on it asks twice: once from an address of its own, and once from the
+/// address of a flow whose `bauta` went silent, which the server still holds, so the server sends
+/// to that address what it frames for the flow and what it does not.
 #[tokio::test]
 async fn a_client_without_the_identifier_is_answered_the_same_byte_for_byte() {
     let off = answers_without_the_identifier(&raw_server(false).await).await;
-    let on = answers_without_the_identifier(&raw_server(true).await).await;
+    let server = raw_server(true).await;
+    let on = answers_without_the_identifier(&server).await;
     let statuses: Vec<String> = off.iter().map(status).collect();
     assert_eq!(statuses, ["200", "200", "501", "407", "407"]);
     assert_eq!(on, off);
+
+    let silent = Arc::new(AtomicBool::new(false));
+    let record: Record = Arc::default();
+    let relay = udp_relay(server.addr, {
+        let (silent, record) = (silent.clone(), record.clone());
+        move |leg, datagram| {
+            record
+                .lock()
+                .expect("the record")
+                .push((leg, datagram.to_vec(), true));
+            if leg == Leg::FromClient && silent.load(Ordering::Relaxed) {
+                Relayed::Drop
+            } else {
+                Relayed::Forward
+            }
+        }
+    })
+    .await;
+    let bauta = masked_bauta(relay.addr, &server, true, USER.1).await;
+    let target = spawn_echo_target().await;
+    tokio::time::timeout(TIMEOUT * 3, async {
+        while trailers(&record, Leg::FromServer).is_empty() {
+            echo_through(&bauta, target, 200_000).await;
+        }
+    })
+    .await
+    .expect("the server frames for the flow");
+    // Its close is dropped, so the server holds the flow at the relay's address.
+    silent.store(true, Ordering::Relaxed);
+    stop(bauta).await;
+    silent.store(false, Ordering::Relaxed);
+    let from_the_flow = answers_on(raw_connection_via(&server, relay.addr).await).await;
+    assert_eq!(from_the_flow, off);
 }
 
 /// A client that sends our identifier and a request without valid credentials gets the answer any
@@ -220,7 +286,8 @@ async fn recording_relay(server: SocketAddr, lose_one_in: usize) -> (common::Rel
 }
 
 /// The flow number in the trailer of `datagram` under [`OBFUSCATION_KEY`], read off the datagram as
-/// it was on the wire: the trailer is outside the mask.
+/// it was on the wire: the trailer is outside the mask. Only a source's trailer is read, and its
+/// check is not verified, so about one datagram in 2^27 without a trailer reads as one.
 fn trailer(datagram: &[u8]) -> Option<u16> {
     let key = {
         use serde::Deserialize as _;
@@ -242,10 +309,10 @@ fn trailers(record: &Record, leg: Leg) -> Vec<u16> {
         .collect()
 }
 
-/// A masked `bauta` in front of `addr`, with `fec` as given.
-async fn masked_bauta(addr: SocketAddr, server: &TestServer, fec: bool) -> Bauta {
+/// A masked `bauta` in front of `addr`, with `fec` as given, that authenticates with `password`.
+async fn masked_bauta(addr: SocketAddr, server: &TestServer, fec: bool, password: &str) -> Bauta {
     let text = with_obfuscation(
-        &config_text(addr, &server.ca, "unused", "127.0.0.1:0"),
+        &config_text(addr, &server.ca, password, "127.0.0.1:0"),
         OBFUSCATION_KEY,
     );
     let text = if fec {
@@ -358,7 +425,7 @@ async fn both_ends_on_protect_the_connection_both_ways() {
     let server = open_server(true).await;
     let (relay, record) = recording_relay(server.addr, 20).await;
     let mark = log.mark();
-    let bauta = masked_bauta(relay.addr, &server, true).await;
+    let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
     let tcp = spawn_echo_target().await;
     let udp = spawn_udp_echo_target().await;
 
@@ -402,7 +469,7 @@ async fn a_protected_download_stays_within_1436_bytes_on_the_wire() {
     let server = open_server(true).await;
     let (relay, record) = recording_relay(server.addr, 20).await;
     let mark = log.mark();
-    let bauta = masked_bauta(relay.addr, &server, true).await;
+    let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
     download_through(&bauta, 4_000_000).await;
     stop(bauta).await;
     let client = log
@@ -450,7 +517,7 @@ async fn a_client_with_fec_works_with_a_server_without_it() {
     let server = open_server(false).await;
     let (relay, record) = recording_relay(server.addr, 0).await;
     let mark = log.mark();
-    let bauta = masked_bauta(relay.addr, &server, true).await;
+    let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
     echo_through(&bauta, spawn_echo_target().await, 100_000).await;
     log.wait_for_line(
         mark,
@@ -477,7 +544,7 @@ async fn a_client_without_fec_is_served_unprotected_by_a_server_with_it() {
     let server = open_server(true).await;
     let (relay, record) = recording_relay(server.addr, 0).await;
     let mark = log.mark();
-    let bauta = masked_bauta(relay.addr, &server, false).await;
+    let bauta = masked_bauta(relay.addr, &server, false, "unused").await;
     echo_through(&bauta, spawn_echo_target().await, 100_000).await;
     assert!(trailers(&record, Leg::FromClient).is_empty());
     assert!(trailers(&record, Leg::FromServer).is_empty());

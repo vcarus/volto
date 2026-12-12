@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
-use super::fec::{Flows, Protected};
+use super::fec::Flows;
 use super::reload::{ConfigSwap, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{RequestedBuffers, SocketBuffers, warn_if_fd_budget_is_tight};
@@ -112,9 +112,9 @@ impl Server {
     /// With `[server] obfuscation_key`, the layer of `obfuscation` sits between the runtime's
     /// socket and the gate, and the endpoint's connection ID generator is keyed with the value that
     /// layer tells the server's own connection IDs by. Without the key neither is built. With
-    /// `[server] fec` as well, the layer of `fec` sits under the mask: it adds its trailer to the
-    /// masked datagram, and the trailer masks its own fields. Without the key the stack is the one
-    /// before it.
+    /// `[server] fec` as well, the mask holds the layer of `fec` over the runtime's socket and hands
+    /// it only the datagrams it masked: the layer adds its trailer to a masked datagram, and the
+    /// trailer masks its own fields. Without the key the stack is the one before it.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
         let (quic_config, ech, policy) = server_config(&config)?;
         // The other copy, the one every accept runs a connection on. Taken here so the slot and the
@@ -143,19 +143,17 @@ impl Server {
         let obfuscation_keys = obfuscation
             .as_ref()
             .map(|key| Arc::new(obfuscation::Keys::new(key)));
-        // Validation refuses `fec` without the key, so the layer exists only under a mask.
+        // Validation refuses `fec` without the key, so the layer exists only under a mask. Its
+        // datagrams stay within `mtu_upper_bound` with the trailer, and a reload moves that bound.
         let fec = obfuscation_keys
             .as_ref()
             .filter(|_| config.server.fec)
-            .map(|keys| Flows::new(keys.clone()));
-        let socket: Arc<dyn quicapi::AsyncUdpSocket> = match &fec {
-            None => socket,
-            Some(flows) => Arc::new(Protected::new(socket, flows.clone())),
-        };
+            .map(|keys| Flows::new(keys.clone(), config.limits.mtu_upper_bound().into()));
         let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation_keys {
             None => (socket, None),
             Some(keys) => {
-                let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone())?;
+                let (masked, own_cids) =
+                    obfuscation::Obfuscated::server(socket, keys.clone(), fec.clone())?;
                 (Arc::new(masked), Some(own_cids))
             }
         };
@@ -234,7 +232,7 @@ impl Server {
             requested_buffers: self.requested_buffers,
             listen: self.listen,
             obfuscation: self.obfuscation.clone(),
-            fec: self.fec.is_some(),
+            fec: self.fec.clone(),
         }
     }
 

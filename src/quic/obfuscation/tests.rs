@@ -618,7 +618,7 @@ fn masked_server() -> (crate::quicapi::Endpoint, crate::quicapi::ClientConfig) {
     let socket = runtime
         .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").expect("bind"))
         .expect("wrap");
-    let (masked, own) = Obfuscated::server(socket, keys()).expect("the layer");
+    let (masked, own) = Obfuscated::server(socket, keys(), None).expect("the layer");
     let server = crate::quicapi::Endpoint::new_with_abstract_socket(
         crate::quic::cid::endpoint_config(Some(own)),
         Some(server_config),
@@ -784,7 +784,7 @@ impl AsyncUdpSocket for Capture {
 /// What a socket under `side` sends for `contents` in `segment_size`s.
 fn sent(side: Side, contents: &[u8], segment_size: Option<usize>) -> Vec<u8> {
     let capture = Arc::new(Capture::default());
-    let socket = Obfuscated::new(capture.clone(), keys(), side);
+    let socket = Obfuscated::new(capture.clone(), keys(), side, None);
     let source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
     socket
         .try_send(&Transmit {
@@ -856,6 +856,44 @@ fn a_gso_transmit_keeps_its_segment_size_and_each_segment_its_own_tail() {
         .flat_map(|segment| masked(segment))
         .collect();
     assert_eq!(sent, want);
+}
+
+/// With a flow of forward error correction registered for [`PEER`], the server frames a transmit
+/// to that address only when it masked it. A short header for a connection ID that is not
+/// `bauta`'s goes out byte for byte as it came, and takes no sequence number: a client that reuses
+/// the address of a `bauta` whose connection died is served as if no flow existed. A short header
+/// for one of `bauta`'s goes out masked and framed.
+#[tokio::test]
+async fn the_server_frames_only_what_it_masked() {
+    use crate::quic::fec::{TRAILER_LEN, flow_of};
+
+    let flows = Flows::new(keys(), 1500);
+    let flow = flows.assign().expect("a free number");
+    flow.set_peer(PEER);
+    let capture = Arc::new(Capture::default());
+    let socket = Obfuscated::new(capture.clone(), keys(), server_side(), Some(flows));
+    let send = |contents: &[u8]| {
+        let transmit = Transmit {
+            destination: PEER,
+            ecn: None,
+            contents,
+            segment_size: None,
+            src_ip: None,
+        };
+        socket.try_send(&transmit).expect("the send");
+        let sent = capture.0.lock().expect("the record").take();
+        sent.expect("a transmit").contents
+    };
+    let mut other = HashedConnectionIdGenerator::from_key(0xbad);
+    let plain = short(&other.generate_cid(), 60);
+    assert_eq!(send(&plain), plain);
+    assert_eq!(flow.tally().counts().sources_sent, 0, "no sequence number");
+    let ours = short(&client_cid(), 60);
+    let sent = send(&ours);
+    assert_eq!(sent.len(), ours.len() + TRAILER_LEN);
+    assert_eq!(sent[..ours.len()], masked(&ours));
+    assert_eq!(flow_of(&keys(), &sent), Some(flow.number()));
+    assert_eq!(flow.tally().counts().sources_sent, 1);
 }
 
 #[test]

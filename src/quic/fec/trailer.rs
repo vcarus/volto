@@ -1,5 +1,5 @@
-//! The 14 bytes at the end of every datagram of a protected flow: what they say, and how the
-//! receiver tells them from the end of any other datagram.
+//! The 14 bytes at the end of every datagram of a protected flow: what they say, the keys they are
+//! sealed under, and how the receiver tells them from the end of any other datagram.
 
 use aws_lc_rs::cipher::{EncryptingKey, EncryptionContext};
 
@@ -105,44 +105,103 @@ impl Fields {
     }
 }
 
+/// The end whose datagrams a [`Direction`]'s keys seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Server,
+    Client,
+}
+
+/// The keys of what one end sends on one flow: the check of its trailers and the mask of its
+/// repairs' bodies. They are expanded from the obfuscation key with the flow's salt, which the
+/// server draws for every flow it assigns, and a label per end, so no two flows and no two
+/// directions share a key. Only the fields of a trailer are masked under a key every flow shares,
+/// since the receiver reads the flow number before it knows the flow.
+pub(super) struct Direction {
+    check: EncryptingKey,
+    body: EncryptingKey,
+}
+
+impl Direction {
+    /// The keys of what `origin` sends on the flow of `salt`, under the obfuscation key of `keys`.
+    pub(super) fn new(keys: &Keys, salt: u64, origin: Origin) -> Self {
+        let (check, body): (&[u8], &[u8]) = match origin {
+            Origin::Server => (
+                b"volto fec check from the server",
+                b"volto fec body from the server",
+            ),
+            Origin::Client => (
+                b"volto fec check from the client",
+                b"volto fec body from the client",
+            ),
+        };
+        Self {
+            check: keys.fec_flow_key(salt, check),
+            body: keys.fec_flow_key(salt, body),
+        }
+    }
+}
+
 /// Appends to `out` the datagram of `body` under `fields`, which is at least [`NONCE_LEN`] bytes
-/// long: a source's body as it is, a repair's body masked ([`mask_body`]), then the trailer sealed
-/// over what was appended.
-pub(super) fn frame(keys: &Keys, body: &[u8], fields: Fields, out: &mut Vec<u8>) {
+/// long, as the end of `direction` sends it: a source's body as it is, a repair's body masked
+/// ([`mask_body`]), then the trailer sealed over what was appended, its fields masked under `keys`.
+pub(super) fn frame(
+    keys: &Keys,
+    direction: &Direction,
+    body: &[u8],
+    fields: Fields,
+    out: &mut Vec<u8>,
+) {
     let start = out.len();
     out.extend_from_slice(body);
+    frame_from(keys, direction, out, start, fields);
+}
+
+/// Frames in place the body that `out` holds from `start` on, as [`frame`] frames a body it
+/// copies.
+pub(super) fn frame_from(
+    keys: &Keys,
+    direction: &Direction,
+    out: &mut Vec<u8>,
+    start: usize,
+    fields: Fields,
+) {
     let framed = &mut out[start..];
-    mask_body(keys, fields, framed);
-    let trailer = seal(keys, framed, fields);
+    mask_body(direction, fields, framed);
+    let trailer = seal(keys, direction, framed, fields);
     out.extend_from_slice(&trailer);
 }
 
-/// XORs a repair's body with the AES-256-CTR keystream, under a key of its own, whose IV is the
-/// trailer's packed bytes followed by eight zero bytes; a source's body is left as it is. The same
-/// call masks and unmasks.
+/// XORs a repair's body with the AES-256-CTR keystream, under the body key of its flow and
+/// direction, whose IV is the trailer's packed bytes followed by eight zero bytes; a source's body
+/// is left as it is. The same call masks and unmasks.
 ///
 /// Unmasked, a repair's body is a fixed combination of its window's datagrams with public
 /// coefficients, which an observer who has those datagrams could verify; masked, it has no
-/// structure. The IV names the flow, the window's first sequence number and size, the index and
-/// the length field. Within one pass of a flow's sequence space no two repairs share the first
-/// three: the window of a close ends with the burst's last source, which no other close has, so
-/// first and size together name the close, and the index names the repair within it. Under one
-/// key the IV repeats only when a flow's sequence numbers wrap or a later flow under the same
-/// number reaches the same sequence number.
-pub(super) fn mask_body(keys: &Keys, fields: Fields, body: &mut [u8]) {
+/// structure. The IV names the window's first sequence number and size, the index and the length
+/// field. Within one pass of a flow's sequence space no two repairs share the first three: the
+/// window of a close ends with the burst's last source, which no other close has, so first and
+/// size together name the close, and the index names the repair within it.
+///
+/// What remains: under one key the IV repeats only after the 25-bit sequence space of the flow's
+/// direction wraps, and only for a window with the same first source, size, index and length
+/// field. That is accepted. The mask hides the code's structure and protects no secret: the
+/// sources are QUIC ciphertext.
+pub(super) fn mask_body(direction: &Direction, fields: Fields, body: &mut [u8]) {
     if matches!(fields.kind, Kind::Repair { .. }) {
         let mut iv = [0; NONCE_LEN];
         iv[..MASKED].copy_from_slice(&fields.pack());
-        keystream(&keys.fec_body, iv, body);
+        keystream(&direction.body, iv, body);
     }
 }
 
 /// The trailer of `body`, which is at least [`NONCE_LEN`] bytes long and ends in its nonce.
 ///
-/// The packed bytes are XORed with the keystream of the nonce under one key. The check is the
-/// keystream, under the other key, of the nonce XORed with the packed bytes and eight zero bytes:
-/// it binds them and the nonce, and the same fields under two nonces give two unrelated trailers.
-fn seal(keys: &Keys, body: &[u8], fields: Fields) -> [u8; TRAILER_LEN] {
+/// The packed bytes are XORed with the keystream of the nonce under the fields key. The check is
+/// the keystream, under the direction's check key, of the nonce XORed with the packed bytes and
+/// eight zero bytes: it binds them and the nonce, and the same fields under two nonces give two
+/// unrelated trailers.
+fn seal(keys: &Keys, direction: &Direction, body: &[u8], fields: Fields) -> [u8; TRAILER_LEN] {
     debug_assert!(fields.flow < FLOWS);
     let nonce = nonce(body).expect("the body holds a nonce");
     let plain = fields.pack();
@@ -150,20 +209,36 @@ fn seal(keys: &Keys, body: &[u8], fields: Fields) -> [u8; TRAILER_LEN] {
     let (masked, check) = trailer.split_at_mut(MASKED);
     masked.copy_from_slice(&plain);
     keystream(&keys.fec_fields, nonce, masked);
-    check.copy_from_slice(&check_of(keys, nonce, plain));
+    check.copy_from_slice(&check_of(direction, nonce, plain));
     trailer
 }
 
-/// The fields of `datagram`'s trailer, or `None` when its check fails: the datagram has no trailer.
-pub(super) fn open(keys: &Keys, datagram: &[u8]) -> Option<Fields> {
+/// The fields `datagram`'s last [`TRAILER_LEN`] bytes give under the fields key alone, unchecked;
+/// `None` when they unpack to none. A datagram with no trailer gives fields about half the time.
+pub(super) fn read(keys: &Keys, datagram: &[u8]) -> Option<Fields> {
+    let (nonce, masked, _) = parts(datagram)?;
+    let mut plain = masked;
+    keystream(&keys.fec_fields, nonce, &mut plain);
+    Fields::unpack(plain)
+}
+
+/// Whether `datagram` ends in the trailer of `fields`, which [`read`] gave, sealed under
+/// `direction`. A random datagram passes once in 2^48.
+pub(super) fn verify(direction: &Direction, datagram: &[u8], fields: Fields) -> bool {
+    parts(datagram)
+        .is_some_and(|(nonce, _, check)| check_of(direction, nonce, fields.pack()) == check)
+}
+
+/// The nonce, the masked bytes and the check of a datagram long enough to end in a trailer.
+fn parts(datagram: &[u8]) -> Option<([u8; NONCE_LEN], [u8; MASKED], [u8; CHECK])> {
     let body = datagram.len().checked_sub(TRAILER_LEN)?;
     let (body, trailer) = datagram.split_at(body);
-    let nonce = nonce(body)?;
     let (masked, check) = trailer.split_at(MASKED);
-    let mut plain: [u8; MASKED] = masked.try_into().ok()?;
-    keystream(&keys.fec_fields, nonce, &mut plain);
-    (check_of(keys, nonce, plain) == check).then_some(())?;
-    Fields::unpack(plain)
+    Some((
+        nonce(body)?,
+        masked.try_into().ok()?,
+        check.try_into().ok()?,
+    ))
 }
 
 /// The last [`NONCE_LEN`] bytes of `body`.
@@ -172,13 +247,13 @@ fn nonce(body: &[u8]) -> Option<[u8; NONCE_LEN]> {
     body[start..].try_into().ok()
 }
 
-fn check_of(keys: &Keys, nonce: [u8; NONCE_LEN], plain: [u8; MASKED]) -> [u8; CHECK] {
+fn check_of(direction: &Direction, nonce: [u8; NONCE_LEN], plain: [u8; MASKED]) -> [u8; CHECK] {
     let mut iv = nonce;
     for (byte, field) in iv.iter_mut().zip(plain) {
         *byte ^= field;
     }
     let mut check = [0; CHECK];
-    keystream(&keys.fec_check, iv, &mut check);
+    keystream(&direction.check, iv, &mut check);
     check
 }
 

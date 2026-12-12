@@ -266,9 +266,14 @@ async fn connected() -> (Client, h3api::Connection, Context) {
 
 /// The configuration a test connection is accepted under.
 fn generation() -> Arc<tunnel::Generation> {
-    let config: crate::config::Config = toml::from_str(
-        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n",
-    )
+    generation_with("")
+}
+
+/// [`generation`] with `extra` appended to its configuration text.
+fn generation_with(extra: &str) -> Arc<tunnel::Generation> {
+    let config: crate::config::Config = toml::from_str(&format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n{extra}"
+    ))
     .expect("the test configuration must parse");
     Arc::new(tunnel::Generation::new(Arc::new(config)))
 }
@@ -401,7 +406,7 @@ async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
     );
 }
 
-/// The first capsule on `reader`, which must be FLOW: the flow's number.
+/// The first capsule on `reader`, which must be FLOW: the flow's number, which its salt follows.
 async fn flow_number(reader: &mut h3api::Reader) -> u64 {
     let mut chunk = tokio::time::timeout(PROMPTLY, reader.recv_data())
         .await
@@ -459,7 +464,7 @@ async fn a_connection_has_one_flow_at_a_time_and_its_stream_ends_it() {
     let mut reader = answered.tunnel.expect("the stream's receiving half");
     let number = flow_number(&mut reader).await;
     let number = u16::try_from(number).expect("a flow number");
-    assert!(flows.join(number).is_none(), "the server holds the flow");
+    assert!(flows.join(number, 0).is_none(), "the server holds the flow");
     assert!(counts.fec().is_some(), "the closing line reads the flow");
 
     let (_second, refused) = ask().await;
@@ -468,7 +473,7 @@ async fn a_connection_has_one_flow_at_a_time_and_its_stream_ends_it() {
     writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
     reader.stop_receiving(h3api::Code::H3_REQUEST_CANCELLED);
     tokio::time::timeout(PROMPTLY, async {
-        while flows.join(number).is_none() {
+        while flows.join(number, 0).is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -479,5 +484,85 @@ async fn a_connection_has_one_flow_at_a_time_and_its_stream_ends_it() {
     assert_eq!(answered.status, Status::OK);
     let mut reader = answered.tunnel.expect("the stream's receiving half");
     let _ = flow_number(&mut reader).await;
+    assert!(quic.close_reason().is_none(), "the connection goes on");
+}
+
+/// With every flow number taken, a request for a flow gets 503, and the connection and a tunnel it
+/// already carries go on.
+#[tokio::test]
+async fn a_request_for_a_flow_when_every_number_is_taken_gets_503() {
+    let flows = Flows::for_tests();
+    let taken: Vec<_> = std::iter::from_fn(|| flows.assign()).collect();
+    assert_eq!(taken.len(), 2048);
+    let echo = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a listener");
+    let target = echo.local_addr().expect("its address");
+    tokio::spawn(async move {
+        let (mut stream, _) = echo.accept().await.expect("the tunnel's connection");
+        let (mut read, mut write) = stream.split();
+        let _ = tokio::io::copy(&mut read, &mut write).await;
+    });
+    let (quic, server) = crate::quic::tests::default_loopback_pair().await;
+    let (_trigger, shutdown) = crate::shutdown::channel();
+    let _handled = tokio::spawn(handle(
+        server,
+        generation_with("[security]\nallow_private_networks = true\n"),
+        shutdown,
+        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        Arc::default(),
+        Counts::default(),
+        AuthGate::closed(),
+        Some(flows.clone()),
+    ));
+    let client = h3api::ClientConnection::handshake(
+        quic.clone(),
+        PROMPTLY,
+        crate::quic::SEND_WINDOW,
+        Arc::default(),
+        true,
+    )
+    .await
+    .expect("the client handshake");
+    let (mut writer, pending) = client
+        .connect(&target.to_string(), &h3api::Fields::new())
+        .await
+        .expect("the CONNECT");
+    let answered = tokio::time::timeout(PROMPTLY, pending.response())
+        .await
+        .expect("the answer in time")
+        .expect("an answer");
+    assert_eq!(answered.status, Status::OK);
+    let mut tunnel = answered.tunnel.expect("the tunnel's receiving half");
+
+    let refused = client
+        .extended_connect(fec::PROTOCOL, "localhost", "/", &h3api::Fields::new())
+        .await
+        .expect("the request");
+    let refused = tokio::time::timeout(PROMPTLY, refused.response.response())
+        .await
+        .expect("the answer in time")
+        .expect("an answer");
+    assert_eq!(refused.status, Status::SERVICE_UNAVAILABLE);
+
+    writer
+        .send_data_in_place(
+            [&[0; h3api::DATA_HEADER_ROOM][..], b"still here"]
+                .concat()
+                .as_slice()
+                .into(),
+        )
+        .await
+        .expect("the tunnel's write");
+    let mut echoed = Vec::new();
+    while echoed.len() < 10 {
+        let chunk = tokio::time::timeout(PROMPTLY, tunnel.recv_data())
+            .await
+            .expect("the echo in time")
+            .expect("a chunk")
+            .expect("not the end");
+        echoed.extend_from_slice(&chunk);
+    }
+    assert_eq!(echoed, b"still here");
     assert!(quic.close_reason().is_none(), "the connection goes on");
 }
