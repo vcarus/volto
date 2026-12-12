@@ -1,12 +1,14 @@
-//! The encoder and the decoder together: the code's recovery from any k survivors, and a long run
-//! under the loss of recorded lines. Also the helpers the other test modules of `fec` share.
+//! The encoder and the decoder together: against an oracle of their own over random traffic and
+//! over every loss pattern of small bursts, the reach of the window, the keys, the recorded lines
+//! and the speed of both. Also the helpers the other test modules of `fec` share.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::time::{Duration, Instant};
 
-use proptest::prelude::*;
-
+use super::code::key;
 use super::encoder::Encoder;
-use super::{Decoder, MAX_DATAGRAM, MAX_K, add, distance};
+use super::gf::{inverse, mul};
+use super::{Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, SEQ_MASK, add, distance};
 
 /// A splitmix64 generator, so a test's inputs follow from its seed.
 pub(super) struct Rng(u64);
@@ -30,6 +32,11 @@ impl Rng {
         range.start() + usize::try_from(self.next() % span).expect("below a usize")
     }
 
+    /// Whether an event of `per_mille` per mille happens.
+    fn chance(&mut self, per_mille: u64) -> bool {
+        self.next() % 1000 < per_mille
+    }
+
     /// A datagram of mixed length: the shortest, the longest, or anything between.
     pub(super) fn datagram(&mut self) -> Vec<u8> {
         let len = match self.next() % 4 {
@@ -37,8 +44,18 @@ impl Rng {
             1 => MAX_DATAGRAM,
             _ => self.within(1..=MAX_DATAGRAM),
         };
+        self.bytes(len)
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| self.next().to_le_bytes()[0]).collect()
     }
+}
+
+/// The symbol of `datagram` without padding, written here rather than taken from the code.
+pub(super) fn symbol_of(datagram: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(datagram.len()).expect("at most MAX_DATAGRAM");
+    [&len.to_be_bytes(), datagram].concat()
 }
 
 /// The fates of a fixture file, `1` arrived and `0` lost.
@@ -56,60 +73,250 @@ pub(super) fn fixture(name: &str) -> Vec<bool> {
         .collect()
 }
 
-/// A receiver that checks what the decoder hands out against what was sent.
+/// A datagram the sender sent: a source by its position from the first, or a repair with the
+/// position of its window's first source.
+#[derive(Clone)]
+enum Sent {
+    Source(usize),
+    Repair {
+        first: usize,
+        size: u8,
+        index: u8,
+        symbol: Vec<u8>,
+    },
+}
+
+/// A sender: the encoder under a clock the test moves, from sequence number `start`.
+struct Sender<'a> {
+    encoder: Encoder,
+    datagrams: &'a [Vec<u8>],
+    start: u32,
+    /// The position of the next source.
+    next: usize,
+    now: Instant,
+    age: Duration,
+    sent: Vec<Sent>,
+}
+
+impl<'a> Sender<'a> {
+    fn new(datagrams: &'a [Vec<u8>], start: u32, age: Duration) -> Self {
+        Self {
+            encoder: Encoder::default(),
+            datagrams,
+            start,
+            next: 0,
+            now: Instant::now(),
+            age,
+            sent: Vec::new(),
+        }
+    }
+
+    fn seq(&self, position: usize) -> u32 {
+        add(self.start, u32::try_from(position).expect("small"))
+    }
+
+    /// Sends the next source outside any burst.
+    fn unprotected(&mut self) {
+        self.sent.push(Sent::Source(self.next));
+        self.next += 1;
+    }
+
+    /// Sends the next `count` sources as one burst that plans `planned`, `spacing` apart, and
+    /// closes it after the last.
+    fn burst(&mut self, count: usize, planned: u8, mut spacing: impl FnMut() -> Duration) {
+        self.encoder.open(planned);
+        for _ in 0..count {
+            let n = self.next;
+            self.encoder.push(self.seq(n), &self.datagrams[n], self.now);
+            self.sent.push(Sent::Source(n));
+            self.next += 1;
+            self.now += spacing();
+        }
+        for repair in self.encoder.close(self.now, self.age) {
+            let first = usize::try_from(distance(self.start, repair.first)).expect("small");
+            self.sent.push(Sent::Repair {
+                first,
+                size: repair.size,
+                index: repair.index,
+                symbol: repair.symbol.to_vec(),
+            });
+        }
+    }
+}
+
+/// What the decoder must have recovered, computed apart from it: the span over GF(2^8) of the
+/// sources that arrived, each a row naming its own position, and of the repairs, each a row of
+/// its coefficients, by elimination over positions counted from the first source.
+///
+/// It applies the decoder's reach as the decoder documents it: the newest position seen, the 128
+/// up to it, a source taken only within them, a repair only when its window is. A source is
+/// determined when its own row is in the span while it is within them.
+#[derive(Default)]
+struct Oracle {
+    newest: Option<usize>,
+    /// The rows of the span in echelon form, each under its lowest position.
+    rows: BTreeMap<usize, BTreeMap<usize, u8>>,
+    arrived: HashSet<usize>,
+    determined: HashSet<usize>,
+}
+
+impl Oracle {
+    const REACH: usize = 128;
+
+    fn source(&mut self, n: usize) {
+        self.advance(n);
+        if self.reaches(n) && self.arrived.insert(n) {
+            self.insert(BTreeMap::from([(n, 1)]));
+        }
+        self.settle();
+    }
+
+    /// Takes repair `index` of the window of `size` sources from `first`, whose newest is `last`.
+    fn repair(&mut self, first: usize, size: u8, index: u8, start: u32) {
+        let size = usize::from(size);
+        let last = first + size - 1;
+        self.advance(last);
+        if self.reaches(first) {
+            let seq = add(start, u32::try_from(last).expect("small"));
+            let mut drawn = vec![0; size];
+            super::code::coefficients(key(seq, index), &mut drawn);
+            self.insert((first..).zip(drawn).collect());
+        }
+        self.settle();
+    }
+
+    fn advance(&mut self, n: usize) {
+        self.newest = Some(self.newest.map_or(n, |newest| newest.max(n)));
+    }
+
+    fn reaches(&self, n: usize) -> bool {
+        self.newest
+            .is_some_and(|newest| n <= newest && newest - n < Self::REACH)
+    }
+
+    /// Adds `row` to the span.
+    fn insert(&mut self, mut row: BTreeMap<usize, u8>) {
+        while let Some((&lead, &c)) = row.first_key_value() {
+            let Some(under) = self.rows.get(&lead) else {
+                self.rows.insert(lead, row);
+                return;
+            };
+            let factor = mul(c, inverse(under[&lead]));
+            for (&n, &v) in under {
+                let entry = row.entry(n).or_insert(0);
+                *entry ^= mul(factor, v);
+                if *entry == 0 {
+                    row.remove(&n);
+                }
+            }
+        }
+    }
+
+    /// Whether the row of position `n` alone is in the span.
+    fn spans(&self, n: usize) -> bool {
+        let mut row = BTreeMap::from([(n, 1_u8)]);
+        while let Some((&lead, &c)) = row.first_key_value() {
+            let Some(under) = self.rows.get(&lead) else {
+                return false;
+            };
+            let factor = mul(c, inverse(under[&lead]));
+            for (&n, &v) in under {
+                let entry = row.entry(n).or_insert(0);
+                *entry ^= mul(factor, v);
+                if *entry == 0 {
+                    row.remove(&n);
+                }
+            }
+        }
+        true
+    }
+
+    fn settle(&mut self) {
+        let Some(newest) = self.newest else {
+            return;
+        };
+        for n in newest.saturating_sub(Self::REACH - 1)..=newest {
+            if !self.arrived.contains(&n) && !self.determined.contains(&n) && self.spans(n) {
+                self.determined.insert(n);
+            }
+        }
+    }
+}
+
+/// A receiver that checks what the decoder hands out against what was sent and, if it has one,
+/// against the oracle.
 struct Receiver<'a> {
     decoder: Decoder,
+    oracle: Option<Oracle>,
     sent: &'a [Vec<u8>],
     start: u32,
     /// Whether each datagram arrived or was recovered.
     got: Vec<bool>,
+    recovered: HashSet<usize>,
 }
 
 impl<'a> Receiver<'a> {
-    fn new(sent: &'a [Vec<u8>], start: u32) -> Self {
+    fn new(sent: &'a [Vec<u8>], start: u32, oracle: bool) -> Self {
         Self {
             decoder: Decoder::default(),
+            oracle: oracle.then(Oracle::default),
             sent,
             start,
             got: vec![false; sent.len()],
+            recovered: HashSet::new(),
         }
     }
 
-    fn position(&self, seq: u32) -> usize {
-        usize::try_from(distance(self.start, seq)).expect("a u32 fits a usize")
-    }
-
-    fn source(&mut self, seq: u32) {
-        let n = self.position(seq);
-        self.got[n] = true;
-        let recovered: Vec<(u32, Vec<u8>)> = self
-            .decoder
-            .source(seq, &self.sent[n])
-            .map(|(seq, datagram)| (seq, datagram.to_vec()))
-            .collect();
-        self.check(recovered);
-    }
-
-    fn repair(&mut self, first: u32, k: u8, index: u8, symbol: &[u8]) {
-        let recovered: Vec<(u32, Vec<u8>)> = self
-            .decoder
-            .repair(first, k, index, symbol)
-            .map(|(seq, datagram)| (seq, datagram.to_vec()))
-            .collect();
-        self.check(recovered);
-    }
-
-    fn check(&mut self, recovered: Vec<(u32, Vec<u8>)>) {
+    fn take(&mut self, datagram: &Sent) {
+        let recovered: Vec<(u32, Vec<u8>)> = match datagram {
+            &Sent::Source(n) => {
+                self.got[n] = true;
+                if let Some(oracle) = &mut self.oracle {
+                    oracle.source(n);
+                }
+                let seq = self.seq(n);
+                self.decoder
+                    .source(seq, &self.sent[n])
+                    .map(|(seq, datagram)| (seq, datagram.to_vec()))
+                    .collect()
+            }
+            Sent::Repair {
+                first,
+                size,
+                index,
+                symbol,
+            } => {
+                if let Some(oracle) = &mut self.oracle {
+                    oracle.repair(*first, *size, *index, self.start);
+                }
+                let first = self.seq(*first);
+                self.decoder
+                    .repair(first, *size, *index, symbol)
+                    .map(|(seq, datagram)| (seq, datagram.to_vec()))
+                    .collect()
+            }
+        };
         for (seq, datagram) in recovered {
-            let n = self.position(seq);
+            let n = usize::try_from(distance(self.start, seq)).expect("small");
             assert!(n < self.sent.len(), "recovered {seq}, which was never sent");
             assert!(
                 !self.got[n],
-                "recovered {seq}, which arrived or was recovered before"
+                "recovered {seq}, which arrived or was recovered"
             );
             assert_eq!(datagram, self.sent[n], "recovered {seq} wrong");
             self.got[n] = true;
+            self.recovered.insert(n);
         }
+        if let Some(oracle) = &self.oracle {
+            assert_eq!(
+                self.recovered, oracle.determined,
+                "the decoder and the oracle"
+            );
+        }
+    }
+
+    fn seq(&self, n: usize) -> u32 {
+        add(self.start, u32::try_from(n).expect("small"))
     }
 
     fn missing(&self) -> usize {
@@ -117,9 +324,224 @@ impl<'a> Receiver<'a> {
     }
 }
 
-/// Sends `sent` from sequence number `start` in blocks of the sizes `size` draws, each planning
-/// `repairs` when full, through a line on which the n-th datagram arrives when `fates` says so.
-/// Returns the sources neither arrived nor recovered.
+/// Random traffic over a lossy line that reorders: bursts of 1 to 32 sources, R from 1 to 32,
+/// sources outside any burst now and then, ages that cut the window, the sequence numbers across
+/// the wrap. After every delivery the decoder has handed out exactly what the oracle determines.
+#[test]
+fn the_decoder_recovers_exactly_what_the_oracle_determines() {
+    let ages = [0, 2, 10, 40, 1000].map(Duration::from_millis);
+    for seed in 0..9 {
+        let mut rng = Rng::new(seed);
+        let count = 2500;
+        let datagrams: Vec<Vec<u8>> = (0..count)
+            .map(|_| {
+                let len = rng.within(1..=120);
+                rng.bytes(len)
+            })
+            .collect();
+        let start = SEQ_MASK - u32::try_from(rng.within(0..=count)).expect("small");
+        let age = ages[rng.within(0..=ages.len() - 1)];
+        let mut sender = Sender::new(&datagrams, start, age);
+        while sender.next < count {
+            if rng.chance(30) {
+                sender.unprotected();
+                continue;
+            }
+            let size = rng.within(1..=MAX_BURST).min(count - sender.next);
+            let planned = u8::try_from(rng.within(1..=MAX_BURST)).expect("at most 32");
+            let spacing = || Duration::from_micros(500 * (seed % 5));
+            sender.burst(size, planned, spacing);
+        }
+        // Each datagram is lost at the seed's rate, and delayed by up to 24 places.
+        let loss = [50, 150, 300][usize::try_from(seed % 3).expect("small")];
+        let mut line: Vec<(usize, Sent)> = sender
+            .sent
+            .into_iter()
+            .enumerate()
+            .filter_map(|(place, sent)| {
+                (!rng.chance(loss)).then(|| (place + rng.within(0..=24), sent))
+            })
+            .collect();
+        line.sort_by_key(|(place, _)| *place);
+        let mut receiver = Receiver::new(&datagrams, start, true);
+        for (_, datagram) in &line {
+            receiver.take(datagram);
+        }
+        println!(
+            "seed {seed}: {} of {count} missing at {loss} per mille lost, age {age:?}",
+            receiver.missing()
+        );
+    }
+}
+
+/// A burst alone in its window, k sources and r repairs for k up to 6, under every loss pattern:
+/// the decoder recovers what the oracle says. Of the patterns that keep at least k of the k + r
+/// datagrams, the share left short of a source is printed and bounded.
+///
+/// The bound is ours. Random coefficients are not MDS: a pattern with m lost sources and at least
+/// m repairs is short only if the coefficients of the lost sources in the repairs that arrived
+/// have rank below m. With one lost source that never happens, since every coefficient is nonzero.
+/// For two, the 2 by 2 matrix of four coefficients drawn from the 255 nonzero elements is singular
+/// with probability 1/255, and a larger square matrix about as often; an extra repair only lowers
+/// it. So about 0.4 percent of the patterns are short. The draws follow from the keys and repeat
+/// across the patterns of one burst, so the test allows 1 percent.
+#[test]
+fn a_burst_alone_recovers_what_the_oracle_says_under_every_loss_pattern() {
+    let (mut patterns, mut short) = (0_u32, 0_u32);
+    let mut rng = Rng::new(1);
+    for k in 1..=6_usize {
+        for r in 1..=k {
+            for start in [0, SEQ_MASK - 2, 4321] {
+                let datagrams: Vec<Vec<u8>> = (0..k)
+                    .map(|_| {
+                        let len = rng.within(1..=40);
+                        rng.bytes(len)
+                    })
+                    .collect();
+                let planned = u8::try_from(r * MAX_BURST / k).expect("at most 32");
+                let mut sender = Sender::new(&datagrams, start, Duration::ZERO);
+                sender.burst(k, planned, || Duration::ZERO);
+                assert_eq!(sender.sent.len(), k + r, "k = {k}, r = {r}");
+                for mask in 0_u32..1 << (k + r) {
+                    let mut receiver = Receiver::new(&datagrams, start, true);
+                    for (i, datagram) in sender.sent.iter().enumerate() {
+                        if mask >> i & 1 == 1 {
+                            receiver.take(datagram);
+                        }
+                    }
+                    if mask.count_ones() >= u32::try_from(k).expect("small") {
+                        patterns += 1;
+                        short += u32::from(receiver.missing() > 0);
+                    }
+                }
+            }
+        }
+    }
+    let share = 100.0 * f64::from(short) / f64::from(patterns);
+    println!(
+        "{short} of {patterns} patterns with at least k arrived are short: {share:.2} percent"
+    );
+    assert!(share <= 1.0, "{share:.2} percent short");
+}
+
+/// Sends two full bursts at one instant from sequence number 0, then bursts of four 1 ms apart,
+/// the first at that instant, with `between` sources outside any burst before the second, which
+/// closes `late` after its last source. A receiver gets the full bursts, the first burst of four
+/// without its second source and without its repairs, then the second burst and its repairs.
+/// Returns whether that source came back.
+///
+/// The full bursts leave every slot of the encoder's history young, so a window that reached over
+/// a source sent outside a burst would take the stale symbol in that source's slot, and the
+/// decoder would not agree with the oracle.
+fn second_burst_recovers(between: usize, late: Duration) -> bool {
+    const LEAD: usize = 2 * MAX_BURST;
+    let datagrams: Vec<Vec<u8>> = (0..LEAD + 9)
+        .map(|i| vec![i.to_le_bytes()[0]; 30])
+        .collect();
+    let mut sender = Sender::new(&datagrams, 0, Duration::from_millis(25));
+    let millisecond = || Duration::from_millis(1);
+    for _ in 0..2 {
+        sender.burst(MAX_BURST, 32, || Duration::ZERO);
+    }
+    sender.burst(4, 32, millisecond);
+    let first = sender.sent.len();
+    for _ in 0..between {
+        sender.unprotected();
+    }
+    sender.encoder.open(8);
+    for _ in 0..4 {
+        let n = sender.next;
+        sender
+            .encoder
+            .push(sender.seq(n), &datagrams[n], sender.now);
+        sender.sent.push(Sent::Source(n));
+        sender.next += 1;
+    }
+    let repairs: Vec<Sent> = sender
+        .encoder
+        .close(sender.now + late, sender.age)
+        .map(|repair| Sent::Repair {
+            first: usize::try_from(repair.first).expect("small"),
+            size: repair.size,
+            index: repair.index,
+            symbol: repair.symbol.to_vec(),
+        })
+        .collect();
+    assert_eq!(repairs.len(), 1);
+    let mut receiver = Receiver::new(&datagrams, 0, true);
+    let wanted = |d: &&Sent| matches!(d, Sent::Source(n) if *n != LEAD + 1);
+    for datagram in sender.sent[..first].iter().filter(wanted) {
+        receiver.take(datagram);
+    }
+    for datagram in sender.sent[first..].iter().chain(&repairs) {
+        receiver.take(datagram);
+    }
+    receiver.got[LEAD + 1]
+}
+
+#[test]
+fn a_loss_is_recovered_by_the_next_burst_within_the_age_and_the_run() {
+    assert!(second_burst_recovers(0, Duration::ZERO), "within both");
+    assert!(
+        !second_burst_recovers(0, Duration::from_millis(25)),
+        "older than the age at the close"
+    );
+    assert!(
+        !second_burst_recovers(1, Duration::ZERO),
+        "a source between was sent outside a burst"
+    );
+}
+
+/// Over random schedules of an honest sender, no two repairs whose windows share a source have the
+/// same key, and every window ends with the last source of its burst.
+#[test]
+fn repairs_whose_windows_meet_have_distinct_keys() {
+    for seed in 0..20 {
+        let mut rng = Rng::new(seed);
+        let datagrams: Vec<Vec<u8>> = (0..3000).map(|_| vec![1; 8]).collect();
+        let start = SEQ_MASK - 1500;
+        let age = Duration::from_millis(u64::try_from(rng.within(0..=100)).expect("small"));
+        let mut sender = Sender::new(&datagrams, start, age);
+        while sender.next < datagrams.len() - MAX_BURST {
+            if rng.chance(50) {
+                sender.unprotected();
+                continue;
+            }
+            let size = rng.within(1..=MAX_BURST);
+            let planned = u8::try_from(rng.within(1..=MAX_BURST)).expect("at most 32");
+            let spacing = || Duration::from_millis(1);
+            sender.burst(size, planned, spacing);
+        }
+        let mut last_source = 0;
+        let mut windows: Vec<(usize, usize, u16)> = Vec::new();
+        for sent in &sender.sent {
+            match *sent {
+                Sent::Source(n) => last_source = n,
+                Sent::Repair {
+                    first, size, index, ..
+                } => {
+                    let last = first + usize::from(size) - 1;
+                    assert_eq!(last, last_source, "seed {seed}");
+                    windows.push((first, last, key(sender.seq(last), index)));
+                }
+            }
+        }
+        for (i, &(first, last, key)) in windows.iter().enumerate() {
+            for &(other_first, other_last, other_key) in &windows[..i] {
+                if other_last >= first && other_first <= last {
+                    assert_ne!(
+                        key, other_key,
+                        "seed {seed}: windows from {first} and {other_first}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Sends `sent` from sequence number `start` in bursts of the sizes `size` draws, 200 us apart
+/// with an age of 25 ms, each planning `repairs` when full, through a line on which the n-th
+/// datagram arrives when `fates` says so. Returns the sources neither arrived nor recovered.
 fn carry(
     sent: &[Vec<u8>],
     start: u32,
@@ -127,109 +549,28 @@ fn carry(
     mut size: impl FnMut() -> usize,
     mut fates: impl Iterator<Item = bool>,
 ) -> usize {
-    let mut receiver = Receiver::new(sent, start);
-    let mut encoder = Encoder::default();
-    let (mut first, mut target) = (start, size());
-    for (seq, datagram) in (0..).map(|n| add(start, n)).zip(sent) {
-        if encoder.sources() == 0 {
-            encoder.open(repairs);
-        }
-        encoder.push(datagram);
+    let mut sender = Sender::new(sent, start, Duration::from_millis(25));
+    while sender.next < sent.len() {
+        let count = size().min(sent.len() - sender.next);
+        sender.burst(count, repairs, || Duration::from_micros(200));
+    }
+    let mut receiver = Receiver::new(sent, start, false);
+    for datagram in &sender.sent {
         if fates.next().expect("enough fates") {
-            receiver.source(seq);
-        }
-        if usize::from(encoder.sources()) == target {
-            for repair in encoder.close() {
-                if fates.next().expect("enough fates") {
-                    receiver.repair(first, repair.k, repair.index, repair.symbol);
-                }
-            }
-            (first, target) = (add(seq, 1), size());
+            receiver.take(datagram);
         }
     }
     receiver.missing()
 }
 
+/// The fixtures as the line, with full bursts and every repair planned. What is handed out is
+/// checked in [`Receiver::take`], without the oracle, which is too slow for runs this long; the
+/// share still missing is bounded on the independent line alone.
 #[test]
-fn every_choice_of_k_survivors_recovers_the_block_for_k_up_to_6() {
-    let mut rng = Rng::new(1);
-    for k in 1..=6u8 {
-        for r in 1..=k {
-            let symbols = k + r;
-            for survivors in (0u32..1 << symbols).filter(|mask| mask.count_ones() == u32::from(k)) {
-                let sent: Vec<Vec<u8>> = (0..k).map(|_| rng.datagram()).collect();
-                block(&sent, r, |i| survivors >> i & 1 == 1);
-            }
-        }
-    }
-}
-
-proptest! {
-    #[test]
-    fn any_k_survivors_recover_the_block(k in 1..=32u8, seed: u64) {
-        let mut rng = Rng::new(seed);
-        let r = u8::try_from(rng.within(1..=usize::from(k))).expect("at most 32");
-        let sent: Vec<Vec<u8>> = (0..k).map(|_| rng.datagram()).collect();
-        let mut order: Vec<u8> = (0..k + r).collect();
-        for i in (1..order.len()).rev() {
-            order.swap(i, rng.within(0..=i));
-        }
-        let survivors: HashSet<u8> = order[..usize::from(k)].iter().copied().collect();
-        block(&sent, r, |i| survivors.contains(&i));
-    }
-}
-
-/// Encodes one block of `sent` with `r` repairs and gives the decoder the symbols `survives` keeps,
-/// sources first, then asserts that every lost source came back.
-fn block(sent: &[Vec<u8>], r: u8, survives: impl Fn(u8) -> bool) {
-    let k = u8::try_from(sent.len()).expect("at most 32");
-    let planned = u8::try_from(usize::from(r) * MAX_K / usize::from(k)).expect("at most 32");
-    let mut encoder = Encoder::default();
-    encoder.open(planned);
-    for datagram in sent {
-        encoder.push(datagram);
-    }
-    let repairs: Vec<(u8, Vec<u8>)> = encoder
-        .close()
-        .map(|repair| {
-            assert_eq!(repair.k, k);
-            (repair.index, repair.symbol.to_vec())
-        })
-        .collect();
-    assert_eq!(
-        repairs.len(),
-        usize::from(r),
-        "repairs for k = {k}, planned {planned}"
-    );
-
-    let start = super::SEQ_MASK - 3;
-    let mut receiver = Receiver::new(sent, start);
-    for (i, seq) in (0..k).map(|i| (i, add(start, u32::from(i)))) {
-        if survives(i) {
-            receiver.source(seq);
-        }
-    }
-    for (index, symbol) in &repairs {
-        if survives(k + index) {
-            receiver.repair(start, k, *index, symbol);
-        }
-    }
-    assert_eq!(receiver.missing(), 0, "k = {k}, r = {r}");
-}
-
-/// The fixtures as the line, with full blocks and every repair planned. The oracles are in
-/// [`Receiver::check`]; the share still missing is bounded on the independent line alone.
-#[test]
-fn the_recorded_lines_with_full_blocks() {
+fn the_recorded_lines_with_full_bursts() {
     let fates = fixture("independent-27-percent.txt");
     let sent = datagrams(fates.len() / 2, 7);
-    let missing = carry(
-        &sent,
-        super::SEQ_MASK - 999,
-        32,
-        || MAX_K,
-        fates.into_iter(),
-    );
+    let missing = carry(&sent, SEQ_MASK - 999, 32, || MAX_BURST, fates.into_iter());
     assert!(
         missing * 100 < sent.len(),
         "{missing} of {} missing",
@@ -241,14 +582,14 @@ fn the_recorded_lines_with_full_blocks() {
         &datagrams(fates.len() / 2, 8),
         0,
         32,
-        || MAX_K,
+        || MAX_BURST,
         fates.into_iter(),
     );
 }
 
-/// The fixtures as the line, with blocks closed at random sizes.
+/// The fixtures as the line, with bursts closed at random sizes.
 #[test]
-fn the_recorded_lines_with_blocks_of_random_size() {
+fn the_recorded_lines_with_bursts_of_random_size() {
     for name in ["independent-27-percent.txt", "runs-33-percent.txt"] {
         let fates = fixture(name);
         let mut rng = Rng::new(9);
@@ -256,7 +597,7 @@ fn the_recorded_lines_with_blocks_of_random_size() {
             &datagrams(fates.len() / 2, 10),
             5,
             32,
-            || rng.within(1..=MAX_K),
+            || rng.within(1..=MAX_BURST),
             fates.into_iter(),
         );
     }
@@ -268,27 +609,73 @@ fn datagrams(count: usize, seed: u64) -> Vec<Vec<u8>> {
     (0..count)
         .map(|_| {
             let len = rng.within(1..=400);
-            (0..len).map(|_| rng.next().to_le_bytes()[0]).collect()
+            rng.bytes(len)
         })
         .collect()
 }
 
-/// Release mode: `cargo test --release --lib fec::tests::encode_speed -- --ignored --nocapture`.
+/// Megabytes of source a second the sender encodes at R = 32 with full windows of 64. Release
+/// mode: `cargo test --release --lib fec::tests::encode_speed -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn encode_speed() {
     let datagram = vec![0x5a; 1400];
     let mut encoder = Encoder::default();
-    let blocks = 2000;
-    let begin = std::time::Instant::now();
-    for _ in 0..blocks {
+    let (bursts, now) = (2000, Instant::now());
+    let mut seq = 0;
+    let begin = Instant::now();
+    for _ in 0..bursts {
         encoder.open(32);
-        for _ in 0..MAX_K {
-            encoder.push(&datagram);
+        for _ in 0..MAX_BURST {
+            encoder.push(seq, &datagram, now);
+            seq += 1;
         }
-        std::hint::black_box(encoder.close().count());
+        let mut repairs = encoder.close(now, Duration::from_secs(1));
+        assert!(repairs.all(|repair| usize::from(repair.size) == MAX_WINDOW || seq == 32));
     }
     let seconds = begin.elapsed().as_secs_f64();
-    let megabytes = f64::from(blocks * 32 * 1400) / 1e6;
+    let megabytes = f64::from(bursts * 32 * 1400) / 1e6;
     println!("{:.0} MB of source per second", megabytes / seconds);
+}
+
+/// The receiver's cost per repair at R = 32 with full windows and 27 percent of the sources
+/// missing. Release mode: `cargo test --release --lib fec::tests::decode_cost -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn decode_cost() {
+    let mut rng = Rng::new(11);
+    let datagrams: Vec<Vec<u8>> = (0..64_000).map(|_| rng.bytes(1400)).collect();
+    let mut sender = Sender::new(&datagrams, 0, Duration::from_secs(1));
+    while sender.next < datagrams.len() {
+        sender.burst(MAX_BURST, 32, || Duration::ZERO);
+    }
+    let line: Vec<&Sent> = sender
+        .sent
+        .iter()
+        .filter(|sent| !matches!(sent, Sent::Source(_)) || !rng.chance(270))
+        .collect();
+    let repairs = line
+        .iter()
+        .filter(|sent| matches!(sent, Sent::Repair { .. }))
+        .count();
+    let mut decoder = Decoder::default();
+    let mut recovered = 0;
+    let begin = Instant::now();
+    for sent in line {
+        recovered += match sent {
+            &Sent::Source(n) => decoder.source(sender.seq(n), &datagrams[n]).count(),
+            Sent::Repair {
+                first,
+                size,
+                index,
+                symbol,
+            } => decoder
+                .repair(sender.seq(*first), *size, *index, symbol)
+                .count(),
+        };
+    }
+    let micros =
+        begin.elapsed().as_secs_f64() * 1e6 / f64::from(u32::try_from(repairs).expect("fits"));
+    println!("{micros:.1} us per repair, {recovered} recovered");
 }

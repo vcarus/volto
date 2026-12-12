@@ -1,35 +1,19 @@
-//! The receiver's side: the recent sources, the repairs that may complete their blocks, and the
-//! recovery of what is missing.
+//! The receiver's linear system (RFC 8681 section 6.2): the recent sources, the equations the
+//! repairs give over the missing ones, and the recovery of a missing source as soon as the
+//! equations determine it.
 
-use super::code::{cauchy_inverse, coefficient, length_field};
-use super::gf::add_mul;
-use super::{MAX_DATAGRAM, MAX_K, MAX_SYMBOL, SEQ_MASK, add, distance, is_after};
+use super::code::{coefficients, key, pad, write_symbol};
+use super::gf::{add_mul, inverse, mul};
+use super::{
+    MAX_BURST, MAX_DATAGRAM, MAX_SYMBOL, MAX_WINDOW, SEQ_MASK, add, distance, is_after, sub,
+};
 
-/// The sources kept, by sequence number: four blocks of the largest size, so a block's repairs
-/// still find its sources while the next block arrives. A power of two that fits a byte, so it
-/// divides the sequence space and the low byte of a sequence number picks its slot. At most 128
-/// symbols of `MAX_SYMBOL` bytes, about 188 KiB.
-const RING: u8 = 128;
-
-/// The repair symbols kept over all blocks: as many as the ring, about 188 KiB more. A block keeps
-/// fewer than its k before it decodes, and the ring spans four blocks of the largest k.
-const HELD: usize = 128;
-
-/// A block as its repairs name it. The symbol length is part of the name, so repairs that disagree
-/// on it never meet in one decoding.
-#[derive(Clone, Copy, Default, PartialEq)]
-struct Block {
-    first: u32,
-    k: u8,
-    len: usize,
-}
-
-impl Block {
-    /// The block's sequence numbers, each with its column in the code.
-    fn members(self) -> impl Iterator<Item = (u8, u32)> {
-        (0..self.k).map(move |i| (i, add(self.first, u32::from(i))))
-    }
-}
+/// The sources kept, by sequence number: twice the largest encoding window, so a window still finds
+/// its sources while the next burst arrives. RFC 8681 appendix C.1 asks the same of a receiver,
+/// "ls_max_size >= dw_max_size". A power of two below 256, so it divides the sequence space and the
+/// low byte of a sequence number picks its slot. At most 128 symbols of `MAX_SYMBOL` bytes, about
+/// 188 KiB.
+const RING: usize = 128;
 
 /// A slot of the ring.
 #[derive(Default)]
@@ -40,70 +24,53 @@ struct Slot {
     symbol: Vec<u8>,
 }
 
-/// The newest sequence number and the sources at most `RING - 1` before it.
-struct Ring {
-    newest: Option<u32>,
-    slots: Vec<Slot>,
-}
-
-impl Ring {
-    /// Whether `seq` is at most `RING - 1` before the newest sequence number.
-    fn covers(&self, seq: u32) -> bool {
-        self.newest
-            .is_some_and(|newest| distance(seq, newest) < u32::from(RING))
-    }
-
-    /// Makes `seq` the newest if it is after the newest; the sources it passes leave the ring.
-    fn advance(&mut self, seq: u32) {
-        if self.newest.is_none_or(|newest| is_after(seq, newest)) {
-            self.newest = Some(seq);
-        }
-    }
-
-    fn slot(&mut self, seq: u32) -> &mut Slot {
-        &mut self.slots[index(seq)]
-    }
-
-    /// The symbol of source `seq`, if the ring holds it.
-    fn get(&self, seq: u32) -> Option<&[u8]> {
-        let slot = &self.slots[index(seq)];
-        (self.covers(seq) && slot.seq == seq && !slot.symbol.is_empty())
-            .then_some(slot.symbol.as_slice())
-    }
-}
-
-/// The slot of `seq` in the ring.
-fn index(seq: u32) -> usize {
-    usize::from(seq.to_le_bytes()[0] % RING)
-}
-
-/// A slot for a repair; its symbol is empty when the slot is free.
-#[derive(Default)]
-struct Held {
-    block: Block,
-    index: u8,
+/// One equation over the missing sources of the ring: the sum of `coefficients[slot]` times the
+/// symbol of the source in each slot, padded with zeros, is `symbol`.
+///
+/// The held equations are kept reduced: each has a pivot slot whose coefficient is 1 in it and 0
+/// in every other, and names no slot whose source is known or has left the ring.
+struct Equation {
+    pivot: usize,
+    coefficients: [u8; RING],
     symbol: Vec<u8>,
 }
 
-impl Held {
-    fn of(&self, block: Block) -> bool {
-        !self.symbol.is_empty() && self.block == block
+impl Equation {
+    /// Adds `factor` times `symbol` to this equation's symbol, the shorter padded with zeros.
+    fn add_symbol(&mut self, factor: u8, symbol: &[u8]) {
+        pad(&mut self.symbol, symbol.len());
+        add_mul(&mut self.symbol[..symbol.len()], factor, symbol);
+    }
+
+    /// Whether this equation names one slot alone, and so determines its source.
+    fn solved(&self) -> bool {
+        self.coefficients.iter().filter(|&&c| c != 0).count() == 1
     }
 }
 
 /// The receiver of one protected flow.
 ///
-/// It holds at most `RING` sources and `HELD` repairs, each at most `MAX_SYMBOL` bytes. Input is
-/// ignored, with no allocation beyond that, when it is malformed: a sequence number outside the
-/// sequence space, a datagram of 0 or more than `MAX_DATAGRAM` bytes, k of 0 or more than `MAX_K`,
-/// a repair index of `MAX_K` or more, a symbol shorter than 3 bytes or longer than `MAX_SYMBOL`, a
-/// source or a repair that is already held, a repair for a complete block or for one that has left
-/// the ring. A recovered datagram is handed out once, and only if its length field is at least 1
-/// and fits its symbol; a source already held is never recovered. Garbage that passes these checks
-/// recovers garbage datagrams; the layer above authenticates what it is handed.
+/// It holds at most `RING` sources and `RING` equations of at most `MAX_SYMBOL` bytes each. A held
+/// equation has a pivot of its own among the missing sources, and an equation that names no other
+/// is solved at once, so fewer than `RING` are held between calls.
+///
+/// Input is ignored, with no allocation beyond that, when it is malformed: a sequence number
+/// outside the sequence space, a datagram of 0 or more than `MAX_DATAGRAM` bytes, a window of 0 or
+/// more than `MAX_WINDOW` sources, a repair index of `MAX_BURST` or more or not below the window's
+/// size, a symbol shorter than 3 bytes or longer than `MAX_SYMBOL`. A repair whose window is not
+/// wholly within the ring, or holds no missing source, is dropped before any arithmetic.
+///
+/// A recovered datagram is handed out once, and only if its length field is at least 1, fits its
+/// symbol, and every byte after the datagram is zero. A symbol that fails this was not made from
+/// the sources the equations name, and every held equation may rest on the same input, so all are
+/// dropped. That bounds the work garbage costs; it is no security check, since the layer above
+/// authenticates what it is handed.
 pub struct Decoder {
-    ring: Ring,
-    held: Vec<Held>,
+    newest: Option<u32>,
+    slots: Vec<Slot>,
+    /// The equations, the `held` first; the rest keep their buffers for reuse.
+    equations: Vec<Equation>,
+    held: usize,
     /// The sequence numbers the last call recovered, in the ring.
     recovered: Vec<u32>,
 }
@@ -111,183 +78,244 @@ pub struct Decoder {
 impl Default for Decoder {
     fn default() -> Self {
         Self {
-            ring: Ring {
-                newest: None,
-                slots: (0..RING).map(|_| Slot::default()).collect(),
-            },
-            held: (0..HELD).map(|_| Held::default()).collect(),
-            recovered: Vec::with_capacity(usize::from(RING)),
+            newest: None,
+            slots: (0..RING).map(|_| Slot::default()).collect(),
+            equations: (0..RING)
+                .map(|_| Equation {
+                    pivot: 0,
+                    coefficients: [0; RING],
+                    symbol: Vec::new(),
+                })
+                .collect(),
+            held: 0,
+            recovered: Vec::with_capacity(RING),
         }
     }
 }
 
 impl Decoder {
     /// Takes source `seq`, which the caller hands up itself, and returns the datagrams it let the
-    /// decoder recover, each with its sequence number.
+    /// decoder recover, each with its sequence number, oldest first.
     pub fn source(&mut self, seq: u32, datagram: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
         self.recovered.clear();
         if seq <= SEQ_MASK && (1..=MAX_DATAGRAM).contains(&datagram.len()) {
-            self.ring.advance(seq);
-            if self.ring.covers(seq) && self.ring.get(seq).is_none() {
-                let slot = self.ring.slot(seq);
-                slot.seq = seq;
-                store(&mut slot.symbol, &[&length_field(datagram.len()), datagram]);
-                for h in 0..HELD {
-                    let held = &self.held[h];
-                    let block = held.block;
-                    if !held.symbol.is_empty()
-                        && self.ring.covers(block.first)
-                        && distance(block.first, seq) < u32::from(block.k)
-                    {
-                        self.decode(block);
-                    }
-                }
+            self.advance(seq);
+            if self.covers(seq) && self.get(seq).is_none() {
+                let held = &mut self.slots[slot(seq)];
+                held.seq = seq;
+                write_symbol(&mut held.symbol, datagram);
+                self.substitute(slot(seq));
             }
+            self.solve();
         }
         self.recovered()
     }
 
-    /// Takes repair `index` of the block of `k` sources from `first`, and returns the datagrams it
-    /// let the decoder recover, each with its sequence number.
+    /// Takes repair `index` of the encoding window of `size` sources from `first`, and returns the
+    /// datagrams it let the decoder recover, each with its sequence number, oldest first.
     pub fn repair(
         &mut self,
         first: u32,
-        k: u8,
+        size: u8,
         index: u8,
         symbol: &[u8],
     ) -> impl Iterator<Item = (u32, &[u8])> {
         self.recovered.clear();
-        let block = Block {
-            first,
-            k,
-            len: symbol.len(),
-        };
+        let size = usize::from(size);
         if first <= SEQ_MASK
-            && (1..=MAX_K).contains(&usize::from(k))
-            && usize::from(index) < MAX_K
+            && (1..=MAX_WINDOW).contains(&size)
+            && usize::from(index) < MAX_BURST.min(size)
             && (3..=MAX_SYMBOL).contains(&symbol.len())
         {
-            self.ring.advance(add(first, u32::from(k - 1)));
-            let fresh = self.ring.covers(first)
-                && block.members().any(|(_, seq)| self.ring.get(seq).is_none())
-                && !self.held.iter().any(|h| h.of(block) && h.index == index);
-            if fresh {
-                let h = self.free_slot();
-                let held = &mut self.held[h];
-                (held.block, held.index) = (block, index);
-                store(&mut held.symbol, &[symbol]);
-                self.decode(block);
+            let window = || (0..size).map(|i| add(first, u32::try_from(i).expect("below 64")));
+            let last = add(first, u32::try_from(size - 1).expect("below 64"));
+            self.advance(last);
+            if self.covers(first) && window().any(|seq| self.get(seq).is_none()) {
+                self.equation(window(), key(last, index), symbol);
             }
+            self.solve();
         }
         self.recovered()
     }
 
-    /// A free slot for a repair: an empty one, or one whose block left the ring, or else the one
-    /// of the oldest block.
-    fn free_slot(&self) -> usize {
-        let newest = self.ring.newest.unwrap_or_default();
-        (0..HELD)
-            .max_by_key(|&h| {
-                let held = &self.held[h];
-                let first = held.block.first;
-                if held.symbol.is_empty() || !self.ring.covers(first) {
-                    u32::MAX
-                } else {
-                    distance(first, newest)
-                }
-            })
-            .unwrap_or_default()
+    /// Adds the equation of a repair over `window` under `key`, with the known sources taken out,
+    /// unless it reduces to nothing against the held ones.
+    fn equation(&mut self, window: impl ExactSizeIterator<Item = u32>, key: u16, symbol: &[u8]) {
+        let mut drawn = [0; MAX_WINDOW];
+        let drawn = &mut drawn[..window.len()];
+        coefficients(key, drawn);
+        let e = self.held;
+        let equation = &mut self.equations[e];
+        equation.coefficients = [0; RING];
+        equation.symbol.clear();
+        equation.add_symbol(1, symbol);
+        for (seq, &c) in window.zip(drawn.iter()) {
+            match get(&self.slots, seq) {
+                Some(source) => equation.add_symbol(c, source),
+                None => equation.coefficients[slot(seq)] = c,
+            }
+        }
+        for held in 0..self.held {
+            let factor = self.equations[e].coefficients[self.equations[held].pivot];
+            if factor != 0 {
+                combine(&mut self.equations, e, factor, held);
+            }
+        }
+        if let Some(pivot) = self.equations[e].coefficients.iter().position(|&c| c != 0) {
+            self.held += 1;
+            self.pivot(e, pivot);
+        }
     }
 
-    /// Recovers the missing sources of `block` if it holds enough repairs, which it then drops.
-    fn decode(&mut self, block: Block) {
-        let mut lost = [0; MAX_K];
-        let mut lost_count = 0;
-        for (i, seq) in block.members() {
-            match self.ring.get(seq) {
-                None => {
-                    lost[lost_count] = i;
-                    lost_count += 1;
+    /// Takes the newly known source in `slot` out of every held equation. An equation whose pivot
+    /// it was takes another, or goes if it names nothing more.
+    fn substitute(&mut self, slot: usize) {
+        let source = &self.slots[slot].symbol;
+        let mut orphan = None;
+        for (e, equation) in self.equations[..self.held].iter_mut().enumerate() {
+            let c = std::mem::take(&mut equation.coefficients[slot]);
+            if c != 0 {
+                equation.add_symbol(c, source);
+                if equation.pivot == slot {
+                    orphan = Some(e);
                 }
-                Some(symbol) if symbol.len() > block.len => return self.release(block),
-                Some(_) => {}
             }
         }
-        if lost_count == 0 {
-            return self.release(block);
-        }
-        let mut rows = [0; MAX_K];
-        let mut indices = [0; MAX_K];
-        let mut row_count = 0;
-        for (h, held) in self.held.iter().enumerate() {
-            if row_count < lost_count && held.of(block) {
-                rows[row_count] = h;
-                indices[row_count] = held.index;
-                row_count += 1;
+        if let Some(e) = orphan {
+            match self.equations[e].coefficients.iter().position(|&c| c != 0) {
+                Some(pivot) => self.pivot(e, pivot),
+                None => self.remove(e),
             }
         }
-        if row_count < lost_count {
+    }
+
+    /// Lets the missing source in `slot` go from the system: the held equations keep what they say
+    /// about the other sources, and the one equation that still names it goes.
+    fn expire(&mut self, slot: usize) {
+        if let Some(e) = (0..self.held).find(|&e| self.equations[e].coefficients[slot] != 0) {
+            self.pivot(e, slot);
+            self.remove(e);
+        }
+    }
+
+    /// Makes `pivot` the pivot of held equation `e`: scales it to a coefficient of 1 there, and
+    /// takes that slot out of every other held equation.
+    fn pivot(&mut self, e: usize, pivot: usize) {
+        let equation = &mut self.equations[e];
+        let scale = inverse(equation.coefficients[pivot]);
+        for x in equation.coefficients.iter_mut().chain(&mut equation.symbol) {
+            *x = mul(scale, *x);
+        }
+        equation.pivot = pivot;
+        for other in (0..self.held).filter(|&other| other != e) {
+            let factor = self.equations[other].coefficients[pivot];
+            if factor != 0 {
+                combine(&mut self.equations, other, factor, e);
+            }
+        }
+    }
+
+    /// Recovers the source of every held equation that names one slot alone, and puts what the
+    /// call recovered oldest first.
+    fn solve(&mut self) {
+        let mut e = 0;
+        while e < self.held {
+            let equation = &self.equations[e];
+            if !equation.solved() {
+                e += 1;
+                continue;
+            }
+            let symbol = &equation.symbol;
+            let len = usize::from(u16::from_be_bytes([symbol[0], symbol[1]]));
+            let padded = symbol.get(2 + len..).filter(|_| len > 0);
+            if !padded.is_some_and(|padding| padding.iter().all(|&b| b == 0)) {
+                self.held = 0;
+                break;
+            }
+            let seq = self.seq_of(equation.pivot);
+            let target = &mut self.slots[equation.pivot];
+            target.seq = seq;
+            write_symbol(&mut target.symbol, &symbol[2..2 + len]);
+            self.recovered.push(seq);
+            self.remove(e);
+        }
+        debug_assert!(self.held < RING);
+        let newest = self.newest.unwrap_or_default();
+        self.recovered
+            .sort_unstable_by_key(|&seq| std::cmp::Reverse(distance(seq, newest)));
+    }
+
+    /// Drops held equation `e`, keeping its buffer.
+    fn remove(&mut self, e: usize) {
+        self.held -= 1;
+        self.equations.swap(e, self.held);
+    }
+
+    /// Makes `seq` the newest if it is after the newest; the sources it passes leave the ring.
+    fn advance(&mut self, seq: u32) {
+        let Some(newest) = self.newest.filter(|&newest| is_after(seq, newest)) else {
+            self.newest = self.newest.or(Some(seq));
             return;
+        };
+        let passed = usize::try_from(distance(newest, seq)).map_or(RING, |n| n.min(RING));
+        for n in 1..=passed {
+            // The slot of `newest + n` held `newest + n - RING`, which leaves.
+            let slot = slot(add(newest, u32::try_from(n).expect("at most RING")));
+            self.expire(slot);
+            self.slots[slot].symbol.clear();
         }
-        let (rows, indices, lost) = (
-            &rows[..row_count],
-            &indices[..row_count],
-            &lost[..lost_count],
-        );
-
-        // Each repair becomes the sum of the lost sources' terms alone.
-        for (&h, &index) in rows.iter().zip(indices) {
-            let repair = &mut self.held[h].symbol;
-            for (i, seq) in block.members() {
-                if let Some(source) = self.ring.get(seq) {
-                    add_mul(&mut repair[..source.len()], coefficient(index, i), source);
-                }
-            }
-        }
-        let inverse = cauchy_inverse(indices, lost);
-        for (v, &i) in lost.iter().enumerate() {
-            let seq = add(block.first, u32::from(i));
-            let slot = self.ring.slot(seq);
-            slot.seq = seq;
-            slot.symbol.clear();
-            slot.symbol.reserve_exact(block.len);
-            slot.symbol.resize(block.len, 0);
-            for (u, &h) in rows.iter().enumerate() {
-                add_mul(&mut slot.symbol, inverse[v][u], &self.held[h].symbol);
-            }
-            let len = usize::from(u16::from_be_bytes([slot.symbol[0], slot.symbol[1]]));
-            if (1..=block.len - 2).contains(&len) {
-                slot.symbol.truncate(2 + len);
-                self.recovered.push(seq);
-            } else {
-                slot.symbol.clear();
-            }
-        }
-        self.release(block);
+        self.newest = Some(seq);
     }
 
-    /// Frees the repairs of `block`.
-    fn release(&mut self, block: Block) {
-        for held in self.held.iter_mut().filter(|h| h.of(block)) {
-            held.symbol.clear();
-        }
+    /// Whether `seq` is at most `RING - 1` before the newest sequence number.
+    fn covers(&self, seq: u32) -> bool {
+        self.newest.is_some_and(|newest| {
+            usize::try_from(distance(seq, newest)).is_ok_and(|behind| behind < RING)
+        })
+    }
+
+    /// The symbol of source `seq`, if the ring holds it.
+    fn get(&self, seq: u32) -> Option<&[u8]> {
+        get(&self.slots, seq)
+    }
+
+    /// The sequence number in the ring whose slot is `slot`.
+    fn seq_of(&self, slot: usize) -> u32 {
+        let newest = self.newest.unwrap_or_default();
+        let behind = (self::slot(newest) + RING - slot) % RING;
+        sub(newest, u32::try_from(behind).expect("below RING"))
     }
 
     /// The datagrams the last call recovered, each with its sequence number.
     fn recovered(&self) -> impl Iterator<Item = (u32, &[u8])> {
         self.recovered
             .iter()
-            .filter_map(|&seq| Some((seq, self.ring.get(seq)?.get(2..)?)))
+            .filter_map(|&seq| Some((seq, self.get(seq)?.get(2..)?)))
     }
 }
 
-/// Replaces `buf` with the concatenation of `parts`, growing its capacity only to what it holds.
-fn store(buf: &mut Vec<u8>, parts: &[&[u8]]) {
-    buf.clear();
-    buf.reserve_exact(parts.iter().map(|part| part.len()).sum());
-    for part in parts {
-        buf.extend_from_slice(part);
-    }
+/// The slot of `seq` in the ring.
+fn slot(seq: u32) -> usize {
+    usize::from(seq.to_le_bytes()[0]) % RING
+}
+
+/// The symbol of source `seq` in `slots`, if they hold it.
+fn get(slots: &[Slot], seq: u32) -> Option<&[u8]> {
+    let slot = &slots[slot(seq)];
+    (slot.seq == seq && !slot.symbol.is_empty()).then_some(slot.symbol.as_slice())
+}
+
+/// Adds `factor` times equation `from` to equation `to`, which is another.
+fn combine(equations: &mut [Equation], to: usize, factor: u8, from: usize) {
+    let (to, from) = if to < from {
+        let (head, tail) = equations.split_at_mut(from);
+        (&mut head[to], &tail[0])
+    } else {
+        let (head, tail) = equations.split_at_mut(to);
+        (&mut tail[0], &head[from])
+    };
+    add_mul(&mut to.coefficients, factor, &from.coefficients);
+    to.add_symbol(factor, &from.symbol);
 }
 
 #[cfg(test)]

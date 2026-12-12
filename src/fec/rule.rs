@@ -1,9 +1,9 @@
-//! What the line did to each sequence number, and the repairs per full block that it asks for.
+//! What the line did to each sequence number, and the repairs per full burst that it asks for.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use super::{MAX_K, SEQ_MASK, distance, is_after};
+use super::{MAX_BURST, SEQ_MASK, distance, is_after};
 
 /// How far past a sequence number the highest seen must be before its fate is recorded, so a
 /// datagram reordered by fewer places is not loss.
@@ -28,10 +28,10 @@ const TARGET_PERCENT: usize = 2;
 /// block's repairs gets 0 however the target reads.
 const REPAIRS_PER_RECOVERY: usize = 12;
 
-/// The most repairs per full block: one per source, so any half of a block's symbols recover it.
+/// The most repairs per full burst: one per source.
 pub(crate) const MOST: u8 = 32;
 
-/// The repairs per full block the rule chooses from, smallest first and `MOST` last; steps of 8
+/// The repairs per full burst the rule chooses from, smallest first and `MOST` last; steps of 8
 /// above 16, where the loss of the lines sits, and halvings below.
 const CANDIDATES: [u8; 5] = [4, 8, 16, 24, MOST];
 
@@ -141,12 +141,19 @@ impl Fates {
     }
 }
 
-/// The repairs per full block of `MAX_K` sources that `fates`, oldest first, ask for; `None` when
-/// they are too few to judge.
+/// The repairs per full burst of `MAX_BURST` sources that `fates`, oldest first, ask for; `None`
+/// when they are too few to judge.
 ///
 /// The choice is the smallest of `CANDIDATES` whose replay leaves at most `TARGET_PERCENT` of the
 /// sources lost, and `MOST` if none does. It stands only if its replay recovered a source for every
 /// `REPAIRS_PER_RECOVERY` repairs sent; otherwise the answer is 0.
+///
+/// The replay is our own model of the code: disjoint blocks of `MAX_BURST` sources, each followed
+/// by its r repairs and recovered when at most r of its symbols are lost. The window code recovers
+/// at least what that model does wherever the repairs outnumber the losses, but for the rare draw
+/// of coefficients that leaves a system short of rank, since its repairs also reach back into
+/// earlier bursts. So the answer errs towards more repair, and the counts of the close line say on
+/// real lines whether a smaller answer would do.
 pub(crate) fn repairs(fates: impl Iterator<Item = bool> + Clone) -> Option<u8> {
     if fates.clone().count() < MIN_FATES {
         return None;
@@ -154,7 +161,7 @@ pub(crate) fn repairs(fates: impl Iterator<Item = bool> + Clone) -> Option<u8> {
     let mut chosen = (0, Replay::default());
     for r in CANDIDATES {
         chosen = (r, replay(fates.clone(), usize::from(r)));
-        if chosen.1.unrecovered * 100 <= TARGET_PERCENT * chosen.1.blocks * MAX_K {
+        if chosen.1.unrecovered * 100 <= TARGET_PERCENT * chosen.1.blocks * MAX_BURST {
             break;
         }
     }
@@ -163,8 +170,8 @@ pub(crate) fn repairs(fates: impl Iterator<Item = bool> + Clone) -> Option<u8> {
     Some(if enough { r } else { 0 })
 }
 
-/// The lost sources of whole blocks when `fates` carry blocks of `MAX_K` sources followed by `r`
-/// repairs; a trailing partial block is not counted.
+/// The lost sources of whole blocks when `fates` carry blocks of `MAX_BURST` sources followed by
+/// `r` repairs; a trailing partial block is not counted.
 #[derive(Debug, Default, PartialEq)]
 struct Replay {
     blocks: usize,
@@ -180,10 +187,10 @@ fn replay(fates: impl Iterator<Item = bool>, r: usize) -> Replay {
     for arrived in fates {
         if !arrived {
             lost += 1;
-            lost_sources += usize::from(position < MAX_K);
+            lost_sources += usize::from(position < MAX_BURST);
         }
         position += 1;
-        if position == MAX_K + r {
+        if position == MAX_BURST + r {
             replayed.blocks += 1;
             if lost > r {
                 replayed.unrecovered += lost_sources;

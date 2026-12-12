@@ -1,5 +1,6 @@
 //! The flows a layer protects: the table every layer of an endpoint shares, the handle its caller
-//! holds, and each flow's sender, receiver and timer.
+//! holds, and each flow's sender, receiver and timer. The sender and the receiver are under locks
+//! of their own; [`Shared`] says which path takes which.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -19,8 +20,16 @@ use crate::quic::obfuscation::Keys;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::Transmit;
 
-/// How long a block stays open after its first source before it closes with fewer than 32.
-pub(super) const BLOCK_TIME: Duration = Duration::from_millis(5);
+/// How long a burst stays open after its first source before it closes with fewer than 32.
+pub(super) const BURST_TIME: Duration = Duration::from_millis(5);
+
+/// How old a source may be at a close for the repairs to cover it until the first reading of the
+/// round trip time ([`Flow::set_age`]).
+const FIRST_AGE: Duration = Duration::from_millis(25);
+
+/// The bounds of the age, whatever the round trip time reads.
+const AGES: std::ops::RangeInclusive<Duration> =
+    Duration::from_millis(10)..=Duration::from_millis(300);
 
 /// The flows of one endpoint, shared by every layer that wraps one of its sockets. Cloning it
 /// shares the table.
@@ -63,7 +72,7 @@ impl Flows {
         )))
     }
 
-    /// The server's registration: a flow under a free number, or `None` when all 4096 are taken.
+    /// The server's registration: a flow under a free number, or `None` when all 2048 are taken.
     /// Needs a tokio runtime, which runs the flow's timer.
     pub(crate) fn assign(&self) -> Option<Flow> {
         let mut registry = self.registry();
@@ -75,7 +84,7 @@ impl Flows {
     }
 
     /// The client's registration: a flow under the number the server gave, or `None` when the
-    /// number is 4096 or more or already registered. Needs a tokio runtime, as
+    /// number is 2048 or more or already registered. Needs a tokio runtime, as
     /// [`Flows::assign`] does.
     pub(crate) fn join(&self, number: u16) -> Option<Flow> {
         let mut registry = self.registry();
@@ -87,7 +96,8 @@ impl Flows {
         let shared = Arc::new(Shared {
             number,
             keys: self.0.keys.clone(),
-            state: Mutex::new(State::new(now())),
+            sender: Mutex::new(Sender::new(now())),
+            receiver: Mutex::new(Receiver::new()),
             opened: Notify::new(),
             #[cfg(test)]
             wakes: AtomicUsize::new(0),
@@ -148,33 +158,50 @@ impl Flow {
     /// sends unframed until it sets one again.
     pub(crate) fn set_peer(&self, peer: SocketAddr) {
         let mut registry = self.flows.registry();
-        if let Some(old) = self.shared.state().peer.replace(peer) {
+        if let Some(old) = self.shared.receiver().peer.replace(peer) {
             release(&mut registry, old, &self.shared);
         }
         registry.by_peer.insert(peer, self.shared.clone());
     }
 
-    /// Sets the repairs a full block plans, which the peer asked for; above 32 reads as 32. The
-    /// block open now keeps what it planned.
+    /// Sets the repairs a full burst plans, which the peer asked for; above 32 reads as 32. The
+    /// burst open now keeps what it planned.
     pub(crate) fn set_repairs(&self, repairs: u8) {
-        self.shared.state().repairs = repairs.min(MOST);
+        self.shared.sender().repairs = repairs.min(MOST);
     }
 
     /// Sets the flow's ceiling: a bucket of `depth` bytes filled at `rate` bytes a second, which
-    /// starts at `ceiling::DEPTH` and `ceiling::RATE`. A depth of 0 protects no block.
+    /// starts at `ceiling::DEPTH` and `ceiling::RATE`. A depth of 0 protects no burst.
     pub(crate) fn set_ceiling(&self, depth: u32, rate: u32) {
-        self.shared.state().ceiling.set(depth, rate, now());
+        self.shared.sender().ceiling.set(depth, rate, now());
     }
 
-    /// The repairs per full block this end's rule asks of the peer, from the recent fates of the
+    /// Sets how old a source may be at a close for the repairs to cover it, from the connection's
+    /// smoothed round trip time `rtt`: three quarters of it, held to [`AGES`]. Until the first
+    /// call it is [`FIRST_AGE`].
+    ///
+    /// This is our own reading of RFC 8681 section 3.3, which removes a source from the encoding
+    /// window "when an ADU has reached its maximum validity duration in case of a real-time flow".
+    /// A recovered datagram is useful until the transport's own retransmission of it would arrive,
+    /// about one round trip after the loss, so one round trip is that validity. The window is held
+    /// to three quarters of it as appendix C.1 sizes the encoding window against the decoding one:
+    /// "WSR = 191 is considered as a reasonable value (the resulting encoding to decoding window
+    /// size ratio is then close to 0.75)". Our measurement on recorded lines agreed: a bound of a
+    /// half and one of three quarters left the same residual loss within a short deadline, three
+    /// quarters left less within a long one, and the whole round trip was worse in some cases.
+    pub(crate) fn set_age(&self, rtt: Duration) {
+        self.shared.sender().age = (rtt * 3 / 4).clamp(*AGES.start(), *AGES.end());
+    }
+
+    /// The repairs per full burst this end's rule asks of the peer, from the recent fates of the
     /// peer's sources; `None` while they are too few to judge.
     pub(crate) fn wanted(&self) -> Option<u8> {
-        repairs(self.shared.state().fates.recent(now()))
+        repairs(self.shared.receiver().fates.recent(now()))
     }
 
-    /// Records that this end asked the peer for `repairs` per full block.
+    /// Records that this end asked the peer for `repairs` per full burst.
     pub(crate) fn asked(&self, repairs: u8) {
-        let counts = &mut self.shared.state().counts;
+        let counts = &mut self.shared.receiver().counts;
         counts.asked = repairs;
         counts.asked_most = counts.asked_most.max(repairs);
     }
@@ -201,7 +228,7 @@ impl Drop for Flow {
             entry.remove();
             self.flows.0.count.fetch_sub(1, Ordering::Release);
         }
-        if let Some(peer) = self.shared.state().peer {
+        if let Some(peer) = self.shared.receiver().peer {
             release(&mut registry, peer, &self.shared);
         }
     }
@@ -228,35 +255,45 @@ impl std::fmt::Debug for Tally {
 }
 
 impl Tally {
+    /// Reads the sender's counts, then the receiver's, each under its own lock alone.
     pub(crate) fn counts(&self) -> Counts {
-        let state = self.0.state();
-        let (sources_arrived, sources_lost) = state.fates.settled();
+        let sender = self.0.sender().counts;
+        let receiver = self.0.receiver();
+        let (sources_arrived, sources_lost) = receiver.fates.settled();
         Counts {
             sources_arrived,
             sources_lost,
-            ..state.counts
+            recovered: receiver.counts.recovered,
+            repairs_received: receiver.counts.repairs_received,
+            asked: receiver.counts.asked,
+            asked_most: receiver.counts.asked_most,
+            ..sender
         }
     }
 }
 
 /// What a flow did so far: this end as the sender, then the peer's sources as this end received
 /// them, then what this end asked of the peer. Sources sent with R = 0 are `sources_sent -
-/// sources_protected - sources_over`, and the mean block is `sources_protected / blocks_closed`.
+/// sources_protected - sources_over`, the mean burst is `sources_protected / bursts_closed`, and
+/// the mean window is `covered / repairs_sent`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     // This end as the sender.
     /// Sources sent with a trailer.
     pub(crate) sources_sent: u64,
-    /// Sources sent into a protected block.
+    /// Sources sent into a protected burst.
     pub(crate) sources_protected: u64,
-    /// Sources sent outside any block because the flow was over the ceiling.
+    /// Sources sent outside any burst because the flow was over the ceiling.
     pub(crate) sources_over: u64,
-    /// Protected blocks closed, full or on time.
-    pub(crate) blocks_closed: u64,
+    /// Protected bursts closed, full or on time.
+    pub(crate) bursts_closed: u64,
     /// Repairs the socket took.
     pub(crate) repairs_sent: u64,
     /// Repairs the socket refused, which are dropped and never sent again.
     pub(crate) repairs_refused: u64,
+    /// The sources the repairs the socket took cover, summed over those repairs: a mean above the
+    /// mean burst says the windows reach back past their own burst.
+    pub(crate) covered: u64,
     // The peer's sources and repairs, as this end received them.
     /// Sources the fates settled as arrived by themselves.
     pub(crate) sources_arrived: u64,
@@ -267,18 +304,25 @@ pub(crate) struct Counts {
     /// Repairs that arrived.
     pub(crate) repairs_received: u64,
     // What this end asked of the peer.
-    /// The repairs per full block this end asked for last.
+    /// The repairs per full burst this end asked for last.
     pub(crate) asked: u8,
-    /// The most repairs per full block this end asked for.
+    /// The most repairs per full burst this end asked for.
     pub(crate) asked_most: u8,
 }
 
 /// A flow as the layers and its timer reach it.
+///
+/// Its state is two halves, each under its own lock: the [`Sender`], which the send path and the
+/// timer take, and the [`Receiver`], which the receive path takes. A close does its arithmetic and
+/// sends its repairs under the sender's lock, so the receive path never waits on a close. No path
+/// holds both locks. The table's lock may be held while a half's lock is taken, as `Flow::set_peer`
+/// and the drop of a [`Flow`] do with the receiver's, and never the other way round.
 pub(super) struct Shared {
     number: u16,
     keys: Arc<Keys>,
-    state: Mutex<State>,
-    /// Woken when a block opens, so that the timer closes it on time.
+    sender: Mutex<Sender>,
+    receiver: Mutex<Receiver>,
+    /// Woken when a burst opens, so that the timer closes it on time.
     opened: Notify,
     /// How often the timer was woken, for the tests.
     #[cfg(test)]
@@ -290,70 +334,73 @@ impl Shared {
         self.number
     }
 
-    pub(super) fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn sender(&self) -> MutexGuard<'_, Sender> {
+        self.sender.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the sources of a transmit that `route` carried, framed from `state.next` on: consumes
-    /// their sequence numbers and drains the ceiling. A source opens a block only while R is above
-    /// 0 and the flow is not over the ceiling; an open block takes every source until it closes.
+    pub(super) fn receiver(&self) -> MutexGuard<'_, Receiver> {
+        self.receiver.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the sources of a transmit that `route` carried, framed from `sender.next` on: consumes
+    /// their sequence numbers and drains the ceiling. A source opens a burst only while R is above
+    /// 0 and the flow is not over the ceiling; an open burst takes every source until it closes.
     pub(super) fn sent<'a>(
         &self,
-        state: &mut State,
+        sender: &mut Sender,
         datagrams: impl Iterator<Item = &'a [u8]>,
         route: &Route,
         now: Instant,
     ) {
         for datagram in datagrams {
-            let over = state.ceiling.drain(datagram.len(), now);
-            if state.block.is_none() && state.repairs > 0 && !over {
-                state.encoder.open(state.repairs);
-                state.block = Some(Block {
-                    first: state.next,
+            let over = sender.ceiling.drain(datagram.len(), now);
+            if sender.burst.is_none() && sender.repairs > 0 && !over {
+                sender.encoder.open(sender.repairs);
+                sender.burst = Some(Burst {
                     opened: now,
                     route: route.clone(),
                 });
                 self.opened.notify_one();
             }
-            if state.block.is_some() {
-                state.encoder.push(datagram);
-                state.counts.sources_protected += 1;
-                if state.encoder.is_full() {
-                    state.close(&self.keys, self.number);
+            if sender.burst.is_some() {
+                sender.encoder.push(sender.next, datagram, now);
+                sender.counts.sources_protected += 1;
+                if sender.encoder.is_full() {
+                    sender.close(&self.keys, self.number, now);
                 }
             } else if over {
-                state.counts.sources_over += 1;
+                sender.counts.sources_over += 1;
             }
-            state.next = add(state.next, 1);
-            state.counts.sources_sent += 1;
+            sender.next = add(sender.next, 1);
+            sender.counts.sources_sent += 1;
         }
-        if let Some(block) = &mut state.block {
-            block.route = route.clone();
+        if let Some(burst) = &mut sender.burst {
+            burst.route = route.clone();
         }
     }
 
-    /// When the open block is due to close.
+    /// When the open burst is due to close.
     fn due(&self) -> Option<Instant> {
-        self.state()
-            .block
+        self.sender()
+            .burst
             .as_ref()
-            .map(|block| block.opened + BLOCK_TIME)
+            .map(|burst| burst.opened + BURST_TIME)
     }
 
-    /// Closes the open block if it is due at `now`.
+    /// Closes the open burst if it is due at `now`.
     fn close_if_due(&self, now: Instant) {
-        let mut state = self.state();
-        if state
-            .block
+        let mut sender = self.sender();
+        if sender
+            .burst
             .as_ref()
-            .is_some_and(|block| block.opened + BLOCK_TIME <= now)
+            .is_some_and(|burst| burst.opened + BURST_TIME <= now)
         {
-            state.close(&self.keys, self.number);
+            sender.close(&self.keys, self.number, now);
         }
     }
 }
 
-/// Closes each block of `shared` [`BLOCK_TIME`] after its first source, unless it filled first.
+/// Closes each burst of `shared` [`BURST_TIME`] after its first source, unless it filled first.
 async fn close_on_time(shared: Arc<Shared>) {
     loop {
         shared.opened.notified().await;
@@ -366,7 +413,7 @@ async fn close_on_time(shared: Arc<Shared>) {
     }
 }
 
-/// The socket a source went out through, and where to; a block's repairs follow its last source.
+/// The socket a source went out through, and where to; a burst's repairs follow its last source.
 #[derive(Clone)]
 pub(super) struct Route {
     pub(super) socket: Arc<dyn AsyncUdpSocket>,
@@ -374,72 +421,70 @@ pub(super) struct Route {
     pub(super) src_ip: Option<IpAddr>,
 }
 
-/// The open block of a sender, which exists only while it is protected.
-pub(super) struct Block {
-    first: u32,
+/// The open burst of a sender, which exists only while it is protected.
+pub(super) struct Burst {
     opened: Instant,
     route: Route,
 }
 
-pub(super) struct State {
-    pub(super) peer: Option<SocketAddr>,
-    /// The repairs a full block plans, 0..=32; with 0 no block opens.
+/// The flow as this end sends it.
+pub(super) struct Sender {
+    /// The repairs a full burst plans, 0..=32; with 0 no burst opens.
     repairs: u8,
+    /// How old a source may be at a close for the repairs to cover it.
+    pub(super) age: Duration,
     /// The sequence number of the next source.
     pub(super) next: u32,
     encoder: Encoder,
-    pub(super) block: Option<Block>,
+    pub(super) burst: Option<Burst>,
     ceiling: Bucket,
-    /// The repairs of a closing block with their trailers, kept so that a close allocates nothing
+    /// The repairs of a closing burst with their trailers, kept so that a close allocates nothing
     /// once it has grown to the largest.
     scratch: Vec<u8>,
-    decoder: Decoder,
-    fates: Fates,
+    /// The sender's fields of [`Counts`]; the others stay 0.
     counts: Counts,
 }
 
-impl State {
+impl Sender {
     fn new(now: Instant) -> Self {
         Self {
-            peer: None,
             repairs: 0,
+            age: FIRST_AGE,
             next: 0,
             encoder: Encoder::default(),
-            block: None,
+            burst: None,
             ceiling: Bucket::new(now),
             scratch: Vec::new(),
-            decoder: Decoder::default(),
-            fates: Fates::new(),
             counts: Counts::default(),
         }
     }
 
-    /// Closes the open block and sends its repairs through the socket of its last source, as one
-    /// transmit of equal segments where the socket takes several. A repair the socket refuses is
-    /// counted and dropped.
-    fn close(&mut self, keys: &Keys, flow: u16) {
-        let Some(Block { first, route, .. }) = self.block.take() else {
+    /// Closes the open burst at `now` and sends its repairs through the socket of its last source,
+    /// as one transmit of equal segments where the socket takes several. A repair the socket
+    /// refuses is counted and dropped.
+    fn close(&mut self, keys: &Keys, flow: u16, now: Instant) {
+        let Some(Burst { route, .. }) = self.burst.take() else {
             return;
         };
-        self.counts.blocks_closed += 1;
+        self.counts.bursts_closed += 1;
         self.scratch.clear();
-        let mut each = 0;
-        for repair in self.encoder.close() {
+        let (mut each, mut size) = (0, 0);
+        for repair in self.encoder.close(now, self.age) {
             // The length field goes into the trailer, so a repair is as long on the wire as the
-            // longest source of its block.
+            // longest source of its window.
             let (length, body) = repair.symbol.split_at(2);
             let kind = Kind::Repair {
-                k: repair.k,
+                size: repair.size,
                 index: repair.index,
                 length: [length[0], length[1]],
             };
             let fields = Fields {
                 flow,
-                seq: first,
+                seq: repair.first,
                 kind,
             };
             frame(keys, body, fields, &mut self.scratch);
-            each = body.len() + TRAILER_LEN;
+            (each, size) = (body.len() + TRAILER_LEN, repair.size);
         }
         if each == 0 {
             return;
@@ -454,11 +499,34 @@ impl State {
                 segment_size: (count > 1).then_some(each),
                 src_ip: route.src_ip,
             };
-            let counter = match route.socket.try_send(&transmit) {
-                Ok(()) => &mut self.counts.repairs_sent,
-                Err(_) => &mut self.counts.repairs_refused,
-            };
-            *counter += u64::try_from(count).unwrap_or(u64::MAX);
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            if route.socket.try_send(&transmit).is_ok() {
+                self.counts.repairs_sent += count;
+                self.counts.covered += count * u64::from(size);
+            } else {
+                self.counts.repairs_refused += count;
+            }
+        }
+    }
+}
+
+/// The flow as this end receives it.
+pub(super) struct Receiver {
+    /// The address recovered datagrams go up from.
+    pub(super) peer: Option<SocketAddr>,
+    decoder: Decoder,
+    fates: Fates,
+    /// The receiver's fields of [`Counts`] and what this end asked of the peer; the others stay 0.
+    counts: Counts,
+}
+
+impl Receiver {
+    fn new() -> Self {
+        Self {
+            peer: None,
+            decoder: Decoder::default(),
+            fates: Fates::new(),
+            counts: Counts::default(),
         }
     }
 
@@ -488,7 +556,12 @@ impl State {
         body: &[u8],
         mut recovered: impl FnMut(&[u8]),
     ) {
-        let Kind::Repair { k, index, length } = fields.kind else {
+        let Kind::Repair {
+            size,
+            index,
+            length,
+        } = fields.kind
+        else {
             return;
         };
         self.counts.repairs_received += 1;
@@ -500,7 +573,7 @@ impl State {
         head.copy_from_slice(&length);
         rest.copy_from_slice(body);
         mask_body(keys, fields, rest);
-        for (_, datagram) in self.decoder.repair(fields.seq, k, index, symbol) {
+        for (_, datagram) in self.decoder.repair(fields.seq, size, index, symbol) {
             self.counts.recovered += 1;
             recovered(datagram);
         }

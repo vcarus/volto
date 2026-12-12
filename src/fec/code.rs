@@ -1,69 +1,91 @@
-//! Systematic Reed-Solomon over GF(2^8) with a Cauchy generator.
+//! The sliding window random linear code of RFC 8681 over GF(2^8): a datagram's symbol, a repair's
+//! key, and the coefficients the key gives.
 //!
-//! Repair row j and source column i meet in the coefficient 1 / (j + (32 + i)), with j and i in
-//! 0..32; addition in the field is XOR. That matrix is a Cauchy matrix over two disjoint sets of
-//! elements, 0..32 and 32..64. Our own rule rests on its known property: every square submatrix of
-//! a Cauchy matrix is invertible. So one matrix serves every block size up to 32 and every subset
-//! of repairs, and any k of a block's k + r symbols determine the rest.
+//! A source enters the code as one symbol: two bytes of length, the datagram, then zeros up to the
+//! length of the longest symbol it is combined with. This is the mapping of RFC 8681 section 3.2,
+//! "Length (L) (16-bit field): this unsigned integer contains the length of this ADU, in network
+//! byte order (i.e., big endian)", and "Then, zero padding is added to the ADU if needed", with
+//! one symbol per datagram and without the Flow ID byte, since a decoder serves one flow. Zeros add
+//! nothing, so a symbol is kept and combined without its padding.
 //!
-//! A source enters the code as a symbol: two bytes of length, the datagram, then zeros up to the
-//! block's symbol length. This is the mapping of RFC 6865 section 4.3 without its flow byte: "The
-//! following 2 bytes, L\[i\] (Length), contain the length of this ADU, in network byte order
-//! (i.e., big endian)", and "Then zero padding is added to ADU i (if needed), in field Pad\[i\]".
-//! Zeros add nothing, so a symbol is folded in without its padding.
+//! A repair is the sum, over the sources of its encoding window, of each symbol times the
+//! coefficient [`coefficients`] gives it (RFC 8681 section 3.7.2).
 
-use super::MAX_K;
-use super::gf::{add_mul, inverse, mul};
+use super::tinymt::TinyMt32;
+use super::{MAX_SYMBOL, sub};
 
-/// A square matrix of at most `MAX_K` rows, used from its top-left corner.
-pub(super) type Matrix = [[u8; MAX_K]; MAX_K];
-
-/// The coefficient of source `source` in repair `repair`, both below `MAX_K`.
-pub(super) fn coefficient(repair: u8, source: u8) -> u8 {
-    debug_assert!(usize::from(repair.max(source)) < MAX_K);
-    inverse(repair ^ (32 + source))
-}
-
-/// Adds `c` times the symbol of `datagram` into `acc`, which is exactly the symbol's length.
-pub(super) fn fold(acc: &mut [u8], c: u8, datagram: &[u8]) {
-    let (length, rest) = acc.split_at_mut(2);
-    add_mul(length, c, &length_field(datagram.len()));
-    add_mul(rest, c, datagram);
-}
-
-/// The length field of a datagram of `len` bytes; callers hold `len` to `MAX_DATAGRAM`.
-pub(super) fn length_field(len: usize) -> [u8; 2] {
-    u16::try_from(len).unwrap_or(u16::MAX).to_be_bytes()
-}
-
-/// The inverse of the Cauchy matrix of the given repair rows and source columns, which have the
-/// same count and are each distinct and below `MAX_K`.
+/// The key of repair `index` of the burst whose window ends with source `last`: the low 16 bits of
+/// the sequence number `last - index`.
 ///
-/// Gauss-Jordan elimination without row exchange. That needs every leading principal minor to be
-/// nonzero, and each is the determinant of a square submatrix of a Cauchy matrix, so each pivot is
-/// nonzero.
-pub(super) fn cauchy_inverse(rows: &[u8], columns: &[u8]) -> Matrix {
-    let n = rows.len();
-    debug_assert_eq!(n, columns.len());
-    let mut a: Matrix = [[0; MAX_K]; MAX_K];
-    let mut b: Matrix = [[0; MAX_K]; MAX_K];
-    for (u, &row) in rows.iter().enumerate() {
-        for (v, &column) in columns.iter().enumerate() {
-            a[u][v] = coefficient(row, column);
-        }
-        b[u][u] = 1;
+/// RFC 8681 carries a 16-bit Repair_Key in each repair and leaves the choice to the sender: "In
+/// practice, how to manage the seed and Repair_Key values (both are equal) is left to the
+/// implementer" (section 3.5). This is our own encoding of that field. It is not carried: both
+/// ends compute it from the window and the index the trailer carries. A burst sends at most as
+/// many repairs as it has sources, and its window ends with its own last source, so `last - index`
+/// is a source of that burst. Bursts do not share sources, so no two repairs within 65536 sources
+/// share a key.
+pub(super) fn key(last: u32, index: u8) -> u16 {
+    let [low, high, ..] = sub(last, u32::from(index)).to_le_bytes();
+    u16::from_le_bytes([low, high])
+}
+
+/// Fills `coefficients` with those of the repair of `key`, entry i for the window's i-th source:
+/// `generate_coding_coefficients` of RFC 8681 section 3.6 (Figure 3) for m = 8 and DT = 15, "when
+/// DT equals 15 the function guaranties that all coefficients are nonzero (i.e., maximum
+/// density)". We build no density below 15 and not the code over GF(2), so neither the other
+/// branches nor `tinymt32_rand16` exist here.
+pub(super) fn coefficients(key: u16, coefficients: &mut [u8]) {
+    let mut generator = TinyMt32::new(u32::from(key));
+    for c in coefficients {
+        *c = std::iter::repeat_with(|| generator.rand256())
+            .find(|&c| c != 0)
+            .expect("the generator does not stop");
     }
-    for p in 0..n {
-        let scale = inverse(a[p][p]);
-        for x in a[p][..n].iter_mut().chain(&mut b[p][..n]) {
-            *x = mul(scale, *x);
-        }
-        let (pivot_a, pivot_b) = (a[p], b[p]);
-        for r in (0..n).filter(|&r| r != p) {
-            let factor = a[r][p];
-            add_mul(&mut a[r][..n], factor, &pivot_a[..n]);
-            add_mul(&mut b[r][..n], factor, &pivot_b[..n]);
-        }
+}
+
+/// Writes the symbol of `datagram` into `buf` without its padding: the length field, then the
+/// datagram. Callers hold the datagram to `MAX_DATAGRAM`, so `buf` grows to `MAX_SYMBOL` at most.
+pub(super) fn write_symbol(buf: &mut Vec<u8>, datagram: &[u8]) {
+    let len = u16::try_from(datagram.len()).unwrap_or(u16::MAX);
+    buf.clear();
+    buf.reserve_exact(2 + datagram.len());
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(datagram);
+}
+
+/// Pads `buf` with zeros to `len` bytes, at most `MAX_SYMBOL`, growing its capacity only to that.
+pub(super) fn pad(buf: &mut Vec<u8>, len: usize) {
+    debug_assert!(len <= MAX_SYMBOL);
+    if buf.len() < len {
+        buf.reserve_exact(len - buf.len());
+        buf.resize(len, 0);
     }
-    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tinymt::tests::RAND256_SEED_1;
+    use super::*;
+
+    /// Key 1 over a window of 5: the first five nonzero values of RFC 8681's Figure 9.
+    #[test]
+    fn the_coefficients_of_key_1_are_the_first_nonzero_draws_of_the_seed_1() {
+        let mut drawn = [0; 5];
+        coefficients(1, &mut drawn);
+        let expected: Vec<u8> = RAND256_SEED_1
+            .iter()
+            .copied()
+            .filter(|&c| c != 0)
+            .take(5)
+            .collect();
+        assert_eq!(drawn.to_vec(), expected);
+        assert_eq!(drawn, [37, 225, 177, 176, 21]);
+    }
+
+    #[test]
+    fn the_key_is_the_low_16_bits_of_the_source_the_index_counts_back_to() {
+        assert_eq!(key(0x1_2345, 0), 0x2345);
+        assert_eq!(key(0x1_2345, 5), 0x2340);
+        assert_eq!(key(3, 5), 0xfffe);
+    }
 }

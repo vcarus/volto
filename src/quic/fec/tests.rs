@@ -69,17 +69,17 @@ fn every_field_round_trips_at_its_bounds() {
             for kind in [
                 Kind::Source,
                 Kind::Repair {
-                    k: 1,
+                    size: 1,
                     index: 0,
                     length: [0; 2],
                 },
                 Kind::Repair {
-                    k: 32,
+                    size: 64,
                     index: 31,
                     length: [0xff; 2],
                 },
                 Kind::Repair {
-                    k: 17,
+                    size: 17,
                     index: 5,
                     length: [0x05, 0xdc],
                 },
@@ -91,6 +91,40 @@ fn every_field_round_trips_at_its_bounds() {
     }
 }
 
+/// The plain bytes of a trailer of type `kind` with `low` in its low 11 bits.
+fn plain(kind: u64, flow: u16, seq: u32, low: u64, length: [u8; 2]) -> [u8; 8] {
+    let word = kind << 47 | u64::from(flow) << 36 | u64::from(seq) << 11 | low;
+    let [_, _, a, b, c, d, e, f] = word.to_be_bytes();
+    [length[0], length[1], a, b, c, d, e, f]
+}
+
+#[test]
+fn a_source_is_read_only_with_zero_low_bits_and_length() {
+    let source = Fields {
+        flow: 2047,
+        seq: 9,
+        kind: Kind::Source,
+    };
+    assert_eq!(
+        trailer::Fields::unpack(plain(0, 2047, 9, 0, [0; 2])),
+        Some(source)
+    );
+    for low in [1, 1 << 5, (1 << 11) - 1] {
+        assert_eq!(
+            trailer::Fields::unpack(plain(0, 2047, 9, low, [0; 2])),
+            None
+        );
+    }
+    assert_eq!(trailer::Fields::unpack(plain(0, 2047, 9, 0, [0, 1])), None);
+    let repair = trailer::Fields::unpack(plain(1, 2047, 9, 63 << 5 | 31, [0, 1]));
+    let kind = Kind::Repair {
+        size: 64,
+        index: 31,
+        length: [0, 1],
+    };
+    assert_eq!(repair.map(|fields| fields.kind), Some(kind));
+}
+
 #[test]
 fn one_flipped_bit_in_the_nonce_or_the_trailer_fails_the_check() {
     let keys = keys();
@@ -99,7 +133,7 @@ fn one_flipped_bit_in_the_nonce_or_the_trailer_fails_the_check() {
         flow: 9,
         seq: 1234,
         kind: Kind::Repair {
-            k: 3,
+            size: 3,
             index: 2,
             length: [1, 2],
         },
@@ -190,6 +224,15 @@ struct Wire {
     polls: AtomicUsize,
     /// What the socket answers for `max_receive_segments`.
     receive_segments: AtomicUsize,
+    gate: Mutex<Option<Gate>>,
+}
+
+/// Holds one send of a [`Wire`]: the send after `pass` more says so on `entered`, then waits until
+/// `release` is told or dropped.
+struct Gate {
+    pass: usize,
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 impl Wire {
@@ -202,6 +245,7 @@ impl Wire {
             incoming: Mutex::default(),
             polls: AtomicUsize::new(0),
             receive_segments: AtomicUsize::new(GRO_SEGMENTS),
+            gate: Mutex::default(),
         })
     }
 
@@ -236,6 +280,21 @@ impl AsyncUdpSocket for Wire {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        let held = {
+            let mut gate = self.gate.lock().expect("the gate");
+            match gate.as_mut() {
+                Some(Gate { pass: 0, .. }) => gate.take(),
+                Some(Gate { pass, .. }) => {
+                    *pass -= 1;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(gate) = held {
+            gate.entered.send(()).expect("the test waits");
+            let _ = gate.release.recv();
+        }
         if self.refuse.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -440,7 +499,7 @@ const PLAIN: Shape = Shape {
     slots: 4,
 };
 
-/// Both ends send `bursts` blocks of 32 datagrams to each other, 50 ms apart, which is under the
+/// Both ends send `bursts` bursts of 32 datagrams to each other, 50 ms apart, which is under the
 /// ceiling, through a link with the fates of `file`. Asserts that each end receives only what the
 /// other sent, byte for byte and once, from the other's address, and returns the share of the
 /// datagrams missing at the end, in percent.
@@ -639,7 +698,7 @@ fn with_no_flow_the_layer_does_nothing() {
 // The sender
 // ---------------------------------------------------------------------------
 
-/// The sequence numbers of the sources `sent` carries, and the repairs as (first, k, index).
+/// The sequence numbers of the sources `sent` carries, and the repairs as (first, size, index).
 fn opened(sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
     let keys = keys();
     let (mut sources, mut repairs) = (Vec::new(), Vec::new());
@@ -647,16 +706,17 @@ fn opened(sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
         let fields = open(&keys, datagram).expect("framed");
         match fields.kind {
             Kind::Source => sources.push(fields.seq),
-            Kind::Repair { k, index, .. } => repairs.push((fields.seq, k, index)),
+            Kind::Repair { size, index, .. } => repairs.push((fields.seq, size, index)),
         }
     }
     (sources, repairs)
 }
 
-/// Blocks of every size from sources of mixed lengths: each repair on the wire is exactly as long
-/// as the longest framed source of its block, the size the path was validated for.
+/// Bursts of every size from sources of mixed lengths, whose windows reach back over the bursts
+/// before: each repair on the wire is exactly as long as the longest framed source of its window,
+/// the size the path was validated for.
 #[tokio::test(start_paused = true)]
-async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_block() {
+async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
     let (server, _client, _on_server, _on_client) = pair(1, 32);
     let mut rng = Rng(22);
     let mut id = 0;
@@ -668,7 +728,7 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_block() {
                 .send(CLIENT, &[datagram(&mut rng, id, len)])
                 .expect("the send");
         }
-        tokio::time::advance(flows::BLOCK_TIME).await;
+        tokio::time::advance(flows::BURST_TIME).await;
         settle().await;
     }
     let keys = keys();
@@ -680,8 +740,10 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_block() {
             Kind::Source => {
                 sources.insert(fields.seq, sent.contents.len());
             }
-            Kind::Repair { k, .. } => {
-                let longest = (0..u32::from(k)).map(|i| sources[&(fields.seq + i)]).max();
+            Kind::Repair { size, .. } => {
+                let longest = (0..u32::from(size))
+                    .map(|i| sources[&(fields.seq + i)])
+                    .max();
                 assert_eq!(Some(sent.contents.len()), longest);
                 repairs += 1;
             }
@@ -690,8 +752,8 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_block() {
     assert_eq!(repairs, (1..=32).sum::<usize>());
 }
 
-/// A repair's body on the wire is masked: for a block of one source and a full block it equals no
-/// symbol body the code gives for the block, and the receiver still recovers every source from the
+/// A repair's body on the wire is masked: for a burst of one source and a full burst it equals no
+/// symbol body the code gives for the burst, and the receiver still recovers every source from the
 /// repairs alone.
 #[tokio::test(start_paused = true)]
 async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
@@ -705,14 +767,18 @@ async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
                 .send(CLIENT, std::slice::from_ref(datagram))
                 .expect("the send");
         }
-        tokio::time::advance(flows::BLOCK_TIME).await;
+        tokio::time::advance(flows::BURST_TIME).await;
         settle().await;
         let mut encoder = crate::fec::Encoder::default();
         encoder.open(32);
-        for datagram in &sent {
-            encoder.push(datagram);
+        let now = Instant::now();
+        for (seq, datagram) in (0..).zip(&sent) {
+            encoder.push(seq, datagram, now);
         }
-        let symbols: Vec<Vec<u8>> = encoder.close().map(|r| r.symbol[2..].to_vec()).collect();
+        let symbols: Vec<Vec<u8>> = encoder
+            .close(now, Duration::ZERO)
+            .map(|r| r.symbol[2..].to_vec())
+            .collect();
         let repairs: Vec<Vec<u8>> = server
             .wire
             .take()
@@ -756,7 +822,11 @@ async fn a_refused_send_changes_nothing() {
     let (sources, repairs) = opened(&sent);
     assert_eq!(sources, (0..32).collect::<Vec<_>>());
     assert_eq!(repairs.len(), 32);
-    assert!(repairs.iter().all(|&(first, k, _)| (first, k) == (0, 32)));
+    assert!(
+        repairs
+            .iter()
+            .all(|&(first, size, _)| (first, size) == (0, 32))
+    );
     assert_eq!(on_server.tally().counts().sources_sent, 32);
 
     // Each source went into the code once: the client recovers the first four from the repairs.
@@ -782,7 +852,7 @@ async fn a_refused_send_changes_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_block_of_three_gets_its_repairs_five_ms_after_its_first_source() {
+async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
     let mut rng = Rng(10);
     for id in 0..3 {
@@ -804,14 +874,14 @@ async fn a_block_of_three_gets_its_repairs_five_ms_after_its_first_source() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_block_that_fills_first_is_closed_once() {
+async fn a_burst_that_fills_first_is_closed_once() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
     let mut rng = Rng(11);
     for id in 0..32 {
         server
             .send(CLIENT, &[datagram(&mut rng, id, 500)])
             .expect("the send");
-        // The timer now waits for the deadline of the block that is about to fill.
+        // The timer now waits for the deadline of the burst that is about to fill.
         settle().await;
     }
     assert_eq!(opened(&server.wire.take()).1.len(), 32, "at once");
@@ -824,12 +894,51 @@ async fn a_block_that_fills_first_is_closed_once() {
     assert_eq!(
         opened(&server.wire.take()).1,
         [],
-        "the full block's deadline closes nothing"
+        "the full burst's deadline closes nothing"
     );
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
-    assert_eq!(opened(&server.wire.take()).1, [(32, 1, 0)]);
+    // The second burst's window reaches back over the first, sent 6 ms before its close.
+    assert_eq!(opened(&server.wire.take()).1, [(0, 33, 0)]);
     assert_eq!(on_server.tally().counts().repairs_sent, 33);
+}
+
+#[tokio::test]
+async fn the_age_is_three_quarters_of_the_round_trip_time_within_its_bounds() {
+    let (_server, _client, on_server, _on_client) = pair(1, 32);
+    let age = || on_server.shared().sender().age;
+    assert_eq!(age(), Duration::from_millis(25), "before the first reading");
+    for (rtt, expected) in [(100, 75), (40, 30), (8, 10), (400, 300), (1000, 300)] {
+        on_server.set_age(Duration::from_millis(rtt));
+        assert_eq!(age(), Duration::from_millis(expected), "{rtt} ms");
+    }
+}
+
+/// With an age of 15 ms, a burst closed 16 ms after the source before it covers itself alone, and
+/// one closed 11 ms after reaches back over that source.
+#[tokio::test(start_paused = true)]
+async fn the_window_reaches_back_only_as_far_as_the_age() {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    on_server.set_age(Duration::from_millis(20));
+    let mut rng = Rng(24);
+    for (id, wait) in [(0, 11), (1, 1)] {
+        server
+            .send(CLIENT, &[datagram(&mut rng, id, 500)])
+            .expect("the send");
+        tokio::time::advance(Duration::from_millis(wait)).await;
+        settle().await;
+    }
+    tokio::time::advance(Duration::from_millis(4)).await;
+    settle().await;
+    let repairs = opened(&server.wire.take()).1;
+    assert_eq!(repairs, [(0, 1, 0), (1, 1, 0)]);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    server
+        .send(CLIENT, &[datagram(&mut rng, 2, 500)])
+        .expect("the send");
+    tokio::time::advance(flows::BURST_TIME).await;
+    settle().await;
+    assert_eq!(opened(&server.wire.take()).1, [(1, 2, 0)]);
 }
 
 /// Sends `count` datagrams of `len` bytes `every` apart, and returns the bytes sent, counted from
@@ -877,7 +986,7 @@ fn percent(bytes: u32, percent: u64) -> usize {
 }
 
 #[tokio::test(start_paused = true)]
-async fn under_the_ceiling_every_block_is_protected() {
+async fn under_the_ceiling_every_burst_is_protected() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
     steady(&server, &on_server, 1500, 1000, spacing(1000, 0.5)).await;
     tokio::time::advance(Duration::from_millis(10)).await;
@@ -887,7 +996,7 @@ async fn under_the_ceiling_every_block_is_protected() {
 }
 
 /// At 2.5 times the rate the bucket loses 1.5 times the rate, so it empties after 5/3 of `DEPTH`
-/// sent, and no block is protected after that. At half the rate it gains as much as the flow
+/// sent, and no burst is protected after that. At half the rate it gains as much as the flow
 /// sends, so protection returns after about `RESUME` sent.
 #[tokio::test(start_paused = true)]
 async fn over_the_ceiling_only_the_first_burst_is_protected() {
@@ -905,11 +1014,11 @@ async fn over_the_ceiling_only_the_first_burst_is_protected() {
         expected.contains(&first),
         "protected again from {first} bytes"
     );
-    assert!(slow.len() > 150, "and stays: {} blocks", slow.len());
+    assert!(slow.len() > 150, "and stays: {} bursts", slow.len());
 }
 
 /// Ten datagrams of 1500 bytes at a time, 2.5 times the rate in batches: once the bucket first
-/// empties no block is protected for 5 seconds, though each pause refills more than a datagram.
+/// empties no burst is protected for 5 seconds, though each pause refills more than a datagram.
 /// After the batches stop, protection returns when the bucket holds `RESUME` again, not before.
 #[tokio::test(start_paused = true)]
 async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_refills() {
@@ -1021,7 +1130,7 @@ async fn set_ceiling_moves_when_a_flow_goes_over_and_comes_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_ceiling_of_no_depth_protects_no_block() {
+async fn a_ceiling_of_no_depth_protects_no_burst() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
     on_server.set_ceiling(0, ceiling::RATE);
     steady(&server, &on_server, 100, 1000, Duration::from_millis(100)).await;
@@ -1034,11 +1143,11 @@ async fn a_ceiling_of_no_depth_protects_no_block() {
         ),
         (100, 0, 100)
     );
-    assert_eq!((counts.blocks_closed, counts.repairs_sent), (0, 0));
+    assert_eq!((counts.bursts_closed, counts.repairs_sent), (0, 0));
 }
 
-/// A full block, a block of three whose repairs the socket refuses, five sources with R = 0 and
-/// four over a ceiling of no depth.
+/// A full burst, a burst of three whose repairs the socket refuses, five sources with R = 0 and
+/// four over a ceiling of no depth. The full burst's 32 repairs each cover its 32 sources.
 #[tokio::test(start_paused = true)]
 async fn the_senders_counts_say_what_the_ceiling_and_the_timer_did() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
@@ -1055,7 +1164,7 @@ async fn the_senders_counts_say_what_the_ceiling_and_the_timer_did() {
     send(32);
     send(3);
     server.wire.refuse.store(true, Ordering::Relaxed);
-    tokio::time::advance(flows::BLOCK_TIME).await;
+    tokio::time::advance(flows::BURST_TIME).await;
     settle().await;
     server.wire.refuse.store(false, Ordering::Relaxed);
     on_server.set_repairs(0);
@@ -1068,11 +1177,12 @@ async fn the_senders_counts_say_what_the_ceiling_and_the_timer_did() {
         counts.sources_sent,
         counts.sources_protected,
         counts.sources_over,
-        counts.blocks_closed,
+        counts.bursts_closed,
         counts.repairs_sent,
         counts.repairs_refused,
+        counts.covered,
     );
-    assert_eq!(sender, (44, 35, 4, 2, 32, 3));
+    assert_eq!(sender, (44, 35, 4, 2, 32, 3, 1024));
 }
 
 /// The client receives 700 sources but every tenth from the fifth: the fates settle all but the
@@ -1102,17 +1212,17 @@ async fn the_receivers_counts_say_what_the_line_did() {
     assert_eq!(receiver, (572, 64, 0, 0));
 }
 
-/// With R = 0 no block opens and the timer is never woken: a flow on a clean line costs a trailer
+/// With R = 0 no burst opens and the timer is never woken: a flow on a clean line costs a trailer
 /// and nothing else.
 #[tokio::test(start_paused = true)]
-async fn with_no_repair_asked_no_block_opens() {
+async fn with_no_repair_asked_no_burst_opens() {
     let (server, _client, on_server, _on_client) = pair(1, 0);
     let mut rng = Rng(18);
     for id in 0..1000 {
         server
             .send(CLIENT, &[datagram(&mut rng, id, 1000)])
             .expect("the send");
-        assert!(on_server.shared().state().block.is_none());
+        assert!(on_server.shared().sender().burst.is_none());
         tokio::time::advance(Duration::from_millis(1)).await;
         settle().await;
     }
@@ -1339,7 +1449,8 @@ async fn the_server_gives_every_number_before_it_reuses_one() {
     let all: Vec<Flow> = (0..trailer::FLOWS)
         .map(|_| flows.assign().expect("a number"))
         .collect();
-    assert!(flows.assign().is_none(), "4096 at most");
+    assert_eq!(trailer::FLOWS, 2048);
+    assert!(flows.assign().is_none(), "2048 at most");
     let numbers: HashSet<u16> = all.iter().map(Flow::number).collect();
     assert_eq!(numbers.len(), usize::from(trailer::FLOWS));
     assert!(flows.join(trailer::FLOWS).is_none());
@@ -1364,6 +1475,111 @@ fn receive_check_cost() {
     }
     let nanos = begin.elapsed().as_secs_f64() * 1e9 / f64::from(rounds * 1024);
     println!("{nanos:.0} ns per datagram that is not framed");
+}
+
+/// While a close of the server's flow is inside the socket's send of its first repair, a source
+/// of the same flow from the client goes through the server's receive path and is handed up, and
+/// a second flow of the server sends: neither takes a lock the close holds.
+#[tokio::test]
+async fn neither_the_receive_path_nor_another_flow_waits_for_a_close() {
+    let (server, client, _on_server, _on_client) = pair(1, 32);
+    let other = server.flows.assign().expect("a second number");
+    other.set_peer(OTHER);
+    let mut rng = Rng(26);
+    let from_client = datagram(&mut rng, 100, 300);
+    client
+        .send(SERVER, std::slice::from_ref(&from_client))
+        .expect("the send");
+    let framed = client.wire.take().remove(0).contents;
+    server.wire.arrive(CLIENT, framed.clone(), framed.len());
+    let burst: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 500)).collect();
+    for datagram in &burst[..31] {
+        server
+            .send(CLIENT, std::slice::from_ref(datagram))
+            .expect("the send");
+    }
+    let (entered, in_close) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    *server.wire.gate.lock().expect("the gate") = Some(Gate {
+        pass: 1,
+        entered,
+        release: released,
+    });
+    let (handed, up) = std::sync::mpsc::channel();
+    let (sent, out) = std::sync::mpsc::channel();
+    let wait = Duration::from_secs(2);
+    let received = std::thread::scope(|scope| {
+        scope.spawn(|| server.send(CLIENT, &burst[31..]).expect("the send"));
+        in_close
+            .recv_timeout(wait)
+            .expect("the close reaches its send");
+        scope.spawn(|| {
+            let _ = handed.send(server.receive(1));
+        });
+        let received = up.recv_timeout(wait);
+        scope.spawn(|| {
+            let _ = sent.send(server.send(OTHER, &burst[..1]).is_ok());
+        });
+        let other_sent = out.recv_timeout(wait);
+        release.send(()).expect("the close waits");
+        (received, other_sent)
+    });
+    let (received, other_sent) = received;
+    let received = received.expect("handed up while the close sends");
+    assert_eq!(received, [(CLIENT, from_client)]);
+    assert_eq!(
+        other_sent,
+        Ok(true),
+        "the other flow sent while the close sends"
+    );
+    let sent = server.wire.take();
+    assert_eq!(
+        sent.len(),
+        32 + 1 + 32,
+        "the burst, the other flow's source, the repairs"
+    );
+}
+
+/// How long the send that fills a burst takes, which closes it: R = 32 over a full window of
+/// sources of 1400 bytes, each sent alone, under a ceiling no burst reaches. The repairs go to a
+/// socket double that copies them. Release mode: `cargo test --release --lib
+/// quic::fec::tests::close_cost -- --ignored --nocapture`.
+#[tokio::test(start_paused = true)]
+#[ignore = "a measurement, not a check"]
+async fn close_cost() {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    on_server.set_ceiling(1 << 31, 1 << 31);
+    on_server.set_age(Duration::from_secs(1));
+    let datagrams: Vec<Vec<u8>> = {
+        let mut rng = Rng(25);
+        (0..64).map(|id| datagram(&mut rng, id, 1400)).collect()
+    };
+    let mut times = Vec::new();
+    for burst in 0..302 {
+        for datagram in &datagrams[..31] {
+            server
+                .send(CLIENT, std::slice::from_ref(datagram))
+                .expect("the send");
+        }
+        let begin = std::time::Instant::now();
+        server.send(CLIENT, &datagrams[31..32]).expect("the send");
+        let took = begin.elapsed();
+        let repairs = server.wire.take().len() - 32;
+        assert_eq!(repairs, 32, "one transmit per repair");
+        if burst >= 2 {
+            times.push(took);
+        }
+        // The bucket refills, and the burst stays within the age of the next.
+        tokio::time::advance(Duration::from_millis(10)).await;
+    }
+    times.sort_unstable();
+    let micros = |d: Duration| d.as_secs_f64() * 1e6;
+    println!(
+        "close of a full burst: median {:.0} us, largest {:.0} us, of {}",
+        micros(times[times.len() / 2]),
+        micros(times[times.len() - 1]),
+        times.len()
+    );
 }
 
 /// A socket that receives `datagram` from [`OTHER`] in every buffer of every call, for the cost of

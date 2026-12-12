@@ -3,36 +3,38 @@
 //! lost.
 //!
 //! The layer sits on the runtime's socket, under the mask of `super::obfuscation`, on both ends. It
-//! sees the datagrams as they go on the wire and knows nothing of QUIC. The code itself, its blocks
-//! and the rule for how many repairs to ask for are `crate::fec`.
+//! sees the datagrams as they go on the wire and knows nothing of QUIC. The code itself, its
+//! encoding window and the rule for how many repairs to ask for are `crate::fec`.
 //!
 //! # On the wire
 //!
 //! Every datagram of a protected flow ends in a trailer of [`TRAILER_LEN`] bytes: eight masked
 //! bytes, then six bytes of check. Before masking, the eight are two bytes that are zero in a
 //! source and hold a repair's length field, then one big-endian 48-bit number: a type bit (0
-//! source, 1 repair), the flow number (12 bits), the sequence number (25 bits), then 10 bits that
-//! are zero in a source and hold k - 1 and the repair's index (5 bits each) in a repair. They are
-//! XORed with the first eight bytes of the AES-256-CTR keystream whose IV is the nonce, the
-//! [`NONCE_LEN`] bytes before the trailer. The check is the first six bytes of the keystream, under
-//! a second key, whose IV is the nonce XORed with the eight plain bytes followed by eight zero
-//! bytes. The keys are derived from the obfuscation key by HKDF, with labels of their own.
+//! source, 1 repair), the flow number (11 bits), the sequence number (25 bits), then 11 bits that
+//! are zero in a source and in a repair hold the size of its encoding window - 1 (6 bits) and its
+//! index in its burst (5 bits). A source's sequence number is its own, a repair's that of the
+//! first source of its window. They are XORed with the first eight bytes of the AES-256-CTR
+//! keystream whose IV is the nonce, the [`NONCE_LEN`] bytes before the trailer. The check is the
+//! first six bytes of the keystream, under a second key, whose IV is the nonce XORed with the
+//! eight plain bytes followed by eight zero bytes. The keys are derived from the obfuscation key by
+//! HKDF, with labels of their own.
 //!
 //! A source on the wire is the datagram the layer above sent, then its trailer. A repair is its
-//! symbol without the length field (as long as the block's longest source), masked under a third
-//! key ([`trailer::mask_body`] says why), then a trailer that carries the length field and whose
-//! sequence number is that of the block's first source. So a repair is exactly as long on the wire
-//! as the longest source of its block: the path is validated only for the sizes of sources, and a
-//! repair one byte longer could be lost wherever the path limits the size. A datagram shorter than
-//! `NONCE_LEN + TRAILER_LEN` bytes has no trailer.
+//! symbol without the length field (as long as the longest source of its window), masked under a
+//! third key ([`trailer::mask_body`] says why), then a trailer that carries the length field. So a
+//! repair is exactly as long on the wire as the longest source of its window: the path is
+//! validated only for the sizes of sources, and a repair one byte longer could be lost wherever
+//! the path limits the size. A datagram shorter than `NONCE_LEN + TRAILER_LEN` bytes has no
+//! trailer.
 //!
 //! The receiver tells a framed datagram by its check alone, for every datagram it receives while a
 //! flow is registered. A datagram whose check fails is not framed and goes up unchanged, so a
 //! client without a flow, or another client on the server's port, sees the layer as absent; a
 //! random datagram passes the check once in 2^48. A source that passes goes up without its trailer,
 //! whether or not its flow number is registered, since the two ends register a flow at slightly
-//! different moments. A source whose first two masked bytes are not zero is not framed. A repair
-//! that passes never goes up.
+//! different moments. A source whose first two masked bytes or low 11 bits are not zero is not
+//! framed. A repair that passes never goes up.
 //!
 //! # Flows
 //!
@@ -45,31 +47,46 @@
 //! by the flow number in the trailer. Two connections on one address pair share that address, and
 //! it belongs to the flow that set it last: the other sends unframed and still receives.
 //!
+//! A flow's state is two halves, each under its own lock: the sender's (the next sequence number,
+//! the encoder, the open burst, the ceiling, R and the age) and the receiver's (the decoder, the
+//! fates and the peer's address). A close computes its repairs and sends them under the sender's
+//! lock alone, and no lock of the layer's. The receive path takes only the receiver's, so a
+//! datagram that arrives during a close, on any connection, is not held up by it, nor is a send of
+//! another flow. No path holds both locks.
+//!
 //! # The sender
 //!
 //! A transmit to a flow's peer has every segment framed with the next sequence number, and goes out
 //! as one transmit with segments [`TRAILER_LEN`] bytes longer. Only once the inner socket took it
 //! are the sequence numbers consumed and the segments counted against the ceiling and added to the
-//! open block, so a refused transmit that quinn sends again carries the same numbers. A transmit
+//! open burst, so a refused transmit that quinn sends again carries the same numbers. A transmit
 //! with a segment shorter than [`NONCE_LEN`] or longer than 1500 bytes goes out unframed.
 //!
-//! A block exists only while it is protected. A source opens one when no block is open, the repair
+//! A burst exists only while it is protected. A source opens one when no burst is open, the repair
 //! count R that the peer asked for is above 0, and the flow's own rate is not over its ceiling
 //! ([`ceiling`], set per flow by [`Flow::set_ceiling`]); any other source takes its sequence number
-//! and nothing else. An open block takes every source until it holds 32 or
-//! [`BLOCK_TIME`](flows::BLOCK_TIME) has passed since its first, whatever the ceiling does
-//! meanwhile; a tokio task per flow, woken when a block opens, closes it on time. [`Counts`] says
-//! how many sources went into blocks and how many were over the ceiling. A closed block of k
+//! and nothing else. An open burst takes every source until it holds 32 or
+//! [`BURST_TIME`](flows::BURST_TIME) has passed since its first, whatever the ceiling does
+//! meanwhile; a tokio task per flow, woken when a burst opens, closes it on time. [`Counts`] says
+//! how many sources went into bursts and how many were over the ceiling. A closed burst of k
 //! sources sends `ceil(R * k / 32)` repairs at once through the socket that carried its last
 //! source. A repair the socket refuses is dropped and counted, and never holds up a source.
+//!
+//! Every repair of a close covers the same encoding window: the burst's own sources, and before
+//! them the earlier sources of bursts, newest first, while each was sent at most the flow's age
+//! bound before the close ([`Flow::set_age`], three quarters of the round trip time), the
+//! sequence numbers run without a gap, and the window holds at most 64. A source sent outside any
+//! burst is not kept and ends the reach back. So a source lost with its own burst's repairs can
+//! still be recovered by the repairs of the next burst.
 //!
 //! # The receiver
 //!
 //! A source of a registered flow goes to the flow's decoder, and its sequence number to the fates
-//! the rule reads ([`Flow::wanted`]). A repair goes to the decoder. A recovered datagram goes up as
-//! if it had arrived from the flow's peer address. The fates also give [`Counts`] the peer's
-//! sources that arrived and those lost, so the close of a connection can report the line's loss and
-//! what repair left of it.
+//! the rule reads ([`Flow::wanted`]). A repair goes to the decoder, which recovers a missing source
+//! as soon as the repairs it holds and the sources that arrived determine it. A recovered datagram
+//! goes up as if it had arrived from the flow's peer address. The fates also give [`Counts`] the
+//! peer's sources that arrived and those lost, so the close of a connection can report the line's
+//! loss and what repair left of it.
 //!
 //! While a flow is registered the inner socket reads into the layer's own buffers, since a framed
 //! datagram is longer by the trailer than what the layer above takes, and `bauta`'s endpoint sizes
@@ -89,13 +106,14 @@
 //!
 //! # Bounds
 //!
-//! At most 4096 flows. Each holds a decoder (`crate::fec::Decoder`: 128 sources and 128 repairs of
-//! at most 1502 bytes), an encoder (32 repair symbols of at most 1502 bytes, grown only by a
-//! protected block), the fates of 2048 sequence numbers and one task. Nothing is allocated for a
-//! number that is not registered. The queue holds at most [`queue::RECOVERED`] recovered datagrams,
-//! and datagrams that arrived only as many as one receive call held. The layer's own receive
-//! buffers are allocated by the first receive while a flow is registered, and kept: [`BATCH_SIZE`]
-//! buffers of 1514 bytes for every datagram the inner socket delivers in one.
+//! At most 2048 flows. Each holds a decoder (`crate::fec::Decoder`: 128 sources and fewer than 128
+//! equations, each of at most 1502 bytes), an encoder (64 source symbols and 32 repair symbols of
+//! at most 1502 bytes, grown only by protected bursts), the fates of 2048 sequence numbers and one
+//! task. Nothing is allocated for a number that is not registered. The queue holds at most
+//! [`queue::RECOVERED`] recovered datagrams, and datagrams that arrived only as many as one receive
+//! call held. The layer's own receive buffers are allocated by the first receive while a flow is
+//! registered, and kept: [`BATCH_SIZE`] buffers of 1514 bytes for every datagram the inner socket
+//! delivers in one.
 
 mod ceiling;
 mod control;
@@ -215,13 +233,13 @@ impl AsyncUdpSocket for Protected {
         else {
             return self.inner.try_send(transmit);
         };
-        let mut state = flow.state();
+        let mut sender = flow.sender();
         let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
         scratch.clear();
         for (n, datagram) in (0..).zip(transmit.contents.chunks(segment)) {
             let fields = Fields {
                 flow: flow.number(),
-                seq: crate::fec::add(state.next, n),
+                seq: crate::fec::add(sender.next, n),
                 kind: Kind::Source,
             };
             frame(self.flows.keys(), datagram, fields, &mut scratch);
@@ -233,12 +251,19 @@ impl AsyncUdpSocket for Protected {
             segment_size: transmit.segment_size.map(|size| size + TRAILER_LEN),
             src_ip: transmit.src_ip,
         })?;
+        // The scratch buffer is the layer's, shared by every flow, and `sent` may close a burst.
+        drop(scratch);
         let route = Route {
             socket: self.inner.clone(),
             destination: transmit.destination,
             src_ip: transmit.src_ip,
         };
-        flow.sent(&mut state, transmit.contents.chunks(segment), &route, now());
+        flow.sent(
+            &mut sender,
+            transmit.contents.chunks(segment),
+            &route,
+            now(),
+        );
         Ok(())
     }
 
@@ -275,14 +300,13 @@ impl AsyncUdpSocket for Protected {
         let owned = &mut owned[..slots];
         let count = std::task::ready!(self.inner.poll_recv(cx, owned, metas))?;
         let mut queue = self.queue();
-        let now = now();
         for ((meta, own), buf) in metas
             .iter_mut()
             .zip(owned.iter_mut())
             .zip(bufs.iter_mut())
             .take(count)
         {
-            receive(&self.flows, &mut queue, meta, own, now);
+            receive(&self.flows, &mut queue, meta, own);
             hand_up(meta, own, buf);
         }
         Poll::Ready(Ok(queue.deliver(bufs, metas, count)))
@@ -309,11 +333,12 @@ impl AsyncUdpSocket for Protected {
 /// documentation says, and rewrites the buffer and `meta` only if one of them was framed.
 ///
 /// What stays is compacted towards the start of the buffer. A datagram is written only over bytes
-/// already judged, since everything kept before it is no longer than what it came from.
-fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8], now: Instant) {
+/// already judged, since everything kept before it is no longer than what it came from. The clock
+/// is read once a buffer holds a framed source, so a buffer with none costs no reading.
+fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8]) {
     let len = meta.len.min(buf.len());
     let stride = meta.stride.max(1);
-    let (mut start, mut kept, mut framed) = (0, 0, false);
+    let (mut start, mut kept, mut framed, mut clock) = (0, 0, false, None);
     // The length of the first datagram kept in place, and whether the next may join it.
     let (mut shape, mut open_shape) = (None, true);
     while start < len {
@@ -324,7 +349,7 @@ fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8]
             None => start..end,
             Some(fields) => {
                 let body = start..end - TRAILER_LEN;
-                judge(flows, queue, meta, fields, &buf[body.clone()], now);
+                judge(flows, queue, meta, fields, &buf[body.clone()], &mut clock);
                 match fields.kind {
                     Kind::Source => body,
                     Kind::Repair { .. } => {
@@ -365,28 +390,31 @@ fn hand_up(meta: &mut RecvMeta, own: &[u8], buf: &mut [u8]) {
 }
 
 /// Gives a framed datagram's body to its flow, if the flow is registered, and queues what that
-/// recovered.
+/// recovered. `clock` is the time of the buffer, read by the first source that needs it.
 fn judge(
     flows: &Flows,
     queue: &mut Queue,
     meta: &RecvMeta,
     fields: Fields,
     body: &[u8],
-    now: Instant,
+    clock: &mut Option<Instant>,
 ) {
     let Some(flow) = flows.by_number(fields.flow) else {
         return;
     };
-    let mut state = flow.state();
+    let mut receiver = flow.receiver();
     let from = RecvMeta {
-        addr: state.peer.unwrap_or(meta.addr),
+        addr: receiver.peer.unwrap_or(meta.addr),
         ecn: None,
         ..*meta
     };
     let recovered = |datagram: &[u8]| queue.recovered(from, datagram);
     match fields.kind {
-        Kind::Source => state.source(fields.seq, body, now, recovered),
-        Kind::Repair { .. } => state.repair(flows.keys(), fields, body, recovered),
+        Kind::Source => {
+            let now = *clock.get_or_insert_with(now);
+            receiver.source(fields.seq, body, now, recovered);
+        }
+        Kind::Repair { .. } => receiver.repair(flows.keys(), fields, body, recovered),
     }
 }
 

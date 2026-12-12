@@ -91,8 +91,9 @@ async fn next(reader: &mut Reader, decoder: &mut CapsuleDecoder) -> Message {
     }
 }
 
-/// The client joins the flow the server names, reports a count of 0 with its ceiling at once, and
-/// drops the flow when the server ends the stream. The connection goes on.
+/// The client joins the flow the server names, reports a count of 0 with its ceiling at once, gives
+/// the flow the round trip time, and drops the flow when the server ends the stream. The
+/// connection goes on.
 #[tokio::test]
 async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
     let (connection, quic, mut server) = pair(true).await;
@@ -117,6 +118,16 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
         }
     );
     assert!(flows.join(5).is_none(), "the client holds flow 5");
+    // The loop's first tick gives the flow the round trip time, a fraction of a millisecond here,
+    // so the age goes from its first value to its floor.
+    let age = || flows.by_number(5).expect("flow 5").sender().age;
+    tokio::time::timeout(TIMEOUT, async {
+        while age() != Duration::from_millis(10) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the age from the round trip time");
 
     writer.reset(Code::H3_REQUEST_CANCELLED);
     reader.stop_receiving(Code::H3_REQUEST_CANCELLED);

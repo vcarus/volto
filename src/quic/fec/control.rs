@@ -9,15 +9,17 @@
 //!
 //! # The loop
 //!
-//! Once a [`PERIOD`] each end gives its flow the connection's remote address, at once at the start
-//! and again whenever it changed, and sends a [`Message::Report`] when its rule's answer
-//! ([`Flow::wanted`]) changed. The client's first REPORT goes at once, with a count of 0 and the
-//! ceiling it asks for what it receives. The client holds the flow when it sends it, so the server
-//! gives its flow the address only from that REPORT on, at once when it arrives: until the client
-//! holds the flow, its layer hands a framed datagram up with its trailer, and its QUIC discards it. A REPORT that arrives sets the repairs this end plans, and
-//! on the server the ceiling, clamped to [`MOST_DEPTH`] and [`MOST_RATE`]. The loop ends when the
-//! stream ends in either direction, when a frame on it is refused, or when the connection ends. The
-//! flow is dropped with it, and the connection and its tunnels go on unprotected.
+//! Once a [`PERIOD`] each end gives its flow the connection's smoothed round trip time, which sets
+//! how far back its repairs reach ([`Flow::set_age`]), and the connection's remote address, at once
+//! at the start and again whenever it changed. It sends a [`Message::Report`] when its rule's
+//! answer ([`Flow::wanted`]) changed. The client's first REPORT goes at once, with a count of 0 and
+//! the ceiling it asks for what it receives. The client holds the flow when it sends it, so the
+//! server gives its flow the address only from that REPORT on, at once when it arrives: until the
+//! client holds the flow, its layer hands a framed datagram up with its trailer, and its QUIC
+//! discards it. A REPORT that arrives sets the repairs this end plans, and on the server the
+//! ceiling, clamped to [`MOST_DEPTH`] and [`MOST_RATE`]. The loop ends when the stream ends in
+//! either direction, when a frame on it is refused, or when the connection ends. The flow is
+//! dropped with it, and the connection and its tunnels go on unprotected.
 
 use std::time::Duration;
 
@@ -33,7 +35,7 @@ use crate::quicapi;
 
 pub(crate) use super::message::PROTOCOL;
 
-/// How often a loop reads the remote address and its rule's answer.
+/// How often a loop reads the round trip time, the remote address and its rule's answer.
 const PERIOD: Duration = Duration::from_secs(1);
 
 /// How long an end waits for a write of a message, and the client for the server's FLOW. A message
@@ -137,9 +139,10 @@ pub(crate) async fn protect(
         fec_sent = counts.sources_sent,
         fec_protected = counts.sources_protected,
         fec_over = counts.sources_over,
-        fec_blocks = counts.blocks_closed,
+        fec_bursts = counts.bursts_closed,
         fec_repairs_sent = counts.repairs_sent,
         fec_repairs_refused = counts.repairs_refused,
+        fec_covered = counts.covered,
         fec_arrived = counts.sources_arrived,
         fec_lost = counts.sources_lost,
         fec_recovered = counts.recovered,
@@ -239,6 +242,7 @@ impl<'a> Control<'a> {
         loop {
             tokio::select! {
                 _ = tick.tick() => {
+                    flow.set_age(self.quic.rtt());
                     if held {
                         self.follow(flow, &mut peer);
                     }

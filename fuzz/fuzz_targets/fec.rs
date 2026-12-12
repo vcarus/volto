@@ -3,8 +3,8 @@
 //! The input is records, each a header byte and a body. Bit 0 of the header chooses the kind:
 //!
 //! * 0, a source: a big-endian `u16` offset, a `u16` length and that many bytes.
-//! * 1, a repair: a `u16` offset of the block's first source, a k byte, an index byte, a `u16`
-//!   length and that many bytes of symbol.
+//! * 1, a repair: a `u16` offset of its window's first source, a byte of the window's size, an
+//!   index byte, a `u16` length and that many bytes of symbol.
 //!
 //! A record cut short by the end of the input takes the bytes that are left. A sequence number is
 //! `BASE` plus the offset, modulo the 25-bit sequence space, so a run crosses the wrap. The span of
@@ -12,11 +12,12 @@
 //! how far the window has moved, and a sequence number that left the window never returns.
 //!
 //! Oracles beyond "no panic": a recovered datagram is 1 to 1500 bytes long, and no sequence number
-//! is recovered twice or after its source arrived.
+//! is recovered twice or after its source arrived. The size, the index and every length are the
+//! fuzzer's, so garbage repairs reach the elimination and the check of a recovered symbol.
 //!
 //! The same records also reach the receive path of the socket layer, `volto::quic::FecReceiving`,
 //! each as one datagram framed for the layer's one flow. A record the layer cannot frame (a body
-//! too short to end in a nonce, a k of 0 or above 32, an index of 32 or more) goes in as its raw
+//! too short to end in a nonce, a size of 0 or above 64, an index of 32 or more) goes in as its raw
 //! bytes, which carry no trailer. Bit 1 of the header sends any record raw. The oracle: the layer
 //! hands up a raw datagram unchanged, a framed source without its trailer, no framed repair, and
 //! then exactly what a second decoder fed only the framed records recovers, in its order.
@@ -62,23 +63,23 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(through(&mut layer, wire), up(expected));
             decoder.source(seq, datagram).collect::<Vec<_>>()
         } else {
-            let k = byte(&mut input);
+            let size = byte(&mut input);
             let index = byte(&mut input);
             let symbol = bytes(&mut input);
             let frames = !raw
                 && symbol.len() >= FecReceiving::REPAIR_MIN
-                && (1..=32).contains(&k)
+                && (1..=64).contains(&size)
                 && index < 32;
             let (mut wire, mut expected) = (symbol.to_vec(), vec![symbol.to_vec()]);
             if frames {
-                wire = layer.repair(seq, k, index, symbol);
+                wire = layer.repair(seq, size, index, symbol);
                 expected = mirror
-                    .repair(seq, k, index, symbol)
+                    .repair(seq, size, index, symbol)
                     .map(|(_, d)| d.to_vec())
                     .collect();
             }
             assert_eq!(through(&mut layer, wire), up(expected));
-            decoder.repair(seq, k, index, symbol).collect::<Vec<_>>()
+            decoder.repair(seq, size, index, symbol).collect::<Vec<_>>()
         };
         for (seq, datagram) in recovered {
             assert!(

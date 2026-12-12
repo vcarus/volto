@@ -29,7 +29,7 @@ pub(crate) const TYPES: &[u64] = &[FLOW, REPORT];
 pub(crate) enum Message {
     /// From the server, once and first: the number of the flow it registered for the connection.
     Flow(u64),
-    /// From either end: the repairs per full block this end asks of the other, 0 to 32 with a
+    /// From either end: the repairs per full burst this end asks of the other, 0 to 32 with a
     /// larger count read as 32. A client's carries the ceiling it asks for what it receives, which
     /// a server's leaves out.
     Report {

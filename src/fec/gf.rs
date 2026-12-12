@@ -1,9 +1,8 @@
 //! GF(2^8), the field of the code.
 //!
-//! RFC 5510 section 8.1 chooses its polynomial for m = 8 as `m = 8, "101110001",
-//! (1+x^^2+x^^3+x^^4+x^^8)`. Read with the lowest degree first, that is 0x11D. The tables are built
-//! at compile time from the powers of x, which generates the field's 255 nonzero elements under
-//! this polynomial.
+//! RFC 8681 section 3.7.1: "The following irreducible polynomial is used for GF(2^(8)):", then
+//! `x^(8) + x^(4) + x^(3) + x^(2) + 1`, which is 0x11D. The tables are built at compile time from
+//! the powers of x, which generates the field's 255 nonzero elements under this polynomial.
 
 /// x^8 + x^4 + x^3 + x^2 + 1.
 const POLYNOMIAL: u16 = 0x11D;

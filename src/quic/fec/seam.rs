@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use super::flows::{Flow, Flows};
 use super::queue::Queue;
+use super::receive;
 use super::trailer::{Fields, Kind, NONCE_LEN, frame};
-use super::{now, receive};
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::udp::RecvMeta;
 
@@ -37,7 +37,7 @@ impl FecReceiving {
     pub const REPAIR_MIN: usize = 2 + NONCE_LEN;
 
     /// The layer with its flow, under the key of the bytes 0 to 31. The flow's timer is spawned on
-    /// a runtime that is never driven, since the receive path does not close blocks.
+    /// a runtime that is never driven, since the receive path does not close bursts.
     pub fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -64,11 +64,17 @@ impl FecReceiving {
     }
 
     /// `symbol`, of at least [`FecReceiving::REPAIR_MIN`] bytes, framed as repair `index` of the
-    /// flow's block of `k` sources from `first`; k is 1 to 32 and the index below 32.
-    pub fn repair(&self, first: u32, k: u8, index: u8, symbol: &[u8]) -> Vec<u8> {
+    /// flow over the window of `size` sources from `first`; the size is 1 to 64 and the index
+    /// below 32.
+    pub fn repair(&self, first: u32, size: u8, index: u8, symbol: &[u8]) -> Vec<u8> {
         let (length, body) = symbol.split_at(2);
         let length = [length[0], length[1]];
-        self.framed(body, first, Kind::Repair { k, index, length })
+        let kind = Kind::Repair {
+            size,
+            index,
+            length,
+        };
+        self.framed(body, first, kind)
     }
 
     fn framed(&self, body: &[u8], seq: u32, kind: Kind) -> Vec<u8> {
@@ -91,7 +97,7 @@ impl FecReceiving {
             stride,
             ..RecvMeta::default()
         };
-        receive(&self.flows, &mut self.queue, &mut meta, buf, now());
+        receive(&self.flows, &mut self.queue, &mut meta, buf);
         let mut up: Vec<Vec<u8>> = buf[..meta.len]
             .chunks(meta.stride.max(1))
             .map(<[u8]>::to_vec)

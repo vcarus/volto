@@ -1,12 +1,16 @@
 //! Forward error correction for the datagrams of a protected flow: the state machines alone, with
 //! no socket, timer or clock.
 //!
-//! The sender numbers each source datagram, groups consecutive sources into blocks of at most
-//! `MAX_K`, and sends repairs when a block closes ([`encoder::Encoder`]). The receiver recovers
-//! missing sources of a block from any k of its k + r symbols ([`Decoder`]). The receiver also
-//! records which sequence numbers arrived by themselves ([`rule::Fates`]), and [`rule::repairs`]
-//! turns those fates into the repairs per full block the sender should plan. The code is in
-//! [`code`], over the field in [`gf`].
+//! The code is the sliding window random linear code of RFC 8681 over GF(2^8) ([`code`], over the
+//! field in [`gf`]), whose coefficients come from TinyMT32 of RFC 8682 ([`tinymt`]). The sender
+//! numbers each source datagram and groups consecutive sources into bursts of at most
+//! `MAX_BURST`. When a burst closes it sends repairs, each a combination of the recent sources of
+//! the flow: the burst's own, and the sources before it up to `MAX_WINDOW` and up to an age the
+//! caller gives ([`encoder::Encoder`]). So a source lost in one burst can also be recovered by the
+//! repairs of a later burst. The receiver keeps a linear system over the sources it misses and
+//! recovers each as soon as the system determines it ([`Decoder`]). The receiver also records
+//! which sequence numbers arrived by themselves ([`rule::Fates`]), and [`rule::repairs`] turns
+//! those fates into the repairs per full burst the sender should plan.
 
 mod code;
 mod decoder;
@@ -15,20 +19,25 @@ mod gf;
 mod rule;
 #[cfg(test)]
 mod tests;
+mod tinymt;
 
 pub use decoder::Decoder;
 pub(crate) use encoder::Encoder;
 pub(crate) use rule::{Fates, MOST, repairs};
 
-/// The width of a sequence number. The wire trailer packs a type bit, a 12-bit flow number, the
-/// sequence number and, for a repair, k - 1 and the repair index (5 bits each) into 48 bits.
+/// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the
+/// sequence number and, for a repair, the window's size - 1 (6 bits) and the repair's index in
+/// its burst (5 bits) into 48 bits.
 pub(crate) const SEQ_BITS: u32 = 25;
 
 /// The largest sequence number; sequence numbers wrap to 0 after it.
 const SEQ_MASK: u32 = (1 << SEQ_BITS) - 1;
 
-/// The most sources in a block.
-pub(crate) const MAX_K: usize = 32;
+/// The most sources in a burst, and so the most repairs a burst sends.
+pub(crate) const MAX_BURST: usize = 32;
+
+/// The most sources in an encoding window: RFC 8681's ew_max_size (section 3.3).
+pub(crate) const MAX_WINDOW: usize = 64;
 
 /// The longest datagram, above any path MTU the flow is carried on.
 pub(crate) const MAX_DATAGRAM: usize = 1500;
@@ -39,6 +48,11 @@ const MAX_SYMBOL: usize = MAX_DATAGRAM + 2;
 /// `seq` plus `n`, modulo the sequence space.
 pub(crate) fn add(seq: u32, n: u32) -> u32 {
     seq.wrapping_add(n) & SEQ_MASK
+}
+
+/// `seq` minus `n`, modulo the sequence space.
+fn sub(seq: u32, n: u32) -> u32 {
+    seq.wrapping_sub(n) & SEQ_MASK
 }
 
 /// How many sequence numbers `later` is past `earlier`, modulo the sequence space.

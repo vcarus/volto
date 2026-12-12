@@ -150,9 +150,10 @@ pub(super) fn log_connection_closed(
     let fec_sent = fec_field(|c| c.sources_sent);
     let fec_protected = fec_field(|c| c.sources_protected);
     let fec_over = fec_field(|c| c.sources_over);
-    let fec_blocks = fec_field(|c| c.blocks_closed);
+    let fec_bursts = fec_field(|c| c.bursts_closed);
     let fec_repairs_sent = fec_field(|c| c.repairs_sent);
     let fec_repairs_refused = fec_field(|c| c.repairs_refused);
+    let fec_covered = fec_field(|c| c.covered);
     let fec_arrived = fec_field(|c| c.sources_arrived);
     let fec_lost = fec_field(|c| c.sources_lost);
     let fec_recovered = fec_field(|c| c.recovered);
@@ -198,9 +199,10 @@ pub(super) fn log_connection_closed(
                 fec_sent,
                 fec_protected,
                 fec_over,
-                fec_blocks,
+                fec_bursts,
                 fec_repairs_sent,
                 fec_repairs_refused,
+                fec_covered,
                 fec_arrived,
                 fec_lost,
                 fec_recovered,
@@ -231,9 +233,10 @@ pub(super) fn log_connection_closed(
                 fec_sent,
                 fec_protected,
                 fec_over,
-                fec_blocks,
+                fec_bursts,
                 fec_repairs_sent,
                 fec_repairs_refused,
+                fec_covered,
                 fec_arrived,
                 fec_lost,
                 fec_recovered,

@@ -2,7 +2,7 @@
 //!
 //! The bucket holds at most its depth in bytes, fills at its rate and is drained by every source
 //! the flow sends, never below zero. The flow is over the ceiling from the moment a source finds
-//! the bucket short of its length until the bucket holds half its depth again. A block opens only
+//! the bucket short of its length until the bucket holds half its depth again. A burst opens only
 //! while the flow is not over the ceiling. Each flow has its own depth and rate, [`DEPTH`] and
 //! [`RATE`] until the caller sets others.
 //!
@@ -50,7 +50,7 @@ impl Bucket {
     }
 
     /// Makes the bucket `depth` bytes deep, filled at `rate` bytes a second from `now`; what it
-    /// holds is cut to the new depth. A depth of 0 protects no block.
+    /// holds is cut to the new depth. A depth of 0 protects no burst.
     pub(super) fn set(&mut self, depth: u32, rate: u32, now: Instant) {
         self.fill(now);
         self.depth = f64::from(depth);
