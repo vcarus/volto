@@ -74,8 +74,10 @@ key = "/etc/volto/privkey.pem"
 #obfuscation_key = "replace-me-with-the-output-of-openssl-rand"
 
 # Lets a bauta that asks protect its connection with forward error
-# correction: a repair datagram for every few datagrams of a burst, from which
-# the other end rebuilds one lost on the way. The bytes a repair carries are
+# correction: after a burst of k datagrams, ceil(R * k / 32) repair datagrams,
+# R being the repairs per burst of 32 that the other end asks for, or more for
+# a burst alone in its window, up to 4 for one lone datagram, from which the
+# other end rebuilds datagrams lost on the way. The bytes a repair carries are
 # extra upload, bounded per connection. Needs obfuscation_key. A client that
 # does not ask is served as before. Read at startup only.
 # Default: false
@@ -100,6 +102,9 @@ users = [
 [limits]
 # Seconds a UDP session may sit idle before it is closed.
 # RFC 9298 §3.1 says a proxy SHOULD NOT go below 120; volto warns if you do.
+# Also the budget of the wait for the client's acknowledgement at the end of a
+# tunnel or session: the wait ends after one whole budget in which the client
+# acknowledged nothing on the connection.
 # Default: 180
 #udp_session_timeout = 180
 

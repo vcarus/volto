@@ -209,8 +209,9 @@ failed, which is before anything on the host has changed, and 1 on every other
 failure. A failed lookup or download is a 75 whatever the cause: no answer, an
 error from the server, or a file the server says is not there. The exception
 is a 404 for SHA256SUMS.sig, which says that the release is unsigned; that
-release is refused with 1. The timer's service runs again 10 minutes after a
-75, at most 6 runs in 3 hours.
+release is refused with 1, unless --allow-unsigned and --tag name a release
+before 1.4.0, which is then installed without a signature check. The timer's
+service runs again 10 minutes after a 75, at most 6 runs in 3 hours.
 USAGE
 }
 
