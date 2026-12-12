@@ -7,6 +7,7 @@
 //! * `socks5`: the SOCKS5 wire format.
 //! * `handshake`: one SOCKS5 connection, up to its command.
 //! * `link`: the QUIC connection to the server, and its replacement.
+//! * `quiet`: when the tunnels last relayed anything, for the stop at a quiet moment.
 //! * `surge`: what the client asks Surge when the server's address is a name.
 //! * `tcp`: one tunnel.
 //! * `udp`: one UDP association.
@@ -15,6 +16,7 @@ mod as_client;
 pub mod config;
 mod handshake;
 mod link;
+mod quiet;
 #[doc(hidden)]
 pub mod socks5;
 mod surge;
@@ -35,6 +37,7 @@ use tracing::{debug, info, warn};
 use crate::h3api::Fields;
 use config::Config;
 use link::Link;
+use quiet::Activity;
 
 /// `bauta`'s own version, which follows Semantic Versioning.
 ///
@@ -125,19 +128,37 @@ impl Client {
             .context("failed to read the SOCKS5 listener's address")
     }
 
-    /// Serves SOCKS5 clients until `stop` completes, then closes every connection with H3_NO_ERROR
-    /// and ends every tunnel and association.
-    pub async fn run(self, stop: impl Future<Output = ()>) {
+    /// Serves SOCKS5 clients until it stops, then closes every connection with H3_NO_ERROR and ends
+    /// every tunnel and association.
+    ///
+    /// It stops when `stop` completes. Once `quiet` has completed with a time, it also stops at the
+    /// first moment when no SOCKS5 connection is open, or when nothing has been relayed in either
+    /// direction for that time. An accepted SOCKS5 connection counts as a relay at its accept.
+    pub async fn run(self, stop: impl Future<Output = ()>, quiet: impl Future<Output = Duration>) {
         let mut tunnels = JoinSet::new();
-        tokio::pin!(stop);
+        let activity = Arc::new(Activity::new());
+        let mut asked = None;
+        tokio::pin!(stop, quiet);
         loop {
             tokio::select! {
                 () = &mut stop => break,
+                silence = &mut quiet, if asked.is_none() => {
+                    info!(
+                        log_id = "wqym29sy",
+                        quiet_secs = silence.as_secs(),
+                        "bauta stops when its tunnels have been quiet"
+                    );
+                    activity.watch();
+                    asked = Some(silence);
+                }
+                // Polled only once asked, so the default is never waited for.
+                () = activity.quiet_for(asked.unwrap_or_default()), if asked.is_some() => break,
                 accepted = accept(&self.listener) => match accepted {
                     Ok(local) => {
+                        activity.touch();
                         let link = self.link.clone();
                         let credentials = self.credentials.clone();
-                        tunnels.spawn(handshake::serve(local, link, credentials));
+                        tunnels.spawn(handshake::serve(local, link, credentials, activity.clone()));
                     }
                     Err(error) => {
                         debug!(%error, "accepting a SOCKS5 connection failed");
@@ -145,6 +166,9 @@ impl Client {
                     }
                 },
                 Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
+            }
+            if asked.is_some() && tunnels.is_empty() {
+                break;
             }
         }
         // The connections close before any task is aborted. An aborted task drops its request

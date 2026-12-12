@@ -131,6 +131,22 @@ The `bauta is listening for SOCKS5 clients` line carries `fec=`. When a protecte
 
 A good file prints one line on stdout and exits 0. A bad one prints the reason on stderr and exits non-zero.
 
+## Stopping
+
+SIGTERM and SIGINT stop `bauta` at once. It closes its connection to the server and cuts every tunnel and UDP association that is open, with whatever transfer is in it.
+
+SIGUSR1 stops `bauta` at a quiet moment instead. It writes the `info` line `bauta stops when its tunnels have been quiet` with `quiet_secs=30`, and goes on serving: it accepts SOCKS5 connections and relays as before. It stops, as on SIGTERM, at the first moment when no SOCKS5 connection is open, or when no tunnel and no UDP association has relayed a byte or a datagram in either direction for 30 s. With no connection open when the signal arrives, it stops at once. A SOCKS5 connection counts as traffic when it is accepted, so a request that is still opening is not cut in its first 30 s. A second SIGUSR1 changes nothing, and SIGTERM or SIGINT still stops `bauta` at once.
+
+Quiet means silence, and not the end of every connection, because programs hold idle connections open for hours, so a moment with no connection open may never come. The silence is 30 s long because a request that waits for a slow answer is silent too, and a shorter one would cut it. A connection cut at the quiet moment carried nothing for 30 s, and the program that opened it connects again.
+
+SIGUSR1 is for replacing the binary under a running `bauta`. Put the new binary in place of the old one, then send the signal to every running `bauta`:
+
+```sh
+pkill -USR1 -x bauta
+```
+
+The program that starts `bauta` starts it again from the new binary at the first request after it has stopped. The old binary and the new one speak to the same server, so nothing else changes.
+
 ## What it does not do
 
 - It checks the server's certificate by its SHA-256 fingerprint and by nothing else: not the chain, the names or the validity dates.

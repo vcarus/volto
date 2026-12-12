@@ -7,6 +7,7 @@
 //! [`DATAPATH_VARIABLE`] is set for the run.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -24,9 +25,35 @@ pub struct Bauta {
     pub addr: SocketAddr,
     /// Completes `Client::run`'s stop future.
     pub stop: Option<oneshot::Sender<()>>,
+    /// Completes `Client::run`'s quiet future with the time it sends.
+    pub quiet: Option<oneshot::Sender<Duration>>,
     pub task: JoinHandle<()>,
     /// Holds the configuration file.
     _dir: TempDir,
+}
+
+impl Bauta {
+    /// Asks the client to stop once nothing has been relayed for `silence`.
+    #[track_caller]
+    pub fn stop_when_quiet(&mut self, silence: Duration) {
+        self.quiet
+            .take()
+            .expect("no quiet stop asked for yet")
+            .send(silence)
+            .expect("the client runs");
+    }
+
+    /// Waits for the client's run to end, and fails after [`TIMEOUT`].
+    #[track_caller]
+    pub fn ends(&mut self) -> impl Future<Output = ()> + '_ {
+        let caller = std::panic::Location::caller();
+        async move {
+            tokio::time::timeout(TIMEOUT, &mut self.task)
+                .await
+                .unwrap_or_else(|_| panic!("at {caller}: the run did not end within {TIMEOUT:?}"))
+                .unwrap_or_else(|error| panic!("at {caller}: the run failed: {error}"));
+        }
+    }
 }
 
 impl Drop for Bauta {
@@ -263,12 +290,22 @@ pub async fn start_bauta_in(runtime: &tokio::runtime::Handle, dir: TempDir, text
         .expect("bind the client");
     let addr = client.local_addr().expect("the listener's address");
     let (stop, stopped) = oneshot::channel();
-    let task = runtime.spawn(client.run(async move {
-        let _ = stopped.await;
-    }));
+    let (quiet, asked) = oneshot::channel();
+    let task = runtime.spawn(client.run(
+        async move {
+            let _ = stopped.await;
+        },
+        async move {
+            match asked.await {
+                Ok(silence) => silence,
+                Err(_) => std::future::pending().await,
+            }
+        },
+    ));
     Bauta {
         addr,
         stop: Some(stop),
+        quiet: Some(quiet),
         task,
         _dir: dir,
     }

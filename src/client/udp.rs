@@ -38,6 +38,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use super::link::Link;
+use super::quiet::Activity;
 use super::socks5::{self, Address, Unusable};
 use crate::datagram::{Count, MAX_UDP_PAYLOAD, UdpPayloadBuf};
 pub(super) use flow::request_fields;
@@ -75,8 +76,9 @@ const BATCH: usize = 8;
 /// socket keeps.
 const SEND_BUFFER: usize = 3 + 1 + 1 + socks5::MAX_DOMAIN + 2 + MAX_UDP_PAYLOAD;
 
-/// Serves one `UDP ASSOCIATE` on `local`, whose request has been read.
-pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
+/// Serves one `UDP ASSOCIATE` on `local`, whose request has been read, and records each datagram
+/// relayed in `activity`.
+pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, activity: Arc<Activity>) {
     let bound = async {
         let socket = UdpSocket::bind(SocketAddr::new(local.local_addr()?.ip(), 0)).await?;
         hold_the_largest_reply(&socket);
@@ -102,7 +104,7 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>) {
     }
 
     let (replies, returned) = mpsc::channel(QUEUE);
-    let mut association = Association::new(socket, link, replies);
+    let mut association = Association::new(socket, link, replies, activity);
     association.serve(&mut local, returned).await;
 
     let Record {
@@ -170,6 +172,9 @@ struct Association {
     #[cfg(target_os = "macos")]
     sendmsg_x: bool,
     record: Record,
+    /// Records a relay for each datagram from the client, and one for each batch of replies to it,
+    /// which goes out at one moment.
+    activity: Arc<Activity>,
 }
 
 /// What an association carried and dropped, for its log line.
@@ -210,7 +215,12 @@ struct Dropped {
 
 impl Association {
     /// An association on `socket`, which no client has sent to yet.
-    fn new(socket: UdpSocket, link: Arc<Link>, replies: mpsc::Sender<Reply>) -> Self {
+    fn new(
+        socket: UdpSocket,
+        link: Arc<Link>,
+        replies: mpsc::Sender<Reply>,
+        activity: Arc<Activity>,
+    ) -> Self {
         Self {
             socket,
             client: None,
@@ -224,6 +234,7 @@ impl Association {
             #[cfg(target_os = "macos")]
             sendmsg_x: true,
             record: Record::default(),
+            activity,
         }
     }
 
@@ -314,6 +325,7 @@ impl Association {
             }
         }
         self.record.sent.add(payload.len());
+        self.activity.touch();
     }
 
     /// Connects the socket to `client`. A failure leaves it unconnected, and replies then go out
@@ -370,6 +382,7 @@ impl Association {
             };
             batch.push(reply);
         }
+        self.activity.touch();
         let now = Instant::now();
         for reply in &batch {
             self.table.used(&reply.target, now);
@@ -496,7 +509,8 @@ mod tests {
         );
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind a socket");
         let (replies, returned) = mpsc::channel(QUEUE);
-        let mut association = Association::new(socket, Arc::new(link), replies);
+        let mut association =
+            Association::new(socket, Arc::new(link), replies, Arc::new(Activity::new()));
         association.client = Some(client);
         association.connect(client);
         assert!(association.connected);

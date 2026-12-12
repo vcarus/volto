@@ -974,7 +974,17 @@ const ACCOUNTED: &[Accounted] = &[
         message: "bauta stopped",
         fields: &["log_id"],
         bound: Bound::Lifecycle,
-        reason: "The last line the client writes, after SIGTERM or SIGINT.",
+        reason: "The last line the client writes, after SIGTERM or SIGINT, or at the quiet \
+                 moment after SIGUSR1.",
+    },
+    Accounted {
+        id: "wqym29sy",
+        file: "client/mod.rs",
+        level: Level::Info,
+        message: "bauta stops when its tunnels have been quiet",
+        fields: &["log_id", "quiet_secs"],
+        bound: Bound::Lifecycle,
+        reason: "Once per process, at the first SIGUSR1; a later one writes nothing.",
     },
     Accounted {
         id: "n4w8fb2k",

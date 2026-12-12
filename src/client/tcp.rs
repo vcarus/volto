@@ -24,6 +24,7 @@ use tracing::debug;
 
 use super::as_client::AsClient;
 use super::link::Link;
+use super::quiet::Activity;
 use super::socks5;
 use crate::h3api::{
     ClientConnection, Code, DATA_HEADER_ROOM, Fields, PendingResponse, Status, StreamError, Writer,
@@ -33,13 +34,14 @@ use crate::logfmt::or_dash;
 use crate::tunnel::tcp::ready_for_read;
 
 /// Carries one SOCKS5 `CONNECT` to `authority`, whose request has been read, with `early`, the
-/// bytes that came after the request.
+/// bytes that came after the request, and records each chunk relayed in `activity`.
 pub(super) async fn run(
     mut local: TcpStream,
     authority: &str,
     early: &[u8],
     link: &Link,
     credentials: &Fields,
+    activity: &Activity,
 ) {
     let Some(mut connection) = link.connection().await else {
         let _ = local
@@ -59,7 +61,7 @@ pub(super) async fn run(
         socket: local,
         clean: false,
     };
-    let mut tunnel = Tunnel::new();
+    let mut tunnel = Tunnel::new(activity);
     let ended = tunnel
         .carry(
             &mut connection,
@@ -102,8 +104,8 @@ impl Drop for Local {
     }
 }
 
-/// What one tunnel carried, for its log line.
-struct Tunnel {
+/// What one tunnel carried, for its log line, and where it records each relay.
+struct Tunnel<'a> {
     /// When the tunnel began, after the SOCKS5 answer went out and before the request is sent: the
     /// start of every time on the log line. A request refused after a GOAWAY asks the link for a
     /// connection again before it is sent (`send_connect`), so the times then include that second
@@ -117,6 +119,8 @@ struct Tunnel {
     sent: usize,
     /// Bytes from the server to the local client.
     received: usize,
+    /// Where each chunk relayed in either direction is recorded.
+    activity: &'a Activity,
 }
 
 /// Why a tunnel ended early.
@@ -129,15 +133,16 @@ enum Failure {
     Local(io::Error),
 }
 
-impl Tunnel {
-    /// A tunnel that begins now, before its request is sent.
-    fn new() -> Self {
+impl<'a> Tunnel<'a> {
+    /// A tunnel that begins now, before its request is sent, and records each relay in `activity`.
+    fn new(activity: &'a Activity) -> Self {
         Self {
             started: Instant::now(),
             answered: None,
             first_byte: None,
             sent: 0,
             received: 0,
+            activity,
         }
     }
 
@@ -162,14 +167,15 @@ impl Tunnel {
             .map_err(Failure::Stream)?;
         let (mut read, mut write) = local.split();
         let carried = tokio::try_join!(
-            upload(&mut read, &mut writer, early, &mut self.sent),
+            upload(&mut read, &mut writer, early, &mut self.sent, self.activity),
             download(
                 pending,
                 &mut write,
                 self.started,
                 &mut self.answered,
                 &mut self.first_byte,
-                &mut self.received
+                &mut self.received,
+                self.activity
             ),
         );
         if carried.is_err() {
@@ -205,7 +211,7 @@ async fn send_connect(
 }
 
 /// Relays the local client's bytes to the server, `early` first, and finishes the stream at the
-/// client's EOF.
+/// client's EOF. Each chunk is counted in `sent` and recorded in `activity`.
 ///
 /// Each read lands behind [`DATA_HEADER_ROOM`] bytes of room, so the block is sent as one DATA
 /// frame without a copy, as the server's relay does.
@@ -214,6 +220,7 @@ async fn upload(
     writer: &mut Writer,
     early: &[u8],
     sent: &mut usize,
+    activity: &Activity,
 ) -> Result<(), Failure> {
     let mut block = BytesMut::new();
     if !early.is_empty() {
@@ -224,6 +231,7 @@ async fn upload(
             .await
             .map_err(Failure::Stream)?;
         *sent += early.len();
+        activity.touch();
     }
     loop {
         ready_for_read(&mut block);
@@ -236,11 +244,13 @@ async fn upload(
             .await
             .map_err(Failure::Stream)?;
         *sent += read;
+        activity.touch();
     }
 }
 
 /// Waits for the response, then relays the server's bytes to the local client, and shuts down the
 /// local write side at the stream's end. `answered` and `first_byte` are times since `started`.
+/// Each chunk is counted in `received` and recorded in `activity`.
 async fn download(
     pending: PendingResponse,
     local: &mut WriteHalf<'_>,
@@ -248,6 +258,7 @@ async fn download(
     answered: &mut Option<Duration>,
     first_byte: &mut Option<Duration>,
     received: &mut usize,
+    activity: &Activity,
 ) -> Result<(), Failure> {
     let response = pending.response().await.map_err(Failure::Stream)?;
     *answered = Some(started.elapsed());
@@ -257,6 +268,7 @@ async fn download(
     while let Some(data) = tunnel.recv_data().await.map_err(Failure::Stream)? {
         local.write_all(&data).await.map_err(Failure::Local)?;
         *received += data.len();
+        activity.touch();
         if *received > 0 {
             first_byte.get_or_insert_with(|| started.elapsed());
         }
@@ -392,6 +404,7 @@ mod tests {
         let mut half = next_half(&mut accepted).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
         let credentials = Fields::new();
+        let activity = Activity::new();
 
         for payload in [&b"a response body"[..], b""] {
             let mut app = TcpStream::connect(listener.local_addr().expect("its address"))
@@ -399,7 +412,7 @@ mod tests {
                 .expect("the local client's socket");
             let (mut local, _) = listener.accept().await.expect("the local socket");
             app.shutdown().await.expect("the local client's EOF");
-            let mut tunnel = Tunnel::new();
+            let mut tunnel = Tunnel::new(&activity);
             let mut connection = connection.clone();
             let carry = tunnel.carry(
                 &mut connection,

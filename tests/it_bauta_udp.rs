@@ -9,6 +9,7 @@ mod common;
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -22,8 +23,9 @@ use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, GATE_LOCALHOST, H3Client, SharedBuffer, TIMEOUT, TempDir, TestServer,
     client_endpoint, echoes, field_text, finish_connect, is_version_negotiation, numeric_field,
-    open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_tagged_udp_target,
-    spawn_udp_echo_target, spawn_udp_target, udp_round_trip, until,
+    open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_pushing_udp_target,
+    spawn_silent_udp_target, spawn_tagged_udp_target, spawn_udp_echo_target, spawn_udp_target,
+    udp_round_trip, until,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
@@ -705,6 +707,39 @@ async fn the_association_ends_with_its_tcp_connection() {
         )
         .await;
     }
+}
+
+/// Datagrams in either direction alone keep a quiet stop waiting, and once they end the run ends.
+///
+/// The client first sends to a target that never answers, then a target pushes datagrams to a
+/// client that sends nothing after its first. Each lasts twice the silence.
+#[tokio::test]
+async fn datagrams_in_either_direction_keep_a_quiet_stop_waiting() {
+    const QUIET: Duration = Duration::from_secs(1);
+    let server = TestServer::start().await;
+    let (silent, received) = spawn_silent_udp_target().await;
+    let pushing = spawn_pushing_udp_target(QUIET / 4, 8).await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (_control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    bauta.stop_when_quiet(QUIET);
+    for _ in 0..8 {
+        tokio::time::sleep(QUIET / 4).await;
+        send(&socket, relay, silent, b"up").await;
+    }
+    until("the silent target receives every datagram", || {
+        received.load(Ordering::Relaxed) == 8
+    })
+    .await;
+    assert!(!bauta.task.is_finished(), "the client's datagrams keep it");
+
+    // Every push arriving shows that the datagrams to the client keep it.
+    send(&socket, relay, pushing, b"subscribe").await;
+    for _ in 0..8 {
+        assert_eq!(receive(&socket, relay).await.0, pushing);
+    }
+    bauta.ends().await;
 }
 
 /// A server restarted between two datagrams is reached on a new connection, and the second datagram

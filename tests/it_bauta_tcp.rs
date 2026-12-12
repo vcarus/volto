@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::bauta::{
     DATAPATHS, OBFUSCATION_KEY, OTHER_OBFUSCATION_KEY, config_text, config_text_on, greet,
@@ -413,7 +414,7 @@ async fn after_goaway_a_new_request_goes_to_a_new_connection() {
 
     let new = tokio::spawn(connect_to(bauta.addr, target));
     // A negative window: the request must still be waiting after it.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !new.is_finished(),
         "the new request waits for a new connection"
@@ -520,10 +521,131 @@ async fn a_stopped_client_ends_its_run() {
         .expect("not stopped yet")
         .send(())
         .expect("the client runs");
-    tokio::time::timeout(TIMEOUT, &mut bauta.task)
+    bauta.ends().await;
+}
+
+/// The silence a quiet stop waits for in these tests.
+const QUIET: Duration = Duration::from_secs(1);
+
+/// Waits until the client's stop cuts `socket` off with a reset, and returns when it did.
+async fn cut(socket: &mut TcpStream) -> Instant {
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(TIMEOUT, socket.read_to_end(&mut rest))
         .await
-        .expect("the run ends")
-        .expect("the run did not panic");
+        .expect("the client's stop must cut the tunnel");
+    assert!(read.is_err(), "a reset, not a clean end: {read:?}");
+    Instant::now()
+}
+
+/// Asserts that a run asked for a quiet stop at `start` or later, whose tunnel relayed nothing
+/// after it, was cut at `cut`, [`QUIET`] after `start` and not earlier. The bound above leaves the
+/// client a whole second silence to close.
+fn assert_cut_quiet_after(start: Instant, cut: Instant) {
+    let waited = cut - start;
+    assert!(waited >= QUIET, "cut {waited:?} after the last relay");
+    assert!(waited < QUIET * 2, "cut {waited:?} after the last relay");
+}
+
+/// A quiet stop asked for while no SOCKS5 connection is open ends the run at once, though the
+/// silence it waits for is an hour.
+#[tokio::test]
+async fn a_quiet_stop_with_no_connection_open_ends_the_run_at_once() {
+    let server = TestServer::start().await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    bauta.stop_when_quiet(Duration::from_secs(3600));
+    bauta.ends().await;
+}
+
+/// While a tunnel keeps carrying bytes, a quiet stop waits past its silence, a new SOCKS5
+/// connection is served, and every byte arrives. Once the bytes end, the run ends one silence
+/// later, and not earlier.
+#[tokio::test]
+async fn a_quiet_stop_waits_until_the_tunnels_have_been_quiet() {
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (mut busy, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut busy, b"open").await, b"open");
+
+    bauta.stop_when_quiet(QUIET);
+    // Three times the silence, with an echo every quarter of it.
+    let mut last = Instant::now();
+    for round in 0..12 {
+        tokio::time::sleep(QUIET / 4).await;
+        let payload = format!("round {round}");
+        last = Instant::now();
+        assert_eq!(
+            echo(&mut busy, payload.as_bytes()).await,
+            payload.as_bytes()
+        );
+        if round == 6 {
+            let (mut new, reply) = connect_to(bauta.addr, target).await;
+            assert_eq!(reply, SUCCEEDED, "a connection after the request is served");
+            assert_eq!(echo(&mut new, b"new").await, b"new");
+            finish(&mut new).await;
+        }
+    }
+    assert!(
+        !bauta.task.is_finished(),
+        "the run goes on while bytes move"
+    );
+
+    // `last` is before the last echo was written, so before the client's last relay.
+    assert_cut_quiet_after(last, cut(&mut busy).await);
+    bauta.ends().await;
+}
+
+/// A tunnel that carries nothing after the request is cut [`QUIET`] after the request, though its
+/// last byte was half a silence before it.
+#[tokio::test]
+async fn a_silent_tunnel_is_cut_quiet_after_the_request() {
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (mut idle, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut idle, b"open").await, b"open");
+
+    tokio::time::sleep(QUIET / 2).await;
+    let asked = Instant::now();
+    bauta.stop_when_quiet(QUIET);
+    assert_cut_quiet_after(asked, cut(&mut idle).await);
+    bauta.ends().await;
+}
+
+/// A stop after a quiet stop was asked for stops at once.
+///
+/// The stop is sent once the client has written its line for the quiet stop. That line's silence,
+/// two hours, is this test's alone among the tests of this binary, which share one log.
+#[tokio::test]
+async fn a_stop_after_a_quiet_stop_stops_at_once() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (mut idle, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut idle, b"open").await, b"open");
+
+    let mark = log.mark();
+    bauta.stop_when_quiet(Duration::from_secs(7200));
+    log.wait_for_line(
+        mark,
+        &[
+            "bauta stops when its tunnels have been quiet",
+            "quiet_secs=7200",
+        ],
+    )
+    .await;
+    bauta
+        .stop
+        .take()
+        .expect("not stopped yet")
+        .send(())
+        .expect("the client runs");
+    cut(&mut idle).await;
+    bauta.ends().await;
 }
 
 /// A tunnel cut off in the middle of a transfer by the client's stop ends as a reset at both ends,
@@ -687,6 +809,103 @@ fn serverless_config_text() -> String {
     )
 }
 
+/// The `bauta` binary, running, with what it has written to stdout so far.
+#[cfg(unix)]
+struct Process {
+    child: common::bauta::KillOnDrop,
+    /// Each line of stdout, from the thread that reads it, so that a missing line is a failure
+    /// after [`TIMEOUT`] and not a wait for ever.
+    lines: std::sync::mpsc::Receiver<String>,
+    log: String,
+}
+
+#[cfg(unix)]
+impl Process {
+    /// Starts the binary with `config`, and waits for its listening line.
+    fn start(config: &Path) -> Self {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::Stdio;
+
+        let mut child = common::bauta::KillOnDrop(
+            Command::new(env!("CARGO_BIN_EXE_bauta"))
+                .args(["--config", path(config)])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("start bauta"),
+        );
+        let stdout = child.0.stdout.take().expect("stdout is piped");
+        let (send, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut process = Self {
+            child,
+            lines,
+            log: String::new(),
+        };
+        process.wait_for("bauta is listening for SOCKS5 clients");
+        process
+    }
+
+    /// Reads stdout until a line holds `text`, and returns that line.
+    fn wait_for(&mut self, text: &str) -> String {
+        loop {
+            match self.lines.recv_timeout(TIMEOUT) {
+                Ok(line) => {
+                    self.log.push_str(&line);
+                    self.log.push('\n');
+                    if line.contains(text) {
+                        return line;
+                    }
+                }
+                Err(_) => panic!("no line with {text:?} within {TIMEOUT:?}:\n{}", self.log),
+            }
+        }
+    }
+
+    /// The SOCKS5 listener's address, from the listening line.
+    fn listen(&self) -> SocketAddr {
+        let line = self
+            .log
+            .lines()
+            .find(|line| line.contains("bauta is listening for SOCKS5 clients"))
+            .expect("the listening line");
+        common::field_text(line, "listen")
+            .parse()
+            .expect("an address")
+    }
+
+    /// Sends `signal` to the process.
+    fn signal(&self, signal: rustix::process::Signal) {
+        use rustix::process::{Pid, kill_process};
+
+        kill_process(Pid::from_child(&self.child.0), signal).expect("send the signal");
+    }
+
+    /// Whether the process is still running.
+    fn running(&mut self) -> bool {
+        self.child
+            .0
+            .try_wait()
+            .expect("read bauta's state")
+            .is_none()
+    }
+
+    /// Waits up to `within` for the process to exit with success, and returns all it wrote.
+    fn exited(mut self, within: Duration) -> String {
+        let ended = common::bauta::exit_within(&mut self.child.0, within)
+            .unwrap_or_else(|| panic!("bauta did not end within {within:?}:\n{}", self.log));
+        self.log.extend(self.lines.iter().map(|line| line + "\n"));
+        assert!(ended.success(), "{}", self.log);
+        self.log
+    }
+}
+
 /// The client's own lines survive a filter that keeps only the `volto` target: a configuration
 /// warning, the listening line and the stop line.
 ///
@@ -695,12 +914,7 @@ fn serverless_config_text() -> String {
 #[cfg(unix)]
 #[test]
 fn the_clients_own_lines_survive_a_volto_only_filter() {
-    use std::io::{BufRead as _, BufReader};
     use std::os::unix::fs::PermissionsExt as _;
-    use std::process::Stdio;
-
-    use common::bauta::{KillOnDrop, exit_within};
-    use rustix::process::{Pid, Signal, kill_process};
 
     let dir = TempDir::new("bauta-lines");
     let config = write_config(&dir, &serverless_config_text());
@@ -708,37 +922,9 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644))
         .expect("open the file to others");
 
-    let mut child = KillOnDrop(
-        Command::new(env!("CARGO_BIN_EXE_bauta"))
-            .args(["--config", path(&config)])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start bauta"),
-    );
-    // Read on a thread, so that a missing line is a failure after TIMEOUT and not a wait for ever.
-    let stdout = child.0.stdout.take().expect("stdout is piped");
-    let (lines, read) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if lines.send(line).is_err() {
-                return;
-            }
-        }
-    });
-    let mut log = String::new();
-    while !log.contains("bauta is listening for SOCKS5 clients") {
-        match read.recv_timeout(TIMEOUT) {
-            Ok(line) => log.push_str(&(line + "\n")),
-            Err(_) => panic!("no listening line within {TIMEOUT:?}:\n{log}"),
-        }
-    }
-    kill_process(Pid::from_child(&child.0), Signal::TERM).expect("send SIGTERM");
-    let ended = exit_within(&mut child.0, TIMEOUT)
-        .unwrap_or_else(|| panic!("bauta did not end within {TIMEOUT:?} of SIGTERM:\n{log}"));
-    log.extend(read.iter().map(|line| line + "\n"));
-    assert!(ended.success(), "{log}");
-
+    let bauta = Process::start(&config);
+    bauta.signal(rustix::process::Signal::TERM);
+    let log = bauta.exited(TIMEOUT);
     for line in [
         "the [auth] password in clear text",
         "bauta is listening for SOCKS5 clients",
@@ -746,6 +932,58 @@ fn the_clients_own_lines_survive_a_volto_only_filter() {
     ] {
         assert!(log.contains(line), "{line:?} is missing:\n{log}");
     }
+}
+
+/// SIGUSR1 asks the binary for a quiet stop: it goes on while a SOCKS5 connection is open, a second
+/// SIGUSR1 changes nothing, and it stops when the connection closes. After a SIGUSR1, SIGTERM still
+/// stops it at once.
+///
+/// The connection sends its greeting and no request, so `bauta` would close it after its own 10 s.
+/// Each stop is awaited for less than that, and far less than the binary's silence of 30 s.
+#[cfg(unix)]
+#[test]
+fn sigusr1_stops_at_a_quiet_moment_and_sigterm_still_stops_at_once() {
+    use std::io::{Read as _, Write as _};
+
+    use rustix::process::Signal;
+
+    const AT_ONCE: Duration = Duration::from_secs(5);
+    const ASKED: &str = "bauta stops when its tunnels have been quiet";
+
+    /// A SOCKS5 connection to `bauta` that has been greeted, so it is open on both ends.
+    fn greeted(bauta: &Process) -> std::net::TcpStream {
+        let mut socket = std::net::TcpStream::connect(bauta.listen()).expect("reach the listener");
+        socket.set_read_timeout(Some(TIMEOUT)).expect("a timeout");
+        socket.write_all(&[5, 1, 0]).expect("send the greeting");
+        let mut method = [0; 2];
+        socket.read_exact(&mut method).expect("read the method");
+        socket
+    }
+
+    let dir = TempDir::new("bauta-quiet");
+    let config = write_config(&dir, &serverless_config_text());
+
+    let mut bauta = Process::start(&config);
+    let socket = greeted(&bauta);
+    bauta.signal(Signal::USR1);
+    let line = bauta.wait_for(ASKED);
+    assert!(line.contains("quiet_secs=30"), "{line}");
+    bauta.signal(Signal::USR1);
+    // A negative window: the second signal must not end the process.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(bauta.running(), "a connection is open:\n{}", bauta.log);
+    drop(socket);
+    let log = bauta.exited(AT_ONCE);
+    assert_eq!(log.matches(ASKED).count(), 1, "{log}");
+    assert!(log.contains("bauta stopped"), "{log}");
+
+    let mut bauta = Process::start(&config);
+    let _socket = greeted(&bauta);
+    bauta.signal(Signal::USR1);
+    bauta.wait_for(ASKED);
+    bauta.signal(Signal::TERM);
+    let log = bauta.exited(AT_ONCE);
+    assert!(log.contains("bauta stopped"), "{log}");
 }
 
 /// `--version` names the binary and its own version, not the crate's.

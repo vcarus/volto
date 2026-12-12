@@ -364,9 +364,12 @@ async fn bauta_opens_the_socket_a_failed_fallback_left_out_at_its_next_attempt()
     );
     let listener = client.local_addr().unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let running = tokio::spawn(client.run(async {
-        let _ = stopped.await;
-    }));
+    let running = tokio::spawn(client.run(
+        async {
+            let _ = stopped.await;
+        },
+        std::future::pending(),
+    ));
 
     let mut socks = tokio::net::TcpStream::connect(listener).await.unwrap();
     socks.write_all(&[5, 1, 0]).await.unwrap();

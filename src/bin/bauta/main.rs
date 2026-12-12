@@ -7,12 +7,19 @@
 
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use volto::client::config::Config;
 use volto::client::{Client, VERSION};
+
+/// How long every tunnel and association must have relayed nothing before a SIGUSR1 stops `bauta`.
+///
+/// Programs hold idle connections open for hours, so a moment with no SOCKS5 connection open may
+/// never come. A request that waits for a slow answer is silent too, and a short time would cut it.
+const QUIET: Duration = Duration::from_secs(30);
 
 /// Command line arguments.
 #[derive(Debug, Parser)]
@@ -79,12 +86,13 @@ async fn run(config: Config) -> Result<()> {
     // First, so that a signal from here on is waiting in a stream rather than ending the process.
     let terminate = signal(SignalKind::terminate()).context("failed to watch for SIGTERM")?;
     let interrupt = signal(SignalKind::interrupt()).context("failed to watch for SIGINT")?;
+    let quiet = signal(SignalKind::user_defined1()).context("failed to watch for SIGUSR1")?;
 
     // `bauta` has no reload, so the means to replace the filter is dropped.
     volto::subscriber::init_tracing(&config.log_level)?;
     Client::bind(config)
         .await?
-        .run(termination(terminate, interrupt))
+        .run(termination(terminate, interrupt), quiet_stop(quiet))
         .await;
     Ok(())
 }
@@ -95,4 +103,13 @@ async fn termination(mut terminate: Signal, mut interrupt: Signal) {
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }
+}
+
+/// Completes at the first SIGUSR1, with [`QUIET`].
+///
+/// A later SIGUSR1 does not end the process: tokio keeps its handler installed for the life of the
+/// process, after `quiet` is dropped.
+async fn quiet_stop(mut quiet: Signal) -> Duration {
+    quiet.recv().await;
+    QUIET
 }
