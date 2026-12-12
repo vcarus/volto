@@ -29,7 +29,8 @@ impl Config {
     ///
     /// This opens and parses `server.cert` when `security.expected_sni` is not empty, so it is a
     /// blocking file read and not only a walk over the parsed configuration.
-    /// `ReloadHandle::reload` calls it before it takes the `ConfigSwap` guard for that reason.
+    /// `ReloadHandle::reload` calls it before it takes the lock on the live generation for that
+    /// reason.
     ///
     /// The warnings come in groups, each from its own function, in this order.
     pub fn warnings(&self) -> Vec<String> {
@@ -126,26 +127,21 @@ impl Config {
         // The ML-DSA chain is not judged. Only a client that offers ML-DSA alone gets it (D146),
         // and the one client that does, `bauta`, checks the leaf's fingerprint and no name, so a
         // name that chain does not cover fails no handshake.
-        let classical = self
-            .server
-            .pairs()
-            .filter(|&(pair, ..)| pair == crate::tls::Pair::Classical);
-        for (pair, cert, _) in classical {
-            if !self.security.expected_sni.is_empty()
-                && let Ok(certs) = crate::tls::load_certs(pair, cert)
-                && let Some(leaf) = certs.first()
-            {
-                for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
-                    warnings.push(format!(
-                        "security.expected_sni names \"{name}\", which {} = {} does not \
-                         cover: a client that verifies the certificate by that name fails its \
-                         handshake, and one that sends any other name is dropped by the SNI \
-                         gate without a reply. Check the name for a typo, or that the \
-                         certificate was issued for it.",
-                        pair.cert(),
-                        cert.display()
-                    ));
-                }
+        let pair = crate::tls::Pair::Classical;
+        if !self.security.expected_sni.is_empty()
+            && let Ok(certs) = crate::tls::load_certs(pair, &self.server.cert)
+            && let Some(leaf) = certs.first()
+        {
+            for name in crate::tls::names_not_covered(leaf, &self.security.expected_sni) {
+                warnings.push(format!(
+                    "security.expected_sni names \"{name}\", which {} = {} does not \
+                     cover: a client that verifies the certificate by that name fails its \
+                     handshake, and one that sends any other name is dropped by the SNI \
+                     gate without a reply. Check the name for a typo, or that the \
+                     certificate was issued for it.",
+                    pair.cert(),
+                    self.server.cert.display()
+                ));
             }
         }
     }
@@ -284,31 +280,11 @@ impl Config {
 /// One line each, `warning: ` first as `--check-config` writes them, and the warning priority `<4>`
 /// before that when journald reads stderr.
 pub fn copy_hidden_warnings(warnings: &[String], shown: bool) {
-    if shown {
+    if shown || warnings.is_empty() {
         return;
     }
-    let journal = crate::systemd::logs_to_journal(
-        std::env::var_os(crate::systemd::JOURNAL_STREAM).as_deref(),
-    );
-    // Not `eprint!`, which panics when stderr cannot be written.
-    let _ = std::io::Write::write_all(
-        &mut std::io::stderr(),
-        hidden_warnings_report(warnings, journal).as_bytes(),
-    );
-}
-
-/// The text [`copy_hidden_warnings`] writes, with the warning priority on each line when `journal`
-/// is true.
-fn hidden_warnings_report(warnings: &[String], journal: bool) -> String {
-    let prefix = if journal {
-        crate::systemd::syslog_prefix(&tracing::Level::WARN)
-    } else {
-        ""
-    };
-    warnings
-        .iter()
-        .map(|warning| format!("{prefix}warning: {warning}\n"))
-        .collect()
+    let lines: Vec<String> = warnings.iter().map(|w| format!("warning: {w}")).collect();
+    crate::systemd::write_to_stderr(&lines.join("\n"), &tracing::Level::WARN);
 }
 
 /// The warning for a configuration file at `path` with permission bits `mode` that every user on

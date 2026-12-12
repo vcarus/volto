@@ -17,15 +17,16 @@
 //! process alone.
 //!
 //! `main` reads the environment once and passes its values in as an [`Environment`]. Every function
-//! here takes values, so no test sets the process environment, which the tests of a binary share
-//! across threads.
+//! of the protocol takes values, so no test sets the process environment, which the tests of a
+//! binary share across threads.
 //!
 //! The protocol exists on Unix only. On any other platform [`Notifier::connect`] returns `None` and
 //! nothing is sent.
 //!
 //! The module also holds what the program needs to know about the journal: whether journald reads
-//! this process's output ([`logs_to_journal`]), and the priority prefix journald reads at the start
-//! of a line ([`syslog_prefix`]).
+//! this process's output ([`logs_to_journal`]), the priority prefix journald reads at the start of
+//! a line ([`syslog_prefix`]), and the writer that puts it on what goes to stderr without the
+//! subscriber ([`write_to_stderr`]).
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -78,6 +79,35 @@ pub fn syslog_prefix(level: &Level) -> &'static str {
         // DEBUG and TRACE.
         _ => "<7>",
     }
+}
+
+/// `text` as stderr carries it: a line break after its last line, and the priority of `level` at
+/// the start of every line when `journal` is true.
+///
+/// Every line, because journald reads the prefix per line and a text may span several.
+pub fn with_priority(text: &str, level: &Level, journal: bool) -> String {
+    if !journal {
+        return format!("{text}\n");
+    }
+    text.lines().fold(String::new(), |mut prefixed, line| {
+        use std::fmt::Write as _;
+        // Writing into a `String` cannot fail.
+        let _ = writeln!(prefixed, "{}{line}", syslog_prefix(level));
+        prefixed
+    })
+}
+
+/// Writes `text` to stderr as [`with_priority`] gives it, with the priority prefix when
+/// `JOURNAL_STREAM` says journald reads stderr.
+///
+/// For what has to reach the operator without the subscriber. Not `eprint!`, which panics when
+/// stderr cannot be written, and on a failed start would turn the exit status into 101.
+pub fn write_to_stderr(text: &str, level: &Level) {
+    let journal = logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref());
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        with_priority(text, level, journal).as_bytes(),
+    );
 }
 
 /// What the service manager put in this process's environment, as `main` read it.

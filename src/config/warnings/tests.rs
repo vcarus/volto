@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::config::tests::{assert_valid_apart_from_certs, parse};
+use crate::config::tests::{Minted, assert_valid_apart_from_certs, parse};
 
 /// Zero disables keep-alives rather than failing the ratio check — but it is warned about, because
 /// behind a relay it is how idle connections die.
@@ -172,43 +172,6 @@ fn a_replaced_password_draws_no_placeholder_warning() {
     );
 }
 
-/// A certificate and its private key in a directory of their own, which is removed with everything
-/// in it when this is dropped, however the test ends.
-struct Minted {
-    dir: std::path::PathBuf,
-    cert: std::path::PathBuf,
-    key: std::path::PathBuf,
-}
-
-impl Drop for Minted {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-/// A certificate for `names`, written to a fresh directory.
-fn minted_certificate(names: &[&str]) -> Minted {
-    let issued = rcgen::generate_simple_self_signed(
-        names
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>(),
-    )
-    .expect("a self-signed certificate");
-    // Distinct per call, not per instant: two tests minting in the same microsecond would otherwise
-    // share a directory and read each other's certificate.
-    static MINTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = MINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("volto-config-test-{}-{serial}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create the directory");
-    let cert = dir.join("cert.pem");
-    let key = dir.join("key.pem");
-    std::fs::write(&cert, issued.cert.pem()).expect("write the certificate");
-    std::fs::write(&key, issued.signing_key.serialize_pem()).expect("write the key");
-    Minted { dir, cert, key }
-}
-
 fn parse_with_certificate(cert: &std::path::Path, key: &std::path::Path, body: &str) -> Config {
     toml::from_str(&format!(
         r#"
@@ -232,7 +195,8 @@ fn parse_with_certificate(cert: &std::path::Path, key: &std::path::Path, body: &
 fn a_configuration_file_readable_by_others_is_warned_about() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let Minted { dir, cert, key } = &minted_certificate(&["proxy.example"]);
+    let Minted { dir, cert, key } =
+        &Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
     for (mode, warns) in [(0o644, true), (0o604, true), (0o640, false), (0o600, false)] {
         let path = dir.join(format!("config-{mode:o}.toml"));
         std::fs::write(
@@ -273,7 +237,8 @@ fn the_readable_file_warning_names_the_secrets_the_file_holds() {
     // The base64 of 32 zero bytes, a well-formed `obfuscation_key`.
     let key_line = format!("obfuscation_key = \"{}=\"\n", "A".repeat(43));
     let users = "[auth]\nusers = [{ username = \"u\", password = \"a long secret\" }]\n";
-    let Minted { dir, cert, key } = &minted_certificate(&["proxy.example"]);
+    let Minted { dir, cert, key } =
+        &Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
     for (name, server_extra, auth, secrets) in [
         (
             "users",
@@ -324,7 +289,7 @@ fn the_readable_file_warning_names_the_secrets_the_file_holds() {
 /// certificate cannot vouch for -- is the one warning that has to be there.
 #[test]
 fn an_expected_name_the_certificate_does_not_cover_is_warned_about() {
-    let Minted { cert, key, .. } = &minted_certificate(&["proxy.example"]);
+    let Minted { cert, key, .. } = &Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
     let warnings = parse_with_certificate(
         cert,
         key,
@@ -347,7 +312,7 @@ fn an_expected_name_the_certificate_does_not_cover_is_warned_about() {
 /// and no name (D146).
 #[test]
 fn a_name_the_ml_dsa_chain_does_not_cover_is_not_warned_about() {
-    let classical = &minted_certificate(&["proxy.example"]);
+    let classical = &Minted::new(&["proxy.example"], &rcgen::PKCS_ECDSA_P256_SHA256);
     let identity = crate::tls::MlDsaIdentity::generate("other.example", 1).expect("a certificate");
     let ml_dsa_cert = classical.dir.join("ml-dsa-cert.pem");
     let ml_dsa_key = classical.dir.join("ml-dsa-key.pem");
@@ -379,7 +344,10 @@ fn a_name_the_ml_dsa_chain_does_not_cover_is_not_warned_about() {
 /// certificate that is not there is the bind's complaint, not this one's.
 #[test]
 fn covered_expected_names_draw_no_warning() {
-    let Minted { cert, key, .. } = &minted_certificate(&["proxy.example", "localhost"]);
+    let Minted { cert, key, .. } = &Minted::new(
+        &["proxy.example", "localhost"],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    );
     let warnings = parse_with_certificate(
         cert,
         key,

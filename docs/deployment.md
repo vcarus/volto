@@ -575,7 +575,7 @@ A SIGHUP that arrives while volto is still starting is taken as a reload once th
 
 That matters when the change is meant to revoke access: a client that still holds an established connection keeps working on the old credentials, and keep-alives routinely hold one open across long idle periods. Use `systemctl restart volto` rather than `reload` when the old credentials must stop working. A restart closes those connections after the shutdown grace period (see [Graceful shutdown](#graceful-shutdown)) instead of leaving them running.
 
-Some keys are startup-only: `server.listen`, `limits.socket_recv_buffer` and `limits.socket_send_buffer`. A reload accepts a new value for one of them and applies the rest of the file, but the key itself needs a restart, and the reload warns saying so.
+Some keys are startup-only: `server.listen`, `server.obfuscation_key`, `server.fec`, `limits.socket_recv_buffer` and `limits.socket_send_buffer`. A reload accepts a new value for one of them and applies the rest of the file, but the key itself needs a restart, and the reload warns saying so.
 
 A reload is all-or-nothing. Parsing, validation, certificate loading and ECH key loading all happen before anything is swapped in, so there is no state where a new certificate is paired with an old user list. If the file is broken, volto logs the error and **keeps running on the previous configuration**; it never exits. That property is the point: the process sending this signal is usually a renewal hook running unattended, and a typo must not become an outage.
 

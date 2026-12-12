@@ -2,8 +2,8 @@
 //! the drain at shutdown.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -12,16 +12,16 @@ use tracing::{debug, info, warn};
 
 use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
 use super::fec::Flows;
-use super::reload::{ConfigSwap, Live, LiveSlot, server_config};
+use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
-use super::socket::{RequestedBuffers, SocketBuffers, warn_if_fd_budget_is_tight};
+use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
 use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation};
 use crate::config::{Config, Limits};
+use crate::conn;
 use crate::gate::{Expected, Gate};
 use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
 use crate::tls::HandshakeData;
-use crate::{conn, tunnel};
 
 /// A bound QUIC endpoint ready to accept connections.
 pub struct Server {
@@ -29,11 +29,16 @@ pub struct Server {
     /// What the kernel granted for the endpoint socket's buffers, for the startup line. Fixed at
     /// bind time: nothing reloadable can change it.
     socket_buffers: SocketBuffers,
-    /// The socket buffer sizes `[limits]` asked for at bind, for the one thing a reload has to say
-    /// about them; see [`RequestedBuffers`].
-    requested_buffers: RequestedBuffers,
-    /// The configuration generation an accept runs a connection on, both halves in one value; see
-    /// [`Live`].
+    /// The configuration the socket was bound with, for the startup line and for the startup-only
+    /// keys a reload has to say it is ignoring.
+    ///
+    /// Kept apart from the live configuration, which a reload replaces whole, so that a second
+    /// reload naming the same new `listen` still finds the bound one to compare with. Not read
+    /// back off the endpoint either: `local_addr()` reports the port the kernel chose, so a
+    /// configured `:0` would never compare equal to itself.
+    bound: Arc<Config>,
+    /// The configuration generation an accept runs a connection on, both halves in one value,
+    /// behind the lock that also orders a reload against the drain; see [`LiveSlot`].
     live: LiveSlot,
     /// The connections being served, in accept order, and what the accept loop decides
     /// `max_connections` against; see [`Roster`].
@@ -58,8 +63,6 @@ pub struct Server {
     /// a socket that a reload cannot rebind, so the list is the only part of it a `SIGHUP` can move
     /// (D106).
     expected: Expected,
-    /// Orders a reload against the drain; see [`ConfigSwap`].
-    swap: ConfigSwap,
     /// Fires the graceful shutdown. Handed to whoever watches for signals.
     trigger: Trigger,
     /// The other end of the same latch, cloned into every connection.
@@ -68,22 +71,10 @@ pub struct Server {
     /// it closes them, and read by each connection's task to grade its ending
     /// ([`cut_by_the_grace`]).
     grace_expired: Arc<AtomicBool>,
-    /// The `[server] listen` this endpoint was bound with.
-    ///
-    /// Kept beside the endpoint rather than read back off it, because the two are not the same
-    /// answer: `local_addr()` reports the port the kernel chose, so a configured `:0` would never
-    /// compare equal to itself. It is the *configured* address a reload has to be judged against,
-    /// and it cannot come from the live configuration either. A reload swaps that whole value in,
-    /// so the second reload naming a new address would find the first one's already there and say
-    /// nothing.
-    listen: SocketAddr,
     /// The ECH keys the server was bound with, for the startup line. A reload reports its own in
     /// the reload line.
     ech: Option<Arc<crate::tls::EchKeySet>>,
-    /// The `[server] obfuscation_key` the socket was built with, for the startup line and for the
-    /// reload, which cannot change it.
-    obfuscation: Option<crate::config::ObfuscationKey>,
-    /// What that key expands into, shared with the socket's layer, for
+    /// What the bound `[server] obfuscation_key` expands into, shared with the socket's layer, for
     /// [`Server::admitted_by_obfuscation`].
     obfuscation_keys: Option<Arc<obfuscation::Keys>>,
     /// The flows of forward error correction, shared with the socket's layer, with `[server]
@@ -116,15 +107,7 @@ impl Server {
     /// it only the datagrams it masked: the layer adds its trailer to a masked datagram, and the
     /// trailer masks its own fields. Without the key the stack is the one before it.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
-        let (quic_config, ech, policy) = server_config(&config)?;
-        // The other copy, the one every accept runs a connection on. Taken here so the slot and the
-        // endpoint start on the same generation, which is the invariant `reload` then maintains.
-        // `quinn::ServerConfig` is a set of `Arc`s, so this is a few reference counts and the two
-        // copies share the transport parameters, the certificate and the token key.
-        let live = Arc::new(Live {
-            generation: Arc::new(tunnel::Generation::new(config.clone())),
-            quic: Arc::new(quic_config.clone()),
-        });
+        let Built { live, ech, policy } = server_config(&config)?;
 
         let socket = std::net::UdpSocket::bind(config.server.listen)
             .with_context(|| format!("failed to bind UDP socket {}", config.server.listen))?;
@@ -139,8 +122,9 @@ impl Server {
 
         // The mask sits under the gate, so the gate judges unmasked datagrams. Without the key
         // there is no layer.
-        let obfuscation = config.server.obfuscation_key.clone();
-        let obfuscation_keys = obfuscation
+        let obfuscation_keys = config
+            .server
+            .obfuscation_key
             .as_ref()
             .map(|key| Arc::new(obfuscation::Keys::new(key)));
         // Validation refuses `fec` without the key, so the layer exists only under a mask. Its
@@ -162,10 +146,11 @@ impl Server {
         let socket = Arc::new(Gate::new(socket, expected.clone()));
 
         // quinn's default endpoint configuration, with the one change that the endpoint never sends
-        // a Stateless Reset; `cid` says why and how.
+        // a Stateless Reset; `cid` says why and how. The endpoint and the slot start on the same
+        // generation, which is the invariant `reload` then maintains.
         let endpoint = quicapi::Endpoint::new_with_abstract_socket(
             cid::endpoint_config(own_cids),
-            Some(quic_config),
+            Some((*live.quic).clone()),
             socket,
             runtime,
         )
@@ -175,28 +160,21 @@ impl Server {
 
         let (trigger, shutdown) = shutdown::channel();
 
-        // Sized from the same number `main` sized the blocking pool from, before the configuration
-        // moves into its lock.
+        // Sized from the same number `main` sized the blocking pool from.
         let resolver = crate::net::ResolverBudget::new(config.limits.max_connections);
 
         Ok(Self {
             endpoint,
             socket_buffers,
-            requested_buffers: RequestedBuffers {
-                recv: config.limits.socket_recv_buffer,
-                send: config.limits.socket_send_buffer,
-            },
-            listen: config.server.listen,
+            bound: config,
             ech,
-            obfuscation,
             obfuscation_keys,
             fec,
-            live: Arc::new(RwLock::new(live)),
+            live: LiveSlot::new(live),
             roster: Roster::new(),
             resolver,
             slow_addresses: Arc::default(),
             expected,
-            swap: ConfigSwap::new(),
             trigger,
             shutdown,
             grace_expired: Arc::default(),
@@ -228,22 +206,14 @@ impl Server {
             live: self.live.clone(),
             shutdown: self.shutdown.clone(),
             expected: self.expected.clone(),
-            swap: self.swap.clone(),
-            requested_buffers: self.requested_buffers,
-            listen: self.listen,
-            obfuscation: self.obfuscation.clone(),
+            bound: self.bound.clone(),
             fec: self.fec.clone(),
         }
     }
 
     /// A snapshot of the generation currently in force.
     fn live(&self) -> Arc<Live> {
-        // Poisoning would mean a panic while swapping the generation; the value itself is an
-        // immutable `Arc`, so it cannot be observed half-written.
-        self.live
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.live.hold().clone()
     }
 
     /// A snapshot of the configuration currently in force.
@@ -290,7 +260,7 @@ impl Server {
             version = env!("CARGO_PKG_VERSION"),
             // The address the socket was bound with. A reload before this line may have put another
             // `listen` in the live configuration, which the socket does not follow.
-            listen = %self.listen,
+            listen = %self.bound.server.listen,
             alpn = ?config.server.alpn,
             // Empty when the SNI gate is off, which is the shipped default (D106).
             expected_sni = ?config.security.expected_sni,
@@ -319,7 +289,7 @@ impl Server {
             // Whether the gate drops every handshake without ECH (D115).
             require_ech = config.security.require_ech,
             // Whether the datagrams of `bauta` are masked (`obfuscation`).
-            obfuscation = self.obfuscation.is_some(),
+            obfuscation = self.bound.server.obfuscation_key.is_some(),
             // Whether a `bauta` may protect its connection with forward error correction (`fec`).
             fec = self.fec.is_some(),
             "accepting QUIC connections"
@@ -392,16 +362,9 @@ impl Server {
         // Read per accepted connection rather than snapshotted before the loop:
         // `docs/deployment.md#reloading` promises a reload applies to connections accepted from
         // then on, and lowering this cap during an incident is exactly the sort of thing that
-        // promise is for. Read under the slot's read lock, which clones nothing, because a flood
-        // takes this path once per arrival.
-        let max_connections = self
-            .live
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .generation
-            .config
-            .limits
-            .max_connections;
+        // promise is for. Read under the slot's lock, which clones nothing, because a flood takes
+        // this path once per arrival.
+        let max_connections = self.live.hold().generation.config.limits.max_connections;
 
         // Zero is no cap at all, so nothing below is measured and the roster is not even asked for
         // its length.
@@ -524,7 +487,7 @@ impl Server {
     /// `proto::Endpoint::accept` then falls back to `incoming_buffer.server_config`
     /// (`src/endpoint.rs`, `Endpoint::accept`, `server_config.unwrap_or_else(..)`).
     ///
-    /// The accept is called before the task exists, and lock-free apart from the slot's read lock:
+    /// The accept is called before the task exists, and lock-free apart from the slot's lock:
     /// `Incoming::accept_with` answers the client's Initial before it returns, which the handshake
     /// deadline above depends on.
     ///
@@ -651,22 +614,22 @@ impl Server {
     /// configuration is gone is never drawn (D106). The order of the two calls is load-bearing and
     /// `Expected::close` says why.
     ///
-    /// Both are made under the swap, because the latch this drain runs on is read by
+    /// Both are made under the slot's lock, because the latch this drain runs on is read by
     /// `ReloadHandle::reload` as a plain predicate: without it a reload that had already passed
     /// that read would install a server configuration after the drain's and re-open the listener
     /// for the whole grace period. The guard is dropped explicitly and at once: it is a
-    /// `std::sync::Mutex` guard and the wait for the connections is an await, so it must not still
-    /// be alive there.
+    /// `std::sync::Mutex` guard, the wait for the connections is an await, and the grace is read
+    /// under the same lock.
     async fn drain(&self, connections: &mut JoinSet<()>) {
         // Stop new handshakes at the source; "Closing the listener" above gives the order. Under
-        // the swap, so a reload cannot install a server configuration after this.
-        let swapping = self.swap.hold();
+        // the slot's lock, so a reload cannot install a server configuration after this.
+        let slot = self.live.hold();
         // The gate first (D106).
         self.expected.close();
         // The server configuration second.
         self.endpoint.set_server_config(None);
-        // At once: a `std::sync::Mutex` guard must not be alive at the await below.
-        drop(swapping);
+        // At once: the guard must not be alive at the await below, nor when the grace is read.
+        drop(slot);
 
         let grace = self.shutdown_grace();
         info!(

@@ -1,11 +1,12 @@
 use super::*;
-use std::sync::atomic::AtomicU64;
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::Poll;
 
-/// How long a thread blocked on the swap is given to prove it is blocked.
+use crate::config::tests::Minted;
+
+/// How long a thread blocked on the slot's lock is given to prove it is blocked.
 ///
 /// Nothing in the green direction depends on it: a reload waiting for the lock waits for as long as
 /// the test holds it. It is there for the red direction, where a reload that does not take the lock
@@ -17,34 +18,27 @@ const SETTLE: Duration = Duration::from_millis(300);
 struct Bound {
     server: Server,
     config_path: PathBuf,
-    cert: PathBuf,
-    key: PathBuf,
-    /// Removes the files above when the test ends.
-    _dir: ScratchDir,
+    /// The certificate and key, in the directory that also holds the configuration file and is
+    /// removed when the test ends.
+    minted: Minted,
 }
 
-/// A directory that is removed with everything in it when dropped.
-///
-/// A field of its own rather than `Drop for Bound`, so a test may still move the server out of a
-/// [`Bound`].
-struct ScratchDir(PathBuf);
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        // A failure leaves a directory behind and nothing else, so it is not worth failing a test
-        // over.
-        let _ = std::fs::remove_dir_all(&self.0);
+impl Bound {
+    /// Rewrites the configuration file, with `extra` after the `[server]` keys.
+    fn rewrite(&self, extra: &str) {
+        write_config(&self.config_path, &self.minted, extra);
     }
 }
 
-/// Writes a configuration file naming `cert` and `key`, with `extra` after the `[server]` keys.
-fn write_config(path: &Path, cert: &Path, key: &Path, extra: &str) {
+/// Writes a configuration file naming the certificate and key of `minted`, with `extra` after the
+/// `[server]` keys.
+fn write_config(path: &Path, minted: &Minted, extra: &str) {
     std::fs::write(
         path,
         format!(
             "[server]\nlisten = \"127.0.0.1:0\"\ncert = {:?}\nkey = {:?}\n{extra}",
-            cert.display().to_string(),
-            key.display().to_string(),
+            minted.cert.display().to_string(),
+            minted.key.display().to_string(),
         ),
     )
     .expect("write the configuration file");
@@ -57,32 +51,15 @@ fn write_config(path: &Path, cert: &Path, key: &Path, extra: &str) {
 /// configuration file `reload` can re-read, and an endpoint whose server configuration those two
 /// write.
 fn bound_server(extra: &str) -> Bound {
-    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("a self-signed certificate");
-
-    // Distinct per call, not per instant: two tests minting in the same microsecond would otherwise
-    // share a directory.
-    static MINTED: AtomicU64 = AtomicU64::new(0);
-    let serial = MINTED.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("volto-quic-test-{}-{serial}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create the directory");
-    let dir = ScratchDir(dir);
-
-    let cert = dir.0.join("cert.pem");
-    let key = dir.0.join("key.pem");
-    std::fs::write(&cert, issued.cert.pem()).expect("write the certificate");
-    std::fs::write(&key, issued.signing_key.serialize_pem()).expect("write the key");
-
-    let config_path = dir.0.join("config.toml");
-    write_config(&config_path, &cert, &key, extra);
+    let minted = Minted::new(&["localhost"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let config_path = minted.dir.join("config.toml");
+    write_config(&config_path, &minted, extra);
     let config = Config::load(&config_path).expect("the test configuration loads");
 
     Bound {
         server: Server::bind(Arc::new(config)).expect("bind the test endpoint"),
         config_path,
-        cert,
-        key,
-        _dir: dir,
+        minted,
     }
 }
 
@@ -171,12 +148,7 @@ async fn a_reload_moves_the_grace_the_exit_is_bounded_by() {
         "the grace the process started on"
     );
 
-    write_config(
-        &bound.config_path,
-        &bound.cert,
-        &bound.key,
-        "shutdown_grace = 300\n",
-    );
+    bound.rewrite("shutdown_grace = 300\n");
     bound
         .server
         .reload_handle()
@@ -190,38 +162,74 @@ async fn a_reload_moves_the_grace_the_exit_is_bounded_by() {
     );
 }
 
-/// A reload that has not got the swap yet has applied none of its writes.
+/// Every reload of a file that changes each startup-only key warns about each of them, the second
+/// as much as the first, so the comparison is with the bound configuration and not the live one.
+#[tokio::test]
+async fn a_startup_only_key_is_warned_about_on_every_reload_that_changes_it() {
+    let bound = bound_server("");
+    std::fs::write(
+        &bound.config_path,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:1\"\ncert = {:?}\nkey = {:?}\n\
+             obfuscation_key = {:?}\nfec = true\n\
+             [limits]\nsocket_recv_buffer = 1048576\nsocket_send_buffer = 1048576\n",
+            bound.minted.cert.display().to_string(),
+            bound.minted.key.display().to_string(),
+            crate::config::tests::OBFUSCATION_KEY,
+        ),
+    )
+    .expect("write the configuration file");
+    let handle = bound.server.reload_handle();
+
+    for reload in [1, 2] {
+        let logged = crate::logfmt::captured("warn", || {
+            handle
+                .reload(&bound.config_path)
+                .expect("the reload applies");
+        });
+        for (log_id, lines) in [
+            ("amplq5bv", 1),
+            ("q3vx8n2d", 1),
+            ("c7nw2ref", 1),
+            ("om0np2q6", 2),
+        ] {
+            assert_eq!(
+                logged.matches(log_id).count(),
+                lines,
+                "reload {reload}, {log_id}: {logged}"
+            );
+        }
+    }
+}
+
+/// A reload that has not got the slot's lock yet has applied none of its writes.
 ///
 /// The three are the SNI gate's list, the [`Live`] slot an accept reads and the endpoint's own
-/// copy. Under the swap they are one step against the drain, and the slot is one value, which is
-/// what D22 means by no half-applied state. The endpoint's copy has no getter, so the test reads
-/// the other two.
+/// copy. Under the lock they are one step against the drain and against an accept, which is what
+/// D22 means by no half-applied state. The endpoint's copy has no getter, so the test reads the
+/// other two, the slot through the guard it holds.
 #[tokio::test]
 async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
     let bound = bound_server(
         "[limits]\nmax_streams_bidi = 64\n\
              [security]\nexpected_sni = [\"localhost\"]\n",
     );
-    write_config(
-        &bound.config_path,
-        &bound.cert,
-        &bound.key,
+    bound.rewrite(
         "[limits]\nmax_streams_bidi = 32\n\
              [security]\nexpected_sni = [\"other.example\"]\n",
     );
     let before = bound.server.live();
 
-    let swapping = bound.server.swap.hold();
+    let slot = bound.server.live.hold();
     let reloading =
         reload_on_another_thread(bound.server.reload_handle(), bound.config_path.clone());
 
     assert_eq!(
-        bound.server.config().limits.max_streams_bidi,
-        64,
-        "a reload waiting for the swap must not have replaced the live configuration"
+        slot.generation.config.limits.max_streams_bidi, 64,
+        "a reload waiting for the lock must not have replaced the live configuration"
     );
     assert!(
-        Arc::ptr_eq(&bound.server.live(), &before),
+        Arc::ptr_eq(&slot, &before),
         "nor the generation an accept reads"
     );
     assert!(
@@ -238,11 +246,11 @@ async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
         "nor the gate's list"
     );
 
-    drop(swapping);
+    drop(slot);
     reloading
         .join()
         .expect("the reload thread")
-        .expect("the reload applies once the swap is free");
+        .expect("the reload applies once the lock is free");
 
     assert_eq!(bound.server.config().limits.max_streams_bidi, 32);
     assert!(
@@ -262,30 +270,25 @@ async fn a_reload_applies_none_of_its_writes_before_it_has_the_swap() {
 /// A reload cannot re-open the listener the drain has just closed.
 ///
 /// D22: "a listener that `drain` has just closed must not be reopened". `reload` reads the shutdown
-/// latch and then writes, so before the swap a `SIGTERM` landing between the two put the endpoint
-/// back to accepting handshakes for the whole grace period, with quinn's unaccepted `Incoming`
-/// queue growing behind it. The sequential case is
+/// latch and then writes, so without the lock a `SIGTERM` landing between the two would put the
+/// endpoint back to accepting handshakes for the whole grace period, with quinn's unaccepted
+/// `Incoming` queue growing behind it. The sequential case is
 /// `it_reload::a_reload_during_the_shutdown_drain_is_refused`; this is the racing one, made
-/// deterministic by holding the swap the drain holds.
+/// deterministic by holding the lock the drain holds.
 #[tokio::test]
 async fn a_reload_racing_the_drain_cannot_reopen_the_listener() {
     let bound = bound_server("[limits]\nmax_streams_bidi = 64\n");
-    write_config(
-        &bound.config_path,
-        &bound.cert,
-        &bound.key,
-        "[limits]\nmax_streams_bidi = 32\n",
-    );
+    bound.rewrite("[limits]\nmax_streams_bidi = 32\n");
     let before = bound.server.live();
 
-    let swapping = bound.server.swap.hold();
+    let slot = bound.server.live.hold();
     let reloading =
         reload_on_another_thread(bound.server.reload_handle(), bound.config_path.clone());
 
     // What `Server::drain` does under this same guard, in its order.
     bound.server.endpoint.set_server_config(None);
     bound.server.trigger.fire();
-    drop(swapping);
+    drop(slot);
 
     let error = reloading
         .join()

@@ -112,6 +112,53 @@ pub(super) fn assert_valid_apart_from_certs(cfg: &Config, context: &str) {
     );
 }
 
+/// A self-signed certificate and its key as `cert.pem` and `key.pem`, in a directory of their own
+/// that is removed with everything in it when this is dropped, however the test ends.
+pub(crate) struct Minted {
+    pub(crate) dir: std::path::PathBuf,
+    pub(crate) cert: std::path::PathBuf,
+    pub(crate) key: std::path::PathBuf,
+}
+
+impl Minted {
+    /// A certificate for `names` on a new key of `alg`.
+    pub(crate) fn new(names: &[&str], alg: &'static rcgen::SignatureAlgorithm) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let key = rcgen::KeyPair::generate_for(alg).expect("a key");
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let cert = rcgen::CertificateParams::new(names)
+            .expect("certificate parameters")
+            .self_signed(&key)
+            .expect("a self-signed certificate");
+
+        // Distinct per call, not per instant: two tests minting in the same microsecond would
+        // otherwise share a directory and read each other's certificate.
+        static MINTED: AtomicU64 = AtomicU64::new(0);
+        let serial = MINTED.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("volto-minted-{}-{serial}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        // Built before the writes, so a failed write still removes the directory.
+        let minted = Self {
+            cert: dir.join("cert.pem"),
+            key: dir.join("key.pem"),
+            dir,
+        };
+        std::fs::write(&minted.cert, cert.pem()).expect("write the certificate");
+        std::fs::write(&minted.key, key.serialize_pem()).expect("write the key");
+        minted
+    }
+}
+
+impl Drop for Minted {
+    fn drop(&mut self) {
+        // A failure leaves a directory behind and nothing else, so it is not worth failing a test
+        // over.
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[test]
 fn users_are_parsed() {
     let cfg = parse(

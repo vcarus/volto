@@ -1,9 +1,8 @@
 //! Reloading a running server: the live configuration generation an accept runs a connection on,
 //! and the lock that orders a reload against the drain.
 
-use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
@@ -17,17 +16,19 @@ use crate::{tls, tunnel};
 
 #[cfg(doc)]
 use super::Server;
-use super::socket::{RequestedBuffers, SocketBuffer, warn_if_fd_budget_is_tight};
+use super::socket::{SocketBuffer, warn_if_fd_budget_is_tight};
 use super::transport::transport_config;
 
-/// Builds the quinn server configuration: TLS identity plus transport parameters.
+/// Builds the generation `config` makes: the quinn server configuration (TLS identity plus
+/// transport parameters) beside the configuration with its credentials and destination rules.
 ///
 /// Shared by [`Server::bind`] and [`ReloadHandle::reload`] so the two cannot drift apart. A reload
 /// that quietly dropped the stream limit or the keep-alive would be hard to find, since everything
 /// would work until the connection went idle behind a relay. It is also what makes every value
-/// below reloadable: a `SIGHUP` rebuilds this, writes it into the [`Live`] generation
-/// [`Server::serve`] reads and hands a copy to `Endpoint::set_server_config`, so the new numbers
-/// apply to every connection this process accepts from then on.
+/// below reloadable: a `SIGHUP` rebuilds this, writes it into the slot [`Server::serve`] reads and
+/// hands a clone of its quinn half to `Endpoint::set_server_config`, so the new numbers apply to
+/// every connection this process accepts from then on. `quinn::ServerConfig` is a set of `Arc`s,
+/// so the clone is a few reference counts and shares the certificate and the token key.
 ///
 /// The endpoint's copy governs the pending path: quinn-proto reads it as a connection's first
 /// Initial arrives, for the Initial keys, token validation and the Retry seal. The handshake runs
@@ -36,14 +37,7 @@ use super::transport::transport_config;
 /// Connections already open keep the transport parameters they negotiated at handshake time. QUIC
 /// has no way to renegotiate them mid-connection, so this is a property of the protocol rather than
 /// a shortcut.
-///
-/// It also returns the ECH keys the TLS layer was built with, for the startup and reload lines, and
-/// the gate's policy. Both are taken from the TLS configuration that was built rather than from the
-/// files again, so the line reports the keys in force and the socket gate opens ECH extensions with
-/// the very keys libssl holds.
-pub(super) fn server_config(
-    config: &Config,
-) -> Result<(quicapi::ServerConfig, Option<Arc<tls::EchKeySet>>, Policy)> {
+pub(super) fn server_config(config: &Arc<Config>) -> Result<Built> {
     let crypto = tls::server_config(config)?;
     let ech = crypto.ech().cloned();
     let policy = Policy::new(
@@ -51,10 +45,28 @@ pub(super) fn server_config(
         ech.clone(),
         config.security.require_ech,
     );
-    let mut server_config = quicapi::ServerConfig::with_crypto(Arc::new(crypto));
-    server_config.transport_config(Arc::new(transport_config(&config.limits)?));
+    let mut quic = quicapi::ServerConfig::with_crypto(Arc::new(crypto));
+    quic.transport_config(Arc::new(transport_config(&config.limits)?));
+    let live = Arc::new(Live {
+        generation: Arc::new(tunnel::Generation::new(config.clone())),
+        quic: Arc::new(quic),
+    });
 
-    Ok((server_config, ech, policy))
+    Ok(Built { live, ech, policy })
+}
+
+/// What [`server_config`] builds.
+///
+/// The ECH keys and the gate's policy are taken from the TLS configuration that was built rather
+/// than from the files again, so the startup and reload lines report the keys in force and the
+/// socket gate opens ECH extensions with the very keys libssl holds.
+pub(super) struct Built {
+    /// The generation, for the slot and, through a clone of its quinn half, for the endpoint.
+    pub(super) live: Arc<Live>,
+    /// The ECH keys the TLS layer was built with, for the startup and reload lines.
+    pub(super) ech: Option<Arc<tls::EchKeySet>>,
+    /// The SNI gate's list and ECH keys.
+    pub(super) policy: Policy,
 }
 
 /// What a new connection is accepted with, one value per configuration generation, so one read gets
@@ -69,40 +81,35 @@ pub(super) struct Live {
     pub(super) quic: Arc<quicapi::ServerConfig>,
 }
 
-/// The live generation, swapped wholesale on reload.
-///
-/// A plain `RwLock` rather than anything fancier: it is read once per accepted connection and
-/// written once per `SIGHUP`, and the guard is never held across an await, only long enough to
-/// clone the `Arc`.
-pub(super) type LiveSlot = Arc<RwLock<Arc<Live>>>;
-
-/// Orders a reload against the drain.
+/// The live generation, replaced whole on reload, behind the one lock that also orders a reload
+/// against the drain.
 ///
 /// [`ReloadHandle::reload`] reads the shutdown latch and then re-opens the listener, so a `SIGTERM`
 /// landing between the two would put the endpoint back to accepting handshakes [`Server::drain`]
 /// has just refused, and quinn's unaccepted `Incoming` queue would grow for the whole grace period.
 /// D22 states that this must not happen. `reload` holds the guard across the latch read and its
-/// writes, `drain` across its own `expected.close()` and `set_server_config(None)`. An accept does
-/// not take it: the [`Live`] it reads is one value.
+/// writes, `drain` across its own `expected.close()` and `set_server_config(None)`.
 ///
-/// A `std::sync::Mutex<()>` because there is nothing to protect but the order. It is never held
-/// across an await, since `reload` is synchronous throughout and `drain` holds it for those two
-/// calls. The slow half of a reload, parsing the file and the certificate, happens before it is
-/// taken.
+/// A `std::sync::Mutex` rather than a read-write lock, because every reader runs on the accept
+/// loop's task and so never contends with another. The guard is never held across an await:
+/// `reload` is synchronous throughout, `drain` holds it for those two calls, and a reader holds it
+/// to clone the `Arc` or read one key. The slow half of a reload, parsing the file and the
+/// certificate, happens before it is taken.
 #[derive(Clone)]
-pub(super) struct ConfigSwap(Arc<Mutex<()>>);
+pub(super) struct LiveSlot(Arc<Mutex<Arc<Live>>>);
 
-impl ConfigSwap {
-    pub(super) fn new() -> Self {
-        Self(Arc::new(Mutex::new(())))
+impl LiveSlot {
+    pub(super) fn new(live: Arc<Live>) -> Self {
+        Self(Arc::new(Mutex::new(live)))
     }
 
-    /// Holds the swap for as long as the returned guard lives.
+    /// Holds the slot for as long as the returned guard lives.
     ///
-    /// Poisoning would mean a panic between two of the writes, which is a half-applied reload
-    /// however the lock is treated; taking the guard anyway leaves the next reload able to finish
-    /// the job, where refusing would freeze the configuration for the life of the process.
-    pub(super) fn hold(&self) -> MutexGuard<'_, ()> {
+    /// Poisoning would mean a panic between two of a reload's writes, which is a half-applied
+    /// reload however the lock is treated; taking the guard anyway leaves the next reload able to
+    /// finish the job, where refusing would freeze the configuration for the life of the process.
+    /// The value is an immutable `Arc`, so it cannot be observed half-written.
+    pub(super) fn hold(&self) -> MutexGuard<'_, Arc<Live>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -120,24 +127,13 @@ impl ConfigSwap {
 #[derive(Clone)]
 pub struct ReloadHandle {
     pub(super) endpoint: quicapi::Endpoint,
-    /// The server's own slot, written in the same guarded block as the endpoint's copy; see
-    /// [`Live`].
+    /// The server's own slot, whose lock this holds across every write; see [`LiveSlot`].
     pub(super) live: LiveSlot,
     pub(super) shutdown: Shutdown,
     /// The SNI gate's list, which is swapped with the rest (D106).
     pub(super) expected: Expected,
-    /// The server's own, so a reload and the drain cannot interleave their writes; see
-    /// [`ConfigSwap`].
-    pub(super) swap: ConfigSwap,
-    /// The `[server] listen` the endpoint was bound with, for one of the four keys a reload has to
-    /// say it is ignoring.
-    pub(super) listen: SocketAddr,
-    /// Two more, the socket buffer sizes, which are startup-only for the same reason; see
-    /// [`RequestedBuffers`].
-    pub(super) requested_buffers: RequestedBuffers,
-    /// The `[server] obfuscation_key` the socket was built with, which a reload cannot change
-    /// either.
-    pub(super) obfuscation: Option<crate::config::ObfuscationKey>,
+    /// The configuration the socket was bound with, which no reload replaces; see [`Server`].
+    pub(super) bound: Arc<Config>,
     /// The flows of the layer of `[server] fec`, if the socket was built with it, which a reload
     /// cannot change either. A reload that lowers `mtu_upper_bound` lowers the largest datagram the
     /// layer puts on the wire with it ([`super::fec::Flows::lower_largest`]).
@@ -153,60 +149,46 @@ impl ReloadHandle {
     ///
     /// # The order of the swaps
     ///
-    /// The gate's policy goes first, and deliberately: between it and the endpoint's own
-    /// configuration the socket admits the new set of names while the endpoint still holds the old
-    /// certificate, which is a handshake that gets as far as the TLS layer and is refused there.
-    /// The other order would have the endpoint present the new certificate to a name the socket
-    /// still drops, which is the same refusal without the reply. The gate exists so that a name it
-    /// does not know gets no reply at all. A new ECH key is answered in between as well, and the
-    /// answer never carries an ECHConfigList. When the old configuration had a key, the socket
-    /// admits a flight that opens under the new key while libssl still holds the old one, which
-    /// does not accept it, and the TLS layer's second line refuses a ClientHello whose ECH it did
-    /// not accept before it sends anything. When the old configuration had no key, that second line
-    /// is off and libssl has no ECH keys, so it goes on with the outer ClientHello: the outer name
-    /// is judged by the old name list, and a name it admits gets an ordinary handshake with the
-    /// certificate. libssl sends retry configs only when it holds ECH keys, so that handshake
-    /// carries no ECHConfigList either.
+    /// An accept reads the slot under the lock this holds across every write, so it runs a
+    /// connection wholly on the old generation or wholly on the new one. The order of the writes
+    /// matters to the endpoint driver, which reads two of them without the lock: the gate's list on
+    /// every receive batch, and the endpoint's copy when a connection's first Initial arrives.
     ///
-    /// The slot goes second, as one write, so an accept reads the old pair or the new pair and
-    /// never one of each. An accept between the gate's list and the slot runs wholly on the old
-    /// generation, certificate included, which is the TLS refusal of the paragraph above for a name
-    /// only the new list admits. `set_server_config` goes after the slot so the endpoint never
-    /// holds a configuration the slot does not hold yet; an accept between the two states the new
-    /// configuration over an `Incoming` the endpoint's old copy opened, as for any handshake queued
-    /// before a reload.
+    /// The gate's policy goes first, and deliberately. A flight it admits while the guard is held
+    /// is accepted once the guard is gone, on the new generation. So in that window the new list
+    /// admits the names the new certificate is for and drops a name only the old list knew. The
+    /// other order would let the old list admit such a name, and its handshake would get as far as
+    /// the TLS layer and fail there: a reply to a name the gate exists to leave without one (D106).
+    /// ECH keys follow the same rule: in that window the new policy opens a flight under the new
+    /// key, which then meets a libssl that holds it, and drops a flight under a key the reload
+    /// removes. `set_server_config` goes last, so the endpoint never holds a configuration the slot
+    /// does not hold yet; an accept then states the new configuration over an `Incoming` the
+    /// endpoint's old copy may have opened, as for any handshake queued before a reload.
     ///
-    /// One flight can still be answered across this swap. A flight the gate admitted under a key
-    /// this reload removes, and whose datagrams quinn reads only after `set_server_config`, reaches
-    /// a libssl that no longer holds that key. libssl does not accept its ECH and the ClientHello
-    /// callback refuses it with an alert. The peer held a key the server accepted a moment earlier,
-    /// and the alert carries no ECHConfigList.
+    /// One flight can still be answered across a reload. A flight the gate admitted before it under
+    /// a key this reload removes, and accepted after it, reaches a libssl that no longer holds that
+    /// key. libssl does not accept its ECH and the ClientHello callback refuses it with an alert.
+    /// The peer held a key the server accepted a moment earlier, and the alert carries no
+    /// ECHConfigList.
     pub fn reload(&self, path: &Path) -> Result<Arc<Config>> {
         // Parses, validates, and checks that the certificate files are readable.
         let config = Arc::new(Config::load(path)?);
 
         // Loads and parses the certificate and key, which is the step most likely to fail during a
         // renewal, and the ECH key. Done before anything is swapped.
-        let (quic_config, ech, policy) = server_config(&config)
+        let Built { live, ech, policy } = server_config(&config)
             .context("the new configuration's certificate and key are not usable")?;
 
         // Rendered before the guard is taken, because it opens and parses the certificate chains a
-        // second time (see `Config::warnings`), and the drain waits for the guard. The strings are
-        // logged after the swap.
+        // second time (see `Config::warnings`), and the drain and every accept wait for the guard.
+        // The strings are logged after the swap.
         let warnings = config.warnings();
-
-        // One value for the slot and the endpoint's copy (see `server_config`), so the two cannot
-        // be two different configurations.
-        let live = Arc::new(Live {
-            generation: Arc::new(tunnel::Generation::new(config.clone())),
-            quic: Arc::new(quic_config),
-        });
 
         // Held from the latch read through the last write, because reading the latch and then
         // re-opening the listener is the race D22 forbids. Every parse is before it and every
         // report after it, so neither a large certificate nor a blocked log sink can delay a drain
-        // that waits for it.
-        let swapping = self.swap.hold();
+        // or an accept that waits for it.
+        let mut slot = self.live.hold();
 
         // A reload during shutdown must not re-open the listener that `drain` just closed. Refusing
         // is safer than racing it.
@@ -221,11 +203,10 @@ impl ReloadHandle {
             flows.lower_largest(config.limits.mtu_upper_bound().into());
         }
         self.expected.set(policy);
-        // The slot goes second, as one write, so an accept reads the old pair or the new pair.
-        *self.live.write().unwrap_or_else(PoisonError::into_inner) = live.clone();
+        *slot = live;
         // The endpoint's copy goes last, so it never holds a configuration the slot does not hold.
-        self.endpoint.set_server_config(Some((*live.quic).clone()));
-        drop(swapping);
+        self.endpoint.set_server_config(Some((*slot.quic).clone()));
+        drop(slot);
 
         self.report(path, &config, ech.as_ref(), warnings);
         Ok(config)
@@ -236,7 +217,7 @@ impl ReloadHandle {
     /// budget.
     ///
     /// Each one reports what was swapped and decides nothing, which is why [`Self::reload`] calls
-    /// this after it has let go of the swap.
+    /// this after it has let go of the slot.
     fn report(
         &self,
         path: &Path,
@@ -273,10 +254,10 @@ impl ReloadHandle {
         // hook that rewrites the whole file, and a rebind would take the proxy offline over a key
         // nobody meant to change. This line tells the operator that the rest of the file applied
         // and this one key did not.
-        if config.server.listen != self.listen {
+        if config.server.listen != self.bound.server.listen {
             warn!(
                 log_id = "amplq5bv",
-                bound = %self.listen,
+                bound = %self.bound.server.listen,
                 configured = %config.server.listen,
                 "server.listen changed, but a reload cannot move the listening socket; \
                  the server is still bound where it started. Restart to apply it."
@@ -286,10 +267,10 @@ impl ReloadHandle {
         // The same no-op as `listen`: the layer that masks is built with the socket, and the
         // endpoint's connection ID generator with it. Only whether a key is set is logged; a key is
         // never written.
-        if config.server.obfuscation_key != self.obfuscation {
+        if config.server.obfuscation_key != self.bound.server.obfuscation_key {
             warn!(
                 log_id = "q3vx8n2d",
-                bound = self.obfuscation.is_some(),
+                bound = self.bound.server.obfuscation_key.is_some(),
                 configured = config.server.obfuscation_key.is_some(),
                 "server.obfuscation_key changed, but a reload cannot change the key the \
                  socket was built with; the server keeps the key it started with. Restart \
@@ -298,10 +279,10 @@ impl ReloadHandle {
         }
 
         // The same again: the layer of forward error correction is built with the socket.
-        if config.server.fec != self.fec.is_some() {
+        if config.server.fec != self.bound.server.fec {
             warn!(
                 log_id = "c7nw2ref",
-                bound = self.fec.is_some(),
+                bound = self.bound.server.fec,
                 configured = config.server.fec,
                 "server.fec changed, but a reload cannot add or remove the layer the socket \
                  was built with; the server keeps what it started with. Restart to apply it."
@@ -324,12 +305,12 @@ impl ReloadHandle {
         for (which, bound, configured) in [
             (
                 SocketBuffer::Recv,
-                self.requested_buffers.recv,
+                self.bound.limits.socket_recv_buffer,
                 config.limits.socket_recv_buffer,
             ),
             (
                 SocketBuffer::Send,
-                self.requested_buffers.send,
+                self.bound.limits.socket_send_buffer,
                 config.limits.socket_send_buffer,
             ),
         ] {

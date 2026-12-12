@@ -18,7 +18,7 @@ use tracing::{Level, error, info};
 use volto::config::Config;
 use volto::quic::{Server, Stopped};
 use volto::subscriber::{chosen_filter, init_tracing};
-use volto::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
+use volto::systemd::write_to_stderr;
 
 use crate::diagnostics::{report_config_check, report_diagnostics, to_stderr, to_stdout};
 use crate::signals::watch_for_signals;
@@ -146,34 +146,16 @@ fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let journal = logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref());
-            // Not `eprint!`, which panics when stderr cannot be written and would turn this exit
-            // status into 101.
-            let _ = std::io::Write::write_all(
-                &mut std::io::stderr(),
-                failure_report(&error, journal).as_bytes(),
-            );
+            write_to_stderr(&failure_report(&error), &Level::ERROR);
             ExitCode::FAILURE
         }
     }
 }
 
-/// The text `main` writes to stderr for an error, newline included.
-///
-/// The same text the standard library writes for an error returned from `main`. When `journal` is
-/// true each line starts with `<3>`, priority err, because journald reads the prefix per line and
-/// the `{:?}` of an `anyhow::Error` spans several lines when the error has causes.
-fn failure_report(error: &anyhow::Error, journal: bool) -> String {
-    let text = format!("Error: {error:?}");
-    if !journal {
-        return text + "\n";
-    }
-    text.lines().fold(String::new(), |mut report, line| {
-        use std::fmt::Write as _;
-        // Writing into a `String` cannot fail.
-        let _ = writeln!(report, "{}{line}", syslog_prefix(&Level::ERROR));
-        report
-    })
+/// The text the standard library writes for an error returned from `main`, without its final line
+/// break. The `{:?}` of an `anyhow::Error` spans several lines when the error has causes.
+fn failure_report(error: &anyhow::Error) -> String {
+    format!("Error: {error:?}")
 }
 
 /// Everything `main` does, with its error returned for [`main`] to report.
@@ -421,6 +403,7 @@ fn pause_after_the_warnings() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use volto::systemd::with_priority;
 
     /// A lost endpoint is an error and a shutdown is not.
     ///
@@ -444,14 +427,14 @@ mod tests {
     fn a_start_failure_is_prefixed_on_every_line_in_the_journal() {
         let error = anyhow::anyhow!("the root cause").context("failed to start");
 
-        let plain = failure_report(&error, false);
+        let plain = with_priority(&failure_report(&error), &Level::ERROR, false);
         assert_eq!(plain, format!("Error: {error:?}\n"));
         assert!(
             plain.lines().count() > 1,
             "the cause is on a line of its own"
         );
 
-        let journal = failure_report(&error, true);
+        let journal = with_priority(&failure_report(&error), &Level::ERROR, true);
         assert_eq!(journal.lines().count(), plain.lines().count());
         for (prefixed, line) in journal.lines().zip(plain.lines()) {
             assert_eq!(prefixed, format!("<3>{line}"));

@@ -6,7 +6,7 @@ use socket2::SockRef;
 use tracing::{debug, warn};
 
 #[cfg(doc)]
-use super::{ReloadHandle, Server};
+use super::Server;
 
 /// Warns when the fd limit leaves no room for the configured tunnel quota.
 ///
@@ -117,21 +117,6 @@ pub(super) enum Asker {
     Server,
     /// The client, `bauta`, for the default sizes.
     Client,
-}
-
-/// The socket buffer sizes `[limits]` asked for, as configured rather than as granted.
-///
-/// Kept from [`Server::bind`] to [`ReloadHandle`] for the same reason `listen` is: all three keys
-/// are applied to the socket when it is created, a reload never rebinds, and a reload carrying new
-/// values for them therefore applies nothing. The operator being told is the whole point, so the
-/// reload compares a reloaded file against these and warns per direction that differs. The granted
-/// sizes in [`SocketBuffers`] cannot serve here, because Linux reports back double what it granted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RequestedBuffers {
-    /// `limits.socket_recv_buffer` as the file that bound the socket spelled it.
-    pub(super) recv: usize,
-    /// `limits.socket_send_buffer`, likewise.
-    pub(super) send: usize,
 }
 
 /// What the kernel reports the endpoint socket's buffers are, after being asked.
