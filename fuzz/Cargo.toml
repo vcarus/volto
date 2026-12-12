@@ -146,3 +146,10 @@ path = "fuzz_targets/obfuscation.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fec"
+path = "fuzz_targets/fec.rs"
+test = false
+doc = false
+bench = false

@@ -20,6 +20,9 @@
 //! * [`quic`]: the QUIC endpoint, transport parameters and the accept loop.
 //! * [`quicapi`]: the facade over quinn, and the only file that names it.
 //! * `congestion`: the default `bbr` controller, volto's own (a private module).
+//! * `fec`: forward error correction for the datagrams of a protected flow: the block code, the
+//!   sender's and the receiver's state, and the rule for how many repairs to send (a private
+//!   module).
 //! * [`shutdown`]: the graceful-shutdown signal shared by endpoint and connections.
 //! * [`subscriber`]: the log subscriber both binaries install.
 //! * [`systemd`]: the service manager's notification protocol: readiness and the watchdog's
@@ -74,6 +77,7 @@ pub mod config;
 mod congestion;
 mod conn;
 pub mod datagram;
+mod fec;
 pub mod gate;
 pub mod h3;
 pub mod h3api;
@@ -90,3 +94,7 @@ pub mod systemd;
 pub mod tls;
 pub mod tunnel;
 pub mod varint;
+
+/// The receiver of `fec`, for the fuzz target `fec`.
+#[doc(hidden)]
+pub use fec::Decoder as FecDecoder;

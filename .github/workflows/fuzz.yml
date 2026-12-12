@@ -127,6 +127,7 @@ jobs:
           - authority
           - capsule
           - datagram
+          - fec
           - frame
           - gate
           - hold
@@ -276,7 +277,7 @@ jobs:
     env:
       # Every file in fuzz/fuzz_targets/, as the matrix of the `fuzz` job
       # lists them. `tests/it_release_assets/` holds the three equal.
-      TARGETS: auth authority capsule datagram frame gate hold huffman obfuscation qpack request socks5 tls tls_client
+      TARGETS: auth authority capsule datagram fec frame gate hold huffman obfuscation qpack request socks5 tls tls_client
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
