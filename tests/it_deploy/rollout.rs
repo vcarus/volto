@@ -1332,13 +1332,16 @@ fn a_looked_up_release_older_than_the_install_is_refused_before_the_download() {
 /// it ends before anything on the host has changed.
 ///
 /// The timer runs once a day, so a host whose network is down at that minute would otherwise wait a
-/// day for the release. Two hosts show the two places: one whose latest-release lookup fails, and
-/// one told `--tag` whose download fails. A third shows that a refusal is not such a run: the older
-/// latest release ends with status 1, which the service does not run again.
+/// day for the release. Two hosts show the two places: one whose latest-release lookup gets no
+/// answer, and one told `--tag` whose archive download gets none. A third shows that a refusal is
+/// not such a run: the older latest release ends with status 1, which the service does not run
+/// again.
 #[test]
 fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
     let lookup = Host::new("retry-lookup", Service::ComesUp);
     lookup.plant_install();
+    lookup.mark_latest(UNSIGNED_TAG);
+    lookup.answer("latest", Answer::Nothing);
     let previous_binary =
         fs::read_to_string(lookup.bin()).expect("the planted binary must be readable");
 
@@ -1351,8 +1354,8 @@ fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
         "a failed lookup must end with the status the timer's service retries: {stderr}"
     );
     assert!(
-        stderr.contains("could not reach github.com to resolve the latest release"),
-        "the run must say what it could not reach: {stderr}"
+        stderr.contains("the latest-release lookup at github.com failed"),
+        "the run must say which request failed: {stderr}"
     );
     assert_eq!(
         fs::read_to_string(lookup.bin()).ok(),
@@ -1367,6 +1370,8 @@ fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
 
     let download = Host::new("retry-download", Service::ComesUp);
     download.plant_install();
+    download.publish(UNSIGNED_TAG, Candidate::LoadsTheConfig);
+    download.answer(UNSIGNED_ARCHIVE, Answer::Nothing);
 
     let output = download.run(&["--tag", UNSIGNED_TAG]);
 
@@ -1405,61 +1410,180 @@ fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
     );
 }
 
-/// A signature download the network did not answer is not read as a release without a signature.
+/// A lookup or a download that the server answered with an error ends with status 75 too, a 404
+/// included, before anything on the host has changed.
 ///
-/// curl ends with status 22 when the server answered that the file is not there, and with another
-/// status when no answer came. Only the first is a release without a signature, which is refused
-/// with status 1. The second ends with status 75 like every other download, so the timer's service
-/// runs again. Either way nothing is installed. The stand-in `curl` here fails the signature's
-/// download with status 7, curl's status for a refused connection, and serves everything else.
+/// For the lookup, the archive and `SHA256SUMS` the run cannot tell a file that is gone for good
+/// from one an outage hides, and the start limit of the timer's service ends the runs either way.
+/// Only the signature's 404 has a meaning of its own, which the tests below hold.
 #[test]
-fn a_signature_download_the_network_did_not_answer_is_retried_and_not_read_as_unsigned() {
-    let host = Host::new("retry-signature", Service::ComesUp);
+fn a_lookup_or_download_the_server_refused_ends_with_the_status_the_timer_retries() {
+    for (index, (file, code)) in [
+        ("latest", 404),
+        ("latest", 503),
+        (UNSIGNED_ARCHIVE, 404),
+        (UNSIGNED_ARCHIVE, 503),
+        ("SHA256SUMS", 404),
+        ("SHA256SUMS", 429),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let host = Host::new(&format!("retry-answer-{index}"), Service::ComesUp);
+        host.plant_install();
+        host.publish(UNSIGNED_TAG, Candidate::LoadsTheConfig);
+        host.mark_latest(UNSIGNED_TAG);
+        host.answer(file, Answer::Status(code));
+        let previous_binary =
+            fs::read_to_string(host.bin()).expect("the planted binary must be readable");
+
+        let output = if file == "latest" {
+            host.run(&[])
+        } else {
+            host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG])
+        };
+
+        let stderr = stderr_of(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(75),
+            "{code} for {file} must end with the status the timer's service retries: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(host.bin()).ok(),
+            Some(previous_binary),
+            "{code} for {file}: the installed binary must be untouched: {stderr}"
+        );
+        assert_eq!(
+            host.calls("systemctl"),
+            "",
+            "{code} for {file}: the service must be left alone"
+        );
+    }
+}
+
+/// Runs an update on a planted host whose signature download the stand-in server answers with
+/// `answer`, and returns the host and the run. With `signed` the release is v1.4.0 with a signature,
+/// and the run is a copy of the script that trusts its key. Without it the release is
+/// [`UNSIGNED_TAG`] and the run carries `--allow-unsigned`, under which a signature read as missing
+/// installs the release unverified.
+fn run_with_the_signature_answered(name: &str, signed: bool, answer: Answer) -> (Host, Output) {
+    let host = Host::new(name, Service::ComesUp);
     host.plant_install();
-    host.publish("v1.4.0", Candidate::LoadsTheConfig);
-    let signer = host.sign_release("v1.4.0");
-    let script = host.script_trusting(&signer);
-    let previous_binary =
-        fs::read_to_string(host.bin()).expect("the planted binary must be readable");
-    let served = host.stubs.join("curl-serving");
-    fs::rename(host.stubs.join("curl"), &served).expect("the stand-in curl must be movable");
-    write_executable(
-        &host.stubs.join("curl"),
-        &format!(
-            "#!/bin/sh\nfor word in \"$@\"; do\n  case \"$word\" in\n    */SHA256SUMS.sig) exit 7 ;;\n  \
-             esac\ndone\nexec '{}' \"$@\"\n",
-            served.display()
-        ),
-    );
+    let output = if signed {
+        host.publish("v1.4.0", Candidate::LoadsTheConfig);
+        let signer = host.sign_release("v1.4.0");
+        let script = host.script_trusting(&signer);
+        host.answer("SHA256SUMS.sig", answer);
+        host.run_command(host.command_running(&script).args(["--tag", "v1.4.0"]))
+    } else {
+        host.publish(UNSIGNED_TAG, Candidate::LoadsTheConfig);
+        host.answer("SHA256SUMS.sig", answer);
+        host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG])
+    };
+    (host, output)
+}
 
-    let output = host.run_command(host.command_running(&script).args(["--tag", "v1.4.0"]));
+/// Whether the binary of `host` is still the one [`Host::plant_install`] planted.
+fn holds_the_planted_binary(host: &Host) -> bool {
+    fs::read_to_string(host.bin())
+        .is_ok_and(|binary| binary.contains(&format!("\"volto {INSTALLED_VERSION}\"")))
+}
 
-    let stderr = stderr_of(&output);
+/// Asserts that `output`, a run on `host` whose signature download failed, ended with status 75,
+/// named the download, did not call the release unsigned and changed nothing on the host.
+fn assert_retried_and_not_read_as_unsigned(host: &Host, output: &Output, case: &str) {
+    let stderr = stderr_of(output);
     assert_eq!(
         output.status.code(),
         Some(75),
-        "a signature download without an answer must end with the status the timer's service \
-         retries: {stderr}"
+        "{case}: the run must end with the status the timer's service retries: {stderr}"
     );
     assert!(
         stderr.contains("download failed: ") && stderr.contains("/SHA256SUMS.sig"),
-        "the run must name the download: {stderr}"
+        "{case}: the run must name the download: {stderr}"
     );
     assert!(
-        !stderr.contains("carries no SHA256SUMS.sig"),
-        "the release must not be called unsigned: {stderr}"
+        !stderr.contains("carries no SHA256SUMS.sig") && !stderr.contains("unsigned"),
+        "{case}: the release must not be called unsigned: {stderr}"
     );
+    assert!(
+        holds_the_planted_binary(host),
+        "{case}: the installed binary must be untouched: {stderr}"
+    );
+    for planted in [host.unit(), host.root.join("etc/volto/config.toml")] {
+        assert_eq!(
+            fs::read_to_string(&planted).ok().as_deref(),
+            Some("# planted\n"),
+            "{case}: {} must be untouched: {stderr}",
+            planted.display()
+        );
+    }
     assert_eq!(
-        fs::read_to_string(host.bin()).ok(),
-        Some(previous_binary),
-        "the installed binary must be untouched: {stderr}"
+        host.calls("systemctl"),
+        "",
+        "{case}: the service must be left alone"
     );
+    assert!(
+        !host.installed_script().exists(),
+        "{case}: no copy of the script may be installed"
+    );
+}
 
-    let absent = Host::new("retry-signature-absent", Service::ComesUp);
-    absent.plant_install();
-    absent.publish("v1.4.0", Candidate::LoadsTheConfig);
+/// A signature download the network did not answer is not read as a release without a signature.
+///
+/// It ends with status 75 like every other failed download, so the timer's service runs again, and
+/// nothing is installed. Under `--allow-unsigned` too, where reading it as a missing signature would
+/// install the release unverified. The stand-in server gives no answer, and curl ends with status 7.
+#[test]
+fn a_signature_download_the_network_did_not_answer_is_retried_and_not_read_as_unsigned() {
+    for signed in [true, false] {
+        let (host, output) = run_with_the_signature_answered(
+            &format!("retry-signature-none-{signed}"),
+            signed,
+            Answer::Nothing,
+        );
+        let case = format!("no answer, signed {signed}");
+        assert_retried_and_not_read_as_unsigned(&host, &output, &case);
+        assert!(
+            stderr_of(&output).contains("no complete answer from the server"),
+            "{case}: the run must say that no answer came: {}",
+            stderr_of(&output)
+        );
+    }
+}
 
-    let output = absent.run(&["--tag", "v1.4.0"]);
+/// A signature download the server answered with an error other than 404 is not read as a release
+/// without a signature either.
+///
+/// curl with `-f` ends with status 22 after every HTTP answer of 400 or above, and with `--retry`
+/// also after a 429 or a 5xx that lasted through the retries. Such an answer says nothing about the
+/// release, so the run ends with status 75 and says what the server answered.
+#[test]
+fn a_signature_download_the_server_answered_with_an_error_is_retried_and_not_read_as_unsigned() {
+    for (signed, code) in [(true, 503), (true, 429), (false, 503)] {
+        let (host, output) = run_with_the_signature_answered(
+            &format!("retry-signature-{code}-{signed}"),
+            signed,
+            Answer::Status(code),
+        );
+        let case = format!("HTTP {code}, signed {signed}");
+        assert_retried_and_not_read_as_unsigned(&host, &output, &case);
+        assert!(
+            stderr_of(&output).contains(&format!("the server answered HTTP {code}")),
+            "{case}: the run must say what the server answered: {}",
+            stderr_of(&output)
+        );
+    }
+}
+
+/// A signature the server answers with 404 is a release without a signature. It is refused with
+/// status 1, which the timer's service does not run again, and installed only under
+/// `--allow-unsigned`, for a release from before signing.
+#[test]
+fn a_signature_the_server_says_is_not_there_is_an_unsigned_release() {
+    let (absent, output) =
+        run_with_the_signature_answered("signature-404", true, Answer::Status(404));
 
     let stderr = stderr_of(&output);
     assert_eq!(
@@ -1470,5 +1594,27 @@ fn a_signature_download_the_network_did_not_answer_is_retried_and_not_read_as_un
     assert!(
         stderr.contains("carries no SHA256SUMS.sig -- refusing to install an unsigned release"),
         "the refusal must say why: {stderr}"
+    );
+    assert!(
+        holds_the_planted_binary(&absent),
+        "the installed binary must be untouched: {stderr}"
+    );
+
+    let (allowed, output) =
+        run_with_the_signature_answered("signature-404-allowed", false, Answer::Status(404));
+
+    let stdout = stdout_of(&output);
+    assert!(
+        output.status.success(),
+        "--allow-unsigned must install a release without a signature: {}",
+        stderr_of(&output)
+    );
+    assert!(
+        stdout.contains("carries no SHA256SUMS.sig; continuing because --allow-unsigned was given"),
+        "the run must say that it installs without a signature: {stdout}"
+    );
+    assert!(
+        fs::read_to_string(allowed.bin()).is_ok_and(|binary| binary.contains("volto 1.3.7")),
+        "the release's binary must be installed: {stdout}"
     );
 }

@@ -253,6 +253,12 @@ pub(crate) fn python3_on_path(test: &str) -> bool {
 /// `stubs` as [`run_full_install_with_stubs`] takes them and the real binary. What the run prints
 /// reaches the returned stdout.
 pub(crate) fn run_install_on_a_terminal(root: &Path, stubs: &Path, args: &[&str]) -> Output {
+    run_within_deadline(&mut install_on_a_terminal(root, stubs, args))
+}
+
+/// The command [`run_install_on_a_terminal`] runs, for a caller that sets more on it. Python copies
+/// its own stdin, null unless the caller sets it, into the terminal.
+pub(crate) fn install_on_a_terminal(root: &Path, stubs: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("python3");
     command
         .args([
@@ -271,5 +277,5 @@ pub(crate) fn run_install_on_a_terminal(root: &Path, stubs: &Path, args: &[&str]
     command
         .env("VOLTO_INSTALL_ROOT", root)
         .env("PATH", path_with_stubs(stubs));
-    run_within_deadline(&mut command)
+    command
 }

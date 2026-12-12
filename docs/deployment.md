@@ -15,7 +15,7 @@ curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh 
   sudo bash -s -- --interactive
 ```
 
-`--interactive` asks for each choice of the table below, with its default in brackets, so Enter on every question installs the defaults. It reads the answers from the terminal, because stdin is the piped script. The password is not echoed. It then shows the choices and asks before anything is written. A run without a terminal is refused with `--interactive`, and an installed host is asked nothing.
+`--interactive` asks for each choice of the table below, with its default in brackets, so Enter on every question installs the defaults. Where the brackets hold a word and not a value, `generated` for the password and `none` for the ECH public name, typing that word is the same as Enter. It reads the answers from the terminal, because stdin is the piped script. The password is not echoed. It then shows the choices and asks before anything is written. A run without a terminal is refused with `--interactive`, and an installed host is asked nothing.
 
 The same install can be given as options, with no questions, which is the form for cloud-init and for scripts:
 
@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/vcarus/volto/main/script/deploy.sh 
     --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key
 ```
 
-The two forms mix: `--interactive` asks only for the choices the options and the environment left open. Without `--interactive` the script never prompts, so each first-install option is either a flag or its default:
+The two forms mix: `--interactive` asks only for the choices the options and the environment left open. Without `--interactive` a first install asks at most one question, the certificate name, and only when stdin is a terminal and neither `--sni` nor `SNI` was given, as in `sudo bash deploy.sh` run from a file. The piped script never prompts, so each first-install option is either a flag or its default:
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -59,7 +59,7 @@ With `--obfuscation-key` the run also prints a [`bauta` configuration file](baut
 
 **Open the UDP port.** QUIC is UDP and volto has no TCP listener; see [Firewall](#firewall).
 
-`--enable-timer` installs the script as `/usr/local/sbin/volto-deploy` and a systemd timer that runs it daily (`OnCalendar=daily`, randomized by up to an hour, `Persistent=` so that a powered-off day is caught up). A run with nothing new to install changes nothing. A run with a newer release updates in place and rolls back on its own when the new version does not start; see [Updating](#updating). `journalctl -u volto-deploy.service` shows what each run did. A run whose release lookup or download got no answer ends with status 75 before it has changed anything, and the service runs again 10 minutes later, at most 6 runs in 3 hours, so a host whose network is down at the timer's minute does not wait a day. Every other failed update leaves `volto-deploy.service` in a failed state while the timer stays active, which is the signal to go look. After 6 runs without an answer the service is failed too, and a start by hand inside those 3 hours needs `systemctl reset-failed volto-deploy.service` first.
+`--enable-timer` installs the script as `/usr/local/sbin/volto-deploy` and a systemd timer that runs it daily (`OnCalendar=daily`, randomized by up to an hour, `Persistent=` so that a powered-off day is caught up). A run with nothing new to install changes nothing. A run with a newer release updates in place and rolls back on its own when the new version does not start; see [Updating](#updating). `journalctl -u volto-deploy.service` shows what each run did. A run whose release lookup or download failed ends with status 75 before it has changed anything, and the service runs again 10 minutes later, at most 6 runs in 3 hours, so a host whose network is down at the timer's minute does not wait a day. That holds for no answer, for an error from the server and for a file the server says is not there, except a 404 for `SHA256SUMS.sig`: that says the release is unsigned, and the run refuses it with status 1. Every other failed update leaves `volto-deploy.service` in a failed state while the timer stays active, which is the signal to go look. After 6 runs that all ended with 75 the service is failed too, and a start by hand inside those 3 hours needs `systemctl reset-failed volto-deploy.service` first.
 
 The piped copy of `deploy.sh` is trusted as far as the repository is, because it carries the key that verifies the release. [The release signature](#the-release-signature) says what is covered from the second run on.
 
@@ -102,7 +102,7 @@ To install without the installer, follow the manual steps under [systemd](#syste
 
 ### What the installer does
 
-`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and a terminal is attached, it asks for the certificate name. `--interactive` asks for every first-install choice instead, on `/dev/tty`.
+`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and stdin is a terminal, it asks for the certificate name on stdin, on an installed host as well. `--interactive` asks for every first-install choice instead, on `/dev/tty`. On an installed host it asks none of them, says so, and the question for the certificate name still comes when stdin is a terminal and no name was given.
 
 It refuses input it cannot carry through unchanged:
 

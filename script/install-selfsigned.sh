@@ -104,10 +104,11 @@ configuration file when the config holds an obfuscation key.
 
 Options:
   -b, --binary PATH    volto binary to install   (default: ./target/release/volto)
-  -s, --sni NAME       certificate name and SNI  (asked for interactively when
-                       neither this nor $SNI is set; default: volto.internal);
-                       a host name: letters, digits, hyphens and dots, not
-                       ending in a number
+  -s, --sni NAME       certificate name and SNI  (when neither this nor $SNI
+                       is set, asked for by --interactive on a first install,
+                       and otherwise on stdin when that is a terminal;
+                       default: volto.internal); a host name: letters,
+                       digits, hyphens and dots, not ending in a number
   -p, --port PORT      UDP port to listen on     (default: 443)
   -u, --username NAME  proxy username            (default: surge)
   -w, --password PASS  proxy password            (default: generated)
@@ -141,7 +142,9 @@ Options:
                        the options nor the environment gave, show the choices,
                        and ask before anything is written. The questions go
                        through the terminal (/dev/tty), so they work under
-                       curl | bash too. On an installed host it asks nothing
+                       curl | bash too. On an installed host it asks none of
+                       them, and the certificate name is still asked on stdin
+                       as --sni says
   -f, --force          regenerate the certificate even if one exists, and
                        reload the service so it serves the new one
       --replace-binary on a host that already has /etc/volto/config.toml,
@@ -275,7 +278,8 @@ open_terminal() {
 
 # Writes the line $1, unless it is empty, and the question $2 with the default
 # $3 in brackets, then reads the answer into ANSWER. An empty answer is the
-# default: $4 when there is a fourth argument, $3 otherwise. With -s before
+# default: $4 when there is a fourth argument, $3 otherwise, and with a
+# fourth argument an answer equal to $3 is the default too. With -s before
 # the arguments the answer is not echoed.
 ask() {
     local silent=0
@@ -292,7 +296,11 @@ ask() {
     else
         IFS= read -r -u 3 ANSWER || die "the terminal closed before the question was answered"
     fi
-    [ -n "$ANSWER" ] || ANSWER="${4-$3}"
+    # With a fourth argument the word in brackets names the default and is no
+    # value of its own, so typing that word is the same as Enter.
+    if [ -z "$ANSWER" ] || { [ $# -ge 4 ] && [ "$ANSWER" = "$3" ]; }; then
+        ANSWER="${4-$3}"
+    fi
 }
 
 # Writes PROBLEM, the reason a check gave for refusing an answer, before the
@@ -328,7 +336,9 @@ check_port() {
     case "$1" in
         ''|*[!0-9]*) PROBLEM="port must be a number, got: $1"; return 1 ;;
     esac
-    if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
+    # A number too large for the shell's integers makes both comparisons fail
+    # with an error, which would pass the check, so the length is tested first.
+    if [ "${#1}" -gt 5 ] || [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
         PROBLEM="port out of range: $1"
         return 1
     fi
@@ -879,12 +889,12 @@ ask_choices() {
         USERNAME="$ANSWER"
     fi
     if [ -z "$PASSWORD" ]; then
-        until ask -s "The password clients log in with. Enter generates one. What you type is not shown." \
+        until ask -s "The password clients log in with. Enter or the word generated makes one. What you type is not shown." \
             "Password" generated "" && check_password "$ANSWER"; do show_problem; done
         PASSWORD="$ANSWER"
     fi
     if [ "$ECH_GIVEN" -eq 0 ]; then
-        until ask "With ECH an observer sees this public name and not the certificate name. Enter sets up no ECH." \
+        until ask "With ECH an observer sees this public name and not the certificate name. Enter or the word none sets up no ECH." \
             "ECH public name" none "" && check_ech_answer "$ANSWER"; do show_problem; done
         if [ -n "$ANSWER" ]; then
             ECH_PUBLIC_NAME="$ANSWER"
@@ -953,9 +963,14 @@ check_ml_dsa_answer() {
 # The questions come here: after the checks that need no answer, so a run that
 # would be refused is refused before anything is asked, and before anything is
 # written. The configuration is written on a first install only, so a host
-# that has one is asked nothing.
+# that has one is asked none of them.
 if [ "$INTERACTIVE" -eq 1 ]; then
-    if [ "$HAD_CONFIG" -eq 1 ]; then
+    if [ "$HAD_CONFIG" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ] && [ -t 0 ]; then
+        # The test of the prompt for the certificate name below, which asks on
+        # every run from a terminal that was given no name.
+        note "--interactive asks none of its questions here: $CONF exists, and no run rewrites it"
+        note "the certificate name is still asked below, because stdin is a terminal and neither --sni nor SNI gave one"
+    elif [ "$HAD_CONFIG" -eq 1 ]; then
         note "--interactive asks nothing here: $CONF exists, and no run rewrites it"
     else
         ask_choices

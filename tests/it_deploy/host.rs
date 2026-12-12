@@ -11,6 +11,9 @@ use super::*;
 /// `--allow-unsigned` applies to it and no release key is needed.
 pub(crate) const UNSIGNED_TAG: &str = "v1.3.7";
 
+/// The archive of [`UNSIGNED_TAG`] that an x86_64 host downloads.
+pub(crate) const UNSIGNED_ARCHIVE: &str = "volto-1.3.7-x86_64-unknown-linux-musl.tar.gz";
+
 /// The version the planted install reports.
 pub(crate) const INSTALLED_VERSION: &str = "1.3.6";
 
@@ -65,6 +68,15 @@ pub(crate) enum Installer {
     V2_3_1,
 }
 
+/// How the stand-in server answers a request for one file, in place of serving it.
+#[derive(Clone, Copy)]
+pub(crate) enum Answer {
+    /// An HTTP status of 400 or above, after which curl with `-f` ends with status 22.
+    Status(u16),
+    /// No answer at all, after which curl ends with status 7, its status for a refused connection.
+    Nothing,
+}
+
 /// The option lines of the usage text of `script/install-selfsigned.sh` in release v2.3.1, without
 /// their descriptions.
 const V2_3_1_INSTALLER_OPTIONS: &str = "  -b, --binary PATH\n  -s, --sni NAME\n  -p, --port PORT\n  \
@@ -78,8 +90,11 @@ const V2_3_1_INSTALLER_OPTIONS: &str = "  -b, --binary PATH\n  -s, --sni NAME\n 
 /// arguments in `logs` and changes nothing, `sleep` returns at once, `sha256sum` runs `shasum`, and
 /// `systemctl` and `curl` record their arguments in `logs`. `curl` serves the files under
 /// `release/<tag>/` by the last two parts of the URL it is asked for, and answers the
-/// latest-release lookup with the URL in `logs/latest`. Everything else the script runs is the
-/// host's own: `install`, `tar`, `mktemp`, `cmp`, `readlink`, `awk` and `bash`.
+/// latest-release lookup with the URL in `logs/latest`. A file that is not there is answered with
+/// 404, and [`Host::answer`] sets another answer for one file. It fails as real curl with `-f`
+/// fails, with status 22 after an HTTP error and status 7 without an answer, and it writes
+/// `%{http_code}` and `%{url_effective}` of `-w` as real curl does. Everything else the script
+/// runs is the host's own: `install`, `tar`, `mktemp`, `cmp`, `readlink`, `awk` and `bash`.
 pub(crate) struct Host {
     /// Holds the tree the paths below are in.
     pub(crate) _base: Scratch,
@@ -214,19 +229,35 @@ impl Host {
                  \x20 exit 2\n\
                  fi\n\
                  printf '%s\\n' \"$url\" >> '{log}'\n\
-                 if [ -n \"$write\" ]; then\n\
-                 \x20 [ -f '{latest}' ] || exit 22\n\
-                 \x20 cat '{latest}'\n\
-                 \x20 exit 0\n\
+                 case \"$url\" in\n\
+                 \x20 */releases/latest) file='{latest}' ;;\n\
+                 \x20 *) tag=\"${{url%/*}}\"; file='{release}'/\"${{tag##*/}}/${{url##*/}}\" ;;\n\
+                 esac\n\
+                 answer=\n\
+                 [ ! -f '{answers}'/\"${{url##*/}}\" ] || answer=\"$(cat '{answers}'/\"${{url##*/}}\")\"\n\
+                 if [ -z \"$answer\" ]; then\n\
+                 \x20 if [ -f \"$file\" ]; then answer=200; else answer=404; fi\n\
                  fi\n\
-                 tag=\"${{url%/*}}\"\n\
-                 file='{release}'/\"${{tag##*/}}/${{url##*/}}\"\n\
-                 [ -f \"$file\" ] || exit 22\n\
-                 cp \"$file\" \"$out\"\n",
+                 effective=\"$url\"\n\
+                 if [ \"$answer\" = 200 ]; then\n\
+                 \x20 case \"$url\" in\n\
+                 \x20   */releases/latest) effective=\"$(cat \"$file\")\" ;;\n\
+                 \x20   *) cp \"$file\" \"$out\" ;;\n\
+                 \x20 esac\n\
+                 fi\n\
+                 code=\"$answer\"\n\
+                 [ \"$answer\" != none ] || code=000\n\
+                 [ -z \"$write\" ] || printf '%s' \"$write\" | sed -e \"s|%{{http_code}}|$code|g\" -e \"s|%{{url_effective}}|$effective|g\"\n\
+                 case \"$answer\" in\n\
+                 \x20 200) exit 0 ;;\n\
+                 \x20 none) echo \"curl: (7) Failed to connect: the stand-in server does not answer\" >&2; exit 7 ;;\n\
+                 \x20 *) echo \"curl: (22) The requested URL returned error: $answer\" >&2; exit 22 ;;\n\
+                 esac\n",
                 log = host.logs.join("curl").display(),
                 unbounded = host.logs.join("curl-unbounded").display(),
                 latest = host.logs.join("latest").display(),
                 release = host.release.display(),
+                answers = host.logs.join("answers").display(),
             ),
         );
         host
@@ -419,6 +450,24 @@ impl Host {
                 real_tool("tar").display()
             ),
         );
+    }
+
+    /// Makes the stand-in server give `answer` to every request whose URL ends in `/file`. The
+    /// latest-release lookup is the file `latest`.
+    pub(crate) fn answer(&self, file: &str, answer: Answer) {
+        let answers = self.logs.join("answers");
+        fs::create_dir_all(&answers).expect("the answers directory must be creatable");
+        let text = match answer {
+            Answer::Status(code) => {
+                assert!(
+                    code >= 400,
+                    "the stand-in serves files only from the release tree"
+                );
+                code.to_string()
+            }
+            Answer::Nothing => "none".to_owned(),
+        };
+        fs::write(answers.join(file), text).expect("the answer must be writable");
     }
 
     /// Makes the latest-release lookup answer `tag`.

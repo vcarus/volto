@@ -154,7 +154,12 @@ Options:
       --verify-signature SUMS SIG
                        check that SIG is the release key's signature over the
                        file SUMS, then stop; needs neither root nor network
-  -s, --sni NAME       first install only: passed to install-selfsigned.sh
+  -s, --sni NAME       first install only: passed to install-selfsigned.sh.
+                       Without it and without SNI the installer asks for the
+                       name: among the questions of --interactive, and
+                       otherwise on stdin when that is a terminal, as in a
+                       run of this script from a file. A piped run without
+                       --interactive is not asked
   -p, --port PORT      first install only: passed to install-selfsigned.sh
   -u, --username NAME  first install only: passed to install-selfsigned.sh
   -e, --ech-public-name NAME
@@ -199,10 +204,13 @@ no-op, and the first-install path inherits install-selfsigned.sh's guarantees
 (an existing config file, certificate or user is kept as it is). --force is the
 one way to get past that no-op.
 
-Exit status: 0 on success, 75 when the latest-release lookup or a download got
-no answer, which is before anything on the host has changed, and 1 on every
-other failure. The timer's service runs again 10 minutes after a 75, at most 6
-runs in 3 hours.
+Exit status: 0 on success, 75 when the latest-release lookup or a download
+failed, which is before anything on the host has changed, and 1 on every other
+failure. A failed lookup or download is a 75 whatever the cause: no answer, an
+error from the server, or a file the server says is not there. The exception
+is a 404 for SHA256SUMS.sig, which says that the release is unsigned; that
+release is refused with 1. The timer's service runs again 10 minutes after a
+75, at most 6 runs in 3 hours.
 USAGE
 }
 
@@ -211,10 +219,13 @@ die() {
     exit 1
 }
 
-# The status of a run the network did not answer: EX_TEMPFAIL of sysexits.h. The
-# timer's service runs again after this status and after no other
-# (RestartForceExitStatus=), so it is used only before the first change to the
-# host, for a failure that a later run can be free of.
+# The status of a run whose latest-release lookup or download failed:
+# EX_TEMPFAIL of sysexits.h. The timer's service runs again after this status
+# and after no other (RestartForceExitStatus=), so it is used only before the
+# first change to the host. Most such failures are an outage that a later run
+# can be free of. A file the server says is not there is run again as well, and
+# the start limit ends those runs. The one exception is a 404 for the
+# signature, which says that the release is unsigned.
 TEMPORARY_FAILURE=75
 
 die_temporary() {
@@ -392,9 +403,9 @@ release_signature_is_valid() {
 #
 # The signature comes first, because it is what makes the list worth reading.
 # SHA256SUMS.sig is in $TMP when its download succeeded, and absent when the
-# server answered that the file is not there. No HTTP status is trusted for
-# more than that: a release without the file is refused here, and a download
-# that got no answer ended the run before this function.
+# server answered 404. No HTTP status is trusted for more than that: a release
+# without the file is refused here, and every other failed download ended the
+# run before this function.
 #
 # The list is then read by this function and not by `sha256sum --check`. That
 # tool's idea of a valid line differs between implementations: GNU accepts a
@@ -618,7 +629,8 @@ open_terminal() {
 
 # Writes the line $1, unless it is empty, and the question $2 with the default
 # $3 in brackets, then reads the answer into ANSWER. An empty answer is the
-# default: $4 when there is a fourth argument, $3 otherwise. With -s before
+# default: $4 when there is a fourth argument, $3 otherwise, and with a
+# fourth argument an answer equal to $3 is the default too. With -s before
 # the arguments the answer is not echoed.
 ask() {
     local silent=0
@@ -635,7 +647,11 @@ ask() {
     else
         IFS= read -r -u 3 ANSWER || die "the terminal closed before the question was answered"
     fi
-    [ -n "$ANSWER" ] || ANSWER="${4-$3}"
+    # With a fourth argument the word in brackets names the default and is no
+    # value of its own, so typing that word is the same as Enter.
+    if [ -z "$ANSWER" ] || { [ $# -ge 4 ] && [ "$ANSWER" = "$3" ]; }; then
+        ANSWER="${4-$3}"
+    fi
 }
 
 # Writes PROBLEM, the reason a check gave for refusing an answer, before the
@@ -880,7 +896,7 @@ else
     # think about on a timer.
     location="$(curl -fsSLI --connect-timeout 10 --max-time 30 -o /dev/null \
         -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" ||
-        die_temporary "could not reach github.com to resolve the latest release"
+        die_temporary "the latest-release lookup at github.com failed"
     TAG="${location##*/}"
     TAG_WAS_RESOLVED=1
     case "$TAG" in
@@ -1019,18 +1035,20 @@ else
         -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" ||
         die_temporary "download failed: $BASE/SHA256SUMS"
 
-    # Status 22 is curl's for an HTTP answer of 400 or above: the release has
-    # no such file, and verify_release reads the missing file as a release
-    # without a signature. Any other failure is a download that got no answer.
-    # Calling that release unsigned would be false, and the run would not be
-    # tried again.
+    # Only a 404 says that the release has no signature, and verify_release
+    # reads the missing file as a release without one. curl ends with status
+    # 22 for every HTTP answer of 400 or above, and with --retry also for a
+    # 408, 429 or 5xx that lasted through the retries, so the answer's code is
+    # read as well. Any other failure says nothing about the release: calling
+    # it unsigned would be false, and the run would not be tried again.
     signature_status=0
-    curl -fsSL --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 60 \
-        -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" || signature_status=$?
-    case "$signature_status" in
-        0) ;;
-        22) rm -f "$TMP/SHA256SUMS.sig" ;;
-        *) die_temporary "download failed: $BASE/SHA256SUMS.sig" ;;
+    signature_answer="$(curl -fsSL --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 60 \
+        -w '%{http_code}' -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig")" || signature_status=$?
+    case "$signature_status:$signature_answer" in
+        0:*) ;;
+        22:404) rm -f "$TMP/SHA256SUMS.sig" ;;
+        22:*) die_temporary "download failed: $BASE/SHA256SUMS.sig (the server answered HTTP $signature_answer)" ;;
+        *) die_temporary "download failed: $BASE/SHA256SUMS.sig (no complete answer from the server, curl status $signature_status)" ;;
     esac
 
     verify_release
@@ -1214,7 +1232,7 @@ if [ "$ENABLE_TIMER" -eq 1 ] || [ -f "$TIMER_UNIT" ]; then
     # a network download. Without a bound a stalled path holds the daily run
     # indefinitely, and the next tick cannot start.
     #
-    # The timer runs once a day, so a run the network did not answer would
+    # The timer runs once a day, so a run whose lookup or download failed would
     # leave the host a day behind. Such a run ends with TEMPORARY_FAILURE, and
     # RestartForceExitStatus= runs the service again after RestartSec=. There is
     # no Restart=: a refusal or a rolled-back update waits for a person. The

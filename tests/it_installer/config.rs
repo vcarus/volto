@@ -221,6 +221,37 @@ fn an_unusable_port_is_refused_before_the_print_and_check_flags() {
     assert!(ok, "a usable port must still print a config: {stderr}");
 }
 
+/// A port of more than five digits is refused, as an option and from the environment, a number too
+/// large for the shell's integers included. For such a number both range comparisons fail with an
+/// error, and an `if` over them alone lets it pass.
+#[test]
+fn a_port_too_long_for_the_shells_integers_is_refused() {
+    for port in ["99999999999999999999", "000443"] {
+        let (ok, stdout, stderr) = print_config(&["-p", port]);
+        assert!(!ok, "-p {port} must be refused, got:\n{stdout}");
+        assert!(
+            stderr.contains(&format!("port out of range: {port}")),
+            "-p {port}: the refusal must name the range: {stderr}"
+        );
+
+        let output = run_within_deadline(
+            installer(&installer_script())
+                .arg("--print-config")
+                .env("PORT", port),
+        );
+        let stderr = stderr_of(&output);
+        assert!(
+            !output.status.success(),
+            "PORT={port} must be refused, got:\n{}",
+            stdout_of(&output)
+        );
+        assert!(
+            stderr.contains(&format!("port out of range: {port}")),
+            "PORT={port}: the refusal must name the range: {stderr}"
+        );
+    }
+}
+
 /// The question this crate cannot answer for itself: parsing the generated text here proves *this*
 /// build reads it, and the host runs the binary the installer was handed. So the script asks that
 /// binary. This is the end-to-end shape of the answer: the generator, the shipped example and a

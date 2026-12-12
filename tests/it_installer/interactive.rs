@@ -243,7 +243,7 @@ fn a_refused_answer_is_asked_again_with_the_options_reason() {
         &real_binary(),
         &[],
         &[],
-        "a..b\nvolto.test\n99999\nabc\n4433\na:b\nalice\n\n192.0.2.1\n\nmaybe\nno\n\n\n\n",
+        "a..b\nvolto.test\n99999\nabc\n99999999999999999999\n4433\na:b\nalice\n\n192.0.2.1\n\nmaybe\nno\n\n\n\n",
     );
 
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
@@ -254,6 +254,7 @@ fn a_refused_answer_is_asked_again_with_the_options_reason() {
         ),
         (&["-p", "99999"][..], "UDP port ["),
         (&["-p", "abc"][..], "UDP port ["),
+        (&["-p", "99999999999999999999"][..], "UDP port ["),
         (&["-u", "a:b"][..], "Username ["),
         (&["--ech-public-name", "192.0.2.1"][..], "ECH public name ["),
     ] {
@@ -267,7 +268,7 @@ fn a_refused_answer_is_asked_again_with_the_options_reason() {
         );
     }
     assert!(written.contains("]: answer yes or no\n"), "{written}");
-    assert_eq!(written.matches("UDP port [").count(), 3, "{written}");
+    assert_eq!(written.matches("UDP port [").count(), 4, "{written}");
     let parsed: Config = toml::from_str(&installed_config(&root)).expect("parses");
     assert_eq!(parsed.server.listen.port(), 4433);
     assert_eq!(parsed.auth.users[0].username, "alice");
@@ -320,6 +321,61 @@ fn an_answer_that_the_other_choices_rule_out_is_asked_again() {
         installed_config(&root).contains("\n#ml_dsa_cert = "),
         "the answer that passed was no"
     );
+}
+
+/// The word in brackets that names a default and is no value of its own, `generated` for the
+/// password and `none` for the ECH public name, is the default when it is typed, as Enter is: the
+/// password is generated, not set to the word, and no ECH is set up. With `--require-ech` a typed
+/// `none` is then refused as Enter is.
+#[test]
+fn the_word_shown_as_a_default_means_the_default() {
+    let root = host_root("interactive-default-words");
+
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &[],
+        &[],
+        "\n\n\ngenerated\nnone\n\n\n\n\n",
+    );
+
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    let mut expected = QUESTIONS.to_vec();
+    expected.retain(|question| *question != "Require ECH? [");
+    assert_eq!(questions_asked(&written), expected, "{written}");
+    for line in ["  password:         generated", "  ECH public name:  none"] {
+        assert!(
+            written.lines().any(|printed| printed == line),
+            "{line:?}:\n{written}"
+        );
+    }
+    let parsed: Config = toml::from_str(&installed_config(&root)).expect("parses");
+    assert_ne!(
+        parsed.auth.users[0].password, "generated",
+        "the word must not become the password"
+    );
+    assert!(
+        parsed.server.ech_key.is_none(),
+        "the word must not become an ECH public name"
+    );
+    assert!(!root.join("etc/volto/ech.pem").exists());
+
+    let root = host_root("interactive-default-words-require-ech");
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &["--require-ech"],
+        &[],
+        &format!("\n\n\n\nnone\n{ECH_PUBLIC_NAME}\n\n\n\n\n"),
+    );
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    let reason = refusal(&["--require-ech"]);
+    assert!(
+        written.contains(&format!("ECH public name [none]: {reason}\n")),
+        "{reason:?}:\n{written}"
+    );
+    let parsed: Config = toml::from_str(&installed_config(&root)).expect("parses");
+    assert!(parsed.security.require_ech && parsed.server.ech_key.is_some());
 }
 
 /// No at the confirmation ends the run before anything is written.
@@ -393,5 +449,61 @@ fn a_configured_host_and_the_print_flag_ask_nothing() {
     assert!(
         !ok && config.is_empty() && stderr.contains("take the choices as options"),
         "{stderr}"
+    );
+}
+
+/// On a configured host whose stdin is a terminal, and with no `--sni`, `--interactive` asks none of
+/// its questions and says that the certificate name is still asked. The prompt for that name then
+/// asks on stdin, as it does without `--interactive`, and the typed name is the one the run uses.
+///
+/// `VOLTO_TTY` stands in for the terminal of `--interactive` alone, and the prompt for the name
+/// reads stdin only when stdin is a terminal, so [`a_configured_host_and_the_print_flag_ask_nothing`]
+/// cannot see it. Python's `pty.spawn` gives this run a terminal and copies the typed name into it
+/// from a file. The test is skipped, with the reason printed, only when no `python3` is on `PATH`.
+#[test]
+fn a_configured_host_on_a_terminal_says_that_the_certificate_name_is_still_asked() {
+    if !python3_on_path(
+        "a_configured_host_on_a_terminal_says_that_the_certificate_name_is_still_asked",
+    ) {
+        return;
+    }
+    let root = configured_root("interactive-configured-terminal", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let terminal = root.join("terminal");
+    fs::write(&terminal, "").expect("the terminal file must be writable");
+    let typed = root.join("typed");
+    fs::write(&typed, "volto.test\n").expect("the typed name must be writable");
+
+    let output = run_within_deadline(
+        install_on_a_terminal(&root, &stubs, &["--interactive"])
+            .env("VOLTO_TTY", &terminal)
+            .stdin(fs::File::open(&typed).expect("the typed name must be readable")),
+    );
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{stdout}\n{}", stderr_of(&output));
+    assert_eq!(
+        fs::read_to_string(&terminal).expect("the terminal file must be readable"),
+        "",
+        "--interactive must ask none of its questions"
+    );
+    let position = |text: &str| {
+        stdout
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} must be printed: {stdout}"))
+    };
+    let prompt = position("Certificate domain/SNI [");
+    assert!(
+        position("--interactive asks none of its questions here") < prompt
+            && position("the certificate name is still asked below") < prompt,
+        "the run must say that the name is asked before it asks: {stdout}"
+    );
+    assert!(
+        !stdout.contains("--interactive asks nothing here"),
+        "a run that asks must not say that it asks nothing: {stdout}"
+    );
+    assert!(
+        stdout.contains("==> installing volto (self-signed, sni=volto.test,"),
+        "the typed name must be the one the run uses: {stdout}"
     );
 }
