@@ -1,4 +1,5 @@
 use super::*;
+use volto::h3api::{Connection, Stream};
 
 /// ALPN identifiers padded until a ClientHello cannot fit in one Initial packet.
 ///
@@ -21,6 +22,40 @@ pub fn bulk_alpn() -> Vec<String> {
 /// `volto::quic` would have produced.
 pub fn h3_server_endpoint() -> (quicapi::Endpoint, CertificateDer<'static>) {
     server_endpoint(&["h3"], quicapi::TransportConfig::default())
+}
+
+/// Accepts one connection on `endpoint`, the server half of HTTP/3 on it, and one request on that,
+/// and returns the QUIC connection, the HTTP/3 connection and the request's stream.
+#[track_caller]
+pub fn one_request(
+    endpoint: &quicapi::Endpoint,
+) -> impl Future<Output = (quicapi::Connection, Connection, Stream)> + '_ {
+    let caller = Location::caller();
+    async move {
+        let quic = endpoint
+            .accept()
+            .await
+            .unwrap_or_else(|| panic!("at {caller}: no incoming connection"))
+            .await
+            .unwrap_or_else(|error| panic!("at {caller}: the QUIC handshake failed: {error}"));
+        let mut connection = Connection::handshake(
+            quic.clone(),
+            TIMEOUT,
+            volto::quic::SEND_WINDOW,
+            Arc::default(),
+            false,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("at {caller}: the HTTP/3 handshake failed: {error}"));
+        let (_, stream) = connection
+            .accept()
+            .await
+            .unwrap_or_else(|error| panic!("at {caller}: no request arrived: {error}"))
+            .resolve()
+            .await
+            .unwrap_or_else(|error| panic!("at {caller}: the request's headers failed: {error}"));
+        (quic, connection, stream)
+    }
 }
 
 /// [`h3_server_endpoint`] offering `alpn` and running on `transport`.

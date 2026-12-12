@@ -33,6 +33,16 @@ pub struct Bauta {
 }
 
 impl Bauta {
+    /// Asks the client to stop at once.
+    #[track_caller]
+    pub fn stop(&mut self) {
+        self.stop
+            .take()
+            .expect("not stopped yet")
+            .send(())
+            .expect("the client runs");
+    }
+
     /// Asks the client to stop once nothing has been relayed for `silence`, with a limit no test
     /// reaches.
     #[track_caller]

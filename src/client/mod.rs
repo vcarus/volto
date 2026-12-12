@@ -35,7 +35,6 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
-use crate::h3api::Fields;
 use config::Config;
 use link::Link;
 use quiet::Activity;
@@ -76,7 +75,6 @@ pub struct QuietStop {
 pub struct Client {
     listener: TcpListener,
     link: Arc<Link>,
-    credentials: Arc<Fields>,
 }
 
 impl Client {
@@ -113,10 +111,9 @@ impl Client {
                 endpoint,
                 config.server,
                 config.sni,
-                &config.credentials,
+                config.credentials,
                 config.fec,
             )),
-            credentials: Arc::new(config.credentials),
         };
         info!(
             log_id = "rsrl181d",
@@ -168,9 +165,7 @@ impl Client {
                 accepted = accept(&self.listener) => match accepted {
                     Ok(local) => {
                         activity.touch();
-                        let link = self.link.clone();
-                        let credentials = self.credentials.clone();
-                        tunnels.spawn(handshake::serve(local, link, credentials, activity.clone()));
+                        tunnels.spawn(handshake::serve(local, self.link.clone(), activity.clone()));
                     }
                     Err(error) => {
                         debug!(%error, "accepting a SOCKS5 connection failed");
@@ -239,6 +234,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::h3api::Fields;
     use crate::quic::Datapath;
     use crate::quicapi;
 

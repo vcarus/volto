@@ -13,18 +13,12 @@ use super::link::Link;
 use super::quiet::Activity;
 use super::socks5::{self, Command, GreetingRefusal};
 use super::{tcp, udp};
-use crate::h3api::Fields;
 
 /// How long a SOCKS5 client has to send its greeting and its request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serves one SOCKS5 connection, start to end, and records each relay in `activity`.
-pub(super) async fn serve(
-    mut local: TcpStream,
-    link: Arc<Link>,
-    credentials: Arc<Fields>,
-    activity: Arc<Activity>,
-) {
+pub(super) async fn serve(mut local: TcpStream, link: Arc<Link>, activity: Arc<Activity>) {
     let (command, early) =
         match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut local)).await {
             Ok(Ok(Some(request))) => request,
@@ -41,15 +35,7 @@ pub(super) async fn serve(
         };
     match command {
         Command::Connect(target) => {
-            tcp::run(
-                local,
-                &target.to_string(),
-                &early,
-                &link,
-                &credentials,
-                &activity,
-            )
-            .await;
+            tcp::run(local, &target.to_string(), &early, &link, &activity).await;
         }
         // Bytes after the request mean nothing to an association.
         Command::UdpAssociate => udp::run(local, link, activity).await,

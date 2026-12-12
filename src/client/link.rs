@@ -64,11 +64,13 @@ pub(super) struct Link {
     /// The server's authority as a UDP proxy, which every CONNECT-UDP request names: the SNI and
     /// the server's port.
     proxy: String,
+    /// The fields of every CONNECT and of the request that asks for forward error correction: the
+    /// credentials.
+    credentials: Fields,
     /// The fields of every CONNECT-UDP request, after the pseudo-header fields.
     udp_fields: Fields,
-    /// With `server.fec`, the ceiling the client asks for, and the fields of the request that asks
-    /// for it: the credentials.
-    fec: Option<(Ceiling, Fields)>,
+    /// With `server.fec`, the ceiling the client asks for.
+    fec: Option<Ceiling>,
     /// Held across an attempt, so that requests arriving during it wait for its result instead of
     /// starting attempts of their own. Shared with the task [`Link::release_after_goaway`] starts.
     state: Arc<Mutex<State>>,
@@ -103,14 +105,15 @@ impl Link {
         endpoint: ClientEndpoint,
         server: Address,
         sni: String,
-        credentials: &Fields,
+        credentials: Fields,
         fec: Option<Ceiling>,
     ) -> Self {
         Self {
             endpoint,
             proxy: format!("{sni}:{}", server.port()),
-            udp_fields: udp::request_fields(credentials),
-            fec: fec.map(|ceiling| (ceiling, credentials.clone())),
+            udp_fields: udp::request_fields(&credentials),
+            credentials,
+            fec,
             server,
             sni,
             state: Arc::default(),
@@ -123,6 +126,11 @@ impl Link {
     /// gives it back when the permit is dropped.
     pub(super) fn udp_flow(&self) -> Option<OwnedSemaphorePermit> {
         self.udp_flows.clone().try_acquire_owned().ok()
+    }
+
+    /// The fields of every CONNECT: the credentials.
+    pub(super) fn credentials(&self) -> &Fields {
+        &self.credentials
     }
 
     /// The server's authority as a UDP proxy.
@@ -242,14 +250,14 @@ impl Link {
     /// Starts the task that asks the server to protect `connection`, whose QUIC connection is
     /// `quic`, when the client asks for it and the endpoint protects.
     fn protect(&self, connection: &Arc<ClientConnection>, quic: quicapi::Connection) {
-        if let (Some(flows), Some((ceiling, fields))) = (self.endpoint.fec(), &self.fec) {
+        if let (Some(flows), Some(ceiling)) = (self.endpoint.fec(), self.fec) {
             tokio::spawn(fec::protect(
                 connection.clone(),
                 quic,
                 flows.clone(),
-                *ceiling,
+                ceiling,
                 self.sni.clone(),
-                fields.clone(),
+                self.credentials.clone(),
             ));
         }
     }
@@ -258,65 +266,51 @@ impl Link {
     /// and has the endpoint send there through that interface; then it runs the QUIC and the HTTP/3
     /// handshakes.
     async fn open(&self) -> Result<(ClientConnection, quicapi::Connection)> {
-        let (connection, quic, handshake, route, took) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                let (remote, route) = match &self.server {
-                    // The target never changes. On Network.framework, an endpoint whose fallback could
-                    // not open its socket opens it here; otherwise this moves nothing.
-                    Address::Ip(address) => {
-                        self.endpoint
-                            .retarget(Target {
-                                remote: *address,
-                                interface: None,
-                            })
-                            .await?;
-                        (*address, None)
-                    }
-                    Address::Name { name, port, cli } => {
-                        let route = surge::route(cli, name).await?;
-                        let remote = SocketAddr::new(route.address, *port);
-                        let interface = crate::quic::interface_index(&route.interface)?;
-                        self.endpoint
-                            .retarget(Target {
-                                remote,
-                                interface: Some(interface),
-                            })
-                            .await?;
-                        (remote, Some(route))
-                    }
-                };
-                let started = Instant::now();
-                let quic = self.endpoint.connect(remote, &self.sni)?.await?;
-                let handshake = quic
-                    .handshake_data()
-                    .and_then(|data| data.downcast::<HandshakeData>().ok());
-                let connection = ClientConnection::handshake(
-                    quic.clone(),
-                    crate::quic::CLIENT_IDLE_TIMEOUT,
-                    crate::quic::SEND_WINDOW,
-                    Arc::default(),
-                    self.endpoint.fec().is_some(),
-                )
-                .await
-                .map_err(AsClient)?;
-                anyhow::Ok((connection, quic, handshake, route, started.elapsed()))
-            })
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let (remote, route) = match &self.server {
+                Address::Ip(address) => (*address, None),
+                Address::Name { name, port, cli } => {
+                    let route = surge::route(cli, name).await?;
+                    (SocketAddr::new(route.address, *port), Some(route))
+                }
+            };
+            let interface = route
+                .as_ref()
+                .map(|route| crate::quic::interface_index(&route.interface))
+                .transpose()?;
+            // For an IP address the target never changes. On Network.framework, an endpoint whose
+            // fallback could not open its socket opens it here; otherwise this moves nothing.
+            self.endpoint.retarget(Target { remote, interface }).await?;
+            let started = Instant::now();
+            let quic = self.endpoint.connect(remote, &self.sni)?.await?;
+            let handshake = quic
+                .handshake_data()
+                .and_then(|data| data.downcast::<HandshakeData>().ok());
+            let connection = ClientConnection::handshake(
+                quic.clone(),
+                crate::quic::CLIENT_IDLE_TIMEOUT,
+                crate::quic::SEND_WINDOW,
+                Arc::default(),
+                self.endpoint.fec().is_some(),
+            )
             .await
-            .context("the attempt did not finish in time")??;
-
-        info!(
-            log_id = "rz70dow1",
-            server = %self.server,
-            address = %or_dash(route.as_ref().map(|route| route.address)),
-            interface = %or_dash(route.as_ref().map(|route| &route.interface)),
-            datapath = %self.endpoint.datapath(),
-            handshake_ms = took.as_millis(),
-            ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
-            group = %or_dash(handshake.as_ref().and_then(|data| data.group)),
-            signature = %or_dash(handshake.and_then(|data| data.signature)),
-            "connected to the server"
-        );
-        Ok((connection, quic))
+            .map_err(AsClient)?;
+            info!(
+                log_id = "rz70dow1",
+                server = %self.server,
+                address = %or_dash(route.as_ref().map(|route| route.address)),
+                interface = %or_dash(route.as_ref().map(|route| &route.interface)),
+                datapath = %self.endpoint.datapath(),
+                handshake_ms = started.elapsed().as_millis(),
+                ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
+                group = %or_dash(handshake.as_ref().and_then(|data| data.group)),
+                signature = %or_dash(handshake.and_then(|data| data.signature)),
+                "connected to the server"
+            );
+            anyhow::Ok((connection, quic))
+        })
+        .await
+        .context("the attempt did not finish in time")?
     }
 
     /// Closes every connection the link has opened with H3_NO_ERROR: the current one, and any that
@@ -339,13 +333,34 @@ impl Link {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;
     use crate::quic::Datapath;
     use crate::quicapi;
+
+    /// A link on the socket datapath to the server at `server` on loopback, whose certificate `tls`
+    /// trusts, with no credentials and no forward error correction.
+    pub(in crate::client) fn loopback_link(server: SocketAddr, tls: quicapi::ClientConfig) -> Link {
+        let endpoint = crate::quic::client_endpoint(
+            Some(server),
+            tls,
+            Datapath::Socket,
+            None,
+            false,
+            crate::config::Limits::default().initial_rtt(),
+        )
+        .expect("the client's endpoint");
+        Link::new(
+            endpoint,
+            Address::Ip(server),
+            "localhost".to_owned(),
+            Fields::new(),
+            None,
+        )
+    }
 
     /// A link to a server on loopback that refuses every connection, the number of attempts the
     /// server has refused, and the endpoint's count of path events. With `event_during`, the server
@@ -355,29 +370,16 @@ mod tests {
             crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
         let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
             .expect("the server's endpoint");
-        let address = server.local_addr().expect("the server's address");
-        let endpoint = crate::quic::client_endpoint(
-            Some(address),
+        let link = loopback_link(
+            server.local_addr().expect("the server's address"),
             client_config,
-            Datapath::Socket,
-            None,
-            false,
-            crate::config::Limits::default().initial_rtt(),
-        )
-        .expect("the client's endpoint");
-        let path_events = endpoint.path_event_counter();
+        );
+        let path_events = link.endpoint.path_event_counter();
         let attempts = Arc::new(AtomicUsize::new(0));
         refuse(
             server,
             attempts.clone(),
             event_during.then(|| path_events.clone()),
-        );
-        let link = Link::new(
-            endpoint,
-            Address::Ip(address),
-            "localhost".to_owned(),
-            &Fields::new(),
-            None,
         );
         (link, attempts, path_events)
     }
@@ -521,7 +523,7 @@ esac
                 cli,
             },
             "localhost".to_owned(),
-            &Fields::new(),
+            Fields::new(),
             None,
         );
         for (request, expected) in [(1, 1), (2, 2), (3, 2), (4, 2)] {

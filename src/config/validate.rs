@@ -6,7 +6,8 @@ use super::filter::{filter_refusal, level_filter, normalise_filter};
 use super::{
     Auth, Config, INITIAL_RTT_RANGE_MS, Limits, MAX_EXPECTED_SNI, MAX_IDLE_TIMEOUT_CEILING,
     MAX_INITIAL_MTU, MAX_MTU_UPPER_BOUND, MAX_SHUTDOWN_GRACE, MAX_SOCKET_BUFFER,
-    MAX_STREAMS_BIDI_CEILING, MAX_TARGETS_PER_CONN_CEILING, MIN_INITIAL_MTU, Security, Server,
+    MAX_STREAMS_BIDI_CEILING, MAX_TARGETS_PER_CONN_CEILING, MIN_INITIAL_MTU, ObfuscationKey,
+    Security, Server,
 };
 
 impl Config {
@@ -23,7 +24,7 @@ impl Config {
         validate_auth(&self.auth)?;
         validate_security(&self.security)?;
         validate_require_ech(&self.security, &self.server)?;
-        validate_fec(&self.server)?;
+        validate_fec(self.server.fec, self.server.obfuscation_key.as_ref())?;
         validate_ech_previous_key(&self.server)?;
         validate_ml_dsa_pair(&self.server)?;
         validate_certificate_paths(&self.server)?;
@@ -47,9 +48,9 @@ fn validate_require_ech(security: &Security, server: &Server) -> Result<()> {
 }
 
 /// `server.fec` needs `server.obfuscation_key`, from which the keys of the layer's trailer are
-/// derived.
-fn validate_fec(server: &Server) -> Result<()> {
-    if server.fec && server.obfuscation_key.is_none() {
+/// derived. The server's file and `bauta`'s name the two keys alike.
+pub(crate) fn validate_fec(fec: bool, obfuscation_key: Option<&ObfuscationKey>) -> Result<()> {
+    if fec && obfuscation_key.is_none() {
         bail!(
             "server.fec = true needs server.obfuscation_key: the trailer that forward error \
              correction adds to each datagram is sealed under keys derived from it"
@@ -127,18 +128,18 @@ fn validate_server(server: &Server) -> Result<()> {
 
 /// An integer key, the inclusive range its value must fall in, and why the range ends where it
 /// does.
-struct Bound {
-    key: &'static str,
-    value: u64,
-    range: RangeInclusive<u64>,
+pub(crate) struct Bound {
+    pub(crate) key: &'static str,
+    pub(crate) value: u64,
+    pub(crate) range: RangeInclusive<u64>,
     /// Appended to both ends of the range, e.g. `" seconds"`; empty for a count.
-    unit: &'static str,
-    why: &'static str,
+    pub(crate) unit: &'static str,
+    pub(crate) why: &'static str,
 }
 
 impl Bound {
-    /// The one refusal every range in the configuration shares.
-    fn check(&self) -> Result<()> {
+    /// The one refusal every range in the configuration shares, `bauta`'s included.
+    pub(crate) fn check(&self) -> Result<()> {
         if !self.range.contains(&self.value) {
             bail!(
                 "{} = {} must be between {} and {}{}; {}",

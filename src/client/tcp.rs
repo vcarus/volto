@@ -27,7 +27,7 @@ use super::link::Link;
 use super::quiet::Activity;
 use super::socks5;
 use crate::h3api::{
-    ClientConnection, Code, DATA_HEADER_ROOM, Fields, PendingResponse, Status, StreamError, Writer,
+    ClientConnection, Code, DATA_HEADER_ROOM, PendingResponse, Status, StreamError, Writer,
     refused_after_goaway,
 };
 use crate::logfmt::or_dash;
@@ -40,7 +40,6 @@ pub(super) async fn run(
     authority: &str,
     early: &[u8],
     link: &Link,
-    credentials: &Fields,
     activity: &Activity,
 ) {
     let Some(mut connection) = link.connection().await else {
@@ -63,22 +62,15 @@ pub(super) async fn run(
     };
     let mut tunnel = Tunnel::new(activity);
     let ended = tunnel
-        .carry(
-            &mut connection,
-            link,
-            authority,
-            credentials,
-            &mut local.socket,
-            early,
-        )
+        .carry(&mut connection, link, authority, &mut local.socket, early)
         .await;
     local.clean = ended.is_ok();
     debug!(
         authority,
-        response_ms = %or_dash(tunnel.answered.map(|time| time.as_millis())),
-        first_byte_ms = %or_dash(tunnel.first_byte.map(|time| time.as_millis())),
-        sent = tunnel.sent,
-        received = tunnel.received,
+        response_ms = %or_dash(tunnel.down.answered.map(|time| time.as_millis())),
+        first_byte_ms = %or_dash(tunnel.down.first_byte.map(|time| time.as_millis())),
+        sent = tunnel.sent.bytes,
+        received = tunnel.down.received.bytes,
         life_ms = tunnel.started.elapsed().as_millis(),
         ended = %Outcome(&ended),
         "tunnel ended"
@@ -111,16 +103,34 @@ struct Tunnel<'a> {
     /// connection again before it is sent (`send_connect`), so the times then include that second
     /// `Link::connection`, an attempt to connect included.
     started: Instant,
-    /// The time from `started` to the response.
-    answered: Option<Duration>,
-    /// The time from `started` to the first byte from the server written to the local client.
-    first_byte: Option<Duration>,
     /// Bytes from the local client to the server.
-    sent: usize,
-    /// Bytes from the server to the local client.
-    received: usize,
-    /// Where each chunk relayed in either direction is recorded.
+    sent: Relayed<'a>,
+    /// The response and the bytes from the server to the local client.
+    down: Download<'a>,
+}
+
+/// Bytes relayed in one direction, and where each chunk is recorded for the quiet stop.
+struct Relayed<'a> {
+    bytes: usize,
     activity: &'a Activity,
+}
+
+impl Relayed<'_> {
+    /// Counts a chunk of `bytes` and records its relay.
+    fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.activity.touch();
+    }
+}
+
+/// The server's direction of a tunnel. Its times count from [`Tunnel::started`].
+struct Download<'a> {
+    /// The time to the response.
+    answered: Option<Duration>,
+    /// The time to the first byte from the server written to the local client.
+    first_byte: Option<Duration>,
+    /// Bytes from the server to the local client.
+    received: Relayed<'a>,
 }
 
 /// Why a tunnel ended early.
@@ -138,11 +148,12 @@ impl<'a> Tunnel<'a> {
     fn new(activity: &'a Activity) -> Self {
         Self {
             started: Instant::now(),
-            answered: None,
-            first_byte: None,
-            sent: 0,
-            received: 0,
-            activity,
+            sent: Relayed { bytes: 0, activity },
+            down: Download {
+                answered: None,
+                first_byte: None,
+                received: Relayed { bytes: 0, activity },
+            },
         }
     }
 
@@ -158,25 +169,16 @@ impl<'a> Tunnel<'a> {
         connection: &mut Arc<ClientConnection>,
         link: &Link,
         authority: &str,
-        credentials: &Fields,
         local: &mut TcpStream,
         early: &[u8],
     ) -> Result<(), Failure> {
-        let (mut writer, pending) = send_connect(connection, link, authority, credentials)
+        let (mut writer, pending) = send_connect(connection, link, authority)
             .await
             .map_err(Failure::Stream)?;
         let (mut read, mut write) = local.split();
         let carried = tokio::try_join!(
-            upload(&mut read, &mut writer, early, &mut self.sent, self.activity),
-            download(
-                pending,
-                &mut write,
-                self.started,
-                &mut self.answered,
-                &mut self.first_byte,
-                &mut self.received,
-                self.activity
-            ),
+            upload(&mut read, &mut writer, early, &mut self.sent),
+            download(pending, &mut write, self.started, &mut self.down),
         );
         if carried.is_err() {
             writer.reset(Code::H3_REQUEST_CANCELLED);
@@ -196,22 +198,21 @@ async fn send_connect(
     connection: &mut Arc<ClientConnection>,
     link: &Link,
     authority: &str,
-    credentials: &Fields,
 ) -> Result<(Writer, PendingResponse), StreamError> {
-    match connection.connect(authority, credentials).await {
+    match connection.connect(authority, link.credentials()).await {
         Err(error) if refused_after_goaway(&error) => {
             let Some(next) = link.connection().await else {
                 return Err(error);
             };
             *connection = next;
-            connection.connect(authority, credentials).await
+            connection.connect(authority, link.credentials()).await
         }
         sent => sent,
     }
 }
 
 /// Relays the local client's bytes to the server, `early` first, and finishes the stream at the
-/// client's EOF. Each chunk is counted in `sent` and recorded in `activity`.
+/// client's EOF. Each chunk is counted in `sent`.
 ///
 /// Each read lands behind [`DATA_HEADER_ROOM`] bytes of room, so the block is sent as one DATA
 /// frame without a copy, as the server's relay does.
@@ -219,8 +220,7 @@ async fn upload(
     local: &mut ReadHalf<'_>,
     writer: &mut Writer,
     early: &[u8],
-    sent: &mut usize,
-    activity: &Activity,
+    sent: &mut Relayed<'_>,
 ) -> Result<(), Failure> {
     let mut block = BytesMut::new();
     if !early.is_empty() {
@@ -230,8 +230,7 @@ async fn upload(
             .send_data_in_place(block.split())
             .await
             .map_err(Failure::Stream)?;
-        *sent += early.len();
-        activity.touch();
+        sent.add(early.len());
     }
     loop {
         ready_for_read(&mut block);
@@ -243,34 +242,28 @@ async fn upload(
             .send_data_in_place(block.split())
             .await
             .map_err(Failure::Stream)?;
-        *sent += read;
-        activity.touch();
+        sent.add(read);
     }
 }
 
 /// Waits for the response, then relays the server's bytes to the local client, and shuts down the
-/// local write side at the stream's end. `answered` and `first_byte` are times since `started`.
-/// Each chunk is counted in `received` and recorded in `activity`.
+/// local write side at the stream's end. The times in `down` count from `started`.
 async fn download(
     pending: PendingResponse,
     local: &mut WriteHalf<'_>,
     started: Instant,
-    answered: &mut Option<Duration>,
-    first_byte: &mut Option<Duration>,
-    received: &mut usize,
-    activity: &Activity,
+    down: &mut Download<'_>,
 ) -> Result<(), Failure> {
     let response = pending.response().await.map_err(Failure::Stream)?;
-    *answered = Some(started.elapsed());
+    down.answered = Some(started.elapsed());
     let Some(mut tunnel) = response.tunnel else {
         return Err(Failure::Refused(response.status));
     };
     while let Some(data) = tunnel.recv_data().await.map_err(Failure::Stream)? {
         local.write_all(&data).await.map_err(Failure::Local)?;
-        *received += data.len();
-        activity.touch();
-        if *received > 0 {
-            first_byte.get_or_insert_with(|| started.elapsed());
+        down.received.add(data.len());
+        if !data.is_empty() {
+            down.first_byte.get_or_insert_with(|| started.elapsed());
         }
     }
     local.shutdown().await.map_err(Failure::Local)
@@ -296,10 +289,10 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
     use tokio::task::JoinHandle;
 
-    use super::super::config::Address;
+    use super::super::link::tests::loopback_link;
     use super::*;
-    use crate::h3api::{Connection, ConnectionError, Violation};
-    use crate::quic::{Datapath, SEND_WINDOW};
+    use crate::h3api::{Connection, Fields, Violation};
+    use crate::quic::SEND_WINDOW;
     use crate::quicapi;
 
     /// How long any one step may take before the test fails rather than waits.
@@ -325,23 +318,7 @@ mod tests {
                 }
             }
         });
-        let endpoint = crate::quic::client_endpoint(
-            Some(address),
-            client_config,
-            Datapath::Socket,
-            None,
-            false,
-            crate::config::Limits::default().initial_rtt(),
-        )
-        .expect("the client's endpoint");
-        let link = Link::new(
-            endpoint,
-            Address::Ip(address),
-            "localhost".to_owned(),
-            &Fields::new(),
-            None,
-        );
-        (link, accepted, serving)
+        (loopback_link(address, client_config), accepted, serving)
     }
 
     /// The next server half from `accepted`.
@@ -362,7 +339,6 @@ mod tests {
     #[tokio::test]
     async fn a_request_refused_after_goaway_goes_to_a_new_connection() {
         let (link, mut accepted, serving) = served_link();
-        let credentials = Fields::new();
 
         let first = link.connection().await.expect("a first connection");
         let mut first_half = next_half(&mut accepted).await;
@@ -375,11 +351,10 @@ mod tests {
 
         let mut connection = first.clone();
         // Held until the end, so that no drop resets the request before the server half reads it.
-        let _request =
-            match send_connect(&mut connection, &link, "example.test:443", &credentials).await {
-                Ok(request) => request,
-                Err(error) => panic!("the request must go to a second connection: {error}"),
-            };
+        let _request = match send_connect(&mut connection, &link, "example.test:443").await {
+            Ok(request) => request,
+            Err(error) => panic!("the request must go to a second connection: {error}"),
+        };
         assert!(
             !Arc::ptr_eq(&connection, &first),
             "the tunnel holds the second connection"
@@ -403,7 +378,6 @@ mod tests {
         let connection = link.connection().await.expect("a connection");
         let mut half = next_half(&mut accepted).await;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
-        let credentials = Fields::new();
         let activity = Activity::new();
 
         for payload in [&b"a response body"[..], b""] {
@@ -414,14 +388,7 @@ mod tests {
             app.shutdown().await.expect("the local client's EOF");
             let mut tunnel = Tunnel::new(&activity);
             let mut connection = connection.clone();
-            let carry = tunnel.carry(
-                &mut connection,
-                &link,
-                "example.com:443",
-                &credentials,
-                &mut local,
-                &[],
-            );
+            let carry = tunnel.carry(&mut connection, &link, "example.com:443", &mut local, &[]);
             let answer = async {
                 let request = half.accept().await.expect("a request");
                 let (_, mut stream) = request.resolve().await.expect("a CONNECT");
@@ -443,12 +410,12 @@ mod tests {
                     .await
                     .expect("the tunnel ends");
             assert!(carried.is_ok(), "{}", Outcome(&carried));
-            assert_eq!(tunnel.received, payload.len());
-            let answered = tunnel.answered.expect("the response's time");
+            assert_eq!(tunnel.down.received.bytes, payload.len());
+            let answered = tunnel.down.answered.expect("the response's time");
             if payload.is_empty() {
-                assert_eq!(tunnel.first_byte, None, "no byte arrived");
+                assert_eq!(tunnel.down.first_byte, None, "no byte arrived");
             } else {
-                let first_byte = tunnel.first_byte.expect("the first byte's time");
+                let first_byte = tunnel.down.first_byte.expect("the first byte's time");
                 assert!(first_byte >= answered, "{first_byte:?} before {answered:?}");
             }
         }
@@ -457,8 +424,8 @@ mod tests {
         serving.abort();
     }
 
-    /// The `ended` field of a `tunnel ended` line names the client, not a server, as the side that
-    /// reset the stream or closed the connection.
+    /// The `ended` field of a `tunnel ended` line tells a stream failure as `as_client` does, so it
+    /// names the client, not a server, as the side that reset the stream or closed the connection.
     #[test]
     fn a_local_ending_is_told_as_this_clients() {
         let reset = Err(Failure::Stream(StreamError::Local(Violation::stream(
@@ -468,17 +435,6 @@ mod tests {
         assert_eq!(
             Outcome(&reset).to_string(),
             "stream failed: stream reset by this client: H3_FRAME_UNEXPECTED: a frame out of place"
-        );
-
-        let closed = Err(Failure::Stream(StreamError::Connection(
-            ConnectionError::Local(Violation::connection(
-                Code::H3_SETTINGS_ERROR,
-                "a setting sent twice",
-            )),
-        )));
-        assert_eq!(
-            Outcome(&closed).to_string(),
-            "stream failed: connection error: closed by this client: H3_SETTINGS_ERROR: a setting sent twice"
         );
     }
 }

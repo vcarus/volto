@@ -27,7 +27,7 @@ use common::{
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use volto::client::VERSION;
-use volto::h3api::{Connection, Fields, Status};
+use volto::h3api::{Fields, Status};
 
 /// The SOCKS5 reply code for success.
 const SUCCEEDED: u8 = 0;
@@ -442,28 +442,7 @@ async fn after_goaway_the_client_closes_the_connection_no_tunnel_holds() {
     let (endpoint, ca) = common::h3_server_endpoint();
     let addr = endpoint.local_addr().expect("the server's address");
     let server = tokio::spawn(async move {
-        let quic = endpoint
-            .accept()
-            .await
-            .expect("an incoming connection")
-            .await
-            .expect("the QUIC handshake");
-        let mut connection = Connection::handshake(
-            quic.clone(),
-            TIMEOUT,
-            volto::quic::SEND_WINDOW,
-            Arc::default(),
-            false,
-        )
-        .await
-        .expect("the HTTP/3 handshake");
-        let (_request, mut stream) = connection
-            .accept()
-            .await
-            .expect("a request")
-            .resolve()
-            .await
-            .expect("the request's headers");
+        let (quic, mut connection, mut stream) = common::one_request(&endpoint).await;
         stream
             .respond_within(Status::BAD_GATEWAY, Fields::default())
             .await
@@ -516,12 +495,7 @@ async fn a_stopped_client_ends_its_run() {
     let (mut socket, _) = connect_to(bauta.addr, target).await;
     assert_eq!(echo(&mut socket, b"x").await, b"x");
 
-    bauta
-        .stop
-        .take()
-        .expect("not stopped yet")
-        .send(())
-        .expect("the client runs");
+    bauta.stop();
     bauta.ends().await;
 }
 
@@ -639,12 +613,7 @@ async fn a_stop_after_a_quiet_stop_stops_at_once() {
         ],
     )
     .await;
-    bauta
-        .stop
-        .take()
-        .expect("not stopped yet")
-        .send(())
-        .expect("the client runs");
+    bauta.stop();
     cut(&mut idle).await;
     bauta.ends().await;
 }
@@ -782,25 +751,32 @@ async fn a_request_half_a_silence_after_the_stop(
 
 /// A request accepted after the stop's request, whose target speaks first after most of a silence,
 /// gets the target's first bytes and is not cut.
+///
+/// The silence is twice the other tests', so that the bytes come 0.8 s before the silence counted
+/// from the accept ends. Both SOCKS5 connections then close, so the run ends at once, and not a
+/// silence after the bytes.
 #[tokio::test]
 async fn a_request_waiting_for_its_first_byte_is_served_through_a_quiet_stop() {
+    let silence = QUIET * 2;
     let server = TestServer::start().await;
-    let speaking = spawn_tcp_target(|mut socket| async move {
-        tokio::time::sleep(QUIET * 6 / 10).await;
+    let speaking = spawn_tcp_target(move |mut socket| async move {
+        tokio::time::sleep(silence * 6 / 10).await;
         let _ = socket.write_all(b"banner").await;
         let mut rest = Vec::new();
         let _ = socket.read_to_end(&mut rest).await;
     })
     .await;
     let mut bauta = start_bauta(&server, "unused").await;
-    let (_holding, mut late) =
-        a_request_half_a_silence_after_the_stop(&mut bauta, QUIET, speaking).await;
+    let (holding, mut late) =
+        a_request_half_a_silence_after_the_stop(&mut bauta, silence, speaking).await;
     let mut banner = [0; 6];
     tokio::time::timeout(TIMEOUT, late.read_exact(&mut banner))
         .await
         .expect("the first bytes must arrive")
         .expect("the first bytes, not a cut");
     assert_eq!(&banner, b"banner");
+    finish(&mut late).await;
+    drop(holding);
     bauta.ends().await;
 }
 
@@ -866,12 +842,7 @@ async fn a_stop_in_the_middle_of_a_transfer_resets_both_ends() {
         .expect("the start must arrive")
         .expect("read the start");
 
-    bauta
-        .stop
-        .take()
-        .expect("not stopped yet")
-        .send(())
-        .expect("the client runs");
+    bauta.stop();
 
     let mut rest = Vec::new();
     let local = tokio::time::timeout(TIMEOUT, socket.read_to_end(&mut rest))

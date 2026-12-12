@@ -8,7 +8,6 @@ mod common;
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -29,7 +28,7 @@ use common::{
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
-use volto::h3api::{Code, Connection, DATA_HEADER_ROOM, Fields, Status, peer_reset_code};
+use volto::h3api::{Code, DATA_HEADER_ROOM, Fields, Status, peer_reset_code};
 use volto::{capsule, datagram};
 
 /// How long a test waits for a datagram that must not come.
@@ -316,12 +315,7 @@ async fn a_replayed_first_flight_draws_nothing_and_both_clients_go_on() {
 
     let mark = log.mark();
     drop(tunnel);
-    bauta
-        .stop
-        .take()
-        .expect("not stopped yet")
-        .send(())
-        .expect("the client runs");
+    bauta.stop();
     log.wait_for_own_line(mark, forwarder.server_side, &["connection closed"])
         .await;
     until("the server lets go of bauta's connection", || {
@@ -895,28 +889,7 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
     let (endpoint, ca) = common::h3_server_endpoint();
     let addr = endpoint.local_addr().expect("the server's address");
     let server = tokio::spawn(async move {
-        let quic = endpoint
-            .accept()
-            .await
-            .expect("an incoming connection")
-            .await
-            .expect("the QUIC handshake");
-        let mut connection = Connection::handshake(
-            quic.clone(),
-            TIMEOUT,
-            volto::quic::SEND_WINDOW,
-            Arc::default(),
-            false,
-        )
-        .await
-        .expect("the HTTP/3 handshake");
-        let (_request, mut stream) = connection
-            .accept()
-            .await
-            .expect("a request")
-            .resolve()
-            .await
-            .expect("the request's headers");
+        let (quic, mut connection, mut stream) = common::one_request(&endpoint).await;
         let mut inbound = stream.datagrams().expect("the first claim");
         stream
             .respond_within(Status::OK, Fields::default())
@@ -968,28 +941,7 @@ async fn an_oversized_capsule_payload_aborts_the_flow_with_h3_datagram_error() {
     let (endpoint, ca) = common::h3_server_endpoint();
     let addr = endpoint.local_addr().expect("the server's address");
     let server = tokio::spawn(async move {
-        let quic = endpoint
-            .accept()
-            .await
-            .expect("an incoming connection")
-            .await
-            .expect("the QUIC handshake");
-        let mut connection = Connection::handshake(
-            quic.clone(),
-            TIMEOUT,
-            volto::quic::SEND_WINDOW,
-            Arc::default(),
-            false,
-        )
-        .await
-        .expect("the HTTP/3 handshake");
-        let (_request, mut stream) = connection
-            .accept()
-            .await
-            .expect("a request")
-            .resolve()
-            .await
-            .expect("the request's headers");
+        let (quic, connection, mut stream) = common::one_request(&endpoint).await;
         let _inbound = stream.datagrams().expect("the first claim");
         stream
             .respond_within(Status::OK, Fields::default())
@@ -1054,28 +1006,7 @@ async fn a_reply_larger_than_the_default_send_buffer_reaches_the_client() {
     let (endpoint, ca) = common::h3_server_endpoint();
     let addr = endpoint.local_addr().expect("the server's address");
     let server = tokio::spawn(async move {
-        let quic = endpoint
-            .accept()
-            .await
-            .expect("an incoming connection")
-            .await
-            .expect("the QUIC handshake");
-        let mut connection = Connection::handshake(
-            quic.clone(),
-            TIMEOUT,
-            volto::quic::SEND_WINDOW,
-            Arc::default(),
-            false,
-        )
-        .await
-        .expect("the HTTP/3 handshake");
-        let (_request, mut stream) = connection
-            .accept()
-            .await
-            .expect("a request")
-            .resolve()
-            .await
-            .expect("the request's headers");
+        let (quic, connection, mut stream) = common::one_request(&endpoint).await;
         let _inbound = stream.datagrams().expect("the first claim");
         stream
             .respond_within(Status::OK, Fields::default())

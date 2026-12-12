@@ -115,7 +115,7 @@ pub(super) async fn run(mut local: TcpStream, link: Arc<Link>, activity: Arc<Act
         dropped,
     } = &association.record;
     debug!(
-        client = %crate::logfmt::or_dash(association.client),
+        client = %crate::logfmt::or_dash(association.client.address()),
         flows,
         sent_datagrams = sent.datagrams,
         sent_bytes = sent.bytes,
@@ -152,10 +152,7 @@ fn hold_the_largest_reply(socket: &UdpSocket) {
 /// A running association.
 struct Association {
     socket: UdpSocket,
-    /// The first address that sent a datagram.
-    client: Option<SocketAddr>,
-    /// Whether `socket` is connected to `client`, so that a reply is written with `send`.
-    connected: bool,
+    client: Peer,
     table: Table,
     /// The flow tasks, each giving back its target, its id and how it ended.
     flows: JoinSet<(Arc<Address>, u64, Outcome)>,
@@ -167,14 +164,31 @@ struct Association {
     reply: Vec<u8>,
     /// The replies of one wake, kept so that its allocation serves every wake.
     batch: Vec<Reply>,
-    /// Whether a batch may go out in one `sendmsg_x`. A test turns it off to compare the path that
-    /// writes each reply with its own `send`.
-    #[cfg(target_os = "macos")]
-    sendmsg_x: bool,
     record: Record,
     /// Records a relay for each datagram from the client, and one for each batch of replies to it,
     /// which goes out at one moment.
     activity: Arc<Activity>,
+}
+
+/// The SOCKS5 client of an association: the first loopback address that sent a datagram.
+#[derive(Clone, Copy)]
+enum Peer {
+    /// No datagram has come from loopback yet.
+    Unknown,
+    /// The socket is connected to the client, so a reply is written with `send`.
+    Connected(SocketAddr),
+    /// The connect failed, so a reply is written with `send_to`.
+    Unconnected(SocketAddr),
+}
+
+impl Peer {
+    /// The client's address, once one has sent.
+    fn address(self) -> Option<SocketAddr> {
+        match self {
+            Self::Unknown => None,
+            Self::Connected(address) | Self::Unconnected(address) => Some(address),
+        }
+    }
 }
 
 /// What an association carried and dropped, for its log line.
@@ -223,16 +237,13 @@ impl Association {
     ) -> Self {
         Self {
             socket,
-            client: None,
-            connected: false,
+            client: Peer::Unknown,
             table: Table::default(),
             flows: JoinSet::new(),
             link,
             replies,
             reply: Vec::new(),
             batch: Vec::with_capacity(BATCH),
-            #[cfg(target_os = "macos")]
-            sendmsg_x: true,
             record: Record::default(),
             activity,
         }
@@ -284,11 +295,10 @@ impl Association {
 
     /// Takes one datagram from `from`, and hands its payload to the flow for its target.
     fn take(&mut self, datagram: &[u8], from: SocketAddr) {
-        if self.client.is_none() && from.ip().is_loopback() {
-            self.client = Some(from);
+        if matches!(self.client, Peer::Unknown) && from.ip().is_loopback() {
             self.connect(from);
         }
-        if self.client != Some(from) {
+        if self.client.address() != Some(from) {
             self.record.dropped.foreign += 1;
             return;
         }
@@ -328,16 +338,19 @@ impl Association {
         self.activity.touch();
     }
 
-    /// Connects the socket to `client`. A failure leaves it unconnected, and replies then go out
-    /// with `send_to`.
+    /// Takes `client` as the association's client, and connects the socket to it. A failure leaves
+    /// it unconnected, and replies then go out with `send_to`.
     ///
     /// On macOS, a `send` on a connected socket costs about a third less CPU than a `sendto` on an
     /// unconnected one. A UDP connect sends nothing and does not block.
     fn connect(&mut self, client: SocketAddr) {
-        match socket2::SockRef::from(&self.socket).connect(&client.into()) {
-            Ok(()) => self.connected = true,
-            Err(error) => debug!(%error, "the association's UDP socket was not connected"),
-        }
+        self.client = match socket2::SockRef::from(&self.socket).connect(&client.into()) {
+            Ok(()) => Peer::Connected(client),
+            Err(error) => {
+                debug!(%error, "the association's UDP socket was not connected");
+                Peer::Unconnected(client)
+            }
+        };
     }
 
     /// Opens a flow to `target` with `first` in its queue, and says whether it opened.
@@ -370,10 +383,6 @@ impl Association {
     /// Writes `first`, and up to [`BATCH`] - 1 replies queued behind it, to the SOCKS5 client in
     /// the order they came, each behind a header that names its target.
     async fn give(&mut self, first: Reply, returned: &mut mpsc::Receiver<Reply>) {
-        // A flow exists only after the client has sent.
-        let Some(client) = self.client else {
-            return;
-        };
         let mut batch = mem::take(&mut self.batch);
         batch.push(first);
         while batch.len() < BATCH {
@@ -392,7 +401,7 @@ impl Association {
         #[cfg(not(target_os = "macos"))]
         let written = 0;
         for reply in &batch[written..] {
-            self.give_one(reply, client).await;
+            self.give_one(reply).await;
         }
         batch.clear();
         self.batch = batch;
@@ -409,7 +418,8 @@ impl Association {
     fn give_batch(&mut self, batch: &[Reply]) -> usize {
         use std::io::IoSlice;
 
-        if !(self.sendmsg_x && self.connected && batch.len() > 1 && volto_nwflow::batch::usable()) {
+        let connected = matches!(self.client, Peer::Connected(_));
+        if !(connected && batch.len() > 1 && volto_nwflow::batch::usable()) {
             return 0;
         }
         self.reply.clear();
@@ -443,18 +453,19 @@ impl Association {
         written
     }
 
-    /// Writes `reply` to the SOCKS5 client at `client` with one system call, behind a header that
-    /// names its target.
-    async fn give_one(&mut self, reply: &Reply, client: SocketAddr) {
+    /// Writes `reply` to the SOCKS5 client with one system call, behind a header that names its
+    /// target.
+    async fn give_one(&mut self, reply: &Reply) {
         self.reply.clear();
         socks5::put_udp_header(&mut self.reply, &reply.target);
         self.reply.extend_from_slice(&reply.payload);
         // On a connected socket, a reply after one the client's port refused may fail with
         // ECONNREFUSED. It is one reply not written.
-        let sent = if self.connected {
-            self.socket.send(&self.reply).await
-        } else {
-            self.socket.send_to(&self.reply, client).await
+        let sent = match self.client {
+            Peer::Connected(_) => self.socket.send(&self.reply).await,
+            Peer::Unconnected(client) => self.socket.send_to(&self.reply, client).await,
+            // A flow opens only after the client has sent, so no reply finds the client unknown.
+            Peer::Unknown => return,
         };
         match sent {
             Ok(_) => {
@@ -472,11 +483,9 @@ mod tests {
 
     use bytes::Bytes;
 
-    use super::super::config::Address as ServerAddress;
+    use super::super::link::tests::loopback_link;
     use super::super::socks5::Host;
     use super::*;
-    use crate::h3api::Fields;
-    use crate::quic::Datapath;
     use crate::quicapi;
 
     /// How long any one step may take before the test fails rather than waits.
@@ -490,30 +499,13 @@ mod tests {
     /// never sent to.
     async fn association(client: SocketAddr) -> (Association, mpsc::Receiver<Reply>) {
         let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-        let server = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-        let endpoint = crate::quic::client_endpoint(
-            Some(server),
-            tls,
-            Datapath::Socket,
-            None,
-            false,
-            crate::config::Limits::default().initial_rtt(),
-        )
-        .expect("the client's endpoint");
-        let link = Link::new(
-            endpoint,
-            ServerAddress::Ip(server),
-            "localhost".to_owned(),
-            &Fields::new(),
-            None,
-        );
+        let link = loopback_link((Ipv4Addr::LOCALHOST, 9).into(), tls);
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind a socket");
         let (replies, returned) = mpsc::channel(QUEUE);
         let mut association =
             Association::new(socket, Arc::new(link), replies, Arc::new(Activity::new()));
-        association.client = Some(client);
         association.connect(client);
-        assert!(association.connected);
+        assert!(matches!(association.client, Peer::Connected(_)));
         (association, returned)
     }
 
@@ -559,6 +551,14 @@ mod tests {
         while let Ok(first) = returned.try_recv() {
             association.give(first, &mut returned).await;
         }
+        (
+            receive(&association, client).await,
+            association.record.writes,
+        )
+    }
+
+    /// The [`BURST`] datagrams `client` receives from `association`.
+    async fn receive(association: &Association, client: &UdpSocket) -> Vec<Vec<u8>> {
         let from = association.socket.local_addr().expect("an address");
         let mut received = Vec::new();
         let mut buffer = vec![0; 2048];
@@ -570,7 +570,7 @@ mod tests {
             assert_eq!(sender, from);
             received.push(buffer[..length].to_vec());
         }
-        (received, association.record.writes)
+        received
     }
 
     /// A burst of replies reaches the client whole and in order, each behind the header of its own
@@ -590,24 +590,31 @@ mod tests {
         assert_eq!(writes, u64::try_from(calls).unwrap());
     }
 
-    /// With `sendmsg_x` turned off, the association writes each reply with its own `send`, and
-    /// the client gets the same datagrams as with it.
+    /// Without `sendmsg_x`, the association writes each reply with its own `send`, and the client
+    /// gets the same datagrams as with it.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn without_sendmsg_x_the_client_gets_the_same_datagrams() {
+        let expected: Vec<Vec<u8>> = burst().iter().map(datagram).collect();
         let batched = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
         let (association_batched, returned) =
             association(batched.local_addr().expect("an address")).await;
         let (with, with_writes) = carry(association_batched, returned, &batched).await;
 
         let single = UdpSocket::bind("127.0.0.1:0").await.expect("bind a client");
-        let (mut association_single, returned) =
+        let (mut association_single, _) =
             association(single.local_addr().expect("an address")).await;
-        association_single.sendmsg_x = false;
-        let (without, without_writes) = carry(association_single, returned, &single).await;
+        for reply in &burst() {
+            association_single.give_one(reply).await;
+        }
+        let without = receive(&association_single, &single).await;
 
-        assert_eq!(with, without);
+        assert_eq!(with, expected);
+        assert_eq!(without, expected);
         assert_eq!(with_writes, u64::try_from(BURST.div_ceil(BATCH)).unwrap());
-        assert_eq!(without_writes, u64::try_from(BURST).unwrap());
+        assert_eq!(
+            association_single.record.writes,
+            u64::try_from(BURST).unwrap()
+        );
     }
 }

@@ -44,7 +44,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
-use crate::config::{DEFAULT_INITIAL_RTT_MS, INITIAL_RTT_RANGE_MS, ObfuscationKey};
+use crate::config::{Bound, DEFAULT_INITIAL_RTT_MS, INITIAL_RTT_RANGE_MS, ObfuscationKey};
 use crate::h3api::{FieldValue, Fields};
 use crate::quic::Datapath;
 use crate::quic::fec::{Ceiling, DEPTH, MOST_DEPTH, MOST_RATE, RATE};
@@ -312,15 +312,15 @@ impl Config {
              Give \"socket\" or leave the key out",
             server.datapath
         );
-        ensure!(
-            INITIAL_RTT_RANGE_MS.contains(&server.initial_rtt_ms),
-            "server.initial_rtt_ms = {} must be between {} and {} milliseconds; it times the resend \
-             of the first flight, and a value below the real round-trip time sends again packets \
-             that were not lost",
-            server.initial_rtt_ms,
-            INITIAL_RTT_RANGE_MS.start(),
-            INITIAL_RTT_RANGE_MS.end()
-        );
+        Bound {
+            key: "server.initial_rtt_ms",
+            value: server.initial_rtt_ms,
+            range: INITIAL_RTT_RANGE_MS,
+            unit: " milliseconds",
+            why: "it times the resend of the first flight, and a value below the real round-trip \
+                  time sends again packets that were not lost",
+        }
+        .check()?;
 
         let fec = fec_ceiling(&server)?;
 
@@ -356,6 +356,7 @@ impl Config {
 /// without it. Each needs `fec`, and `fec` needs `obfuscation_key`. A value is at least 1 and at
 /// most what the server would clamp it to, so the client sets on itself what the server sets on it.
 fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
+    crate::config::validate_fec(server.fec, server.obfuscation_key.as_ref())?;
     if !server.fec {
         for (key, value) in [
             ("fec_burst_mb", server.fec_burst_mb),
@@ -369,38 +370,32 @@ fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
         }
         return Ok(None);
     }
-    ensure!(
-        server.obfuscation_key.is_some(),
-        "server.fec = true needs server.obfuscation_key: the trailer that forward error correction \
-         adds to each datagram is sealed under keys derived from it"
-    );
     // An absent key is the layer's own default, which is a whole number of units.
-    let within = |key: &str, value: Option<u32>, unit: u32, most: u32, default: u32| {
-        let value = value.unwrap_or(default / unit);
-        let bytes = value.checked_mul(unit).filter(|&bytes| bytes <= most);
-        match bytes {
-            Some(bytes) if value > 0 => Ok(bytes),
-            _ => Err(anyhow::anyhow!(
-                "server.{key} = {value} must be between 1 and {}; the server sets no more than that",
-                most / unit
-            )),
-        }
-    };
+    let burst = server.fec_burst_mb.unwrap_or(DEPTH / MEGABYTE);
+    let rate = server.fec_rate_mbps.unwrap_or(RATE / MEGABIT_PER_SECOND);
+    let why = "the server sets no more than that";
+    [
+        Bound {
+            key: "server.fec_burst_mb",
+            value: burst.into(),
+            range: 1..=(MOST_DEPTH / MEGABYTE).into(),
+            unit: " megabytes",
+            why,
+        },
+        Bound {
+            key: "server.fec_rate_mbps",
+            value: rate.into(),
+            range: 1..=(MOST_RATE / MEGABIT_PER_SECOND).into(),
+            unit: " megabits a second",
+            why,
+        },
+    ]
+    .iter()
+    .try_for_each(Bound::check)?;
+    // Each value is in its range, so its product is at most `MOST_DEPTH` or `MOST_RATE`.
     Ok(Some(Ceiling {
-        depth: within(
-            "fec_burst_mb",
-            server.fec_burst_mb,
-            MEGABYTE,
-            MOST_DEPTH,
-            DEPTH,
-        )?,
-        rate: within(
-            "fec_rate_mbps",
-            server.fec_rate_mbps,
-            MEGABIT_PER_SECOND,
-            MOST_RATE,
-            RATE,
-        )?,
+        depth: burst * MEGABYTE,
+        rate: rate * MEGABIT_PER_SECOND,
     }))
 }
 

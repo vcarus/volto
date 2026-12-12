@@ -32,7 +32,7 @@ use serde::Deserialize;
 pub(crate) use filter::level_filter;
 pub(crate) use filter::{FilterRefusal, filter_refusal, normalise_filter};
 pub(crate) use parse_error::parse_error;
-pub(crate) use validate::validate_log_level;
+pub(crate) use validate::{Bound, validate_fec, validate_log_level};
 pub use warnings::copy_hidden_warnings;
 pub(crate) use warnings::readable_by_others;
 
