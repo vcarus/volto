@@ -62,6 +62,13 @@
 //! share that address, and it belongs to the flow that set it last: the other sends unframed and
 //! still receives.
 //!
+//! A client's table remembers the repairs per full burst its last flow asked of the server and
+//! those the server asked of it, and a flow it joins starts with both, since a new connection of
+//! `bauta` runs on the line of the one before it. The cost: on a line that turned clean, a new flow
+//! asks for and sends those repairs, within the ceiling, until its rule answers again, and a flow
+//! too sparse for the rule keeps them, as a flow keeps its counts while its rule cannot judge. The
+//! server's table remembers nothing, since a server has no identity for a client's line.
+//!
 //! A flow's state is two halves, each under its own lock: the sender's (the next sequence number,
 //! the encoder, the open burst, the ceiling, R and the age) and the receiver's (the decoder, the
 //! fates and the counts). A close computes its repairs and sends them under the sender's lock
@@ -97,7 +104,8 @@
 //! datagrams it cannot read until the dead connection reaches its idle timeout and drops the flow.
 //!
 //! A burst exists only while it is protected. A source opens one when no burst is open, the repair
-//! count R that the peer asked for is above 0, and the flow's own rate is not over its ceiling
+//! count R that the peer asked for, or on a joined flow at first the one the client's table
+//! remembers, is above 0, and the flow's own rate is not over its ceiling
 //! ([`ceiling`], set per flow by [`Flow::set_ceiling`]); any other source takes its sequence number
 //! and nothing else. An open burst takes every source until it holds 32 or
 //! [`BURST_TIME`](flows::BURST_TIME) has passed since its first, whatever the ceiling does
@@ -116,12 +124,12 @@
 //! # The receiver
 //!
 //! A source of a registered flow goes to the flow's decoder, and its sequence number to the fates
-//! the rule reads ([`Flow::wanted`]). A repair goes to the decoder, which recovers a missing source
-//! as soon as the repairs it holds and the sources that arrived determine it. A recovered datagram
-//! goes up as if it had arrived with the datagram whose arrival recovered it, from the same
-//! address and to the same local address. The fates also give [`Counts`] the peer's
-//! sources that arrived and those lost, so the close of a connection can report the line's loss
-//! and what repair left of it.
+//! the rule reads ([`Flow::reading`]). A repair goes to the decoder, which recovers a missing
+//! source as soon as the repairs it holds and the sources that arrived determine it. A recovered
+//! datagram goes up as if it had arrived with the datagram whose arrival recovered it, from the
+//! same address and to the same local address. The fates also give [`Counts`] the peer's sources
+//! that arrived and those lost, so the close of a connection can report the line's loss and what
+//! repair left of it.
 //!
 //! What a datagram costs the receive path while a flow is registered: one AES block for the
 //! fields; when they unpack, which a random datagram's do about half the time, the table's lock to

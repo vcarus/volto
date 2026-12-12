@@ -137,6 +137,11 @@ impl Fates {
         self.settled
     }
 
+    /// The highest sequence number that arrived, `None` before the first.
+    pub(crate) fn highest(&self) -> Option<u32> {
+        self.pending.as_ref().map(|pending| pending.highest)
+    }
+
     /// The fates recorded at most `MAX_AGE` before `now`, oldest first.
     pub(crate) fn recent(&self, now: Instant) -> impl Iterator<Item = bool> + Clone {
         let count: usize = self

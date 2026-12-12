@@ -10,23 +10,31 @@
 //!
 //! # The loop
 //!
-//! Once a [`PERIOD`] each end gives its flow the connection's smoothed round trip time, which sets
-//! how far back its repairs reach ([`Flow::set_age`]), and the connection's remote address, at once
-//! at the start and again whenever it changed. It sends a [`Message::Report`] when its rule's
-//! answer ([`Flow::wanted`]) changed. The client's first REPORT goes at once, with a count of 0 and
-//! the ceiling it asks for what it receives. The client holds the flow when it sends it, so the
-//! server gives its flow the address only from that REPORT on, at once when it arrives: until the
-//! client holds the flow, its layer hands a framed datagram up with its trailer, and its QUIC
-//! discards it. A REPORT that arrives sets the repairs this end plans, and on the server the
-//! ceiling, clamped to [`MOST_DEPTH`] and [`MOST_RATE`]. A capsule of another type is skipped, and
-//! a message whose value is too short for its fields is ignored. The loop ends when the stream ends
-//! in either direction, when a write on it fails or takes longer than [`PATIENCE`], or when the
-//! connection ends. The flow is dropped with it, and the connection and its tunnels go on
-//! unprotected.
+//! On each tick an end gives its flow the connection's smoothed round trip time, which sets how far
+//! back its repairs reach ([`Flow::set_age`]), and the connection's remote address, at once at the
+//! start and again whenever it changed. It sends a [`Message::Report`] when its rule's answer
+//! ([`Flow::reading`]) changed. The first tick is at once and the second [`SETTLING_PERIOD`]
+//! later. Each one after is [`SETTLING_PERIOD`] later while the rule has not yet answered and a
+//! newer source of the peer's arrived since the tick before, and [`PERIOD`] later otherwise. So
+//! an idle flow, or one whose rule answered, wakes once a [`PERIOD`], and a flow that starts
+//! receiving is read every [`SETTLING_PERIOD`] from the next tick until its rule first answers. The
+//! rule is read on the tick and never from the receive path, which stays free of the stream.
+//!
+//! The client's first REPORT goes at once, with the count its table remembers ([`Flow::first_ask`])
+//! and the ceiling it asks for what it receives. The server remembers nothing of a client. The
+//! client holds the flow when it sends that REPORT, so the server gives its flow the address only
+//! from that REPORT on, at once when it arrives: until the client holds the flow, its layer hands a
+//! framed datagram up with its trailer, and its QUIC discards it. A REPORT that arrives sets the
+//! repairs this end plans, and on the server the ceiling, clamped to [`MOST_DEPTH`] and
+//! [`MOST_RATE`]. A capsule of another type is skipped, and a message whose value is too short for
+//! its fields is ignored. The loop ends when the stream ends in either direction, when a write on
+//! it fails or takes longer than [`PATIENCE`], or when the connection ends. The flow is dropped
+//! with it, and the connection and its tunnels go on unprotected.
 
 use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info};
 
 use super::ceiling::{MOST_DEPTH, MOST_RATE};
@@ -38,8 +46,17 @@ use crate::quicapi;
 
 pub(crate) use super::message::PROTOCOL;
 
-/// How often a loop reads the round trip time, the remote address and its rule's answer.
+/// How often a loop reads the round trip time, the remote address and its rule's answer, unless
+/// [`SETTLING_PERIOD`] applies.
 const PERIOD: Duration = Duration::from_secs(1);
+
+/// How often a loop reads them while its rule has not yet answered and a newer source of the peer's
+/// arrived since the last tick. It bounds the time from the rule's first answer to the REPORT that
+/// carries it: at 700 datagrams a second, at most 70 datagrams on a flow that was already
+/// receiving, and at most one [`PERIOD`] more when the traffic began after a silence. Its cost: a
+/// flow whose rule has not answered and whose peer sends only a keep-alive every few seconds gets
+/// one tick of this period after each, and is back at [`PERIOD`] after it.
+const SETTLING_PERIOD: Duration = Duration::from_millis(100);
 
 /// How long an end waits for a write of a message, and the client for the server's FLOW. A message
 /// is a few bytes, so a peer that takes none in this time is not reading the stream.
@@ -227,22 +244,25 @@ impl<'a> Control<'a> {
     async fn run(&mut self, end: End, flow: &Flow) -> &'static str {
         let mut asked = None;
         if let End::Client(ceiling) = end {
+            let repairs = flow.first_ask();
             let first = Message::Report {
-                repairs: 0,
+                repairs,
                 ceiling: Some(ceiling),
             };
             if let Err(ended) = self.send(first).await {
                 return ended;
             }
-            flow.asked(0);
-            asked = Some(0);
+            flow.asked(repairs);
+            asked = Some(repairs);
         }
         let closed = self.quic.closed();
         tokio::pin!(closed);
         let stopped = self.writer.stopped();
         tokio::pin!(stopped);
-        let mut tick = tokio::time::interval(PERIOD);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut tick = ticks(Instant::now(), PERIOD);
+        // Whether the rule has answered, and the newest source at the last tick: `None` before the
+        // first tick, so the loop starts fast.
+        let (mut answered, mut newest) = (false, None);
         let mut peer = None;
         // Whether the client holds the flow: on the server, from the client's first REPORT on.
         let mut held = matches!(end, End::Client(_));
@@ -253,7 +273,20 @@ impl<'a> Control<'a> {
                     if held {
                         self.follow(flow, &mut peer);
                     }
-                    if let Some(repairs) = flow.wanted().filter(|&repairs| asked != Some(repairs)) {
+                    let reading = flow.reading();
+                    answered |= reading.repairs.is_some();
+                    let grew = newest != Some(reading.newest);
+                    let period = if !answered && grew {
+                        SETTLING_PERIOD
+                    } else {
+                        PERIOD
+                    };
+                    newest = Some(reading.newest);
+                    if period != tick.period() {
+                        tick = ticks(Instant::now() + period, period);
+                    }
+                    let changed = reading.repairs.filter(|&repairs| asked != Some(repairs));
+                    if let Some(repairs) = changed {
                         let ceiling = match end {
                             End::Server => None,
                             End::Client(ceiling) => Some(ceiling),
@@ -325,6 +358,13 @@ impl<'a> Control<'a> {
         self.writer.reset(code);
         self.reader.stop_receiving(code);
     }
+}
+
+/// Ticks every `period` from `start`; a late tick moves the ones after it.
+fn ticks(start: Instant, period: Duration) -> Interval {
+    let mut ticks = tokio::time::interval_at(start, period);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticks
 }
 
 /// Applies a message that arrived at `end`'s side of `flow`. A FLOW after the first is passed over,

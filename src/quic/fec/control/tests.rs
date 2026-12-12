@@ -140,6 +140,177 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
     assert!(quic.close_reason().is_none(), "the connection goes on");
 }
 
+/// A client whose table's last flow asked the server for 7 repairs asks for 7 in the first REPORT
+/// of its next flow.
+#[tokio::test]
+async fn the_first_report_asks_for_what_the_tables_last_flow_asked() {
+    let (connection, quic, mut server) = pair(true).await;
+    let flows = Flows::for_tests();
+    flows.join(1, 0).expect("a free number").asked(7);
+    let _task = protecting(&connection, quic, &flows);
+    let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+        .await
+        .expect("the request in time");
+    writer
+        .send_data_in_place(Message::Flow { number: 5, salt: 6 }.encode())
+        .await
+        .expect("the FLOW");
+    let mut decoder = CapsuleDecoder::keeping(TYPES);
+    let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
+        .await
+        .expect("the first REPORT in time");
+    assert_eq!(
+        first,
+        Message::Report {
+            repairs: 7,
+            ceiling: Some(CEILING)
+        }
+    );
+}
+
+/// Gives `flow` the fates of the peer's sources `seqs`, of which each `lose_one_in`-th is lost.
+fn arrive(flow: &Flow, seqs: std::ops::Range<u32>, lose_one_in: u32) {
+    let mut receiver = flow.shared().receiver();
+    for seq in seqs.filter(|seq| seq % lose_one_in != 0) {
+        receiver.source(seq, &[0; 100], crate::quic::fec::now(), |_| {});
+    }
+}
+
+/// How far [`asked_at`] steps the paused clock at a time.
+const STEP: Duration = Duration::from_millis(1);
+
+/// Steps the paused clock until `flow` has asked for `repairs`: when, at most [`STEP`] late.
+async fn asked_at(flow: &Flow, repairs: u8) -> Instant {
+    tokio::time::timeout(TIMEOUT, async {
+        while flow.tally().counts().asked != repairs {
+            tokio::time::sleep(STEP).await;
+        }
+    })
+    .await
+    .expect("the count asked for in time");
+    Instant::now()
+}
+
+/// A client's loop on a loopback request stream, on tokio's clock paused from its start: its flow,
+/// and the task, which holds the connection and both halves of the stream.
+async fn paused_client_loop() -> (Arc<Flow>, tokio::task::JoinHandle<()>) {
+    let (connection, quic, mut server) = pair(true).await;
+    let ((mut writer, mut reader), server_halves) = tokio::time::timeout(TIMEOUT, async {
+        tokio::join!(requested(&connection), answered(&mut server))
+    })
+    .await
+    .expect("the request in time");
+    let flow = Arc::new(Flows::for_tests().join(5, 6).expect("a free number"));
+    tokio::time::pause();
+    let task = tokio::spawn({
+        let flow = flow.clone();
+        async move {
+            let _held = (connection, server, server_halves);
+            let mut stream = Control::new(&mut writer, &mut reader, &quic);
+            stream.run(End::Client(CEILING), &flow).await;
+        }
+    });
+    (flow, task)
+}
+
+/// Gives `flow` ten more of the peer's sources from `next` on after each half [`SETTLING_PERIOD`],
+/// `times` times: the sequence number after the last.
+async fn trickle(flow: &Flow, mut next: u32, times: usize) -> u32 {
+    for _ in 0..times {
+        tokio::time::sleep(SETTLING_PERIOD / 2).await;
+        arrive(flow, next..next + 10, 10);
+        next += 10;
+    }
+    next
+}
+
+/// How often the loop of `flow` read its rule.
+fn readings(flow: &Flow) -> usize {
+    flow.shared().readings.load(Ordering::Relaxed)
+}
+
+/// A flow that receives nothing is read once a [`PERIOD`], as an idle connection was before the
+/// faster tick existed.
+#[tokio::test]
+async fn a_flow_that_receives_nothing_is_read_once_a_period() {
+    let (flow, task) = paused_client_loop().await;
+    tokio::time::sleep(PERIOD * 10).await;
+    let read = readings(&flow);
+    assert!((10..=11).contains(&read), "{read}");
+    task.abort();
+}
+
+/// A flow that starts receiving after a silence is read every [`SETTLING_PERIOD`] from the first
+/// [`PERIOD`] tick that saw a new source, while new ones go on arriving.
+#[tokio::test]
+async fn a_flow_that_starts_receiving_is_read_every_settling_period() {
+    let (flow, task) = paused_client_loop().await;
+    tokio::time::sleep(PERIOD * 5 / 2).await;
+    assert_eq!(readings(&flow), 4, "two at the start, one a period after");
+    // Few enough that the rule does not answer: about 300 settle.
+    arrive(&flow, 0..70, 10);
+    let next = trickle(&flow, 70, 11).await;
+    let from = readings(&flow);
+    trickle(&flow, next, 20).await;
+    assert_eq!(readings(&flow) - from, 10, "ten in the second after");
+    task.abort();
+}
+
+/// The rule's answer now, without counting as one of the loop's readings.
+fn peek(flow: &Flow) -> Option<u8> {
+    let answer = flow.reading().repairs;
+    flow.shared().readings.fetch_sub(1, Ordering::Relaxed);
+    answer
+}
+
+/// A flow that receives 30 sources a [`SETTLING_PERIOD`] from its start, too few for any to settle
+/// within one tick, is read every [`SETTLING_PERIOD`] until its rule answers, and the first answer
+/// is asked for within a [`SETTLING_PERIOD`] of the fates that made it.
+#[tokio::test]
+async fn a_flow_receiving_slowly_from_its_start_is_read_every_settling_period() {
+    let (flow, task) = paused_client_loop().await;
+    let start = Instant::now();
+    let mut next = 0;
+    let answer = loop {
+        tokio::time::sleep(SETTLING_PERIOD / 2).await;
+        arrive(&flow, next..next + 30, 10);
+        next += 30;
+        if let Some(answer) = peek(&flow) {
+            break answer;
+        }
+        tokio::time::sleep(SETTLING_PERIOD / 2).await;
+    };
+    assert_ne!(answer, 0);
+    let fed = Instant::now();
+    let ticks = (fed - start).as_millis() / SETTLING_PERIOD.as_millis() + 1;
+    assert_eq!(readings(&flow), usize::try_from(ticks).expect("fits"));
+    let answered = asked_at(&flow, answer).await;
+    assert!(answered - fed <= SETTLING_PERIOD, "{:?}", answered - fed);
+    task.abort();
+}
+
+/// On a flow that is receiving, the rule's first answer is asked for within a
+/// [`SETTLING_PERIOD`]; from then on the rule is read once a [`PERIOD`].
+#[tokio::test]
+async fn the_first_answer_is_asked_for_within_a_settling_period_then_once_a_period() {
+    let (flow, task) = paused_client_loop().await;
+    arrive(&flow, 0..70, 10);
+    let next = trickle(&flow, 70, 4).await;
+    arrive(&flow, next..700, 10);
+    let first = flow.reading().repairs.expect("enough fates to answer");
+    assert_ne!(first, 0);
+    let fed = Instant::now();
+    let answered = asked_at(&flow, first).await;
+    assert!(answered - fed <= SETTLING_PERIOD, "{:?}", answered - fed);
+
+    arrive(&flow, 700..3000, 3);
+    let second = flow.reading().repairs.expect("an answer");
+    assert_ne!(second, first);
+    let after = asked_at(&flow, second).await - answered;
+    assert!(after.abs_diff(PERIOD) <= STEP, "{after:?}");
+    task.abort();
+}
+
 /// A number the client cannot join ends the extension, not the connection.
 #[tokio::test]
 async fn a_number_that_cannot_be_joined_ends_only_the_extension() {

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,18 @@ struct Table {
     /// The registered flows, read without the lock so that a layer with none does nothing.
     count: AtomicUsize,
     registry: Mutex<Registry>,
+    /// Given only to the flows [`Flows::join`] makes: a server has no identity for a client's line.
+    memory: Arc<Memory>,
+}
+
+/// The repairs per full burst the client's last flow asked of the server, and those the server
+/// asked of it, which a flow the client joins starts with. Nothing expires them: a new connection
+/// runs on the same line. A client holds one flow at a time except while a new connection replaces
+/// an old one; then the flow that writes last wins.
+#[derive(Default)]
+struct Memory {
+    asked: AtomicU8,
+    repairs: AtomicU8,
 }
 
 #[derive(Default)]
@@ -65,6 +77,7 @@ impl Flows {
             largest: AtomicUsize::new(largest),
             count: AtomicUsize::new(0),
             registry: Mutex::default(),
+            memory: Arc::default(),
         }))
     }
 
@@ -107,35 +120,54 @@ impl Flows {
             .map(|offset| (registry.next + offset) % FLOWS)
             .find(|number| !registry.by_number.contains_key(number))?;
         registry.next = (number + 1) % FLOWS;
-        Some(self.register(&mut registry, number, salt, Origin::Server))
+        Some(self.register(&mut registry, number, salt, Origin::Server, None))
     }
 
     /// The client's registration: a flow under the number and the salt the server gave, or `None`
     /// when the number is 2048 or more or already registered. Needs a tokio runtime, as
     /// [`Flows::assign`] does.
+    ///
+    /// The flow starts with the table's memory: it asks the server first for what the last flow
+    /// asked last ([`Flow::first_ask`]), and plans what the server asked of the last flow until the
+    /// server's REPORT says otherwise. It writes both to the memory as they change.
     pub(crate) fn join(&self, number: u16, salt: u64) -> Option<Flow> {
         let mut registry = self.registry();
-        (number < FLOWS && !registry.by_number.contains_key(&number))
-            .then(|| self.register(&mut registry, number, salt, Origin::Client))
+        (number < FLOWS && !registry.by_number.contains_key(&number)).then(|| {
+            let memory = Some(self.0.memory.clone());
+            self.register(&mut registry, number, salt, Origin::Client, memory)
+        })
     }
 
-    /// Registers flow `number` of `salt` on the end that sends as `origin`.
-    fn register(&self, registry: &mut Registry, number: u16, salt: u64, origin: Origin) -> Flow {
+    /// Registers flow `number` of `salt` on the end that sends as `origin`, starting from `memory`
+    /// if it has one.
+    fn register(
+        &self,
+        registry: &mut Registry,
+        number: u16,
+        salt: u64,
+        origin: Origin,
+        memory: Option<Arc<Memory>>,
+    ) -> Flow {
         let peer = match origin {
             Origin::Server => Origin::Client,
             Origin::Client => Origin::Server,
         };
+        let repairs = memory
+            .as_ref()
+            .map_or(0, |memory| memory.repairs.load(Ordering::Relaxed));
         let keys = &self.0.keys;
         let shared = Arc::new(Shared {
             number,
             keys: keys.clone(),
             sending: Direction::new(keys, salt, origin),
             receiving: Direction::new(keys, salt, peer),
-            sender: Mutex::new(Sender::new(now())),
+            sender: Mutex::new(Sender::new(now(), repairs)),
             receiver: Mutex::new(Receiver::new()),
             opened: Notify::new(),
             #[cfg(test)]
             wakes: AtomicUsize::new(0),
+            #[cfg(test)]
+            readings: AtomicUsize::new(0),
         });
         registry.by_number.insert(number, shared.clone());
         self.0.count.fetch_add(1, Ordering::Release);
@@ -146,6 +178,7 @@ impl Flows {
             timer,
             salt,
             peer: Mutex::default(),
+            memory,
         }
     }
 
@@ -187,6 +220,8 @@ pub(crate) struct Flow {
     /// The address set last, which the flow holds in the table unless a later flow set it. Taken
     /// under the table's lock.
     peer: Mutex<Option<SocketAddr>>,
+    /// The table's memory on a flow the client joined, `None` on the server's.
+    memory: Option<Arc<Memory>>,
 }
 
 impl Flow {
@@ -216,7 +251,11 @@ impl Flow {
     /// Sets the repairs a full burst plans, which the peer asked for; above 32 reads as 32. The
     /// burst open now keeps what it planned.
     pub(crate) fn set_repairs(&self, repairs: u8) {
-        self.shared.sender().repairs = repairs.min(MOST);
+        let repairs = repairs.min(MOST);
+        self.shared.sender().repairs = repairs;
+        if let Some(memory) = &self.memory {
+            memory.repairs.store(repairs, Ordering::Relaxed);
+        }
     }
 
     /// Sets the flow's ceiling: a bucket of `depth` bytes filled at `rate` bytes a second, which
@@ -242,14 +281,30 @@ impl Flow {
         self.shared.sender().age = (rtt * 3 / 4).clamp(*AGES.start(), *AGES.end());
     }
 
-    /// The repairs per full burst this end's rule asks of the peer, from the recent fates of the
-    /// peer's sources; `None` while they are too few to judge.
-    pub(crate) fn wanted(&self) -> Option<u8> {
-        repairs(self.shared.receiver().fates.recent(now()))
+    /// This end's rule read from the fates of the peer's sources, under the receiver's lock alone.
+    pub(crate) fn reading(&self) -> Reading {
+        #[cfg(test)]
+        self.shared.readings.fetch_add(1, Ordering::Relaxed);
+        let receiver = self.shared.receiver();
+        Reading {
+            repairs: repairs(receiver.fates.recent(now())),
+            newest: receiver.fates.highest(),
+        }
+    }
+
+    /// The repairs per full burst this end asks of the peer before its rule answers: on a flow the
+    /// client joined, what the table's last flow asked last; on the server's, 0.
+    pub(crate) fn first_ask(&self) -> u8 {
+        self.memory
+            .as_ref()
+            .map_or(0, |memory| memory.asked.load(Ordering::Relaxed))
     }
 
     /// Records that this end asked the peer for `repairs` per full burst.
     pub(crate) fn asked(&self, repairs: u8) {
+        if let Some(memory) = &self.memory {
+            memory.asked.store(repairs, Ordering::Relaxed);
+        }
         let counts = &mut self.shared.receiver().counts;
         counts.asked = repairs;
         counts.asked_most = counts.asked_most.max(repairs);
@@ -290,6 +345,16 @@ fn release(registry: &mut Registry, peer: SocketAddr, shared: &Arc<Shared>) {
     {
         entry.remove();
     }
+}
+
+/// What [`Flow::reading`] gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reading {
+    /// The repairs per full burst the rule asks of the peer, from the recent fates; `None` while
+    /// they are too few to judge.
+    pub(crate) repairs: Option<u8>,
+    /// The highest sequence number of the peer's sources that arrived, `None` before the first.
+    pub(crate) newest: Option<u32>,
 }
 
 /// The counts of one flow, readable for as long as the caller holds it, after the flow ended too.
@@ -384,6 +449,9 @@ pub(super) struct Shared {
     /// How often the timer was woken, for the tests.
     #[cfg(test)]
     pub(super) wakes: AtomicUsize,
+    /// How often [`Flow::reading`] ran, for the tests.
+    #[cfg(test)]
+    pub(super) readings: AtomicUsize,
 }
 
 impl Shared {
@@ -511,9 +579,10 @@ pub(super) struct Sender {
 }
 
 impl Sender {
-    fn new(now: Instant) -> Self {
+    /// A sender that plans `repairs` per full burst until the peer asks otherwise.
+    fn new(now: Instant, repairs: u8) -> Self {
         Self {
-            repairs: 0,
+            repairs,
             age: FIRST_AGE,
             next: 0,
             encoder: Encoder::default(),

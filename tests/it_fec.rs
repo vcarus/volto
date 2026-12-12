@@ -260,16 +260,25 @@ async fn an_unauthenticated_request_for_fec_is_refused_as_usual_and_opens_no_flo
 type Record = Arc<Mutex<Vec<(Leg, Vec<u8>, bool)>>>;
 
 /// A relay to `server` that records every datagram and, past the first 100 of each leg, loses one
-/// in `lose_one_in` of them (none for 0).
-async fn recording_relay(server: SocketAddr, lose_one_in: usize) -> (common::Relay, Record) {
+/// in `lose_one_in` of them (none for 0) while the switch it returns with them is on. The switch
+/// starts on. A test turns it off before it stops `bauta`, so the close that tells the server the
+/// connection ended is never the datagram the relay loses.
+async fn recording_relay(
+    server: SocketAddr,
+    lose_one_in: usize,
+) -> (common::Relay, Record, Arc<AtomicBool>) {
     let record: Record = Arc::default();
+    let losing = Arc::new(AtomicBool::new(true));
     let relay = udp_relay(server, {
-        let record = record.clone();
+        let (record, losing) = (record.clone(), losing.clone());
         let mut counts = [0_usize; 2];
         move |leg, datagram| {
             let count = &mut counts[usize::from(matches!(leg, Leg::FromServer))];
             *count += 1;
-            let lost = lose_one_in > 0 && *count > 100 && *count % lose_one_in == 0;
+            let lost = losing.load(Ordering::Relaxed)
+                && lose_one_in > 0
+                && *count > 100
+                && *count % lose_one_in == 0;
             record
                 .lock()
                 .expect("the record")
@@ -282,7 +291,7 @@ async fn recording_relay(server: SocketAddr, lose_one_in: usize) -> (common::Rel
         }
     })
     .await;
-    (relay, record)
+    (relay, record, losing)
 }
 
 /// The flow number in the trailer of `datagram` under [`OBFUSCATION_KEY`], read off the datagram as
@@ -423,7 +432,7 @@ async fn stop(mut bauta: Bauta) {
 async fn both_ends_on_protect_the_connection_both_ways() {
     let log = log();
     let server = open_server(true).await;
-    let (relay, record) = recording_relay(server.addr, 20).await;
+    let (relay, record, losing) = recording_relay(server.addr, 20).await;
     let mark = log.mark();
     let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
     let tcp = spawn_echo_target().await;
@@ -443,6 +452,7 @@ async fn both_ends_on_protect_the_connection_both_ways() {
         "one flow"
     );
 
+    losing.store(false, Ordering::Relaxed);
     stop(bauta).await;
     let client = log
         .wait_for_line(mark, &["fec flow ended", &format!("remote={}", relay.addr)])
@@ -467,10 +477,11 @@ async fn both_ends_on_protect_the_connection_both_ways() {
 async fn a_protected_download_stays_within_1436_bytes_on_the_wire() {
     let log = log();
     let server = open_server(true).await;
-    let (relay, record) = recording_relay(server.addr, 20).await;
+    let (relay, record, losing) = recording_relay(server.addr, 20).await;
     let mark = log.mark();
     let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
     download_through(&bauta, 4_000_000).await;
+    losing.store(false, Ordering::Relaxed);
     stop(bauta).await;
     let client = log
         .wait_for_line(mark, &["fec flow ended", &format!("remote={}", relay.addr)])
@@ -509,13 +520,43 @@ async fn a_protected_download_stays_within_1436_bytes_on_the_wire() {
     assert!(numeric_field(&server_line, "mtu") <= 1422, "{server_line}");
 }
 
+/// With both ends on and a relay that loses one datagram in 20 each way, a download on one
+/// connection, a server restart, and a download on the connection that replaces it. The first
+/// connection's first datagrams go out unprotected until `bauta`'s rule has answered. The second
+/// is protected from its first datagram: `bauta` asks it at once for the count the first asked for.
+#[tokio::test]
+async fn a_new_connection_is_protected_from_its_first_datagrams() {
+    let log = log();
+    let mut server = open_server(true).await;
+    let (relay, _record, losing) = recording_relay(server.addr, 20).await;
+    let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
+    let protected =
+        |line: &str| numeric_field(line, "fec_protected") * 100 / numeric_field(line, "fec_sent");
+
+    let mark = log.mark();
+    download_through(&bauta, 3_000_000).await;
+    server.restart().await;
+    let first = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    let mark = log.mark();
+    download_through(&bauta, 3_000_000).await;
+    losing.store(false, Ordering::Relaxed);
+    stop(bauta).await;
+    let second = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    assert!(protected(&first) < 90, "{first}");
+    assert!(protected(&second) >= 99, "{second}");
+}
+
 /// A `bauta` with `fec` in front of a server without it works unprotected: it sends no request for
 /// the extension, and no datagram carries a trailer.
 #[tokio::test]
 async fn a_client_with_fec_works_with_a_server_without_it() {
     let log = log();
     let server = open_server(false).await;
-    let (relay, record) = recording_relay(server.addr, 0).await;
+    let (relay, record, _) = recording_relay(server.addr, 0).await;
     let mark = log.mark();
     let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
     echo_through(&bauta, spawn_echo_target().await, 100_000).await;
@@ -542,7 +583,7 @@ async fn a_client_with_fec_works_with_a_server_without_it() {
 async fn a_client_without_fec_is_served_unprotected_by_a_server_with_it() {
     let log = log();
     let server = open_server(true).await;
-    let (relay, record) = recording_relay(server.addr, 0).await;
+    let (relay, record, _) = recording_relay(server.addr, 0).await;
     let mark = log.mark();
     let bauta = masked_bauta(relay.addr, &server, false, "unused").await;
     echo_through(&bauta, spawn_echo_target().await, 100_000).await;

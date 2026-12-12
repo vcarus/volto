@@ -1484,7 +1484,7 @@ async fn a_source_far_ahead_from_the_flows_own_peer_settles_what_it_passes_as_lo
         (counts.sources_arrived, counts.sources_lost),
         (1, (1 << 24) - 1 - 64)
     );
-    assert_eq!(on_client.wanted(), Some(0));
+    assert_eq!(on_client.reading().repairs, Some(0));
 }
 
 /// A recovered datagram goes up from the address and to the local address of the datagram whose
@@ -1673,10 +1673,10 @@ async fn the_rule_answers_from_the_fates_of_the_peers_sources() {
         }
         client.receive(4);
         if id == 500 {
-            assert_eq!(on_client.wanted(), None, "too few fates");
+            assert_eq!(on_client.reading().repairs, None, "too few fates");
         }
     }
-    assert_eq!(on_client.wanted(), Some(0));
+    assert_eq!(on_client.reading().repairs, Some(0));
     let counts = on_client.tally().counts();
     assert_eq!(counts.repairs_received, 0);
     assert_eq!(counts.sources_lost, 0);
@@ -1721,6 +1721,47 @@ async fn the_address_belongs_to_the_flow_that_set_it_last() {
     drop(owner);
     drop(new);
     assert!(flows.by_peer(CLIENT).is_none());
+}
+
+/// What `flow` starts with when `end` sends to `to`: the count it asks for first, and the repairs
+/// its first full burst brings.
+fn start(end: &End, flow: &Flow, to: SocketAddr, rng: &mut Rng) -> (u8, usize) {
+    flow.set_peer(to);
+    for id in 0..32 {
+        end.send(to, &[datagram(rng, id, 500)]).expect("the send");
+    }
+    (flow.first_ask(), opened(flow, &end.wire.take()).1.len())
+}
+
+/// A flow the client joins starts with what the table's last flow asked of the server and was
+/// asked by it: the first count it asks for, and the repairs its first burst brings. The table's
+/// first flow starts at 0 and 0.
+#[tokio::test]
+async fn a_joined_flow_starts_with_the_counts_of_the_tables_last_flow() {
+    let client = End::new(CLIENT, 1);
+    let mut rng = Rng(40);
+    let first = client.flows.join(1, SALT).expect("a free number");
+    assert_eq!(start(&client, &first, SERVER, &mut rng), (0, 0));
+    first.asked(5);
+    first.set_repairs(7);
+    drop(first);
+    let second = client.flows.join(2, SALT).expect("a free number");
+    assert_eq!(start(&client, &second, SERVER, &mut rng), (5, 7));
+}
+
+/// The server's table remembers nothing: a flow it assigns after one that asked for repairs and was
+/// asked for them starts at 0 and 0.
+#[tokio::test]
+async fn an_assigned_flow_starts_at_zero_whatever_the_last_one_did() {
+    let server = End::new(SERVER, 1);
+    let mut rng = Rng(41);
+    let first = server.flows.assign().expect("a free number");
+    first.asked(5);
+    first.set_repairs(7);
+    assert_eq!(start(&server, &first, CLIENT, &mut rng), (0, 7));
+    drop(first);
+    let second = server.flows.assign().expect("a free number");
+    assert_eq!(start(&server, &second, CLIENT, &mut rng), (0, 0));
 }
 
 #[tokio::test]
