@@ -391,9 +391,10 @@ release_signature_is_valid() {
 # verified.
 #
 # The signature comes first, because it is what makes the list worth reading.
-# SHA256SUMS.sig is in $TMP when its download succeeded. A download that failed
-# is treated as a signature that is absent: telling the two apart would mean
-# trusting an HTTP status, and both end the same way.
+# SHA256SUMS.sig is in $TMP when its download succeeded, and absent when the
+# server answered that the file is not there. No HTTP status is trusted for
+# more than that: a release without the file is refused here, and a download
+# that got no answer ended the run before this function.
 #
 # The list is then read by this function and not by `sha256sum --check`. That
 # tool's idea of a valid line differs between implementations: GNU accepts a
@@ -1018,11 +1019,19 @@ else
         -o "$TMP/SHA256SUMS" "$BASE/SHA256SUMS" ||
         die_temporary "download failed: $BASE/SHA256SUMS"
 
-    # A failed download leaves no file, and verify_release reads that as a
-    # release without a signature.
+    # Status 22 is curl's for an HTTP answer of 400 or above: the release has
+    # no such file, and verify_release reads the missing file as a release
+    # without a signature. Any other failure is a download that got no answer.
+    # Calling that release unsigned would be false, and the run would not be
+    # tried again.
+    signature_status=0
     curl -fsSL --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 60 \
-        -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" ||
-        rm -f "$TMP/SHA256SUMS.sig"
+        -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" || signature_status=$?
+    case "$signature_status" in
+        0) ;;
+        22) rm -f "$TMP/SHA256SUMS.sig" ;;
+        *) die_temporary "download failed: $BASE/SHA256SUMS.sig" ;;
+    esac
 
     verify_release
 

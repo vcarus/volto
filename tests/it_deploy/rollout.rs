@@ -1404,3 +1404,71 @@ fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
         stderr_of(&output)
     );
 }
+
+/// A signature download the network did not answer is not read as a release without a signature.
+///
+/// curl ends with status 22 when the server answered that the file is not there, and with another
+/// status when no answer came. Only the first is a release without a signature, which is refused
+/// with status 1. The second ends with status 75 like every other download, so the timer's service
+/// runs again. Either way nothing is installed. The stand-in `curl` here fails the signature's
+/// download with status 7, curl's status for a refused connection, and serves everything else.
+#[test]
+fn a_signature_download_the_network_did_not_answer_is_retried_and_not_read_as_unsigned() {
+    let host = Host::new("retry-signature", Service::ComesUp);
+    host.plant_install();
+    host.publish("v1.4.0", Candidate::LoadsTheConfig);
+    let signer = host.sign_release("v1.4.0");
+    let script = host.script_trusting(&signer);
+    let previous_binary =
+        fs::read_to_string(host.bin()).expect("the planted binary must be readable");
+    let served = host.stubs.join("curl-serving");
+    fs::rename(host.stubs.join("curl"), &served).expect("the stand-in curl must be movable");
+    write_executable(
+        &host.stubs.join("curl"),
+        &format!(
+            "#!/bin/sh\nfor word in \"$@\"; do\n  case \"$word\" in\n    */SHA256SUMS.sig) exit 7 ;;\n  \
+             esac\ndone\nexec '{}' \"$@\"\n",
+            served.display()
+        ),
+    );
+
+    let output = host.run_command(host.command_running(&script).args(["--tag", "v1.4.0"]));
+
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(75),
+        "a signature download without an answer must end with the status the timer's service \
+         retries: {stderr}"
+    );
+    assert!(
+        stderr.contains("download failed: ") && stderr.contains("/SHA256SUMS.sig"),
+        "the run must name the download: {stderr}"
+    );
+    assert!(
+        !stderr.contains("carries no SHA256SUMS.sig"),
+        "the release must not be called unsigned: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(host.bin()).ok(),
+        Some(previous_binary),
+        "the installed binary must be untouched: {stderr}"
+    );
+
+    let absent = Host::new("retry-signature-absent", Service::ComesUp);
+    absent.plant_install();
+    absent.publish("v1.4.0", Candidate::LoadsTheConfig);
+
+    let output = absent.run(&["--tag", "v1.4.0"]);
+
+    let stderr = stderr_of(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a release whose signature is not there is refused, not retried: {stderr}"
+    );
+    assert!(
+        stderr.contains("carries no SHA256SUMS.sig -- refusing to install an unsigned release"),
+        "the refusal must say why: {stderr}"
+    );
+}
