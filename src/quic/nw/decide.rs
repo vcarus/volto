@@ -1,5 +1,5 @@
 //! The supervisor's decisions: a plain state that takes the flows' reports and the time, and
-//! returns what the supervisor is to do.
+//! returns what the supervisor is to do, and which reports are path events.
 //!
 //! There is one current flow, the one under the endpoint, and at most one candidate. A candidate is
 //! wanted while the current flow is failed, waiting or not viable, or after the framework's
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use volto_nwflow::{Event, Path};
 
-use super::{FlowId, Report};
+use super::{FlowId, Phase, Report};
 
 // The four numbers below were chosen from what the first trials saw of the framework. They are not
 // measured optima.
@@ -63,8 +63,7 @@ struct Flow {
     id: FlowId,
     /// When the flow counts as failed if it has reported neither ready nor waiting by then.
     silent_until: Option<Instant>,
-    ready: bool,
-    waiting: bool,
+    phase: Phase,
     viable: bool,
     better: bool,
     /// Why the flow failed.
@@ -83,8 +82,7 @@ impl Flow {
         Self {
             id,
             silent_until: Some(now + SILENT),
-            ready: false,
-            waiting: false,
+            phase: Phase::Opening,
             viable: true,
             better: false,
             failed: None,
@@ -98,7 +96,7 @@ impl Flow {
     /// Why the flow is not usable, if it is not: failed, waiting or not viable.
     fn trouble(&self) -> Option<&'static str> {
         self.failed
-            .or(self.waiting.then_some("the current flow is waiting"))
+            .or((self.phase == Phase::Waiting).then_some("the current flow is waiting"))
             .or((!self.viable).then_some("the current flow is not viable"))
     }
 
@@ -121,7 +119,8 @@ pub(super) struct Decide {
     retry: Duration,
     /// No candidate is opened before this.
     retry_at: Option<Instant>,
-    fallen_back: bool,
+    /// The flow the last retarget opened, while it has been usable since it opened.
+    retargeted: Option<FlowId>,
 }
 
 impl Decide {
@@ -135,15 +134,12 @@ impl Decide {
             failed_in_row: 0,
             retry: RETRY_FIRST,
             retry_at: None,
-            fallen_back: false,
+            retargeted: None,
         }
     }
 
     /// When [`Decide::tick`] is next due, if ever.
     pub(super) fn next_tick(&self) -> Option<Instant> {
-        if self.fallen_back {
-            return None;
-        }
         let retry = self
             .retry_at
             .filter(|_| self.candidate.is_none() && self.wanted().is_some());
@@ -157,12 +153,30 @@ impl Decide {
         .min()
     }
 
+    /// Whether flow `id`'s `report` is a path event (`ClientEndpoint::path_events`): a report that
+    /// the flow is ready or viable, from any flow, one this state ignores too.
+    ///
+    /// The exception is the flow the last retarget opened, until it has waited or been not viable.
+    /// The link retargets inside its attempt, so the ready and viable reports with which the flow
+    /// opens follow from the attempt and not from a change of the path. Counted, they would void
+    /// the wait after every attempt that Surge sends to a new address.
+    pub(super) fn path_event(&mut self, id: FlowId, report: &Report) -> bool {
+        let Report::Event(event) = report else {
+            return false;
+        };
+        match event {
+            Event::Ready(_) | Event::Viable(true) => self.retargeted != Some(id),
+            Event::Waiting(_) | Event::Viable(false) => {
+                self.retargeted.take_if(|flow| *flow == id);
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// What flow `id` reported. Reports of any other flow are ignored.
     pub(super) fn report(&mut self, id: FlowId, report: Report, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
-        if self.fallen_back {
-            return actions;
-        }
         let is_current = id == self.current.id;
         let flow = if is_current {
             &mut self.current
@@ -187,14 +201,12 @@ impl Decide {
             }
             Report::Event(event) => match event {
                 Event::Ready(path) => {
-                    flow.ready = true;
-                    flow.waiting = false;
+                    flow.phase = Phase::Ready;
                     flow.silent_until = None;
                     flow.path = Some(path);
                 }
                 Event::Waiting(_) => {
-                    flow.ready = false;
-                    flow.waiting = true;
+                    flow.phase = Phase::Waiting;
                     flow.silent_until = None;
                 }
                 Event::Failed(_) => {
@@ -218,9 +230,6 @@ impl Decide {
     /// Fails the flows that stayed silent too long, and opens the candidate a retry wait held back.
     pub(super) fn tick(&mut self, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
-        if self.fallen_back {
-            return actions;
-        }
         let why = "no ready or waiting state within 3 s";
         for flow in [Some(&mut self.current), self.candidate.as_mut()]
             .into_iter()
@@ -252,6 +261,7 @@ impl Decide {
     /// flow. The candidate goes to the old target, so it is dropped.
     pub(super) fn retarget(&mut self, id: FlowId, now: Instant) -> Option<Action> {
         self.current = Flow::new(id, now);
+        self.retargeted = Some(id);
         self.better_pending = false;
         self.candidate.take().map(|candidate| Action::Drop {
             id: candidate.id,
@@ -288,7 +298,6 @@ impl Decide {
             }
         }
         if self.failed_in_row >= FAILED_FLOWS {
-            self.fallen_back = true;
             if let Some(candidate) = self.candidate.take() {
                 actions.push(Action::Drop {
                     id: candidate.id,
@@ -300,7 +309,10 @@ impl Decide {
             });
             return;
         }
-        if let Some(candidate) = self.candidate.take_if(|candidate| candidate.ready) {
+        if let Some(candidate) = self
+            .candidate
+            .take_if(|candidate| candidate.phase == Phase::Ready)
+        {
             self.better_pending = false;
             if candidate.saw_trouble || candidate.differs_from(self.current.path.as_ref()) {
                 actions.push(Action::Rebind {

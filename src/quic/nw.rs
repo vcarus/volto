@@ -64,9 +64,8 @@ use volto_nwflow::Event;
 
 use self::decide::{Action, Decide, FIRST_FLOW};
 use self::socket::NwSocket;
-use super::{Binding, ClientSockets, Datapath, Target};
+use super::{Binding, Datapath, Target, Under};
 use crate::logfmt::or_dash;
-use crate::quicapi;
 
 type FlowId = u64;
 
@@ -81,6 +80,15 @@ enum Report {
     Broken(&'static str),
 }
 
+/// Where a flow is between the framework's ready and waiting states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Neither state has come yet.
+    Opening,
+    Ready,
+    Waiting,
+}
+
 /// The channel to the supervisor. A send never blocks, and fails only once the supervisor has
 /// ended, when nobody needs the report.
 type Reports = mpsc::UnboundedSender<(FlowId, Report)>;
@@ -90,52 +98,56 @@ type Retarget = (Target, oneshot::Sender<anyhow::Result<()>>);
 
 /// The Network.framework datapath of a client endpoint: the supervisor, once the endpoint is on a
 /// first flow.
-pub(crate) struct Flows(Mutex<Option<Supervised>>);
+pub(crate) struct Flows {
+    under: Under,
+    /// The endpoint's count of path events, which the supervisor advances.
+    path_events: Arc<AtomicU64>,
+    supervised: Mutex<Option<Supervised>>,
+}
 
 impl Flows {
-    /// The datapath of `endpoint`, on a first flow to `server` at once. For a server named by a
-    /// host name, `None`, the endpoint stays on its plain socket until the first
-    /// [`Flows::retarget`] names an address. Every flow and the fallback's socket go under the
-    /// endpoint through `sockets`. The supervisor advances `path_events`.
+    /// The datapath of `under`'s endpoint, on a first flow to `server` at once. For a server named
+    /// by a host name, `None`, the endpoint stays on its plain socket until the first
+    /// [`Flows::retarget`] names an address. The supervisor advances `path_events`.
     pub(crate) fn new(
-        endpoint: &quicapi::Endpoint,
-        sockets: &ClientSockets,
+        under: &Under,
         path_events: &Arc<AtomicU64>,
         server: Option<SocketAddr>,
     ) -> io::Result<Self> {
-        let first = server.map(|remote| Target {
-            remote,
-            interface: None,
-        });
-        let supervised = first
-            .map(|target| {
+        let supervised = server
+            .map(|remote| {
+                let target = Target {
+                    remote,
+                    interface: None,
+                };
                 // The one test seam of the datapath, compiled only into the unit tests: see
                 // `tests::FAILED_FALLBACK`.
                 #[cfg(test)]
                 if let Some(fallen_back) = tests::FAILED_FALLBACK.take() {
-                    return tests::after_a_failed_fallback(endpoint, sockets, target, fallen_back);
+                    return tests::after_a_failed_fallback(under, target, fallen_back);
                 }
-                supervise(endpoint, sockets, path_events, target)
+                supervise(under, path_events, target)
             })
             .transpose()?;
-        Ok(Self(Mutex::new(supervised)))
+        Ok(Self {
+            under: under.clone(),
+            path_events: path_events.clone(),
+            supervised: Mutex::new(supervised),
+        })
     }
 
-    /// Moves `endpoint` to a first flow to `target` if it has none, and otherwise has the
+    /// Moves the endpoint to a first flow to `target` if it has none, and otherwise has the
     /// supervisor move it.
-    pub(crate) async fn retarget(
-        &self,
-        endpoint: &quicapi::Endpoint,
-        sockets: &ClientSockets,
-        path_events: &Arc<AtomicU64>,
-        target: Target,
-    ) -> anyhow::Result<()> {
+    pub(crate) async fn retarget(&self, target: Target) -> anyhow::Result<()> {
         let targets = {
-            let mut supervised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut supervised = self
+                .supervised
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             match &*supervised {
                 Some(supervised) => supervised.targets.clone(),
                 None => {
-                    *supervised = Some(supervise(endpoint, sockets, path_events, target)?);
+                    *supervised = Some(supervise(&self.under, &self.path_events, target)?);
                     return Ok(());
                 }
             }
@@ -149,7 +161,10 @@ impl Flows {
     /// The socket after the fallback, and Network.framework before it and while the fallback has
     /// not opened its socket.
     pub(crate) fn datapath(&self) -> Datapath {
-        let supervised = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let supervised = self
+            .supervised
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         match &*supervised {
             Some(supervised) if supervised.fallen_back.load(Ordering::Relaxed) => Datapath::Socket,
             _ => Datapath::NetworkFramework,
@@ -172,16 +187,15 @@ impl Drop for Supervised {
     }
 }
 
-/// Moves `endpoint` to a first flow to `target`, and starts the supervisor that moves it from then
-/// on and advances `path_events`.
+/// Moves the endpoint to a first flow to `target`, and starts the supervisor that moves it from
+/// then on and advances `path_events`.
 fn supervise(
-    endpoint: &quicapi::Endpoint,
-    sockets: &ClientSockets,
+    under: &Under,
     path_events: &Arc<AtomicU64>,
     target: Target,
 ) -> io::Result<Supervised> {
     let (reports, inbox) = mpsc::unbounded_channel();
-    let supervisor = Supervisor::new(endpoint, sockets, target, reports, path_events.clone())?;
+    let supervisor = Supervisor::new(under, target, reports, path_events.clone())?;
     let (targets, retargets) = mpsc::unbounded_channel();
     let fallen_back = supervisor.fallen_back.clone();
     let task = tokio::spawn(supervisor.run(inbox, retargets));
@@ -192,14 +206,19 @@ fn supervise(
     })
 }
 
+impl Under {
+    /// Moves the endpoint to `flow`.
+    fn flow(&self, flow: &Arc<NwSocket>) -> io::Result<()> {
+        self.endpoint
+            .rebind_abstract(self.sockets.wrap(flow.clone()))
+    }
+}
+
 /// The task that carries out [`Decide`]'s actions.
 struct Supervisor {
-    endpoint: quicapi::Endpoint,
-    /// What every flow and the fallback's socket go under the endpoint through.
-    sockets: ClientSockets,
-    /// Where the current flow and every candidate go.
-    target: Target,
+    under: Under,
     reports: Reports,
+    /// The flow under the endpoint. Every candidate goes to its target.
     current: Arc<NwSocket>,
     candidate: Option<Arc<NwSocket>>,
     decide: Decide,
@@ -207,32 +226,26 @@ struct Supervisor {
     fallen_back: Arc<AtomicBool>,
     /// The endpoint's count of path events (`ClientEndpoint::path_events`).
     path_events: Arc<AtomicU64>,
-    /// The flow the last retarget opened, while it has been usable since it opened.
-    retargeted: Option<FlowId>,
 }
 
 impl Supervisor {
-    /// Moves `endpoint` to a first flow to `target`, whose socket reports to `reports`.
+    /// Moves the endpoint to a first flow to `target`, whose socket reports to `reports`.
     fn new(
-        endpoint: &quicapi::Endpoint,
-        sockets: &ClientSockets,
+        under: &Under,
         target: Target,
         reports: Reports,
         path_events: Arc<AtomicU64>,
     ) -> io::Result<Self> {
         let first = NwSocket::open(target, FIRST_FLOW, reports.clone())?;
-        endpoint.rebind_abstract(sockets.wrap(first.clone()))?;
+        under.flow(&first)?;
         Ok(Self {
-            endpoint: endpoint.clone(),
-            sockets: sockets.clone(),
-            target,
+            under: under.clone(),
             reports,
             current: first,
             candidate: None,
             decide: Decide::new(Instant::now()),
             fallen_back: Arc::default(),
             path_events,
-            retargeted: None,
         })
     }
 
@@ -246,7 +259,12 @@ impl Supervisor {
         let mut fallen = 'flows: loop {
             let tick = self.decide.next_tick();
             let actions = tokio::select! {
-                Some((id, report)) = inbox.recv() => self.report(id, report),
+                Some((id, report)) = inbox.recv() => {
+                    if self.decide.path_event(id, &report) {
+                        self.path_events.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.decide.report(id, report, Instant::now())
+                }
                 Some((target, answer)) = retargets.recv() => {
                     let _ = answer.send(self.retarget(target));
                     continue;
@@ -255,6 +273,8 @@ impl Supervisor {
             };
             for action in actions {
                 if let Some(fallen) = self.act(action) {
+                    // `FallBack` is the last action of its batch, and `Decide` keeps no state for
+                    // after it, so nothing may reach `self.decide` from here on.
                     break 'flows fallen;
                 }
             }
@@ -265,31 +285,10 @@ impl Supervisor {
         }
     }
 
-    /// What flow `id` reported, and what to do about it. A report that the flow is ready or viable
-    /// advances the endpoint's count of path events.
-    ///
-    /// The exception is a flow a retarget opened, until it has waited or been not viable. The link
-    /// retargets inside its attempt, so the ready and viable reports with which the flow opens
-    /// follow from the attempt and not from a change of the path. Counted, they would void the wait
-    /// after every attempt that Surge sends to a new address.
-    fn report(&mut self, id: FlowId, report: Report) -> Vec<Action> {
-        let opening = self.retargeted == Some(id);
-        match &report {
-            Report::Event(Event::Ready(_) | Event::Viable(true)) if !opening => {
-                self.path_events.fetch_add(1, Ordering::Relaxed);
-            }
-            Report::Event(Event::Waiting(_) | Event::Viable(false)) if opening => {
-                self.retargeted = None;
-            }
-            _ => {}
-        }
-        self.decide.report(id, report, Instant::now())
-    }
-
     /// Moves the endpoint to a new current flow to `target`, unless its flow goes there already. A
     /// candidate to the old target is dropped.
     fn retarget(&mut self, target: Target) -> anyhow::Result<()> {
-        if target == self.target {
+        if target == self.current.shared.target {
             return Ok(());
         }
         let id = self.decide.new_id();
@@ -300,17 +299,14 @@ impl Supervisor {
                 or_dash(target.interface)
             )
         })?;
-        self.endpoint
-            .rebind_abstract(self.sockets.wrap(next.clone()))?;
+        self.under.flow(&next)?;
         debug!(
             flow = id,
             remote = %target.remote,
             interface = %or_dash(target.interface),
             "the endpoint moved to a Network.framework flow to a new target"
         );
-        self.target = target;
         self.current = next;
-        self.retargeted = Some(id);
         if let Some(drop) = self.decide.retarget(id, Instant::now()) {
             self.act(drop);
         }
@@ -325,7 +321,7 @@ impl Supervisor {
                     flow = id,
                     why, "a candidate Network.framework flow is opened"
                 );
-                match NwSocket::open(self.target, id, self.reports.clone()) {
+                match NwSocket::open(self.current.shared.target, id, self.reports.clone()) {
                     Ok(socket) => self.candidate = Some(socket),
                     Err(error) => {
                         debug!(flow = id, %error, "the candidate flow could not be opened");
@@ -357,12 +353,10 @@ impl Supervisor {
                 };
                 let local =
                     |path: &Option<volto_nwflow::Path>| path.as_ref().and_then(|path| path.local);
-                // An `NwSocket` always has a local address, the one thing `rebind_abstract` can
-                // fail on.
-                if let Err(error) = self
-                    .endpoint
-                    .rebind_abstract(self.sockets.wrap(next.clone()))
-                {
+                // The rebind fails only when the new socket's `local_addr` fails, which cannot
+                // happen: `NwSocket::local_addr` always returns an address, and the mask's wrapper
+                // returns its socket's.
+                if let Err(error) = self.under.flow(&next) {
                     debug!(flow = id, %error, "the endpoint could not move to the new flow");
                     return None;
                 }
@@ -378,13 +372,12 @@ impl Supervisor {
             }
             Action::FallBack { failed } => {
                 let mut fallen = Fallen {
-                    endpoint: self.endpoint.clone(),
-                    sockets: self.sockets.clone(),
-                    target: self.target,
+                    under: self.under.clone(),
                     bound: None,
                     fallen_back: self.fallen_back.clone(),
                 };
-                match fallen.open() {
+                let opened = fallen.retarget(self.current.shared.target);
+                match opened.and_then(|()| Ok(self.under.endpoint.local_addr()?)) {
                     Ok(local) => warn!(
                         log_id = "n4w8fb2k",
                         failed_flows = failed,
@@ -407,39 +400,24 @@ impl Supervisor {
 /// The endpoint after the fallback: on a plain UDP socket bound for the target, or still on the
 /// last flow when no socket could be opened.
 struct Fallen {
-    endpoint: quicapi::Endpoint,
-    sockets: ClientSockets,
-    target: Target,
+    under: Under,
     /// The binding of the plain socket under the endpoint, `None` while there is none.
     bound: Option<Binding>,
     fallen_back: Arc<AtomicBool>,
 }
 
 impl Fallen {
-    /// Moves the endpoint to a plain UDP socket bound for the target, and returns its local
-    /// address.
-    ///
-    /// On a failure the endpoint stays where it is, on the last flow, and nothing records a socket,
-    /// so the next [`Fallen::retarget`] tries again.
-    fn open(&mut self) -> anyhow::Result<SocketAddr> {
-        let wanted = Binding::of(self.target);
-        self.endpoint.rebind_abstract(self.sockets.open(wanted)?)?;
-        self.bound = Some(wanted);
-        self.fallen_back.store(true, Ordering::Relaxed);
-        Ok(self.endpoint.local_addr()?)
-    }
-
     /// Moves the endpoint to a plain socket for `target`, as on the plain datapath. With no socket
     /// under the endpoint yet, because the fallback could not open one, it opens one now, also for
-    /// the target it had.
+    /// the target it had. On a failure the endpoint stays where it is.
     fn retarget(&mut self, target: Target) -> anyhow::Result<()> {
-        self.target = target;
-        match &mut self.bound {
-            Some(bound) => {
-                super::rebind_socket(&self.endpoint, &self.sockets, bound, Binding::of(target))
-            }
-            None => self.open().map(drop),
+        let wanted = Binding::of(target);
+        if self.bound != Some(wanted) {
+            self.under.socket(wanted)?;
+            self.bound = Some(wanted);
+            self.fallen_back.store(true, Ordering::Relaxed);
         }
+        Ok(())
     }
 }
 

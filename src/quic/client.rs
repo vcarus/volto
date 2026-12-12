@@ -67,20 +67,20 @@ pub(crate) fn client_endpoint(
         tls.initial_dst_cid_provider(keys.first_ids());
     }
     endpoint.set_default_client_config(tls);
+    let under = Under { endpoint, sockets };
     let path_events = Arc::default();
     let carrier = match datapath {
         Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
         #[cfg(target_os = "macos")]
         Datapath::NetworkFramework => Carrier::Flows(
-            nw::Flows::new(&endpoint, &sockets, &path_events, server)
+            nw::Flows::new(&under, &path_events, server)
                 .context("failed to open the client's first Network.framework flow")?,
         ),
         #[cfg(not(target_os = "macos"))]
         Datapath::NetworkFramework => anyhow::bail!("the Network.framework datapath needs macOS"),
     };
     Ok(ClientEndpoint {
-        endpoint,
-        sockets,
+        under,
         carrier,
         path_events,
     })
@@ -111,7 +111,7 @@ fn endpoint_config(keys: Option<&obfuscation::Keys>, fec: bool) -> Result<quicap
 /// too, and as it is otherwise.
 ///
 /// Every socket the endpoint takes comes through it: the first one, the new socket of a retarget
-/// ([`rebind_socket`]), each Network.framework flow and the socket of the fallback (`nw`). Without
+/// ([`Under::socket`]), each Network.framework flow and the socket of the fallback (`nw`). Without
 /// the key it changes nothing that quinn would do: `Endpoint::new` and `Endpoint::rebind` are
 /// `runtime.wrap_udp_socket` followed by `new_with_abstract_socket` and `rebind_abstract` (quinn
 /// 0.11.12 `src/endpoint.rs`), and this is the same runtime the endpoint runs on.
@@ -191,8 +191,7 @@ pub(crate) struct Target {
 
 /// The client's endpoint, and the one owner of what carries its packets.
 pub(crate) struct ClientEndpoint {
-    pub(super) endpoint: quicapi::Endpoint,
-    pub(super) sockets: ClientSockets,
+    pub(super) under: Under,
     carrier: Carrier,
     /// Advanced by the Network.framework supervisor (`nw`): see [`ClientEndpoint::path_events`].
     path_events: Arc<AtomicU64>,
@@ -222,19 +221,15 @@ impl ClientEndpoint {
         match &self.carrier {
             Carrier::Socket(bound) => {
                 let mut bound = bound.lock().unwrap_or_else(PoisonError::into_inner);
-                rebind_socket(
-                    &self.endpoint,
-                    &self.sockets,
-                    &mut bound,
-                    Binding::of(target),
-                )
+                let wanted = Binding::of(target);
+                if *bound != wanted {
+                    self.under.socket(wanted)?;
+                    *bound = wanted;
+                }
+                Ok(())
             }
             #[cfg(target_os = "macos")]
-            Carrier::Flows(flows) => {
-                flows
-                    .retarget(&self.endpoint, &self.sockets, &self.path_events, target)
-                    .await
-            }
+            Carrier::Flows(flows) => flows.retarget(target).await,
         }
     }
 
@@ -250,7 +245,7 @@ impl ClientEndpoint {
     /// The table of flows of forward error correction every socket under the endpoint shares, when
     /// the client asks for it.
     pub(crate) fn fec(&self) -> Option<&Flows> {
-        self.sockets.flows.as_ref()
+        self.under.sockets.flows.as_ref()
     }
 
     /// How many path events the endpoint has seen: reports of a Network.framework flow under it
@@ -271,7 +266,23 @@ impl std::ops::Deref for ClientEndpoint {
     type Target = quicapi::Endpoint;
 
     fn deref(&self) -> &quicapi::Endpoint {
-        &self.endpoint
+        &self.under.endpoint
+    }
+}
+
+/// The client's endpoint, and the [`ClientSockets`] that every socket under it goes through.
+#[derive(Clone)]
+pub(super) struct Under {
+    pub(super) endpoint: quicapi::Endpoint,
+    pub(super) sockets: ClientSockets,
+}
+
+impl Under {
+    /// Moves the endpoint to a new [`client_socket`] bound as `binding` says.
+    pub(super) fn socket(&self, binding: Binding) -> Result<()> {
+        self.endpoint
+            .rebind_abstract(self.sockets.open(binding)?)
+            .context("failed to move the endpoint to the new socket")
     }
 }
 
@@ -290,23 +301,6 @@ impl Binding {
             interface: target.interface,
         }
     }
-}
-
-/// Moves `endpoint` to a new [`client_socket`] bound as `wanted` says, through `sockets`, unless
-/// `bound` says its socket is one already.
-pub(super) fn rebind_socket(
-    endpoint: &quicapi::Endpoint,
-    sockets: &ClientSockets,
-    bound: &mut Binding,
-    wanted: Binding,
-) -> Result<()> {
-    if *bound != wanted {
-        endpoint
-            .rebind_abstract(sockets.open(wanted)?)
-            .context("failed to move the endpoint to the new socket")?;
-        *bound = wanted;
-    }
-    Ok(())
 }
 
 /// A UDP socket for the client, on the wildcard address of IPv6 or of IPv4, asking for the buffer
@@ -434,9 +428,11 @@ mod plain_retarget {
     #[tokio::test]
     async fn the_socket_is_replaced_when_the_family_or_the_interface_changes() {
         let endpoint = ClientEndpoint {
-            endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
-                .expect("an endpoint"),
-            sockets: ClientSockets::new(None, None).expect("a runtime"),
+            under: Under {
+                endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
+                    .expect("an endpoint"),
+                sockets: ClientSockets::new(None, None).expect("a runtime"),
+            },
             carrier: Carrier::Socket(std::sync::Mutex::new(Binding {
                 ipv6: false,
                 interface: None,

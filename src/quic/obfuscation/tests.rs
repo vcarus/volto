@@ -917,7 +917,7 @@ fn the_client_masks_and_unmasks_everything() {
 /// went under the endpoint without the mask could not read the server's masked replies.
 #[tokio::test]
 async fn a_masked_connection_survives_a_move_to_a_new_socket() {
-    use crate::quic::{Binding, Datapath, client_endpoint, rebind_socket};
+    use crate::quic::{Binding, Datapath, client_endpoint};
 
     let (server, client_config) = masked_server();
     let address = server.local_addr().expect("an address");
@@ -956,16 +956,11 @@ async fn a_masked_connection_survives_a_move_to_a_new_socket() {
     round(&[1; 50_000]).await;
     let before = client.local_addr().unwrap();
 
-    // Any binding that differs from the wanted one makes a new socket.
-    let mut bound = Binding {
-        ipv6: false,
-        interface: std::num::NonZeroU32::new(1),
-    };
-    let wanted = Binding {
+    let binding = Binding {
         ipv6: false,
         interface: None,
     };
-    rebind_socket(&client.endpoint, &client.sockets, &mut bound, wanted).expect("the move");
+    client.under.socket(binding).expect("the move");
     let after = client.local_addr().unwrap();
     assert_ne!(after.port(), before.port());
 

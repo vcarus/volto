@@ -31,10 +31,10 @@ pub use transport::{
 pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams};
 
 // For `nw`, and for the tests of `obfuscation`, which name them through here.
-#[cfg(target_os = "macos")]
-use client::ClientSockets;
 #[cfg(any(target_os = "macos", test))]
-use client::{Binding, rebind_socket};
+use client::Binding;
+#[cfg(target_os = "macos")]
+use client::Under;
 
 /// How [`Server::run`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

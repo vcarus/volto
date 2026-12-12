@@ -13,7 +13,6 @@
 pub mod batch;
 
 use std::ffi::{CStr, CString, c_int, c_void};
-use std::fmt;
 use std::io;
 use std::marker::PhantomData;
 use std::net::{IpAddr, SocketAddr};
@@ -52,12 +51,12 @@ mod ffi {
     #[repr(C)]
     pub struct Callbacks {
         pub ctx: *mut c_void,
-        pub recv: extern "C" fn(*mut c_void, *const u8, usize),
-        pub recv_end: extern "C" fn(*mut c_void),
-        pub event: extern "C" fn(*mut c_void, c_int, c_int, c_int, *const Path) -> c_int,
-        pub drain: extern "C" fn(*mut c_void, *mut Shim),
-        pub sent: extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int,
-        pub release: extern "C" fn(*mut c_void),
+        pub recv: unsafe extern "C" fn(*mut c_void, *const u8, usize),
+        pub recv_end: unsafe extern "C" fn(*mut c_void),
+        pub event: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, *const Path) -> c_int,
+        pub drain: unsafe extern "C" fn(*mut c_void, *mut Shim),
+        pub sent: unsafe extern "C" fn(*mut c_void, usize, c_int, c_int) -> c_int,
+        pub release: unsafe extern "C" fn(*mut c_void),
     }
 
     unsafe extern "C" {
@@ -96,18 +95,6 @@ impl Error {
     /// `None` for the shim's "no error" of domain 0 and code 0.
     fn from_raw(domain: c_int, code: c_int) -> Option<Self> {
         (domain != 0 || code != 0).then_some(Self { domain, code })
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let domain = match self.domain {
-            POSIX => "POSIX",
-            2 => "DNS",
-            3 => "TLS",
-            _ => "unknown domain",
-        };
-        write!(f, "{domain} error {}", self.code)
     }
 }
 
@@ -264,7 +251,11 @@ unsafe fn handler<'a, H: Handler>(ctx: *mut c_void) -> &'a H {
     unsafe { &*ctx.cast_const().cast::<H>() }
 }
 
-extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: usize) {
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run. `data` is
+/// null or points at `len` bytes that live for the call.
+unsafe extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: usize) {
     let datagram: &[u8] = if data.is_null() || len == 0 {
         // An empty datagram may come with a null `data`: libdispatch maps an empty object to no
         // buffer. `from_raw_parts` needs a non-null pointer even for no bytes, so no pointer is
@@ -278,12 +269,19 @@ extern "C" fn recv<H: Handler>(ctx: *mut c_void, data: *const u8, len: usize) {
     unsafe { handler::<H>(ctx) }.received(datagram);
 }
 
-extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run.
+unsafe extern "C" fn recv_end<H: Handler>(ctx: *mut c_void) {
     // SAFETY: the shim passes its `ctx` before `release`.
     unsafe { handler::<H>(ctx) }.received_all();
 }
 
-extern "C" fn event<H: Handler>(
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run. With a ready
+/// event, `path` points at a path that lives for the call.
+unsafe extern "C" fn event<H: Handler>(
     ctx: *mut c_void,
     event: c_int,
     domain: c_int,
@@ -307,7 +305,11 @@ extern "C" fn event<H: Handler>(
     c_int::from(unsafe { handler::<H>(ctx) }.event(event))
 }
 
-extern "C" fn drain<H: Handler>(ctx: *mut c_void, s: *mut ffi::Shim) {
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run. `s` is null
+/// or the shim inside its drain callback.
+unsafe extern "C" fn drain<H: Handler>(ctx: *mut c_void, s: *mut ffi::Shim) {
     let Some(raw) = NonNull::new(s) else { return };
     let mut out = Sender {
         raw,
@@ -317,7 +319,10 @@ extern "C" fn drain<H: Handler>(ctx: *mut c_void, s: *mut ffi::Shim) {
     unsafe { handler::<H>(ctx) }.drain(&mut out);
 }
 
-extern "C" fn sent<H: Handler>(
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and `release` has not run.
+unsafe extern "C" fn sent<H: Handler>(
     ctx: *mut c_void,
     count: usize,
     domain: c_int,
@@ -327,7 +332,10 @@ extern "C" fn sent<H: Handler>(
     c_int::from(unsafe { handler::<H>(ctx) }.sent(count, Error::from_raw(domain, code)))
 }
 
-extern "C" fn release<H: Handler>(ctx: *mut c_void) {
+/// # Safety
+///
+/// `ctx` is the pointer [`Flow::open`] passed to the shim, and no callback uses it after this one.
+unsafe extern "C" fn release<H: Handler>(ctx: *mut c_void) {
     // SAFETY: the shim calls this once, after its last callback, with the `ctx` that `Flow::open`
     // made from `Arc::into_raw`.
     drop(unsafe { Arc::from_raw(ctx.cast_const().cast::<H>()) });
@@ -382,8 +390,11 @@ mod tests {
     fn an_empty_datagram_with_a_null_pointer_is_an_empty_slice() {
         let handler = Arc::new(Received::default());
         let ctx = Arc::into_raw(handler.clone()).cast_mut().cast();
-        recv::<Received>(ctx, std::ptr::null(), 0);
-        release::<Received>(ctx);
+        // SAFETY: `ctx` holds a reference of a live handler, which `release` gives up once, after
+        // the one other call, and a null `data` with no length is allowed.
+        unsafe { recv::<Received>(ctx, std::ptr::null(), 0) };
+        // SAFETY: as above.
+        unsafe { release::<Received>(ctx) };
         assert_eq!(*handler.0.lock().unwrap(), [Vec::<u8>::new()]);
     }
 }

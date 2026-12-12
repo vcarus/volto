@@ -53,7 +53,62 @@ fn fell_back(actions: &[Action]) -> bool {
         .any(|action| matches!(action, Action::FallBack { .. }))
 }
 
-/// Ruling 3, for a current flow that has received a datagram (stage 3b).
+/// A ready report and a viable one are each a path event, also from a flow the state does not know.
+/// A report that the flow is not viable, that it waits, or that a better path exists is not.
+#[test]
+fn a_ready_or_viable_report_is_a_path_event() {
+    let mut decide = Decide::new(Instant::now());
+    let unknown = FIRST_FLOW + 1;
+    for (id, event, counts) in [
+        (
+            FIRST_FLOW,
+            Event::Ready(path("lo0", "127.0.0.1:5000")),
+            true,
+        ),
+        (FIRST_FLOW, Event::Viable(true), true),
+        (FIRST_FLOW, Event::Viable(false), false),
+        (FIRST_FLOW, Event::Waiting(None), false),
+        (FIRST_FLOW, Event::BetterPath(true), false),
+        (unknown, Event::Viable(true), true),
+    ] {
+        let report = Report::Event(event.clone());
+        assert_eq!(decide.path_event(id, &report), counts, "{id} {event:?}");
+    }
+}
+
+/// The ready and viable reports with which a flow a retarget opened begins are no path events. Once
+/// that flow has waited, or been not viable, its ready and viable states are path events again.
+#[test]
+fn a_retargeted_flow_is_no_path_event_until_it_is_not_usable() {
+    let now = Instant::now();
+    let mut decide = Decide::new(now);
+    let ready = || Event::Ready(path("lo0", "127.0.0.1:5000"));
+    for reports in [
+        vec![
+            (ready(), false),
+            (Event::Viable(true), false),
+            (Event::Waiting(None), false),
+            (ready(), true),
+            (Event::Viable(false), false),
+            (Event::Viable(true), true),
+        ],
+        vec![
+            (Event::Viable(true), false),
+            (Event::Viable(false), false),
+            (ready(), true),
+        ],
+    ] {
+        let flow = decide.new_id();
+        decide.retarget(flow, now);
+        for (event, counts) in reports {
+            let report = Report::Event(event.clone());
+            assert_eq!(decide.path_event(flow, &report), counts, "{event:?}");
+        }
+    }
+}
+
+/// A failed, waiting or unviable current flow that has received a datagram gets one candidate at
+/// once, and no second while that one is open (D141 rules 1 and 4).
 #[test]
 fn a_failed_waiting_or_unviable_flow_gets_one_candidate_at_once() {
     for trouble in [
@@ -71,7 +126,7 @@ fn a_failed_waiting_or_unviable_flow_gets_one_candidate_at_once() {
     }
 }
 
-/// Ruling 3: the change of the better-path flag, not its level.
+/// A candidate opens on the change of the better-path flag to true, not on its level (D141 rule 1).
 #[test]
 fn a_better_path_opens_a_candidate_on_the_change_to_true() {
     let (mut decide, now) = working();
@@ -87,7 +142,9 @@ fn a_better_path_opens_a_candidate_on_the_change_to_true() {
     assert!(opened(&decide.report(FIRST_FLOW, better(), now)).is_some());
 }
 
-/// Ruling 4.
+/// A candidate opened while the current flow waits takes over when it is ready (D141 rule 2). The
+/// reports of the flow it replaced are ignored, and the new current flow's trouble opens the next
+/// candidate.
 #[test]
 fn a_ready_candidate_takes_over_when_the_current_flow_is_not_usable() {
     let (mut decide, now) = working();
@@ -109,7 +166,8 @@ fn a_ready_candidate_takes_over_when_the_current_flow_is_not_usable() {
     assert!(opened(&decide.report(id, Report::Event(Event::Waiting(None)), now)).is_some());
 }
 
-/// Ruling 4.
+/// A candidate opened for the better-path flag takes over a working flow when it is ready on
+/// another interface or local address (D141 rule 2).
 #[test]
 fn a_ready_candidate_on_another_path_takes_over_a_working_flow() {
     for other in [("en1", "192.0.2.1:6000"), ("en0", "192.0.2.2:6000")] {
@@ -121,8 +179,8 @@ fn a_ready_candidate_on_another_path_takes_over_a_working_flow() {
     }
 }
 
-/// Stage 3, ruling 2: a candidate opened because the current flow was not usable takes over when it
-/// is ready, in whichever order the candidate's ready state and the current flow's recovery come.
+/// A candidate opened because the current flow was not usable takes over when it is ready, in
+/// whichever order the candidate's ready state and the current flow's recovery come (D141 rule 2).
 /// The rebind is what makes quinn send at once after an outage.
 #[test]
 fn a_candidate_for_trouble_takes_over_whether_or_not_the_current_flow_recovered() {
@@ -153,8 +211,8 @@ fn a_candidate_for_trouble_takes_over_whether_or_not_the_current_flow_recovered(
     }
 }
 
-/// Stage 3, ruling 2: when both reasons applied while a candidate was open, the trouble decides,
-/// even on the current flow's interface and address.
+/// When both reasons applied while a candidate was open, the trouble decides, even on the current
+/// flow's interface and address (D141 rule 2).
 #[test]
 fn a_better_path_candidate_that_saw_trouble_takes_over() {
     let (mut decide, now) = working();
@@ -166,7 +224,7 @@ fn a_better_path_candidate_that_saw_trouble_takes_over() {
     assert_eq!(rebound(&actions), Some(id));
 }
 
-/// Ruling 5.
+/// A flow with neither a ready nor a waiting state within 3 s counts as failed (D141 rule 3).
 #[test]
 fn a_flow_with_no_state_for_3_s_counts_as_failed() {
     let now = Instant::now();
@@ -193,7 +251,8 @@ fn a_flow_with_no_state_for_3_s_counts_as_failed() {
     );
 }
 
-/// Ruling 6.
+/// After each candidate that received no datagram fails, the next opens after a wait of 1 s,
+/// doubling up to 8 s (D141 rule 4).
 #[test]
 fn after_a_candidate_fails_the_next_waits_one_to_eight_seconds() {
     let (mut decide, mut now) = working();
@@ -216,7 +275,7 @@ fn after_a_candidate_fails_the_next_waits_one_to_eight_seconds() {
     }
 }
 
-/// Ruling 6: the doubled wait belongs to one episode. Once nothing wants a candidate, the next
+/// The doubled wait of D141 rule 4 belongs to one episode. Once nothing wants a candidate, the next
 /// failure waits 1 s again.
 #[test]
 fn the_retry_wait_starts_again_at_one_second_after_an_episode_ends() {
@@ -244,11 +303,11 @@ fn the_retry_wait_starts_again_at_one_second_after_an_episode_ends() {
     assert_eq!(decide.next_tick(), Some(now + RETRY_FIRST));
 }
 
-/// Stage 3b: after a flow fails that has received no datagram, the next flow opens only after the
-/// retry wait, whether the failed flow was the current one or a candidate. After one that has
-/// received a datagram, at once.
+/// After a current flow fails that has received no datagram, the next flow opens only after the
+/// retry wait (D141 rule 4). After one that has received a datagram it opens at once, as
+/// `a_failed_waiting_or_unviable_flow_gets_one_candidate_at_once` shows.
 #[test]
-fn the_next_flow_waits_after_a_failure_with_no_datagram_and_not_after_one() {
+fn the_next_flow_waits_after_a_failure_with_no_datagram() {
     let (mut decide, now) = working();
     let actions = decide.report(FIRST_FLOW, Report::Event(Event::Failed(None)), now);
     assert_eq!(opened(&actions), None, "{actions:?}");
@@ -259,36 +318,15 @@ fn the_next_flow_waits_after_a_failure_with_no_datagram_and_not_after_one() {
             .is_empty()
     );
     assert!(opened(&decide.tick(now + RETRY_FIRST)).is_some());
-
-    let (mut decide, now) = working();
-    decide.report(FIRST_FLOW, Report::Carried, now);
-    let actions = decide.report(FIRST_FLOW, Report::Event(Event::Failed(None)), now);
-    assert!(opened(&actions).is_some(), "{actions:?}");
 }
 
-/// Stage 3b: flows that are ready and fail at once, as on an address that is going away, reach the
-/// fallback no sooner than 15 s after the first failure.
-#[test]
-fn five_failed_flows_in_a_row_take_at_least_15_s() {
-    let (mut decide, start) = working();
-    let mut now = start;
-    let mut actions = decide.report(FIRST_FLOW, Report::Event(Event::Failed(None)), now);
-    while !fell_back(&actions) {
-        if let Some(id) = opened(&actions) {
-            decide.report(id, ready_on("en0", "192.0.2.1:6000"), now);
-            actions = decide.report(id, Report::Event(Event::Failed(None)), now);
-        } else {
-            now = decide.next_tick().expect("a wait");
-            actions = decide.tick(now);
-        }
-    }
-    assert!(now - start >= Duration::from_secs(15), "{:?}", now - start);
-}
-
-/// Ruling 7.
+/// Five failed flows in a row, with no datagram received between, fall back (D141 rule 5). Flows
+/// that are ready and fail at once, as on an address that is going away, reach the fallback no
+/// sooner than 15 s after the first failure.
 #[test]
 fn five_failed_flows_fall_back_and_only_a_datagram_resets_the_count() {
-    let (mut decide, mut now) = working();
+    let (mut decide, start) = working();
+    let mut now = start;
     let mut actions = decide.report(FIRST_FLOW, Report::Event(Event::Failed(None)), now);
     for failed in 2..=FAILED_FLOWS {
         assert!(!fell_back(&actions), "after {}", failed - 1);
@@ -301,7 +339,7 @@ fn five_failed_flows_fall_back_and_only_a_datagram_resets_the_count() {
         actions = decide.report(id, Report::Broken("8 drains in a row failed"), now);
     }
     assert!(fell_back(&actions), "{actions:?}");
-    assert!(decide.report(FIRST_FLOW, Report::Carried, now).is_empty());
+    assert!(now - start >= Duration::from_secs(15), "{:?}", now - start);
 
     let (mut decide, mut now) = working();
     let better = Report::Event(Event::BetterPath(true));

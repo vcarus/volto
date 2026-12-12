@@ -5,12 +5,26 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::decide::FAILED_FLOWS;
 use super::*;
 use crate::client::config::{Address, Config};
 use crate::h3api::{self, Fields};
+use crate::quic::client::ClientSockets;
+use crate::quicapi;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443);
+
+/// `endpoint`, with sockets that are not masked.
+fn under(endpoint: &quicapi::Endpoint) -> Under {
+    Under {
+        endpoint: endpoint.clone(),
+        sockets: ClientSockets::new(None, None).unwrap(),
+    }
+}
+
+/// A client endpoint on loopback.
+fn client() -> quicapi::Endpoint {
+    quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap()
+}
 
 // ---------------------------------------------------------------------------
 // The rebind, for real
@@ -29,16 +43,15 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
         crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
     let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
     let address = server.local_addr().unwrap();
-    let mut client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut client = client();
     client.set_default_client_config(client_config);
     let (reports, inbox) = mpsc::unbounded_channel();
     let target = Target {
         remote: address,
         interface: None,
     };
-    let sockets = ClientSockets::new(None, None).unwrap();
     let supervisor =
-        Supervisor::new(&client, &sockets, target, reports.clone(), Arc::default()).unwrap();
+        Supervisor::new(&under(&client), target, reports.clone(), Arc::default()).unwrap();
     let (_targets, retargets) = mpsc::unbounded_channel();
     let supervisor = tokio::spawn(supervisor.run(inbox, retargets));
 
@@ -97,7 +110,7 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
 
 /// Has `supervisor` act on what flow `id` reports.
 fn tell(supervisor: &mut Supervisor, id: FlowId, report: Report) {
-    for action in supervisor.report(id, report) {
+    for action in supervisor.decide.report(id, report, Instant::now()) {
         supervisor.act(action);
     }
 }
@@ -107,7 +120,6 @@ fn tell(supervisor: &mut Supervisor, id: FlowId, report: Report) {
 /// candidate goes to the new target.
 #[tokio::test]
 async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
-    let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     let (reports, _inbox) = mpsc::unbounded_channel();
     let at = |port, interface| Target {
         remote: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
@@ -120,9 +132,8 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
         )
     };
     let first = at(4443, None);
-    let sockets = ClientSockets::new(None, None).unwrap();
     let mut supervisor =
-        Supervisor::new(&client, &sockets, first, reports, Arc::default()).unwrap();
+        Supervisor::new(&under(&client()), first, reports, Arc::default()).unwrap();
 
     supervisor.retarget(first).unwrap();
     assert_eq!(current(&supervisor), (FIRST_FLOW, first));
@@ -155,123 +166,45 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
     assert_eq!(candidate.shared.target, held);
 }
 
-/// A ready report and a viable one each advance the endpoint's count of path events. A report that
-/// the flow is not viable, that it waits, or that a better path exists does not.
-#[tokio::test]
-async fn a_ready_or_viable_flow_advances_the_count_of_path_events() {
-    let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    let (reports, _inbox) = mpsc::unbounded_channel();
-    let sockets = ClientSockets::new(None, None).unwrap();
-    let target = Target {
-        remote: SERVER,
-        interface: None,
-    };
-    let path_events = Arc::new(AtomicU64::new(0));
-    let mut supervisor =
-        Supervisor::new(&client, &sockets, target, reports, path_events.clone()).unwrap();
-    let path = volto_nwflow::Path {
-        interface: "lo0".into(),
-        local: None,
-        max_datagram: 1472,
-    };
-    for (event, after) in [
-        (Event::Ready(path), 1),
-        (Event::Viable(true), 2),
-        (Event::Viable(false), 2),
-        (Event::Waiting(None), 2),
-        (Event::BetterPath(true), 2),
-    ] {
-        let name = format!("{event:?}");
-        tell(&mut supervisor, FIRST_FLOW, Report::Event(event));
-        assert_eq!(path_events.load(Ordering::Relaxed), after, "{name}");
-    }
-}
-
-/// The ready and viable reports with which a flow a retarget opened begins are no path events. Once
-/// that flow has waited, its ready state is one, and so is a viable state after a report that it is
-/// not viable.
-#[tokio::test]
-async fn a_retargeted_flow_counts_no_path_event_until_it_is_not_usable() {
-    let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    let (reports, _inbox) = mpsc::unbounded_channel();
-    let sockets = ClientSockets::new(None, None).unwrap();
-    let first = Target {
-        remote: SERVER,
-        interface: None,
-    };
-    let path_events = Arc::new(AtomicU64::new(0));
-    let mut supervisor =
-        Supervisor::new(&client, &sockets, first, reports, path_events.clone()).unwrap();
-    supervisor
-        .retarget(Target {
-            remote: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), SERVER.port() + 1),
-            interface: None,
-        })
-        .unwrap();
-    let flow = supervisor.current.shared.id;
-    let ready = || {
-        Event::Ready(volto_nwflow::Path {
-            interface: "lo0".into(),
-            local: None,
-            max_datagram: 1472,
-        })
-    };
-    for (event, after) in [
-        (ready(), 0),
-        (Event::Viable(true), 0),
-        (Event::Waiting(None), 0),
-        (ready(), 1),
-        (Event::Viable(false), 1),
-        (Event::Viable(true), 2),
-    ] {
-        let name = format!("{event:?}");
-        tell(&mut supervisor, flow, Report::Event(event));
-        assert_eq!(path_events.load(Ordering::Relaxed), after, "{name}");
-    }
-}
-
 /// A fallback whose plain socket cannot be opened leaves the endpoint marked as on
 /// Network.framework, and the next target opens the socket again, even the same one: for a server
 /// given as an address, the next connection attempt names that same target. Once a socket is open,
 /// a target it serves already replaces nothing.
 ///
-/// The fallback is made to fail by a target held to an interface that does not exist. A flow cannot
-/// be opened to that target, so the supervisor starts on loopback and the target is changed under
+/// The fallback is made to fail by a target held to an interface that does not exist: the first
+/// retarget of a `Fallen` with no socket is the fallback's own attempt, as `Action::FallBack` makes
 /// it.
 #[tokio::test]
 async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
-    let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    let (reports, _inbox) = mpsc::unbounded_channel();
-    let sockets = ClientSockets::new(None, None).unwrap();
+    let client = client();
+    let fallen_back = Arc::new(AtomicBool::new(false));
+    let mut fallen = Fallen {
+        under: under(&client),
+        bound: None,
+        fallen_back: fallen_back.clone(),
+    };
     let on_loopback = Target {
         remote: SERVER,
         interface: None,
     };
-    let mut supervisor =
-        Supervisor::new(&client, &sockets, on_loopback, reports, Arc::default()).unwrap();
     let nowhere = Target {
         interface: NonZeroU32::new(u32::MAX),
         ..on_loopback
     };
-    supervisor.target = nowhere;
 
-    let mut fallen = supervisor
-        .act(Action::FallBack {
-            failed: FAILED_FLOWS,
-        })
-        .expect("the fallback ends the flows");
+    assert!(fallen.retarget(nowhere).is_err(), "the fallback fails");
     assert!(
-        !supervisor.fallen_back.load(Ordering::Relaxed),
+        !fallen_back.load(Ordering::Relaxed),
         "no plain socket is under the endpoint"
     );
     assert!(
         fallen.retarget(nowhere).is_err(),
         "the same target tries the socket again"
     );
-    assert!(!supervisor.fallen_back.load(Ordering::Relaxed));
+    assert!(!fallen_back.load(Ordering::Relaxed));
 
     fallen.retarget(on_loopback).expect("a socket on loopback");
-    assert!(supervisor.fallen_back.load(Ordering::Relaxed));
+    assert!(fallen_back.load(Ordering::Relaxed));
     let on_socket = client.local_addr().unwrap();
     assert!(
         on_socket.ip().is_unspecified() && on_socket.port() != 0,
@@ -288,8 +221,8 @@ async fn a_failed_fallback_opens_the_socket_at_the_next_target() {
 thread_local! {
     /// The test seam of [`Flows::new`]. When a test on this thread sets it, the next `Flows::new`
     /// for a server given as an address takes it, and leaves the endpoint as
-    /// [`after_a_failed_fallback`] says, with this flag as the supervisor's `fallen_back`. It is
-    /// `None` for every other test.
+    /// [`after_a_failed_fallback`] says, with this flag as its `fallen_back`. It is `None` for
+    /// every other test.
     ///
     /// The seam exists because the real way to that state cannot be run in a test: it takes at
     /// least 15 s of failed flows (`decide::FAILED_FLOWS`), and then a plain socket for an address
@@ -300,39 +233,24 @@ thread_local! {
     pub(super) static FAILED_FALLBACK: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) };
 }
 
-/// The datapath of `endpoint` for `target` as a fallback leaves it when its plain socket cannot be
-/// opened: the endpoint on a flow that failed and drops every transmit, no socket recorded, and a
-/// task that answers each target through [`Fallen::retarget`], as the end of [`Supervisor::run`]
-/// does.
-///
-/// The fallback is made to fail as in `a_failed_fallback_opens_the_socket_at_the_next_target`, by a
-/// target held to an interface that does not exist. The target is then set back, so the state is
-/// the one a failed fallback for `target` itself leaves.
+/// The datapath of `under`'s endpoint for `target` as a fallback leaves it when its plain socket
+/// cannot be opened: the endpoint on a flow that failed and drops every transmit, no socket
+/// recorded, and a task that answers each target through [`Fallen::retarget`], as the end of
+/// [`Supervisor::run`] does.
 pub(super) fn after_a_failed_fallback(
-    endpoint: &quicapi::Endpoint,
-    sockets: &ClientSockets,
+    under: &Under,
     target: Target,
     fallen_back: Arc<AtomicBool>,
 ) -> io::Result<Supervised> {
     let (reports, _inbox) = mpsc::unbounded_channel();
-    let mut supervisor = Supervisor::new(endpoint, sockets, target, reports, Arc::default())?;
-    supervisor.fallen_back = fallen_back.clone();
-    supervisor.act(Action::Fail {
-        id: FIRST_FLOW,
-        why: "the test fails it",
-    });
-    supervisor.target = Target {
-        interface: NonZeroU32::new(u32::MAX),
-        ..target
+    let flow = NwSocket::open(target, FIRST_FLOW, reports)?;
+    under.flow(&flow)?;
+    flow.fail();
+    let mut fallen = Fallen {
+        under: under.clone(),
+        bound: None,
+        fallen_back: fallen_back.clone(),
     };
-    let mut fallen = supervisor
-        .act(Action::FallBack {
-            failed: FAILED_FLOWS,
-        })
-        .expect("the fallback ends the flows");
-    assert!(fallen.bound.is_none(), "the fallback opened no socket");
-    fallen.target = target;
-    drop(supervisor);
 
     let (targets, mut retargets) = mpsc::unbounded_channel::<Retarget>();
     let task = tokio::spawn(async move {

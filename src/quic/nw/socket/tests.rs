@@ -79,7 +79,8 @@ fn a_full_queue_blocks_and_a_drain_wakes_the_writer() {
     assert!(state.writable(&waker));
 }
 
-/// Ruling 6 of stage 1b.
+/// The framework queues sends without a bound, so no drain is asked for while [`IN_FLIGHT`]
+/// datagrams are in it, and a completion makes room.
 #[test]
 fn no_drain_is_asked_for_while_the_in_flight_bound_holds() {
     let mut state = ready();
@@ -103,7 +104,7 @@ fn datagrams_before_the_first_ready_are_held_and_then_drained() {
     assert_eq!(state.counts.no_path, 0);
 }
 
-/// Ruling 5: a held queue cannot block for longer than the flow stays silent.
+/// A held queue cannot block for longer than the flow stays silent (D141 rule 3).
 #[test]
 fn a_waiting_or_failed_flow_drops_its_held_queue_and_wakes_the_writer() {
     fn waiting(state: &mut State) -> Vec<Waker> {
@@ -165,7 +166,7 @@ fn a_full_ring_drops_the_new_datagram_and_reads_keep_order() {
     assert_eq!(bufs[1][..8], 1usize.to_be_bytes());
 }
 
-/// Ruling 7, the socket's half: a flow reports its first datagram, and its next after a watch.
+/// The socket's half of D141 rule 5: a flow reports its first datagram, and its next after a watch.
 #[test]
 fn a_flow_reports_its_first_datagram_and_the_next_after_a_watch() {
     let mut state = ready();
@@ -178,7 +179,8 @@ fn a_flow_reports_its_first_datagram_and_the_next_after_a_watch() {
     );
 }
 
-/// Ruling 8.
+/// Eight drains in a row that fail count as the flow failing, reported once. A datagram too big for
+/// the path fails alone, and is counted apart.
 #[test]
 fn eight_failed_drains_fail_the_flow_and_a_datagram_too_big_is_counted_apart() {
     let mut state = ready();
@@ -205,7 +207,7 @@ fn eight_failed_drains_fail_the_flow_and_a_datagram_too_big_is_counted_apart() {
     assert_eq!(state.counts.send_errors, u64::from(2 * FAILED_DRAINS));
 }
 
-/// Ruling 9.
+/// A run of 32 failed receives counts as the flow failing, and a datagram ends the run.
 #[test]
 fn a_run_of_failed_receives_fails_the_flow_and_a_datagram_ends_the_run() {
     let mut state = ready();
@@ -289,6 +291,22 @@ fn a_failed_flow_reports_its_failure_once_and_then_nothing() {
     );
 }
 
+/// The first ready or waiting state of a flow to `target`.
+async fn first_state(target: Target) -> Event {
+    let (reports, mut inbox) = mpsc::unbounded_channel();
+    let _socket = NwSocket::open(target, FIRST_FLOW, reports).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, report) = inbox.recv().await.expect("the socket is open");
+            if let Report::Event(event @ (Event::Ready(_) | Event::Waiting(_))) = report {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("a ready or waiting state within 5 s")
+}
+
 /// A flow that names no interface, to this machine's own address on an interface that is not
 /// loopback, never becomes ready on a loopback interface: a flow to an address that is not loopback
 /// must not run over one. Before the shim prohibited the loopback type, the flow was ready on `lo0`.
@@ -314,22 +332,11 @@ async fn a_flow_with_no_interface_to_an_own_address_stays_off_loopback() {
         );
         return;
     };
-    let (reports, mut inbox) = mpsc::unbounded_channel();
-    let target = Target {
+    let first = first_state(Target {
         remote: SocketAddr::new(own.into(), 9),
         interface: None,
-    };
-    let _socket = NwSocket::open(target, FIRST_FLOW, reports).unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (_, report) = inbox.recv().await.expect("the socket is open");
-            if let Report::Event(event @ (Event::Ready(_) | Event::Waiting(_))) = report {
-                break event;
-            }
-        }
     })
-    .await
-    .expect("a ready or waiting state within 5 s");
+    .await;
     let on_loopback = |path: &Path| {
         interfaces.iter().any(|found| {
             found.interface_name == path.interface
@@ -347,21 +354,10 @@ async fn a_flow_with_no_interface_to_an_own_address_stays_off_loopback() {
 /// would wait for ever.
 #[tokio::test]
 async fn a_flow_with_no_interface_to_a_mapped_loopback_address_becomes_ready() {
-    let (reports, mut inbox) = mpsc::unbounded_channel();
-    let target = Target {
+    let first = first_state(Target {
         remote: "[::ffff:127.0.0.1]:9".parse().unwrap(),
         interface: None,
-    };
-    let _socket = NwSocket::open(target, FIRST_FLOW, reports).unwrap();
-    let first = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (_, report) = inbox.recv().await.expect("the socket is open");
-            if let Report::Event(event @ (Event::Ready(_) | Event::Waiting(_))) = report {
-                break event;
-            }
-        }
     })
-    .await
-    .expect("a ready or waiting state within 5 s");
+    .await;
     assert!(matches!(first, Event::Ready(_)), "{first:?}");
 }

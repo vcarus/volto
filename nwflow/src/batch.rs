@@ -118,8 +118,9 @@ mod tests {
     }
 
     /// Once the peer's closed port has refused a datagram, the next call fails with
-    /// `ECONNREFUSED`, which is reported once, and the call after it sends. The refusal does not
-    /// stop [`usable`].
+    /// `ECONNREFUSED`, and a later call sends. A refusal fails one call: an answer to another
+    /// datagram that arrives late can fail one more, so further refusals are allowed up to one
+    /// call's datagrams. The refusal does not stop [`usable`].
     #[test]
     fn a_closed_port_fails_one_call_with_connection_refused() {
         let (sender, receiver) = pair();
@@ -138,7 +139,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
-        assert_eq!(send(sender.as_fd(), &datagrams).unwrap(), 2);
+        let mut late = 0;
+        let sent = loop {
+            match send(sender.as_fd(), &datagrams) {
+                Ok(sent) => break sent,
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused, "{error}");
+                    late += 1;
+                    assert!(late <= datagrams.len(), "{late} more calls were refused");
+                }
+            }
+        };
+        assert_eq!(sent, 2);
         assert!(usable());
     }
 }

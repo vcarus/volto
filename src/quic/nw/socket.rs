@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Waker};
 use tracing::debug;
 use volto_nwflow::{Error, Event, Flow, Handler, Sender};
 
-use super::{FlowId, Report, Reports};
+use super::{FlowId, Phase, Report, Reports};
 use crate::quic::Target;
 use crate::quicapi::udp::{RecvMeta, Transmit};
 use crate::quicapi::{AsyncUdpSocket, UdpPoller};
@@ -303,9 +303,7 @@ struct Counts {
 
 /// The socket's queues and its flow's state, behind [`Shared`]'s lock.
 struct State {
-    ever_ready: bool,
-    ready: bool,
-    waiting: bool,
+    phase: Phase,
     viable: bool,
     failed: bool,
     local: Option<SocketAddr>,
@@ -325,9 +323,7 @@ struct State {
 impl State {
     fn new() -> Self {
         Self {
-            ever_ready: false,
-            ready: false,
-            waiting: false,
+            phase: Phase::Opening,
             viable: true,
             failed: false,
             local: None,
@@ -345,14 +341,11 @@ impl State {
     }
 
     fn mode(&self) -> Mode {
-        if self.failed || !self.viable {
-            Mode::Drop
-        } else if self.ready {
-            Mode::Send
-        } else if !self.ever_ready && !self.waiting {
-            Mode::Hold
-        } else {
-            Mode::Drop
+        match self.phase {
+            _ if self.failed || !self.viable => Mode::Drop,
+            Phase::Ready => Mode::Send,
+            Phase::Opening => Mode::Hold,
+            Phase::Waiting => Mode::Drop,
         }
     }
 
@@ -482,15 +475,10 @@ impl State {
         }
         match &event {
             Event::Ready(path) => {
-                self.ever_ready = true;
-                self.ready = true;
-                self.waiting = false;
+                self.phase = Phase::Ready;
                 self.local = path.local;
             }
-            Event::Waiting(_) => {
-                self.ready = false;
-                self.waiting = true;
-            }
+            Event::Waiting(_) => self.phase = Phase::Waiting,
             Event::Failed(_) => self.failed = true,
             Event::Viable(viable) => self.viable = *viable,
             Event::BetterPath(_) | Event::ReceiveError(_) => {}
