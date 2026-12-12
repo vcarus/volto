@@ -1,13 +1,16 @@
-//! Whether a client still acknowledges what its connection sends, for the wait at the end of a
-//! tunnel.
+//! The wait at the end of either tunnel kind for the client's acknowledgement, and its bound:
+//! whether a client still acknowledges what its connection sends.
 //!
 //! A tunnel that has finished its side of the request stream waits until the client has
-//! acknowledged it (D147). `finish` only queues the FIN, and at that moment the stream can still
-//! hold as much as the client's credit allowed of data accepted and not yet delivered: up to the
-//! connection's send window of 10 MB. On a path that carries less than that per budget, a bound on
-//! the length of the whole wait would reset a download that is still arriving. So the wait is
-//! bounded by silence instead: it ends once one whole budget has passed in which no acknowledgement
-//! arrived.
+//! acknowledged it (D147), in [`until_delivered`]. `finish` only queues the FIN, and the transport
+//! sends nothing more once the connection is closed. A drain closes the connection as soon as its
+//! last tunnel ends, so a tunnel that ended at the `finish` could lose the end of what it sent.
+//!
+//! At the `finish` the stream can still hold as much as the client's credit allowed of data
+//! accepted and not yet delivered: up to the connection's send window of 10 MB. On a path that
+//! carries less than that per budget, a bound on the length of the whole wait would reset a
+//! download that is still arriving. So the wait is bounded by silence instead: it ends once one
+//! whole budget has passed in which no acknowledgement arrived.
 //!
 //! # The signal
 //!
@@ -41,7 +44,46 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::h3api::StreamError;
 use crate::quicapi;
+
+/// How a wait for the client to acknowledge a finished stream ended.
+#[derive(Debug)]
+pub(crate) enum Delivery {
+    /// The client acknowledged every byte of the stream and its FIN.
+    Acknowledged,
+    /// The stream ended first in another way: the client's STOP_SENDING or the end of the
+    /// connection.
+    Stopped(StreamError),
+    /// The bound lapsed: a whole budget passed in which no acknowledgement arrived.
+    Silent,
+}
+
+/// Waits until the client has acknowledged a finished stream, whose `Writer::stopped` future is
+/// `stopped`, and says how the wait ended.
+///
+/// The bound is [`silent_for`], armed once `bounded_from` resolves, so a caller can hold it off
+/// while something else bounds the tunnel. `stopped` is polled first, so an acknowledgement that
+/// arrives with the lapse of the bound counts.
+pub(crate) async fn until_delivered(
+    stopped: impl Future<Output = StreamError>,
+    bounded_from: impl Future<Output = ()>,
+    quic: &quicapi::Connection,
+    budget: Duration,
+) -> Delivery {
+    tokio::select! {
+        biased;
+        error = stopped => match error {
+            // What `Writer::stopped` makes of a finished stream that the client acknowledged whole.
+            StreamError::Local(_) => Delivery::Acknowledged,
+            error => Delivery::Stopped(error),
+        },
+        () = async {
+            bounded_from.await;
+            silent_for(quic, budget).await;
+        } => Delivery::Silent,
+    }
+}
 
 /// How many times per budget [`silent_for`] reads the connection's count.
 ///
@@ -51,7 +93,7 @@ const READS_PER_BUDGET: u32 = 4;
 
 /// Resolves once a whole `budget` has passed in which `quic` received no ACK frame, counted from
 /// the call. The module documentation says why that count.
-pub(crate) async fn silent_for(quic: &quicapi::Connection, budget: Duration) {
+async fn silent_for(quic: &quicapi::Connection, budget: Duration) {
     silent(budget, || quic.stats().frame_rx.acks).await;
 }
 

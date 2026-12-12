@@ -73,8 +73,9 @@ impl Counts {
 ///   retry). This server's choice is to serve them, and closing the connection mid-request is
 ///   neither.
 /// * a tunnel gives up its slot only once the client has acknowledged the end of what was sent to
-///   it, because quinn sends nothing more after the close that follows the drain. The TCP relay's
-///   `until_delivered` and the UDP session's own say how that wait is bounded.
+///   it, because quinn sends nothing more after the close that follows the drain.
+///   `tunnel::progress::until_delivered`, which both tunnel kinds share, says how that wait is
+///   bounded.
 ///
 /// The wait for the tunnels is deliberately unbounded here: the grace period belongs to the
 /// endpoint ([`crate::quic`]), which closes everything when it expires. Bounding it in both places

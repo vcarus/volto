@@ -493,6 +493,13 @@ pub fn read_to_end_within(
     async move { read_while(stream, |_| false, within, caller).await.0 }
 }
 
+/// `len` bytes of a pattern that a gap or a reordering would break, for an answer a test sends.
+pub fn answer_of(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|at| u8::try_from(at % 251).expect("under 256"))
+        .collect()
+}
+
 /// Sends `payload` through an open tunnel and asserts the target echoes it.
 ///
 /// Proves a tunnel is established rather than only answered, against a target spawned by

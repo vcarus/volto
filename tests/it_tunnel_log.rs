@@ -15,6 +15,10 @@
 //!
 //! The level test is one test function, for the reason `SharedBuffer::shared` gives. Each record
 //! test finds its own lines by a target address or a client address that only its own sockets have.
+//!
+//! The tests of the wait for the end of a tunnel to be acknowledged (D147) are here too, the slow
+//! downloads included, because the close line is their signal: it is written once the wait is
+//! over, so a test reads or lifts its cut on the line rather than after a fixed sleep.
 
 mod common;
 
@@ -22,11 +26,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::forwarder::{Forwarder, Loss, half_closed_tunnel};
-use common::rawstream::{connect_headers_frame, connect_udp_headers_frame, withheld_200_is_reset};
+use common::forwarder::{Direction, Forwarder, Loss, half_closed_tunnel};
+use common::h3client::{arrives_whole, ends_with_reset};
+use common::rawstream::{
+    H3_REQUEST_CANCELLED, connect_headers_frame, connect_udp_headers_frame, withheld_200_is_reset,
+};
 use common::{
     ALLOW_PRIVATE, ClientStream, DELIBERATE, H3Client, RFC_ORDER, SharedBuffer, TestServer,
-    close_and_drain, closed_address, connect_request, echoes, field_text, numeric_field,
+    answer_of, close_and_drain, closed_address, connect_request, echoes, field_text, numeric_field,
     open_tcp_tunnel, open_udp_session, requests_for_no_tunnel, respond_to, send_udp_payload,
     spawn_drain_then_reply_target, spawn_echo_target, spawn_reset_after_read_target,
     spawn_udp_target, udp_round_trip, unresolvable_host,
@@ -755,27 +762,27 @@ async fn a_udp_session_the_client_resets_reports_a_client_abort() {
 // (D147). A wait cut by silence or by the end of the connection ends without the client having the
 // end, and the close line says `client_abort`, never `finished`. A UDP session whose client stops
 // the stream in the wait keeps its ending: after the session's end the server owes that client
-// nothing but the end of the stream. In each test the forwarder loses everything the server sends
-// from a moment before the end, so nothing of the end is acknowledged.
+// nothing but the end of the stream. In each test but the slow downloads, the forwarder loses
+// everything the server sends from a moment before the end, so nothing of the end is acknowledged.
+// The slow downloads lose nothing: the forwarder carries the answer slowly.
 
 /// Time for loopback to carry what a test just did and for the server to act on it, which takes
 /// microseconds.
 const SETTLE: Duration = Duration::from_millis(200);
 
-/// Cuts the path to the client of a [`half_closed_tunnel`], then has its `target` send an answer
-/// and close, and gives the server the time to relay it, finish the stream and start to wait.
-///
-/// The cut comes after `SETTLE`, so the server's acknowledgement of the client's FIN has reached
-/// the client and the client has nothing to send again while the cut lasts.
+/// The one-second `udp_session_timeout` of `TestServer::start_with_udp_timeout(1)`, which bounds
+/// both waits.
+const BUDGET: Duration = Duration::from_secs(1);
+
+/// Cuts the path to the client of a [`half_closed_tunnel`], whose client has nothing left to send
+/// again, then has its `target` send an answer and close.
 async fn answer_nobody_hears(forwarder: &Forwarder, mut target: TcpStream) {
-    tokio::time::sleep(SETTLE).await;
     forwarder.cut_to_client(true);
     target
         .write_all(&[0x5a; 64 * 1024])
         .await
         .expect("send the answer");
     drop(target);
-    tokio::time::sleep(SETTLE).await;
 }
 
 /// A TCP tunnel whose connection ends while it waits for its end to be acknowledged is not
@@ -783,7 +790,8 @@ async fn answer_nobody_hears(forwarder: &Forwarder, mut target: TcpStream) {
 ///
 /// The wait reads the end of the connection as a client abort. The connection's task ends the
 /// tunnel's task as well, and if it runs first the line says `cut`, as
-/// `a_tcp_tunnel_open_when_its_client_leaves_still_reports` says. Either is accepted.
+/// `a_tcp_tunnel_open_when_its_client_leaves_still_reports` says. Either is accepted. `SETTLE`
+/// gives the server the time to relay the answer, finish the stream and start to wait.
 #[tokio::test]
 async fn a_tcp_tunnel_whose_connection_ends_in_the_wait_is_not_reported_finished() {
     let buffer = SharedBuffer::shared(FILTER);
@@ -792,6 +800,7 @@ async fn a_tcp_tunnel_whose_connection_ends_in_the_wait_is_not_reported_finished
     let (client, _stream, forwarder, target) = half_closed_tunnel(&server).await;
     let authority = target.local_addr().expect("the target's address");
     answer_nobody_hears(&forwarder, target).await;
+    tokio::time::sleep(SETTLE).await;
 
     client.quic.close(quicapi::VarInt::from_u32(0), b"");
 
@@ -805,12 +814,15 @@ async fn a_tcp_tunnel_whose_connection_ends_in_the_wait_is_not_reported_finished
 
 /// A TCP tunnel whose client acknowledges nothing of its end for one budget is reset, and reports
 /// a client abort, as a write the client stalls for one budget does.
+///
+/// The cut is lifted once the line is written. A server that has given up sends the reset, which
+/// it put on the stream before the line.
 #[tokio::test]
-async fn a_tcp_tunnel_whose_end_nothing_acknowledges_reports_a_client_abort() {
+async fn a_tcp_tunnel_whose_end_nothing_acknowledges_is_reset_as_a_client_abort() {
     let buffer = SharedBuffer::shared(FILTER);
     let server = TestServer::start_with_udp_timeout(1).await;
     let mark = buffer.mark();
-    let (_client, _stream, forwarder, target) = half_closed_tunnel(&server).await;
+    let (_client, mut stream, forwarder, target) = half_closed_tunnel(&server).await;
     let authority = target.local_addr().expect("the target's address");
     answer_nobody_hears(&forwarder, target).await;
 
@@ -820,6 +832,13 @@ async fn a_tcp_tunnel_whose_end_nothing_acknowledges_reports_a_client_abort() {
         (vec![0, 64 * 1024], "client_abort"),
         "line was:\n{line}"
     );
+    forwarder.cut_to_client(false);
+    ends_with_reset(
+        &mut stream,
+        H3_REQUEST_CANCELLED,
+        "an answer the client acknowledged none of",
+    )
+    .await;
 }
 
 /// A UDP session through a forwarder, its request stream, and the forwarder, which loses
@@ -837,20 +856,28 @@ async fn udp_session_nobody_hears(server: &TestServer) -> (H3Client, ClientStrea
 /// A UDP session that idles out and whose client acknowledges nothing of its end for one budget is
 /// reset, and reports a client abort rather than the idle timeout that ended its traffic.
 ///
-/// The session idles out one budget after it opened, which is more than `SETTLE` later.
+/// The session idles out one budget after it opened, which is more than `SETTLE` later. The cut is
+/// lifted once the line is written, after the reset.
 #[tokio::test]
-async fn a_udp_session_whose_end_nothing_acknowledges_reports_a_client_abort() {
+async fn a_udp_session_whose_end_nothing_acknowledges_is_reset_as_a_client_abort() {
     let buffer = SharedBuffer::shared(FILTER);
     let server = TestServer::start_with_udp_timeout(1).await;
     let mark = buffer.mark();
-    let (_client, _stream, forwarder) = udp_session_nobody_hears(&server).await;
+    let (_client, mut stream, forwarder) = udp_session_nobody_hears(&server).await;
 
     let line = udp_closed(&buffer, mark, forwarder.server_side).await;
     assert_eq!(
-        field_text(&line, "ended"),
-        "client_abort",
+        figures(&line, &UDP_COUNTS),
+        (vec![0, 0, 0, 0], "client_abort"),
         "line was:\n{line}"
     );
+    forwarder.cut_to_client(false);
+    ends_with_reset(
+        &mut stream,
+        H3_REQUEST_CANCELLED,
+        "a session end the client acknowledged none of",
+    )
+    .await;
 }
 
 /// A UDP session whose connection ends while it waits for its end to be acknowledged is not
@@ -893,6 +920,88 @@ async fn a_udp_session_stopped_in_the_wait_keeps_its_ending() {
 
     let line = udp_closed(&buffer, mark, forwarder.server_side).await;
     assert_eq!(field_text(&line, "ended"), "finished", "line was:\n{line}");
+}
+
+/// A download that is still arriving several budgets after the client's FIN reaches the client
+/// whole, with the server's FIN, under the default controller.
+#[tokio::test]
+async fn a_slow_download_after_the_clients_fin_arrives_whole() {
+    let server = TestServer::start_with_udp_timeout(1).await;
+    slow_download_arrives_whole(&server).await;
+}
+
+/// The same download under a controller that fills the forwarder's queue.
+///
+/// Slow start meets no loss on the forwarder, so the server sends the whole answer within about the
+/// first half of its delivery and then sends no STREAM frame while the rest drains from the queue.
+/// Only the client's acknowledgements say that the answer is still arriving. A wait that also asked
+/// for STREAM frames sent resets this stream about one budget after the last one. The longest hold
+/// in the queue says that the controller filled it.
+#[tokio::test]
+async fn a_slow_download_that_waits_in_a_queue_arrives_whole() {
+    let server = TestServer::start_with(&format!(
+        "[limits]\nudp_session_timeout = 1\ncongestion_control = \"cubic\"\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let forwarder = slow_download_arrives_whole(&server).await;
+    assert!(
+        forwarder.longest_hold() > BUDGET,
+        "the answer must wait in the queue for more than a budget to say anything: the longest \
+         hold was {:?}",
+        forwarder.longest_hold()
+    );
+}
+
+/// Sends an answer through a tunnel on `server` whose client has finished its half, over a path
+/// that carries one datagram per `GAP`, and asserts that it arrives whole with the server's FIN and
+/// a close line that says `finished`. Returns the forwarder, for what it saw.
+///
+/// The answer is below the client's stream window and the server's send window, so the relay hands
+/// all of it to quinn at once and reaches the target's EOF while almost none of it has been
+/// delivered. The delivery then takes about four budgets while something reaches the client in
+/// every one of them. A wait bounded by its own length resets this stream after one budget.
+///
+/// The client reads only once the close line is written, which is once the client has acknowledged
+/// the end or the stream was reset. The forwarder keeps the server's order, so a reset sent after
+/// the last STREAM frame arrives behind every byte of the answer, and a client that read as the
+/// bytes came would have them all before it. quinn drops what a stream holds unread when its reset
+/// arrives, so a client that reads later sees the reset instead.
+async fn slow_download_arrives_whole(server: &TestServer) -> Forwarder {
+    const GAP: Duration = Duration::from_millis(10);
+
+    let buffer = SharedBuffer::shared(FILTER);
+    let mark = buffer.mark();
+    let (_client, mut stream, forwarder, mut target) = half_closed_tunnel(server).await;
+    let authority = target.local_addr().expect("the target's address");
+    let to_client = || {
+        forwarder
+            .recorded()
+            .iter()
+            .filter(|(direction, _)| *direction == Direction::ToClient)
+            .count()
+    };
+
+    forwarder.slow_to_client(Some(GAP));
+    let before = to_client();
+    let answer = answer_of(512 * 1024);
+    target.write_all(&answer).await.expect("send the answer");
+    drop(target);
+
+    let line = tcp_closed(&buffer, mark, authority).await;
+    assert_eq!(
+        figures(&line, &TCP_COUNTS),
+        (vec![0, 512 * 1024], "finished"),
+        "line was:\n{line}"
+    );
+    arrives_whole(&mut stream, &answer, "a slow download").await;
+    // Without this the test could pass by being too fast to reach the bound at all. The forwarder
+    // carries one datagram per `GAP`, so their count is the least time the delivery took.
+    let took = GAP * u32::try_from(to_client() - before).expect("a few hundred datagrams");
+    assert!(
+        took > 2 * BUDGET,
+        "the answer must take more than two budgets to arrive to say anything: it took {took:?}"
+    );
+    forwarder
 }
 
 /// D72: a request that names no tunnel this server serves is answered 501 before it takes a slot,

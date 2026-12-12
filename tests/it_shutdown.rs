@@ -9,9 +9,10 @@ mod common;
 use std::time::Duration;
 
 use bytes::Bytes;
+use common::h3client::arrives_whole;
 use common::rawstream::{H3_REQUEST_REJECTED, connect_headers_frame};
 use common::{
-    ALLOW_PRIVATE, H3Client, STOP_TIMEOUT, TIMEOUT, TestServer, close_and_drain, echoes,
+    ALLOW_PRIVATE, H3Client, STOP_TIMEOUT, TIMEOUT, TestServer, answer_of, close_and_drain, echoes,
     open_tcp_tunnel, open_udp_session, spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
 use volto::quicapi;
@@ -395,70 +396,29 @@ async fn a_promised_request_outlives_the_last_tunnel_on_the_connection() {
 /// unsent when the relay finishes.
 #[tokio::test]
 async fn the_drain_waits_until_the_last_answer_is_delivered() {
-    use common::forwarder::{Forwarder, Loss};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use common::forwarder::{finish_carried, tunnel_via};
+    use tokio::io::AsyncWriteExt;
 
-    const ANSWER: usize = 256 * 1024;
     const CUT: Duration = Duration::from_secs(1);
 
     let mut server =
         TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
-    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
-    let mut client = H3Client::connect_via(&server, forwarder.addr).await;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind the target");
-    let authority = listener
-        .local_addr()
-        .expect("the target's address")
-        .to_string();
-    let mut stream = open_tcp_tunnel(&mut client, &authority).await;
-    let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
-        .await
-        .expect("the server connects to the target")
-        .expect("accept the server's connection");
+    let (client, mut stream, forwarder, mut target) = tunnel_via(&server).await;
 
     server.shutdown();
     client.await_goaway().await;
 
-    // The client finishes its half first, and the target reading that FIN proves the server has
-    // carried it. The client -> target direction has then ended cleanly, so what is left of the
-    // tunnel is the answer.
-    stream.finish().expect("finish the request stream");
-    let mut upload = Vec::new();
-    tokio::time::timeout(TIMEOUT, target.read_to_end(&mut upload))
-        .await
-        .expect("the target reads the client's FIN")
-        .expect("read the client's upload");
-    assert!(upload.is_empty(), "the client sent nothing");
+    // The client finishes its half first, so what is left of the tunnel is the answer.
+    finish_carried(&mut stream, &mut target).await;
 
     forwarder.cut_to_client(true);
-    let answer: Vec<u8> = (0..ANSWER)
-        .map(|at| u8::try_from(at % 251).expect("under 256"))
-        .collect();
+    let answer = answer_of(256 * 1024);
     target.write_all(&answer).await.expect("send the answer");
     drop(target);
     tokio::time::sleep(CUT).await;
     forwarder.cut_to_client(false);
 
-    let mut received = Vec::with_capacity(ANSWER);
-    let ending = loop {
-        match tokio::time::timeout(TIMEOUT, stream.recv_data()).await {
-            Ok(Ok(Some(data))) => received.extend_from_slice(&data),
-            Ok(Ok(None)) => break None,
-            Ok(Err(error)) => break Some(error.to_string()),
-            Err(_elapsed) => break Some(format!("nothing more within {TIMEOUT:?}")),
-        }
-    };
-    assert!(
-        ending.is_none(),
-        "the answer must end with the server's FIN; got {} of {ANSWER} bytes, then: {}",
-        received.len(),
-        ending.unwrap_or_default()
-    );
-    assert!(received == answer, "the answer arrived altered");
-
+    arrives_whole(&mut stream, &answer, "the last answer").await;
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
@@ -475,30 +435,15 @@ async fn the_drain_waits_until_the_last_answer_is_delivered() {
 /// which on loopback takes microseconds.
 #[tokio::test]
 async fn a_target_that_resets_after_its_answer_does_not_cut_the_answer() {
-    use common::forwarder::{Forwarder, Loss};
+    use common::forwarder::tunnel_via;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const ANSWER: usize = 256 * 1024;
     const CUT: Duration = Duration::from_secs(1);
     const SETTLE: Duration = Duration::from_millis(500);
 
     let mut server =
         TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
-    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
-    let mut client = H3Client::connect_via(&server, forwarder.addr).await;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind the target");
-    let authority = listener
-        .local_addr()
-        .expect("the target's address")
-        .to_string();
-    let mut stream = open_tcp_tunnel(&mut client, &authority).await;
-    let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
-        .await
-        .expect("the server connects to the target")
-        .expect("accept the server's connection");
+    let (client, mut stream, forwarder, mut target) = tunnel_via(&server).await;
 
     server.shutdown();
     client.await_goaway().await;
@@ -515,9 +460,7 @@ async fn a_target_that_resets_after_its_answer_does_not_cut_the_answer() {
         .expect("read the upload");
 
     forwarder.cut_to_client(true);
-    let answer: Vec<u8> = (0..ANSWER)
-        .map(|at| u8::try_from(at % 251).expect("under 256"))
-        .collect();
+    let answer = answer_of(256 * 1024);
     target.write_all(&answer).await.expect("send the answer");
     target.shutdown().await.expect("end the answer");
     tokio::time::sleep(SETTLE).await;
@@ -530,23 +473,12 @@ async fn a_target_that_resets_after_its_answer_does_not_cut_the_answer() {
     tokio::time::sleep(CUT).await;
     forwarder.cut_to_client(false);
 
-    let mut received = Vec::with_capacity(ANSWER);
-    let ending = loop {
-        match tokio::time::timeout(TIMEOUT, stream.recv_data()).await {
-            Ok(Ok(Some(data))) => received.extend_from_slice(&data),
-            Ok(Ok(None)) => break None,
-            Ok(Err(error)) => break Some(error.to_string()),
-            Err(_elapsed) => break Some(format!("nothing more within {TIMEOUT:?}")),
-        }
-    };
-    assert!(
-        ending.is_none(),
-        "the answer must end with the server's FIN; got {} of {ANSWER} bytes, then: {}",
-        received.len(),
-        ending.unwrap_or_default()
-    );
-    assert!(received == answer, "the answer arrived altered");
-
+    arrives_whole(
+        &mut stream,
+        &answer,
+        "an answer whose target reset after it",
+    )
+    .await;
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 

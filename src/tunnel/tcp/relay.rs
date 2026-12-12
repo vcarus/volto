@@ -44,10 +44,10 @@
 //! The first two rows of the table above take that watchdog away, because they are the two endings
 //! that end a direction *without* a teardown: the upload pump returns at the client's FIN, the
 //! response pump returns once the client has acknowledged the end of the response
-//! (`until_delivered`), and nothing watches the surviving direction. A client that finishes its
-//! sending side and then stops granting flow-control credit, or a target that reaches EOF and then
-//! stops reading, would hold the target socket, its file descriptor and the tunnel slot for as long
-//! as the QUIC connection lasts, which keep-alives can make indefinite.
+//! (`progress::until_delivered`), and nothing watches the surviving direction. A client that
+//! finishes its sending side and then stops granting flow-control credit, or a target that reaches
+//! EOF and then stops reading, would hold the target socket, its file descriptor and the tunnel
+//! slot for as long as the QUIC connection lasts, which keep-alives can make indefinite.
 //!
 //! So from the moment one direction has ended cleanly, each write in the surviving direction is
 //! bounded by `[limits] udp_session_timeout`, the same knob a CONNECT-UDP session's idle bound
@@ -92,7 +92,6 @@
 //! `Reader::recv_data`, which runs only after the gathered write has completed.
 
 use std::io::{self, IoSlice};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -105,7 +104,8 @@ use tracing::debug;
 
 use crate::h3api::{self, Reader, Stream, StreamError, Writer};
 use crate::quicapi;
-use crate::tunnel::{Context, ended, progress};
+use crate::tunnel::progress::{self, Delivery};
+use crate::tunnel::{Context, ended};
 
 /// Smallest window a read is ever offered on the target → client relay, counting the frame header
 /// room in front of it.
@@ -217,21 +217,22 @@ impl Teardown {
 /// | `Running` | `TornDown(reason)` | either pump, on an abnormal ending |
 /// | `TargetEof` | `ClientFinished` | the client → target pump, on the client's FIN while the other pump waits for the end of the response to be acknowledged |
 /// | `ClientFinished`, `TargetEof` or `TornDown(TargetError)` | `TornDown(ClientAbort)` | the target → client pump, as it leaves a wait for that acknowledgement that the client stopped or let lapse, or that the connection ended under |
-/// | `ClientFinished` or `TargetEof` | the other clean ending, or `TornDown(reason)` | the surviving pump, as it returns |
+/// | `ClientFinished` or `TargetEof` | `TornDown(reason)` | the surviving pump, as it returns |
 ///
 /// The client → target pump writes at most once, and returns right after it writes without reading
 /// the channel again. The target → client pump writes `TargetEof` only over `Running`, then waits
-/// for the end of the response to be acknowledged (`until_delivered`), and writes a teardown only as
-/// it leaves that wait. So a `ClientFinished` that the response pump's bound has to see is never
-/// replaced by `TargetEof`, and any other second write comes from a pump as it leaves, when nobody
-/// reads the value it replaces. That is also why the other writes are plain overwrites: a teardown
-/// is never replaced while a pump can still read it, so it is sticky for every reader there is.
+/// for the end of the response to be acknowledged (`progress::until_delivered`), and writes a
+/// teardown only as it leaves that wait. So a `ClientFinished` that the response pump's bound has
+/// to see is never replaced by `TargetEof`, and any other second write comes from a pump as it
+/// leaves, when nobody reads the value it replaces. That is also why the other writes are plain
+/// overwrites: a teardown is never replaced while a pump can still read it, so it is sticky for
+/// every reader there is.
 ///
 /// The clean endings are deliberately *not* [`Teardown`] variants. A clean FIN is not an abnormal
 /// end and must not reach the other pump as one: a teardown says which party failed, and a "the
 /// client finished" among the teardowns would have every exit arm asking whether this teardown is
 /// really a teardown. [`torn_down`] resolves only on `TornDown`, and only the [`stalled`] arms and
-/// the bound of `until_delivered` look at a clean ending.
+/// the bound on the wait for the end of the response look at a clean ending.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     /// Both directions are relaying.
@@ -268,14 +269,13 @@ async fn stalled(rx: &mut watch::Receiver<State>, other: State, budget: Duration
 }
 
 /// Resolves once the channel holds a state `ended` accepts, and stays pending for good if it never
-/// does. The first half of [`stalled`], which says why, and of the bound in `until_delivered`.
+/// does. The first half of [`stalled`], which says why, and of the bound on the wait for the end of
+/// the response.
 async fn ended_by(rx: &mut watch::Receiver<State>, ended: impl Fn(State) -> bool) {
     while !ended(*rx.borrow_and_update()) {
-        if rx.changed().await.is_err() {
-            // The sender outlives both pumps, so this cannot actually fail. A closed channel is no
-            // ending, so arm nothing.
-            return std::future::pending().await;
-        }
+        rx.changed()
+            .await
+            .expect("the sender lives in `relay` and outlives both pumps");
     }
 }
 
@@ -661,7 +661,7 @@ fn client_aborted(error: &StreamError, state: &watch::Sender<State>) {
 /// accepted.
 ///
 /// `quic` is the connection the request stream is on, whose count of acknowledgements bounds the
-/// wait at the end (`until_delivered`).
+/// wait at the end (`progress::until_delivered`).
 async fn target_to_client(
     mut writer: Writer,
     mut tcp_read: OwnedReadHalf,
@@ -704,10 +704,9 @@ async fn target_to_client(
                     Some(code) => debug!(code, "client stopped reading the tunnel"),
                     None => debug!(%error, "the response direction ended under the tunnel"),
                 }
-                // The same close the other client-abort paths arm. `abort_target` records what the
-                // two stacks make of it on a socket already in FIN_WAIT_2.
-                abort_target(tcp_read.as_ref());
-                state.send_replace(State::TornDown(Teardown::ClientAbort));
+                // `abort_target` records what the two stacks make of the close on a socket already
+                // in FIN_WAIT_2.
+                client_left(tcp_read.as_ref(), state);
                 return;
             }
         };
@@ -734,23 +733,59 @@ async fn target_to_client(
                     debug!(%error, "failed to finish the response stream");
                     return;
                 }
-                // The tunnel is not over until the client has the end of the answer, because a
-                // drain closes the connection once its last tunnel is over; see `until_delivered`.
-                let delivered = until_delivered(
-                    &mut stopped,
-                    &mut teardown_rx,
-                    &mut half_close_rx,
-                    budget,
-                    quic,
-                );
-                match delivered.await {
-                    Delivery::Done => return,
-                    Delivery::Abandoned => {
-                        abort_target(tcp_read.as_ref());
-                        state.send_replace(State::TornDown(Teardown::ClientAbort));
+                // The tunnel is not over until the client has the end of the answer; see
+                // `progress::until_delivered`. Until the upload pump returns, it holds the tunnel
+                // open anyway, so the silence bound waits for the client's FIN or a target error.
+                // A target error does not end the wait: the answer is whole, and the drain would
+                // otherwise close the connection under its tail.
+                let upload_over = |now| {
+                    matches!(
+                        now,
+                        State::ClientFinished | State::TornDown(Teardown::TargetError)
+                    )
+                };
+                let delivered = tokio::select! {
+                    biased;
+                    // A client abort ends the wait, and the upload pump has put it on its own
+                    // half. A target error does not match, and disables the arm: the upload pump
+                    // writes once, so no client abort can follow it.
+                    Teardown::ClientAbort = torn_down(&mut teardown_rx) => return,
+                    delivered = progress::until_delivered(
+                        stopped.as_mut(),
+                        ended_by(&mut half_close_rx, upload_over),
+                        quic,
+                        budget,
+                    ) => delivered,
+                };
+                match delivered {
+                    Delivery::Acknowledged => return,
+                    Delivery::Stopped(error) => {
+                        match h3api::peer_reset_code(&error) {
+                            Some(code) => debug!(
+                                code,
+                                "client stopped reading the tunnel before its end arrived"
+                            ),
+                            None => debug!(
+                                %error,
+                                "the connection ended before the end of the tunnel arrived"
+                            ),
+                        }
+                        client_left(tcp_read.as_ref(), state);
                         return;
                     }
-                    Delivery::Stalled => break raise(state, Teardown::ClientAbort),
+                    // Not `client_left`, so that nobody merges the two. This exit alone resets the
+                    // stream itself, with H3_REQUEST_CANCELLED: at the others the client stopped
+                    // the stream, which quinn answers with a reset under the client's code, or the
+                    // connection is gone. And it alone leaves the target unarmed, which costs
+                    // nothing: after the client's FIN both FINs crossed at least a budget ago, and
+                    // after a target error the drop of `UploadHalf` armed the reset already.
+                    Delivery::Silent => {
+                        debug!(
+                            timeout_secs = budget.as_secs(),
+                            "nothing reached the client of the end of the tunnel, cutting it"
+                        );
+                        break raise(state, Teardown::ClientAbort);
+                    }
                 }
             }
             Ok(_) => {
@@ -788,14 +823,12 @@ async fn target_to_client(
                 };
 
                 if let Err(error) = sent {
+                    // A send fails with the client's code on its STOP_SENDING.
                     match h3api::peer_reset_code(&error) {
-                        Some(code) => debug!(code, "client reset the tunnel"),
+                        Some(code) => debug!(code, "client stopped reading the tunnel"),
                         None => debug!(%error, "sending to the client failed"),
                     }
-                    // A client abort: the target connection is closed with a reset. The other pump
-                    // does the dropping; this only decides how the socket closes.
-                    abort_target(tcp_read.as_ref());
-                    state.send_replace(State::TornDown(Teardown::ClientAbort));
+                    client_left(tcp_read.as_ref(), state);
                     return;
                 }
                 carried.fetch_add(
@@ -818,81 +851,15 @@ async fn target_to_client(
     writer.reset(reason.code());
 }
 
-/// How the wait for the client to acknowledge a finished response ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Delivery {
-    /// Nothing more is owed on the response: the client acknowledged every byte and the FIN, or it
-    /// aborted the tunnel and the other pump put that on its own half.
-    Done,
-    /// The client stopped the response stream, or the connection ended, before the client had
-    /// acknowledged all of it.
-    Abandoned,
-    /// The upload pump had returned, and then a whole budget passed in which no acknowledgement
-    /// arrived from the client (`tunnel::progress`).
-    Stalled,
-}
-
-/// Waits until the client has acknowledged the response stream that was just finished, and says
-/// how the wait ended.
+/// Ends the response direction after the client left it: the client stopped reading, or the
+/// connection under the stream ended.
 ///
-/// `finish` only queues the FIN. What the stream still holds, the FIN and up to a send window of
-/// data, is the transport's to deliver, and the transport sends nothing more once the connection is
-/// closed. A drain closes the connection as soon as its last tunnel ends, so a tunnel that ended at
-/// the `finish` could lose the end of its answer. The tunnel ends here instead, once quinn reports
-/// the stream acknowledged or stopped through the `stopped` future the pump already holds.
-///
-/// Before the upload pump returns it is the watchdog, and it already holds the tunnel slot for as
-/// long as the client keeps its upload open. A client abort it raises ends the wait. A failure of
-/// the target it meets does not: the response was finished cleanly, so the target failing on the
-/// other side says nothing about it, and the drain would otherwise close the connection under its
-/// tail.
-///
-/// From the client's FIN or that failure on, the wait is bounded by silence, not by its length: it
-/// ends when a whole `budget` has passed in which no acknowledgement arrived from the client
-/// (`tunnel::progress` gives the signal and what it does in each case), and the caller then resets
-/// the stream as a stalled write is reset. A tail that is still arriving on a slow path is not cut,
-/// however many budgets it takes.
-async fn until_delivered<F: Future<Output = StreamError>>(
-    stopped: &mut Pin<&mut F>,
-    teardown_rx: &mut watch::Receiver<State>,
-    half_close_rx: &mut watch::Receiver<State>,
-    budget: Duration,
-    quic: &quicapi::Connection,
-) -> Delivery {
-    tokio::select! {
-        biased;
-        // A target error does not match, and disables the arm: the upload pump writes once, so no
-        // client abort can follow it.
-        Teardown::ClientAbort = torn_down(teardown_rx) => Delivery::Done,
-        error = stopped.as_mut() => match error {
-            // What `Writer::stopped` makes of a finished stream that the client acknowledged whole.
-            StreamError::Local(_) => Delivery::Done,
-            error => {
-                match h3api::peer_reset_code(&error) {
-                    Some(code) => {
-                        debug!(code, "client stopped reading the tunnel before its end arrived");
-                    }
-                    None => {
-                        debug!(%error, "the connection ended before the end of the tunnel arrived");
-                    }
-                }
-                Delivery::Abandoned
-            }
-        },
-        () = async {
-            let upload_over = |now| {
-                matches!(now, State::ClientFinished | State::TornDown(Teardown::TargetError))
-            };
-            ended_by(half_close_rx, upload_over).await;
-            progress::silent_for(quic, budget).await;
-        } => {
-            debug!(
-                timeout_secs = budget.as_secs(),
-                "nothing reached the client of the end of the tunnel, cutting it"
-            );
-            Delivery::Stalled
-        }
-    }
+/// The two halves of RFC 9114 §4.4's answer, kept together (quoted at [`abort_target`]): the
+/// target connection is closed with a reset, and the other pump is torn down as a client abort.
+/// The other pump does the dropping; this only decides how the socket closes.
+fn client_left(tcp: &TcpStream, state: &watch::Sender<State>) {
+    abort_target(tcp);
+    state.send_replace(State::TornDown(Teardown::ClientAbort));
 }
 
 /// Readies the empty `buf` for one read: offers it a full-sized window, allocating a block at a
@@ -936,10 +903,10 @@ pub(crate) fn ready_for_read(buf: &mut BytesMut) {
 /// disturb anything still in flight.
 ///
 /// Armed by `UploadHalf`'s drop for every ending of the upload pump but the client's FIN (D45), by
-/// the four client-abort arms of `target_to_client`, and by `Reached`'s drop for a 200 that did
-/// not land after the target connected, a task ended during that write included, which happens only
-/// with `[limits] answer_before_connect` off. With it on, a 200 that does not land starts no
-/// connect at all. The two clean endings never arm it.
+/// [`client_left`] and the half-close bound of `target_to_client`, and by `Reached`'s drop for a
+/// 200 that did not land after the target connected, a task ended during that write included,
+/// which happens only with `[limits] answer_before_connect` off. With it on, a 200 that does not
+/// land starts no connect at all. The two clean endings never arm it.
 ///
 /// On the FIN-then-stalled-client path the kernel decides whether the reset is sent. The clean FIN
 /// went to the target when the client half-closed, so the socket is in FIN_WAIT_2 when the tunnel
@@ -977,13 +944,10 @@ async fn torn_down(teardown_rx: &mut watch::Receiver<State>) -> Teardown {
         if let State::TornDown(reason) = *teardown_rx.borrow_and_update() {
             return reason;
         }
-        // The sender outlives both pumps, so this cannot actually fail; treat a closed channel as a
-        // teardown anyway. Reported as a client abort, which is the reason that blames nothing: no
-        // pump saw the target fail, so the waking half is cancelled rather than told there was an
-        // error upstream.
-        if teardown_rx.changed().await.is_err() {
-            return Teardown::ClientAbort;
-        }
+        teardown_rx
+            .changed()
+            .await
+            .expect("the sender lives in `relay` and outlives both pumps");
     }
 }
 

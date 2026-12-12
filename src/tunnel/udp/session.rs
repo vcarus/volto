@@ -20,7 +20,8 @@ use super::path::DatagramPath;
 use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::datagram::{self, Count, MAX_UDP_PAYLOAD};
 use crate::h3api::{self, DatagramReceiver, Reader, Stream, Writer};
-use crate::tunnel::{Context, ended, progress};
+use crate::tunnel::progress::{self, Delivery};
+use crate::tunnel::{Context, ended};
 
 /// What one UDP session carried, and the `udp session closed` line that reports it (D127).
 ///
@@ -155,13 +156,13 @@ pub(super) struct Session<'a> {
     ctx: &'a Context,
 }
 
-/// What a single step of the session loop decided.
+/// What a single step of the session loop decided, and how the session ended if it did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     /// Keep going.
     Continue,
     /// The session is over; close the request stream tidily.
-    Stop,
+    Stop(Ended),
     /// The session is over and the request stream has **already been reset**, with the code carried
     /// here.
     ///
@@ -171,7 +172,7 @@ enum Step {
     /// The code travels with the verdict so that the STOP_SENDING sent on the way out can carry it
     /// too. Only [`Session::abort`] builds this value, and it resets the sending half with the code
     /// first, so the receiving half ends with the same one.
-    Aborted(h3api::Code),
+    Aborted(Ended, h3api::Code),
 }
 
 /// How many events one wake of a session handles from the source that woke it before the session
@@ -376,7 +377,7 @@ impl<'a> Session<'a> {
         let idle = tokio::time::sleep_until(self.deadline);
         tokio::pin!(idle);
 
-        loop {
+        let ended = loop {
             // The deadline covers *waiting for* one of the three sources, or for the stop, and
             // nothing else; all four awaits below are cancel-safe. Handling the event is outside
             // it. "The idle deadline" above says why.
@@ -400,8 +401,7 @@ impl<'a> Session<'a> {
                     timeout_secs = self.ctx.stall_budget.as_secs(),
                     "udp session idle timeout"
                 );
-                self.record.ended = Some(Ended::IdleTimeout);
-                break;
+                break Ended::IdleTimeout;
             };
 
             // What else the source that woke the session already has ready is handled before the
@@ -428,87 +428,74 @@ impl<'a> Session<'a> {
 
             match step {
                 Step::Continue => {}
-                Step::Stop => break,
+                Step::Stop(ended) => break ended,
                 // Stop the receiving half with the code the sending half was reset with. Dropping
                 // the `Reader` would send code 0, which is no HTTP/3 error code, and RFC 9114 §8
                 // says: "Because new error codes can be defined without negotiation (see Section
                 // 9), use of an error code in an unexpected context or receipt of an unknown error
                 // code MUST be treated as equivalent to H3_NO_ERROR."
-                Step::Aborted(code) => {
+                Step::Aborted(ended, code) => {
+                    self.record.ended = Some(ended);
                     self.reader.stop_receiving(code);
                     return;
                 }
             }
-        }
+        };
 
         // RFC 9298 §3.1: closing the UDP socket and closing the request stream go together. The
         // socket closes when `self` drops; the stream needs saying explicitly.
         self.reader.stop_receiving(h3api::Code::H3_NO_ERROR);
-        if let Err(error) = self.writer.finish() {
-            debug!(stream_id, %error, "failed to finish the connect-udp stream");
-            return;
-        }
-        self.until_delivered().await;
+        let ended = match self.writer.finish() {
+            Ok(()) => self.until_delivered(ended).await,
+            Err(error) => {
+                debug!(stream_id, %error, "failed to finish the connect-udp stream");
+                ended
+            }
+        };
+        self.record.ended = Some(ended);
     }
 
-    /// Waits until the client has acknowledged the request stream that was just finished, or until
-    /// a whole `udp_session_timeout` has passed in which no acknowledgement arrived from the
-    /// client.
+    /// Waits until the client has acknowledged the request stream that was just finished, and says
+    /// how the session ended. The wait is `progress::until_delivered`, which the TCP relay shares.
     ///
-    /// `finish` only queues the FIN. What the stream still holds, the FIN and on the capsule path
-    /// the last DATAGRAM capsules, is the transport's to deliver, and the transport sends nothing
-    /// more once the connection is closed. A drain closes the connection as soon as its last
-    /// session ends, so a session that ended at the `finish` could lose the end of what it sent.
-    /// The TCP relay waits the same way (`tcp::relay::until_delivered`).
+    /// What the stream still holds is the FIN, and on the capsule path the last DATAGRAM capsules,
+    /// as many as the client's credit allowed. The silence bound runs from the start of the wait,
+    /// because the session has stopped reading the client already. A lapsed wait is reset as a
+    /// lapsed capsule write is. A fresh `stopped` rather than the one `run` keeps, which may have
+    /// resolved already, and a resolved future is not polled again.
     ///
-    /// A fresh `stopped` rather than the one `run` keeps, which may have resolved already, and a
-    /// resolved future is not polled again. Any ending of it ends the wait: an acknowledgement, the
-    /// client's STOP_SENDING, or the end of the connection. The bound is silence on the connection,
-    /// as in the TCP relay, and `tunnel::progress` gives the signal and what it does in each case.
-    /// It is a bound on silence rather than on the wait's length because the capsule path can leave
-    /// as much in the stream as the client's credit allowed. A lapsed wait is reset as a lapsed
-    /// capsule write is.
-    ///
-    /// The acknowledgement and the client's STOP_SENDING keep the session's ending. After the end
+    /// The acknowledgement and the client's STOP_SENDING keep the session's `ended`. After the end
     /// of the session the server owes the client nothing but the end of the stream, so a client
     /// that stops reading there has lost nothing, and `bauta` ends every flow that way. The silence
-    /// bound and the end of the connection replace the ending with the client abort, the one a
-    /// lapsed capsule write records: the client did not take the end of the session. The ending is
-    /// held back meanwhile, so that a task ended from outside during the wait is reported as cut,
-    /// as a TCP tunnel's is.
-    async fn until_delivered(&mut self) {
-        let ended = self.record.ended.take();
-        let delivered = self.writer.stopped();
-        let silent = progress::silent_for(&self.ctx.quic, self.ctx.stall_budget);
-        tokio::select! {
-            biased;
-            error = delivered => {
-                // `Local` is what `Writer::stopped` makes of a finished stream that the client
-                // acknowledged whole. `RemoteTerminate` is the client's STOP_SENDING, which after
-                // the session's end gives up nothing but the end of the stream.
-                if matches!(
-                    error,
-                    h3api::StreamError::Local(_) | h3api::StreamError::RemoteTerminate { .. }
-                ) {
-                    self.record.ended = ended;
-                    return;
-                }
+    /// bound and the end of the connection replace it with the client abort, the one a lapsed
+    /// capsule write records: the client did not take the end of the session. The record is unset
+    /// during the wait, so a task ended from outside then is reported as cut, as a TCP tunnel's is.
+    async fn until_delivered(&mut self, ended: Ended) -> Ended {
+        let stream_id = self.stream_id;
+        let budget = self.ctx.stall_budget;
+        let ready = std::future::ready(());
+        match progress::until_delivered(self.writer.stopped(), ready, &self.ctx.quic, budget).await
+        {
+            Delivery::Acknowledged
+            | Delivery::Stopped(h3api::StreamError::RemoteTerminate { .. }) => ended,
+            Delivery::Stopped(error) => {
                 debug!(
-                    stream_id = self.stream_id,
+                    stream_id,
                     %error,
                     "the connect-udp stream ended before its end was acknowledged"
                 );
+                Ended::ClientAbort
             }
-            () = silent => {
+            Delivery::Silent => {
                 debug!(
-                    stream_id = self.stream_id,
-                    timeout_secs = self.ctx.stall_budget.as_secs(),
+                    stream_id,
+                    timeout_secs = budget.as_secs(),
                     "nothing reached the client of the end of the connect-udp stream, resetting it"
                 );
                 self.writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
+                Ended::ClientAbort
             }
         }
-        self.record.ended = Some(Ended::ClientAbort);
     }
 
     /// Handles one event from one of the three sources, or the stop.
@@ -521,10 +508,7 @@ impl<'a> Session<'a> {
             // Unreachable: `DatagramReceiver::recv` does not return `None` while the receiver
             // exists, and the session owns `inbound`. Handled rather than asserted, as an ending
             // neither peer chose, so the record calls it a cut.
-            Event::Inbound(None) => {
-                self.record.ended = Some(Ended::Cut);
-                Step::Stop
-            }
+            Event::Inbound(None) => Step::Stop(Ended::Cut),
             Event::Socket(Ok(len)) => self.forward_to_client(packets, len).await,
             Event::Socket(Err(error)) => {
                 let per_packet = is_per_packet_error(&error);
@@ -537,8 +521,7 @@ impl<'a> Session<'a> {
                 if per_packet {
                     Step::Continue
                 } else {
-                    self.record.ended = Some(Ended::TargetError);
-                    Step::Stop
+                    Step::Stop(Ended::TargetError)
                 }
             }
             Event::Stream(chunk) => self.handle_stream_chunk(chunk).await,
@@ -572,15 +555,13 @@ impl<'a> Session<'a> {
                     code = code.value(),
                     "client stopped reading the connect-udp stream"
                 );
-                self.record.ended = Some(Ended::ClientAbort);
-                self.abort(code)
+                self.abort(Ended::ClientAbort, code)
             }
             // The connection ended under the stream. The stream read reports the same ending;
             // whichever arm the wait takes, the record is the same.
             Event::Stopped(error) => {
                 debug!(stream_id = self.stream_id, %error, "connect-udp stream failed");
-                self.record.ended = Some(Ended::ClientAbort);
-                Step::Stop
+                Step::Stop(Ended::ClientAbort)
             }
         }
     }
@@ -616,11 +597,11 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Resets the sending half with `code` and ends the session with [`Step::Aborted`] carrying the
-    /// same code.
-    fn abort(&mut self, code: h3api::Code) -> Step {
+    /// Resets the sending half with `code` and ends the session with [`Step::Aborted`] carrying
+    /// `ended` and the same code.
+    fn abort(&mut self, ended: Ended, code: h3api::Code) -> Step {
         self.writer.reset(code);
-        Step::Aborted(code)
+        Step::Aborted(ended, code)
     }
 
     /// Pushes the idle deadline out by one timeout from now.
@@ -650,8 +631,7 @@ impl<'a> Session<'a> {
             length,
             "client sent an oversized UDP payload, aborting the session"
         );
-        self.record.ended = Some(Ended::Malformed);
-        self.abort(h3api::Code::H3_DATAGRAM_ERROR)
+        self.abort(Ended::Malformed, h3api::Code::H3_DATAGRAM_ERROR)
     }
 
     /// Forwards a payload received from the client to the target.
@@ -695,8 +675,7 @@ impl<'a> Session<'a> {
                         "the connection's unanswered packet budget is spent, closing this session"
                     ),
                 }
-                self.record.ended = Some(Ended::UnansweredBudget);
-                return self.abort(h3api::Code::H3_REQUEST_CANCELLED);
+                return self.abort(Ended::UnansweredBudget, h3api::Code::H3_REQUEST_CANCELLED);
             }
 
             *remaining -= 1;
@@ -726,8 +705,7 @@ impl<'a> Session<'a> {
                     %error,
                     "failed to send to the target"
                 );
-                self.record.ended = Some(Ended::TargetError);
-                Step::Stop
+                Step::Stop(Ended::TargetError)
             }
         }
     }
@@ -783,8 +761,7 @@ impl<'a> Session<'a> {
                     %error,
                     "failed to send a DATAGRAM capsule"
                 );
-                self.record.ended = Some(Ended::ClientAbort);
-                Step::Stop
+                Step::Stop(Ended::ClientAbort)
             }
             Err(_elapsed) => {
                 debug!(
@@ -792,8 +769,7 @@ impl<'a> Session<'a> {
                     timeout_secs = self.ctx.stall_budget.as_secs(),
                     "client stopped reading the capsule stream, resetting it"
                 );
-                self.record.ended = Some(Ended::ClientAbort);
-                self.abort(h3api::Code::H3_REQUEST_CANCELLED)
+                self.abort(Ended::ClientAbort, h3api::Code::H3_REQUEST_CANCELLED)
             }
         }
     }
@@ -834,9 +810,8 @@ impl<'a> Session<'a> {
                         }
                         Err(error) => {
                             debug!(stream_id, %error, "malformed capsule");
-                            self.record.ended = Some(Ended::Malformed);
                             // `capsule::Error` says which code each error draws, and why.
-                            return self.abort(error.code());
+                            return self.abort(Ended::Malformed, error.code());
                         }
                     }
                 }
@@ -845,8 +820,7 @@ impl<'a> Session<'a> {
             Ok(None) => {
                 if self.decoder.at_capsule_boundary() {
                     debug!(stream_id, "client closed the connect-udp stream");
-                    self.record.ended = Some(Ended::Finished);
-                    Step::Stop
+                    Step::Stop(Ended::Finished)
                 } else {
                     // RFC 9297 §3.3: a stream carrying capsules that "is terminated cleanly [...]
                     // and the last Capsule on the stream was truncated [...] MUST be treated as if
@@ -854,8 +828,7 @@ impl<'a> Session<'a> {
                     // to RFC 9114 §4.1.2, where a malformed message "MUST be treated as a stream
                     // error of type H3_MESSAGE_ERROR".
                     debug!(stream_id, "connect-udp stream ended mid-capsule");
-                    self.record.ended = Some(Ended::Malformed);
-                    self.abort(h3api::Code::H3_MESSAGE_ERROR)
+                    self.abort(Ended::Malformed, h3api::Code::H3_MESSAGE_ERROR)
                 }
             }
             Err(error) => {
@@ -863,8 +836,7 @@ impl<'a> Session<'a> {
                     Some(code) => debug!(stream_id, code, "client reset the connect-udp stream"),
                     None => debug!(stream_id, %error, "connect-udp stream failed"),
                 }
-                self.record.ended = Some(Ended::ClientAbort);
-                Step::Stop
+                Step::Stop(Ended::ClientAbort)
             }
         }
     }

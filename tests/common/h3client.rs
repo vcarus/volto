@@ -733,7 +733,7 @@ pub fn ends_cleanly<'a>(
 ) -> impl Future<Output = ()> + 'a {
     let caller = Location::caller();
     async move {
-        let ended = tokio::time::timeout(super::TIMEOUT, read_past_data(stream))
+        let ended = tokio::time::timeout(super::TIMEOUT, read_into(stream, &mut Vec::new()))
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -749,12 +749,40 @@ pub fn ends_cleanly<'a>(
     }
 }
 
-/// Reads `stream` until it ends, passing over every chunk of data: `Ok` for a clean end of stream,
-/// the error for any other end.
+/// Reads `stream` to its end and asserts that it carried `answer` and ended with the server's FIN.
+#[track_caller]
+pub fn arrives_whole<'a>(
+    stream: &'a mut ClientStream,
+    answer: &'a [u8],
+    what: &'static str,
+) -> impl Future<Output = ()> + 'a {
+    let caller = Location::caller();
+    async move {
+        let mut received = Vec::with_capacity(answer.len());
+        let ended = tokio::time::timeout(super::TIMEOUT, read_into(stream, &mut received)).await;
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "{what}, awaited at {caller}, must end with the server's FIN; got {} of {} bytes, \
+             then: {ended:?}",
+            received.len(),
+            answer.len()
+        );
+        assert!(
+            received == answer,
+            "{what}, awaited at {caller}, arrived altered"
+        );
+    }
+}
+
+/// Reads `stream` until it ends, adding every chunk of data to `received`: `Ok` for a clean end of
+/// stream, the error for any other end.
 ///
-/// The read behind [`ends_cleanly`] and [`ends_with_reset`], which judge the two kinds of end.
-async fn read_past_data(stream: &mut ClientStream) -> Result<(), StreamError> {
-    while stream.recv_data().await?.is_some() {}
+/// The read behind [`ends_cleanly`], [`ends_with_reset`] and [`arrives_whole`], which judge the
+/// kinds of end.
+async fn read_into(stream: &mut ClientStream, received: &mut Vec<u8>) -> Result<(), StreamError> {
+    while let Some(data) = stream.recv_data().await? {
+        received.extend_from_slice(&data);
+    }
     Ok(())
 }
 
@@ -875,7 +903,7 @@ pub fn ends_with_reset<'a>(
 ) -> impl Future<Output = ()> + 'a {
     let caller = Location::caller();
     async move {
-        let ended = tokio::time::timeout(super::TIMEOUT, read_past_data(stream))
+        let ended = tokio::time::timeout(super::TIMEOUT, read_into(stream, &mut Vec::new()))
             .await
             .unwrap_or_else(|_| {
                 panic!(

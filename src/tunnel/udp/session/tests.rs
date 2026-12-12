@@ -434,7 +434,10 @@ fn a_burst_is_bounded_and_ends_with_the_session() {
     assert_eq!(taken + 1, BURST, "a burst handles {BURST} events in all");
     assert!(!burst_continues(BURST, Step::Continue));
 
-    for over in [Step::Stop, Step::Aborted(h3api::Code::H3_REQUEST_CANCELLED)] {
+    for over in [
+        Step::Stop(Ended::Finished),
+        Step::Aborted(Ended::ClientAbort, h3api::Code::H3_REQUEST_CANCELLED),
+    ] {
         assert!(
             !burst_continues(1, over),
             "{over:?} must end the burst after the event that produced it"

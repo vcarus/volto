@@ -8,8 +8,8 @@
 //! socket as its peer, so a line the server logs for it names [`Forwarder::server_side`], which is
 //! [`Forwarder::addr`].
 //!
-//! [`half_closed_tunnel`] opens a TCP tunnel through a forwarder, for the tests of how its end is
-//! delivered.
+//! [`tunnel_via`] opens a TCP tunnel through a forwarder, and [`half_closed_tunnel`] one whose
+//! client has finished its half, for the tests of how its end is delivered.
 
 use std::net::SocketAddr;
 use std::panic::Location;
@@ -64,6 +64,8 @@ pub struct Forwarder {
     /// The least time in microseconds between two datagrams from the server as they are carried, or
     /// 0 for no such limit; see [`Forwarder::slow_to_client`].
     gap_micros: Arc<AtomicU64>,
+    /// The longest time in microseconds `slow_to_client` held a datagram back.
+    longest_hold_micros: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -79,10 +81,12 @@ impl Forwarder {
         let record: Record = Arc::new(Mutex::new(Vec::new()));
         let cut = Arc::new(AtomicBool::new(false));
         let gap_micros = Arc::new(AtomicU64::new(0));
+        let longest_hold_micros = Arc::new(AtomicU64::new(0));
         let relay = udp_relay(server, {
             let record = record.clone();
             let cut = cut.clone();
             let gap_micros = gap_micros.clone();
+            let longest_hold_micros = longest_hold_micros.clone();
             let mut first_to_client: Option<Instant> = None;
             // When the last datagram held back by `slow_to_client` is carried.
             let mut last_release: Option<Instant> = None;
@@ -114,6 +118,8 @@ impl Forwarder {
                     let now = Instant::now();
                     let at = last_release.map_or(now, |last| (last + gap).max(now));
                     last_release = Some(at);
+                    let hold = u64::try_from((at - now).as_micros()).unwrap_or(u64::MAX);
+                    longest_hold_micros.fetch_max(hold, Ordering::Relaxed);
                     Relayed::ForwardAt(at)
                 } else {
                     Relayed::Forward
@@ -127,6 +133,7 @@ impl Forwarder {
             record,
             cut,
             gap_micros,
+            longest_hold_micros,
             task: relay.task,
         }
     }
@@ -150,6 +157,12 @@ impl Forwarder {
         self.gap_micros.store(micros, Ordering::Relaxed);
     }
 
+    /// The longest time a datagram from the server waited in the queue of
+    /// [`Forwarder::slow_to_client`] before it was carried.
+    pub fn longest_hold(&self) -> Duration {
+        Duration::from_micros(self.longest_hold_micros.load(Ordering::Relaxed))
+    }
+
     /// Every datagram so far, in the order the forwarder read them.
     pub fn recorded(&self) -> Vec<(Direction, Vec<u8>)> {
         self.record.lock().expect("the record").clone()
@@ -165,40 +178,82 @@ impl Forwarder {
     }
 }
 
-/// A TCP tunnel on `server` through a new forwarder, with the client's FIN already carried to the
-/// target: the client, its request stream, the forwarder, and the target's end of the connection.
+/// A TCP tunnel on `server` through a new forwarder: the client, its request stream, the
+/// forwarder, and the target's end of the connection.
+#[track_caller]
+pub fn tunnel_via(
+    server: &TestServer,
+) -> impl Future<Output = (H3Client, ClientStream, Forwarder, TcpStream)> + '_ {
+    tunnel_via_at(server, Location::caller())
+}
+
+async fn tunnel_via_at(
+    server: &TestServer,
+    caller: &'static Location<'static>,
+) -> (H3Client, ClientStream, Forwarder, TcpStream) {
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut client = H3Client::connect_via(server, forwarder.addr).await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the target");
+    let authority = listener
+        .local_addr()
+        .expect("the target's address")
+        .to_string();
+    let stream = open_tcp_tunnel_at(&mut client, &authority, caller).await;
+    let (target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
+        .await
+        .unwrap_or_else(|_| panic!("the server connects to the target, at {caller}"))
+        .expect("accept the server's connection");
+    (client, stream, forwarder, target)
+}
+
+/// Finishes the client's half of `stream`, which has sent nothing, and returns once the `target`
+/// has read the FIN and the server has acknowledged it.
 ///
-/// The target reading the client's FIN proves the server has carried it, so the client -> target
-/// direction has ended cleanly and the bound on the wait for the end of the answer is armed.
+/// The target reading the FIN proves the server has carried it, so the client -> target direction
+/// has ended cleanly and the bound on the wait for the end of the answer is armed. Once the server
+/// has acknowledged the FIN, the client has nothing left to send again.
+#[track_caller]
+pub fn finish_carried<'a>(
+    stream: &'a mut ClientStream,
+    target: &'a mut TcpStream,
+) -> impl Future<Output = ()> + 'a {
+    finish_carried_at(stream, target, Location::caller())
+}
+
+async fn finish_carried_at(
+    stream: &mut ClientStream,
+    target: &mut TcpStream,
+    caller: &'static Location<'static>,
+) {
+    stream.finish().expect("finish the request stream");
+    let mut upload = Vec::new();
+    tokio::time::timeout(TIMEOUT, target.read_to_end(&mut upload))
+        .await
+        .unwrap_or_else(|_| panic!("the target reads the client's FIN, at {caller}"))
+        .expect("read the client's upload");
+    assert!(upload.is_empty(), "the client sent nothing, at {caller}");
+
+    // quinn's `Ok(None)`: the server acknowledged every byte and the FIN.
+    let acknowledged = tokio::time::timeout(TIMEOUT, stream.stopped())
+        .await
+        .unwrap_or_else(|_| panic!("the server acknowledges the client's FIN, at {caller}"));
+    assert!(
+        matches!(acknowledged, Ok(None)),
+        "the server must acknowledge the client's FIN, not {acknowledged:?}, at {caller}"
+    );
+}
+
+/// A [`tunnel_via`] whose client has finished its half ([`finish_carried`]).
 #[track_caller]
 pub fn half_closed_tunnel(
     server: &TestServer,
 ) -> impl Future<Output = (H3Client, ClientStream, Forwarder, TcpStream)> + '_ {
     let caller = Location::caller();
     async move {
-        let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
-        let mut client = H3Client::connect_via(server, forwarder.addr).await;
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind the target");
-        let authority = listener
-            .local_addr()
-            .expect("the target's address")
-            .to_string();
-        let mut stream = open_tcp_tunnel_at(&mut client, &authority, caller).await;
-        let (mut target, _) = tokio::time::timeout(TIMEOUT, listener.accept())
-            .await
-            .unwrap_or_else(|_| panic!("the server connects to the target, at {caller}"))
-            .expect("accept the server's connection");
-
-        stream.finish().expect("finish the request stream");
-        let mut upload = Vec::new();
-        tokio::time::timeout(TIMEOUT, target.read_to_end(&mut upload))
-            .await
-            .unwrap_or_else(|_| panic!("the target reads the client's FIN, at {caller}"))
-            .expect("read the client's upload");
-        assert!(upload.is_empty(), "the client sent nothing, at {caller}");
-
+        let (client, mut stream, forwarder, mut target) = tunnel_via_at(server, caller).await;
+        finish_carried_at(&mut stream, &mut target, caller).await;
         (client, stream, forwarder, target)
     }
 }
