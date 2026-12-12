@@ -1,6 +1,6 @@
 //! A UDP forwarder between one client and a server, which records every datagram it carries in both
-//! directions, can lose some of them once, and can lose everything the server sends for as long as
-//! a test asks it to.
+//! directions, can lose some of them once, and can lose everything the server sends, or carry it at
+//! no more than one datagram per interval, for as long as a test asks it to.
 //!
 //! A [`super::udp_relay`] with a hook that records and loses. The client sends to
 //! [`Forwarder::addr`]. The relay sends what it gets there to the server from the same socket, and
@@ -9,7 +9,7 @@
 //! [`Forwarder::addr`].
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +53,9 @@ pub struct Forwarder {
     record: Record,
     /// Whether every datagram from the server is lost; see [`Forwarder::cut_to_client`].
     cut: Arc<AtomicBool>,
+    /// The least time in microseconds between two datagrams from the server as they are carried, or
+    /// 0 for no such limit; see [`Forwarder::slow_to_client`].
+    gap_micros: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -67,10 +70,14 @@ impl Forwarder {
     pub async fn start(server: SocketAddr, loss: Loss) -> Self {
         let record: Record = Arc::new(Mutex::new(Vec::new()));
         let cut = Arc::new(AtomicBool::new(false));
+        let gap_micros = Arc::new(AtomicU64::new(0));
         let relay = udp_relay(server, {
             let record = record.clone();
             let cut = cut.clone();
+            let gap_micros = gap_micros.clone();
             let mut first_to_client: Option<Instant> = None;
+            // When the last datagram held back by `slow_to_client` is carried.
+            let mut last_release: Option<Instant> = None;
             let mut sent_to_server = 0_usize;
             move |leg, datagram| {
                 let direction = match leg {
@@ -92,8 +99,14 @@ impl Forwarder {
                             || cut.load(Ordering::Relaxed)
                     }
                 };
+                let gap = Duration::from_micros(gap_micros.load(Ordering::Relaxed));
                 if lost {
                     Relayed::Drop
+                } else if leg == Leg::FromServer && !gap.is_zero() {
+                    let now = Instant::now();
+                    let at = last_release.map_or(now, |last| (last + gap).max(now));
+                    last_release = Some(at);
+                    Relayed::ForwardAt(at)
                 } else {
                     Relayed::Forward
                 }
@@ -105,6 +118,7 @@ impl Forwarder {
             server_side: relay.addr,
             record,
             cut,
+            gap_micros,
             task: relay.task,
         }
     }
@@ -116,6 +130,16 @@ impl Forwarder {
     /// server sends it again once the cut is lifted.
     pub fn cut_to_client(&self, cut: bool) {
         self.cut.store(cut, Ordering::Relaxed);
+    }
+
+    /// Carries the datagrams from the server at no more than one per `gap`, in order, holding back
+    /// the ones that come faster, until called again with `None`.
+    ///
+    /// A slow path with a long queue in front of it: nothing is lost, and every byte arrives in the
+    /// end, at about one datagram per `gap`.
+    pub fn slow_to_client(&self, gap: Option<Duration>) {
+        let micros = gap.map_or(0, |gap| u64::try_from(gap.as_micros()).unwrap_or(u64::MAX));
+        self.gap_micros.store(micros, Ordering::Relaxed);
     }
 
     /// Every datagram so far, in the order the forwarder read them.

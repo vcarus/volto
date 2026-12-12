@@ -335,13 +335,17 @@ pub(super) mod faults {
     }
 }
 
-/// The server's halves of a request stream whose client has sent `wire` and not finished, the
-/// proxy's end of a loopback TCP connection, and the target's end. The client's connection and
-/// stream are returned so that they stay open.
+/// The server's halves of a request stream whose client has sent `wire` and not finished, with the
+/// server's connection they are on, the proxy's end of a loopback TCP connection, and the target's
+/// end. The client's connection and stream are returned so that they stay open.
 async fn tunnel_and_target(
     wire: &[u8],
 ) -> (
-    (crate::h3api::Writer, crate::h3api::Reader),
+    (
+        crate::h3api::Writer,
+        crate::h3api::Reader,
+        quicapi::Connection,
+    ),
     TcpStream,
     TcpStream,
     (
@@ -356,7 +360,7 @@ async fn tunnel_and_target(
         .await
         .expect("write the client's bytes");
     let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
-    let halves = crate::h3api::tunnel_halves(server, server_send, server_recv);
+    let (writer, reader) = crate::h3api::tunnel_halves(server.clone(), server_send, server_recv);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -364,7 +368,7 @@ async fn tunnel_and_target(
     let address = listener.local_addr().expect("address");
     let (proxied, target) = tokio::join!(TcpStream::connect(address), listener.accept());
     (
-        halves,
+        (writer, reader, server),
         proxied.expect("connect"),
         target.expect("accept").0,
         (client, send, recv),
@@ -373,7 +377,11 @@ async fn tunnel_and_target(
 
 /// Runs the two pumps as `relay` does, to their end, and returns the state they left.
 async fn pump(
-    (writer, reader): (crate::h3api::Writer, crate::h3api::Reader),
+    (writer, reader, quic): (
+        crate::h3api::Writer,
+        crate::h3api::Reader,
+        quicapi::Connection,
+    ),
     proxied: TcpStream,
 ) -> State {
     let (tcp_read, tcp_write) = proxied.into_split();
@@ -383,7 +391,7 @@ async fn pump(
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             super::client_to_target(reader, tcp_write, &state, budget, &to_target),
-            super::target_to_client(writer, tcp_read, &state, budget, &to_client),
+            super::target_to_client(writer, tcp_read, &state, budget, &quic, &to_client),
         )
     })
     .await

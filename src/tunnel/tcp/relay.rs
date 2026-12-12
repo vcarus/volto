@@ -62,9 +62,12 @@
 //! open is not bounded however long a write parks, because there the other pump is still the
 //! watchdog.
 //!
-//! The wait for the client to acknowledge the end of the response is bounded the same way: one
-//! budget once the client has finished its own half, and no bound of its own before that, while
-//! the upload pump is still the watchdog and still holds the tunnel open anyway.
+//! The wait for the client to acknowledge the end of the response is bounded by the same knob in
+//! another way. Once the client has finished its own half, the wait ends when one whole budget has
+//! passed in which nothing moved towards the client (`tunnel::progress`), not when the wait itself
+//! is one budget long: what the stream holds at the `finish` can be a whole send window, and a slow
+//! path may take many budgets to deliver it. Before the client's FIN the wait has no bound of its
+//! own, while the upload pump is still the watchdog and still holds the tunnel open anyway.
 //!
 //! Nothing bounds *by time* the surviving direction parked in a read. A target that has taken the
 //! client's FIN may legitimately take minutes to answer, and a bound there would cut the
@@ -100,7 +103,8 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use crate::h3api::{self, Reader, Stream, StreamError, Writer};
-use crate::tunnel::{Context, ended};
+use crate::quicapi;
+use crate::tunnel::{Context, ended, progress};
 
 /// Smallest window a read is ever offered on the target → client relay, counting the frame header
 /// room in front of it.
@@ -258,6 +262,13 @@ enum State {
 ///
 /// Written as the same check-then-`changed` loop as [`torn_down`], for the reason given there.
 async fn stalled(rx: &mut watch::Receiver<State>, other: State, budget: Duration) {
+    other_ended(rx, other).await;
+    tokio::time::sleep(budget).await;
+}
+
+/// Resolves once the `other` clean ending is on the channel, and stays pending for good if the
+/// tunnel is torn down instead. The first half of [`stalled`], which says why.
+async fn other_ended(rx: &mut watch::Receiver<State>, other: State) {
     while *rx.borrow_and_update() != other {
         if rx.changed().await.is_err() {
             // The sender outlives both pumps, so this cannot actually fail. A closed channel is no
@@ -265,8 +276,6 @@ async fn stalled(rx: &mut watch::Receiver<State>, other: State, budget: Duration
             return std::future::pending().await;
         }
     }
-
-    tokio::time::sleep(budget).await;
 }
 
 /// Relays between the request stream and `tcp` until both directions end.
@@ -305,6 +314,7 @@ pub(super) async fn relay(authority: &str, stream: Stream, tcp: TcpStream, ctx: 
             tcp_read,
             &state,
             ctx.stall_budget,
+            &ctx.quic,
             &record.to_client
         ),
     );
@@ -648,11 +658,15 @@ fn client_aborted(error: &StreamError, state: &watch::Sender<State>) {
 
 /// Pumps target → client, adding to `carried` the payload of each frame the request stream
 /// accepted.
+///
+/// `quic` is the connection the request stream is on, whose counts bound the wait at the end
+/// (`until_delivered`).
 async fn target_to_client(
     mut writer: Writer,
     mut tcp_read: OwnedReadHalf,
     state: &watch::Sender<State>,
     budget: Duration,
+    quic: &quicapi::Connection,
     carried: &AtomicU64,
 ) {
     // Two receivers, for the reason `client_to_target` gives.
@@ -721,9 +735,14 @@ async fn target_to_client(
                 }
                 // The tunnel is not over until the client has the end of the answer, because a
                 // drain closes the connection once its last tunnel is over; see `until_delivered`.
-                match until_delivered(&mut stopped, &mut teardown_rx, &mut half_close_rx, budget)
-                    .await
-                {
+                let delivered = until_delivered(
+                    &mut stopped,
+                    &mut teardown_rx,
+                    &mut half_close_rx,
+                    budget,
+                    quic,
+                );
+                match delivered.await {
                     Delivery::Done => return,
                     Delivery::Stopped => {
                         abort_target(tcp_read.as_ref());
@@ -806,8 +825,8 @@ enum Delivery {
     Done,
     /// The client stopped the response stream before it had acknowledged all of it.
     Stopped,
-    /// The client had finished its own half and then left the end of the response unacknowledged
-    /// for a whole budget.
+    /// The client had finished its own half, and then a whole budget passed in which nothing of
+    /// the connection moved towards it (`tunnel::progress`).
     Stalled,
 }
 
@@ -820,17 +839,20 @@ enum Delivery {
 /// the `finish` could lose the end of its answer. The tunnel ends here instead, once quinn reports
 /// the stream acknowledged or stopped through the `stopped` future the pump already holds.
 ///
-/// The wait is bounded as a write is. Once the client has finished its own half, `budget` runs from
-/// the start of the wait, and on its expiry the caller resets the stream as a stalled write is
-/// reset. Before that the client -> target pump is still running and is the watchdog, and it already
-/// holds the tunnel slot for as long as the client keeps its upload open. A teardown that pump
-/// raises ends the wait and leaves the finished response to the transport, as it was left before
-/// this wait existed.
+/// The wait is bounded by silence, not by its length. Once the client has finished its own half,
+/// the wait ends when a whole `budget` has passed in which the connection sent no stream data or
+/// received no acknowledgement (`tunnel::progress` gives the signal and what it does in each case),
+/// and the caller then resets the stream as a stalled write is reset. A tail that is still arriving
+/// on a slow path is not cut, however many budgets it takes. Before the client's FIN the client ->
+/// target pump is still running and is the watchdog, and it already holds the tunnel slot for as
+/// long as the client keeps its upload open. A teardown that pump raises ends the wait and leaves
+/// the finished response to the transport, as it was left before this wait existed.
 async fn until_delivered<F: Future<Output = StreamError>>(
     stopped: &mut Pin<&mut F>,
     teardown_rx: &mut watch::Receiver<State>,
     half_close_rx: &mut watch::Receiver<State>,
     budget: Duration,
+    quic: &quicapi::Connection,
 ) -> Delivery {
     tokio::select! {
         biased;
@@ -842,10 +864,13 @@ async fn until_delivered<F: Future<Output = StreamError>>(
             }
             None => Delivery::Done,
         },
-        () = stalled(half_close_rx, State::ClientFinished, budget) => {
+        () = async {
+            other_ended(half_close_rx, State::ClientFinished).await;
+            progress::silent_for(quic, budget).await;
+        } => {
             debug!(
                 timeout_secs = budget.as_secs(),
-                "client did not acknowledge the end of the tunnel, cutting it"
+                "nothing reached the client of the end of the tunnel, cutting it"
             );
             Delivery::Stalled
         }

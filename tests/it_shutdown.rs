@@ -462,6 +462,39 @@ async fn the_drain_waits_until_the_last_answer_is_delivered() {
     server.wait_until_stopped(PROMPT_STOP).await;
 }
 
+/// The end of the last UDP session reaches the client before the drain closes the connection.
+///
+/// The session's counterpart of the test above. The client's FIN ends the session, and the server
+/// then finishes the request stream. While that happens the forwarder loses everything the server
+/// sends, so the server's FIN can only reach the client if the server sends it again once the cut
+/// is lifted, one second later. A session that ended at its `finish` lets the drain close the
+/// connection at once, and the client never reads the end of its stream.
+#[tokio::test]
+async fn the_drain_waits_until_the_end_of_the_last_session_is_delivered() {
+    use common::forwarder::{Forwarder, Loss};
+    use common::h3client::ends_cleanly;
+
+    const CUT: Duration = Duration::from_secs(1);
+
+    let mut server =
+        TestServer::start_with(&format!("shutdown_grace = 300\n{ALLOW_PRIVATE}")).await;
+    let target = spawn_udp_echo_target().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut client = H3Client::connect_via(&server, forwarder.addr).await;
+    let (_, mut stream) = open_udp_session(&mut client, &server, target).await;
+
+    server.shutdown();
+    client.await_goaway().await;
+
+    forwarder.cut_to_client(true);
+    stream.finish().expect("finish the request stream");
+    tokio::time::sleep(CUT).await;
+    forwarder.cut_to_client(false);
+
+    ends_cleanly(&mut stream, "the last session's request stream").await;
+    server.wait_until_stopped(PROMPT_STOP).await;
+}
+
 /// A DATA frame (RFC 9114 §7.2.1) carrying `payload`.
 fn frame_data(payload: &[u8]) -> Vec<u8> {
     common::rawstream::frame(0x00, payload)

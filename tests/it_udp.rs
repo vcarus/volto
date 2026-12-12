@@ -1403,6 +1403,43 @@ async fn a_client_that_stops_reading_capsules_gets_the_stream_reset() {
     let (_, _second) = open_udp_session(&mut client, &server, echo).await;
 }
 
+/// A session that has ended and finished its request stream waits for the client to acknowledge
+/// that end, and a client that acknowledges nothing for one budget gets the stream reset instead.
+///
+/// The forwarder loses everything the server sends from a moment after the session opened, once the
+/// client has nothing left to send again, so the client sends nothing while the cut lasts. The
+/// session idles out one budget after it opened, finishes its stream, and waits. One budget of that
+/// wait passes with no acknowledgement, and the server resets the stream. The cut is lifted after
+/// three budgets. A server that has given up by then sends the reset; one still waiting sends the
+/// FIN.
+#[tokio::test]
+async fn a_session_end_that_nothing_acknowledges_is_reset() {
+    use common::forwarder::{Forwarder, Loss};
+
+    /// The one-second `udp_session_timeout` the server is started with.
+    const BUDGET: Duration = Duration::from_secs(1);
+    /// Time for the server's acknowledgements of the request to reach the client on loopback.
+    const SETTLE: Duration = Duration::from_millis(200);
+
+    let server = TestServer::start_with_udp_timeout(1).await;
+    let target = spawn_udp_echo_target().await;
+    let forwarder = Forwarder::start(server.addr, Loss::Nothing).await;
+    let mut client = H3Client::connect_via(&server, forwarder.addr).await;
+    let (_, mut stream) = open_udp_session(&mut client, &server, target).await;
+
+    tokio::time::sleep(SETTLE).await;
+    forwarder.cut_to_client(true);
+    tokio::time::sleep(3 * BUDGET).await;
+    forwarder.cut_to_client(false);
+
+    ends_with_reset(
+        &mut stream,
+        H3_REQUEST_CANCELLED,
+        "a session end the client acknowledged none of",
+    )
+    .await;
+}
+
 /// The 200 that opens a session, withheld by a peer that grants no stream window, is reset rather
 /// than waited for, and the connection lives (`rawstream::withheld_200_is_reset` says why). Here
 /// the request task holds the Quarter Stream ID claim as well as the target socket.

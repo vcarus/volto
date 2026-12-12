@@ -20,7 +20,7 @@ use super::path::DatagramPath;
 use crate::capsule::{self, CapsuleDecoder, UdpCapsule};
 use crate::datagram::{self, Count, MAX_UDP_PAYLOAD};
 use crate::h3api::{self, DatagramReceiver, Reader, Stream, Writer};
-use crate::tunnel::{Context, ended};
+use crate::tunnel::{Context, ended, progress};
 
 /// What one UDP session carried, and the `udp session closed` line that reports it (D127).
 ///
@@ -450,8 +450,8 @@ impl<'a> Session<'a> {
         self.until_delivered().await;
     }
 
-    /// Waits until the client has acknowledged the request stream that was just finished, or for
-    /// one `udp_session_timeout` at most.
+    /// Waits until the client has acknowledged the request stream that was just finished, or until
+    /// a whole `udp_session_timeout` has passed in which nothing moved towards the client.
     ///
     /// `finish` only queues the FIN. What the stream still holds, the FIN and on the capsule path
     /// the last DATAGRAM capsules, is the transport's to deliver, and the transport sends nothing
@@ -461,20 +461,25 @@ impl<'a> Session<'a> {
     ///
     /// A fresh `stopped` rather than the one `run` keeps, which may have resolved already, and a
     /// resolved future is not polled again. Any ending of it ends the wait: an acknowledgement, the
-    /// client's STOP_SENDING, or the end of the connection. The bound is the one a capsule write
-    /// has (`forward_to_client`), and a lapsed wait is reset as a lapsed capsule write is.
+    /// client's STOP_SENDING, or the end of the connection. The bound is silence on the connection,
+    /// as in the TCP relay, and `tunnel::progress` gives the signal and what it does in each case.
+    /// It is a bound on silence rather than on the wait's length because the capsule path can leave
+    /// as much in the stream as the client's credit allowed. A lapsed wait is reset as a lapsed
+    /// capsule write is.
     async fn until_delivered(&mut self) {
         let delivered = self.writer.stopped();
-        if tokio::time::timeout(self.ctx.stall_budget, delivered)
-            .await
-            .is_err()
-        {
-            debug!(
-                stream_id = self.stream_id,
-                timeout_secs = self.ctx.stall_budget.as_secs(),
-                "client did not acknowledge the end of the connect-udp stream, resetting it"
-            );
-            self.writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
+        let silent = progress::silent_for(&self.ctx.quic, self.ctx.stall_budget);
+        tokio::select! {
+            biased;
+            _ = delivered => {}
+            () = silent => {
+                debug!(
+                    stream_id = self.stream_id,
+                    timeout_secs = self.ctx.stall_budget.as_secs(),
+                    "nothing reached the client of the end of the connect-udp stream, resetting it"
+                );
+                self.writer.reset(h3api::Code::H3_REQUEST_CANCELLED);
+            }
         }
     }
 

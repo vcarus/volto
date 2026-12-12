@@ -182,6 +182,8 @@ pub enum Relayed {
     Drop,
     /// Carries it on, then sends these bytes to the server from the same socket, right behind it.
     ForwardThenToServer(Vec<u8>),
+    /// Carries it on at this instant, without holding up the datagrams behind it.
+    ForwardAt(tokio::time::Instant),
 }
 
 /// A running [`udp_relay`].
@@ -228,6 +230,17 @@ pub async fn udp_relay(
                     Relayed::Drop => continue,
                     Relayed::Forward => None,
                     Relayed::ForwardThenToServer(bytes) => Some(bytes),
+                    Relayed::ForwardAt(at) => {
+                        if let Some(to) = to {
+                            let socket = socket.clone();
+                            let datagram = datagram.to_vec();
+                            tokio::spawn(async move {
+                                tokio::time::sleep_until(at).await;
+                                let _ = socket.send_to(&datagram, to).await;
+                            });
+                        }
+                        continue;
+                    }
                 };
                 if let Some(to) = to {
                     let _ = socket.send_to(datagram, to).await;

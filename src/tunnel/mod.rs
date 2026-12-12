@@ -12,6 +12,8 @@
 //! * `admit`: the destination policy applied to a target before it is dialled.
 //! * `status`: refusals and the RFC 9209 vocabulary they are written in.
 //! * `quota`: the per-connection tunnel budget and the guards that spend it.
+//! * `progress`: whether a connection still moves data towards its client, which bounds the wait
+//!   at the end of either tunnel kind.
 //! * `lab`, in tests only: the stand-in resolver and dialler those tests share.
 //!
 //! The two tunnel kinds are the public modules [`tcp`] and [`udp`].
@@ -20,6 +22,7 @@ mod admit;
 mod context;
 #[cfg(test)]
 mod lab;
+mod progress;
 mod quota;
 mod request;
 mod resolve;
