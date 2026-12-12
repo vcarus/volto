@@ -13,13 +13,21 @@ use anyhow::{Context as _, Result};
 use clap::Parser;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use volto::client::config::Config;
-use volto::client::{Client, VERSION};
+use volto::client::{Client, QuietStop, VERSION};
 
 /// How long every tunnel and association must have relayed nothing before a SIGUSR1 stops `bauta`.
 ///
 /// Programs hold idle connections open for hours, so a moment with no SOCKS5 connection open may
-/// never come. A request that waits for a slow answer is silent too, and a short time would cut it.
+/// never come. A request that waits for a slow answer is silent too: one that waits longer than
+/// this for its first byte, with nothing else moving, is cut.
 const QUIET: Duration = Duration::from_secs(30);
+
+/// The longest a quiet stop waits after the SIGUSR1, whatever the tunnels carry.
+///
+/// A steady flow, such as a keep-alive every 25 s or a stream, may never leave a silence of
+/// [`QUIET`], and the old binary would serve on for days with no sign of it. A transfer that runs
+/// past the limit is cut once.
+const LIMIT: Duration = Duration::from_secs(3600);
 
 /// Command line arguments.
 #[derive(Debug, Parser)]
@@ -105,11 +113,14 @@ async fn termination(mut terminate: Signal, mut interrupt: Signal) {
     }
 }
 
-/// Completes at the first SIGUSR1, with [`QUIET`].
+/// Completes at the first SIGUSR1, with [`QUIET`] and [`LIMIT`].
 ///
 /// A later SIGUSR1 does not end the process: tokio keeps its handler installed for the life of the
 /// process, after `quiet` is dropped.
-async fn quiet_stop(mut quiet: Signal) -> Duration {
+async fn quiet_stop(mut quiet: Signal) -> QuietStop {
     quiet.recv().await;
-    QUIET
+    QuietStop {
+        silence: QUIET,
+        limit: LIMIT,
+    }
 }

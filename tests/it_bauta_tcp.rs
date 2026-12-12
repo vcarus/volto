@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::bauta::{
@@ -21,7 +22,7 @@ use common::bauta::{
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
     ALLOW_PRIVATE, H3Client, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
-    echoes, open_tcp_tunnel, spawn_echo_target,
+    echoes, open_tcp_tunnel, spawn_echo_target, spawn_tcp_target, until,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -648,6 +649,194 @@ async fn a_stop_after_a_quiet_stop_stops_at_once() {
     bauta.ends().await;
 }
 
+/// A SOCKS5 client that connects once a quiet stop has taken effect is refused at once, and not
+/// accepted by the kernel and reset when the run ends.
+///
+/// The link holds a connection with no tunnel on it, so the run's end waits while that connection
+/// closes. The test runs on the client's thread, so its connect comes after the run has stopped
+/// accepting.
+#[tokio::test]
+async fn a_connect_during_the_stop_is_refused() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let mark = log.mark();
+    let (mut socket, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut socket, b"open").await, b"open");
+    finish(&mut socket).await;
+    let authority = format!("localhost:{}", target.port());
+    log.wait_for_line(mark, &["tunnel ended", &authority]).await;
+
+    bauta.stop_when_quiet(QUIET);
+    tokio::task::yield_now().await;
+    let connected = TcpStream::connect(bauta.addr).await;
+    assert!(
+        matches!(&connected, Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused),
+        "a refused connect: {connected:?}"
+    );
+    bauta.ends().await;
+}
+
+/// An accepted SOCKS5 connection counts as a relay: one that only greets, half a silence after the
+/// request, moves the stop to a silence after its accept.
+#[tokio::test]
+async fn an_accepted_connection_keeps_a_quiet_stop_waiting() {
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (mut idle, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut idle, b"open").await, b"open");
+
+    bauta.stop_when_quiet(QUIET);
+    tokio::time::sleep(QUIET / 2).await;
+    let accepted = Instant::now();
+    let _greeted = greet(bauta.addr).await;
+    assert_cut_quiet_after(accepted, cut(&mut idle).await);
+    bauta.ends().await;
+}
+
+/// Bytes in one direction alone keep a quiet stop waiting, and once they end the run ends.
+///
+/// The client first sends to a target that answers nothing, then a target pushes bytes to a client
+/// that sends nothing after its first byte. Each lasts twice the silence.
+#[tokio::test]
+async fn bytes_in_either_direction_alone_keep_a_quiet_stop_waiting() {
+    let server = TestServer::start().await;
+    let received = Arc::new(AtomicUsize::new(0));
+    let sink = spawn_tcp_target({
+        let received = received.clone();
+        move |mut socket| {
+            let received = received.clone();
+            async move {
+                let mut buf = [0; 64];
+                while let Ok(read @ 1..) = socket.read(&mut buf).await {
+                    received.fetch_add(read, Ordering::Relaxed);
+                }
+            }
+        }
+    })
+    .await;
+    let pushing = spawn_tcp_target(|mut socket| async move {
+        let mut asked = [0; 1];
+        if socket.read_exact(&mut asked).await.is_err() {
+            return;
+        }
+        for _ in 0..8 {
+            tokio::time::sleep(QUIET / 4).await;
+            if socket.write_all(b"push").await.is_err() {
+                return;
+            }
+        }
+        let _ = socket.read(&mut asked).await;
+    })
+    .await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (mut up, reply) = connect_to(bauta.addr, sink).await;
+    assert_eq!(reply, SUCCEEDED);
+    let (mut down, reply) = connect_to(bauta.addr, pushing).await;
+    assert_eq!(reply, SUCCEEDED);
+
+    bauta.stop_when_quiet(QUIET);
+    for _ in 0..8 {
+        tokio::time::sleep(QUIET / 4).await;
+        up.write_all(b"up").await.expect("send to the sink");
+    }
+    until("the sink receives every byte", || {
+        received.load(Ordering::Relaxed) == 16
+    })
+    .await;
+    assert!(!bauta.task.is_finished(), "the client's bytes keep it");
+
+    down.write_all(b"s").await.expect("ask for the pushes");
+    let mut push = [0; 4];
+    for _ in 0..8 {
+        tokio::time::timeout(TIMEOUT, down.read_exact(&mut push))
+            .await
+            .expect("a push must arrive")
+            .expect("a push, not a cut");
+    }
+    bauta.ends().await;
+}
+
+/// Asks `bauta` for a quiet stop of `silence` while a greeted SOCKS5 connection holds the run with
+/// no relay, and half a silence later opens a request to `target`, which must succeed. Returns the
+/// greeted connection and the request's socket.
+///
+/// The silence counted from the stop's request ends half a silence after the request's accept, and
+/// the silence counted from the accept a whole silence after it.
+async fn a_request_half_a_silence_after_the_stop(
+    bauta: &mut common::bauta::Bauta,
+    silence: Duration,
+    target: SocketAddr,
+) -> (TcpStream, TcpStream) {
+    let holding = greet(bauta.addr).await;
+    bauta.stop_when_quiet(silence);
+    tokio::time::sleep(silence / 2).await;
+    let (late, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED, "the request waited for its connection");
+    (holding, late)
+}
+
+/// A request accepted after the stop's request, whose target speaks first after most of a silence,
+/// gets the target's first bytes and is not cut.
+#[tokio::test]
+async fn a_request_waiting_for_its_first_byte_is_served_through_a_quiet_stop() {
+    let server = TestServer::start().await;
+    let speaking = spawn_tcp_target(|mut socket| async move {
+        tokio::time::sleep(QUIET * 6 / 10).await;
+        let _ = socket.write_all(b"banner").await;
+        let mut rest = Vec::new();
+        let _ = socket.read_to_end(&mut rest).await;
+    })
+    .await;
+    let mut bauta = start_bauta(&server, "unused").await;
+    let (_holding, mut late) =
+        a_request_half_a_silence_after_the_stop(&mut bauta, QUIET, speaking).await;
+    let mut banner = [0; 6];
+    tokio::time::timeout(TIMEOUT, late.read_exact(&mut banner))
+        .await
+        .expect("the first bytes must arrive")
+        .expect("the first bytes, not a cut");
+    assert_eq!(&banner, b"banner");
+    bauta.ends().await;
+}
+
+/// A request accepted after the stop's request, which waits most of a silence for the link's
+/// connection, is answered and carries bytes.
+///
+/// The wait is Surge's answer to the server's name: the script sleeps half a silence, and its two
+/// runs took about 0.4 s more in a debug build on macOS. The silence is twice the other tests', so
+/// that the wait ends between half a silence and a whole one after the accept. The socket datapath
+/// keeps the handshake out of the wait: on Network.framework the first attempt to a named server
+/// took more than a second.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_request_waiting_for_its_connection_is_served_through_a_quiet_stop() {
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let dir = TempDir::new("bauta-slow-name");
+    let cli = surge_cli(
+        &dir,
+        r#"case "$*" in
+  "dns lookup example.com")
+    sleep 1
+    printf 'Domain: example.com\nA: 127.0.0.1\nAAAA: (none)\n' ;;
+  "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let text = named_config(&server, &cli, Some("socket"));
+    let mut bauta = common::bauta::start_bauta_with(dir, &text).await;
+    let (_holding, mut late) =
+        a_request_half_a_silence_after_the_stop(&mut bauta, QUIET * 2, target).await;
+    assert_eq!(echo(&mut late, b"late").await, b"late");
+    finish(&mut late).await;
+    bauta.ends().await;
+}
+
 /// A tunnel cut off in the middle of a transfer by the client's stop ends as a reset at both ends,
 /// never as a clean end.
 ///
@@ -968,6 +1157,7 @@ fn sigusr1_stops_at_a_quiet_moment_and_sigterm_still_stops_at_once() {
     bauta.signal(Signal::USR1);
     let line = bauta.wait_for(ASKED);
     assert!(line.contains("quiet_secs=30"), "{line}");
+    assert!(line.contains("limit_secs=3600"), "{line}");
     bauta.signal(Signal::USR1);
     // A negative window: the second signal must not end the process.
     std::thread::sleep(Duration::from_millis(300));

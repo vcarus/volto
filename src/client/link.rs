@@ -367,22 +367,11 @@ mod tests {
         .expect("the client's endpoint");
         let path_events = endpoint.path_event_counter();
         let attempts = Arc::new(AtomicUsize::new(0));
-        tokio::spawn({
-            let (attempts, path_events) = (attempts.clone(), path_events.clone());
-            async move {
-                let mut seen = HashSet::new();
-                while let Some(incoming) = server.accept().await {
-                    // An attempt's first flight may take two datagrams, each its own `Incoming`.
-                    if seen.insert(incoming.orig_dst_cid()) {
-                        if event_during {
-                            path_events.fetch_add(1, Ordering::Relaxed);
-                        }
-                        attempts.fetch_add(1, Ordering::Relaxed);
-                    }
-                    incoming.refuse();
-                }
-            }
-        });
+        refuse(
+            server,
+            attempts.clone(),
+            event_during.then(|| path_events.clone()),
+        );
         let link = Link::new(
             endpoint,
             Address::Ip(address),
@@ -391,6 +380,28 @@ mod tests {
             None,
         );
         (link, attempts, path_events)
+    }
+
+    /// Refuses every connection `server` receives, and counts each attempt in `attempts`. With
+    /// `path_events`, advances that count before each refusal.
+    fn refuse(
+        server: quicapi::Endpoint,
+        attempts: Arc<AtomicUsize>,
+        path_events: Option<Arc<AtomicU64>>,
+    ) {
+        tokio::spawn(async move {
+            let mut seen = HashSet::new();
+            while let Some(incoming) = server.accept().await {
+                // An attempt's first flight may take two datagrams, each its own `Incoming`.
+                if seen.insert(incoming.orig_dst_cid()) {
+                    if let Some(path_events) = &path_events {
+                        path_events.fetch_add(1, Ordering::Relaxed);
+                    }
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                }
+                incoming.refuse();
+            }
+        });
     }
 
     /// A request inside the wait after a failed attempt starts no attempt. After a path event the
@@ -443,5 +454,83 @@ mod tests {
             1,
             "one attempt for four requests that arrived together"
         );
+    }
+
+    /// On Network.framework, when Surge answers each attempt with another address, a request inside
+    /// the wait after a failed attempt starts no attempt. Each attempt's retarget opens a flow that
+    /// is ready during the attempt, and that ready state is no path event.
+    ///
+    /// The first attempt opens the endpoint's first flow, whose ready state is a path event, so the
+    /// second request starts an attempt at once. From the second failure on, the wait holds.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_flow_an_attempt_opens_to_a_new_address_keeps_the_wait() {
+        use std::net::Ipv6Addr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (server_config, client_config) =
+            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let v4 = quicapi::Endpoint::server(server_config.clone(), "127.0.0.1:0".parse().unwrap())
+            .expect("the server's IPv4 endpoint");
+        let port = v4.local_addr().expect("the server's address").port();
+        let v6 = quicapi::Endpoint::server(server_config, (Ipv6Addr::LOCALHOST, port).into())
+            .expect("the server's IPv6 endpoint, on the same port");
+        let attempts = Arc::new(AtomicUsize::new(0));
+        refuse(v4, attempts.clone(), None);
+        refuse(v6, attempts.clone(), None);
+
+        // Odd attempts get 127.0.0.1 and even ones ::1, by the lines the script has written.
+        let dir = std::env::temp_dir().join(format!("bauta-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory for the script");
+        std::fs::write(dir.join("asked"), "").expect("an empty record");
+        let cli = dir.join("surge-cli");
+        let script = r#"#!/bin/sh
+asked="$(dirname "$0")/asked"
+echo "$*" >> "$asked"
+case "$*" in
+  "dns lookup example.test")
+    if [ $(( $(wc -l < "$asked") / 2 % 2 )) -eq 0 ]; then
+      printf 'Domain: example.test\nA: 127.0.0.1\nAAAA: (none)\n'
+    else
+      printf 'Domain: example.test\nA: (none)\nAAAA: ::1\n'
+    fi ;;
+  "dump summary")
+    printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n'
+    printf '  Primary IPv6 interface: lo0\n' ;;
+  *) exit 1 ;;
+esac
+"#;
+        std::fs::write(&cli, script).expect("write the script");
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+            .expect("make the script executable");
+
+        let endpoint = crate::quic::client_endpoint(
+            None,
+            client_config,
+            Datapath::NetworkFramework,
+            None,
+            false,
+            crate::config::Limits::default().initial_rtt(),
+        )
+        .expect("the client's endpoint");
+        let link = Link::new(
+            endpoint,
+            Address::Name {
+                name: "example.test".to_owned(),
+                port,
+                cli,
+            },
+            "localhost".to_owned(),
+            &Fields::new(),
+            None,
+        );
+        for (request, expected) in [(1, 1), (2, 2), (3, 2), (4, 2)] {
+            assert!(link.connection().await.is_none());
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                expected,
+                "attempts after request {request}"
+            );
+        }
     }
 }

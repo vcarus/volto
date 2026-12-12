@@ -32,6 +32,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::h3api::Fields;
@@ -61,6 +62,15 @@ const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 /// `CONNECT` then waits up to the client's idle timeout of 30 s for a stream and is reset, or is
 /// refused with 503 and reset.
 pub const MAX_UDP_FLOWS: usize = 128;
+
+/// What a quiet stop waits for.
+#[derive(Clone, Copy, Debug)]
+pub struct QuietStop {
+    /// How long every tunnel and association must have relayed nothing.
+    pub silence: Duration,
+    /// The longest wait after the request, whatever the tunnels carry.
+    pub limit: Duration,
+}
 
 /// The SOCKS5 listener and the link behind it.
 pub struct Client {
@@ -131,28 +141,30 @@ impl Client {
     /// Serves SOCKS5 clients until it stops, then closes every connection with H3_NO_ERROR and ends
     /// every tunnel and association.
     ///
-    /// It stops when `stop` completes. Once `quiet` has completed with a time, it also stops at the
-    /// first moment when no SOCKS5 connection is open, or when nothing has been relayed in either
-    /// direction for that time. An accepted SOCKS5 connection counts as a relay at its accept.
-    pub async fn run(self, stop: impl Future<Output = ()>, quiet: impl Future<Output = Duration>) {
+    /// It stops when `stop` completes. Once `quiet` has completed, it also stops at the first
+    /// moment when no SOCKS5 connection is open, or when nothing has been relayed in either
+    /// direction for the stop's silence, and at the latest at the stop's limit. An accepted SOCKS5
+    /// connection counts as a relay at its accept.
+    pub async fn run(self, stop: impl Future<Output = ()>, quiet: impl Future<Output = QuietStop>) {
         let mut tunnels = JoinSet::new();
         let activity = Arc::new(Activity::new());
-        let mut asked = None;
+        // Once a quiet stop is asked for: its silence, and the moment its limit ends the wait.
+        let mut asked: Option<(Duration, Instant)> = None;
+        let started = Instant::now();
         tokio::pin!(stop, quiet);
         loop {
+            // The arms that wait on these are polled only once asked, so the defaults are never
+            // waited for.
+            let (silence, deadline) = asked.unwrap_or((Duration::ZERO, started));
             tokio::select! {
+                // The accept comes before every arm that ends the wait, so that a connection ready
+                // in the same poll as the quiet moment is taken: it is a relay. The reaping comes
+                // first, so that clients that connect faster than the loop turns cannot leave
+                // finished tunnels unreaped, and the finished tunnels are finite, so it cannot
+                // starve the accept.
+                biased;
                 () = &mut stop => break,
-                silence = &mut quiet, if asked.is_none() => {
-                    info!(
-                        log_id = "wqym29sy",
-                        quiet_secs = silence.as_secs(),
-                        "bauta stops when its tunnels have been quiet"
-                    );
-                    activity.watch();
-                    asked = Some(silence);
-                }
-                // Polled only once asked, so the default is never waited for.
-                () = activity.quiet_for(asked.unwrap_or_default()), if asked.is_some() => break,
+                Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
                 accepted = accept(&self.listener) => match accepted {
                     Ok(local) => {
                         activity.touch();
@@ -165,12 +177,31 @@ impl Client {
                         tokio::time::sleep(ACCEPT_PAUSE).await;
                     }
                 },
-                Some(_) = tunnels.join_next(), if !tunnels.is_empty() => {}
-            }
-            if asked.is_some() && tunnels.is_empty() {
-                break;
+                requested = &mut quiet, if asked.is_none() => {
+                    info!(
+                        log_id = "wqym29sy",
+                        quiet_secs = requested.silence.as_secs(),
+                        limit_secs = requested.limit.as_secs(),
+                        "bauta stops when its tunnels have been quiet, or when the limit has passed"
+                    );
+                    activity.watch();
+                    asked = Some((requested.silence, Instant::now() + requested.limit));
+                }
+                () = std::future::ready(()), if asked.is_some() && tunnels.is_empty() => break,
+                () = activity.quiet_for(silence), if asked.is_some() => break,
+                () = tokio::time::sleep_until(deadline), if asked.is_some() => {
+                    info!(
+                        log_id = "k3v8pq2d",
+                        connections = tunnels.len(),
+                        "the limit of the quiet stop has passed, so bauta stops with tunnels open"
+                    );
+                    break;
+                }
             }
         }
+        // The listener closes first, so that a SOCKS5 client that connects during the stop is
+        // refused at once, and not reset after a wait in the backlog.
+        drop(self.listener);
         // The connections close before any task is aborted. An aborted task drops its request
         // stream, and on an open connection that drop finishes the stream: the server would pass a
         // clean end to the target, and a UDP flow could leave half a capsule followed by a FIN.
@@ -204,9 +235,77 @@ async fn accept(listener: &TcpListener) -> io::Result<TcpStream> {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::oneshot;
 
-    use super::{VERSION, accept};
+    use super::*;
+    use crate::quic::Datapath;
+    use crate::quicapi;
+
+    /// A quiet stop ends at its limit while a SOCKS5 connection stays open, though its silence has
+    /// not come.
+    ///
+    /// The connection is a UDP association that carries nothing, so the run needs no server. The
+    /// clock is paused once the association is open, and moves only when every task waits.
+    #[tokio::test]
+    async fn a_quiet_stop_ends_at_its_limit() {
+        const LIMIT: Duration = Duration::from_secs(3600);
+        let (_, tls) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+        let config = Config {
+            server: config::Address::Ip((Ipv4Addr::LOCALHOST, 9).into()),
+            sni: "localhost".to_owned(),
+            tls,
+            datapath: Datapath::Socket,
+            obfuscation_key: None,
+            fec: None,
+            initial_rtt: crate::config::Limits::default().initial_rtt(),
+            credentials: Fields::new(),
+            listen: (Ipv4Addr::LOCALHOST, 0).into(),
+            log_level: "info".to_owned(),
+            warnings: Vec::new(),
+        };
+        let client = Client::bind(config).await.expect("bind the client");
+        let listen = client.local_addr().expect("the listener's address");
+        let (ask, asked) = oneshot::channel();
+        let run = tokio::spawn(client.run(std::future::pending(), async {
+            asked.await.expect("a quiet stop")
+        }));
+
+        let mut socks = TcpStream::connect(listen)
+            .await
+            .expect("reach the listener");
+        socks
+            .write_all(&[5, 1, 0])
+            .await
+            .expect("send the greeting");
+        let mut method = [0; 2];
+        socks
+            .read_exact(&mut method)
+            .await
+            .expect("read the method");
+        socks
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("send UDP ASSOCIATE");
+        let mut reply = [0; 10];
+        socks.read_exact(&mut reply).await.expect("read the reply");
+        assert_eq!(reply[..2], [5, 0], "an association");
+
+        tokio::time::pause();
+        let start = Instant::now();
+        ask.send(QuietStop {
+            silence: LIMIT * 2,
+            limit: LIMIT,
+        })
+        .expect("the client runs");
+        run.await.expect("the run ends");
+        // tokio's timer rounds a deadline up to its next millisecond.
+        let waited = start.elapsed();
+        assert!(
+            waited >= LIMIT && waited <= LIMIT + Duration::from_millis(1),
+            "{waited:?}"
+        );
+    }
 
     #[tokio::test]
     async fn an_accepted_connection_has_nagle_off() {

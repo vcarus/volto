@@ -975,16 +975,26 @@ const ACCOUNTED: &[Accounted] = &[
         fields: &["log_id"],
         bound: Bound::Lifecycle,
         reason: "The last line the client writes, after SIGTERM or SIGINT, or at the quiet \
-                 moment after SIGUSR1.",
+                 moment or the limit after SIGUSR1.",
     },
     Accounted {
         id: "wqym29sy",
         file: "client/mod.rs",
         level: Level::Info,
-        message: "bauta stops when its tunnels have been quiet",
-        fields: &["log_id", "quiet_secs"],
+        message: "bauta stops when its tunnels have been quiet, or when the limit has passed",
+        fields: &["log_id", "quiet_secs", "limit_secs"],
         bound: Bound::Lifecycle,
         reason: "Once per process, at the first SIGUSR1; a later one writes nothing.",
+    },
+    Accounted {
+        id: "k3v8pq2d",
+        file: "client/mod.rs",
+        level: Level::Info,
+        message: "the limit of the quiet stop has passed, so bauta stops with tunnels open",
+        fields: &["log_id", "connections"],
+        bound: Bound::Lifecycle,
+        reason: "At most once per process, at the end of the wait a SIGUSR1 started, just \
+                 before `bauta stopped`.",
     },
     Accounted {
         id: "n4w8fb2k",

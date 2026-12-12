@@ -187,6 +187,49 @@ async fn a_ready_or_viable_flow_advances_the_count_of_path_events() {
     }
 }
 
+/// The ready and viable reports with which a flow a retarget opened begins are no path events. Once
+/// that flow has waited, its ready state is one, and so is a viable state after a report that it is
+/// not viable.
+#[tokio::test]
+async fn a_retargeted_flow_counts_no_path_event_until_it_is_not_usable() {
+    let client = quicapi::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let (reports, _inbox) = mpsc::unbounded_channel();
+    let sockets = ClientSockets::new(None, None).unwrap();
+    let first = Target {
+        remote: SERVER,
+        interface: None,
+    };
+    let path_events = Arc::new(AtomicU64::new(0));
+    let mut supervisor =
+        Supervisor::new(&client, &sockets, first, reports, path_events.clone()).unwrap();
+    supervisor
+        .retarget(Target {
+            remote: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), SERVER.port() + 1),
+            interface: None,
+        })
+        .unwrap();
+    let flow = supervisor.current.shared.id;
+    let ready = || {
+        Event::Ready(volto_nwflow::Path {
+            interface: "lo0".into(),
+            local: None,
+            max_datagram: 1472,
+        })
+    };
+    for (event, after) in [
+        (ready(), 0),
+        (Event::Viable(true), 0),
+        (Event::Waiting(None), 0),
+        (ready(), 1),
+        (Event::Viable(false), 1),
+        (Event::Viable(true), 2),
+    ] {
+        let name = format!("{event:?}");
+        tell(&mut supervisor, flow, Report::Event(event));
+        assert_eq!(path_events.load(Ordering::Relaxed), after, "{name}");
+    }
+}
+
 /// A fallback whose plain socket cannot be opened leaves the endpoint marked as on
 /// Network.framework, and the next target opens the socket again, even the same one: for a server
 /// given as an address, the next connection attempt names that same target. Once a socket is open,

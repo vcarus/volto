@@ -41,8 +41,8 @@
 //! as well.
 //!
 //! The supervisor also counts each report that a flow is ready or viable as a path event of the
-//! endpoint (`ClientEndpoint::path_events`). A path event ends the link's wait after a failed
-//! connection attempt.
+//! endpoint (`ClientEndpoint::path_events`), except the reports with which a flow a retarget opened
+//! begins. A path event ends the link's wait after a failed connection attempt.
 //!
 //! * [`socket`]: the socket over one flow.
 //! * [`decide`]: the supervisor's decisions.
@@ -207,6 +207,8 @@ struct Supervisor {
     fallen_back: Arc<AtomicBool>,
     /// The endpoint's count of path events (`ClientEndpoint::path_events`).
     path_events: Arc<AtomicU64>,
+    /// The flow the last retarget opened, while it has been usable since it opened.
+    retargeted: Option<FlowId>,
 }
 
 impl Supervisor {
@@ -230,6 +232,7 @@ impl Supervisor {
             decide: Decide::new(Instant::now()),
             fallen_back: Arc::default(),
             path_events,
+            retargeted: None,
         })
     }
 
@@ -264,9 +267,21 @@ impl Supervisor {
 
     /// What flow `id` reported, and what to do about it. A report that the flow is ready or viable
     /// advances the endpoint's count of path events.
+    ///
+    /// The exception is a flow a retarget opened, until it has waited or been not viable. The link
+    /// retargets inside its attempt, so the ready and viable reports with which the flow opens
+    /// follow from the attempt and not from a change of the path. Counted, they would void the wait
+    /// after every attempt that Surge sends to a new address.
     fn report(&mut self, id: FlowId, report: Report) -> Vec<Action> {
-        if matches!(report, Report::Event(Event::Ready(_) | Event::Viable(true))) {
-            self.path_events.fetch_add(1, Ordering::Relaxed);
+        let opening = self.retargeted == Some(id);
+        match &report {
+            Report::Event(Event::Ready(_) | Event::Viable(true)) if !opening => {
+                self.path_events.fetch_add(1, Ordering::Relaxed);
+            }
+            Report::Event(Event::Waiting(_) | Event::Viable(false)) if opening => {
+                self.retargeted = None;
+            }
+            _ => {}
         }
         self.decide.report(id, report, Instant::now())
     }
@@ -295,6 +310,7 @@ impl Supervisor {
         );
         self.target = target;
         self.current = next;
+        self.retargeted = Some(id);
         if let Some(drop) = self.decide.retarget(id, Instant::now()) {
             self.act(drop);
         }

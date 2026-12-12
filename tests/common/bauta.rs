@@ -14,8 +14,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use volto::client::Client;
 use volto::client::config::Config;
+use volto::client::{Client, QuietStop};
 
 use super::{TIMEOUT, TempDir, TestServer};
 
@@ -25,21 +25,25 @@ pub struct Bauta {
     pub addr: SocketAddr,
     /// Completes `Client::run`'s stop future.
     pub stop: Option<oneshot::Sender<()>>,
-    /// Completes `Client::run`'s quiet future with the time it sends.
-    pub quiet: Option<oneshot::Sender<Duration>>,
+    /// Completes `Client::run`'s quiet future with the stop it sends.
+    pub quiet: Option<oneshot::Sender<QuietStop>>,
     pub task: JoinHandle<()>,
     /// Holds the configuration file.
     _dir: TempDir,
 }
 
 impl Bauta {
-    /// Asks the client to stop once nothing has been relayed for `silence`.
+    /// Asks the client to stop once nothing has been relayed for `silence`, with a limit no test
+    /// reaches.
     #[track_caller]
     pub fn stop_when_quiet(&mut self, silence: Duration) {
         self.quiet
             .take()
             .expect("no quiet stop asked for yet")
-            .send(silence)
+            .send(QuietStop {
+                silence,
+                limit: Duration::from_secs(24 * 3600),
+            })
             .expect("the client runs");
     }
 
@@ -297,7 +301,7 @@ pub async fn start_bauta_in(runtime: &tokio::runtime::Handle, dir: TempDir, text
         },
         async move {
             match asked.await {
-                Ok(silence) => silence,
+                Ok(requested) => requested,
                 Err(_) => std::future::pending().await,
             }
         },
