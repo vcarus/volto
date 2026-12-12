@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 use super::*;
 use crate::h3api::{Connection, Status};
 use crate::quic::SEND_WINDOW;
+use crate::quic::fec::flows::FIRST_AGE;
 use crate::quic::fec::trailer::{Direction, Origin, read, verify};
 use crate::quic::obfuscation::{Keys, Obfuscated};
 use crate::quicapi::udp::{RecvMeta, Transmit};
@@ -92,15 +93,17 @@ async fn next(reader: &mut Reader, decoder: &mut CapsuleDecoder) -> Message {
     }
 }
 
-/// The client joins the flow the server names, reports a count of 0 with its ceiling at once, gives
-/// the flow the round trip time, and drops the flow when the server ends the stream. The
-/// connection goes on.
-#[tokio::test]
-async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
-    let (connection, quic, mut server) = pair(true).await;
-    let flows = Flows::for_tests();
-    let task = protecting(&connection, quic.clone(), &flows);
-    let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+/// Runs the client's task with `flows` on [`pair`]'s three, which the caller holds, names flow 5
+/// to it from `server`, and reads the client's first message: that message, the server's halves of
+/// the stream and the task.
+async fn first_report(
+    connection: &Arc<ClientConnection>,
+    quic: &quicapi::Connection,
+    server: &mut Connection,
+    flows: &Flows,
+) -> (Message, Writer, Reader, tokio::task::JoinHandle<()>) {
+    let task = protecting(connection, quic.clone(), flows);
+    let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(server))
         .await
         .expect("the request in time");
     writer
@@ -111,6 +114,18 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
     let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
         .await
         .expect("the first REPORT in time");
+    (first, writer, reader, task)
+}
+
+/// The client joins the flow the server names, reports a count of 0 with its ceiling at once, gives
+/// the flow the round trip time, and drops the flow when the server ends the stream. The
+/// connection goes on.
+#[tokio::test]
+async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
+    let flows = Flows::for_tests();
+    let (connection, quic, mut server) = pair(true).await;
+    let (first, mut writer, mut reader, task) =
+        first_report(&connection, &quic, &mut server, &flows).await;
     assert_eq!(
         first,
         Message::Report {
@@ -120,10 +135,10 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
     );
     assert!(flows.join(5, 0).is_none(), "the client holds flow 5");
     // The loop's first tick gives the flow the round trip time, a fraction of a millisecond here,
-    // so the age goes from its first value to its floor.
+    // so the age leaves its first value.
     let age = || flows.by_number(5).expect("flow 5").sender().age;
     tokio::time::timeout(TIMEOUT, async {
-        while age() != Duration::from_millis(10) {
+        while age() == FIRST_AGE {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -144,21 +159,10 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
 /// of its next flow.
 #[tokio::test]
 async fn the_first_report_asks_for_what_the_tables_last_flow_asked() {
-    let (connection, quic, mut server) = pair(true).await;
     let flows = Flows::for_tests();
     flows.join(1, 0).expect("a free number").asked(7);
-    let _task = protecting(&connection, quic, &flows);
-    let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
-        .await
-        .expect("the request in time");
-    writer
-        .send_data_in_place(Message::Flow { number: 5, salt: 6 }.encode())
-        .await
-        .expect("the FLOW");
-    let mut decoder = CapsuleDecoder::keeping(TYPES);
-    let first = tokio::time::timeout(TIMEOUT, next(&mut reader, &mut decoder))
-        .await
-        .expect("the first REPORT in time");
+    let (connection, quic, mut server) = pair(true).await;
+    let (first, ..) = first_report(&connection, &quic, &mut server, &flows).await;
     assert_eq!(
         first,
         Message::Report {

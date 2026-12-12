@@ -15,7 +15,7 @@ use tokio::task::AbortHandle;
 use super::ceiling::Bucket;
 use super::now;
 use super::trailer::{Direction, FLOWS, Fields, Kind, Origin, TRAILER_LEN, frame, mask_body};
-use crate::fec::{Decoder, Encoder, Fates, MAX_DATAGRAM, MOST, Repair, add, repairs};
+use crate::fec::{Decoder, Encoder, Fates, MAX_DATAGRAM, MOST, Repair, Window, add, repairs};
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::Transmit;
@@ -25,7 +25,7 @@ pub(super) const BURST_TIME: Duration = Duration::from_millis(5);
 
 /// How old a source may be at a close for the repairs to cover it until the first reading of the
 /// round trip time ([`Flow::set_age`]).
-const FIRST_AGE: Duration = Duration::from_millis(25);
+pub(super) const FIRST_AGE: Duration = Duration::from_millis(25);
 
 /// The bounds of the age, whatever the round trip time reads.
 const AGES: std::ops::RangeInclusive<Duration> =
@@ -120,7 +120,7 @@ impl Flows {
             .map(|offset| (registry.next + offset) % FLOWS)
             .find(|number| !registry.by_number.contains_key(number))?;
         registry.next = (number + 1) % FLOWS;
-        Some(self.register(&mut registry, number, salt, Origin::Server, None))
+        Some(self.register(&mut registry, number, salt, Origin::Server))
     }
 
     /// The client's registration: a flow under the number and the salt the server gave, or `None`
@@ -132,25 +132,16 @@ impl Flows {
     /// server's REPORT says otherwise. It writes both to the memory as they change.
     pub(crate) fn join(&self, number: u16, salt: u64) -> Option<Flow> {
         let mut registry = self.registry();
-        (number < FLOWS && !registry.by_number.contains_key(&number)).then(|| {
-            let memory = Some(self.0.memory.clone());
-            self.register(&mut registry, number, salt, Origin::Client, memory)
-        })
+        (number < FLOWS && !registry.by_number.contains_key(&number))
+            .then(|| self.register(&mut registry, number, salt, Origin::Client))
     }
 
-    /// Registers flow `number` of `salt` on the end that sends as `origin`, starting from `memory`
-    /// if it has one.
-    fn register(
-        &self,
-        registry: &mut Registry,
-        number: u16,
-        salt: u64,
-        origin: Origin,
-        memory: Option<Arc<Memory>>,
-    ) -> Flow {
-        let peer = match origin {
-            Origin::Server => Origin::Client,
-            Origin::Client => Origin::Server,
+    /// Registers flow `number` of `salt` on the end that sends as `origin`. A client's flow starts
+    /// from the table's memory.
+    fn register(&self, registry: &mut Registry, number: u16, salt: u64, origin: Origin) -> Flow {
+        let (peer, memory) = match origin {
+            Origin::Server => (Origin::Client, None),
+            Origin::Client => (Origin::Server, Some(self.0.memory.clone())),
         };
         let repairs = memory
             .as_ref()
@@ -489,24 +480,37 @@ impl Shared {
         route: &Route,
         now: Instant,
     ) {
+        // An open burst's repairs go through the socket of its last source, so a burst that one of
+        // these sources fills sends them through `route`.
+        if let Some(Pending {
+            route: last,
+            stage: Stage::Open,
+            ..
+        }) = &mut sender.pending
+        {
+            *last = route.clone();
+        }
         for datagram in datagrams {
-            sender.quiet = None;
+            sender
+                .pending
+                .take_if(|pending| matches!(pending.stage, Stage::Quiet(_)));
             let over = sender.ceiling.drain(datagram.len(), now);
-            if sender.burst.is_none() && sender.repairs > 0 && !over {
+            if sender.pending.is_none() && sender.repairs > 0 && !over {
                 sender.encoder.open(sender.repairs);
-                sender.burst = Some(Burst {
-                    opened: now,
+                sender.pending = Some(Pending {
+                    due: now + BURST_TIME,
                     route: route.clone(),
                     paid: 0,
+                    stage: Stage::Open,
                 });
                 self.opened.notify_one();
             }
-            if let Some(burst) = &mut sender.burst {
-                burst.paid += datagram.len();
+            if let Some(pending) = &mut sender.pending {
+                pending.paid += datagram.len();
                 sender.encoder.push(sender.next, datagram, now);
                 sender.counts.sources_protected += 1;
                 if sender.encoder.is_full() {
-                    sender.close(self, now);
+                    sender.send_pending(self, now);
                 }
             } else if over {
                 sender.counts.sources_over += 1;
@@ -514,32 +518,23 @@ impl Shared {
             sender.next = add(sender.next, 1);
             sender.counts.sources_sent += 1;
         }
-        if let Some(burst) = &mut sender.burst {
-            burst.route = route.clone();
-        }
     }
 
-    /// When the timer has work: the open burst's close, or else the repairs the last close left for
-    /// the flow going quiet. A source cancels the second before it opens a burst, so at most one of
-    /// the two is set.
+    /// When the timer has work: the open burst's close, or the repairs the last close left for the
+    /// flow going quiet.
     fn due(&self) -> Option<Instant> {
-        let sender = self.sender();
-        let close = sender.burst.as_ref().map(|burst| burst.opened + BURST_TIME);
-        close.or(sender.quiet.as_ref().map(|quiet| quiet.due))
+        self.sender().pending.as_ref().map(|pending| pending.due)
     }
 
-    /// Closes the open burst if it is due at `now`, and sends the quiet repairs if they are.
+    /// Sends what is pending if it is due at `now`.
     fn send_if_due(&self, now: Instant) {
         let mut sender = self.sender();
         if sender
-            .burst
+            .pending
             .as_ref()
-            .is_some_and(|burst| burst.opened + BURST_TIME <= now)
+            .is_some_and(|pending| pending.due <= now)
         {
-            sender.close(self, now);
-        }
-        if sender.quiet.as_ref().is_some_and(|quiet| quiet.due <= now) {
-            sender.quiet(self, now);
+            sender.send_pending(self, now);
         }
     }
 }
@@ -575,20 +570,24 @@ pub(super) struct Route {
     pub(super) src_ip: Option<IpAddr>,
 }
 
-/// The open burst of a sender, which exists only while it is protected.
-pub(super) struct Burst {
-    opened: Instant,
+/// What a sender's timer waits for: an open burst, or the repairs its close left for the flow
+/// going quiet. A source cancels the second before it can open a burst.
+pub(super) struct Pending {
+    /// When the timer acts: the burst's close, or the quiet repairs.
+    due: Instant,
+    /// The route of the burst's last source, which its repairs take.
     route: Route,
-    /// The bytes of the burst's sources, which its repairs may take without draining the ceiling.
+    /// The bytes of the burst's sources that its repairs may still take without draining the
+    /// ceiling.
     paid: usize,
+    stage: Stage,
 }
 
-/// The repairs a close left for the flow going quiet: when they go unless a source goes first, the
-/// route of the burst they belong to, and what the close's repairs left of the burst's `paid`.
-struct Quiet {
-    due: Instant,
-    route: Route,
-    paid: usize,
+enum Stage {
+    /// The burst is open and takes every source.
+    Open,
+    /// The burst is closed and left these repairs for the flow going quiet.
+    Quiet(Window),
 }
 
 /// The repairs of one call, framed in the sender's `scratch`.
@@ -611,8 +610,7 @@ pub(super) struct Sender {
     /// The sequence number of the next source.
     pub(super) next: u32,
     encoder: Encoder,
-    pub(super) burst: Option<Burst>,
-    quiet: Option<Quiet>,
+    pub(super) pending: Option<Pending>,
     ceiling: Bucket,
     /// The repairs of a close, or of the flow going quiet, with their trailers, kept so that a
     /// close allocates nothing once it has grown to the largest.
@@ -629,44 +627,34 @@ impl Sender {
             age: FIRST_AGE,
             next: 0,
             encoder: Encoder::default(),
-            burst: None,
-            quiet: None,
+            pending: None,
             ceiling: Bucket::new(now),
             scratch: Vec::new(),
             counts: Counts::default(),
         }
     }
 
-    /// Closes the open burst of `flow`, whose sender this is, at `now` and sends its repairs
-    /// through the socket of its last source. If the close left repairs for the flow going quiet,
-    /// they are due one age after `now`, the age this close used for its window.
-    fn close(&mut self, flow: &Shared, now: Instant) {
-        let Some(Burst {
-            route, mut paid, ..
-        }) = self.burst.take()
-        else {
+    /// Sends the pending repairs of `flow`, whose sender this is, at `now`: those of the open
+    /// burst, which it closes, or those its close left for the flow going quiet. A close that
+    /// leaves quiet repairs holds them due one age after `now`, the age it used for its window.
+    fn send_pending(&mut self, flow: &Shared, now: Instant) {
+        let Some(mut pending) = self.pending.take() else {
             return;
         };
-        self.counts.bursts_closed += 1;
-        let framed = frame_repairs(flow, self.encoder.close(now, self.age), &mut self.scratch);
-        self.transmit(&route, &framed, &mut paid, now);
-        if self.encoder.has_quiet() {
-            let due = now + self.age;
-            self.quiet = Some(Quiet { due, route, paid });
-        }
-    }
-
-    /// Sends the repairs the last close left for the flow going quiet at `now`, through the route
-    /// of their burst.
-    fn quiet(&mut self, flow: &Shared, now: Instant) {
-        let Some(Quiet {
-            route, mut paid, ..
-        }) = self.quiet.take()
-        else {
-            return;
+        let (window, quiet) = match pending.stage {
+            Stage::Open => {
+                self.counts.bursts_closed += 1;
+                self.encoder.close(now, self.age)
+            }
+            Stage::Quiet(window) => (window, None),
         };
-        let framed = frame_repairs(flow, self.encoder.quiet(), &mut self.scratch);
-        self.transmit(&route, &framed, &mut paid, now);
+        let framed = frame_repairs(flow, self.encoder.repairs(&window), &mut self.scratch);
+        self.transmit(&pending.route, &framed, &mut pending.paid, now);
+        self.pending = quiet.map(|window| Pending {
+            due: now + self.age,
+            stage: Stage::Quiet(window),
+            ..pending
+        });
     }
 
     /// Sends the repairs framed in `scratch` through `route` at `now`, as one transmit of equal

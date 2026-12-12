@@ -1,6 +1,6 @@
 //! The encoder and the decoder together: against an oracle of their own over random traffic and
 //! over every loss pattern of small bursts, the reach of the window, the keys, the recorded lines
-//! and the speed of both. Also the helpers the other test modules of `fec` share.
+//! and the speed of both. Also the helpers the other test modules of the crate share.
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant};
@@ -9,17 +9,19 @@ use super::code::key;
 use super::encoder::Encoder;
 use super::gf::{inverse, mul};
 use super::rule::need;
-use super::{Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, Repair, SEQ_MASK, add, distance};
+use super::{
+    Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, Repair, SEQ_MASK, Window, add, distance,
+};
 
 /// A splitmix64 generator, so a test's inputs follow from its seed.
-pub(super) struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    pub(super) fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    pub(super) fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -28,7 +30,7 @@ impl Rng {
     }
 
     /// A number in `range`.
-    pub(super) fn within(&mut self, range: std::ops::RangeInclusive<usize>) -> usize {
+    pub(crate) fn within(&mut self, range: std::ops::RangeInclusive<usize>) -> usize {
         let span = u64::try_from(range.end() - range.start() + 1).expect("a usize fits a u64");
         range.start() + usize::try_from(self.next() % span).expect("below a usize")
     }
@@ -48,7 +50,7 @@ impl Rng {
         self.bytes(len)
     }
 
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
+    pub(crate) fn bytes(&mut self, len: usize) -> Vec<u8> {
         (0..len).map(|_| self.next().to_le_bytes()[0]).collect()
     }
 }
@@ -60,7 +62,7 @@ pub(super) fn symbol_of(datagram: &[u8]) -> Vec<u8> {
 }
 
 /// The fates of a fixture file, `1` arrived and `0` lost.
-pub(super) fn fixture(name: &str) -> Vec<bool> {
+pub(crate) fn fixture(name: &str) -> Vec<bool> {
     let path = format!("{}/tests/fixtures/fec/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("{path}: {error}"))
@@ -97,6 +99,8 @@ struct Sender<'a> {
     now: Instant,
     age: Duration,
     sent: Vec<Sent>,
+    /// The repairs the last close left for the flow going quiet.
+    quiet: Option<Window>,
 }
 
 impl<'a> Sender<'a> {
@@ -109,6 +113,7 @@ impl<'a> Sender<'a> {
             now: Instant::now(),
             age,
             sent: Vec::new(),
+            quiet: None,
         }
     }
 
@@ -124,7 +129,14 @@ impl<'a> Sender<'a> {
 
     /// Sends the next `count` sources as one burst that plans `planned`, `spacing` apart, and
     /// closes it after the last.
-    fn burst(&mut self, count: usize, planned: u8, mut spacing: impl FnMut() -> Duration) {
+    fn burst(&mut self, count: usize, planned: u8, spacing: impl FnMut() -> Duration) {
+        self.push(count, planned, spacing);
+        self.close_after(Duration::ZERO);
+    }
+
+    /// Opens a burst that plans `planned` and sends the next `count` sources into it, `spacing`
+    /// apart.
+    fn push(&mut self, count: usize, planned: u8, mut spacing: impl FnMut() -> Duration) {
         self.encoder.open(planned);
         for _ in 0..count {
             let n = self.next;
@@ -133,16 +145,25 @@ impl<'a> Sender<'a> {
             self.next += 1;
             self.now += spacing();
         }
-        let start = self.start;
-        let repairs = self.encoder.close(self.now, self.age);
-        self.sent
-            .extend(repairs.map(|repair| Sent::repair(start, &repair)));
+    }
+
+    /// Closes the open burst `late` after the clock and sends its repairs.
+    fn close_after(&mut self, late: Duration) {
+        let (window, quiet) = self.encoder.close(self.now + late, self.age);
+        self.quiet = quiet;
+        self.send(&window);
     }
 
     /// Sends the repairs the last close left for the flow going quiet.
     fn quiet(&mut self) {
+        if let Some(window) = self.quiet.take() {
+            self.send(&window);
+        }
+    }
+
+    fn send(&mut self, window: &Window) {
         let start = self.start;
-        let repairs = self.encoder.quiet();
+        let repairs = self.encoder.repairs(window);
         self.sent
             .extend(repairs.map(|repair| Sent::repair(start, &repair)));
     }
@@ -212,28 +233,22 @@ impl Oracle {
 
     /// Adds `row` to the span.
     fn insert(&mut self, mut row: BTreeMap<usize, u8>) {
-        while let Some((&lead, &c)) = row.first_key_value() {
-            let Some(under) = self.rows.get(&lead) else {
-                self.rows.insert(lead, row);
-                return;
-            };
-            let factor = mul(c, inverse(under[&lead]));
-            for (&n, &v) in under {
-                let entry = row.entry(n).or_insert(0);
-                *entry ^= mul(factor, v);
-                if *entry == 0 {
-                    row.remove(&n);
-                }
-            }
+        if let Some(lead) = self.reduce(&mut row) {
+            self.rows.insert(lead, row);
         }
     }
 
     /// Whether the row of position `n` alone is in the span.
     fn spans(&self, n: usize) -> bool {
-        let mut row = BTreeMap::from([(n, 1_u8)]);
+        self.reduce(&mut BTreeMap::from([(n, 1)])).is_none()
+    }
+
+    /// Reduces `row` against the rows of the span until its lead is under none of them: that
+    /// lead, or `None` when the row reduces to nothing and so is in the span.
+    fn reduce(&self, row: &mut BTreeMap<usize, u8>) -> Option<usize> {
         while let Some((&lead, &c)) = row.first_key_value() {
             let Some(under) = self.rows.get(&lead) else {
-                return false;
+                return Some(lead);
             };
             let factor = mul(c, inverse(under[&lead]));
             for (&n, &v) in under {
@@ -244,7 +259,7 @@ impl Oracle {
                 }
             }
         }
-        true
+        None
     }
 
     fn settle(&mut self) {
@@ -477,25 +492,10 @@ fn second_burst_recovers(between: usize, late: Duration) -> bool {
     for _ in 0..between {
         sender.unprotected();
     }
-    sender.encoder.open(8);
-    for _ in 0..4 {
-        let n = sender.next;
-        sender
-            .encoder
-            .push(sender.seq(n), &datagrams[n], sender.now);
-        sender.sent.push(Sent::Source(n));
-        sender.next += 1;
-    }
-    let repairs: Vec<Sent> = sender
-        .encoder
-        .close(sender.now + late, sender.age)
-        .map(|repair| Sent::Repair {
-            first: usize::try_from(repair.first).expect("small"),
-            size: repair.size,
-            index: repair.index,
-            symbol: repair.symbol.to_vec(),
-        })
-        .collect();
+    sender.push(4, 8, || Duration::ZERO);
+    let pushed = sender.sent.len();
+    sender.close_after(late);
+    let repairs = sender.sent.split_off(pushed);
     // A source between, or an age that has passed, leaves the burst alone in its window.
     let alone = between > 0 || !late.is_zero();
     assert_eq!(repairs.len(), if alone { need(4, 8) } else { 1 });
@@ -531,11 +531,12 @@ fn a_loss_is_recovered_by_the_next_burst_within_the_age_and_the_run() {
 /// Over random schedules of an honest sender, no two repairs of closes whose windows share a source
 /// have the same key, and every window ends with the last source of its burst.
 ///
-/// A repair sent after the close ([`Encoder::quiet`]) can have the key of a repair of the burst
-/// before, whose window meets its own, so it is not sent here. Its equation is still true over its
-/// own window: both ends draw its coefficients from that window's last source and its index. So a
-/// shared key gives at most an equation that depends on the others, never a wrong datagram, which
-/// [`the_decoder_recovers_exactly_what_the_oracle_determines`] holds with such repairs.
+/// A repair a close leaves for the flow going quiet ([`Encoder::close`]) can have the key of a
+/// repair of the burst before, whose window meets its own, so it is not sent here. Its equation is
+/// still true over its own window: both ends draw its coefficients from that window's last source
+/// and its index. So a shared key gives at most an equation that depends on the others, never a
+/// wrong datagram, which [`the_decoder_recovers_exactly_what_the_oracle_determines`] holds with
+/// such repairs.
 #[test]
 fn the_repairs_of_closes_whose_windows_meet_have_distinct_keys() {
     for seed in 0..20 {
@@ -581,12 +582,22 @@ fn the_repairs_of_closes_whose_windows_meet_have_distinct_keys() {
     }
 }
 
-/// The repairs of a close of `encoder` at `now` under `age`, each as (first, size, index, extra).
-fn closed(encoder: &mut Encoder, now: Instant, age: Duration) -> Vec<(u32, u8, u8, bool)> {
+/// A repair as (first, size, index, extra).
+type Listed = (u32, u8, u8, bool);
+
+/// The repairs of `window`, listed.
+fn listed(encoder: &mut Encoder, window: &Window) -> Vec<Listed> {
     encoder
-        .close(now, age)
+        .repairs(window)
         .map(|repair| (repair.first, repair.size, repair.index, repair.extra))
         .collect()
+}
+
+/// The repairs of a close of `encoder` at `now` under `age`, listed, and the window of those it
+/// leaves for the flow going quiet.
+fn closed(encoder: &mut Encoder, now: Instant, age: Duration) -> (Vec<Listed>, Option<Window>) {
+    let (window, quiet) = encoder.close(now, age);
+    (listed(encoder, &window), quiet)
 }
 
 /// Opens a burst of `encoder` that plans `planned`, and pushes `count` sources from `seq` at `now`.
@@ -605,7 +616,7 @@ fn a_burst_alone_in_its_window_sends_need_and_one_that_reaches_back_its_share() 
     let (now, age) = (Instant::now(), Duration::from_millis(25));
     let mut encoder = Encoder::default();
     pushed(&mut encoder, 24, 0, 1, now);
-    let repairs = closed(&mut encoder, now, age);
+    let (repairs, _) = closed(&mut encoder, now, age);
     assert_eq!(
         repairs,
         [(0, 1, 0, false), (0, 1, 1, true), (0, 1, 2, true)]
@@ -614,56 +625,51 @@ fn a_burst_alone_in_its_window_sends_need_and_one_that_reaches_back_its_share() 
     // Older than the age at the close: the burst of four is alone in its window.
     let later = now + age + Duration::from_millis(1);
     pushed(&mut encoder, 24, 1, 4, later);
-    let repairs = closed(&mut encoder, later, age);
+    let (repairs, _) = closed(&mut encoder, later, age);
     let expected: Vec<_> = (0..6).map(|index| (1, 4, index, index >= 3)).collect();
     assert_eq!(repairs, expected);
 
     // Within the age: the window reaches back over the four, and the share is ceil(24 * 2 / 32).
     pushed(&mut encoder, 24, 5, 2, later);
     assert_eq!(
-        closed(&mut encoder, later, age),
+        closed(&mut encoder, later, age).0,
         [(1, 6, 0, false), (1, 6, 1, false)]
     );
 
     let mut encoder = Encoder::default();
     pushed(&mut encoder, 20, 0, 1, now);
-    assert_eq!(closed(&mut encoder, now, age).len(), need(1, 24));
+    assert_eq!(closed(&mut encoder, now, age).0.len(), need(1, 24));
     assert_eq!(need(1, 24), 3);
 }
 
-/// After a close whose window reaches back, [`Encoder::quiet`] yields up to two more repairs over
-/// the same window with the next indexes, once. A push or an open in between, a burst alone in
-/// its window and a full burst leave none.
+/// After a close whose window reaches back, the close leaves the window of up to two more repairs
+/// with the next indexes. A burst alone in its window and a full burst leave none. A push after the
+/// close may overwrite the window's sources, and the window then yields no repair.
 #[test]
 fn a_close_whose_window_reaches_back_leaves_repairs_for_the_flow_going_quiet() {
     let (now, age) = (Instant::now(), Duration::from_millis(25));
-    let quiet = |encoder: &mut Encoder| -> Vec<(u32, u8, u8, bool)> {
-        let has = encoder.has_quiet();
-        let repairs: Vec<_> = encoder
-            .quiet()
-            .map(|repair| (repair.first, repair.size, repair.index, repair.extra))
-            .collect();
-        assert_eq!(has, !repairs.is_empty());
-        repairs
-    };
     let mut encoder = Encoder::default();
     pushed(&mut encoder, 32, 0, 32, now);
-    assert_eq!(closed(&mut encoder, now, age).len(), 32);
-    assert!(
-        quiet(&mut encoder).is_empty(),
-        "a full burst alone sent need(32, 32)"
-    );
+    let (repairs, quiet) = closed(&mut encoder, now, age);
+    assert_eq!(repairs.len(), 32);
+    assert!(quiet.is_none(), "a full burst alone sent need(32, 32)");
     pushed(&mut encoder, 32, 32, 3, now);
-    assert_eq!(closed(&mut encoder, now, age).len(), 3);
-    assert_eq!(quiet(&mut encoder), [(0, 35, 3, true), (0, 35, 4, true)]);
-    assert!(quiet(&mut encoder).is_empty(), "once");
+    let (repairs, quiet) = closed(&mut encoder, now, age);
+    assert_eq!(repairs.len(), 3);
+    let quiet = quiet.expect("quiet repairs");
+    assert_eq!(
+        listed(&mut encoder, &quiet),
+        [(0, 35, 3, true), (0, 35, 4, true)]
+    );
 
     // A quiet repair is an equation the decoder takes: with the close's repair lost, the first
     // quiet repair recovers the burst's source.
     pushed(&mut encoder, 32, 35, 1, now);
-    assert_eq!(closed(&mut encoder, now, age).len(), 1);
+    let (repairs, quiet) = closed(&mut encoder, now, age);
+    assert_eq!(repairs.len(), 1);
+    let quiet = quiet.expect("quiet repairs");
     let (first, size, index, symbol) = encoder
-        .quiet()
+        .repairs(&quiet)
         .map(|r| (r.first, r.size, r.index, r.symbol.to_vec()))
         .next()
         .expect("a quiet repair");
@@ -682,20 +688,14 @@ fn a_close_whose_window_reaches_back_leaves_repairs_for_the_flow_going_quiet() {
         .map(|(seq, datagram)| (seq, datagram.to_vec()))
         .collect();
     assert_eq!(recovered, [(35, vec![35; 20])]);
-
     pushed(&mut encoder, 32, 36, 1, now);
-    let _ = closed(&mut encoder, now, age);
-    assert!(encoder.has_quiet());
-    encoder.open(32);
-    assert!(quiet(&mut encoder).is_empty(), "an open clears them");
+    assert!(listed(&mut encoder, &quiet).is_empty(), "a push after it");
 
     let mut encoder = Encoder::default();
     pushed(&mut encoder, 24, 0, 1, now);
-    assert_eq!(closed(&mut encoder, now, age).len(), 3);
-    assert!(
-        quiet(&mut encoder).is_empty(),
-        "a burst alone sent need(1, 24)"
-    );
+    let (repairs, quiet) = closed(&mut encoder, now, age);
+    assert_eq!(repairs.len(), 3);
+    assert!(quiet.is_none(), "a burst alone sent need(1, 24)");
 }
 
 /// A burst sends at most the R the peer asked, at its close and when the flow goes quiet together,
@@ -725,11 +725,11 @@ fn a_burst_sends_at_most_r_repairs_at_its_close_and_after_it() {
                 let mut encoder = Encoder::default();
                 older(&mut encoder, planned, before, at);
                 pushed(&mut encoder, planned, before, k, now);
-                let mut indexes: Vec<u8> = closed(&mut encoder, now, age)
-                    .into_iter()
-                    .map(|(_, _, index, _)| index)
-                    .collect();
-                indexes.extend(encoder.quiet().map(|repair| repair.index));
+                let (mut repairs, quiet) = closed(&mut encoder, now, age);
+                if let Some(quiet) = quiet {
+                    repairs.extend(listed(&mut encoder, &quiet));
+                }
+                let mut indexes: Vec<u8> = repairs.iter().map(|&(_, _, index, _)| index).collect();
                 let sent = indexes.len();
                 let share =
                     (usize::from(planned) * usize::try_from(k).expect("small")).div_ceil(MAX_BURST);
@@ -749,8 +749,9 @@ fn a_burst_sends_at_most_r_repairs_at_its_close_and_after_it() {
     let mut encoder = Encoder::default();
     older(&mut encoder, 20, 32, now);
     pushed(&mut encoder, 20, 32, 32, now);
-    assert_eq!(closed(&mut encoder, now, age).len(), 20);
-    assert!(!encoder.has_quiet());
+    let (repairs, quiet) = closed(&mut encoder, now, age);
+    assert_eq!(repairs.len(), 20);
+    assert!(quiet.is_none());
 }
 
 /// Isolated bursts of four through independent loss of 27 percent at R = 24: with need(4, 24) = 6
@@ -908,8 +909,12 @@ fn encode_speed() {
             encoder.push(seq, &datagram, now);
             seq += 1;
         }
-        let mut repairs = encoder.close(now, Duration::from_secs(1));
-        assert!(repairs.all(|repair| usize::from(repair.size) == MAX_WINDOW || seq == 32));
+        let (window, _) = encoder.close(now, Duration::from_secs(1));
+        assert!(
+            encoder
+                .repairs(&window)
+                .all(|repair| usize::from(repair.size) == MAX_WINDOW || seq == 32)
+        );
     }
     let seconds = begin.elapsed().as_secs_f64();
     let megabytes = f64::from(bursts * 32 * 1400) / 1e6;

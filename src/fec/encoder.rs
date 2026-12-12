@@ -1,5 +1,6 @@
 //! The sender's encoding window (RFC 8681 section 3.3) and the bursts it sends repairs for.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use super::code::{coefficients, key, pad, write_symbol};
@@ -7,14 +8,14 @@ use super::gf::add_mul;
 use super::rule::need;
 use super::{MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, add, sub};
 
-/// The most repairs a close leaves for the flow going quiet ([`Encoder::quiet`]).
+/// The most repairs a close leaves for the flow going quiet ([`Encoder::close`]).
 const QUIET: usize = 2;
 
 /// The sender of one protected flow: the sources it may still cover, and the open burst.
 ///
 /// It keeps the symbols of the last `MAX_WINDOW` sources pushed and the repairs of one burst, at
 /// most `MAX_WINDOW + MAX_BURST` buffers of `MAX_SYMBOL` bytes, about 141 KiB. A push copies its
-/// source and nothing more; a close and [`Encoder::quiet`] compute exactly the repairs they yield.
+/// source and nothing more; [`Encoder::repairs`] computes exactly the repairs it yields.
 pub(crate) struct Encoder {
     /// The source pushed with each sequence number, at the slot its low bits pick.
     history: Vec<Kept>,
@@ -26,10 +27,8 @@ pub(crate) struct Encoder {
     planned: u8,
     /// The sources pushed into the open burst.
     sources: u8,
-    /// The symbols of the repairs of the last burst, by index.
+    /// The symbols of the repairs computed last, by index.
     repairs: Vec<Vec<u8>>,
-    /// What the last close leaves for [`Encoder::quiet`]; a push or an open clears it.
-    quiet: Option<Quiet>,
 }
 
 /// A source the window may cover.
@@ -40,13 +39,17 @@ struct Kept {
     pushed: Option<Instant>,
 }
 
-/// The repairs a close leaves for the flow going quiet: over its window, from the index after its
-/// own repairs.
-struct Quiet {
+/// Repairs over one encoding window, which ends with the newest source of the close that gave it.
+#[derive(Default)]
+pub(crate) struct Window {
+    /// The sequence number of the window's first source.
     first: u32,
+    /// The sources in the window.
     size: usize,
-    next: usize,
-    count: usize,
+    /// The repairs' places in their burst.
+    indexes: Range<usize>,
+    /// The repairs a burst sends at least; an index at or past it is extra.
+    share: usize,
 }
 
 /// One repair of a close.
@@ -58,8 +61,8 @@ pub(crate) struct Repair<'a> {
     /// The repair's place in its burst, below `MAX_BURST`.
     pub(crate) index: u8,
     /// Whether the repair is past the `ceil(R * k / 32)` that a burst of k sources at R sends at
-    /// least: one that `rule::need` adds to a burst alone in its window, or one of
-    /// [`Encoder::quiet`].
+    /// least: one that `rule::need` adds to a burst alone in its window, or one the close left for
+    /// the flow going quiet.
     pub(crate) extra: bool,
     /// The repair symbol, as long as the window's longest source symbol.
     pub(crate) symbol: &'a [u8],
@@ -74,7 +77,6 @@ impl Default for Encoder {
             planned: 0,
             sources: 0,
             repairs: vec![Vec::new(); MAX_BURST],
-            quiet: None,
         }
     }
 }
@@ -84,7 +86,6 @@ impl Encoder {
     pub(crate) fn open(&mut self, repairs: u8) {
         assert!(self.planned == 0 && (1..=MAX_BURST).contains(&usize::from(repairs)));
         self.planned = repairs;
-        self.quiet = None;
     }
 
     /// Whether the open burst holds `MAX_BURST` sources and has to be closed before the next push.
@@ -110,97 +111,81 @@ impl Encoder {
         write_symbol(&mut kept.symbol, datagram);
         kept.pushed = Some(now);
         self.sources += 1;
-        self.quiet = None;
     }
 
-    /// Closes the open burst at `now` and yields its repairs; the next burst is opened by
-    /// [`Encoder::open`].
+    /// Closes the open burst at `now`: the window of its repairs, and that of the repairs it
+    /// leaves for the flow going quiet, if any. The next burst is opened by [`Encoder::open`].
     ///
     /// Each repair covers the same window: the burst's sources, and before them the sources of the
     /// run pushed at most `age` before `now`, up to `MAX_WINDOW` in all. A burst of k sources that
     /// plans R yields `ceil(R * k / 32)` repairs when its window reaches back past its own sources.
     /// When the window holds only the burst, nothing else covers its sources, and it yields
-    /// need(k, R) of `rule::need`, at least that share and at most R. A burst sends at most R
-    /// repairs, at a close and after it together: R is what the peer asked per burst.
-    pub(crate) fn close(
-        &mut self,
-        now: Instant,
-        age: Duration,
-    ) -> impl Iterator<Item = Repair<'_>> {
+    /// need(k, R) of `rule::need`, at least that share and at most R.
+    ///
+    /// A close whose window reaches back sent its share, which is enough only because later closes
+    /// cover its sources as well. The last burst before the flow goes quiet has no later close. So
+    /// the close leaves at most [`QUIET`] repairs towards need(w, R), w the window's size up to 32,
+    /// over its own window with the indexes after its own repairs. need(w, R) is at most R, so a
+    /// burst sends at most R repairs, at the close and after it together, and no index past 31: R
+    /// is what the peer asked per burst.
+    ///
+    /// The sources of the last burst gain from the quiet repairs fully. A repair of the burst
+    /// before can have the same key (`code::key`), and when its window starts at the same source,
+    /// a quiet repair adds nothing for that burst's sources unless that earlier repair was lost.
+    ///
+    /// A close with no source pushed is no burst: it gives no repair, and a debug build panics.
+    pub(crate) fn close(&mut self, now: Instant, age: Duration) -> (Window, Option<Window>) {
         let burst = usize::from(std::mem::take(&mut self.sources));
         let planned = std::mem::take(&mut self.planned);
+        debug_assert!(burst > 0, "a close with no source pushed");
+        if burst == 0 {
+            return (Window::default(), None);
+        }
         let share = (usize::from(planned) * burst).div_ceil(MAX_BURST);
-        let size = if share == 0 {
-            0
-        } else {
-            self.window(burst, now, age)
-        };
-        let count = if share > 0 && size == burst {
+        let size = self.window(burst, now, age);
+        let count = if size == burst {
             need(burst, planned)
         } else {
             share
         };
-        let first = sub(self.newest, offset(size.saturating_sub(1)));
-        let left = if share == 0 {
-            0
-        } else {
-            need(size.min(MAX_BURST), planned).saturating_sub(count)
-        };
-        let left = left.min(QUIET).min(MAX_BURST - count);
-        self.quiet = (left > 0).then_some(Quiet {
+        let first = sub(self.newest, offset(size - 1));
+        let left = need(size.min(MAX_BURST), planned)
+            .saturating_sub(count)
+            .min(QUIET)
+            .min(MAX_BURST - count);
+        let quiet = (left > 0).then_some(Window {
             first,
             size,
-            next: count,
-            count: left,
+            indexes: count..count + left,
+            share: 0,
         });
-        self.compute(first, size, 0..count, share)
+        let close = Window {
+            first,
+            size,
+            indexes: 0..count,
+            share,
+        };
+        (close, quiet)
     }
 
-    /// Whether the last close leaves repairs for [`Encoder::quiet`], and no push or open came
-    /// since.
-    pub(crate) fn has_quiet(&self) -> bool {
-        self.quiet.is_some()
-    }
-
-    /// Yields the repairs the last close leaves for the flow going quiet, and then none until the
-    /// next close: over the close's window, with the indexes after its own repairs. A close whose
-    /// window reaches back sent `ceil(R * k / 32)`, which is enough only because later closes cover
-    /// its sources as well. The last burst before the flow goes quiet has no later close. So this
-    /// adds at most [`QUIET`] repairs towards need(w, R), w the window's size up to 32. need(w, R)
-    /// is at most R, so the burst sends at most R repairs, at the close and after it together, and
-    /// no index past 31.
-    ///
-    /// The sources of the last burst gain from these repairs fully. A repair of the burst before
-    /// can have the same key (`code::key`), and when its window starts at the same source, a repair
-    /// here adds nothing for that burst's sources unless that earlier repair was lost.
-    ///
-    /// The symbols are still in the history, since only a push overwrites a slot, and a push
-    /// clears what the close left.
-    pub(crate) fn quiet(&mut self) -> impl Iterator<Item = Repair<'_>> {
-        let (first, size, indexes) = self.quiet.take().map_or((0, 0, 0..0), |quiet| {
-            let indexes = quiet.next..quiet.next + quiet.count;
-            (quiet.first, quiet.size, indexes)
-        });
-        self.compute(first, size, indexes, 0)
-    }
-
-    /// Computes the repairs of `indexes` over the window of `size` sources from `first`, which ends
-    /// with the newest source, and yields them; an index at or past `share` is extra.
-    fn compute(
-        &mut self,
-        first: u32,
-        size: usize,
-        indexes: std::ops::Range<usize>,
-        share: usize,
-    ) -> impl Iterator<Item = Repair<'_>> {
-        let window = (0..size).map(|i| &self.history[slot(add(first, offset(i)))].symbol);
-        let len = window.clone().map(Vec::len).max().unwrap_or_default();
+    /// Computes the repairs of `window`, a window [`Encoder::close`] gave, and yields them. A
+    /// window whose sources a later push may have overwritten in the history yields none.
+    pub(crate) fn repairs(&mut self, window: &Window) -> impl Iterator<Item = Repair<'_>> {
+        let (first, size, share) = (window.first, window.size, window.share);
+        let current = add(first, offset(size.saturating_sub(1))) == self.newest;
+        let indexes = if current {
+            window.indexes.clone()
+        } else {
+            0..0
+        };
+        let sources = (0..size).map(|i| &self.history[slot(add(first, offset(i)))].symbol);
+        let len = sources.clone().map(Vec::len).max().unwrap_or_default();
         let mut drawn = [0; MAX_WINDOW];
         for (index, repair) in indexes.clone().zip(&mut self.repairs[indexes.clone()]) {
             coefficients(key(self.newest, place(index)), &mut drawn[..size]);
             repair.clear();
             pad(repair, len);
-            for (symbol, &c) in window.clone().zip(&drawn) {
+            for (symbol, &c) in sources.clone().zip(&drawn) {
                 add_mul(&mut repair[..symbol.len()], c, symbol);
             }
         }

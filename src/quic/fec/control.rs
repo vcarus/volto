@@ -82,6 +82,16 @@ enum End {
     Client(Ceiling),
 }
 
+impl End {
+    /// The ceiling this end's REPORTs carry.
+    fn ceiling(self) -> Option<Ceiling> {
+        match self {
+            End::Server => None,
+            End::Client(ceiling) => Some(ceiling),
+        }
+    }
+}
+
 /// The server's half, after its 200: names `flow` and its salt in the first capsule, then runs the
 /// loop on the stream's two halves until it ends.
 pub(crate) async fn serve(
@@ -251,17 +261,10 @@ impl<'a> Control<'a> {
     /// The loop of the module documentation, for `end`'s side of `flow`. Returns why it ended.
     async fn run(&mut self, end: End, flow: &Flow) -> &'static str {
         let mut asked = None;
-        if let End::Client(ceiling) = end {
-            let repairs = flow.first_ask();
-            let first = Message::Report {
-                repairs,
-                ceiling: Some(ceiling),
-            };
-            if let Err(ended) = self.send(first).await {
-                return ended;
-            }
-            flow.asked(repairs);
-            asked = Some(repairs);
+        if let End::Client(_) = end
+            && let Err(ended) = self.report(end, flow, flow.first_ask(), &mut asked).await
+        {
+            return ended;
         }
         let closed = self.quic.closed();
         tokio::pin!(closed);
@@ -297,16 +300,10 @@ impl<'a> Control<'a> {
                         tick = ticks(now + period, period);
                     }
                     let changed = reading.repairs.filter(|&repairs| asked != Some(repairs));
-                    if let Some(repairs) = changed {
-                        let ceiling = match end {
-                            End::Server => None,
-                            End::Client(ceiling) => Some(ceiling),
-                        };
-                        if let Err(ended) = self.send(Message::Report { repairs, ceiling }).await {
-                            return ended;
-                        }
-                        flow.asked(repairs);
-                        asked = Some(repairs);
+                    if let Some(repairs) = changed
+                        && let Err(ended) = self.report(end, flow, repairs, &mut asked).await
+                    {
+                        return ended;
                     }
                 }
                 read = self.read() => {
@@ -328,6 +325,22 @@ impl<'a> Control<'a> {
                 _ = &mut closed => return "connection_closed",
             }
         }
+    }
+
+    /// Asks the peer for `repairs` per full burst in a REPORT from `end`'s side of `flow`, and
+    /// records it in `flow` and in `asked`. The error is the reason the stream ended.
+    async fn report(
+        &mut self,
+        end: End,
+        flow: &Flow,
+        repairs: u8,
+        asked: &mut Option<u8>,
+    ) -> Result<(), &'static str> {
+        let ceiling = end.ceiling();
+        self.send(Message::Report { repairs, ceiling }).await?;
+        flow.asked(repairs);
+        *asked = Some(repairs);
+        Ok(())
     }
 
     /// Gives `flow` the connection's remote address when it is not `peer`, the one given last.

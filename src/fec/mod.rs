@@ -11,7 +11,7 @@
 //! A burst whose window holds only its own sources sends need(k, R) instead, the count a block of k
 //! sources needs at the loss that R stands for ([`rule`]). After a close whose window reaches back,
 //! a flow that sends nothing for the age sends up to two more repairs over that window
-//! ([`encoder::Encoder::quiet`]). A burst sends at most R repairs in all. The receiver keeps a
+//! ([`encoder::Encoder::close`]). A burst sends at most R repairs in all. The receiver keeps a
 //! linear system over the sources it misses and recovers each as soon as the system determines it
 //! ([`Decoder`]). The receiver also records which sequence numbers arrived by themselves
 //! ([`rule::Fates`]), and [`rule::repairs`] turns those fates into the repairs per full burst the
@@ -23,11 +23,11 @@ mod encoder;
 mod gf;
 mod rule;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod tinymt;
 
 pub use decoder::Decoder;
-pub(crate) use encoder::{Encoder, Repair};
+pub(crate) use encoder::{Encoder, Repair, Window};
 pub(crate) use rule::{Fates, MOST, repairs};
 
 /// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the

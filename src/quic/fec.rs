@@ -70,10 +70,11 @@
 //! server's table remembers nothing, since a server has no identity for a client's line.
 //!
 //! A flow's state is two halves, each under its own lock: the sender's (the next sequence number,
-//! the encoder, the open burst, the ceiling, R and the age) and the receiver's (the decoder, the
-//! fates and the counts). A close computes its repairs and sends them under the sender's lock
-//! alone. The receive path takes only the receiver's, so a datagram that arrives during a close, on
-//! any connection, is not held up by it. No path holds both locks.
+//! the encoder, the open burst or the repairs its close left for the flow going quiet, the
+//! ceiling, R and the age) and the receiver's (the decoder, the fates and the counts). A close
+//! computes its repairs and sends them under the sender's lock alone. The receive path takes only
+//! the receiver's, so a datagram that arrives during a close, on any connection, is not held up by
+//! it. No path holds both locks.
 //!
 //! The locks a masked send takes, in order: the mask's spare buffer's, only to take the buffer out
 //! and then to put it back; the table's, only to find the flow of the destination; then, for a
@@ -122,8 +123,8 @@
 //! repairs over that close's window, with the burst's next indexes, through the same socket. A
 //! source sent before then cancels them. [`Counts`] counts them as `repairs_extra`, with the
 //! repairs that need(k, R) adds. A burst sends at most R repairs, at a close and after it together.
-//! No repair is drained from the ceiling: the ceiling bounds repairs only through the bursts it
-//! lets open.
+//! The repairs of a burst, at its close and after it, drain the ceiling by the bytes they take
+//! beyond those of the burst's own sources.
 //!
 //! Every repair of a close covers the same encoding window: the burst's own sources, and before
 //! them the earlier sources of bursts, newest first, while each was sent at most the flow's age
@@ -186,7 +187,7 @@ mod seam;
 mod trailer;
 
 use std::io::{self, IoSliceMut};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -234,10 +235,17 @@ fn now() -> Instant {
 pub(crate) struct Protected {
     inner: Arc<dyn AsyncUdpSocket>,
     flows: Flows,
+    /// Taken by the receive path alone, which quinn polls from one task.
+    receiving: Mutex<Receiving>,
+}
+
+/// What the receive path keeps between calls.
+#[derive(Default)]
+struct Receiving {
     /// The buffers the inner socket reads into while a flow is registered, grown once to
     /// [`BATCH_SIZE`] of the largest a received buffer can be ([`Protected::slot`]).
-    received: Mutex<Vec<u8>>,
-    queue: Mutex<Queue>,
+    buffers: Vec<u8>,
+    queue: Queue,
 }
 
 impl Protected {
@@ -246,8 +254,7 @@ impl Protected {
         Self {
             inner,
             flows,
-            received: Mutex::default(),
-            queue: Mutex::default(),
+            receiving: Mutex::default(),
         }
     }
 
@@ -255,10 +262,6 @@ impl Protected {
     /// size the layer frames as it joins in one buffer.
     fn slot(&self) -> usize {
         (MAX_DATAGRAM + TRAILER_LEN) * self.inner.max_receive_segments().max(1)
-    }
-
-    fn queue(&self) -> MutexGuard<'_, Queue> {
-        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sends `transmit`, which the mask is to mask, framed, when its destination is a flow's peer
@@ -338,38 +341,40 @@ impl Protected {
     ) -> Poll<io::Result<usize>> {
         // The queue goes first and alone: quinn calls again after every `Ready`, and the inner
         // socket is polled only once the queue is empty, which bounds what can join it.
-        let mut queue = self.queue();
+        let mut receiving = self
+            .receiving
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Receiving { buffers, queue } = &mut *receiving;
         if !queue.is_empty() {
             let delivered = queue.deliver(bufs, metas, 0);
             if delivered > 0 {
                 return Poll::Ready(Ok(delivered));
             }
         }
-        drop(queue);
         if !self.flows.any() {
+            drop(receiving);
             return self.inner.poll_recv(cx, bufs, metas);
         }
         // A framed datagram is longer than what the layer above takes by the trailer, so the
         // caller's buffers may have no room for it: the inner socket reads into the layer's own.
         let slot = self.slot();
         let slots = bufs.len().min(BATCH_SIZE);
-        let mut received = self.received.lock().unwrap_or_else(PoisonError::into_inner);
-        if received.len() < slot * slots {
-            received.resize(slot * BATCH_SIZE, 0);
+        if buffers.len() < slot * slots {
+            buffers.resize(slot * BATCH_SIZE, 0);
         }
-        let mut chunks = received.chunks_mut(slot);
+        let mut chunks = buffers.chunks_mut(slot);
         let mut owned: [IoSliceMut<'_>; BATCH_SIZE] =
             std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
         let owned = &mut owned[..slots];
         let count = std::task::ready!(self.inner.poll_recv(cx, owned, metas))?;
-        let mut queue = self.queue();
         for ((meta, own), buf) in metas
             .iter_mut()
             .zip(owned.iter_mut())
             .zip(bufs.iter_mut())
             .take(count)
         {
-            receive(&self.flows, &mut queue, meta, own);
+            receive(&self.flows, queue, meta, own);
             hand_up(meta, own, buf);
         }
         Poll::Ready(Ok(queue.deliver(bufs, metas, count)))
@@ -381,7 +386,10 @@ impl Protected {
 ///
 /// What stays is compacted towards the start of the buffer. A datagram is written only over bytes
 /// already judged, since everything kept before it is no longer than what it came from. The clock
-/// is read once a buffer holds a framed source, so a buffer with none costs no reading.
+/// is read once a buffer holds a framed source, so a buffer with none costs no reading. A recovered
+/// datagram goes up as from the address and to the local address of the datagram that completed
+/// it, which is the flow's own peer's, so it follows a migration as soon as the datagrams that
+/// arrive do.
 fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8]) {
     let len = meta.len.min(buf.len());
     let stride = meta.stride.max(1);
@@ -400,10 +408,17 @@ fn receive(flows: &Flows, queue: &mut Queue, meta: &mut RecvMeta, buf: &mut [u8]
             None => start..end,
             Some((flow, fields)) => {
                 let body = start..end - TRAILER_LEN;
-                judge(&flow, queue, meta, fields, &buf[body.clone()], &mut clock);
+                let mut receiver = flow.receiver();
+                let from = RecvMeta { ecn: None, ..*meta };
+                let recovered = |datagram: &[u8]| queue.recovered(from, datagram);
                 match fields.kind {
-                    Kind::Source => body,
+                    Kind::Source => {
+                        let now = *clock.get_or_insert_with(now);
+                        receiver.source(fields.seq, &buf[body.clone()], now, recovered);
+                        body
+                    }
                     Kind::Repair { .. } => {
+                        receiver.repair(flow.receiving(), fields, &buf[body], recovered);
                         start = end;
                         continue;
                     }
@@ -438,31 +453,6 @@ fn hand_up(meta: &mut RecvMeta, own: &[u8], buf: &mut [u8]) {
         meta.len = buf.len() / stride * stride;
     }
     buf[..meta.len].copy_from_slice(&own[..meta.len]);
-}
-
-/// Gives the body of a datagram of `flow`, which arrived as `meta` says and passed the flow's
-/// check, to the flow, and queues what that recovered. A recovered datagram goes up as from the
-/// address and to the local address of the datagram that completed it, which is the flow's own
-/// peer's, so it follows a migration as soon as the datagrams that arrive do. `clock` is the time
-/// of the buffer, read by the first source that needs it.
-fn judge(
-    flow: &flows::Shared,
-    queue: &mut Queue,
-    meta: &RecvMeta,
-    fields: Fields,
-    body: &[u8],
-    clock: &mut Option<Instant>,
-) {
-    let mut receiver = flow.receiver();
-    let from = RecvMeta { ecn: None, ..*meta };
-    let recovered = |datagram: &[u8]| queue.recovered(from, datagram);
-    match fields.kind {
-        Kind::Source => {
-            let now = *clock.get_or_insert_with(now);
-            receiver.source(fields.seq, body, now, recovered);
-        }
-        Kind::Repair { .. } => receiver.repair(flow.receiving(), fields, body, recovered),
-    }
 }
 
 #[cfg(test)]

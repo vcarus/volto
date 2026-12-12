@@ -12,6 +12,7 @@ use super::trailer::{Direction, Origin, frame};
 use super::*;
 use crate::config::OBFUSCATION_KEY_LEN;
 use crate::fec::SEQ_BITS;
+use crate::fec::tests::{Rng, fixture};
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::UdpPoller;
 
@@ -46,28 +47,6 @@ fn open(keys: &Keys, direction: &Direction, datagram: &[u8]) -> Option<Fields> {
     read(keys, datagram).filter(|&fields| verify(direction, datagram, fields))
 }
 
-/// A splitmix64 generator, so a test's inputs follow from its seed.
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    fn within(&mut self, range: std::ops::RangeInclusive<usize>) -> usize {
-        let span = u64::try_from(range.end() - range.start() + 1).expect("fits");
-        range.start() + usize::try_from(self.next() % span).expect("fits")
-    }
-
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| self.next().to_le_bytes()[0]).collect()
-    }
-}
-
 /// `len` bytes that start with `id`, so that every datagram a test sends is distinct.
 fn datagram(rng: &mut Rng, id: usize, len: usize) -> Vec<u8> {
     let mut bytes = rng.bytes(len);
@@ -88,7 +67,7 @@ fn framed(keys: &Keys, direction: &Direction, body: &[u8], fields: Fields) -> Ve
 #[test]
 fn every_field_round_trips_at_its_bounds() {
     let (keys, direction) = (keys(), from_server());
-    let body = Rng(1).bytes(40);
+    let body = Rng::new(1).bytes(40);
     let last_seq = (1 << SEQ_BITS) - 1;
     for flow in [0, trailer::FLOWS - 1] {
         for seq in [0, 1, last_seq] {
@@ -155,7 +134,7 @@ fn a_source_is_read_only_with_zero_low_bits_and_length() {
 #[test]
 fn one_flipped_bit_in_the_nonce_or_the_trailer_fails_the_check() {
     let (keys, direction) = (keys(), from_server());
-    let body = Rng(2).bytes(100);
+    let body = Rng::new(2).bytes(100);
     let fields = Fields {
         flow: 9,
         seq: 1234,
@@ -183,7 +162,7 @@ fn one_flipped_bit_in_the_nonce_or_the_trailer_fails_the_check() {
 #[test]
 fn random_datagrams_do_not_pass_the_check() {
     let (keys, direction) = (keys(), from_server());
-    let mut rng = Rng(3);
+    let mut rng = Rng::new(3);
     for _ in 0..100_000 {
         let len = rng.within(0..=1500);
         assert_eq!(open(&keys, &direction, &rng.bytes(len)), None);
@@ -198,7 +177,7 @@ fn equal_fields_under_two_nonces_give_two_trailers() {
         seq: 2,
         kind: Kind::Source,
     };
-    let mut rng = Rng(4);
+    let mut rng = Rng::new(4);
     let (a, b) = (rng.bytes(16), rng.bytes(16));
     let (a, b) = (
         framed(&keys, &direction, &a, fields),
@@ -232,7 +211,7 @@ fn the_check_is_the_flows_and_the_ends_own() {
         seq: 77,
         kind: Kind::Source,
     };
-    let datagram = framed(&keys, &from_server(), &Rng(27).bytes(200), fields);
+    let datagram = framed(&keys, &from_server(), &Rng::new(27).bytes(200), fields);
     assert_eq!(read(&keys, &datagram), Some(fields));
     assert!(verify(&from_server(), &datagram, fields));
     for other in [
@@ -431,6 +410,16 @@ impl End {
             .unwrap_or_else(|| self.wire.try_send(&transmit))
     }
 
+    /// Sends [`datagram`] `id` of `len` bytes alone to [`CLIENT`].
+    fn source(&self, rng: &mut Rng, id: usize, len: usize) {
+        self.one(CLIENT, &datagram(rng, id, len));
+    }
+
+    /// Sends `datagram` alone to `to`.
+    fn one(&self, to: SocketAddr, datagram: &[u8]) {
+        self.send(to, &[datagram.to_vec()]).expect("the send");
+    }
+
     /// What the layer does with `transmit`, under a mask that changes nothing.
     fn frame(&self, transmit: &Transmit) -> Option<io::Result<()>> {
         self.layer.try_send(transmit, |_| {}, &mut Vec::new())
@@ -487,15 +476,10 @@ async fn settle() {
     }
 }
 
-/// The fates of a fixture file, `1` arrived and `0` lost.
-fn fixture(name: &str) -> Vec<bool> {
-    let path = format!("{}/tests/fixtures/fec/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("{path}: {error}"))
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .map(|byte| byte == b'1')
-        .collect()
+/// Advances the paused clock by `time` and lets the timers it woke run.
+async fn pass(time: Duration) {
+    tokio::time::advance(time).await;
+    settle().await;
 }
 
 /// The path between two ends: the n-th datagram on it meets the n-th fate, cycling.
@@ -575,11 +559,11 @@ async fn back_to_back(file: &str, bursts: usize, shape: Shape) -> f64 {
     let mut link = Link {
         fates: fixture(file),
         n: 0,
-        rng: Rng(5),
+        rng: Rng::new(5),
         reorder: shape.reorder,
         gro: shape.gro,
     };
-    let (mut rng, mut id) = (Rng(6), 0);
+    let (mut rng, mut id) = (Rng::new(6), 0);
     let (mut sent, mut received) = ([HashSet::new(), HashSet::new()], [0, 0]);
     let ends = [(&server, &client, CLIENT), (&client, &server, SERVER)];
     for _ in 0..bursts {
@@ -617,8 +601,7 @@ async fn back_to_back(file: &str, bursts: usize, shape: Shape) -> f64 {
             }
             received[side] += seen.len();
         }
-        tokio::time::advance(Duration::from_millis(50)).await;
-        settle().await;
+        pass(Duration::from_millis(50)).await;
     }
     // Every source but the last few is settled, as arrived or as lost: the fates leave open the 64
     // up to the highest that arrived and any lost after it. A recovered source is among the lost or
@@ -688,7 +671,7 @@ async fn segments_gro_mixed_sizes_and_reordering_deliver_only_what_was_sent() {
 #[tokio::test]
 async fn a_client_without_a_flow_passes_both_paths_unchanged() {
     let (server, _client, _on_server, _on_client) = pair(1, 32);
-    let mut rng = Rng(7);
+    let mut rng = Rng::new(7);
     let mut inputs: Vec<Vec<u8>> = (0..=64).map(|len| rng.bytes(len)).collect();
     inputs.extend((0..50).map(|_| {
         let len = rng.within(1..=1500);
@@ -732,7 +715,7 @@ fn assert_unchanged(end: &End, input: &[u8], stride: usize) {
 fn with_no_flow_the_layer_does_nothing() {
     let end = End::new(SERVER, 1);
     let keys = keys();
-    let body = Rng(8).bytes(100);
+    let body = Rng::new(8).bytes(100);
     let framed = framed(
         &keys,
         &from_server(),
@@ -781,18 +764,15 @@ fn opened(flow: &Flow, sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
 #[tokio::test(start_paused = true)]
 async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
-    let mut rng = Rng(22);
+    let mut rng = Rng::new(22);
     let mut id = 0;
     for k in 1..=32 {
         for _ in 0..k {
             id += 1;
             let len = rng.within(NONCE_LEN..=1500);
-            server
-                .send(CLIENT, &[datagram(&mut rng, id, len)])
-                .expect("the send");
+            server.source(&mut rng, id, len);
         }
-        tokio::time::advance(flows::BURST_TIME).await;
-        settle().await;
+        pass(flows::BURST_TIME).await;
     }
     let keys = keys();
     let mut sources = std::collections::HashMap::new();
@@ -824,23 +804,21 @@ async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
     let keys = keys();
     for k in [1, 32] {
         let (server, client, on_server, _on_client) = pair(1, 32);
-        let mut rng = Rng(23);
+        let mut rng = Rng::new(23);
         let sent: Vec<Vec<u8>> = (0..k).map(|id| datagram(&mut rng, id, 400)).collect();
         for datagram in &sent {
-            server
-                .send(CLIENT, std::slice::from_ref(datagram))
-                .expect("the send");
+            server.one(CLIENT, datagram);
         }
-        tokio::time::advance(flows::BURST_TIME).await;
-        settle().await;
+        pass(flows::BURST_TIME).await;
         let mut encoder = crate::fec::Encoder::default();
         encoder.open(32);
         let now = Instant::now();
         for (seq, datagram) in (0..).zip(&sent) {
             encoder.push(seq, datagram, now);
         }
+        let (window, _) = encoder.close(now, Duration::ZERO);
         let symbols: Vec<Vec<u8>> = encoder
-            .close(now, Duration::ZERO)
+            .repairs(&window)
             .map(|r| r.symbol[2..].to_vec())
             .collect();
         let repairs: Vec<Vec<u8>> = server
@@ -869,7 +847,7 @@ async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
 #[tokio::test]
 async fn a_refused_send_changes_nothing() {
     let (server, client, on_server, _on_client) = pair(1, 32);
-    let mut rng = Rng(9);
+    let mut rng = Rng::new(9);
     let first: Vec<Vec<u8>> = (0..4).map(|id| datagram(&mut rng, id, 1000)).collect();
     server.wire.refuse.store(true, Ordering::Relaxed);
     server.send(CLIENT, &first).expect_err("refused");
@@ -878,9 +856,7 @@ async fn a_refused_send_changes_nothing() {
     server.send(CLIENT, &first).expect("the retry");
     let rest: Vec<Vec<u8>> = (4..32).map(|id| datagram(&mut rng, id, 1000)).collect();
     for datagram in &rest {
-        server
-            .send(CLIENT, std::slice::from_ref(datagram))
-            .expect("the send");
+        server.one(CLIENT, datagram);
     }
     let sent = server.wire.take();
     let (sources, repairs) = opened(&on_server, &sent);
@@ -915,27 +891,40 @@ async fn a_refused_send_changes_nothing() {
     );
 }
 
+/// A burst opened through one socket of the endpoint and filled through another, as after a
+/// rebind, sends its repairs through the second: the socket of its last source.
+#[tokio::test]
+async fn a_burst_filled_through_a_new_socket_sends_its_repairs_through_it() {
+    let (old, _client, on_server, _on_client) = pair(1, 32);
+    let new = End::with(SERVER, 1, old.flows.clone());
+    let mut rng = Rng::new(50);
+    for id in 0..31 {
+        old.source(&mut rng, id, 500);
+    }
+    new.source(&mut rng, 31, 500);
+    let (sources, repairs) = opened(&on_server, &old.wire.take());
+    assert_eq!((sources.len(), repairs.len()), (31, 0), "the old socket");
+    let (sources, repairs) = opened(&on_server, &new.wire.take());
+    assert_eq!((sources, repairs.len()), (vec![31], 32), "the new socket");
+}
+
 /// The flow's first burst is alone in its window, so its three sources get need(3, 32) = 6 repairs.
 #[tokio::test(start_paused = true)]
 async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
-    let mut rng = Rng(10);
+    let mut rng = Rng::new(10);
     for id in 0..3 {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 500)])
-            .expect("the send");
+        server.source(&mut rng, id, 500);
         tokio::time::advance(Duration::from_millis(1)).await;
     }
     settle().await;
-    tokio::time::advance(Duration::from_millis(1)).await;
-    settle().await;
+    pass(Duration::from_millis(1)).await;
     assert_eq!(
         opened(&on_server, &server.wire.take()).1.len(),
         0,
         "not at 4 ms"
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    settle().await;
+    pass(Duration::from_millis(1)).await;
     let sent = server.wire.take();
     assert_eq!(sent.len(), 1, "one transmit of six segments");
     let expected: Vec<(u32, u8, u8)> = (0..6).map(|index| (0, 3, index)).collect();
@@ -946,11 +935,9 @@ async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
 #[tokio::test(start_paused = true)]
 async fn a_burst_that_fills_first_is_closed_once() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
-    let mut rng = Rng(11);
+    let mut rng = Rng::new(11);
     for id in 0..32 {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 500)])
-            .expect("the send");
+        server.source(&mut rng, id, 500);
         // The timer now waits for the deadline of the burst that is about to fill.
         settle().await;
     }
@@ -960,18 +947,14 @@ async fn a_burst_that_fills_first_is_closed_once() {
         "at once"
     );
     tokio::time::advance(Duration::from_millis(1)).await;
-    server
-        .send(CLIENT, &[datagram(&mut rng, 32, 500)])
-        .expect("the send");
-    tokio::time::advance(Duration::from_millis(4)).await;
-    settle().await;
+    server.source(&mut rng, 32, 500);
+    pass(Duration::from_millis(4)).await;
     assert_eq!(
         opened(&on_server, &server.wire.take()).1,
         [],
         "the full burst's deadline closes nothing"
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    settle().await;
+    pass(Duration::from_millis(1)).await;
     // The second burst's window reaches back over the first, sent 6 ms before its close.
     assert_eq!(opened(&on_server, &server.wire.take()).1, [(0, 33, 0)]);
     assert_eq!(on_server.tally().counts().repairs_sent, 33);
@@ -995,25 +978,18 @@ async fn the_age_is_three_quarters_of_the_round_trip_time_within_its_bounds() {
 async fn the_window_reaches_back_only_as_far_as_the_age() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
     on_server.set_age(Duration::from_millis(20));
-    let mut rng = Rng(24);
+    let mut rng = Rng::new(24);
     for (id, wait) in [(0, 11), (1, 1)] {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 500)])
-            .expect("the send");
-        tokio::time::advance(Duration::from_millis(wait)).await;
-        settle().await;
+        server.source(&mut rng, id, 500);
+        pass(Duration::from_millis(wait)).await;
     }
-    tokio::time::advance(Duration::from_millis(4)).await;
-    settle().await;
+    pass(Duration::from_millis(4)).await;
     let repairs = opened(&on_server, &server.wire.take()).1;
     let alone = |seq| (0..4).map(move |index| (seq, 1, index));
     assert_eq!(repairs, alone(0).chain(alone(1)).collect::<Vec<_>>());
     tokio::time::advance(Duration::from_millis(1)).await;
-    server
-        .send(CLIENT, &[datagram(&mut rng, 2, 500)])
-        .expect("the send");
-    tokio::time::advance(flows::BURST_TIME).await;
-    settle().await;
+    server.source(&mut rng, 2, 500);
+    pass(flows::BURST_TIME).await;
     assert_eq!(opened(&on_server, &server.wire.take()).1, [(1, 2, 0)]);
 }
 
@@ -1026,15 +1002,12 @@ async fn steady(
     len: usize,
     every: Duration,
 ) -> Vec<usize> {
-    let mut rng = Rng(12);
+    let mut rng = Rng::new(12);
     let mut protected = Vec::new();
     for id in 0..count {
         let repairs = flow.tally().counts().repairs_sent;
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, len)])
-            .expect("the send");
-        tokio::time::advance(every).await;
-        settle().await;
+        server.source(&mut rng, id, len);
+        pass(every).await;
         server.wire.take();
         if flow.tally().counts().repairs_sent > repairs {
             protected.push(id * len);
@@ -1065,8 +1038,7 @@ fn percent(bytes: u32, percent: u64) -> usize {
 async fn under_the_ceiling_every_burst_is_protected() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
     steady(&server, &on_server, 1500, 1000, spacing(1000, 0.5)).await;
-    tokio::time::advance(Duration::from_millis(10)).await;
-    settle().await;
+    pass(Duration::from_millis(10)).await;
     // Only the first burst, of three sources, is alone in its window: need(3, 32) = 6.
     let counts = on_server.tally().counts();
     assert_eq!(counts.repairs_extra, 3);
@@ -1104,7 +1076,7 @@ async fn over_the_ceiling_only_the_first_burst_is_protected() {
 #[tokio::test(start_paused = true)]
 async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_refills() {
     let (server, _client, on_server, _on_client) = pair(10, 32);
-    let mut rng = Rng(17);
+    let mut rng = Rng::new(17);
     let mut id = 0;
     let mut send = |server: &End, count: usize| {
         let datagrams: Vec<Vec<u8>> = (0..count)
@@ -1119,8 +1091,7 @@ async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_r
     let (every, mut elapsed, mut after_empty) = (spacing(15_000, 2.5), Duration::ZERO, None);
     while elapsed < empty + Duration::from_secs(5) {
         send(&server, 10);
-        tokio::time::advance(every).await;
-        settle().await;
+        pass(every).await;
         server.wire.take();
         elapsed += every;
         if after_empty.is_none() && elapsed >= empty + Duration::from_millis(200) {
@@ -1134,14 +1105,12 @@ async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_r
     // The bucket now holds what one pause refilled.
     tokio::time::advance(filling(RESUME - 50_000)).await;
     send(&server, 1);
-    tokio::time::advance(Duration::from_millis(10)).await;
-    settle().await;
+    pass(Duration::from_millis(10)).await;
     let not_yet = on_server.tally().counts().repairs_sent;
     assert_eq!(not_yet, repairs, "not before RESUME");
     tokio::time::advance(filling(100_000)).await;
     send(&server, 1);
-    tokio::time::advance(Duration::from_millis(10)).await;
-    settle().await;
+    pass(Duration::from_millis(10)).await;
     assert_eq!(
         on_server.tally().counts().repairs_sent,
         repairs + 4,
@@ -1193,16 +1162,13 @@ async fn set_ceiling_moves_when_a_flow_goes_over_and_comes_back() {
         (180_000..230_000).contains(&last),
         "protected up to {last} bytes"
     );
-    let mut rng = Rng(19);
+    let mut rng = Rng::new(19);
     let repairs = on_server.tally().counts().repairs_sent;
     // A source alone in its window gets need(1, 32) = 4 repairs.
     for (wait, more) in [(900_usize, 0), (200, 4)] {
         tokio::time::advance(Duration::from_millis(u64::try_from(wait).expect("fits"))).await;
-        server
-            .send(CLIENT, &[datagram(&mut rng, wait, 1000)])
-            .expect("the send");
-        tokio::time::advance(Duration::from_millis(10)).await;
-        settle().await;
+        server.source(&mut rng, wait, 1000);
+        pass(Duration::from_millis(10)).await;
         assert_eq!(
             on_server.tally().counts().repairs_sent,
             repairs + more,
@@ -1236,23 +1202,20 @@ async fn first_over(lens: &[usize], every: Duration, refuse: bool) -> Option<Dur
     let (server, _client, on_server, _on_client) = pair(1, 32);
     on_server.set_ceiling(100_000, 200_000);
     on_server.set_age(Duration::ZERO);
-    let mut rng = Rng(49);
+    let mut rng = Rng::new(49);
     let mut id = 0;
     let mut elapsed = Duration::ZERO;
     while elapsed < Duration::from_secs(3) {
         server.wire.refuse.store(false, Ordering::Relaxed);
         for &len in lens {
             id += 1;
-            server
-                .send(CLIENT, &[datagram(&mut rng, id, len)])
-                .expect("the send");
+            server.source(&mut rng, id, len);
         }
         if on_server.tally().counts().sources_over > 0 {
             return Some(elapsed);
         }
         server.wire.refuse.store(refuse, Ordering::Relaxed);
-        tokio::time::advance(every).await;
-        settle().await;
+        pass(every).await;
         server.wire.take();
         elapsed += every;
     }
@@ -1287,21 +1250,18 @@ async fn repairs_beyond_their_bursts_sources_drain_the_ceiling() {
 #[tokio::test(start_paused = true)]
 async fn the_senders_counts_say_what_the_ceiling_and_the_timer_did() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
-    let mut rng = Rng(20);
+    let mut rng = Rng::new(20);
     let mut id = 0;
     let mut send = |count: usize| {
         for _ in 0..count {
             id += 1;
-            server
-                .send(CLIENT, &[datagram(&mut rng, id, 500)])
-                .expect("the send");
+            server.source(&mut rng, id, 500);
         }
     };
     send(32);
     send(3);
     server.wire.refuse.store(true, Ordering::Relaxed);
-    tokio::time::advance(flows::BURST_TIME).await;
-    settle().await;
+    pass(flows::BURST_TIME).await;
     server.wire.refuse.store(false, Ordering::Relaxed);
     on_server.set_repairs(0);
     send(5);
@@ -1326,11 +1286,9 @@ async fn the_senders_counts_say_what_the_ceiling_and_the_timer_did() {
 #[tokio::test]
 async fn the_receivers_counts_say_what_the_line_did() {
     let (server, client, _on_server, on_client) = pair(1, 0);
-    let mut rng = Rng(21);
+    let mut rng = Rng::new(21);
     for id in 0..700 {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 100)])
-            .expect("the send");
+        server.source(&mut rng, id, 100);
         for transmit in server.wire.take() {
             if id % 10 != 5 {
                 client.wire.arrive(SERVER, transmit.contents, 1500);
@@ -1353,14 +1311,11 @@ async fn the_receivers_counts_say_what_the_line_did() {
 #[tokio::test(start_paused = true)]
 async fn with_no_repair_asked_no_burst_opens() {
     let (server, _client, on_server, _on_client) = pair(1, 0);
-    let mut rng = Rng(18);
+    let mut rng = Rng::new(18);
     for id in 0..1000 {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 1000)])
-            .expect("the send");
-        assert!(on_server.shared().sender().burst.is_none());
-        tokio::time::advance(Duration::from_millis(1)).await;
-        settle().await;
+        server.source(&mut rng, id, 1000);
+        assert!(on_server.shared().sender().pending.is_none());
+        pass(Duration::from_millis(1)).await;
     }
     assert_eq!(on_server.shared().wakes.load(Ordering::Relaxed), 0);
     assert_eq!(opened(&on_server, &server.wire.take()).0.len(), 1000);
@@ -1382,19 +1337,14 @@ async fn short_burst_after_a_full_one(
     rng: &mut Rng,
 ) -> (Vec<Sent>, Vec<(u32, u8, u8)>) {
     for id in 0..32 {
-        server
-            .send(CLIENT, &[datagram(rng, id, 500)])
-            .expect("the send");
+        server.source(rng, id, 500);
     }
     settle().await;
     tokio::time::advance(Duration::from_millis(1)).await;
     for id in 32..35 {
-        server
-            .send(CLIENT, &[datagram(rng, id, 500)])
-            .expect("the send");
+        server.source(rng, id, 500);
     }
-    tokio::time::advance(flows::BURST_TIME).await;
-    settle().await;
+    pass(flows::BURST_TIME).await;
     let sent = server.wire.take();
     let repairs = opened(flow, &sent).1.split_off(32);
     (sent, repairs)
@@ -1412,23 +1362,20 @@ fn wakes(flow: &Flow) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_flow_that_goes_quiet_after_a_short_burst_sends_two_more_repairs() {
     let (server, client, on_server, on_client) = pair(32, 32);
-    let mut rng = Rng(42);
+    let mut rng = Rng::new(42);
     let (mut sent, repairs) = short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
     assert_eq!(repairs, [(0, 35, 0), (0, 35, 1), (0, 35, 2)]);
     let before = wakes(&on_server);
-    tokio::time::advance(Duration::from_millis(24)).await;
-    settle().await;
+    pass(Duration::from_millis(24)).await;
     assert!(server.wire.take().is_empty(), "not before the age");
-    tokio::time::advance(Duration::from_millis(1)).await;
-    settle().await;
+    pass(Duration::from_millis(1)).await;
     let quiet = server.wire.take();
     assert_eq!(opened(&on_server, &quiet).1, [(0, 35, 3), (0, 35, 4)]);
     assert_eq!(wakes(&on_server), before + 1);
     let counts = on_server.tally().counts();
     let sender = (counts.repairs_sent, counts.repairs_extra, counts.covered);
     assert_eq!(sender, (32 + 3 + 2, 2, 32 * 32 + 5 * 35));
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
+    pass(Duration::from_secs(1)).await;
     assert!(server.wire.take().is_empty(), "once");
     assert_eq!(wakes(&on_server), before + 1, "no wake after them");
 
@@ -1456,16 +1403,12 @@ async fn a_flow_that_goes_quiet_after_a_short_burst_sends_two_more_repairs() {
 async fn a_source_before_the_age_cancels_the_quiet_repairs() {
     for repairs in [32, 0] {
         let (server, _client, on_server, _on_client) = pair(32, 32);
-        let mut rng = Rng(43);
+        let mut rng = Rng::new(43);
         short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
-        tokio::time::advance(Duration::from_millis(24)).await;
-        settle().await;
+        pass(Duration::from_millis(24)).await;
         on_server.set_repairs(repairs);
-        server
-            .send(CLIENT, &[datagram(&mut rng, 35, 500)])
-            .expect("the send");
-        tokio::time::advance(Duration::from_secs(1)).await;
-        settle().await;
+        server.source(&mut rng, 35, 500);
+        pass(Duration::from_secs(1)).await;
         let expected: Vec<(u32, u8, u8)> = if repairs == 0 {
             Vec::new()
         } else {
@@ -1488,35 +1431,27 @@ async fn a_source_before_the_age_cancels_the_quiet_repairs() {
 #[tokio::test(start_paused = true)]
 async fn a_burst_alone_and_a_full_burst_leave_no_quiet_repairs() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
-    let mut rng = Rng(44);
-    server
-        .send(CLIENT, &[datagram(&mut rng, 0, 500)])
-        .expect("the send");
-    tokio::time::advance(flows::BURST_TIME).await;
-    settle().await;
+    let mut rng = Rng::new(44);
+    server.source(&mut rng, 0, 500);
+    pass(flows::BURST_TIME).await;
     let alone: Vec<(u32, u8, u8)> = (0..4).map(|index| (0, 1, index)).collect();
     assert_eq!(opened(&on_server, &server.wire.take()).1, alone);
     let before = wakes(&on_server);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
+    pass(Duration::from_secs(1)).await;
     assert!(server.wire.take().is_empty());
     assert_eq!(wakes(&on_server), before, "alone");
 
     for id in 1..65 {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 500)])
-            .expect("the send");
+        server.source(&mut rng, id, 500);
     }
     let repairs = opened(&on_server, &server.wire.take()).1;
     assert_eq!(
         repairs.iter().filter(|&&(_, size, _)| size == 64).count(),
         32
     );
-    tokio::time::advance(flows::BURST_TIME).await;
-    settle().await;
+    pass(flows::BURST_TIME).await;
     let before = wakes(&on_server);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
+    pass(Duration::from_secs(1)).await;
     assert!(server.wire.take().is_empty());
     assert_eq!(wakes(&on_server), before, "full");
     assert_eq!(on_server.tally().counts().repairs_extra, 3);
@@ -1527,22 +1462,17 @@ async fn a_burst_alone_and_a_full_burst_leave_no_quiet_repairs() {
 #[tokio::test(start_paused = true)]
 async fn a_burst_that_opens_during_the_quiet_wait_closes_on_time() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
-    let mut rng = Rng(45);
+    let mut rng = Rng::new(45);
     short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
-    tokio::time::advance(Duration::from_millis(10)).await;
+    pass(Duration::from_millis(10)).await;
+    server.source(&mut rng, 35, 500);
     settle().await;
-    server
-        .send(CLIENT, &[datagram(&mut rng, 35, 500)])
-        .expect("the send");
-    settle().await;
-    tokio::time::advance(Duration::from_millis(4)).await;
-    settle().await;
+    pass(Duration::from_millis(4)).await;
     assert!(
         opened(&on_server, &server.wire.take()).1.is_empty(),
         "not at 4 ms"
     );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    settle().await;
+    pass(Duration::from_millis(1)).await;
     assert_eq!(opened(&on_server, &server.wire.take()).1, [(0, 36, 0)]);
 }
 
@@ -1550,11 +1480,10 @@ async fn a_burst_that_opens_during_the_quiet_wait_closes_on_time() {
 #[tokio::test(start_paused = true)]
 async fn a_flow_dropped_with_quiet_repairs_pending_sends_nothing_more() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
-    let mut rng = Rng(46);
+    let mut rng = Rng::new(46);
     short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
     drop(on_server);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    settle().await;
+    pass(Duration::from_secs(1)).await;
     assert!(server.wire.take().is_empty());
 }
 
@@ -1564,11 +1493,10 @@ async fn a_flow_dropped_with_quiet_repairs_pending_sends_nothing_more() {
 async fn the_quiet_repairs_keep_the_count_their_close_left() {
     for repairs in [0, 8] {
         let (server, _client, on_server, _on_client) = pair(32, 32);
-        let mut rng = Rng(47);
+        let mut rng = Rng::new(47);
         short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
         on_server.set_repairs(repairs);
-        tokio::time::advance(Duration::from_millis(25)).await;
-        settle().await;
+        pass(Duration::from_millis(25)).await;
         assert_eq!(
             opened(&on_server, &server.wire.take()).1,
             [(0, 35, 3), (0, 35, 4)],
@@ -1581,11 +1509,10 @@ async fn the_quiet_repairs_keep_the_count_their_close_left() {
 #[tokio::test(start_paused = true)]
 async fn refused_quiet_repairs_are_counted_as_refused_alone() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
-    let mut rng = Rng(48);
+    let mut rng = Rng::new(48);
     short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
     server.wire.refuse.store(true, Ordering::Relaxed);
-    tokio::time::advance(Duration::from_millis(25)).await;
-    settle().await;
+    pass(Duration::from_millis(25)).await;
     let counts = on_server.tally().counts();
     let repairs = (
         counts.repairs_sent,
@@ -1603,10 +1530,8 @@ async fn a_datagram_the_trailer_would_bring_over_the_largest_goes_out_unframed()
     let server = End::with(SERVER, 4, Flows::new(keys(), 1400));
     let flow = server.flows.assign().expect("a free number");
     flow.set_peer(CLIENT);
-    let mut rng = Rng(35);
-    server
-        .send(CLIENT, &[datagram(&mut rng, 0, 1386)])
-        .expect("the send");
+    let mut rng = Rng::new(35);
+    server.source(&mut rng, 0, 1386);
     let sent = server.wire.take();
     assert_eq!(sent[0].contents.len(), 1400);
     assert_eq!(opened(&flow, &sent).0, [0]);
@@ -1618,9 +1543,7 @@ async fn a_datagram_the_trailer_would_bring_over_the_largest_goes_out_unframed()
         assert_eq!(server.wire.take()[0].contents, over.concat(), "{count}");
     }
     assert_eq!(flow.tally().counts().sources_sent, 1);
-    server
-        .send(CLIENT, &[datagram(&mut rng, 9, 1386)])
-        .expect("the send");
+    server.source(&mut rng, 9, 1386);
     assert_eq!(opened(&flow, &server.wire.take()).0, [1]);
 }
 
@@ -1631,12 +1554,10 @@ async fn a_datagram_the_trailer_would_bring_over_the_largest_goes_out_unframed()
 /// The server's sources and repairs of a flow, each as it went on the wire, for 32 datagrams of 300
 /// bytes from `seed` sent one at a time with R = 32: what was sent, then the wire.
 fn one_burst(server: &End, seed: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    let mut rng = Rng(seed);
+    let mut rng = Rng::new(seed);
     let sent: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 300)).collect();
     for datagram in &sent {
-        server
-            .send(CLIENT, std::slice::from_ref(datagram))
-            .expect("the send");
+        server.one(CLIENT, datagram);
     }
     let wire = server.wire.take().into_iter().map(|t| t.contents).collect();
     (sent, wire)
@@ -1670,10 +1591,9 @@ async fn no_two_flows_or_directions_share_a_body_keystream() {
     let (restarted, _, on_restarted, _) = pair(1, 32);
     assert_eq!(on_server.number(), on_restarted.number(), "one number");
     let bodies = |end: &End, to: SocketAddr, flow: &Flow| -> Vec<Vec<u8>> {
-        let mut rng = Rng(28);
+        let mut rng = Rng::new(28);
         for id in 0..32 {
-            end.send(to, &[datagram(&mut rng, id, 300)])
-                .expect("the send");
+            end.one(to, &datagram(&mut rng, id, 300));
         }
         let keys = keys();
         let sending = flow.shared().sending();
@@ -1708,7 +1628,7 @@ async fn a_source_under_another_salt_touches_neither_decoder_nor_fates() {
     let forged = framed(
         &keys(),
         &Direction::new(&keys(), on_server.salt() ^ 1, Origin::Server),
-        &Rng(29).bytes(300),
+        &Rng::new(29).bytes(300),
         Fields {
             flow: on_server.number(),
             seq: (1 << 24) - 1,
@@ -1754,15 +1674,11 @@ async fn a_datagram_of_this_ends_own_direction_goes_up_unchanged() {
 #[tokio::test]
 async fn a_source_far_ahead_from_the_flows_own_peer_settles_what_it_passes_as_lost() {
     let (server, client, on_server, on_client) = pair(1, 0);
-    let mut rng = Rng(32);
+    let mut rng = Rng::new(32);
     let (near, far) = (datagram(&mut rng, 0, 100), datagram(&mut rng, 1, 100));
-    server
-        .send(CLIENT, std::slice::from_ref(&near))
-        .expect("the send");
+    server.one(CLIENT, &near);
     on_server.shared().sender().next = (1 << 24) - 1;
-    server
-        .send(CLIENT, std::slice::from_ref(&far))
-        .expect("the send");
+    server.one(CLIENT, &far);
     for transmit in server.wire.take() {
         client.wire.arrive(SERVER, transmit.contents, 1500);
     }
@@ -1825,7 +1741,7 @@ async fn a_recovered_datagram_goes_up_from_the_address_that_completed_it() {
 #[tokio::test]
 async fn recovered_datagrams_wait_for_free_slots() {
     let (server, client, on_server, on_client) = pair(32, 32);
-    let mut rng = Rng(14);
+    let mut rng = Rng::new(14);
     let sent: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 300)).collect();
     server.send(CLIENT, &sent).expect("the send");
     let repairs = server.wire.take().pop().expect("the repairs");
@@ -1876,7 +1792,7 @@ async fn full_size_datagrams_come_up_whole_in_buffers_of_the_advertised_size() {
             .wire
             .receive_segments
             .store(joined, Ordering::Relaxed);
-        let mut rng = Rng(16);
+        let mut rng = Rng::new(16);
         let sent: Vec<Vec<u8>> = (0..32)
             .map(|id| datagram(&mut rng, id, ADVERTISED))
             .collect();
@@ -1952,11 +1868,9 @@ fn the_queue_drops_the_oldest_recovered_datagram_at_its_bound() {
 #[tokio::test]
 async fn the_rule_answers_from_the_fates_of_the_peers_sources() {
     let (server, client, _on_server, on_client) = pair(1, 0);
-    let mut rng = Rng(16);
+    let mut rng = Rng::new(16);
     for id in 0..700 {
-        server
-            .send(CLIENT, &[datagram(&mut rng, id, 100)])
-            .expect("the send");
+        server.source(&mut rng, id, 100);
         for transmit in server.wire.take() {
             client.wire.arrive(SERVER, transmit.contents, 1500);
         }
@@ -2018,7 +1932,7 @@ async fn the_address_belongs_to_the_flow_that_set_it_last() {
 fn start(end: &End, flow: &Flow, to: SocketAddr, rng: &mut Rng) -> (u8, usize) {
     flow.set_peer(to);
     for id in 0..64 {
-        end.send(to, &[datagram(rng, id, 500)]).expect("the send");
+        end.one(to, &datagram(rng, id, 500));
     }
     let repairs = opened(flow, &end.wire.take()).1;
     let second = repairs.iter().filter(|&&(_, size, _)| size == 64).count();
@@ -2031,7 +1945,7 @@ fn start(end: &End, flow: &Flow, to: SocketAddr, rng: &mut Rng) -> (u8, usize) {
 #[tokio::test]
 async fn a_joined_flow_starts_with_the_counts_of_the_tables_last_flow() {
     let client = End::new(CLIENT, 1);
-    let mut rng = Rng(40);
+    let mut rng = Rng::new(40);
     let first = client.flows.join(1, SALT).expect("a free number");
     assert_eq!(start(&client, &first, SERVER, &mut rng), (0, 0));
     first.asked(5);
@@ -2046,7 +1960,7 @@ async fn a_joined_flow_starts_with_the_counts_of_the_tables_last_flow() {
 #[tokio::test]
 async fn an_assigned_flow_starts_at_zero_whatever_the_last_one_did() {
     let server = End::new(SERVER, 1);
-    let mut rng = Rng(41);
+    let mut rng = Rng::new(41);
     let first = server.flows.assign().expect("a free number");
     first.asked(5);
     first.set_repairs(7);
@@ -2087,13 +2001,13 @@ async fn receive_check_cost() {
         })
     };
     let random: Vec<Vec<u8>> = {
-        let mut rng = Rng(15);
+        let mut rng = Rng::new(15);
         (0..1024).map(|_| rng.bytes(1200)).collect()
     };
     // Framed for the flow under the server's own keys, which the server verifies under the
     // client's, so every check is computed and fails.
     let named: Vec<Vec<u8>> = {
-        let mut rng = Rng(34);
+        let mut rng = Rng::new(34);
         (0..1024)
             .map(|seq| {
                 let fields = Fields {
@@ -2135,18 +2049,14 @@ async fn neither_the_receive_path_nor_another_flow_waits_for_a_close() {
     let (server, client, _on_server, _on_client) = pair(1, 32);
     let other = server.flows.assign().expect("a second number");
     other.set_peer(OTHER);
-    let mut rng = Rng(26);
+    let mut rng = Rng::new(26);
     let from_client = datagram(&mut rng, 100, 300);
-    client
-        .send(SERVER, std::slice::from_ref(&from_client))
-        .expect("the send");
+    client.one(SERVER, &from_client);
     let framed = client.wire.take().remove(0).contents;
     server.wire.arrive(CLIENT, framed.clone(), framed.len());
     let burst: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 500)).collect();
     for datagram in &burst[..31] {
-        server
-            .send(CLIENT, std::slice::from_ref(datagram))
-            .expect("the send");
+        server.one(CLIENT, datagram);
     }
     let (entered, in_close) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel();
@@ -2216,7 +2126,7 @@ async fn a_close_holds_up_no_other_send_through_the_mask() {
             src_ip: None,
         })
     };
-    let mut rng = Rng(36);
+    let mut rng = Rng::new(36);
     let burst: Vec<Vec<u8>> = (0..32).map(|id| datagram(&mut rng, id, 500)).collect();
     for datagram in &burst[..31] {
         send(SERVER, datagram).expect("the send");
@@ -2277,15 +2187,13 @@ async fn close_cost() {
     on_server.set_ceiling(1 << 31, 1 << 31);
     on_server.set_age(Duration::from_secs(1));
     let datagrams: Vec<Vec<u8>> = {
-        let mut rng = Rng(25);
+        let mut rng = Rng::new(25);
         (0..64).map(|id| datagram(&mut rng, id, 1400)).collect()
     };
     let mut times = Vec::new();
     for burst in 0..302 {
         for datagram in &datagrams[..31] {
-            server
-                .send(CLIENT, std::slice::from_ref(datagram))
-                .expect("the send");
+            server.one(CLIENT, datagram);
         }
         let begin = std::time::Instant::now();
         server.send(CLIENT, &datagrams[31..32]).expect("the send");
@@ -2359,7 +2267,7 @@ impl AsyncUdpSocket for Repeating {
 #[ignore = "a measurement, not a check"]
 async fn receive_copy_cost() {
     let flows = flows();
-    let mut rng = Rng(17);
+    let mut rng = Rng::new(17);
     let layer = Protected::new(
         Arc::new(Repeating {
             datagrams: (0..1024).map(|_| rng.bytes(1200)).collect(),
@@ -2390,7 +2298,7 @@ async fn receive_copy_cost() {
     let with_a_flow = per_datagram();
     let rounds = 2_000_000;
     let each = |begin: std::time::Instant| begin.elapsed().as_secs_f64() * 1e9 / f64::from(rounds);
-    let (own, mut buf) = (Rng(18).bytes(1200), vec![0; 1472]);
+    let (own, mut buf) = (Rng::new(18).bytes(1200), vec![0; 1472]);
     let begin = std::time::Instant::now();
     for _ in 0..rounds {
         let mut meta = RecvMeta {
