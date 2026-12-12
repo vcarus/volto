@@ -259,8 +259,8 @@ pub(in crate::h3) mod loopback {
 
     /// One request stream, with the client's sending half and the server's receiving half.
     pub(in crate::h3) struct Upload {
-        /// Kept so the connection stays open for the whole test.
-        client: quicapi::Connection,
+        /// The client's side, kept so the connection stays open until a test closes it.
+        pub(in crate::h3) client: quicapi::Connection,
         /// The server's side, for [`Self::settle`] and for the tests that build a connection handle
         /// on it.
         pub(in crate::h3) server: quicapi::Connection,

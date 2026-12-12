@@ -136,6 +136,8 @@ impl Reader {
     /// release builds, and a failed `debug_assert` in `RecvStream::drop` in debug builds once the
     /// stream was read to its end. A zero-length read registers only through quinn's read path, and
     /// quinn removes that entry when the stream becomes readable, so it is safe to abandon.
+    /// `received_reset` must not be called anywhere under `src/`, and
+    /// `nothing_calls_received_reset` in `tests/it_release_assets/source.rs` holds that.
     ///
     /// # What that costs
     ///

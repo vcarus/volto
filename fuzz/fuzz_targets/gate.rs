@@ -1,4 +1,4 @@
-//! Two modes on the D106 SNI gate, chosen by the first byte.
+//! Three modes on the D106 SNI gate, chosen by the low two bits of the first byte.
 //!
 //! This is the parser that runs first and trusts least: it reads a UDP datagram before quinn has
 //! seen it, before a handshake has begun and therefore before anything has authenticated, on bytes
@@ -8,14 +8,20 @@
 //! protection under the keys the datagram's own Destination Connection ID derives, the frame walk
 //! that assembles the offset-0 CRYPTO stream, and the ClientHello reader on the far side of it.
 //!
-//! Odd inputs: CRYPTO bytes straight into [`gate::first_flight`]. The only way to reach the
-//! ClientHello reader through a datagram is to spell an Initial packet that authenticates, which a
-//! fuzzer cannot do by luck; the seed corpus carries a few real ones, and this mode is what
-//! actually explores the TLS parsing behind them.
+//! Inputs whose low bits are `01`: CRYPTO bytes straight into [`gate::first_flight`]. The only way
+//! to reach the ClientHello reader through a datagram is to spell an Initial packet that
+//! authenticates, which a fuzzer cannot do by luck; the seed corpus carries a few real ones, and
+//! this mode is what actually explores the TLS parsing behind them.
+//!
+//! Inputs whose low bits are `11`: the frames of an Initial packet, sealed by
+//! [`gate::sealed_initial`] and read back through [`gate::held_fragments`], which walks them with
+//! the gate's own frame walk. The CRYPTO frames it returns are compared with those of
+//! [`crypto_fragments`], a walk written here from RFC 9000's frame definitions a byte at a time, so
+//! the gate's word-wise scans are judged by a reader that shares nothing with them.
 //!
 //! The seeds are written by a test in `tests/it_gate_shapes/seeds.rs`, so `cargo test` refreshes
-//! `fuzz/corpus/gate/` and the mode byte in front of each seed is kept in step with the two
-//! constants below.
+//! `fuzz/corpus/gate/` and the mode byte in front of each seed is kept in step with the constants
+//! below.
 
 #![no_main]
 
@@ -70,9 +76,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    if mode & 1 == 1 {
-        read_a_first_flight(rest);
-        return;
+    match mode & 0b11 {
+        0b01 => return read_a_first_flight(rest),
+        0b11 => return walk_the_frames(rest),
+        _ => {}
     }
 
     let list = usize::from(mode >> 1) % LISTS.len();
@@ -243,6 +250,130 @@ fn refusing_needs_the_keys_this_datagram_carries(
         Verdict::Pass,
         "a datagram whose keys the gate cannot derive was refused"
     );
+}
+
+/// The most frame bytes [`walk_the_frames`] takes from an input: under what one sealed Initial
+/// carries, so the packet holds every byte that [`crypto_fragments`] walks.
+const FRAMES_MAX: usize = 4096;
+
+/// The Destination Connection ID the frames are sealed under. Any eight bytes derive keys that
+/// [`gate::held_fragments`] opens with.
+const FRAMES_DCID: [u8; 8] = [0x5a; 8];
+
+/// The gate's frame walk and [`crypto_fragments`], on frames the fuzzer chose: both must accept
+/// the same payloads and return the same CRYPTO frames.
+///
+/// The frames are padded with zeros, which are PADDING frames, to a whole minimum datagram, so the
+/// sealed packet adds no padding of its own and both walks read the same plaintext.
+fn walk_the_frames(frames: &[u8]) {
+    let mut payload = frames[..frames.len().min(FRAMES_MAX)].to_vec();
+    payload.resize(payload.len().max(MIN_INITIAL_DATAGRAM), 0);
+    let sealed = gate::sealed_initial(&FRAMES_DCID, 0, &payload);
+
+    assert_eq!(
+        gate::held_fragments(&sealed),
+        crypto_fragments(&payload),
+        "the gate's frame walk and RFC 9000's disagree on {payload:02x?}"
+    );
+}
+
+/// PADDING (RFC 9000 §19.1).
+const PADDING: u64 = 0x00;
+/// PING (RFC 9000 §19.2).
+const PING: u64 = 0x01;
+/// ACK (RFC 9000 §19.3).
+const ACK: u64 = 0x02;
+/// ACK with ECN counts (RFC 9000 §19.3).
+const ACK_ECN: u64 = 0x03;
+/// CRYPTO (RFC 9000 §19.6).
+const CRYPTO: u64 = 0x06;
+/// CONNECTION_CLOSE of the transport, the one an Initial packet may carry (RFC 9000 §19.19).
+const CONNECTION_CLOSE: u64 = 0x1c;
+
+/// The CRYPTO frames of an Initial packet's `payload`, each as its offset and data in the order
+/// they came, or `None` when a frame runs past the payload or has a type that RFC 9000 §17.2.2
+/// does not allow in an Initial packet.
+///
+/// Written from the frame layouts of RFC 9000 §19 a byte at a time, and sharing no code with the
+/// gate. A frame type spelt in more bytes than it needs is read as its value. RFC 9000 §12.4 lets
+/// a receiver treat that as an error and does not require it, and the gate reads it the same way.
+/// The walk checks the layout only: an offset plus a length past 2^62 is a fault quinn finds after
+/// the gate has passed the packet.
+fn crypto_fragments(payload: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+    let mut frames = Fields { rest: payload };
+    let mut fragments = Vec::new();
+
+    while !frames.rest.is_empty() {
+        match frames.varint()? {
+            PADDING | PING => {}
+            frame @ (ACK | ACK_ECN) => {
+                let _largest_acknowledged = frames.varint()?;
+                let _ack_delay = frames.varint()?;
+                let ranges = frames.varint()?;
+                let _first_ack_range = frames.varint()?;
+                // Each range takes at least two bytes, so a count the payload cannot hold ends the
+                // walk at a `?` within the payload's length.
+                for _ in 0..ranges {
+                    let _gap = frames.varint()?;
+                    let _ack_range_length = frames.varint()?;
+                }
+                if frame == ACK_ECN {
+                    for _ in 0..3 {
+                        let _count = frames.varint()?;
+                    }
+                }
+            }
+            CRYPTO => {
+                let offset = frames.varint()?;
+                let length = frames.varint()?;
+                fragments.push((offset, frames.take(length)?.to_vec()));
+            }
+            CONNECTION_CLOSE => {
+                let _error_code = frames.varint()?;
+                let _frame_type = frames.varint()?;
+                let reason = frames.varint()?;
+                frames.take(reason)?;
+            }
+            _ => return None,
+        }
+    }
+
+    Some(fragments)
+}
+
+/// The unread rest of a payload, read one field at a time.
+struct Fields<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Fields<'a> {
+    fn byte(&mut self) -> Option<u8> {
+        let (&byte, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(byte)
+    }
+
+    /// A variable-length integer (RFC 9000 §16): the two high bits of the first byte give its
+    /// length as 1, 2, 4 or 8 bytes, and the other bits are the value, most significant first.
+    fn varint(&mut self) -> Option<u64> {
+        let first = self.byte()?;
+        let mut value = u64::from(first & 0x3f);
+        for _ in 1..1u32 << (first >> 6) {
+            value = value << 8 | u64::from(self.byte()?);
+        }
+        Some(value)
+    }
+
+    /// The next `length` bytes, or `None` if fewer are left.
+    fn take(&mut self, length: u64) -> Option<&'a [u8]> {
+        let length = usize::try_from(length).ok()?;
+        if length > self.rest.len() {
+            return None;
+        }
+        let (taken, rest) = self.rest.split_at(length);
+        self.rest = rest;
+        Some(taken)
+    }
 }
 
 /// The hand-written TLS reader, on bytes that never had to be a ClientHello.

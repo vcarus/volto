@@ -364,6 +364,37 @@ async fn a_reset_reaches_a_read_after_a_dropped_wait() {
     );
 }
 
+/// A tunnel's read parked with nothing queued is woken by the end of the connection, and reports
+/// it.
+///
+/// When the connection ends, quinn wakes every read that waits on one of its streams. A reader that
+/// lost that wake, or did not ask quinn again after it, would wait for ever, and the test fails at
+/// its timeout.
+#[tokio::test]
+async fn the_end_of_the_connection_wakes_a_parked_read() {
+    let (wire, payload) = loopback::numbered_frames(1, 100);
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    let (read, ()) = tokio::join!(
+        tokio::time::timeout(loopback::TIMEOUT, reader.next()),
+        async {
+            // Long enough for the read to have asked quinn and parked.
+            tokio::time::sleep(NOTHING_QUEUED).await;
+            upload.client.close(quicapi::VarInt::from_u32(0), b"");
+        }
+    );
+    let error = read
+        .expect("the end of the connection must wake the reader")
+        .expect_err("the end of the connection must be reported");
+    assert_matches!(
+        error,
+        Error::Stream(StreamError::Connection(_)),
+        "expected the lost connection, got {error:?}"
+    );
+}
+
 /// A read after `stop` asks quinn although nothing woke the reader: quinn drops a stopped stream's
 /// waker without waking it, so a reader that waited for a wake would wait for ever. quinn reports a
 /// stream this side stopped as ended.

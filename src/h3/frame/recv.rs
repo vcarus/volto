@@ -21,7 +21,8 @@
 //! # Why a skipped read loses nothing
 //!
 //! The rule is ours. It rests on how quinn 0.11 keeps a reader's waker, read in quinn's source and
-//! pinned by `a_read_dropped_while_it_waits_is_still_woken`:
+//! pinned by `a_read_dropped_while_it_waits_is_still_woken` and, for a lost connection, by
+//! `the_end_of_the_connection_wakes_a_parked_read`:
 //!
 //! * A read that finds nothing stores the waker it was polled with in the connection, one per
 //!   stream (`blocked_readers`, written by `RecvStream::poll_read_generic` in quinn's

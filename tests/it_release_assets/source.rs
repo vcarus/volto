@@ -1,5 +1,5 @@
-//! Rules on the source: no citation of quinn-proto by line number, only the facade names quinn, and
-//! `unsafe` only in the libssl binding.
+//! Rules on the source: no citation of quinn-proto by line number, only the facade names quinn, no
+//! call of quinn's `received_reset`, and `unsafe` only in the libssl binding.
 
 use super::*;
 
@@ -430,6 +430,39 @@ fn only_the_facade_names_quinn() {
     );
 }
 
+/// No code under `src/` calls quinn's `RecvStream::received_reset`.
+///
+/// Every poll of it that finds no reset puts its waker in the stream's one read slot, in place of
+/// the waker a parked tunnel read left there, and a `select!` that drops the call leaves it behind.
+/// The read then sleeps through the data or the reset it waits for. `Reader::reset_by_peer` in
+/// `src/h3/stream/reader.rs` says how the reset is watched instead. A name in a comment is not a
+/// call, so comments are removed before the scan.
+#[test]
+fn nothing_calls_received_reset() {
+    const CALL: &str = "received_reset";
+    let root = source_root();
+    let mut calls = Vec::new();
+    for path in rust_files(&root) {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (index, line) in scripts::code_lines(&read_text(&path)).iter().enumerate() {
+            let Some(line) = line else { continue };
+            if has_word(line, CALL) {
+                calls.push(format!("src/{relative}:{}: {}", index + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        calls.is_empty(),
+        "`{CALL}` replaces the waker of a tunnel read parked on the same stream, which then misses \
+         its wake-up; watch for a reset as `Reader::reset_by_peer` does:\n{}",
+        calls.join("\n")
+    );
+}
+
 /// A unit test under `src/` installs a subscriber of its own through `logfmt::with_subscriber`.
 ///
 /// That function first keeps two dispatchers registered. Without them a test can read a line that
@@ -476,11 +509,12 @@ fn a_scoped_subscriber_in_src_is_installed_by_one_function() {
     );
 }
 
-/// Whether `code` holds the keyword `unsafe` rather than `unsafe_code`.
-fn has_unsafe_keyword(code: &str) -> bool {
-    code.match_indices("unsafe").any(|(at, _)| {
+/// Whether `code` holds `word` as a whole identifier: the keyword `unsafe` rather than
+/// `unsafe_code`.
+fn has_word(code: &str, word: &str) -> bool {
+    code.match_indices(word).any(|(at, _)| {
         let before = code[..at].chars().next_back();
-        let after = code[at + "unsafe".len()..].chars().next();
+        let after = code[at + word.len()..].chars().next();
         !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
             && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
     })
@@ -517,7 +551,7 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
             if line.contains("allow(unsafe_code)") {
                 allows.push(format!("src/{relative}"));
             }
-            if !has_unsafe_keyword(line) {
+            if !has_word(line, "unsafe") {
                 continue;
             }
             if !in_binding {
@@ -596,9 +630,10 @@ fn unsafe_code_in_src_is_confined_to_the_libssl_binding() {
 }
 
 #[test]
-fn has_unsafe_keyword_tells_the_keyword_from_the_lint() {
-    assert!(has_unsafe_keyword("let x = unsafe { f() };"));
-    assert!(has_unsafe_keyword("unsafe impl Send for X {}"));
-    assert!(!has_unsafe_keyword("#![deny(unsafe_code)]"));
-    assert!(!has_unsafe_keyword("not_unsafe()"));
+fn has_word_tells_the_keyword_from_the_lint() {
+    assert!(has_word("let x = unsafe { f() };", "unsafe"));
+    assert!(has_word("unsafe impl Send for X {}", "unsafe"));
+    assert!(!has_word("#![deny(unsafe_code)]", "unsafe"));
+    assert!(!has_word("not_unsafe()", "unsafe"));
+    assert!(has_word("recv.received_reset().await", "received_reset"));
 }
