@@ -15,7 +15,7 @@ use tokio::task::AbortHandle;
 use super::ceiling::Bucket;
 use super::now;
 use super::trailer::{Direction, FLOWS, Fields, Kind, Origin, TRAILER_LEN, frame, mask_body};
-use crate::fec::{Decoder, Encoder, Fates, MAX_DATAGRAM, MOST, add, repairs};
+use crate::fec::{Decoder, Encoder, Fates, MAX_DATAGRAM, MOST, Repair, add, repairs};
 use crate::quic::obfuscation::Keys;
 use crate::quicapi::AsyncUdpSocket;
 use crate::quicapi::udp::Transmit;
@@ -403,6 +403,9 @@ pub(crate) struct Counts {
     pub(crate) bursts_closed: u64,
     /// Repairs the socket took.
     pub(crate) repairs_sent: u64,
+    /// The repairs among `repairs_sent` past the `ceil(R * k / 32)` of their burst of k sources:
+    /// those a burst alone in its window adds, and those sent when the flow went quiet.
+    pub(crate) repairs_extra: u64,
     /// Repairs the socket refused, which are dropped and never sent again.
     pub(crate) repairs_refused: u64,
     /// The sources the repairs the socket took cover, summed over those repairs: a mean above the
@@ -478,6 +481,7 @@ impl Shared {
     /// Takes the sources of a transmit that `route` carried, framed from `sender.next` on: consumes
     /// their sequence numbers and drains the ceiling. A source opens a burst only while R is above
     /// 0 and the flow is not over the ceiling; an open burst takes every source until it closes.
+    /// Any source cancels the repairs the last close left for the flow going quiet.
     pub(super) fn sent<'a>(
         &self,
         sender: &mut Sender,
@@ -486,6 +490,7 @@ impl Shared {
         now: Instant,
     ) {
         for datagram in datagrams {
+            sender.quiet = None;
             let over = sender.ceiling.drain(datagram.len(), now);
             if sender.burst.is_none() && sender.repairs > 0 && !over {
                 sender.encoder.open(sender.repairs);
@@ -512,16 +517,17 @@ impl Shared {
         }
     }
 
-    /// When the open burst is due to close.
+    /// When the timer has work: the open burst's close, or else the repairs the last close left for
+    /// the flow going quiet. A source cancels the second before it opens a burst, so at most one of
+    /// the two is set.
     fn due(&self) -> Option<Instant> {
-        self.sender()
-            .burst
-            .as_ref()
-            .map(|burst| burst.opened + BURST_TIME)
+        let sender = self.sender();
+        let close = sender.burst.as_ref().map(|burst| burst.opened + BURST_TIME);
+        close.or(sender.quiet.as_ref().map(|quiet| quiet.due))
     }
 
-    /// Closes the open burst if it is due at `now`.
-    fn close_if_due(&self, now: Instant) {
+    /// Closes the open burst if it is due at `now`, and sends the quiet repairs if they are.
+    fn send_if_due(&self, now: Instant) {
         let mut sender = self.sender();
         if sender
             .burst
@@ -530,19 +536,32 @@ impl Shared {
         {
             sender.close(self, now);
         }
+        if sender.quiet.as_ref().is_some_and(|quiet| quiet.due <= now) {
+            sender.quiet(self);
+        }
     }
 }
 
-/// Closes each burst of `shared` [`BURST_TIME`] after its first source, unless it filled first.
+/// Closes each burst of `shared` [`BURST_TIME`] after its first source, unless it filled first,
+/// and sends the repairs a close left once the flow has been quiet for the close's age.
+///
+/// The wait for a deadline also ends when a burst opens: a burst that opens while the task waits
+/// for the quiet repairs is due before them. `Notify::notify_one` keeps its permit when the task is
+/// not waiting, so a burst that opens between the read of the deadline and the wait is not missed.
+/// An idle flow wakes the task once per close that left quiet repairs, and not after that.
 async fn close_on_time(shared: Arc<Shared>) {
     loop {
-        shared.opened.notified().await;
+        match shared.due() {
+            None => shared.opened.notified().await,
+            Some(due) => {
+                let opened = shared.opened.notified();
+                if tokio::time::timeout_at(due.into(), opened).await.is_err() {
+                    shared.send_if_due(now());
+                }
+            }
+        }
         #[cfg(test)]
         shared.wakes.fetch_add(1, Ordering::Relaxed);
-        while let Some(due) = shared.due() {
-            tokio::time::sleep_until(due.into()).await;
-            shared.close_if_due(now());
-        }
     }
 }
 
@@ -560,6 +579,23 @@ pub(super) struct Burst {
     route: Route,
 }
 
+/// The repairs a close left for the flow going quiet: when they go unless a source goes first, and
+/// the route of the burst they belong to.
+struct Quiet {
+    due: Instant,
+    route: Route,
+}
+
+/// The repairs of one call, framed in the sender's `scratch`.
+struct Framed {
+    /// The length of each on the wire, 0 when there are none.
+    each: usize,
+    /// The sources their window covers.
+    size: u8,
+    /// How many are not extra; they come before the extra ones.
+    ordinary: usize,
+}
+
 /// The flow as this end sends it.
 pub(super) struct Sender {
     /// The repairs a full burst plans, 0..=32; with 0 no burst opens.
@@ -570,9 +606,10 @@ pub(super) struct Sender {
     pub(super) next: u32,
     encoder: Encoder,
     pub(super) burst: Option<Burst>,
+    quiet: Option<Quiet>,
     ceiling: Bucket,
-    /// The repairs of a closing burst with their trailers, kept so that a close allocates nothing
-    /// once it has grown to the largest.
+    /// The repairs of a close, or of the flow going quiet, with their trailers, kept so that a
+    /// close allocates nothing once it has grown to the largest.
     scratch: Vec<u8>,
     /// The sender's fields of [`Counts`]; the others stay 0.
     counts: Counts,
@@ -587,6 +624,7 @@ impl Sender {
             next: 0,
             encoder: Encoder::default(),
             burst: None,
+            quiet: None,
             ceiling: Bucket::new(now),
             scratch: Vec::new(),
             counts: Counts::default(),
@@ -594,36 +632,45 @@ impl Sender {
     }
 
     /// Closes the open burst of `flow`, whose sender this is, at `now` and sends its repairs
-    /// through the socket of its last source, as one transmit of equal segments where the socket
-    /// takes several. A repair the socket refuses is counted and dropped.
+    /// through the socket of its last source. If the close left repairs for the flow going quiet,
+    /// they are due one age after `now`, the age this close used for its window.
     fn close(&mut self, flow: &Shared, now: Instant) {
         let Some(Burst { route, .. }) = self.burst.take() else {
             return;
         };
         self.counts.bursts_closed += 1;
-        self.scratch.clear();
-        let (mut each, mut size) = (0, 0);
-        for repair in self.encoder.close(now, self.age) {
-            // The length field goes into the trailer, so a repair is as long on the wire as the
-            // longest source of its window.
-            let (length, body) = repair.symbol.split_at(2);
-            let kind = Kind::Repair {
-                size: repair.size,
-                index: repair.index,
-                length: [length[0], length[1]],
-            };
-            let fields = Fields {
-                flow: flow.number,
-                seq: repair.first,
-                kind,
-            };
-            frame(&flow.keys, &flow.sending, body, fields, &mut self.scratch);
-            (each, size) = (body.len() + TRAILER_LEN, repair.size);
+        let framed = frame_repairs(flow, self.encoder.close(now, self.age), &mut self.scratch);
+        self.transmit(&route, &framed);
+        if self.encoder.has_quiet() {
+            let due = now + self.age;
+            self.quiet = Some(Quiet { due, route });
         }
+    }
+
+    /// Sends the repairs the last close left for the flow going quiet, through the route of their
+    /// burst.
+    ///
+    /// The ceiling bounds them as it bounds a close's repairs. The bucket drains only by sources,
+    /// and a close sends its repairs whatever the bucket holds by then: the bound is that a burst
+    /// opens only while the flow is not over the ceiling. These repairs belong to such a burst, at
+    /// most two more for it, so they are not drained either.
+    fn quiet(&mut self, flow: &Shared) {
+        let Some(Quiet { route, .. }) = self.quiet.take() else {
+            return;
+        };
+        let framed = frame_repairs(flow, self.encoder.quiet(), &mut self.scratch);
+        self.transmit(&route, &framed);
+    }
+
+    /// Sends the repairs framed in `scratch` through `route`, as one transmit of equal segments
+    /// where the socket takes several. A repair the socket refuses is counted and dropped.
+    fn transmit(&mut self, route: &Route, framed: &Framed) {
+        let each = framed.each;
         if each == 0 {
             return;
         }
         let batch = each * route.socket.max_transmit_segments().max(1);
+        let mut before = 0;
         for contents in self.scratch.chunks(batch) {
             let count = contents.len() / each;
             let transmit = Transmit {
@@ -633,15 +680,53 @@ impl Sender {
                 segment_size: (count > 1).then_some(each),
                 src_ip: route.src_ip,
             };
+            let ordinary = framed.ordinary.saturating_sub(before).min(count);
+            let extra = u64::try_from(count - ordinary).unwrap_or(u64::MAX);
+            before += count;
             let count = u64::try_from(count).unwrap_or(u64::MAX);
             if route.socket.try_send(&transmit).is_ok() {
                 self.counts.repairs_sent += count;
-                self.counts.covered += count * u64::from(size);
+                self.counts.repairs_extra += extra;
+                self.counts.covered += count * u64::from(framed.size);
             } else {
                 self.counts.repairs_refused += count;
             }
         }
     }
+}
+
+/// Frames `repairs`, which share one window, of `flow` into `scratch`, each followed by its
+/// trailer.
+fn frame_repairs<'a>(
+    flow: &Shared,
+    repairs: impl Iterator<Item = Repair<'a>>,
+    scratch: &mut Vec<u8>,
+) -> Framed {
+    scratch.clear();
+    let mut framed = Framed {
+        each: 0,
+        size: 0,
+        ordinary: 0,
+    };
+    for repair in repairs {
+        // The length field goes into the trailer, so a repair is as long on the wire as the
+        // longest source of its window.
+        let (length, body) = repair.symbol.split_at(2);
+        let kind = Kind::Repair {
+            size: repair.size,
+            index: repair.index,
+            length: [length[0], length[1]],
+        };
+        let fields = Fields {
+            flow: flow.number,
+            seq: repair.first,
+            kind,
+        };
+        frame(&flow.keys, &flow.sending, body, fields, scratch);
+        (framed.each, framed.size) = (body.len() + TRAILER_LEN, repair.size);
+        framed.ordinary += usize::from(!repair.extra);
+    }
+    framed
 }
 
 /// The flow as this end receives it.

@@ -3,14 +3,19 @@
 //!
 //! The code is the sliding window random linear code of RFC 8681 over GF(2^8) ([`code`], over the
 //! field in [`gf`]), whose coefficients come from TinyMT32 of RFC 8682 ([`tinymt`]). The sender
-//! numbers each source datagram and groups consecutive sources into bursts of at most
-//! `MAX_BURST`. When a burst closes it sends repairs, each a combination of the recent sources of
-//! the flow: the burst's own, and the sources before it up to `MAX_WINDOW` and up to an age the
-//! caller gives ([`encoder::Encoder`]). So a source lost in one burst can also be recovered by the
-//! repairs of a later burst. The receiver keeps a linear system over the sources it misses and
-//! recovers each as soon as the system determines it ([`Decoder`]). The receiver also records
-//! which sequence numbers arrived by themselves ([`rule::Fates`]), and [`rule::repairs`] turns
-//! those fates into the repairs per full burst the sender should plan.
+//! numbers each source datagram and groups consecutive sources into bursts of at most `MAX_BURST`.
+//! When a burst closes it sends repairs, each a combination of the recent sources of the flow: the
+//! burst's own, and the sources before it up to `MAX_WINDOW` and up to an age the caller gives
+//! ([`encoder::Encoder`]). So a source lost in one burst can also be recovered by the repairs of a
+//! later burst. A burst of k sources sends `ceil(R * k / 32)` repairs for the R the receiver asked.
+//! A burst whose window holds only its own sources sends need(k, R) instead, the count a block of k
+//! sources needs at the loss that R stands for ([`rule`]). After a close whose window reaches back,
+//! a flow that sends nothing for the age sends up to two more repairs over that window
+//! ([`encoder::Encoder::quiet`]). A burst sends at most R repairs in all. The receiver keeps a
+//! linear system over the sources it misses and recovers each as soon as the system determines it
+//! ([`Decoder`]). The receiver also records which sequence numbers arrived by themselves
+//! ([`rule::Fates`]), and [`rule::repairs`] turns those fates into the repairs per full burst the
+//! sender should plan.
 
 mod code;
 mod decoder;
@@ -22,7 +27,7 @@ mod tests;
 mod tinymt;
 
 pub use decoder::Decoder;
-pub(crate) use encoder::Encoder;
+pub(crate) use encoder::{Encoder, Repair};
 pub(crate) use rule::{Fates, MOST, repairs};
 
 /// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the

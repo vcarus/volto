@@ -105,14 +105,25 @@
 //!
 //! A burst exists only while it is protected. A source opens one when no burst is open, the repair
 //! count R that the peer asked for, or on a joined flow at first the one the client's table
-//! remembers, is above 0, and the flow's own rate is not over its ceiling
-//! ([`ceiling`], set per flow by [`Flow::set_ceiling`]); any other source takes its sequence number
-//! and nothing else. An open burst takes every source until it holds 32 or
-//! [`BURST_TIME`](flows::BURST_TIME) has passed since its first, whatever the ceiling does
-//! meanwhile; a tokio task per flow, woken when a burst opens, closes it on time. [`Counts`] says
-//! how many sources went into bursts and how many were over the ceiling. A closed burst of k
-//! sources sends `ceil(R * k / 32)` repairs at once through the socket that carried its last
-//! source. A repair the socket refuses is dropped and counted, and never holds up a source.
+//! remembers, is above 0, and the flow's own rate is not over its ceiling ([`ceiling`], set per
+//! flow by [`Flow::set_ceiling`]); any other source takes its sequence number and nothing else. An
+//! open burst takes every source until it holds 32 or [`BURST_TIME`](flows::BURST_TIME) has passed
+//! since its first, whatever the ceiling does meanwhile; a tokio task per flow, woken when a burst
+//! opens, closes it on time. [`Counts`] says how many sources went into bursts and how many were
+//! over the ceiling. A closed burst of k sources sends `ceil(R * k / 32)` repairs at once through
+//! the socket that carried its last source. A burst whose window holds only its own sources sends
+//! need(k, R) instead, the larger count a block of k sources needs at the loss that R stands for
+//! (`crate::fec`): a lone datagram at R = 32 gets 4. A repair the socket refuses is dropped and
+//! counted, and never holds up a source.
+//!
+//! A close whose window reaches back sends only that share, since the repairs of later closes also
+//! cover its sources. The last burst before the flow goes quiet has no later close. So when no
+//! source of the flow is sent for the age the close used, the same task sends up to two more
+//! repairs over that close's window, with the burst's next indexes, through the same socket. A
+//! source sent before then cancels them. [`Counts`] counts them as `repairs_extra`, with the
+//! repairs that need(k, R) adds. A burst sends at most R repairs, at a close and after it together.
+//! No repair is drained from the ceiling: the ceiling bounds repairs only through the bursts it
+//! lets open.
 //!
 //! Every repair of a close covers the same encoding window: the burst's own sources, and before
 //! them the earlier sources of bursts, newest first, while each was sent at most the flow's age

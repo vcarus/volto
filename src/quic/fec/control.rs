@@ -165,6 +165,7 @@ pub(crate) async fn protect(
         fec_over = counts.sources_over,
         fec_bursts = counts.bursts_closed,
         fec_repairs_sent = counts.repairs_sent,
+        fec_repairs_extra = counts.repairs_extra,
         fec_repairs_refused = counts.repairs_refused,
         fec_covered = counts.covered,
         fec_arrived = counts.sources_arrived,

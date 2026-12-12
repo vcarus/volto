@@ -48,7 +48,7 @@ fn malformed_input_is_ignored_without_growth() {
     let (before, newest) = (footprint(&decoder), decoder.newest);
 
     let long = vec![0; MAX_SYMBOL + 1];
-    let malformed: [(&str, Recovered); 10] = [
+    let malformed: [(&str, Recovered); 9] = [
         (
             "source past the space",
             owned(decoder.source(SEQ_MASK + 1, b"x")),
@@ -65,10 +65,6 @@ fn malformed_input_is_ignored_without_growth() {
         ("size of 0", owned(decoder.repair(10, 0, 0, &symbol))),
         ("size of 65", owned(decoder.repair(10, 65, 0, &symbol))),
         ("index of 32", owned(decoder.repair(10, 64, 32, &symbol))),
-        (
-            "index of the size",
-            owned(decoder.repair(10, 2, 2, &symbol)),
-        ),
         ("short symbol", owned(decoder.repair(10, 2, 0, &[1, 2]))),
         ("long symbol", owned(decoder.repair(10, 2, 0, &long))),
     ];
@@ -81,6 +77,30 @@ fn malformed_input_is_ignored_without_growth() {
 
     let recovered = owned(decoder.repair(10, 2, 0, &symbol));
     assert_eq!(recovered, [(11, sent[1].to_vec())]);
+}
+
+/// A repair index may pass the window's size up to `MAX_BURST - 1`, as the repairs of a burst alone
+/// in its window do: a lone source comes back from its repair of index 2. An index of `MAX_BURST`
+/// or more is still refused before any arithmetic, though the trailer cannot carry one.
+#[test]
+fn a_repair_index_past_the_window_is_taken_below_max_burst() {
+    let lone: [&[u8]; 1] = [b"lone"];
+    let mut decoder = Decoder::default();
+    let recovered = owned(decoder.repair(40, 1, 2, &repair_of(40, &lone, 2)));
+    assert_eq!(recovered, [(40, lone[0].to_vec())]);
+    let recovered = owned(decoder.repair(41, 1, 31, &repair_of(41, &lone, 31)));
+    assert_eq!(recovered, [(41, lone[0].to_vec())]);
+
+    let (before, newest) = (footprint(&decoder), decoder.newest);
+    for index in [32, 33, u8::MAX] {
+        let symbol = repair_of(42, &lone, index);
+        assert!(
+            decoder.repair(42, 1, index, &symbol).next().is_none(),
+            "{index}"
+        );
+    }
+    assert_eq!((footprint(&decoder), decoder.newest), (before, newest));
+    assert_eq!(decoder.held, 0);
 }
 
 /// A window of one source at 5, whose repair is its coefficient times `symbol`.

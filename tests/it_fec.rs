@@ -466,6 +466,10 @@ async fn both_ends_on_protect_the_connection_both_ways() {
         assert!(numeric_field(line, "fec_repairs_sent") > 0, "{line}");
         assert!(numeric_field(line, "fec_repairs_received") > 0, "{line}");
         assert!(numeric_field(line, "fec_lost") > 0, "{line}");
+        // How many repairs a burst alone or a pause added depends on the timing of the bursts,
+        // which the test does not hold; that they are among the repairs sent does not.
+        let extra = numeric_field(line, "fec_repairs_extra");
+        assert!(extra <= numeric_field(line, "fec_repairs_sent"), "{line}");
     }
 }
 

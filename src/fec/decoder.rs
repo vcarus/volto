@@ -56,9 +56,11 @@ impl Equation {
 ///
 /// Input is ignored, with no allocation beyond that, when it is malformed: a sequence number
 /// outside the sequence space, a datagram of 0 or more than `MAX_DATAGRAM` bytes, a window of 0 or
-/// more than `MAX_WINDOW` sources, a repair index of `MAX_BURST` or more or not below the window's
-/// size, a symbol shorter than 3 bytes or longer than `MAX_SYMBOL`. A repair whose window is not
-/// wholly within the ring, or holds no missing source, is dropped before any arithmetic.
+/// more than `MAX_WINDOW` sources, a repair index of `MAX_BURST` or more, a symbol shorter than 3
+/// bytes or longer than `MAX_SYMBOL`. A repair index may be at or past the window's size, since a
+/// burst alone in its window, or one after which the flow went quiet, can send more repairs than
+/// the window has sources. A repair whose window is not wholly within the ring, or holds no missing
+/// source, is dropped before any arithmetic.
 ///
 /// A recovered datagram is handed out once, and only if its length field is at least 1, fits its
 /// symbol, and every byte after the datagram is zero. A symbol that fails this was not made from
@@ -132,7 +134,7 @@ impl Decoder {
         let size = usize::from(size);
         if first <= SEQ_MASK
             && (1..=MAX_WINDOW).contains(&size)
-            && usize::from(index) < MAX_BURST.min(size)
+            && usize::from(index) < MAX_BURST
             && (3..=MAX_SYMBOL).contains(&symbol.len())
         {
             let window = || (0..size).map(|i| add(first, u32::try_from(i).expect("below 64")));

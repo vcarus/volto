@@ -35,6 +35,62 @@ pub(crate) const MOST: u8 = 32;
 /// above 16, where the loss of the lines sits, and halvings below.
 const CANDIDATES: [u8; 5] = [4, 8, 16, 24, MOST];
 
+/// need(w, R), the repairs a burst of w sources sends when its encoding window holds no other
+/// source: row w - 1, the column of R in [`CANDIDATES`].
+///
+/// p(R) is the highest independent loss rate at which a block of `MAX_BURST` sources and R repairs
+/// leaves at most `TARGET_PERCENT` of its sources unrecovered, under the replay's model of
+/// [`repairs`]: a block recovers every lost source when at most r of its symbols are lost, and none
+/// otherwise. need(w, R) is the fewest repairs r with which a block of w sources at loss p(R)
+/// leaves at most that share. `tests::need_is_its_definition` computes every entry again.
+const NEED: [[u8; CANDIDATES.len()]; MAX_BURST] = [
+    [1, 1, 2, 3, 4],
+    [1, 2, 3, 4, 5],
+    [1, 2, 4, 5, 6],
+    [2, 2, 4, 6, 8],
+    [2, 3, 5, 7, 9],
+    [2, 3, 5, 8, 10],
+    [2, 3, 6, 8, 11],
+    [2, 3, 6, 9, 12],
+    [2, 4, 7, 10, 13],
+    [2, 4, 7, 10, 14],
+    [2, 4, 8, 11, 15],
+    [2, 4, 8, 12, 15],
+    [3, 5, 9, 12, 16],
+    [3, 5, 9, 13, 17],
+    [3, 5, 9, 14, 18],
+    [3, 5, 10, 14, 19],
+    [3, 5, 10, 15, 20],
+    [3, 6, 11, 16, 21],
+    [3, 6, 11, 16, 22],
+    [3, 6, 12, 17, 23],
+    [3, 6, 12, 18, 23],
+    [4, 7, 12, 18, 24],
+    [4, 7, 13, 19, 25],
+    [4, 7, 13, 20, 26],
+    [4, 7, 14, 20, 27],
+    [4, 7, 14, 21, 28],
+    [4, 8, 14, 21, 28],
+    [4, 8, 15, 22, 29],
+    [4, 8, 15, 23, 30],
+    [4, 8, 16, 23, 31],
+    [4, 8, 16, 24, 32],
+    [4, 8, 16, 24, 32],
+];
+
+/// need(w, R) of [`NEED`] for a window of `window` sources, 1 to `MAX_BURST`, and `repairs` per
+/// full burst, 1 to `MOST`. An R that is no candidate reads the column of the smallest candidate
+/// above it, held to R: the peer asked for at most R repairs per burst, and every entry of a
+/// candidate's column is at most that candidate. The hold keeps need(w, R) at least
+/// `ceil(R * w / 32)`, since that share is at most R.
+pub(super) fn need(window: usize, repairs: u8) -> usize {
+    let column = CANDIDATES
+        .iter()
+        .position(|&candidate| candidate >= repairs)
+        .expect("at most MOST");
+    usize::from(NEED[window - 1][column].min(repairs))
+}
+
 /// The highest sequence number seen, and which of the `REORDER` up to it arrived.
 struct Pending {
     highest: u32,

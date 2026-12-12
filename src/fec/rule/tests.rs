@@ -172,3 +172,82 @@ fn the_recorded_line_through_fates() {
             .eq(settled[settled.len() - KEPT..].iter().copied())
     );
 }
+
+/// The target of [`repairs`] as a share.
+fn target() -> f64 {
+    f64::from(u8::try_from(TARGET_PERCENT).expect("a percentage")) / 100.0
+}
+
+/// The share of a block's sources left unrecovered in the replay's model, for a block of `w`
+/// sources and `r` repairs whose symbols are each lost independently at `p`: a source is left when
+/// it is lost and so are at least `r` of the other `w - 1 + r` symbols of its block.
+fn unrecovered(w: usize, r: usize, p: f64) -> f64 {
+    let n = w - 1 + r;
+    let power = |x: f64, k: usize| x.powi(i32::try_from(k).expect("small"));
+    let choose = |k: usize| {
+        (0..k).fold(1.0, |product, i| {
+            product * f64::from(u32::try_from(n - i).expect("small"))
+                / f64::from(u32::try_from(i + 1).expect("small"))
+        })
+    };
+    let tail: f64 = (r..=n)
+        .map(|lost| choose(lost) * power(p, lost) * power(1.0 - p, n - lost))
+        .sum();
+    p * tail
+}
+
+/// p(R): the lower end of a bisection for the highest loss at which a full block with `r` repairs
+/// leaves at most the target. The bisection keeps only points that meet the target, so p(R) does.
+fn loss_at_target(r: usize) -> f64 {
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..60 {
+        let middle = (low + high) / 2.0;
+        if unrecovered(MAX_BURST, r, middle) <= target() {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// Every entry of [`NEED`] is computed again from its definition. An entry rests on two
+/// comparisons with the target: its count meets it and one repair fewer does not. Each must miss
+/// the target by more than a millionth of it, so no rounding in the last digits can move an entry;
+/// the closest is about a thousandth. The one exception is the full block at its own R, which
+/// meets the target because p(R) does.
+#[test]
+fn need_is_its_definition() {
+    for (column, &r) in CANDIDATES.iter().enumerate() {
+        let r = usize::from(r);
+        let p = loss_at_target(r);
+        for w in 1..=MAX_BURST {
+            let need = (0..)
+                .find(|&n| unrecovered(w, n, p) <= target())
+                .expect("a count that meets the target");
+            assert_eq!(usize::from(NEED[w - 1][column]), need, "need({w}, {r})");
+            for n in need.saturating_sub(1)..=need {
+                if (w, n) == (MAX_BURST, r) {
+                    continue;
+                }
+                let margin = (unrecovered(w, n, p) - target()).abs() / target();
+                assert!(margin > 1e-6, "need({w}, {r}) at {n} repairs: {margin:e}");
+            }
+        }
+    }
+}
+
+/// A burst alone in its window never sends fewer repairs than the `ceil(R * k / 32)` of a burst
+/// whose window reaches back, and never more than the R of its column, what the peer asked per
+/// burst.
+#[test]
+fn need_is_at_least_the_share_and_at_most_r() {
+    for (column, &r) in CANDIDATES.iter().enumerate() {
+        let r = usize::from(r);
+        for k in 1..=MAX_BURST {
+            let need = usize::from(NEED[k - 1][column]);
+            let share = (r * k).div_ceil(MAX_BURST);
+            assert!((share..=r).contains(&need), "need({k}, {r}) = {need}");
+        }
+    }
+}

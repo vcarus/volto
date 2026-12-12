@@ -20,10 +20,17 @@ use super::{MAX_SYMBOL, sub};
 /// RFC 8681 carries a 16-bit Repair_Key in each repair and leaves the choice to the sender: "In
 /// practice, how to manage the seed and Repair_Key values (both are equal) is left to the
 /// implementer" (section 3.5). This is our own encoding of that field. It is not carried: both
-/// ends compute it from the window and the index the trailer carries. A burst sends at most as
-/// many repairs as it has sources, and its window ends with its own last source, so `last - index`
-/// is a source of that burst. Bursts do not share sources, so no two repairs within 65536 sources
-/// share a key.
+/// ends compute it from the window and the index the trailer carries.
+///
+/// A window ends with its burst's last source. For an index below the burst's size, `last - index`
+/// is a source of that burst, and bursts do not share sources, so no two such repairs within 65536
+/// sources share a key. A repair with an index at or past the burst's size can share its key with a
+/// repair of an earlier burst. Two repairs with one key have the same list of coefficients, each
+/// list starting at its own window's first source. A burst alone in its window shares no source
+/// with an earlier window, so its repair and the earlier one are equations over disjoint sources. A
+/// repair sent when the flow went quiet can share its key with the repair of an earlier burst whose
+/// window meets its own. When the two windows also start at the same source, the difference of the
+/// two repairs is an equation over the sources past the earlier window alone.
 pub(super) fn key(last: u32, index: u8) -> u16 {
     let [low, high, ..] = sub(last, u32::from(index)).to_le_bytes();
     u16::from_le_bytes([low, high])

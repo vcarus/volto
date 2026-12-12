@@ -812,7 +812,8 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
             }
         }
     }
-    assert_eq!(repairs, (1..=32).sum::<usize>());
+    // The first burst, of one source, is alone in its window and sends need(1, 32) = 4.
+    assert_eq!(repairs, (1..=32).sum::<usize>() + 3);
 }
 
 /// A repair's body on the wire is masked: for a burst of one source and a full burst it equals no
@@ -914,6 +915,7 @@ async fn a_refused_send_changes_nothing() {
     );
 }
 
+/// The flow's first burst is alone in its window, so its three sources get need(3, 32) = 6 repairs.
 #[tokio::test(start_paused = true)]
 async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
     let (server, _client, on_server, _on_client) = pair(32, 32);
@@ -935,12 +937,10 @@ async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
     tokio::time::advance(Duration::from_millis(1)).await;
     settle().await;
     let sent = server.wire.take();
-    assert_eq!(sent.len(), 1, "one transmit of three segments");
-    assert_eq!(
-        opened(&on_server, &sent).1,
-        [(0, 3, 0), (0, 3, 1), (0, 3, 2)]
-    );
-    assert_eq!(on_server.tally().counts().repairs_sent, 3);
+    assert_eq!(sent.len(), 1, "one transmit of six segments");
+    let expected: Vec<(u32, u8, u8)> = (0..6).map(|index| (0, 3, index)).collect();
+    assert_eq!(opened(&on_server, &sent).1, expected);
+    assert_eq!(on_server.tally().counts().repairs_sent, 6);
 }
 
 #[tokio::test(start_paused = true)]
@@ -989,7 +989,8 @@ async fn the_age_is_three_quarters_of_the_round_trip_time_within_its_bounds() {
 }
 
 /// With an age of 15 ms, a burst closed 16 ms after the source before it covers itself alone, and
-/// one closed 11 ms after reaches back over that source.
+/// one closed 11 ms after reaches back over that source. A burst alone in its window, the first
+/// too, sends need(1, 32) = 4 repairs; the one that reaches back sends `ceil(32 * 1 / 32)`.
 #[tokio::test(start_paused = true)]
 async fn the_window_reaches_back_only_as_far_as_the_age() {
     let (server, _client, on_server, _on_client) = pair(1, 32);
@@ -1005,7 +1006,8 @@ async fn the_window_reaches_back_only_as_far_as_the_age() {
     tokio::time::advance(Duration::from_millis(4)).await;
     settle().await;
     let repairs = opened(&on_server, &server.wire.take()).1;
-    assert_eq!(repairs, [(0, 1, 0), (1, 1, 0)]);
+    let alone = |seq| (0..4).map(move |index| (seq, 1, index));
+    assert_eq!(repairs, alone(0).chain(alone(1)).collect::<Vec<_>>());
     tokio::time::advance(Duration::from_millis(1)).await;
     server
         .send(CLIENT, &[datagram(&mut rng, 2, 500)])
@@ -1065,8 +1067,13 @@ async fn under_the_ceiling_every_burst_is_protected() {
     steady(&server, &on_server, 1500, 1000, spacing(1000, 0.5)).await;
     tokio::time::advance(Duration::from_millis(10)).await;
     settle().await;
+    // Only the first burst, of three sources, is alone in its window: need(3, 32) = 6.
     let counts = on_server.tally().counts();
-    assert_eq!(counts.repairs_sent, counts.sources_sent);
+    assert_eq!(counts.repairs_extra, 3);
+    assert_eq!(
+        counts.repairs_sent - counts.repairs_extra,
+        counts.sources_sent
+    );
 }
 
 /// At 2.5 times the rate the bucket loses 1.5 times the rate, so it empties after 5/3 of `DEPTH`
@@ -1137,8 +1144,8 @@ async fn a_flow_over_the_ceiling_in_batches_stays_unprotected_until_the_bucket_r
     settle().await;
     assert_eq!(
         on_server.tally().counts().repairs_sent,
-        repairs + 1,
-        "at RESUME"
+        repairs + 4,
+        "at RESUME, a source alone in its window: need(1, 32)"
     );
 }
 
@@ -1188,7 +1195,8 @@ async fn set_ceiling_moves_when_a_flow_goes_over_and_comes_back() {
     );
     let mut rng = Rng(19);
     let repairs = on_server.tally().counts().repairs_sent;
-    for (wait, more) in [(900_usize, 0), (200, 1)] {
+    // A source alone in its window gets need(1, 32) = 4 repairs.
+    for (wait, more) in [(900_usize, 0), (200, 4)] {
         tokio::time::advance(Duration::from_millis(u64::try_from(wait).expect("fits"))).await;
         server
             .send(CLIENT, &[datagram(&mut rng, wait, 1000)])
@@ -1304,6 +1312,184 @@ async fn with_no_repair_asked_no_burst_opens() {
     assert_eq!(opened(&on_server, &server.wire.take()).0.len(), 1000);
     let counts = on_server.tally().counts();
     assert_eq!((counts.sources_sent, counts.repairs_sent), (1000, 0));
+}
+
+// ---------------------------------------------------------------------------
+// The flow going quiet
+// ---------------------------------------------------------------------------
+
+/// Sends a full burst of 32 from sequence number 0 at R = 32, which closes as it fills, then 1 ms
+/// later a burst of three, which closes `BURST_TIME` after its first source with a window that
+/// reaches back over the full one. Returns all `server` sent, oldest first, and the repairs of
+/// the close of three, as (first, size, index).
+async fn short_burst_after_a_full_one(
+    server: &End,
+    flow: &Flow,
+    rng: &mut Rng,
+) -> (Vec<Sent>, Vec<(u32, u8, u8)>) {
+    for id in 0..32 {
+        server
+            .send(CLIENT, &[datagram(rng, id, 500)])
+            .expect("the send");
+    }
+    settle().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    for id in 32..35 {
+        server
+            .send(CLIENT, &[datagram(rng, id, 500)])
+            .expect("the send");
+    }
+    tokio::time::advance(flows::BURST_TIME).await;
+    settle().await;
+    let sent = server.wire.take();
+    let repairs = opened(flow, &sent).1.split_off(32);
+    (sent, repairs)
+}
+
+/// The wakes of `flow`'s timer so far.
+fn wakes(flow: &Flow) -> usize {
+    flow.shared().wakes.load(Ordering::Relaxed)
+}
+
+/// A burst of three whose window reaches back sends `ceil(32 * 3 / 32)` = 3 repairs at its close.
+/// With nothing sent for the age, 25 ms, the flow sends two more over the same window with the next
+/// indexes, counted as extra, and from one of them the client recovers the burst's last source when
+/// it lost that source and the close's repairs. The timer wakes once for them, and not after that.
+#[tokio::test(start_paused = true)]
+async fn a_flow_that_goes_quiet_after_a_short_burst_sends_two_more_repairs() {
+    let (server, client, on_server, on_client) = pair(32, 32);
+    let mut rng = Rng(42);
+    let (mut sent, repairs) = short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
+    assert_eq!(repairs, [(0, 35, 0), (0, 35, 1), (0, 35, 2)]);
+    let before = wakes(&on_server);
+    tokio::time::advance(Duration::from_millis(24)).await;
+    settle().await;
+    assert!(server.wire.take().is_empty(), "not before the age");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle().await;
+    let quiet = server.wire.take();
+    assert_eq!(opened(&on_server, &quiet).1, [(0, 35, 3), (0, 35, 4)]);
+    assert_eq!(wakes(&on_server), before + 1);
+    let counts = on_server.tally().counts();
+    let sender = (counts.repairs_sent, counts.repairs_extra, counts.covered);
+    assert_eq!(sender, (32 + 3 + 2, 2, 32 * 32 + 5 * 35));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert!(server.wire.take().is_empty(), "once");
+    assert_eq!(wakes(&on_server), before + 1, "no wake after them");
+
+    sent.extend(quiet);
+    let keys = keys();
+    for datagram in sent.iter().flat_map(Sent::datagrams) {
+        let fields = open(&keys, on_server.shared().sending(), datagram).expect("framed");
+        let lost = match fields.kind {
+            Kind::Source => fields.seq == 34,
+            Kind::Repair { size, index, .. } => size == 35 && index < 3,
+        };
+        if !lost {
+            client
+                .wire
+                .arrive(SERVER, datagram.to_vec(), datagram.len());
+        }
+    }
+    assert_eq!(client.receive(4).len(), 35, "the lost source recovered");
+    assert_eq!(on_client.tally().counts().recovered, 1);
+}
+
+/// A source sent before the age is up cancels the quiet repairs: one that opens a burst, which is
+/// then alone in its window and sends need(1, 32) = 4 of its own, and one sent with R = 0.
+#[tokio::test(start_paused = true)]
+async fn a_source_before_the_age_cancels_the_quiet_repairs() {
+    for repairs in [32, 0] {
+        let (server, _client, on_server, _on_client) = pair(32, 32);
+        let mut rng = Rng(43);
+        short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
+        tokio::time::advance(Duration::from_millis(24)).await;
+        settle().await;
+        on_server.set_repairs(repairs);
+        server
+            .send(CLIENT, &[datagram(&mut rng, 35, 500)])
+            .expect("the send");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        let expected: Vec<(u32, u8, u8)> = if repairs == 0 {
+            Vec::new()
+        } else {
+            (0..4).map(|index| (35, 1, index)).collect()
+        };
+        assert_eq!(
+            opened(&on_server, &server.wire.take()).1,
+            expected,
+            "R = {repairs}"
+        );
+        assert_eq!(
+            on_server.tally().counts().repairs_extra,
+            if repairs == 0 { 0 } else { 3 }
+        );
+    }
+}
+
+/// A burst alone in its window sent need(k, R) at its close, and a full burst whose window reaches
+/// back sent R: neither leaves quiet repairs, and the timer does not wake for them.
+#[tokio::test(start_paused = true)]
+async fn a_burst_alone_and_a_full_burst_leave_no_quiet_repairs() {
+    let (server, _client, on_server, _on_client) = pair(32, 32);
+    let mut rng = Rng(44);
+    server
+        .send(CLIENT, &[datagram(&mut rng, 0, 500)])
+        .expect("the send");
+    tokio::time::advance(flows::BURST_TIME).await;
+    settle().await;
+    let alone: Vec<(u32, u8, u8)> = (0..4).map(|index| (0, 1, index)).collect();
+    assert_eq!(opened(&on_server, &server.wire.take()).1, alone);
+    let before = wakes(&on_server);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert!(server.wire.take().is_empty());
+    assert_eq!(wakes(&on_server), before, "alone");
+
+    for id in 1..65 {
+        server
+            .send(CLIENT, &[datagram(&mut rng, id, 500)])
+            .expect("the send");
+    }
+    let repairs = opened(&on_server, &server.wire.take()).1;
+    assert_eq!(
+        repairs.iter().filter(|&&(_, size, _)| size == 64).count(),
+        32
+    );
+    tokio::time::advance(flows::BURST_TIME).await;
+    settle().await;
+    let before = wakes(&on_server);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert!(server.wire.take().is_empty());
+    assert_eq!(wakes(&on_server), before, "full");
+    assert_eq!(on_server.tally().counts().repairs_extra, 3);
+}
+
+/// A burst that opens while the timer waits for the quiet repairs, 10 ms after the close of three,
+/// still closes `BURST_TIME` after its first source and not at the quiet deadline 15 ms later.
+#[tokio::test(start_paused = true)]
+async fn a_burst_that_opens_during_the_quiet_wait_closes_on_time() {
+    let (server, _client, on_server, _on_client) = pair(32, 32);
+    let mut rng = Rng(45);
+    short_burst_after_a_full_one(&server, &on_server, &mut rng).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    settle().await;
+    server
+        .send(CLIENT, &[datagram(&mut rng, 35, 500)])
+        .expect("the send");
+    settle().await;
+    tokio::time::advance(Duration::from_millis(4)).await;
+    settle().await;
+    assert!(
+        opened(&on_server, &server.wire.take()).1.is_empty(),
+        "not at 4 ms"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    settle().await;
+    assert_eq!(opened(&on_server, &server.wire.take()).1, [(0, 36, 0)]);
 }
 
 /// On an end that puts no datagram longer than 1400 bytes on the wire, a source of 1386 bytes is
@@ -1724,13 +1910,16 @@ async fn the_address_belongs_to_the_flow_that_set_it_last() {
 }
 
 /// What `flow` starts with when `end` sends to `to`: the count it asks for first, and the repairs
-/// its first full burst brings.
+/// its second full burst brings. That burst's window reaches back over the first, so it brings R
+/// itself, where the first, alone in its window, brings need(32, R).
 fn start(end: &End, flow: &Flow, to: SocketAddr, rng: &mut Rng) -> (u8, usize) {
     flow.set_peer(to);
-    for id in 0..32 {
+    for id in 0..64 {
         end.send(to, &[datagram(rng, id, 500)]).expect("the send");
     }
-    (flow.first_ask(), opened(flow, &end.wire.take()).1.len())
+    let repairs = opened(flow, &end.wire.take()).1;
+    let second = repairs.iter().filter(|&&(_, size, _)| size == 64).count();
+    (flow.first_ask(), second)
 }
 
 /// A flow the client joins starts with what the table's last flow asked of the server and was

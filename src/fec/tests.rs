@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::code::key;
 use super::encoder::Encoder;
 use super::gf::{inverse, mul};
+use super::rule::need;
 use super::{Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, SEQ_MASK, add, distance};
 
 /// A splitmix64 generator, so a test's inputs follow from its seed.
@@ -375,8 +376,9 @@ fn the_decoder_recovers_exactly_what_the_oracle_determines() {
 }
 
 /// A burst alone in its window, k sources and r repairs for k up to 6, under every loss pattern:
-/// the decoder recovers what the oracle says. Of the patterns that keep at least k of the k + r
-/// datagrams, the share left short of a source is printed and bounded.
+/// the decoder recovers what the oracle says. The close yields need(k, R) repairs, of which the
+/// first r are sent. Of the patterns that keep at least k of the k + r datagrams, the share left
+/// short of a source is printed and bounded.
 ///
 /// The bound is ours. Random coefficients are not MDS: a pattern with m lost sources and at least
 /// m repairs is short only if the coefficients of the lost sources in the repairs that arrived
@@ -401,7 +403,8 @@ fn a_burst_alone_recovers_what_the_oracle_says_under_every_loss_pattern() {
                 let planned = u8::try_from(r * MAX_BURST / k).expect("at most 32");
                 let mut sender = Sender::new(&datagrams, start, Duration::ZERO);
                 sender.burst(k, planned, || Duration::ZERO);
-                assert_eq!(sender.sent.len(), k + r, "k = {k}, r = {r}");
+                assert_eq!(sender.sent.len(), k + need(k, planned), "k = {k}, r = {r}");
+                sender.sent.truncate(k + r);
                 for mask in 0_u32..1 << (k + r) {
                     let mut receiver = Receiver::new(&datagrams, start, true);
                     for (i, datagram) in sender.sent.iter().enumerate() {
@@ -467,7 +470,14 @@ fn second_burst_recovers(between: usize, late: Duration) -> bool {
             symbol: repair.symbol.to_vec(),
         })
         .collect();
-    assert_eq!(repairs.len(), 1);
+    // A source between, or an age that has passed, leaves the burst alone in its window.
+    let alone = between > 0 || !late.is_zero();
+    assert_eq!(repairs.len(), if alone { need(4, 8) } else { 1 });
+    let mut sizes = repairs.iter().map(|repair| match repair {
+        Sent::Repair { size, .. } => usize::from(*size),
+        Sent::Source(_) => 0,
+    });
+    assert!(sizes.all(|size| (size == 4) == alone));
     let mut receiver = Receiver::new(&datagrams, 0, true);
     let wanted = |d: &&Sent| matches!(d, Sent::Source(n) if *n != LEAD + 1);
     for datagram in sender.sent[..first].iter().filter(wanted) {
@@ -539,6 +549,201 @@ fn repairs_whose_windows_meet_have_distinct_keys() {
     }
 }
 
+/// The repairs of a close of `encoder` at `now` under `age`, each as (first, size, index, extra).
+fn closed(encoder: &mut Encoder, now: Instant, age: Duration) -> Vec<(u32, u8, u8, bool)> {
+    encoder
+        .close(now, age)
+        .map(|repair| (repair.first, repair.size, repair.index, repair.extra))
+        .collect()
+}
+
+/// Opens a burst of `encoder` that plans `planned`, and pushes `count` sources from `seq` at `now`.
+fn pushed(encoder: &mut Encoder, planned: u8, seq: u32, count: u32, now: Instant) {
+    encoder.open(planned);
+    for seq in seq..seq + count {
+        encoder.push(seq, &[seq.to_le_bytes()[0]; 20], now);
+    }
+}
+
+/// A burst whose window holds only its own sources sends need(k, R): 3 for one source at R = 24, 6
+/// for four, those past `ceil(R * k / 32)` marked extra. A burst whose window reaches back sends
+/// `ceil(R * k / 32)`. An R that is no candidate reads the column of the next candidate up.
+#[test]
+fn a_burst_alone_in_its_window_sends_need_and_one_that_reaches_back_its_share() {
+    let (now, age) = (Instant::now(), Duration::from_millis(25));
+    let mut encoder = Encoder::default();
+    pushed(&mut encoder, 24, 0, 1, now);
+    let repairs = closed(&mut encoder, now, age);
+    assert_eq!(
+        repairs,
+        [(0, 1, 0, false), (0, 1, 1, true), (0, 1, 2, true)]
+    );
+
+    // Older than the age at the close: the burst of four is alone in its window.
+    let later = now + age + Duration::from_millis(1);
+    pushed(&mut encoder, 24, 1, 4, later);
+    let repairs = closed(&mut encoder, later, age);
+    let expected: Vec<_> = (0..6).map(|index| (1, 4, index, index >= 3)).collect();
+    assert_eq!(repairs, expected);
+
+    // Within the age: the window reaches back over the four, and the share is ceil(24 * 2 / 32).
+    pushed(&mut encoder, 24, 5, 2, later);
+    assert_eq!(
+        closed(&mut encoder, later, age),
+        [(1, 6, 0, false), (1, 6, 1, false)]
+    );
+
+    let mut encoder = Encoder::default();
+    pushed(&mut encoder, 20, 0, 1, now);
+    assert_eq!(closed(&mut encoder, now, age).len(), need(1, 24));
+    assert_eq!(need(1, 24), 3);
+}
+
+/// After a close whose window reaches back, [`Encoder::quiet`] yields up to two more repairs over
+/// the same window with the next indexes, once. A push or an open in between, a burst alone in
+/// its window and a full burst leave none.
+#[test]
+fn a_close_whose_window_reaches_back_leaves_repairs_for_the_flow_going_quiet() {
+    let (now, age) = (Instant::now(), Duration::from_millis(25));
+    let quiet = |encoder: &mut Encoder| -> Vec<(u32, u8, u8, bool)> {
+        let has = encoder.has_quiet();
+        let repairs: Vec<_> = encoder
+            .quiet()
+            .map(|repair| (repair.first, repair.size, repair.index, repair.extra))
+            .collect();
+        assert_eq!(has, !repairs.is_empty());
+        repairs
+    };
+    let mut encoder = Encoder::default();
+    pushed(&mut encoder, 32, 0, 32, now);
+    assert_eq!(closed(&mut encoder, now, age).len(), 32);
+    assert!(
+        quiet(&mut encoder).is_empty(),
+        "a full burst alone sent need(32, 32)"
+    );
+    pushed(&mut encoder, 32, 32, 3, now);
+    assert_eq!(closed(&mut encoder, now, age).len(), 3);
+    assert_eq!(quiet(&mut encoder), [(0, 35, 3, true), (0, 35, 4, true)]);
+    assert!(quiet(&mut encoder).is_empty(), "once");
+
+    // A quiet repair is an equation the decoder takes: with the close's repair lost, the first
+    // quiet repair recovers the burst's source.
+    pushed(&mut encoder, 32, 35, 1, now);
+    assert_eq!(closed(&mut encoder, now, age).len(), 1);
+    let (first, size, index, symbol) = encoder
+        .quiet()
+        .map(|r| (r.first, r.size, r.index, r.symbol.to_vec()))
+        .next()
+        .expect("a quiet repair");
+    assert_eq!((first, size, index), (0, 36, 1));
+    let mut decoder = Decoder::default();
+    for seq in 0..35 {
+        assert!(
+            decoder
+                .source(seq, &[seq.to_le_bytes()[0]; 20])
+                .next()
+                .is_none()
+        );
+    }
+    let recovered: Vec<(u32, Vec<u8>)> = decoder
+        .repair(first, size, index, &symbol)
+        .map(|(seq, datagram)| (seq, datagram.to_vec()))
+        .collect();
+    assert_eq!(recovered, [(35, vec![35; 20])]);
+
+    pushed(&mut encoder, 32, 36, 1, now);
+    let _ = closed(&mut encoder, now, age);
+    assert!(encoder.has_quiet());
+    encoder.open(32);
+    assert!(quiet(&mut encoder).is_empty(), "an open clears them");
+
+    let mut encoder = Encoder::default();
+    pushed(&mut encoder, 24, 0, 1, now);
+    assert_eq!(closed(&mut encoder, now, age).len(), 3);
+    assert!(
+        quiet(&mut encoder).is_empty(),
+        "a burst alone sent need(1, 24)"
+    );
+}
+
+/// A burst sends at most the R the peer asked, at its close and when the flow goes quiet together,
+/// and at least `ceil(R * k / 32)`: for every R from 1 to 32 and every burst size, alone in its
+/// window from the flow's start or after the age, and reaching back over 1 to 63 older sources. So
+/// a full burst at R = 20, which no candidate is, sends 20 and leaves no quiet repair.
+#[test]
+fn a_burst_sends_at_most_r_repairs_at_its_close_and_after_it() {
+    let (now, age) = (Instant::now(), Duration::from_millis(25));
+    let older = |encoder: &mut Encoder, planned: u8, count: u32, at: Instant| {
+        for start in (0..count).step_by(MAX_BURST) {
+            pushed(encoder, planned, start, (count - start).min(32), at);
+            let _ = closed(encoder, at, age);
+        }
+    };
+    for planned in 1..=32_u8 {
+        for k in 1..=32_u32 {
+            for (before, at) in [
+                (0, now),
+                (5, now - age * 2),
+                (1, now),
+                (5, now),
+                (31, now),
+                (63, now),
+            ] {
+                let mut encoder = Encoder::default();
+                older(&mut encoder, planned, before, at);
+                pushed(&mut encoder, planned, before, k, now);
+                let sent = closed(&mut encoder, now, age).len() + encoder.quiet().count();
+                let share =
+                    (usize::from(planned) * usize::try_from(k).expect("small")).div_ceil(MAX_BURST);
+                let r = usize::from(planned);
+                assert!(
+                    (share..=r).contains(&sent),
+                    "R = {planned}, k = {k} after {before} older: {sent}"
+                );
+            }
+        }
+    }
+    let mut encoder = Encoder::default();
+    older(&mut encoder, 20, 32, now);
+    pushed(&mut encoder, 20, 32, 32, now);
+    assert_eq!(closed(&mut encoder, now, age).len(), 20);
+    assert!(!encoder.has_quiet());
+}
+
+/// Isolated bursts of four through independent loss of 27 percent at R = 24: with need(4, 24) = 6
+/// repairs under 1.5 percent of the sources stay lost, where the simulation of D150 reads 0.42.
+/// With the first `ceil(24 * 4 / 32)` = 3 alone, the count of a burst whose window reaches back,
+/// about 5.5 percent do. Seeded, so the figures are the same on every run.
+#[test]
+fn isolated_bursts_of_four_at_27_percent_lose_under_one_and_a_half_percent() {
+    const BURSTS: usize = 20_000;
+    let datagrams = datagrams(4 * BURSTS, 14);
+    let mut sender = Sender::new(&datagrams, SEQ_MASK - 999, Duration::ZERO);
+    while sender.next < datagrams.len() {
+        sender.burst(4, 24, || Duration::from_millis(1));
+    }
+    assert_eq!(sender.sent.len(), BURSTS * (4 + need(4, 24)));
+    let missing = |keep: &dyn Fn(&Sent) -> bool| {
+        let mut rng = Rng::new(15);
+        let mut receiver = Receiver::new(&datagrams, sender.start, false);
+        for datagram in sender.sent.iter().filter(|sent| keep(sent)) {
+            if !rng.chance(270) {
+                receiver.take(datagram);
+            }
+        }
+        100.0 * f64::from(u32::try_from(receiver.missing()).expect("fits"))
+            / f64::from(u32::try_from(datagrams.len()).expect("fits"))
+    };
+    let all = missing(&|_| true);
+    let share = missing(&|sent| !matches!(sent, Sent::Repair { index, .. } if *index >= 3));
+    println!("{all:.2} percent missing with need(4, 24), {share:.2} with ceil(24 * 4 / 32)");
+    assert!(all < 1.5, "{all:.2} percent missing");
+    assert!(
+        share > 4.0,
+        "{share:.2} percent missing with the share alone"
+    );
+}
+
 /// Sends `sent` from sequence number `start` in bursts of the sizes `size` draws, 200 us apart
 /// with an age of 25 ms, each planning `repairs` when full, through a line on which the n-th
 /// datagram arrives when `fates` says so. Returns the sources neither arrived nor recovered.
@@ -587,14 +792,16 @@ fn the_recorded_lines_with_full_bursts() {
     );
 }
 
-/// The fixtures as the line, with bursts closed at random sizes.
+/// The fixtures as the line, with bursts closed at random sizes. The first burst is alone in its
+/// window and sends need(k, 32) repairs, up to 4 more than its k sources, so the sources leave a
+/// burst's worth of fates unused.
 #[test]
 fn the_recorded_lines_with_bursts_of_random_size() {
     for name in ["independent-27-percent.txt", "runs-33-percent.txt"] {
         let fates = fixture(name);
         let mut rng = Rng::new(9);
         carry(
-            &datagrams(fates.len() / 2, 10),
+            &datagrams(fates.len() / 2 - MAX_BURST, 10),
             5,
             32,
             || rng.within(1..=MAX_BURST),
