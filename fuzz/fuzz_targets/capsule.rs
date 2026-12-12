@@ -35,7 +35,11 @@ fuzz_target!(|data: &[u8]| {
             .step_by(chunk_len)
             .map(|start| all.slice(start..all.len().min(start + chunk_len)));
         let read = fec_messages(chunks);
-        assert_eq!(fec_messages(read.iter().cloned()), read, "a message survives its trip");
+        assert_eq!(
+            fec_messages(read.iter().cloned()),
+            read,
+            "a message survives its trip"
+        );
         return;
     }
 
