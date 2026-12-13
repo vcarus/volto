@@ -41,8 +41,12 @@ pub(super) const WINDOW: u32 = 120;
 /// no later. 4096 tails in 240 seconds are 17 admitted first datagrams per second. The `bauta`s of
 /// one key send one or two per connection attempt, four with an ML-DSA pin, and as many again each
 /// time quinn sends its first flight again: a ClientHello in two datagrams is two more tails. That
-/// is far fewer. The set takes about 220 KiB at most: a `VecDeque` of 4096 entries of 20 bytes,
-/// about 80 KiB, and a `HashSet` of 8192 buckets of 17 bytes, about 136 KiB.
+/// is far fewer. The set takes about 352 KiB at most: a `VecDeque` of 4096 entries of 20 bytes,
+/// 80 KiB, and a `HashSet` of 16,384 buckets of 17 bytes, 272 KiB. A full set needs 8192 buckets,
+/// but the marks that leaving tails leave in the table make it double once under churn, after
+/// about ten times its size in tails, and the old table is held beside the new one for that
+/// moment, 488 KiB in all. `obfuscation::tests::churn_leaves_the_tail_set_at_a_bounded_size` shows
+/// that it grows no further.
 pub(super) const MAX_TAILS: usize = 4096;
 
 impl Keys {

@@ -106,6 +106,15 @@ impl Default for Decoder {
 }
 
 impl Decoder {
+    /// The bytes of room in the ring's source symbols, then in the equations' symbols, for the test
+    /// that weighs a flow.
+    pub(crate) fn symbol_room(&self) -> (usize, usize) {
+        (
+            self.slots.iter().map(|slot| slot.symbol.capacity()).sum(),
+            self.equations.iter().map(|e| e.symbol.capacity()).sum(),
+        )
+    }
+
     /// Takes source `seq`, which the caller hands up itself, and returns the datagrams it let the
     /// decoder recover, each with its sequence number, oldest first.
     pub fn source(&mut self, seq: u32, datagram: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {

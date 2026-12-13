@@ -182,15 +182,22 @@
 //!
 //! # Bounds
 //!
-//! At most 2048 flows. Each holds a decoder (`crate::fec::Decoder`: a ring of 128 sources and
-//! fewer than 128 equations, each of at most 1502 bytes and 128 coefficients, about 400 KiB), an
-//! encoder (64 source symbols and 32 repair symbols of at most 1502 bytes, about 141 KiB, grown
-//! only by protected bursts), the fates (`crate::fec::Fates`: 2048 fates of a byte and up to 2048
-//! batches of 24 bytes, up to about 104 KiB as the queues grow) and one task: about 650 KiB at
-//! most. Nothing is allocated for a number that is not registered. The queue holds at most
-//! [`queue::RECOVERED`] recovered datagrams. The layer's own receive buffers are allocated by the
-//! first receive while a flow is registered, and kept: [`BATCH_SIZE`] buffers of [`SLOT`] bytes,
-//! about 48 KiB.
+//! At most 2048 flows, and one per connection. Each holds a decoder (`crate::fec::Decoder`: a ring
+//! of 128 sources and the buffers of 128 equations, each of at most 1502 bytes, and 128
+//! coefficients per equation, about 400 KiB), an encoder (64 source symbols and 32 repair symbols
+//! of at most 1502 bytes, about 141 KiB, grown only by protected bursts), the buffer a close frames
+//! its repairs in (up to 32 repairs of 1514 bytes with their trailers, which the vector's doubling
+//! leaves at 96,000 bytes, about 94 KiB), the fates (`crate::fec::Fates`: 2048 fates of a byte and
+//! up to 2048 batches of 24 bytes, up to about 104 KiB as the queues grow) and one task: 763,472
+//! bytes once every one of those buffers is at its largest. A close that grows its framing buffer
+//! from 48,000 to 96,000 bytes while the rest is at its largest holds both blocks for that moment
+//! if the allocator moves the block: about 800 KiB at most. `tests/it_weights.rs` weighs a flow
+//! filled in both orders, at a peak of 763,472 bytes with the encoder filled first and 811,472 with
+//! the decoder first. Those figures are requested bytes, from one run on macOS with the system
+//! allocator; the test asserts the 800 KiB stated here. Nothing is allocated for a number that is not registered. The queue holds at
+//! most [`queue::RECOVERED`] recovered datagrams. The layer's own receive buffers are allocated by
+//! the first receive while a flow is registered, and kept: [`BATCH_SIZE`] buffers of [`SLOT`]
+//! bytes, about 48 KiB.
 
 mod ceiling;
 mod control;
@@ -219,7 +226,7 @@ pub(crate) use message::Ceiling;
 pub use message::fec_messages;
 use queue::Queue;
 #[doc(hidden)]
-pub use seam::FecReceiving;
+pub use seam::{FecFlow, FecReceiving, FecRoom};
 use sender::Route;
 pub(crate) use trailer::TRAILER_LEN;
 use trailer::{Kind, NONCE_LEN, read, verify};

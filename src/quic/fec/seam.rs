@@ -1,20 +1,26 @@
-//! The layer's receive path for the fuzz target `fec`.
+//! The layer's receive path for the fuzz target `fec`, and one flow with both paths for the test
+//! that weighs it.
 //!
-//! Every item here exists for `fuzz/`. It is public and hidden, and `crate::quic` re-exports it, so
-//! its path is `volto::quic::FecReceiving`. [`FecReceiving`] runs the function `poll_recv` calls
-//! for every datagram the socket hands up, then the queue's delivery, on a table with one
-//! registered flow. The socket is what is left out.
+//! Every item here exists for `fuzz/` and `tests/`. Each is public and hidden, and `crate::quic`
+//! re-exports it, so its path is `volto::quic::<name>`. [`FecReceiving`] runs the function
+//! `poll_recv` calls for every datagram the socket hands up, then the queue's delivery, on a table
+//! with one registered flow. The socket is what is left out. [`FecFlow`] adds the send path.
 
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use super::ceiling::{MOST_DEPTH, MOST_RATE};
 use super::flows::{Flow, Flows};
 use super::queue::Queue;
-use super::receive;
 use super::trailer::{Direction, Fields, Kind, NONCE_LEN, Origin, TRAILER_LEN, frame};
+use super::{Protected, receive};
 use crate::fec::MAX_DATAGRAM;
 use crate::quic::obfuscation::Keys;
-use crate::quicapi::udp::RecvMeta;
+use crate::quicapi::udp::{RecvMeta, Transmit};
+use crate::quicapi::{AsyncUdpSocket, UdpPoller};
 
 /// The address every datagram comes from.
 const PEER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
@@ -135,5 +141,215 @@ impl FecReceiving {
 impl Default for FecReceiving {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A server's table with one flow and both of its paths, for `tests/it_weights.rs`, which weighs
+/// what a flow holds.
+///
+/// [`FecFlow::new`] builds what is shared by every flow of an endpoint: the table, the layer, the
+/// queue and the runtime the flow's timer is spawned on, which is never driven. The flow itself is
+/// made by [`FecFlow::register`] and dropped by [`FecFlow::end`], so a measurement taken around
+/// those two sees the flow alone.
+///
+/// Its sends go through the layer's send path ([`Protected::try_send`]) to a socket that takes every
+/// transmit and keeps nothing, with the flow planning 32 repairs per full burst and the largest
+/// ceiling a server sets. What it receives goes through the function `poll_recv` calls for every
+/// buffer, framed as the client frames it. The client's keys are made by the first datagram framed,
+/// so that a measurement around [`FecFlow::register`] does not count them.
+#[doc(hidden)]
+pub struct FecFlow {
+    flow: Option<Flow>,
+    /// The keys the client frames the flow's datagrams under, from the first framed on.
+    client: Option<Direction>,
+    flows: Flows,
+    layer: Protected,
+    queue: Queue,
+    /// The buffer a send is framed in, and the slot a queued datagram is delivered into.
+    spare: Vec<u8>,
+    slot: Vec<u8>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl FecFlow {
+    /// The table under the key of the bytes 0 to 31, with no flow.
+    pub fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let key = std::array::from_fn(|i| u8::try_from(i).unwrap_or_default());
+        let flows = Flows::new(Arc::new(Keys::derive(&key)), MAX_DATAGRAM + TRAILER_LEN);
+        Self {
+            flow: None,
+            client: None,
+            layer: Protected::new(Arc::new(Sink), flows.clone()),
+            flows,
+            queue: Queue::default(),
+            spare: Vec::with_capacity(MAX_DATAGRAM + TRAILER_LEN),
+            slot: vec![0; MAX_DATAGRAM],
+            runtime,
+        }
+    }
+
+    /// Registers the flow as the server does for an authenticated request, with the peer address
+    /// every datagram goes to and comes from, 32 repairs per full burst and the largest ceiling.
+    pub fn register(&mut self) {
+        let flow = {
+            let _entered = self.runtime.enter();
+            self.flows.assign().expect("an empty table")
+        };
+        flow.set_peer(PEER);
+        flow.set_repairs(32);
+        flow.set_ceiling(MOST_DEPTH, MOST_RATE);
+        self.flow = Some(flow);
+    }
+
+    /// The room the flow's buffers have grown to, read from its sender and its receiver.
+    pub fn room(&self) -> FecRoom {
+        let shared = self.flow.as_ref().expect("a registered flow").shared();
+        let (encoder_symbols, framing) = shared.sender().room();
+        let ((ring, equations), (fates, batches)) = shared.receiver().room();
+        FecRoom {
+            encoder_symbols,
+            framing,
+            ring,
+            equations,
+            fates,
+            batches,
+        }
+    }
+
+    /// Sets the repairs a full burst plans from now on, as a REPORT of the peer does.
+    pub fn set_repairs(&self, repairs: u8) {
+        self.flow
+            .as_ref()
+            .expect("a registered flow")
+            .set_repairs(repairs);
+    }
+
+    /// Drops the flow, and lets the runtime drop its timer task, which the drop aborted.
+    pub fn end(&mut self) {
+        self.client = None;
+        self.flow = None;
+        self.runtime.block_on(tokio::task::yield_now());
+    }
+
+    /// Sends `datagram`, of [`FecReceiving::NONCE_LEN`] to 1500 bytes, to the flow's peer.
+    pub fn send(&mut self, datagram: &[u8]) {
+        let transmit = Transmit {
+            destination: PEER,
+            ecn: None,
+            contents: datagram,
+            segment_size: None,
+            src_ip: None,
+        };
+        let sent = self.layer.try_send(&transmit, |_| {}, &mut self.spare);
+        assert!(matches!(sent, Some(Ok(()))), "the flow frames it");
+    }
+
+    /// `body`, of [`FecReceiving::NONCE_LEN`] to 1500 bytes, framed as source `seq` of the flow,
+    /// as the client sends it.
+    pub fn source(&mut self, seq: u32, body: &[u8]) -> Vec<u8> {
+        self.framed(body, seq, Kind::Source)
+    }
+
+    /// `symbol`, of [`FecReceiving::REPAIR_MIN`] to 1502 bytes, framed as repair `index` of the
+    /// flow over the window of `size` sources from `first`, as the client sends it.
+    pub fn repair(&mut self, first: u32, size: u8, index: u8, symbol: &[u8]) -> Vec<u8> {
+        let (length, body) = symbol.split_at(2);
+        let kind = Kind::Repair {
+            size,
+            index,
+            length: [length[0], length[1]],
+        };
+        self.framed(body, first, kind)
+    }
+
+    fn framed(&mut self, body: &[u8], seq: u32, kind: Kind) -> Vec<u8> {
+        let flow = self.flow.as_ref().expect("a registered flow");
+        let client = self
+            .client
+            .get_or_insert_with(|| Direction::new(self.flows.keys(), flow.salt(), Origin::Client));
+        let fields = Fields {
+            flow: flow.number(),
+            seq,
+            kind,
+        };
+        let mut framed = Vec::new();
+        frame(self.flows.keys(), client, body, fields, &mut framed);
+        framed
+    }
+
+    /// Receives `datagram`, one framed datagram as one buffer, and returns how many datagrams the
+    /// queue delivered after it: those it recovered.
+    pub fn receive(&mut self, datagram: &mut [u8]) -> usize {
+        let mut meta = RecvMeta {
+            addr: PEER,
+            len: datagram.len(),
+            stride: datagram.len(),
+            ..RecvMeta::default()
+        };
+        receive(&self.flows, &mut self.queue, &mut meta, datagram, &mut None);
+        let mut delivered = 0;
+        while !self.queue.is_empty() {
+            let mut metas = [RecvMeta::default()];
+            let mut bufs = [std::io::IoSliceMut::new(&mut self.slot)];
+            delivered += self.queue.deliver(&mut bufs, &mut metas, 0);
+        }
+        delivered
+    }
+}
+
+/// The room a flow's buffers have grown to, as [`FecFlow::room`] reads it: the parts the flow's
+/// weight is made of, each apart from the others.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FecRoom {
+    /// Bytes of room in the encoder's source and repair symbols.
+    pub encoder_symbols: usize,
+    /// Bytes of room in the buffer a close frames its repairs in.
+    pub framing: usize,
+    /// Bytes of room in the source symbols of the decoder's ring.
+    pub ring: usize,
+    /// Bytes of room in the symbols of the decoder's equations.
+    pub equations: usize,
+    /// Entries of room in the queue of fates.
+    pub fates: usize,
+    /// Entries of room in the queue of the fates' batches.
+    pub batches: usize,
+}
+
+impl Default for FecFlow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The socket under [`FecFlow`]'s layer: it takes every transmit and keeps nothing, and never
+/// receives.
+#[derive(Debug)]
+struct Sink;
+
+impl AsyncUdpSocket for Sink {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        unreachable!("nothing polls the socket of a layer that is driven by hand")
+    }
+
+    fn try_send(&self, _: &Transmit) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn poll_recv(
+        &self,
+        _: &mut Context,
+        _: &mut [IoSliceMut<'_>],
+        _: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443))
     }
 }

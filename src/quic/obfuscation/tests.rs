@@ -554,6 +554,46 @@ fn a_full_set_refuses_until_a_tail_leaves() {
     assert_eq!(tails.order.len(), 1);
 }
 
+/// A set held at [`MAX_TAILS`] while tails leave and come, one for one, grows its table once, to
+/// 16,384 buckets, and no further: the size [`MAX_TAILS`] states.
+///
+/// A tail that leaves can leave a removed mark in the table, which takes room until the table is
+/// rebuilt. With 4096 tails in 8192 buckets the table holds more than half of what it can, so the
+/// rebuild doubles it; in 16,384 buckets it holds less than half, so later rebuilds keep the size.
+/// `capacity` reads the tails plus the room left before the next rebuild, so it is at most 7/8 of
+/// the buckets.
+#[test]
+fn churn_leaves_the_tail_set_at_a_bounded_size() {
+    const MOST_BUCKETS: usize = 16_384;
+    let mut tails = Tails::default();
+    let tail = |index: u32| {
+        let mut tail = [0; IV_LEN];
+        tail[..4].copy_from_slice(&index.to_le_bytes());
+        tail
+    };
+    // Tail `i` carries the time `i + MAX_TAILS - WINDOW - 1` and is admitted at the clock `i`, so
+    // each admission past the first `MAX_TAILS` lets exactly the oldest tail go.
+    let full = u32::try_from(MAX_TAILS).expect("4096");
+    let admit = |tails: &mut Tails, i: u32| {
+        assert_eq!(tails.admit(i + full - WINDOW - 1, tail(i), i), Ok(()));
+    };
+    for i in 0..full {
+        admit(&mut tails, i);
+    }
+    for round in 1..=100 {
+        for i in round * full..(round + 1) * full {
+            admit(&mut tails, i);
+        }
+        assert_eq!(tails.held.len(), MAX_TAILS);
+        assert!(
+            tails.held.capacity() <= MOST_BUCKETS / 8 * 7,
+            "round {round}: {}",
+            tails.held.capacity()
+        );
+        assert_eq!(tails.order.capacity(), MAX_TAILS, "round {round}");
+    }
+}
+
 #[test]
 fn the_clock_reads_the_unix_time() {
     // 2026-11-18 and 2100-01-01, in Unix seconds.

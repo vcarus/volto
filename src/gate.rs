@@ -161,9 +161,11 @@
 //! released datagrams first, one to a buffer with a stride of its own length, before it reads the
 //! socket again, and with no waker of its own (`poll_recv` says why).
 //!
-//! **The replay record** keeps every `enc` a key opened, with its address, for the life of the
-//! process up to `REPLAY_ENTRIES`, and does not expire by time. Only a flight a key opened adds to
-//! it, so a peer without a key cannot grow it. No reload empties it, whatever it does to the keys
+//! **The replay record** keeps the `enc` of every flight a key opened, with its address, and does
+//! not expire by time. It is bounded by count, in two maps that change places: it recognises a
+//! copy of each of the last 2^19 flights it recorded, and of none older than the last 2^20, and
+//! holds 34 MiB at its bound (`REPLAY_ENTRIES` says how). Only a flight a key opened adds to it, so
+//! a peer without a key cannot grow it. No reload empties it, whatever it does to the keys
 //! (`Expected::set` says why). It is not kept across a restart.
 //!
 //! **Limits.** Three are known and not handled. First, the replay record admits whichever copy of a
@@ -219,8 +221,8 @@ pub use policy::{Expected, Policy};
 #[doc(hidden)]
 pub use seam::{
     FirstFlight, HOLD_FLIGHT_BYTES, HOLD_FLIGHTS, HOLD_HELLO_BYTES, HOLD_LIFETIME,
-    HOLD_TOTAL_BYTES, HoldInput, HoldPolicy, HoldRecord, HoldStep, REPLAY_ENTRIES, Screening,
-    first_flight, held_fragments, hold_input_key, hold_input_previous_key, judgement,
+    HOLD_TOTAL_BYTES, HoldInput, HoldPolicy, HoldRecord, HoldRoom, HoldStep, REPLAY_ENTRIES,
+    Screening, first_flight, held_fragments, hold_input_key, hold_input_previous_key, judgement,
     sealed_initial,
 };
 

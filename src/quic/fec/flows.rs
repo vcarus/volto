@@ -323,8 +323,7 @@ impl Flow {
         Tally(self.shared.clone())
     }
 
-    /// The flow's state, for the layer's tests.
-    #[cfg(test)]
+    /// The flow's state, for the layer's tests and its seam.
     pub(super) fn shared(&self) -> &Arc<Shared> {
         &self.shared
     }
@@ -530,6 +529,12 @@ pub(super) struct Receiver {
 }
 
 impl Receiver {
+    /// The decoder's [`Decoder::symbol_room`], then the fates' [`Fates::room`], for the test that
+    /// weighs a flow.
+    pub(super) fn room(&self) -> ((usize, usize), (usize, usize)) {
+        (self.decoder.symbol_room(), self.fates.room())
+    }
+
     fn new() -> Self {
         Self {
             decoder: Decoder::default(),

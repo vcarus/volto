@@ -125,8 +125,8 @@ impl Expected {
     /// becomes the previous key, therefore has to keep every entry. A key that a reload removes can
     /// come back in a later reload, and its recorded flights open again then, so its entries are
     /// kept as well. While the key is not accepted they match nothing, because a flight under it
-    /// does not open and never reaches the record. They leave as every entry does, oldest first at
-    /// the bound.
+    /// does not open and never reaches the record. They leave as every entry does, with the older
+    /// of the record's two maps when the newer one is full (`replay::REPLAY_ENTRIES`).
     ///
     /// A policy without a key empties the hold, because nothing would judge what it holds; the
     /// clients of those flights send them again and the gate passes them as it now does. That

@@ -80,9 +80,13 @@ pub const HOLD_FLIGHT_BYTES: usize = 64 * 1024;
 /// twice its length, which is under 16 KiB more per flight for the bytes and 2 KiB for the bitmap.
 /// Each held datagram has a record of 96 bytes beside its bytes (its receive metadata and its
 /// vector), and a flight's list of records has room for at most 64, because a held datagram is at
-/// least 1200 bytes and a flight counts at most 64 KiB: 6 KiB. That is under 24 KiB per flight, 1.5
-/// MiB for [`HOLD_FLIGHTS`] flights. The released queue holds at most 3495 datagrams of 1200 bytes
-/// inside the 4 MiB, and its records take at most 4096 times 96 bytes, 384 KiB.
+/// least 1200 bytes and a flight counts at most 64 KiB: 6 KiB. That is about 24 KiB per flight with
+/// the flight's own record, 1.5 MiB for [`HOLD_FLIGHTS`] flights. The released queue holds at most
+/// 3495 datagrams of 1200 bytes inside the 4 MiB, and its records take at most 4096 times 96 bytes,
+/// 384 KiB, which the queue keeps once it has grown. `tests/it_weights.rs` weighs the hold with all
+/// of these at their worst at once, the queue grown and every flight full, at a peak of 6,148,629
+/// bytes. That figure is requested bytes, from one run on macOS with the system allocator; the test
+/// asserts the 6 MiB stated here.
 pub const HOLD_TOTAL_BYTES: usize = HOLD_FLIGHTS * HOLD_FLIGHT_BYTES;
 
 /// One received datagram the hold keeps, as quinn would have received it.
@@ -385,6 +389,15 @@ impl Hold {
 
     pub(super) fn flights(&self) -> usize {
         self.flights.len()
+    }
+
+    /// The room the hold's vectors have grown to, for the test that weighs it: the bytes of every
+    /// held flight's stream buffer and bitmap, the entries of every held flight's list of records,
+    /// and the entries of the released queue.
+    pub(super) fn room(&self) -> (usize, usize, usize) {
+        let streams = self.flights.iter().map(|f| f.stream.room()).sum();
+        let records = self.flights.iter().map(|f| f.datagrams.capacity()).sum();
+        (streams, records, self.released.capacity())
     }
 
     /// Every byte the hold counts against [`HOLD_TOTAL_BYTES`].

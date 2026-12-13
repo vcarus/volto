@@ -1,14 +1,15 @@
-//! The pass-through half of the three measuring allocators.
+//! The pass-through half of the four measuring allocators.
 //!
-//! `it_bounds`, `it_relay_memory` and `it_bench` each install a [`GlobalAlloc`] that forwards to
-//! another allocator and counts something on the way past. What they count is genuinely different —
+//! `it_bounds`, `it_relay_memory`, `it_bench` and `it_weights` each install a [`GlobalAlloc`] that
+//! forwards to another allocator and counts something on the way past. What they count differs:
 //! signed live bytes, allocations at or above the relay's read window, every allocation and its
-//! size — and stays in each of those files, next to the measurement it serves. Shared here is the
-//! forwarding itself: four `unsafe` methods that call the inner allocator and report what happened.
+//! size, and one thread's live bytes with their peak. Each count stays in its own file, next to the
+//! measurement it serves. Shared here is the forwarding itself: four `unsafe` methods that call the
+//! inner allocator and report what happened.
 //!
 //! The inner allocator is [`System`] unless the binary names another one. `it_bench` names
 //! `volto::alloc::Global`, the allocator the `volto` binary installs, so that its CPU numbers come
-//! from the allocator a release ships with. The other two count bytes and allocations, which do not
+//! from the allocator a release ships with. The others count bytes and allocations, which do not
 //! depend on the allocator, and keep [`System`].
 //!
 //! Reached with `#[path = "common/alloc.rs"] mod alloc;` rather than declared inside `common`, so

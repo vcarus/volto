@@ -109,6 +109,16 @@ impl Screening {
         self.memory.hold.bytes()
     }
 
+    /// The room the hold's vectors have grown to, each part apart from the others.
+    pub fn room(&self) -> HoldRoom {
+        let (streams, records, released) = self.memory.hold.room();
+        HoldRoom {
+            streams,
+            records,
+            released,
+        }
+    }
+
     /// Every byte the hold occupies, summed from what it holds. Equal to [`Screening::held_bytes`]
     /// after every datagram, or the count has drifted.
     pub fn recounted_bytes(&self) -> usize {
@@ -125,6 +135,19 @@ impl Screening {
     pub fn set(&mut self, policy: impl Into<Policy>) {
         follow(&mut self.memory, Arc::new(policy.into()));
     }
+}
+
+/// The room the hold's vectors have grown to, as [`Screening::room`] reads it, for the test that
+/// weighs the hold.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldRoom {
+    /// Bytes of room in the stream buffers and bitmaps of the held flights.
+    pub streams: usize,
+    /// Entries of room in the held flights' lists of records, one record per held datagram.
+    pub records: usize,
+    /// Entries of room in the queue of released datagrams.
+    pub released: usize,
 }
 
 /// The CRYPTO frames the hold reads from `datagram`, as offsets and owned bytes, or `None` when the

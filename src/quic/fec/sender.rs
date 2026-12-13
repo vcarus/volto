@@ -77,6 +77,12 @@ pub(super) struct Sender {
 }
 
 impl Sender {
+    /// The bytes of room in the encoder's symbols, then in the buffer a close frames its repairs
+    /// in, for the test that weighs a flow.
+    pub(super) fn room(&self) -> (usize, usize) {
+        (self.encoder.symbol_room(), self.scratch.capacity())
+    }
+
     /// The sender of flow `number`, which frames under the fields key of `keys` and the keys of
     /// `sending`, and plans `repairs` per full burst until the peer asks otherwise.
     pub(super) fn new(

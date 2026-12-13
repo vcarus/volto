@@ -427,6 +427,11 @@ pub(super) enum Refused {
 }
 
 impl Stream {
+    /// The bytes of room in the buffer and the bitmap, for the test that weighs the hold.
+    pub(super) fn room(&self) -> usize {
+        self.data.capacity() + self.have.capacity() * 8
+    }
+
     /// What the buffer and the bitmap count: their lengths, not their capacity.
     pub(super) fn footprint(&self) -> usize {
         self.data.len() + self.have.len() * 8

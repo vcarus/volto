@@ -114,6 +114,12 @@ pub(crate) struct Fates {
 }
 
 impl Fates {
+    /// The room of the fates' queue and of the batches' queue, in entries, for the test that weighs
+    /// a flow.
+    pub(crate) fn room(&self) -> (usize, usize) {
+        (self.fates.capacity(), self.batches.capacity())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             pending: None,

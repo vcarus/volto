@@ -82,6 +82,13 @@ impl Default for Encoder {
 }
 
 impl Encoder {
+    /// The bytes of room in the symbols the encoder keeps, sources and repairs, for the test that
+    /// weighs a flow.
+    pub(crate) fn symbol_room(&self) -> usize {
+        let sources = self.history.iter().map(|kept| kept.symbol.capacity());
+        sources.chain(self.repairs.iter().map(Vec::capacity)).sum()
+    }
+
     /// Opens a burst that plans `repairs` repairs, 1 to 32, when full; no burst is open.
     pub(crate) fn open(&mut self, repairs: u8) {
         assert!(self.planned == 0 && (1..=MAX_BURST).contains(&usize::from(repairs)));
