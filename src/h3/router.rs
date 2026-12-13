@@ -491,13 +491,15 @@ fn enqueue(inbound: &mpsc::Sender<Bytes>, payload: Bytes) -> bool {
 /// socket exists, where it holds what RFC 9298 §5 calls optimistically sent packets, and while it
 /// runs. So this constant is the whole per-session bound on queued datagrams.
 ///
-/// A session holds three buffers: this queue (at most 63 copies and one GRO batch, see `enqueue`),
-/// the target receive block of `crate::tunnel`'s UDP path, and one DATAGRAM capsule value
-/// ([`crate::capsule::MAX_DATAGRAM_CAPSULE_VALUE`]). All three are released by dropping what owns
-/// them (`tests/it_bounds.rs::a_connection_keeps_nothing_for_the_sessions_it_has_closed`).
-/// Registering a session before its target socket exists does not raise the bound. D99 holds the
-/// ledger and its totals at the shipped limits; the per-connection early-datagram hold is
-/// [`EARLY_DATAGRAMS`].
+/// A session holds four buffers: this queue (at most 63 copies and one GRO batch, see `enqueue`),
+/// the payload it is sending to the target, the target receive block of `crate::tunnel`'s UDP
+/// path, and one DATAGRAM capsule value ([`crate::capsule::MAX_DATAGRAM_CAPSULE_VALUE`]). The
+/// payload in hand can be a slice of one GRO batch, and the queue it left empty takes a slice of
+/// another uncopied while the send waits, so a session keeps at most two GRO batches. All four are
+/// released by dropping what owns them
+/// (`tests/it_bounds.rs::a_connection_keeps_nothing_for_the_sessions_it_has_closed`). Registering
+/// a session before its target socket exists does not raise the bound. D99 holds the ledger and
+/// its totals at the shipped limits; the per-connection early-datagram hold is [`EARLY_DATAGRAMS`].
 pub const INBOUND_QUEUE_DEPTH: usize = 64;
 
 /// One session's inbound HTTP Datagrams, and its claim on a Quarter Stream ID.

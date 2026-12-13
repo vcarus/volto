@@ -100,8 +100,11 @@ fn limit_column(column: &str) -> Option<Option<u64>> {
 
 /// Binds a UDP socket and connects it to `target`.
 ///
-/// Connecting the socket makes the kernel drop any packet that does not come from `target`, which
-/// is the source validation RFC 9298 §3.1 calls for.
+/// RFC 9298 §3.1: "UDP proxies can use connected UDP sockets if their operating system supports
+/// them, as that allows the UDP proxy to rely on the kernel to only send it UDP packets that match
+/// the correct 5-tuple." The kernel drops a packet from any other source from the connect on, and
+/// [`connect`] discards what the socket received between the bind and the connect. So every packet
+/// the session reads is the target's.
 ///
 /// An IPv4-mapped IPv6 target (`::ffff:a.b.c.d`) is connected as the IPv4 address it stands for,
 /// which is also how [`crate::policy`] judged it. On an IPv6 socket its packets would leave as IPv4
@@ -118,12 +121,43 @@ pub(crate) async fn connected_udp_socket(target: SocketAddr) -> io::Result<UdpSo
 
     let socket = UdpSocket::bind(bind).await?;
     set_dont_fragment(&socket, target.is_ipv4());
-    socket.connect(target).await?;
 
     // ECN is left alone: an unset codepoint is Not-ECT (RFC 3168), which is what RFC 9298 §6.2 asks
     // a proxy to send.
 
-    Ok(socket)
+    connect(socket, target, MAX_DRAIN_READS).await
+}
+
+/// The most reads [`connect`] makes to empty a new socket's receive queue.
+///
+/// A target socket gets `net.core.rmem_default` as its receive buffer, 212992 bytes on a stock
+/// Linux. Linux charges each queued datagram the buffer it arrived in, 964 bytes for an empty
+/// datagram over loopback, so a full queue holds about 221 datagrams. 384 empties any such queue
+/// whose datagrams are charged more than 555 bytes each. macOS charges an empty datagram about 96
+/// bytes and its default buffer of 786896 bytes holds about 8000, so there a flood before the
+/// connect can reach this bound.
+const MAX_DRAIN_READS: usize = 384;
+
+/// Connects `socket` to `target` and discards every datagram it received before.
+///
+/// Nothing has been sent to `target` yet, so nothing discarded is the target's answer. The reads
+/// pass `MSG_DONTWAIT` straight to the kernel: they never wait, and nothing else runs on this task
+/// between the connect and the last read. tokio's `try_recv` does not fit, because it answers
+/// `WouldBlock` without a read while its reactor has not yet seen the socket readable. When each of
+/// `reads` reads finds a datagram, this fails as any other socket error does.
+async fn connect(socket: UdpSocket, target: SocketAddr, reads: usize) -> io::Result<UdpSocket> {
+    socket.connect(target).await?;
+    let mut byte = [0_u8; 1];
+    for _ in 0..reads {
+        match rustix::net::recv(&socket, &mut byte[..], rustix::net::RecvFlags::DONTWAIT) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::WOULDBLOCK) => return Ok(socket),
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+    Err(io::Error::other(
+        "the new target socket's queue did not empty within the read bound",
+    ))
 }
 
 /// Sets the IP "don't fragment" bit and enables path MTU discovery on a socket of the family
@@ -332,5 +366,49 @@ mod tests {
             socket.peer_addr().expect("peer addr"),
             "127.0.0.1:9".parse().unwrap()
         );
+    }
+
+    /// Sends `count` empty datagrams to `to` from a socket that is not the target, and returns once
+    /// all of them are in `to`'s queue. Loopback delivers one sender's packets in order, so the
+    /// marker sent after them reaches its own socket only once they have reached `to`.
+    async fn queue_foreign(to: SocketAddr, count: usize) {
+        let foreign = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let marker = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        for _ in 0..count {
+            foreign.send_to(&[], to).await.expect("send to the socket");
+        }
+        let at = marker.local_addr().expect("marker address");
+        foreign.send_to(&[], at).await.expect("send the marker");
+        marker.recv(&mut [0; 1]).await.expect("the marker");
+    }
+
+    /// Connects a socket that holds `queued` foreign datagrams, with at most `reads` reads.
+    async fn connect_holding(queued: usize, reads: usize) -> io::Result<UdpSocket> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        queue_foreign(socket.local_addr().expect("address"), queued).await;
+        connect(socket, "127.0.0.1:9".parse().unwrap(), reads).await
+    }
+
+    /// A datagram from another source that reached the socket before its connect is not read as
+    /// the target's.
+    #[tokio::test]
+    async fn a_datagram_queued_before_the_connect_is_discarded() {
+        let socket = connect_holding(1, MAX_DRAIN_READS).await.expect("connect");
+
+        let flags = rustix::net::RecvFlags::DONTWAIT;
+        let read = rustix::net::recv(&socket, &mut [0_u8; 1][..], flags).map(|(length, _)| length);
+        assert_eq!(read, Err(rustix::io::Errno::WOULDBLOCK));
+    }
+
+    /// A queue that still holds a datagram after the last read fails the connect, and one that
+    /// empties before it does not. The bound is small so that no kernel's buffer limits the test.
+    #[tokio::test]
+    async fn the_read_bound_decides_whether_the_connect_fails() {
+        connect_holding(4, 3)
+            .await
+            .expect_err("the queue outlasts the bound");
+        connect_holding(2, 3)
+            .await
+            .expect("the queue empties inside the bound");
     }
 }

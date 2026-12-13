@@ -112,9 +112,8 @@ enum Amplification {
     Uncounted,
     /// The target has not answered yet, so each packet towards it is counted.
     Unanswered {
-        /// Packets this session may still send before the target answers.
-        remaining: u32,
-        /// Packets this session has charged to the connection's total so far.
+        /// Packets this session has charged to the connection's total so far. The session sends
+        /// no more once this reaches the per-session budget.
         /// [`super::budget::Unanswered::refund`] returns them when the target first answers, so an
         /// answered session has cost the connection nothing.
         charged: u32,
@@ -306,10 +305,7 @@ impl<'a> Session<'a> {
             // rather than "nothing may be sent".
             amplification: match ctx.unanswered.per_session() {
                 0 => Amplification::Uncounted,
-                budget => Amplification::Unanswered {
-                    remaining: budget,
-                    charged: 0,
-                },
+                _ => Amplification::Unanswered { charged: 0 },
             },
             datagrams: ctx
                 .quic
@@ -358,7 +354,7 @@ impl<'a> Session<'a> {
         // arrived, and the transport parameter behind `datagrams` is fixed at the handshake, so a
         // session that starts on the datagram path stays on it. What a session holds: see
         // [`RECV_BLOCK_SIZE`].
-        let mut packets = if self.datagrams.is_some() && self.ctx.datagrams_allowed() {
+        let mut packets = if self.datagram_path().is_some() {
             PacketBlock::new(self.quarter_stream_id)
         } else {
             PacketBlock::with_capsule_room(self.quarter_stream_id)
@@ -583,9 +579,7 @@ impl<'a> Session<'a> {
                 .try_recv()
                 .map(|payload| Event::Inbound(Some(payload))),
             Source::Socket => {
-                if self.datagrams.is_none() || !self.ctx.datagrams_allowed() {
-                    return None;
-                }
+                self.datagram_path()?;
                 match self
                     .socket
                     .try_io(Interest::READABLE, || packets.recv(&self.socket))
@@ -595,6 +589,15 @@ impl<'a> Session<'a> {
                 }
             }
         }
+    }
+
+    /// The QUIC datagram path to the client, when both of its halves are present:
+    /// SETTINGS_H3_DATAGRAM (RFC 9297 §2.1.1) and the peer's `max_datagram_frame_size` (RFC 9221
+    /// §3). See [`Session::datagrams`].
+    fn datagram_path(&mut self) -> Option<&mut DatagramPath> {
+        self.datagrams
+            .as_mut()
+            .filter(|_| self.ctx.datagrams_allowed())
     }
 
     /// Resets the sending half with `code` and ends the session with [`Step::Aborted`] carrying
@@ -645,8 +648,8 @@ impl<'a> Session<'a> {
         // RFC 9298 §7. The packet is dropped rather than the session closed: a legitimate flow
         // whose target is merely slow to answer must be able to recover once a reply arrives, and
         // UDP loss is not an error condition.
-        if let Amplification::Unanswered { remaining, charged } = &mut self.amplification {
-            if *remaining == 0 {
+        if let Amplification::Unanswered { charged } = &mut self.amplification {
+            if *charged == self.ctx.unanswered.per_session() {
                 debug!(
                     quarter_stream_id = self.quarter_stream_id,
                     "unanswered packet budget exhausted, dropping outbound packet"
@@ -678,7 +681,6 @@ impl<'a> Session<'a> {
                 return self.abort(Ended::UnansweredBudget, h3api::Code::H3_REQUEST_CANCELLED);
             }
 
-            *remaining -= 1;
             *charged += 1;
         }
 
@@ -714,19 +716,16 @@ impl<'a> Session<'a> {
     async fn forward_to_client(&mut self, packets: &mut PacketBlock, len: usize) -> Step {
         // The socket is connected, so this is the target answering: the cap is lifted and what this
         // session charged goes back (RFC 9298 §7).
-        if let Amplification::Unanswered { charged, .. } =
+        if let Amplification::Unanswered { charged } =
             std::mem::replace(&mut self.amplification, Amplification::Uncounted)
         {
             self.ctx.unanswered.refund(charged);
         }
         self.touch();
 
-        // Both halves of the datagram path must be present: SETTINGS_H3_DATAGRAM (RFC 9297 §2.1.1)
-        // and the peer's `max_datagram_frame_size` (RFC 9221 §3). See `Session::datagrams`.
-        if self.ctx.datagrams_allowed()
-            && let Some(datagrams) = self.datagrams.as_mut()
-        {
-            if datagrams.send(self.ctx, packets) {
+        let ctx = self.ctx;
+        if let Some(datagrams) = self.datagram_path() {
+            if datagrams.send(ctx, packets) {
                 self.record.to_client.add(len);
             }
             return Step::Continue;
