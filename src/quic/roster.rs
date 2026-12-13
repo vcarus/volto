@@ -6,9 +6,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio::sync::Notify;
-
-use super::transport::AuthGate;
+use super::unauthenticated::AuthGate;
 
 /// One connection this endpoint is serving.
 struct Slot {
@@ -19,11 +17,8 @@ struct Slot {
     /// The very gate [`crate::tunnel::Context`] opens (D76), created here and handed down, so that
     /// the accept loop can read it without reaching into a connection it does not own. It is also
     /// the cell the eviction claims, so a slot is removed only if the eviction won that
-    /// compare-and-swap.
-    authenticated: AuthGate,
-    /// Ends this connection. `notify_one` leaves a permit behind, so a slot evicted before its task
-    /// has run is still ended by it rather than missing the signal.
-    evict: Arc<Notify>,
+    /// compare-and-swap, and the signal that ends the connection when it did.
+    gate: AuthGate,
 }
 
 /// The connections this endpoint is serving, ordered by accept sequence.
@@ -82,32 +77,17 @@ impl Roster {
         self.slots().len()
     }
 
-    /// Enters a connection about to be served, returning its eviction signal and the guard that
-    /// takes it off the roster again.
-    pub(super) fn register(
-        &self,
-        remote: SocketAddr,
-        authenticated: AuthGate,
-    ) -> (Arc<Notify>, Registration) {
-        let evict = Arc::new(Notify::new());
+    /// Enters a connection about to be served, returning the guard that takes it off the roster
+    /// again.
+    pub(super) fn register(&self, remote: SocketAddr, gate: AuthGate) -> Registration {
         let sequence = self.next.fetch_add(1, Ordering::Relaxed);
 
-        self.slots().insert(
-            sequence,
-            Slot {
-                remote,
-                authenticated,
-                evict: evict.clone(),
-            },
-        );
+        self.slots().insert(sequence, Slot { remote, gate });
 
-        (
-            evict,
-            Registration {
-                slots: self.slots.clone(),
-                sequence,
-            },
-        )
+        Registration {
+            slots: self.slots.clone(),
+            sequence,
+        }
     }
 
     /// Evicts until the roster is below `cap`, naming the victims in the order they were taken and
@@ -157,11 +137,10 @@ impl Roster {
 fn evict_oldest_from(slots: &mut BTreeMap<u64, Slot>) -> Option<SocketAddr> {
     let sequence = *slots
         .iter()
-        .find(|(_, slot)| slot.authenticated.evict())
+        .find(|(_, slot)| slot.gate.evict())
         .map(|(sequence, _)| sequence)?;
 
     let slot = slots.remove(&sequence)?;
-    slot.evict.notify_one();
 
     Some(slot.remote)
 }
@@ -206,7 +185,7 @@ mod tests {
         let gate = AuthGate::closed();
         assert_eq!(
             gate.mark(),
-            super::super::transport::MarkOutcome::First,
+            super::super::unauthenticated::MarkOutcome::First,
             "the first pass through a gate is the first"
         );
         gate
@@ -216,10 +195,7 @@ mod tests {
     /// alive: dropping one gives its slot straight back.
     fn park(roster: &Roster, count: u8) -> Vec<Registration> {
         (0..count)
-            .map(|n| {
-                let (_evict, registration) = roster.register(peer(n), AuthGate::closed());
-                registration
-            })
+            .map(|n| roster.register(peer(n), AuthGate::closed()))
             .collect()
     }
 
@@ -254,8 +230,7 @@ mod tests {
 
         let mut held = Vec::new();
         for n in 0..3 {
-            let (_evict, registration) = roster.register(peer(n), authenticated_gate());
-            held.push(registration);
+            held.push(roster.register(peer(n), authenticated_gate()));
         }
 
         let (victims, remaining) = roster.evict_until_below(1);
@@ -274,11 +249,9 @@ mod tests {
         let roster = Roster::new();
         let mut held = Vec::new();
 
-        let (_evict, registration) = roster.register(peer(0), authenticated_gate());
-        held.push(registration);
+        held.push(roster.register(peer(0), authenticated_gate()));
         for n in 1..3 {
-            let (_evict, registration) = roster.register(peer(n), AuthGate::closed());
-            held.push(registration);
+            held.push(roster.register(peer(n), AuthGate::closed()));
         }
 
         assert_eq!(
@@ -332,12 +305,13 @@ mod tests {
     #[tokio::test]
     async fn an_eviction_that_arrives_first_is_still_delivered() {
         let roster = Roster::new();
-        let (evict, _registration) = roster.register(peer(0), AuthGate::closed());
+        let gate = AuthGate::closed();
+        let _registration = roster.register(peer(0), gate.clone());
 
         assert_eq!(evict_oldest_from(&mut roster.slots()), Some(peer(0)));
 
         // Nothing was awaiting the signal when it was sent, and it is still there to be collected.
-        tokio::time::timeout(std::time::Duration::from_secs(5), evict.notified())
+        tokio::time::timeout(std::time::Duration::from_secs(5), gate.evicted())
             .await
             .expect("the permit `notify_one` stored must outlive the send");
     }

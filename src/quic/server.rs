@@ -15,17 +15,19 @@ use super::fec::Flows;
 use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
-use super::transport::{
-    UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
-    UnauthenticatedTotal,
-};
+use super::unauthenticated::UnauthenticatedTotal;
 use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
 use crate::config::{Config, Limits};
+use crate::conn;
 use crate::gate::{Expected, Gate};
 use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
 use crate::tls::HandshakeData;
-use crate::{conn, h3api};
+
+#[cfg(doc)]
+use super::{
+    UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
+};
 
 /// A bound QUIC endpoint ready to accept connections.
 pub struct Server {
@@ -84,8 +86,9 @@ pub struct Server {
     /// The flows of forward error correction, shared with the socket's layer, with `[server]
     /// fec`. Taken at bind, as the layer is, so a reload cannot change it.
     fec: Option<Flows>,
-    /// What every connection that has not authenticated has received, summed, for [`over_budget`].
-    /// Endpoint-wide and never reloaded: it bounds this process's memory, not a generation's.
+    /// What every connection that has not authenticated has received, summed, for
+    /// [`AuthGate::over_budget`]. Endpoint-wide and never reloaded: it bounds this process's
+    /// memory, not a generation's.
     unauthenticated: UnauthenticatedTotal,
 }
 
@@ -490,9 +493,9 @@ impl Server {
     /// From the accept until a request authenticates, a connection that has received more than
     /// [`UNAUTHENTICATED_RECEIVE_BUDGET`] is closed, and so is one past
     /// [`UNAUTHENTICATED_RECEIVE_FLOOR`] while the connections that have not authenticated have
-    /// received more than [`UNAUTHENTICATED_RECEIVE_TOTAL`] together ([`over_budget`]). The
-    /// connection is taken out of the `Connecting` at once for that, so that the handshake's bytes
-    /// are counted as well.
+    /// received more than [`UNAUTHENTICATED_RECEIVE_TOTAL`] together ([`AuthGate::over_budget`]).
+    /// The connection is taken out of the `Connecting` at once for that, so that the handshake's
+    /// bytes are counted as well.
     ///
     /// # The configuration snapshot
     ///
@@ -540,8 +543,8 @@ impl Server {
         // Entered here rather than inside the future: the accept loop decides on the roster's
         // length, and a slot that only appeared when the task was first polled would let a burst of
         // accepts all pass the same check and overshoot the cap.
-        let authenticated = AuthGate::counted_in(&self.unauthenticated);
-        let (evicted, registration) = self.roster.register(remote, authenticated.clone());
+        let gate = AuthGate::counted_in(&self.unauthenticated);
+        let registration = self.roster.register(remote, gate.clone());
 
         async move {
             // Held for the whole connection: dropping it takes the slot off the roster, however
@@ -576,11 +579,11 @@ impl Server {
                 // ends it with the `CONNECTION_CLOSE(APPLICATION_ERROR)` this function's
                 // documentation describes. After it, the close is graded with the idle endings
                 // rather than as an error, because nothing about this connection failed.
-                () = evicted.notified() => Some(Ok(CloseReason::Evicted)),
+                () = gate.evicted() => Some(Ok(CloseReason::Evicted)),
 
                 // During the handshake there is no connection to report on, and the line
                 // `over_budget` writes is the only one.
-                () = over_budget(&quic, &authenticated) => {
+                () = gate.over_budget(&quic) => {
                     established.map(|_| Ok(CloseReason::ReceiveBudget))
                 }
 
@@ -595,7 +598,7 @@ impl Server {
                         resolver,
                         slow_addresses,
                         counts.clone(),
-                        authenticated.clone(),
+                        gate.clone(),
                         fec,
                     )
                     .await;
@@ -800,74 +803,6 @@ fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError) {
         error = %crate::logfmt::peer_error(error),
         "QUIC handshake failed"
     );
-}
-
-/// How often [`over_budget`] reads what a connection has received.
-///
-/// A connection can receive this long's worth past the budget before it is closed: 2.5 MB at
-/// 200 Mbit/s, 12.5 MB at 1 Gbit/s, and the connections arriving on one link share that rate. A
-/// read is a lock of the connection's state and a copy of its counts, so `max_connections`
-/// unauthenticated connections at the default 256 make 2560 a second.
-const RECEIVE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Closes a connection that has not authenticated when it has received more than
-/// [`UNAUTHENTICATED_RECEIVE_BUDGET`], or more than [`UNAUTHENTICATED_RECEIVE_FLOOR`] while every
-/// such connection together has received more than [`UNAUTHENTICATED_RECEIVE_TOTAL`], and returns
-/// once it has. Once a request has authenticated it never returns and reads nothing.
-///
-/// Read on an interval because no event of this crate sees every byte: a datagram quinn cannot
-/// decrypt, or one whose data quinn holds already, wakes nothing here. Each read adds what arrived
-/// since the last one to the connection's share of the total, through its [`AuthGate`], which takes
-/// the share off again when a request authenticates and when the connection ends.
-///
-/// The total is read in the same atomic add that adds this connection's bytes, so it holds no share
-/// a gate had released before that moment. It can hold a share whose release follows a moment
-/// later, and it lacks what other connections received since their last read. Either way the error
-/// is less than one interval's arrivals, which the bound on the total already allows for. A close
-/// it causes falls only on a connection past the floor, which no client of ours reaches before its
-/// first request authenticates.
-///
-/// The close is the one D76's silence bound makes, `H3_NO_ERROR` and a DEBUG line, since the peer
-/// broke no rule of the protocol; the closing line names it [`CloseReason::ReceiveBudget`] for both
-/// causes, and the DEBUG line says which. Before the handshake completes quinn sends it as
-/// `APPLICATION_ERROR` with no reason (RFC 9000 §10.2.3).
-async fn over_budget(quic: &quicapi::Connection, authenticated: &AuthGate) {
-    let mut counted = 0;
-    loop {
-        let received = quic.stats().udp_rx.bytes;
-        let Some(total) = authenticated.count(received.saturating_sub(counted)) else {
-            return std::future::pending().await;
-        };
-        counted = received;
-        if received > UNAUTHENTICATED_RECEIVE_BUDGET {
-            // One line per connection, which ends here (D97).
-            debug!(
-                remote = %quic.remote_address(),
-                received_bytes = received,
-                budget_bytes = UNAUTHENTICATED_RECEIVE_BUDGET,
-                "closing a connection that received more than its budget before authenticating"
-            );
-        } else if total > UNAUTHENTICATED_RECEIVE_TOTAL && received > UNAUTHENTICATED_RECEIVE_FLOOR
-        {
-            debug!(
-                remote = %quic.remote_address(),
-                received_bytes = received,
-                floor_bytes = UNAUTHENTICATED_RECEIVE_FLOOR,
-                unauthenticated_bytes = total,
-                total_bytes = UNAUTHENTICATED_RECEIVE_TOTAL,
-                "closing a connection past the floor while the connections that have not \
-                 authenticated received more than their total"
-            );
-        } else {
-            tokio::time::sleep(RECEIVE_CHECK_INTERVAL).await;
-            continue;
-        }
-        quic.close(
-            h3api::varint(h3api::Code::H3_NO_ERROR),
-            b"received too much before a request authenticated",
-        );
-        return;
-    }
 }
 
 /// Answers an unvalidated arrival at a full server: a Retry, or a refusal when quinn cannot send

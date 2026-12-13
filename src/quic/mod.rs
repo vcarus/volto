@@ -1,6 +1,6 @@
 //! The QUIC endpoints: the server's, with its accept loop and the closing line of each connection,
 //! and the client's, with what carries its datagrams. The transport parameters of both are in
-//! `transport`.
+//! `transport`, and the state a connection carries before it authenticates is in `unauthenticated`.
 
 mod cid;
 mod client;
@@ -14,6 +14,7 @@ mod roster;
 mod server;
 mod socket;
 mod transport;
+mod unauthenticated;
 mod unbatch;
 
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
@@ -25,13 +26,15 @@ pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;
-pub(crate) use transport::{AuthGate, MarkOutcome};
 pub use transport::{
     BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
     INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, SEND_WINDOW, STREAM_RECEIVE_WINDOW,
-    UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
 };
 pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams};
+pub(crate) use unauthenticated::{AuthGate, MarkOutcome};
+pub use unauthenticated::{
+    UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
+};
 
 // For `nw`, and for the tests of `obfuscation`, which name them through here.
 #[cfg(any(target_os = "macos", test))]
