@@ -198,13 +198,22 @@ async fn asked_at(flow: &Flow, repairs: u8) -> Instant {
 /// A client's loop on a loopback request stream, on tokio's clock paused from its start: its flow,
 /// and the task, which holds the connection and both halves of the stream.
 async fn paused_client_loop() -> (Arc<Flow>, tokio::task::JoinHandle<()>) {
+    let (flow, task, _) = paused_client_loop_in(&Flows::for_tests()).await;
+    (flow, task)
+}
+
+/// [`paused_client_loop`] with its flow in `flows`, and the server's address.
+async fn paused_client_loop_in(
+    flows: &Flows,
+) -> (Arc<Flow>, tokio::task::JoinHandle<()>, SocketAddr) {
     let (connection, quic, mut server) = pair(true).await;
     let ((mut writer, mut reader), server_halves) = tokio::time::timeout(TIMEOUT, async {
         tokio::join!(requested(&connection), answered(&mut server))
     })
     .await
     .expect("the request in time");
-    let flow = Arc::new(Flows::for_tests().join(5, 6).expect("a free number"));
+    let flow = Arc::new(flows.join(5, 6).expect("a free number"));
+    let remote = quic.remote_address();
     tokio::time::pause();
     let task = tokio::spawn({
         let flow = flow.clone();
@@ -214,7 +223,7 @@ async fn paused_client_loop() -> (Arc<Flow>, tokio::task::JoinHandle<()>) {
             stream.run(End::Client(CEILING), &flow).await;
         }
     });
-    (flow, task)
+    (flow, task, remote)
 }
 
 /// Gives `flow` ten more of the peer's sources from `next` on after each half [`SETTLING_PERIOD`],
@@ -231,6 +240,25 @@ async fn trickle(flow: &Flow, mut next: u32, times: usize) -> u32 {
 /// How often the loop of `flow` read its rule.
 fn readings(flow: &Flow) -> usize {
     flow.shared().readings.load(Ordering::Relaxed)
+}
+
+/// A joined flow takes the server's address at its loop's first tick. Once the table forgot it,
+/// a later tick does not take it back.
+#[tokio::test]
+async fn a_forgotten_address_is_not_taken_back_at_a_later_tick() {
+    let flows = Flows::for_tests();
+    let (_flow, task, remote) = paused_client_loop_in(&flows).await;
+    tokio::time::timeout(TIMEOUT, async {
+        while flows.by_peer(remote).is_none() {
+            tokio::time::sleep(STEP).await;
+        }
+    })
+    .await
+    .expect("the address at the first tick");
+    flows.forget_peer(remote);
+    tokio::time::sleep(PERIOD * 3).await;
+    assert!(flows.by_peer(remote).is_none());
+    task.abort();
 }
 
 /// A flow that receives nothing is read once a [`PERIOD`], as an idle connection was before the

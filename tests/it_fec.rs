@@ -581,6 +581,9 @@ async fn a_connection_after_a_restart_whose_close_was_lost_starts_unframed() {
     .await
     .expect("bauta frames for its flow");
     let old = trailers(&record, Leg::FromClient)[0];
+    // The restarted process numbers from 0, so the number below differs from `old` only through the
+    // client's second request, which a held 0 draws.
+    assert_eq!(old, 0);
 
     let mark = log.mark();
     server.shutdown();
