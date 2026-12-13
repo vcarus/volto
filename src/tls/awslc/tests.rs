@@ -281,13 +281,13 @@ const HRR_RANDOM: [u8; 32] = [
 
 /// Handshake message types (RFC 8446 §4).
 const SERVER_HELLO: u8 = 2;
-const NEW_SESSION_TICKET: u8 = 4;
+pub(super) const NEW_SESSION_TICKET: u8 = 4;
 const ENCRYPTED_EXTENSIONS: u8 = 8;
 const CERTIFICATE: u8 = 11;
 /// The `early_data` extension type (RFC 8446 §4.2).
-const EXT_EARLY_DATA: u16 = 42;
+pub(super) const EXT_EARLY_DATA: u16 = 42;
 /// The `pre_shared_key` extension type (RFC 8446 §4.2).
-const EXT_PRE_SHARED_KEY: u16 = 41;
+pub(super) const EXT_PRE_SHARED_KEY: u16 = 41;
 
 /// What one in-memory handshake showed.
 #[derive(Debug, Default)]
@@ -483,10 +483,20 @@ fn handshake(
     recorder: &Recorder,
     tamper: &dyn Fn(&mut [u8]),
 ) -> Ran {
+    let session = Session::new(server, Version::V1, &PARAMS).expect("start a session");
+    handshake_on(session, client, recorder, tamper)
+}
+
+/// [`handshake`] on a server session the caller has made.
+fn handshake_on(
+    session: Session,
+    client: Arc<rustls::ClientConfig>,
+    recorder: &Recorder,
+    tamper: &dyn Fn(&mut [u8]),
+) -> Ran {
     let mut out = Outcome::default();
     // `ProbeSession::write` takes what the server has to send as quinn does.
-    let mut session =
-        ProbeSession(Session::new(server, Version::V1, &PARAMS).expect("start a session"));
+    let mut session = ProbeSession(session);
     let mut client = Client::new(client);
     let mut to_server = Queue::new();
     let mut to_client = Queue::new();
@@ -1216,9 +1226,11 @@ fn no_session_ticket_is_issued() {
     assert!(outcome.tickets.is_empty(), "{:?}", outcome.server_messages);
 }
 
-/// With tickets forced on, which this server never does, a ticket still carries no `early_data`
-/// extension: the early-data switch is off on its own and not only because there is no ticket to
-/// resume with.
+/// With tickets forced on, which this server never does, and the QUIC early-data context set, a
+/// ticket still carries no `early_data` extension: the early-data switch is off on its own and not
+/// only because there is no ticket to resume with. A QUIC server without that context writes no
+/// `early_data` into a ticket whatever the switch says (`tls13_server.cc`), so the first session
+/// sets it.
 #[test]
 fn a_ticket_would_not_offer_early_data_either() {
     let id = identity();
@@ -1238,7 +1250,13 @@ fn a_ticket_would_not_offer_early_data_either() {
     client.enable_early_data = true;
     let client = Arc::new(client);
 
-    let first = handshake(server.clone(), client.clone(), &recorder, &untouched).outcome;
+    let session = Session::new(server.clone(), Version::V1, &PARAMS).expect("start a session");
+    // SAFETY: the SSL is valid and has read nothing; AWS-LC copies the context.
+    let set =
+        unsafe { sys::SSL_set_quic_early_data_context(session.ssl.as_ptr(), [1].as_ptr(), 1) };
+    assert_eq!(set, 1, "the early-data context is set");
+
+    let first = handshake_on(session, client.clone(), &recorder, &untouched).outcome;
     assert!(first.server_done && first.client_done, "{first:?}");
     assert_eq!(first.tickets.len(), 2, "the forced tickets were sent");
     for ticket in &first.tickets {

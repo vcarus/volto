@@ -3,6 +3,112 @@
 
 use super::*;
 
+/// A run on a host that has a config keeps that config, so the firewall opens and the report names
+/// the port it listens on. A config whose port the run cannot read is refused before anything on
+/// the host changes, and `--port` gets past that refusal.
+#[test]
+fn a_run_on_a_configured_host_opens_and_reports_the_port_of_its_config() {
+    let root = configured_root("rerun-port", "");
+    let config = root.join("etc/volto/config.toml");
+    let text = fs::read_to_string(&config).expect("the planted config");
+    let listen = |value: &str| {
+        let edited = text.replace("listen = \"127.0.0.1:443\"", &format!("listen = {value}"));
+        assert_ne!(
+            edited, text,
+            "the planted listen line must be the one edited"
+        );
+        fs::write(&config, edited).expect("the config must be writable");
+    };
+    listen("\"127.0.0.1:4433\"");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let opened = stubs.join("ufw.log");
+    write_executable(
+        &stubs.join("ufw"),
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = status ] && echo 'Status: active' && exit 0\n\
+             printf '%s\\n' \"$*\" >> '{}'\n",
+            opened.display()
+        ),
+    );
+
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        fs::read_to_string(&opened).unwrap_or_default(),
+        "allow 4433/udp\n",
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(", 4433, sni=") && stdout.contains("\"server_port\": 4433,"),
+        "the report must name the port of the config: {stdout}"
+    );
+
+    listen("'127.0.0.1:4433'");
+    fs::write(&opened, "").expect("the log must be writable");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    assert!(
+        !output.status.success() && !stdout_of(&output).contains("==> installing"),
+        "{}",
+        stdout_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("pass the port it listens on with --port"),
+        "{}",
+        stderr_of(&output)
+    );
+    assert_eq!(fs::read_to_string(&opened).unwrap_or_default(), "");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--port", "4433"]);
+
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        fs::read_to_string(&opened).unwrap_or_default(),
+        "allow 4433/udp\n"
+    );
+}
+
+/// A run on a host that has a config and keeps its certificate uses the first DNS name of that
+/// certificate for its report, and not the default. A certificate it cannot read names the
+/// certificate `<unknown>` in the report.
+#[test]
+fn a_run_that_keeps_the_certificate_reports_the_name_on_it() {
+    let root = configured_root("rerun-name", "");
+    let dir = root.join("etc/volto");
+    let issued =
+        rcgen::generate_simple_self_signed(vec!["host.example".into(), "other.example".into()])
+            .expect("a certificate");
+    fs::write(dir.join("cert.pem"), issued.cert.pem()).expect("cert must be writable");
+    fs::write(dir.join("key.pem"), issued.signing_key.serialize_pem())
+        .expect("key must be writable");
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stdout.contains(", sni=host.example, ")
+            && stdout.contains("\"server_name\": \"host.example\",")
+            && !stdout.contains("volto.internal"),
+        "the report must name the certificate's name: {stdout}"
+    );
+
+    plant_placeholder_certificates(&dir);
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stdout.contains(", sni=<unknown>, ") && stdout.contains("\"server_name\": \"<unknown>\","),
+        "an unreadable certificate's name must print as <unknown>: {stdout}"
+    );
+}
+
 /// The report must survive a certificate that openssl cannot read.
 ///
 /// Under `set -euo pipefail` the plain assignments that read the fingerprint and the expiry end the

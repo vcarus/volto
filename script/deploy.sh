@@ -205,7 +205,7 @@ no-op, and the first-install path inherits install-selfsigned.sh's guarantees
 one way to get past that no-op.
 
 Exit status: 0 on success, 75 when the latest-release lookup or a download
-failed, which is before anything on the host has changed, and 1 on every other
+failed, before any change to the binary, config or units, and 1 on every other
 failure. A failed lookup or download is a 75 whatever the cause: no answer, an
 error from the server, or a file the server says is not there. The exception
 is a 404 for SHA256SUMS.sig, which says that the release is unsigned; that
@@ -223,10 +223,12 @@ die() {
 # The status of a run whose latest-release lookup or download failed:
 # EX_TEMPFAIL of sysexits.h. The timer's service runs again after this status
 # and after no other (RestartForceExitStatus=), so it is used only before the
-# first change to the host. Most such failures are an outage that a later run
-# can be free of. A file the server says is not there is run again as well, and
-# the start limit ends those runs. The one exception is a 404 for the
-# signature, which says that the release is unsigned.
+# first change to the binary, the config and the units. converge_ownership runs
+# before it on every real run, and a retried run finds that work done. Most such
+# failures are an outage that a later run can be free of. A file the server
+# says is not there is run again as well, and the start limit ends those runs.
+# The one exception is a 404 for the signature, which says that the release is
+# unsigned.
 TEMPORARY_FAILURE=75
 
 die_temporary() {
@@ -884,11 +886,12 @@ if [ "$DRY_RUN" -eq 0 ]; then
     acquire_lock
 fi
 
+# The three numbers of a release's tag. --tag also takes a pre-release suffix
+# after them, as SemVer writes it.
+TAG_NUMBERS='v[0-9]+\.[0-9]+\.[0-9]+'
 if [ -n "$TAG" ]; then
-    case "$TAG" in
-        v[0-9]*) ;;
-        *) die "--tag expects the tag name as on the releases page, e.g. v0.1.0" ;;
-    esac
+    [[ "$TAG" =~ ^$TAG_NUMBERS(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] ||
+        die "--tag expects the tag name as on the releases page, e.g. v0.1.0"
 elif [ "$DRY_RUN" -eq 1 ]; then
     die "--dry-run needs --tag: resolving the latest release would need the network"
 else
@@ -907,7 +910,7 @@ else
     # A release this script installs without being told to is named by three
     # numbers. The downgrade refusal below compares numbers and cannot order
     # anything else, so a tag it cannot order is not installed on its own.
-    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+    [[ "$TAG" =~ ^$TAG_NUMBERS$ ]] ||
         die "the latest release is tagged $TAG, which is not vX.Y.Z -- refusing to install it without --tag"
 fi
 VERSION="${TAG#v}"

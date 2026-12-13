@@ -1,19 +1,28 @@
-//! The client side on real loopback connections.
+//! The client side on real loopback connections, and in memory for the ClientHello and tickets.
 //!
 //! Most servers here run quinn's rustls provider, so the two ends of a handshake run different TLS
 //! code (D139). The ECH rows run this crate's own server, because rustls has no server-side ECH.
+//! So do the ticket rows, which need a server made to issue tickets.
 
+use std::cell::RefCell;
+use std::ffi::c_int;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_sys as sys;
 use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 use super::super::server::{Builder, Chain};
-use super::super::tests::{Issued, hex, holding, issued};
-use super::super::{EchKey, EchKeySet, HandshakeData, MlDsaIdentity, ServerConfig, Version};
-use super::{ClientConfig, ClientSettings, client_config};
+use super::super::tests::{
+    EXT_EARLY_DATA, EXT_PRE_SHARED_KEY, Issued, NEW_SESSION_TICKET, hex, holding, issued,
+};
+use super::super::{
+    EchKey, EchKeySet, HandshakeData, MlDsaIdentity, OP_NO_TICKET, ProbeSession, ServerConfig,
+    Version, probe_server_config,
+};
+use super::{ALPN, ClientConfig, ClientSettings, Origin, Session, Shared, client_config, start};
 use crate::quicapi;
 use crate::quicapi::crypto::Session as _;
 use crate::tls::Pair;
@@ -545,8 +554,7 @@ const EXT_TRANSPORT_PARAMETERS: u16 = 0x39;
 /// The ClientHello a client on `settings` writes for `server_name` with [`PARAMS`], and the data of
 /// its transport parameters extension.
 fn first_hello(settings: ClientSettings, server_name: &str) -> (Vec<u8>, Vec<u8>) {
-    let mut client =
-        super::super::ProbeSession::client(settings, server_name, &PARAMS).expect("a session");
+    let mut client = ProbeSession::client(settings, server_name, &PARAMS).expect("a session");
     let mut out = client.write();
     assert_eq!(out.len(), 1, "one ClientHello at the Initial level");
     let (level, hello) = out.remove(0);
@@ -614,4 +622,147 @@ fn an_ml_dsa_client_pads_its_hello_with_a_reserved_transport_parameter() {
             assert!(read.is_ok(), "{read:?}");
         }
     }
+}
+
+thread_local! {
+    /// The sessions [`keep_session`] was handed on this thread.
+    static KEPT: RefCell<Vec<*mut sys::SSL_SESSION>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A new-session callback, which this client never installs. It takes every session libssl offers
+/// it.
+extern "C" fn keep_session(_: *mut sys::SSL, session: *mut sys::SSL_SESSION) -> c_int {
+    KEPT.with_borrow_mut(|kept| kept.push(session));
+    1
+}
+
+/// A client configuration pinned to `id`'s certificate, with [`keep_session`] on its context.
+fn keeping_client(id: &Identity) -> Arc<ClientConfig> {
+    let config = ClientConfig::new(ClientSettings::new(fingerprint(&id.cert)))
+        .expect("a client configuration");
+    // SAFETY: the context is valid, and this thread alone holds the configuration. The callback is
+    // an `extern "C"` function that lives for the whole program.
+    unsafe { sys::SSL_CTX_sess_set_new_cb(config.ctx.as_ptr(), Some(keep_session)) };
+    config
+}
+
+/// A session of this crate's server for `id`, made to send a ticket that allows early data, which
+/// it never does on its own.
+fn ticketing_server(id: &Identity) -> ProbeSession {
+    let config = probe_server_config(&id.cert, &id.key, None, None).expect("a server");
+    // SAFETY: no SSL has been made from the context and no other thread holds it; these calls undo
+    // the server's ticket and early-data settings.
+    unsafe {
+        sys::SSL_CTX_clear_options(config.ctx.as_ptr(), OP_NO_TICKET);
+        sys::SSL_CTX_set_num_tickets(config.ctx.as_ptr(), 1);
+        sys::SSL_CTX_set_early_data_enabled(config.ctx.as_ptr(), 1);
+    }
+    let server = ProbeSession::new(config, &PARAMS).expect("a server session");
+    // A QUIC server writes early data into a ticket only with an early-data context
+    // (`tls13_server.cc`).
+    // SAFETY: the SSL is valid and has read nothing; AWS-LC copies the context.
+    let set =
+        unsafe { sys::SSL_set_quic_early_data_context(server.0.ssl.as_ptr(), [1].as_ptr(), 1) };
+    assert_eq!(set, 1, "the early-data context is set");
+    server
+}
+
+/// Carries the handshake bytes of `client` and `server` to each other in memory until the client
+/// has nothing more to send, reading and then writing as quinn does. Returns what the server wrote
+/// at the 1-RTT level.
+fn converse(client: &mut ProbeSession, server: &mut ProbeSession) -> Vec<u8> {
+    let mut to_server = client.write();
+    let mut after = Vec::new();
+    while !to_server.is_empty() {
+        let mut to_client = Vec::new();
+        for (_, bytes) in to_server.drain(..) {
+            assert!(server.read(&bytes), "the server reads the client's bytes");
+            to_client.extend(server.write());
+        }
+        for (level, bytes) in to_client {
+            if level == 3 {
+                after.extend_from_slice(&bytes);
+            }
+            assert!(client.read(&bytes), "the client reads the server's bytes");
+            to_server.extend(client.write());
+        }
+    }
+    after
+}
+
+/// A handshake of a client on `config` with [`ticketing_server`], which sends it a ticket.
+fn handshake_with_a_ticket(id: &Identity, config: &Arc<ClientConfig>) {
+    let session = Session::client(config.clone(), Version::V1, Some(c"localhost"), &PARAMS)
+        .expect("a client session");
+    let after = converse(&mut ProbeSession(session), &mut ticketing_server(id));
+    assert_eq!(
+        after.first(),
+        Some(&NEW_SESSION_TICKET),
+        "the server sent a ticket"
+    );
+}
+
+/// The client keeps no ticket: with a new-session callback on its context, a ticket the server
+/// sends reaches no callback, because the session cache is off. No test holds `SSL_OP_NO_TICKET`
+/// on the client: AWS-LC reads it on a client only for the TLS 1.2 ticket extension, which a
+/// client of TLS 1.3 alone never sends.
+#[test]
+fn the_client_keeps_no_ticket() {
+    let id = identity();
+    handshake_with_a_ticket(&id, &keeping_client(&id));
+    assert!(KEPT.with_borrow(Vec::is_empty), "the client kept a ticket");
+}
+
+/// With the session cache forced on, which this client never does, the client keeps a ticket that
+/// allows early data, and a session resumed from it still offers none: the early-data switch is
+/// off on its own and not only because there is no ticket to resume with.
+#[test]
+fn a_ticket_the_client_kept_would_not_offer_early_data_either() {
+    let id = identity();
+    let config = keeping_client(&id);
+    // SAFETY: the context is valid, and this thread alone holds the configuration.
+    unsafe { sys::SSL_CTX_set_session_cache_mode(config.ctx.as_ptr(), sys::SSL_SESS_CACHE_CLIENT) };
+    handshake_with_a_ticket(&id, &config);
+    let kept = KEPT.with_borrow_mut(std::mem::take);
+    assert_eq!(kept.len(), 1, "the client kept the ticket");
+    // SAFETY: the callback took ownership of a valid session, which the getter only reads.
+    let capable = unsafe { sys::SSL_SESSION_early_data_capable(kept[0]) };
+    assert_eq!(capable, 1, "the ticket allows early data");
+
+    // `Session::client` writes its ClientHello before it returns, so the resumed session is set up
+    // here: its ticket, and the ALPN list the ticket's early data is bound to.
+    let shared = Shared {
+        pinned: Some(fingerprint(&id.cert)),
+        ..Shared::default()
+    };
+    let mut resumed =
+        start(Origin::Client(config), shared, Version::V1, &PARAMS).expect("a client session");
+    // SAFETY: the SSL is valid and has written nothing. `SSL_set_session` takes its own reference,
+    // so the kept one is freed here; AWS-LC copies the ALPN list.
+    unsafe {
+        let ssl = resumed.ssl.as_ptr();
+        assert_eq!(sys::SSL_set_session(ssl, kept[0]), 1, "the ticket is set");
+        sys::SSL_SESSION_free(kept[0]);
+        assert_eq!(sys::SSL_set_alpn_protos(ssl, ALPN.as_ptr(), ALPN.len()), 0);
+    }
+    assert!(
+        resumed.do_handshake().is_some(),
+        "the ClientHello is written"
+    );
+    let mut out = ProbeSession(resumed).write();
+    let (_, hello) = out.remove(0);
+    let body = crate::hello::client_hello_body(&hello).expect("a whole ClientHello");
+    let offered: Vec<u16> = crate::hello::extensions(body)
+        .expect("an extension block")
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect();
+    assert!(
+        offered.contains(&EXT_PRE_SHARED_KEY),
+        "the ticket was used: {offered:?}"
+    );
+    assert!(
+        !offered.contains(&EXT_EARLY_DATA),
+        "early data was offered: {offered:?}"
+    );
 }

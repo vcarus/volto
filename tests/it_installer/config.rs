@@ -252,6 +252,21 @@ fn a_port_too_long_for_the_shells_integers_is_refused() {
     }
 }
 
+/// A port of five digits or fewer with a leading zero is refused. The shell reads it as decimal and
+/// would let it pass, and the report prints the port as given into the sing-box outbound, where
+/// JSON has no number with a leading zero.
+#[test]
+fn a_port_with_a_leading_zero_is_refused() {
+    for port in ["00443", "09999", "01"] {
+        let (ok, stdout, stderr) = print_config(&["-p", port]);
+        assert!(!ok, "-p {port} must be refused, got:\n{stdout}");
+        assert!(
+            stderr.contains(&format!("port must not start with a zero, got: {port}")),
+            "-p {port}: the refusal must name the zero: {stderr}"
+        );
+    }
+}
+
 /// The question this crate cannot answer for itself: parsing the generated text here proves *this*
 /// build reads it, and the host runs the binary the installer was handed. So the script asks that
 /// binary. This is the end-to-end shape of the answer: the generator, the shipped example and a

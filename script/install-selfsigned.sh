@@ -109,7 +109,8 @@ Options:
                        and otherwise on stdin when that is a terminal;
                        default: volto.internal); a host name: letters,
                        digits, hyphens and dots, not ending in a number
-  -p, --port PORT      UDP port to listen on     (default: 443)
+  -p, --port PORT      UDP port to listen on     (default: 443, and on a host
+                       with a config the port that config listens on)
   -u, --username NAME  proxy username            (default: surge)
   -w, --password PASS  proxy password            (default: generated)
   -e, --ech-public-name NAME
@@ -342,6 +343,11 @@ check_port() {
         PROBLEM="port out of range: $1"
         return 1
     fi
+    # The report prints the port as given into the sing-box outbound, and JSON
+    # has no number with a leading zero.
+    case "$1" in
+        0*) PROBLEM="port must not start with a zero, got: $1"; return 1 ;;
+    esac
 }
 
 # The certificate name goes into openssl's -subj and -addext arguments, into
@@ -854,6 +860,48 @@ if [ "$HAD_CONFIG" -eq 1 ] && [ "$REPLACE_BINARY" -eq 0 ]; then
 fi
 if [ "$HAD_CONFIG" -eq 1 ] && [ "$PLACE_BINARY" -eq 1 ]; then
     check_existing_config
+fi
+
+# Sets CONF_VALUE to the quoted value of the key $1 on the first line of the
+# config that sets it, or to nothing, read the way the user line is. A
+# commented line starts with `#` and does not match, and a key whose name ends
+# in $1, such as `ech_previous_key` for `ech_key`, does not either.
+conf_string() {
+    local line pattern="^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\""
+    CONF_VALUE=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ $pattern ]]; then
+            CONF_VALUE="${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <"$CONF" || true
+}
+
+# No run rewrites a config, so on a host that has one the firewall opens and the
+# report names the port it listens on, unless --port or PORT names another.
+if [ "$HAD_CONFIG" -eq 1 ] && [ "$PORT_GIVEN" -eq 0 ]; then
+    conf_string listen
+    PORT="${CONF_VALUE##*:}"
+    check_port "$PORT" || die "the listen line of $CONF gives no port this run" \
+        "can read -- pass the port it listens on with --port"
+fi
+
+# A run that keeps the certificate of a host with a config names it by the
+# first DNS name of its subjectAltName, in the report and as the prompt's
+# default. Without a name check_sni accepts, the report names it <unknown>.
+SNI_SHOWN=""
+if [ "$HAD_CONFIG" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ] && [ "$FORCE" -eq 0 ] &&
+    [ -f "$CERT" ] && [ -f "$KEY" ]; then
+    SNI_SHOWN="<unknown>"
+    while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*DNS:([^,]*)(,.*)?$ ]] || continue
+        san_name="${BASH_REMATCH[1]}"
+        if check_sni "$san_name"; then
+            SNI="$san_name"
+            SNI_SHOWN="$san_name"
+        fi
+        break
+    done < <(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null || true)
 fi
 
 # --- choices ----------------------------------------------------------------
@@ -1485,21 +1533,6 @@ if [ -z "$conf_username" ] || [ -z "$conf_password" ]; then
     [ -n "$conf_password" ] || conf_password="<unknown>"
 fi
 
-# Sets CONF_VALUE to the quoted value of the key $1 on the first line of the
-# config that sets it, or to nothing, read the way the user line is. A
-# commented line starts with `#` and does not match, and a key whose name ends
-# in $1, such as `ech_previous_key` for `ech_key`, does not either.
-conf_string() {
-    local line pattern="^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\""
-    CONF_VALUE=""
-    while IFS= read -r line || [ -n "$line" ]; do
-        if [[ "$line" =~ $pattern ]]; then
-            CONF_VALUE="${BASH_REMATCH[1]}"
-            return 0
-        fi
-    done <"$CONF" || true
-}
-
 # The ECH key the config names, if it names one. The list itself is as private
 # as the password, so the installed binary is asked for it only when a terminal
 # will show it. Anything but a base64 value, which an installed binary from
@@ -1530,6 +1563,9 @@ fi
 # from a config edited by hand, is a pointer to the config as well.
 conf_string obfuscation_key
 conf_obfuscation_key="$CONF_VALUE"
+
+# The certificate this run kept is named in the report as it was read above.
+[ -z "$SNI_SHOWN" ] || SNI="$SNI_SHOWN"
 
 echo
 echo "==> done"

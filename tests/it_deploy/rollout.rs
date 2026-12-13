@@ -1329,7 +1329,7 @@ fn a_looked_up_release_older_than_the_install_is_refused_before_the_download() {
 }
 
 /// A run the network did not answer ends with status 75, which the timer's service runs again, and
-/// it ends before anything on the host has changed.
+/// it ends before the binary, the config or the units have changed.
 ///
 /// The timer runs once a day, so a host whose network is down at that minute would otherwise wait a
 /// day for the release. Two hosts show the two places: one whose latest-release lookup gets no
@@ -1411,7 +1411,7 @@ fn a_run_the_network_did_not_answer_ends_with_the_status_the_timer_retries() {
 }
 
 /// A lookup or a download that the server answered with an error ends with status 75 too, a 404
-/// included, before anything on the host has changed.
+/// included, before the binary, the config or the units have changed.
 ///
 /// For the lookup, the archive and `SHA256SUMS` the run cannot tell a file that is gone for good
 /// from one an outage hides, and the start limit of the timer's service ends the runs either way.

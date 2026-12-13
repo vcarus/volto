@@ -41,6 +41,33 @@ fn arguments_that_cannot_be_acted_on_are_refused() {
     }
 }
 
+/// `--tag` takes three numbers after the `v`, as a tag from the network must be, and a pre-release
+/// suffix after them. A tag that only starts like one is refused before it reaches a URL.
+#[test]
+fn a_tag_is_taken_only_in_the_shape_of_a_release() {
+    let root = install_root("tag-shape");
+    for tag in ["v2.5.0/", "v2.5.0/../v2.4.0", "v2.5", "v2.5.0-", "v2.5.0x"] {
+        let output = run_deploy(&root, &["--dry-run", "--tag", tag]);
+
+        assert!(!output.status.success(), "{tag} must be refused");
+        assert!(
+            stderr_of(&output).contains("--tag expects the tag name as on the releases page"),
+            "{tag}: {}",
+            stderr_of(&output)
+        );
+    }
+    for tag in ["v2.5.0", "v2.5.0-rc.1"] {
+        let output = run_deploy(&root, &["--dry-run", "--tag", tag]);
+
+        assert!(output.status.success(), "{tag}: {}", stderr_of(&output));
+        assert!(
+            stdout_of(&output).starts_with(&format!("dry-run: would install {tag} ")),
+            "{tag}: {}",
+            stdout_of(&output)
+        );
+    }
+}
+
 /// The gap `--force` closes: the version string is the whole convergence test, so a host reporting
 /// the release's version keeps whatever binary it has.
 ///

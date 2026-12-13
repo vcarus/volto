@@ -229,7 +229,7 @@ fn configured_root(name: &str, body: &str) -> Scratch {
     let (cert, key) = plant_placeholder_certificates(&dir);
     fs::write(
         dir.join("config.toml"),
-        loadable_config_text(&cert, &key, "127.0.0.1:4433", "planted", body),
+        loadable_config_text(&cert, &key, "127.0.0.1:443", "planted", body),
     )
     .expect("config must be writable");
     write_executable(&root.join("usr/local/bin/volto"), OLD_BINARY);
