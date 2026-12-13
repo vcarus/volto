@@ -212,26 +212,56 @@ impl Generation {
     }
 }
 
+/// What the server hands each connection it accepts, for the connection's [`Context`].
+pub(crate) struct Shares {
+    /// The configuration generation the connection was accepted under, with the credentials and
+    /// destination rules built from it.
+    pub(crate) generation: Arc<Generation>,
+    /// The connection's own view of the server's blocking-pool allowance, which bounds the threads
+    /// its name lookups can hold (D90).
+    pub(crate) resolver: crate::net::ConnectionResolver,
+    /// The server's one table of target addresses that recently did not answer, which every
+    /// connection's TCP tunnels share (D134).
+    pub(crate) slow_addresses: Arc<SlowAddresses>,
+    /// Whether a request on the connection has passed the credentials check
+    /// ([`Context::authenticated`]).
+    pub(crate) authenticated: AuthGate,
+}
+
+#[cfg(test)]
+impl Shares {
+    /// The shares of a test connection accepted under `generation`: a resolver budget sized for
+    /// the default `max_connections`, a table of slow addresses of its own, and a gate nothing has
+    /// passed.
+    pub(crate) fn for_tests(generation: Arc<Generation>) -> Self {
+        Self {
+            generation,
+            resolver: crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS)
+                .per_connection(),
+            slow_addresses: Arc::default(),
+            authenticated: AuthGate::closed(),
+        }
+    }
+}
+
 impl Context {
     /// Builds the context for one accepted connection.
     ///
     /// `peer_settings` comes from the HTTP/3 connection, whose control stream reader updates what
-    /// it shows. `resolver` is this connection's own view of the server's blocking-pool allowance,
-    /// and `slow_addresses` is the server's one table of addresses that did not answer.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each argument is a distinct value its owner built outside the connection"
-    )]
+    /// it shows. `shares` is what the server hands the connection.
     pub(crate) fn new(
-        generation: Arc<Generation>,
         quic: quicapi::Connection,
         peer_settings: crate::h3api::PeerSettings,
-        resolver: crate::net::ConnectionResolver,
-        slow_addresses: Arc<SlowAddresses>,
+        shares: Shares,
         tunnels: Arc<AtomicU64>,
         failed_setups: Arc<FailedSetups>,
-        authenticated: AuthGate,
     ) -> Self {
+        let Shares {
+            generation,
+            resolver,
+            slow_addresses,
+            authenticated,
+        } = shares;
         let config = &generation.config;
         Self {
             remote: quic.remote_address(),

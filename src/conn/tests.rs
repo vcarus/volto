@@ -252,14 +252,11 @@ async fn connected() -> (Client, h3api::Connection, Context) {
     };
     let connection = connection.expect("the server handshake");
     let context = Context::new(
-        generation(),
         server,
         connection.peer_settings(),
-        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
+        tunnel::Shares::for_tests(generation()),
         Arc::default(),
         Arc::default(),
-        Arc::default(),
-        AuthGate::closed(),
     );
     (client, connection, context)
 }
@@ -352,12 +349,9 @@ async fn a_shutdown_on_a_connection_the_peer_closed_returns_the_close() {
     let (trigger, shutdown) = crate::shutdown::channel();
     let handled = handle(
         server.clone(),
-        generation(),
+        tunnel::Shares::for_tests(generation()),
         shutdown,
-        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
-        Arc::default(),
         Counts::default(),
-        AuthGate::closed(),
         None,
     );
     let mut handled = std::pin::pin!(handled);
@@ -430,12 +424,9 @@ async fn a_connection_has_one_flow_at_a_time_and_its_stream_ends_it() {
     let counts = Counts::default();
     let _handled = tokio::spawn(handle(
         server,
-        generation(),
+        tunnel::Shares::for_tests(generation()),
         shutdown,
-        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
-        Arc::default(),
         counts.clone(),
-        AuthGate::closed(),
         Some(flows.clone()),
     ));
     let client = h3api::ClientConnection::handshake(
@@ -507,12 +498,11 @@ async fn a_request_for_a_flow_when_every_number_is_taken_gets_503() {
     let (_trigger, shutdown) = crate::shutdown::channel();
     let _handled = tokio::spawn(handle(
         server,
-        generation_with("[security]\nallow_private_networks = true\n"),
+        tunnel::Shares::for_tests(generation_with(
+            "[security]\nallow_private_networks = true\n",
+        )),
         shutdown,
-        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
-        Arc::default(),
         Counts::default(),
-        AuthGate::closed(),
         Some(flows.clone()),
     ));
     let client = h3api::ClientConnection::handshake(

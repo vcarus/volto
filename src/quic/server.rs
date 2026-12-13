@@ -23,6 +23,7 @@ use crate::gate::{Expected, Gate};
 use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
 use crate::tls::HandshakeData;
+use crate::tunnel;
 
 #[cfg(doc)]
 use super::{
@@ -534,8 +535,6 @@ impl Server {
 
         let shutdown = self.shutdown.clone();
         let grace_expired = self.grace_expired.clone();
-        let resolver = self.resolver.per_connection();
-        let slow_addresses = self.slow_addresses.clone();
         let fec = self.fec.clone();
 
         let handshake_deadline = handshake_deadline(&generation.config.limits);
@@ -545,6 +544,13 @@ impl Server {
         // accepts all pass the same check and overshoot the cap.
         let gate = AuthGate::counted_in(&self.unauthenticated);
         let registration = self.roster.register(remote, gate.clone());
+
+        let shares = tunnel::Shares {
+            generation,
+            resolver: self.resolver.per_connection(),
+            slow_addresses: self.slow_addresses.clone(),
+            authenticated: gate.clone(),
+        };
 
         async move {
             // Held for the whole connection: dropping it takes the slot off the roster, however
@@ -591,17 +597,8 @@ impl Server {
                     let peer = establish(&quic, handshaken, handshake_deadline, remote).await?;
                     established = Some(peer);
 
-                    let handled = conn::handle(
-                        quic.clone(),
-                        generation,
-                        shutdown,
-                        resolver,
-                        slow_addresses,
-                        counts.clone(),
-                        gate.clone(),
-                        fec,
-                    )
-                    .await;
+                    let handled =
+                        conn::handle(quic.clone(), shares, shutdown, counts.clone(), fec).await;
                     let closed = match handled {
                         // The accept loop ended on its own terms: the GOAWAY drain completed.
                         Ok(()) => Ok(CloseReason::Drained),

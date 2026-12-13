@@ -98,19 +98,21 @@ async fn the_other_familys_address_the_policy_refuses_is_not_dialled() {
     )
     .expect("the test configuration must parse");
     let ctx = Context::new(
-        std::sync::Arc::new(tunnel::Generation::new(std::sync::Arc::new(config))),
         server,
         crate::h3api::PeerSettings::for_tests(true),
-        Lab::new(
-            Answer::Addresses(ms(0), vec!["192.0.2.1"]),
-            Answer::Addresses(ms(0), vec!["ff02::1"]),
-            Answer::Never,
-        )
-        .resolver,
-        std::sync::Arc::default(),
+        tunnel::Shares {
+            resolver: Lab::new(
+                Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+                Answer::Addresses(ms(0), vec!["ff02::1"]),
+                Answer::Never,
+            )
+            .resolver,
+            ..tunnel::Shares::for_tests(std::sync::Arc::new(tunnel::Generation::new(
+                std::sync::Arc::new(config),
+            )))
+        },
         std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         std::sync::Arc::new(tunnel::FailedSetups::default()),
-        crate::quic::AuthGate::closed(),
     );
     let mut request = connect_udp_request();
     request.path = Some("/.well-known/masque/udp/example.test/443/".into());

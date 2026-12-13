@@ -20,7 +20,6 @@ use tracing::{debug, info, warn};
 use crate::auth;
 use crate::h3api::{self, FieldValue, Request, Status};
 use crate::logfmt::bounded;
-use crate::quic::AuthGate;
 use crate::quic::fec::{self, Flows, Tally};
 use crate::quicapi;
 use crate::shutdown::Shutdown;
@@ -117,34 +116,21 @@ impl Counts {
 /// deadline is absolute, so opening streams without credentials does not rearm it (D92), and
 /// authentication lifts it for the life of the connection.
 ///
-/// `generation` is the configuration the connection was accepted under, with the credentials and
-/// destination rules built from it. `resolver` is the connection's own view of the server's
-/// blocking-pool allowance, which bounds the threads its name lookups can hold (D90).
-/// `slow_addresses` is the server's one table of target addresses that recently did not answer,
-/// which every connection's TCP tunnels share (D134).
-///
-/// `authenticated` is that state, and it belongs to [`crate::quic`] for the same reason `counts`
-/// does: the accept loop reads it after this has been handed the connection, to decide which
-/// connection loses its slot when the server is full. Of `counts`, the tunnel counter and the
-/// failed setups go to every request through the context, `dropped_datagrams` is handed on to the
-/// HTTP/3 connection, whose datagram router is the thing that drops, and `fec` to the request that
-/// opens a flow.
+/// `shares` is what the server hands the connection ([`tunnel::Shares`]). Its `authenticated` is
+/// that state, and it belongs to [`crate::quic`] for the same reason `counts` does: the accept loop
+/// reads it after this has been handed the connection, to decide which connection loses its slot
+/// when the server is full. Of `counts`, the tunnel counter and the failed setups go to every
+/// request through the context, `dropped_datagrams` is handed on to the HTTP/3 connection, whose
+/// datagram router is the thing that drops, and `fec` to the request that opens a flow.
 ///
 /// `fec` is the server's table of flows when `[server] fec` is on. Only then do the SETTINGS offer
 /// forward error correction and is a request for it served ([`Fec`]); without it the connection is
 /// served as it was before the key existed (D139).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each is one connection's share of a different server-wide thing"
-)]
 pub(crate) async fn handle(
     quic: quicapi::Connection,
-    generation: Arc<tunnel::Generation>,
+    shares: tunnel::Shares,
     mut shutdown: Shutdown,
-    resolver: crate::net::ConnectionResolver,
-    slow_addresses: Arc<tunnel::SlowAddresses>,
     counts: Counts,
-    authenticated: AuthGate,
     fec: Option<Flows>,
 ) -> Result<(), h3api::ConnectionError> {
     let Counts {
@@ -175,7 +161,7 @@ pub(crate) async fn handle(
     // One idle timeout for the whole HTTP/3 handshake, the same value `quic/transport.rs` puts in
     // this connection's transport parameters. Why a handshake needs a deadline of its own is on
     // `h3api::Connection::handshake`.
-    let idle = generation.config.limits.max_idle_timeout();
+    let idle = shares.generation.config.limits.max_idle_timeout();
     // The send window `quic/transport.rs` gives every connection, which the HTTP/3 layer raises
     // while an answer is written and then restores (D136).
     let mut connection = h3api::Connection::handshake(
@@ -190,14 +176,11 @@ pub(crate) async fn handle(
     // The view of the peer's SETTINGS handed to the context is the connection's own state rather
     // than a copy of it; `h3api::Connection::peer_settings` says why.
     let context = Arc::new(Context::new(
-        generation,
         for_context,
         connection.peer_settings(),
-        resolver,
-        slow_addresses,
+        shares,
         tunnels,
         failed_setups,
-        authenticated,
     ));
 
     let mut going_away = false;

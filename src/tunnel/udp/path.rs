@@ -229,15 +229,13 @@ mod tests {
         let (peer, ours) = crate::quic::tests::default_loopback_pair().await;
 
         let ctx = Context::new(
-            std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
             ours,
             crate::h3api::PeerSettings::for_tests(true),
-            crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS)
-                .per_connection(),
-            std::sync::Arc::default(),
+            crate::tunnel::Shares::for_tests(std::sync::Arc::new(crate::tunnel::Generation::new(
+                std::sync::Arc::new(config),
+            ))),
             std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
-            crate::quic::AuthGate::closed(),
         );
         (ctx, peer)
     }

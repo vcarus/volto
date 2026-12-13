@@ -189,14 +189,13 @@ async fn setup_on(
     let stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
 
     let ctx = crate::tunnel::Context::new(
-        std::sync::Arc::new(crate::tunnel::Generation::new(std::sync::Arc::new(config))),
         server,
         crate::h3api::PeerSettings::for_tests(true),
-        crate::net::ResolverBudget::new(crate::config::DEFAULT_MAX_CONNECTIONS).per_connection(),
-        std::sync::Arc::default(),
+        crate::tunnel::Shares::for_tests(std::sync::Arc::new(crate::tunnel::Generation::new(
+            std::sync::Arc::new(config),
+        ))),
         std::sync::Arc::new(AtomicU64::new(0)),
         std::sync::Arc::new(crate::tunnel::FailedSetups::default()),
-        crate::quic::AuthGate::closed(),
     );
     Setup {
         ctx,

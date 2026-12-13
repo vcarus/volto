@@ -35,7 +35,7 @@ mod walk;
 use std::time::Duration;
 
 pub(crate) use admit::{Admitted, admit_target, usable_addresses};
-pub(crate) use context::{Context, FailedSetups, Generation};
+pub(crate) use context::{Context, FailedSetups, Generation, Shares};
 #[cfg(doc)]
 pub(crate) use quota::Quota;
 pub(crate) use quota::{Pending, Slot};
