@@ -1,5 +1,6 @@
 //! Rules on the source: no citation of quinn-proto by line number, only the facade names quinn, no
-//! call of quinn's `received_reset`, and `unsafe` only in the libssl binding.
+//! inline test module of 300 lines or more, no call of quinn's `received_reset`, and `unsafe` only
+//! in the libssl binding.
 
 use super::*;
 
@@ -426,6 +427,73 @@ fn only_the_facade_names_quinn() {
         offenders.is_empty(),
         "only {FACADE} and tests/common/ may name quinn; take the item from \
          `quicapi` (`volto::quicapi` in a test) instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// The longest inline `mod tests { ... }` a file under `src/` may hold, in lines, its two brace
+/// lines included. A module of this many lines or more lives in `tests.rs` beside its code (D133).
+const INLINE_TEST_MODULE_LINES: usize = 300;
+
+/// Every unit test module of [`INLINE_TEST_MODULE_LINES`] or more lives in a file of its own (D133).
+///
+/// Asserted: no `.rs` file under `src/` holds an inline `mod tests {`, with or without a visibility,
+/// whose closing brace is that many lines or more below it, counting both brace lines. The closing
+/// brace is the first later line that holds `}` alone at the indentation of the `mod` line, which
+/// is where `rustfmt` puts it. Comments are removed before the scan, so a module named in a comment
+/// is not one. A file is reported with the count, so the move is `mod tests;` and the body in
+/// `<file>/tests.rs`.
+#[test]
+fn no_inline_test_module_reaches_the_limit() {
+    let root = source_root();
+    let mut offenders = Vec::new();
+    let mut modules = 0;
+
+    for path in rust_files(&root) {
+        let relative = path
+            .strip_prefix(&root)
+            .expect("under src")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let code = scripts::code_lines(&read_text(&path));
+        for (index, line) in code.iter().enumerate() {
+            let Some(line) = line else { continue };
+            let opening = line.trim_start();
+            let opening = match opening.strip_prefix("pub") {
+                Some(rest) if rest.starts_with('(') => rest
+                    .split_once(')')
+                    .map_or("", |(_, rest)| rest.trim_start()),
+                Some(rest) => rest.trim_start(),
+                None => opening,
+            };
+            if opening.trim_end() != "mod tests {" {
+                continue;
+            }
+            modules += 1;
+            let closing = format!("{}}}", &line[..line.len() - line.trim_start().len()]);
+            let end = (index + 1..code.len())
+                .find(|at| code[*at].as_deref().map(str::trim_end) == Some(closing.as_str()))
+                .unwrap_or_else(|| {
+                    panic!("src/{relative}:{}: `mod tests {{` never closes", index + 1)
+                });
+            let lines = end - index + 1;
+            if lines >= INLINE_TEST_MODULE_LINES {
+                offenders.push(format!(
+                    "src/{relative}:{}: an inline `mod tests` of {lines} lines",
+                    index + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        modules > 0,
+        "no inline `mod tests {{` found under src/, so the scan has stopped reading code"
+    );
+    assert!(
+        offenders.is_empty(),
+        "a unit test module of {INLINE_TEST_MODULE_LINES} lines or more lives in `tests.rs` \
+         beside its code, declared `mod tests;` with no `#[path]` (D133):\n{}",
         offenders.join("\n")
     );
 }
