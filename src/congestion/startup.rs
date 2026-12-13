@@ -82,8 +82,6 @@ pub(super) struct Startup {
     grown_to: u64,
     /// Samples since then that did not grow it.
     flat: u8,
-    /// Whether a congestion event came in the current sample interval.
-    congested: bool,
     /// Whether a congestion event that lost no bytes, an ECN mark, came in the current sample
     /// interval.
     marked: bool,
@@ -111,7 +109,6 @@ impl Startup {
     /// Counts a congestion event and its lost bytes in the current sample interval. An event that
     /// lost no bytes is an ECN mark.
     pub(super) fn on_loss(&mut self, bytes: u64) {
-        self.congested = true;
         self.marked |= bytes == 0;
         self.lost = self.lost.saturating_add(bytes);
     }
@@ -128,7 +125,6 @@ impl Startup {
         exit_above_ppm: u64,
         least: u64,
     ) -> (u64, u64) {
-        let congested = std::mem::take(&mut self.congested);
         let marked = std::mem::take(&mut self.marked);
         let acked = std::mem::take(&mut self.acked);
         let lost = std::mem::take(&mut self.lost);
@@ -150,15 +146,14 @@ impl Startup {
         if !app_limited {
             self.last = estimate;
         }
-        if app_limited && !congested {
+        // An app-limited interval runs the test only after a congestion event: a mark or a loss.
+        if app_limited && !marked && lost == 0 {
             return (acked, lost);
         }
         if u128::from(estimate) * 100 >= u128::from(self.grown_to) * GROWTH_PERCENT {
             self.grown_to = estimate;
             self.flat = 0;
-        } else if (marked || (congested && above))
-            && self.total.0.saturating_add(self.total.1) >= least
-        {
+        } else if (marked || above) && self.total.0.saturating_add(self.total.1) >= least {
             // The Startup loss exit of BBRv2 and BBRv3, in a form of our own: one interval without
             // growth that lost more than the base loss explains is enough, once the startup has
             // counted enough packets to have measured something of the path.

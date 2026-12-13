@@ -13,12 +13,15 @@
 //! While no reading is kept after such a startup, a probe whose reading closes short makes the next
 //! one due at once, provided it counted at least a quarter of [`READING_PACKETS`] and the bytes
 //! carried so far, its own included, lost [`EARLY_PROBE_PPM`](super::base_loss::EARLY_PROBE_PPM) or
-//! more. Four such probes complete a reading, so the early probes are at most four. Under a quarter
-//! four probes cannot complete a reading, and a short probe that lost less has shown that the
-//! startup's loss was its own; either ends the repeat, and the bytes stay carried for the regular
-//! probes. An unverified or a cleared reading ends it too, because arrivals that did not fall mean
-//! that the startup's loss was a limit's. On a path with a clean limit the rule therefore costs one
-//! probe about a second into the connection: half the window for 200 ms or one smoothed RTT.
+//! more. Four such probes complete a reading unless the carry is cleared among them. A probe
+//! dropped as an outage leaves the repeat set and counts as a probe without a reading, four of
+//! which in a row clear the carry, so the early probes can be more than four. A dropped probe makes
+//! no probe due, so after one the chain waits for the minimum RTT to expire. Under a quarter four
+//! probes cannot complete a reading, and a short probe that lost less has shown that the startup's
+//! loss was its own; either ends the repeat, and the bytes stay carried for the regular probes. An
+//! unverified or a cleared reading ends it too, because arrivals that did not fall mean that the
+//! startup's loss was a limit's. On a path with a clean limit the rule therefore costs one probe
+//! about a second into the connection: half the window for 200 ms or one smoothed RTT.
 //!
 //! The first reading can be an episode's or an outage's. So a reading that brings the base loss
 //! from zero to [`EARLY_PROBE_PPM`](super::base_loss::EARLY_PROBE_PPM) or more acts at once and is
@@ -166,10 +169,9 @@ mod tests {
     fn reading(c: &mut Bbr, t: Instant, acked: u64, lost: u64) -> Instant {
         c.base.enter(t, ms(100));
         c.base.on_ack(t - ms(50), 150_000);
-        c.base.begin(t + ms(10));
+        c.base.begin(t + ms(10), t + ms(210));
         c.base.on_ack(t + ms(10), acked);
         c.base.on_loss(t + ms(10), lost);
-        c.base.end(t + ms(210));
         let closed = t + ms(210) + SRTT * 2;
         end_acks(c, closed, false);
         closed

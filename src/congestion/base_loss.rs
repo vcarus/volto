@@ -22,11 +22,13 @@
 //! ten packets at once and those bursts overflow such a buffer at any rate. This is a known limit.
 //!
 //! A reading counts the bytes acknowledged and the bytes lost of the packets sent from the moment
-//! in-flight data has fallen to the probe window until the probe ends. quinn reports a loss
-//! detection pass as one congestion event with the send time of the newest packet it found lost, so
-//! a pass counts whole when that packet was sent in the span. The reading closes [`CLOSE_RTTS`]
-//! smoothed RTTs after the probe ended, and the next probe waits for it to close. [`Closed`] lists
-//! what a closed reading can come to.
+//! in-flight data has fallen to the probe window until the probe is due to end. The probe ends at
+//! the next ACK batch, which comes long after when the sender has gone idle, and a span that ended
+//! there would take in the idle time and the first flight after it and pass the arrival test below
+//! whatever the path did. quinn reports a loss detection pass as one congestion event with the send
+//! time of the newest packet it found lost, so a pass counts whole when that packet was sent in the
+//! span. The reading closes [`CLOSE_RTTS`] smoothed RTTs after the span, and the next probe waits
+//! for it to close. [`Closed`] lists what a closed reading can come to.
 //!
 //! A probe that counted fewer than [`READING_PACKETS`] is not dropped: its bytes are carried into
 //! the next probe's, and the reading completes at the probe where the sum reaches them. A probe at
@@ -80,8 +82,8 @@ pub(super) const READINGS: usize = 4;
 /// reading of 100 packets at a quarter lost has a standard error of about 0.04.
 pub(super) const READING_PACKETS: u64 = 100;
 
-/// How many smoothed RTTs after the probe ended a reading closes. Our own value. A packet sent just
-/// before the end is acknowledged one round trip later or declared lost
+/// How many smoothed RTTs after the probe was due to end a reading closes. Our own value. A packet
+/// sent just before that is acknowledged one round trip later or declared lost
 /// [`super::LOSS_DELAY_EXTRA_PERMILLE`] of a round trip after that, and the second round trip
 /// leaves room for a queue.
 const CLOSE_RTTS: u32 = 2;
@@ -214,8 +216,8 @@ pub(super) enum Closed {
 struct Reading {
     /// When in-flight data had fallen to the probe window.
     from: Instant,
-    /// When the probe ended; `None` while it lasts.
-    until: Option<Instant>,
+    /// When the probe was due to end, however late the ACK batch that ends it.
+    until: Instant,
     /// Bytes acknowledged of the packets sent in between.
     acked: u64,
     /// Bytes lost of the packets sent in between.
@@ -224,7 +226,11 @@ struct Reading {
 
 impl Reading {
     fn covers(&self, sent: Instant) -> bool {
-        sent >= self.from && self.until.is_none_or(|until| sent < until)
+        (self.from..self.until).contains(&sent)
+    }
+
+    fn nanos(&self) -> u128 {
+        self.until.saturating_duration_since(self.from).as_nanos()
     }
 }
 
@@ -296,27 +302,21 @@ impl BaseLoss {
     pub(super) fn enter(&mut self, now: Instant, span: Duration) {
         self.before = Some(Reading {
             from: now.checked_sub(span).unwrap_or(now),
-            until: Some(now),
+            until: now,
             acked: 0,
             lost: 0,
         });
     }
 
-    /// Starts a reading at `now`, when in-flight data has fallen to the probe window.
-    pub(super) fn begin(&mut self, now: Instant) {
+    /// Starts a reading of the packets sent from `from`, when in-flight data has fallen to the
+    /// probe window, until `until`, when the probe is due to end.
+    pub(super) fn begin(&mut self, from: Instant, until: Instant) {
         self.reading = Some(Reading {
-            from: now,
-            until: None,
+            from,
+            until,
             acked: 0,
             lost: 0,
         });
-    }
-
-    /// Stops counting packets sent from `now` on, when the probe ends.
-    pub(super) fn end(&mut self, now: Instant) {
-        if let Some(reading) = &mut self.reading {
-            reading.until.get_or_insert(now);
-        }
     }
 
     /// Counts an acknowledged packet sent at `sent`.
@@ -351,16 +351,14 @@ impl BaseLoss {
         }
     }
 
-    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the probe ended. A reading completes
-    /// at `least` bytes. [`Closed`] lists the outcomes.
+    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the probe was due to end. The ACK
+    /// batch that closes it has ended the probe first. A reading completes at `least` bytes.
+    /// [`Closed`] lists the outcomes.
     pub(super) fn close(&mut self, now: Instant, srtt: Duration, least: u64) -> Closed {
         let Some(reading) = self.reading else {
             return Closed::No;
         };
-        let Some(until) = reading.until else {
-            return Closed::No;
-        };
-        if now < until + srtt * CLOSE_RTTS {
+        if now < reading.until + srtt * CLOSE_RTTS {
             return Closed::No;
         }
         self.reading = None;
@@ -371,12 +369,8 @@ impl BaseLoss {
         // sent in the round trip before it, per time; and the same of what was sent, acknowledged
         // and lost.
         let rate_ratio = |probe: u64, earlier: u64| {
-            let before = before?;
-            let before_len = before
-                .until?
-                .saturating_duration_since(before.from)
-                .as_nanos();
-            let probe_len = until.saturating_duration_since(reading.from).as_nanos();
+            let before_len = before?.nanos();
+            let probe_len = reading.nanos();
             if earlier == 0 || probe_len == 0 {
                 return None;
             }

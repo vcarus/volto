@@ -26,12 +26,11 @@ fn a_reading_counts_the_packets_sent_while_the_probe_held_its_window() {
     // The round trip before the probe, from 110 to 10 ms before it.
     b.enter(t0 - ms(10), ms(100));
     b.on_ack(t0 - ms(50), 400_000);
-    b.begin(t0);
+    b.begin(t0, t0 + ms(200));
     b.on_ack(t0 - ms(1), 1_000_000);
     b.on_loss(t0 - ms(1), 1_000_000);
     b.on_ack(t0, 150_000);
     b.on_loss(t0 + ms(10), 50_000);
-    b.end(t0 + ms(200));
     b.on_ack(t0 + ms(199), 50_000);
     b.on_loss(t0 + ms(200), 1_000_000);
     assert_eq!(
@@ -58,10 +57,9 @@ fn a_reading_counts_the_packets_sent_while_the_probe_held_its_window() {
 fn probe_after(b: &mut BaseLoss, t: Instant, before: u64, acked: u64, lost: u64) -> Closed {
     b.enter(t, ms(100));
     b.on_ack(t - ms(50), before);
-    b.begin(t + ms(10));
+    b.begin(t + ms(10), t + ms(210));
     b.on_ack(t + ms(10), acked);
     b.on_loss(t + ms(10), lost);
-    b.end(t + ms(210));
     b.close(t + ms(410), SRTT, 120_000)
 }
 
@@ -110,10 +108,9 @@ fn probe_sent(b: &mut BaseLoss, t: Instant, before: (u64, u64), acked: u64, lost
     b.enter(t, ms(100));
     b.on_ack(t - ms(50), before.0);
     b.on_loss(t - ms(50), before.1);
-    b.begin(t + ms(10));
+    b.begin(t + ms(10), t + ms(210));
     b.on_ack(t + ms(10), acked);
     b.on_loss(t + ms(10), lost);
-    b.end(t + ms(210));
     b.close(t + ms(410), SRTT, 120_000)
 }
 
@@ -382,6 +379,39 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
     end_acks(&mut c, t1 + ms(400), false);
     assert_eq!(c.base.ppm(), 200_000, "100 kB lost of 500 kB");
     assert_eq!(c.cap, Some(cap * 21 / 16), "(1 + 0.25 x 0.2) / (1 - 0.2)");
+}
+
+/// A sender that goes idle in a probe ends it at the next ACK batch, long after its scheduled end.
+/// The reading still spans the probe's own time, so it is judged by the arrivals of that time.
+#[test]
+fn a_probe_that_outlasts_its_acks_is_read_over_its_scheduled_span() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    let t1 = t0 + ms(10_001);
+    ack(&mut c, t1, ms(120), 0, false);
+    c.on_end_acks(t1, 0, false, None);
+    // 1 MB/s arrives of the round trip before the probe, and of the probe's 200 ms.
+    ack(&mut c, t1 + ms(30), MIN_RTT, 60_000, false);
+    ack(&mut c, t1 + ms(150), MIN_RTT, 90_000, false);
+    ack(&mut c, t1 + ms(190), MIN_RTT, 110_000, false);
+    end_acks(&mut c, t1 + ms(190), false);
+    assert!(c.probe.is_some(), "the last batch before the scheduled end");
+
+    // The sender resumes 30 s later. The batch that ends the probe acknowledges a packet sent
+    // after the scheduled end, which the reading does not count.
+    let late = t1 + ms(30_000);
+    ack(&mut c, late, MIN_RTT, 1_000_000, false);
+    end_acks(&mut c, late, false);
+    assert!(c.probe.is_none());
+    end_acks(&mut c, late + 2 * SRTT, false);
+    assert_eq!(
+        c.last_closed.map(|(_, closed)| closed),
+        Some(Closed::Unverified {
+            ratio_ppm: Some(1_000_000),
+            sent_ppm: Some(1_000_000)
+        }),
+        "as much arrived in the probe as before it"
+    );
 }
 
 #[test]

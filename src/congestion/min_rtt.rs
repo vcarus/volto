@@ -28,8 +28,10 @@
 //!
 //! # The probe
 //!
-//! A sample equal to the minimum restarts its 10 s lifetime, BBR's MinRTTFilterLen. The first ACK
-//! after the lifetime ends whose sample is above the minimum and that does not find the sender
+//! A sample equal to the minimum restarts its 10 s lifetime, BBR's MinRTTFilterLen. Two samples on
+//! a real clock are almost never equal to the nanosecond, so on a real path the lifetime is renewed
+//! by a confirmed lower minimum, and otherwise a probe comes every lifetime. The first ACK after
+//! the lifetime ends whose sample is above the minimum and that does not find the sender
 //! app-limited starts a probe (a sample under the minimum goes to the rule above instead): the
 //! window is held at half the estimated bandwidth-delay product, the target of BBRv2's ProbeRTT,
 //! and at least four packets. Once in-flight data has fallen to that window, the probe lasts 200 ms
@@ -112,7 +114,7 @@ impl LowSamples {
 pub(super) struct Probe {
     /// The lowest RTT sample since the probe started.
     pub(super) min: Duration,
-    /// When the probe ends; `None` until in-flight data has fallen to the probe window.
+    /// When the probe is due to end; `None` until in-flight data has fallen to the probe window.
     pub(super) ends: Option<Instant>,
 }
 
@@ -173,11 +175,11 @@ impl Bbr {
         };
         match probe.ends {
             None if cap.is_none_or(|cap| in_flight <= cap) => {
-                probe.ends = Some(now + PROBE_TIME.max(self.srtt));
-                self.base.begin(now);
+                let ends = now + PROBE_TIME.max(self.srtt);
+                probe.ends = Some(ends);
+                self.base.begin(now, ends);
             }
             Some(ends) if now >= ends => {
-                self.base.end(now);
                 // A probe too short for the confirmations takes its lowest sample.
                 let min = self.low.confirmed().unwrap_or(probe.min);
                 self.min_rtt = Some((min, now));
@@ -203,6 +205,8 @@ mod tests {
     };
     use crate::quicapi::congestion::Controller;
 
+    /// The equal sample here is exact. On a real clock one almost never is, and the lifetime is
+    /// renewed by a confirmed lower minimum, or else a probe comes every 10 s.
     #[test]
     fn the_minimum_rtt_is_renewed_by_a_sample_at_or_below_it_and_expires_after_10_s() {
         let t0 = Instant::now();

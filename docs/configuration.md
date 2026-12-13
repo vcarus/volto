@@ -325,7 +325,7 @@ Turn it off the same way: set the level back and reload. Neither reload closes a
 **`volto::congestion::record`** writes one line per connection, `controller record at close`, as the connection ends and just before its close line, and only under `congestion_control = "bbr"`: under `cubic` or `newreno` there is no line. It carries `remote=`, the same value as the close line's, which is what joins the two, and nine readings from the controller, read once as the connection ends. They are reports, not knobs.
 
 - `window_limited_ms=` is the time, after the connection's startup, in which the congestion window and nothing before it held the sender.
-- `window_floor_ms=` is the part of that time with the window at its floor of 240 kB, and `window_floor_lossless_ms=` the part of the floor time in which nothing was lost.
+- `window_floor_ms=` is the part of that time with the window's cap at its floor of 240 kB, whether or not a recovery window held the window lower, and `window_floor_lossless_ms=` the part of the floor time in which nothing was lost.
 - `peak_bytes_per_sec=` is the highest delivery rate measured in that time.
 - `window_turnover_permille=` is how many minimum RTTs the window took to deliver its own size. The steady gain allows 1250 on a path without loss, and a connection well above that delivered less than the controller's own estimate.
 - `flight_over_min_rtt_permille=` is how long the acknowledged bytes had been in flight, in minimum RTTs, which is the part of the turnover that is delay.
