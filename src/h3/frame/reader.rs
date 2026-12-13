@@ -66,8 +66,11 @@ pub struct FrameReader {
     /// before, a slot-full at a time after.
     recv: Recv,
     decoder: FrameDecoder,
-    /// Set once the peer has finished its sending side.
-    finished: bool,
+    /// How the stream ended, once it has: `Ok` for an end with nothing more to read, the error
+    /// otherwise. The first ending is the answer to every later call, because quinn answers a read
+    /// after a reset or a stop as a clean end, and a decoder that refused a frame is out of step
+    /// with the stream. Boxed, so every type that holds a reader grows by one pointer.
+    ended: Option<Box<Result<(), Error>>>,
 }
 
 impl FrameReader {
@@ -129,7 +132,7 @@ impl FrameReader {
         Self {
             recv: Recv::new(recv),
             decoder: FrameDecoder::new(stream, budget),
-            finished: false,
+            ended: None,
         }
     }
 
@@ -147,9 +150,13 @@ impl FrameReader {
     /// not decoded yet, so they go the same way: a stopped stream hands out nothing it had not
     /// already decoded when it was stopped. Dropping them also releases the chunk, which can be as
     /// large as the stream receive window, while the stream lives on to carry a refusal.
+    ///
+    /// A stream that had not ended yet ends here, and every later read is `None`, inside a frame
+    /// too: the stop is this side's, so it is neither a truncated frame nor a reset of the peer's.
     pub(crate) fn stop(&mut self, code: Code) {
         self.recv.stop(super::super::varint(code));
         self.decoder.discard_chunk();
+        self.ended.get_or_insert_with(|| Box::new(Ok(())));
     }
 
     /// Whether quinn has more of this stream to give, without taking it.
@@ -173,7 +180,12 @@ impl FrameReader {
         self.recv.readable().await
     }
 
-    /// Reads the next item, or `None` once the peer has finished cleanly.
+    /// Reads the next item, or `None` once the stream has ended cleanly: the peer's FIN at a frame
+    /// boundary, or a stop of this side's (`Self::stop`).
+    ///
+    /// Once the stream has ended, every later call gives the same answer without reading quinn: a
+    /// FIN inside a frame is H3_FRAME_ERROR each time, and a reset, a lost connection and a refused
+    /// frame are each repeated as they were first reported.
     ///
     /// Each read is charged to tokio's cooperative budget, as a tokio socket read is: quinn's reads
     /// charge nothing. A peer can keep a stream supplied, since reading it returns flow-control
@@ -184,36 +196,31 @@ impl FrameReader {
             if let Some(item) = self.try_next()? {
                 return Ok(Some(item));
             }
-            if self.finished {
-                return self.end();
+            // An error ending has been repeated by `try_next`, so this one is clean.
+            if self.ended.is_some() {
+                return Ok(None);
             }
 
             // One chunk while the read-ahead is off, which is what every stream read before its
             // request has been accepted gets; a slot-full once it is on. Neither touches `self`
             // until it completes, so dropping this future here loses nothing. Each read is charged
             // to tokio's cooperative budget; the doc above says why.
-            match cooperative(self.recv.read()).await? {
-                Some(Taken::Chunk(chunk)) => self.decoder.push(chunk),
-                Some(Taken::Ahead) => {}
-                None => {
-                    self.finished = true;
-                    return self.end();
+            let ending = match cooperative(self.recv.read()).await {
+                Ok(Some(Taken::Chunk(chunk))) => {
+                    self.decoder.push(chunk);
+                    continue;
                 }
-            }
+                Ok(Some(Taken::Ahead)) => continue,
+                Ok(None) if self.decoder.at_frame_boundary() => Ok(()),
+                Ok(None) => Err(Violation::connection(
+                    Code::H3_FRAME_ERROR,
+                    "the stream ended part-way through a frame",
+                )
+                .into()),
+                Err(error) => Err(error.into()),
+            };
+            self.ended = Some(Box::new(ending));
         }
-    }
-
-    /// The verdict once quinn has reported the end, the same on every call: a clean end at a frame
-    /// boundary, and H3_FRAME_ERROR inside a frame.
-    fn end(&self) -> Result<Option<Item>, Error> {
-        if self.decoder.at_frame_boundary() {
-            return Ok(None);
-        }
-        Err(Violation::connection(
-            Code::H3_FRAME_ERROR,
-            "the stream ended part-way through a frame",
-        )
-        .into())
     }
 
     /// The next item that can be decoded from chunks already taken from quinn, without reading
@@ -222,10 +229,18 @@ impl FrameReader {
     /// `Ok(None)` means only that nothing more is decodable without a read. It is never the end of
     /// the stream, which only [`Self::next`] can report, because only quinn knows it. An error is
     /// one the decoder found in those chunks; the items before it have already been handed out, in
-    /// order.
+    /// order. Once the stream has ended, an error ending is repeated here as [`Self::next`] repeats
+    /// it.
     pub(in crate::h3) fn try_next(&mut self) -> Result<Option<Item>, Error> {
+        if let Some(ended) = &self.ended {
+            return (**ended).clone().map(|()| None);
+        }
         loop {
-            if let Some(item) = self.decoder.next_item()? {
+            let decoded = self
+                .decoder
+                .next_item()
+                .inspect_err(|error| self.ended = Some(Box::new(Err(error.clone()))))?;
+            if let Some(item) = decoded {
                 return Ok(Some(item));
             }
             // `next_item` returns `None` only once the chunk it was given is spent, which is the

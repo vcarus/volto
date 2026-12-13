@@ -224,6 +224,11 @@ fn answer(
 }
 
 /// Reads the first frame of a request stream and turns it into a request.
+///
+/// The frame rules of a request stream ([`FrameReader::on_request_stream`]) leave only HEADERS and
+/// unknown frame types to reach this loop: DATA before any HEADERS is refused from its header (RFC
+/// 9114 §4.1). What may follow the HEADERS is judged by `Reader::recv_data`, under the stricter
+/// rule §4.4 gives a stream whose CONNECT has completed.
 async fn read_request(frames: &mut FrameReader) -> Result<Request, frame::Error> {
     let block = loop {
         match frames.next().await? {
@@ -234,15 +239,8 @@ async fn read_request(frames: &mut FrameReader) -> Result<Request, frame::Error>
             // stream's first.
             Some(Item::Skipped { .. }) => {}
 
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-            //# Receipt of an invalid sequence of frames MUST be treated as a
-            //# connection error of type H3_FRAME_UNEXPECTED. In particular, a
-            //# DATA frame before any HEADERS frame, or a HEADERS or DATA frame
-            //# after the trailing HEADERS frame, is considered invalid.
-            //
-            // The first of those cases. What may follow the HEADERS is judged by
-            // `Reader::recv_data`, under the stricter rule §4.4 gives a stream whose CONNECT has
-            // completed.
+            // The frame rules refuse every other frame from its header (§4.1, quoted in
+            // `frame::placement`). This arm holds the rule if they ever do not.
             Some(_) => {
                 return Err(Violation::connection(
                     Code::H3_FRAME_UNEXPECTED,

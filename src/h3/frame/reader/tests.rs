@@ -4,7 +4,7 @@ use bytes::BytesMut;
 
 use super::*;
 use crate::h3::error::StreamError;
-use crate::h3::frame::{DATA, put_header};
+use crate::h3::frame::{DATA, HEADERS, put_header};
 
 // -----------------------------------------------------------------------
 // The reader over a live QUIC stream
@@ -83,19 +83,26 @@ async fn chunks_one_read_took_are_delivered_before_a_later_reset() {
 
 /// Before its CONNECT completes, a request stream is read one chunk at a time, as it always was.
 ///
-/// The same sequence as above on a reader still in request mode: what comes out before the reset is
-/// one chunk at most. This is what keeps the read-ahead out of reach of a peer that has not
-/// authenticated.
+/// The same sequence as above on a reader still in request mode, with reserved frames of 1000 bytes
+/// in place of DATA, which a request stream refuses: what comes out before the reset is what one
+/// chunk holds, under two of them. This is what keeps the read-ahead out of reach of a peer that
+/// has not authenticated.
 #[tokio::test]
 async fn a_stream_whose_connect_has_not_completed_reads_one_chunk_at_a_time() {
-    let (wire, payload) = loopback::numbered_frames(48, 1000);
+    // Reserved types of RFC 9114 §7.2.8, a different one per frame so the order shows.
+    let kinds: Vec<u64> = (0..48).map(|n| 0x1f * n + 0x21).collect();
+    let mut wire = BytesMut::new();
+    for kind in &kinds {
+        put_header(&mut wire, *kind, 1000);
+        wire.extend_from_slice(&[0; 1000]);
+    }
     let mut upload = loopback::Upload::start(&wire).await;
     let mut reader = FrameReader::on_request_stream(upload.take_recv(), BufferBudget::unshared());
 
-    let mut delivered = Vec::new();
+    let mut skipped = Vec::new();
     match reader.next().await.expect("the first item") {
-        Some(Item::Data(data)) => delivered.extend_from_slice(&data),
-        other => panic!("expected DATA, got {other:?}"),
+        Some(Item::Skipped { kind }) => skipped.push(kind),
+        other => panic!("expected a skipped frame, got {other:?}"),
     }
 
     upload
@@ -104,14 +111,21 @@ async fn a_stream_whose_connect_has_not_completed_reads_one_chunk_at_a_time() {
         .expect("reset the request stream");
     upload.settle().await;
 
-    read_body(&mut reader, &mut delivered)
-        .await
-        .expect_err("the reset must be reported");
-    assert_eq!(delivered, payload[..delivered.len()]);
+    loop {
+        let item = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("the reader must not wait on bytes that are already here");
+        match item {
+            Ok(Some(Item::Skipped { kind })) => skipped.push(kind),
+            Err(_) => break,
+            other => panic!("expected a skipped frame or the reset, got {other:?}"),
+        }
+    }
+    assert_eq!(skipped, kinds[..skipped.len()]);
     assert!(
-        delivered.len() < 2 * 1024,
-        "a request stream took {} bytes in one read; only a tunnel reads ahead",
-        delivered.len()
+        skipped.len() < 3,
+        "a request stream took {} frames of 1000 bytes in one read; only a tunnel reads ahead",
+        skipped.len()
     );
 }
 
@@ -191,6 +205,67 @@ async fn a_truncated_frame_is_refused_on_every_later_read() {
             panic!("a later read must repeat the refusal, got {again:?}");
         };
         assert_eq!(violation.code(), Code::H3_FRAME_ERROR);
+        assert!(violation.is_connection_error());
+    }
+}
+
+/// A DATA frame that declares 1000 bytes, with only its first 10 sent.
+fn a_frame_part_sent() -> BytesMut {
+    let mut wire = BytesMut::new();
+    put_header(&mut wire, DATA, 1000);
+    wire.extend_from_slice(&[7; 10]);
+    wire
+}
+
+/// A reset inside a frame is the answer to every later read. quinn answers a read after a reset as
+/// a clean end, which inside a frame would be a truncated frame and close the connection.
+#[tokio::test]
+async fn a_reset_inside_a_frame_is_reported_on_every_later_read() {
+    let mut upload = loopback::Upload::start(&a_frame_part_sent()).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, 10).await, [7; 10]);
+
+    upload
+        .send
+        .reset(crate::h3::varint(Code::H3_REQUEST_CANCELLED))
+        .expect("reset the request stream");
+    upload.settle().await;
+
+    for _ in 0..2 {
+        let again = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("a read after the reset must be answered at once");
+        assert_matches!(
+            again,
+            Err(Error::Stream(StreamError::RemoteTerminate { code })) if code.value() == 0x10c,
+            "every read must report the peer's reset, got {again:?}"
+        );
+    }
+}
+
+/// A refused frame is the answer to every later read, and its payload is never decoded as frames.
+///
+/// The HEADERS frame on a tunnel carries a whole DATA frame as its payload.
+#[tokio::test]
+async fn a_refused_frame_is_refused_on_every_later_read() {
+    let mut payload = BytesMut::new();
+    put_header(&mut payload, DATA, 5);
+    payload.extend_from_slice(b"hello");
+    let mut wire = BytesMut::new();
+    put_header(&mut wire, HEADERS, crate::varint::len_u64(payload.len()));
+    wire.extend_from_slice(&payload);
+
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+
+    for _ in 0..2 {
+        let again = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("the refusal needs no wait");
+        let Err(Error::Protocol(violation)) = again else {
+            panic!("every read must repeat the refusal, got {again:?}");
+        };
+        assert_eq!(violation.code(), Code::H3_FRAME_UNEXPECTED);
         assert!(violation.is_connection_error());
     }
 }
@@ -392,9 +467,8 @@ async fn the_end_of_the_connection_wakes_a_parked_read() {
     );
 }
 
-/// A read after `stop` asks quinn although nothing woke the reader: quinn drops a stopped stream's
-/// waker without waking it, so a reader that waited for a wake would wait for ever. quinn reports a
-/// stream this side stopped as ended.
+/// A read after `stop` is answered at once with the end of the stream. quinn drops a stopped
+/// stream's waker without waking it, so a read that waited on quinn would wait for ever.
 #[tokio::test]
 async fn a_read_after_stop_does_not_wait_for_a_wake() {
     let (wire, payload) = loopback::numbered_frames(1, 100);
@@ -412,17 +486,35 @@ async fn a_read_after_stop_does_not_wait_for_a_wake() {
     assert_matches!(item, None, "a stopped stream has nothing to read");
 }
 
+/// A read after `stop` inside a frame is the end of the stream on every call. The stop is this
+/// side's, so it is no truncated frame of the peer's.
+#[tokio::test]
+async fn a_read_after_stop_inside_a_frame_is_the_end_of_the_stream() {
+    let mut upload = loopback::Upload::start(&a_frame_part_sent()).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, 10).await, [7; 10]);
+
+    reader.stop(Code::H3_REQUEST_CANCELLED);
+
+    for _ in 0..2 {
+        let again = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("a read after stop must be answered at once");
+        assert_matches!(again, Ok(None), "a stopped stream has nothing to read");
+    }
+}
+
 /// One poll of a loop over [`FrameReader::next`] returns `Pending` before it has taken everything
 /// quinn holds, once it has used up the task's budget.
 ///
-/// A request-mode reader takes one chunk per read, and every chunk here is under 1.5 KB, so the 510
-/// KB of body are far more than the 128 reads of one budget. A loop that read the stream without
-/// charging the budget would take all of it in one poll.
+/// A reader without a tunnel takes one chunk per read, and every chunk here is under 1.5 KB, so the
+/// 510 KB of body are far more than the 128 reads of one budget. A loop that read the stream
+/// without charging the budget would take all of it in one poll.
 #[tokio::test]
 async fn one_poll_of_a_reading_loop_stops_at_the_budget() {
     let (wire, payload) = loopback::numbered_frames(255, 2000);
     let mut upload = loopback::Upload::start(&wire).await;
-    let mut reader = FrameReader::on_request_stream(upload.take_recv(), BufferBudget::unshared());
+    let mut reader = FrameReader::new(upload.take_recv(), BufferBudget::unshared());
 
     // Inside a task of its own, so the poll runs with a whole budget.
     let (first, second) = tokio::spawn(async move {

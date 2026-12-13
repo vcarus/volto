@@ -42,7 +42,7 @@ pub enum StreamKind {
     /// connection must close on cannot get the stream error an oversized frame gets. Which of the
     /// rules applies depends on whether the decoder has already handed out a SETTINGS frame.
     ServerControl,
-    /// A request stream whose request has not completed.
+    /// A request stream up to its HEADERS. Its CONNECT turns it into [`Self::Tunnel`].
     Request,
     /// A request stream whose CONNECT has completed (RFC 9114 §4.4).
     Tunnel,
@@ -179,9 +179,20 @@ pub(super) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
             //# connection error of type H3_FRAME_UNEXPECTED.
             GOAWAY => Some(unexpected("a GOAWAY frame on a request stream")),
 
-            // DATA and HEADERS are what a request stream is made of; §4.1 judges their *order*,
-            // which needs the frames themselves and is `crate::h3::stream`'s. An unknown type is
-            // skipped under §9.
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+            //# Receipt of an invalid sequence of frames MUST be treated as a
+            //# connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
+            //# frame before any HEADERS frame, or a HEADERS or DATA frame after the
+            //# trailing HEADERS frame, is considered invalid.
+            //
+            // A request stream is read under this kind only up to its HEADERS: the next read comes
+            // after `Stream::split`, under `StreamKind::Tunnel`. So a DATA frame here comes before
+            // any HEADERS.
+            DATA => Some(unexpected(
+                "a request stream that does not begin with HEADERS",
+            )),
+
+            // HEADERS is what a request is made of. An unknown type is skipped under §9.
             _ => None,
         },
 
@@ -226,16 +237,11 @@ pub(super) fn misplaced(stream: StreamKind, settings_seen: bool, kind: u64) -> O
         },
 
         StreamKind::Response => match kind {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
-            //# Receipt of an invalid sequence of frames MUST be treated as a
-            //# connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
-            //# frame before any HEADERS frame, or a HEADERS or DATA frame after the
-            //# trailing HEADERS frame, is considered invalid.
-            //
-            // These rules apply only until the response is final. A 2xx makes the stream a tunnel,
-            // and any other final status stops the reading. So a DATA frame here comes before the
-            // final response: before any HEADERS, or after an interim response, which §4.1 says
-            // does "not contain content".
+            // §4.1's rule on the order of frames, quoted in the request arm. It applies here only
+            // until the response is final: a 2xx makes the stream a tunnel, and any other final
+            // status stops the reading. So a DATA frame here comes before the final response:
+            // before any HEADERS, or after an interim response, which §4.1 says does "not contain
+            // content".
             DATA => Some(unexpected("a DATA frame before the final response")),
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5

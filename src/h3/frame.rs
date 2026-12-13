@@ -116,18 +116,6 @@ impl BufferedKind {
             _ => return None,
         })
     }
-
-    /// The type code this frame carries on the wire.
-    fn frame_type(self) -> u64 {
-        match self {
-            Self::Headers => HEADERS,
-            Self::Settings => SETTINGS,
-            Self::Goaway => GOAWAY,
-            Self::CancelPush => CANCEL_PUSH,
-            Self::MaxPushId => MAX_PUSH_ID,
-            Self::PushPromise => PUSH_PROMISE,
-        }
-    }
 }
 
 /// Largest payload this reader will buffer for one non-DATA frame.
@@ -173,7 +161,7 @@ const MAX_BUFFERED_FRAME: u64 = MAX_FIELD_SECTION_SIZE;
 const MAX_SKIPPED_FRAMES: u32 = 4096;
 
 /// Why the frame reader stopped.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Error {
     /// The QUIC stream failed under the reader: a peer reset, or the connection it belongs to.
     Stream(StreamError),
@@ -582,11 +570,9 @@ fn parse(stream: StreamKind, kind: BufferedKind, payload: Bytes) -> Result<Frame
             };
             parse_settings(role, &payload).map(Frame::Settings)
         }
-        BufferedKind::Goaway => single_varint(kind.frame_type(), &payload).map(Frame::Goaway),
-        BufferedKind::CancelPush => {
-            single_varint(kind.frame_type(), &payload).map(Frame::CancelPush)
-        }
-        BufferedKind::MaxPushId => single_varint(kind.frame_type(), &payload).map(Frame::MaxPushId),
+        BufferedKind::Goaway => single_varint(GOAWAY, &payload).map(Frame::Goaway),
+        BufferedKind::CancelPush => single_varint(CANCEL_PUSH, &payload).map(Frame::CancelPush),
+        BufferedKind::MaxPushId => single_varint(MAX_PUSH_ID, &payload).map(Frame::MaxPushId),
         BufferedKind::PushPromise => Ok(Frame::PushPromise),
     }
 }

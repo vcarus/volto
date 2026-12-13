@@ -32,18 +32,17 @@ fn budget() -> Arc<BufferBudget> {
     Arc::new(BufferBudget::default())
 }
 
-/// A request stream's decoder with a budget of its own, for the tests that are not about the
-/// budget.
-fn fresh_decoder() -> FrameDecoder {
-    FrameDecoder::new(StreamKind::Request, budget())
+/// A decoder for `stream` with a budget of its own, for the tests that are not about the budget.
+fn fresh_decoder(stream: StreamKind) -> FrameDecoder {
+    FrameDecoder::new(stream, budget())
 }
 
-/// Feeds `wire` to a decoder one byte at a time and collects what comes out.
+/// Feeds `wire` to a decoder for `stream` one byte at a time and collects what comes out.
 ///
 /// A byte at a time on purpose: it is the worst case a real stream can produce, and the only way to
 /// prove a frame header straddling chunks is reassembled rather than mis-parsed.
-fn decode_bytewise(wire: &[u8]) -> Result<Vec<Item>, Error> {
-    let mut decoder = fresh_decoder();
+fn decode_bytewise(stream: StreamKind, wire: &[u8]) -> Result<Vec<Item>, Error> {
+    let mut decoder = fresh_decoder(stream);
     let mut items = Vec::new();
 
     for byte in wire {
@@ -59,7 +58,7 @@ fn decode_bytewise(wire: &[u8]) -> Result<Vec<Item>, Error> {
 fn a_headers_frame_split_across_chunks_is_reassembled() {
     // A length that needs a two-byte varint, so the header itself straddles.
     let block = vec![0x5au8; 200];
-    let items = decode_bytewise(&frame(HEADERS, &block)).expect("decodes");
+    let items = decode_bytewise(StreamKind::Request, &frame(HEADERS, &block)).expect("decodes");
 
     assert_eq!(items.len(), 1);
     let Item::Frame(Frame::Headers(decoded)) = &items[0] else {
@@ -71,7 +70,7 @@ fn a_headers_frame_split_across_chunks_is_reassembled() {
 /// DATA is handed out in the chunks it arrived in, never accumulated.
 #[test]
 fn data_payload_is_handed_out_as_it_arrives() {
-    let items = decode_bytewise(&frame(DATA, b"hello")).expect("decodes");
+    let items = decode_bytewise(StreamKind::Tunnel, &frame(DATA, b"hello")).expect("decodes");
 
     let payload: Vec<u8> = items
         .iter()
@@ -91,7 +90,7 @@ fn several_frames_in_one_chunk_all_come_out() {
     wire.extend_from_slice(&frame(HEADERS, b"block"));
     wire.extend_from_slice(&frame(DATA, b"de"));
 
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Control);
     decoder.push(Bytes::from(wire));
 
     let mut items = Vec::new();
@@ -113,7 +112,7 @@ fn unknown_frame_types_are_skipped() {
         let mut wire = frame(kind, b"whatever this is");
         wire.extend_from_slice(&frame(DATA, b"body"));
 
-        let items = decode_bytewise(&wire).expect("decodes");
+        let items = decode_bytewise(StreamKind::Tunnel, &wire).expect("decodes");
         let (skipped, body) = items.split_first().expect("at least the skipped frame");
 
         assert_matches!(skipped, Item::Skipped { kind: skipped } if *skipped == kind,
@@ -144,7 +143,7 @@ fn a_request_stream_flood_of_skipped_frames_is_refused() {
         put_header(&mut wire, 0x21, 0);
     }
 
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Request);
     decoder.push(wire.freeze());
 
     let mut skipped = 0u32;
@@ -184,7 +183,8 @@ fn a_few_skipped_frames_before_headers_are_harmless() {
     }
     wire.extend_from_slice(&frame(HEADERS, b"the request"));
 
-    let items = decode_bytewise(&wire).expect("a few greases then a request decodes");
+    let items =
+        decode_bytewise(StreamKind::Request, &wire).expect("a few greases then a request decodes");
     let headers = items
         .iter()
         .filter(|item| matches!(item, Item::Frame(Frame::Headers(_))))
@@ -192,20 +192,26 @@ fn a_few_skipped_frames_before_headers_are_harmless() {
     assert_eq!(headers, 1, "the HEADERS frame still arrives, got {items:?}");
 }
 
-/// The count is a request stream's alone: a tunnel's grease is DATA's equal under RFC 9114 §4.4,
-/// and the control stream's is bounded elsewhere, so neither is counted here however much of it
-/// there is.
+/// The count is a request stream's alone, as the server reads its request and as the client half
+/// reads its response: a tunnel's grease is DATA's equal under RFC 9114 §4.4, and a control
+/// stream's is bounded elsewhere, so neither is counted here however much of it there is.
 #[test]
 fn skipped_frames_are_only_counted_on_a_request_stream() {
     for stream in [
         StreamKind::Tunnel,
         StreamKind::Control,
         StreamKind::ServerControl,
+        StreamKind::ClientControl,
+        StreamKind::Response,
     ] {
+        let control = matches!(
+            stream,
+            StreamKind::ServerControl | StreamKind::ClientControl
+        );
         let mut wire = BytesMut::new();
-        // The peer's control stream opens with SETTINGS, or its first grease frame is refused (RFC
-        // 9114 §6.2.1).
-        if stream == StreamKind::ServerControl {
+        // A control stream opens with SETTINGS, or its first grease frame is refused (RFC 9114
+        // §6.2.1).
+        if control {
             wire.extend_from_slice(&frame(SETTINGS, &[]));
         }
         for _ in 0..=MAX_SKIPPED_FRAMES {
@@ -216,16 +222,33 @@ fn skipped_frames_are_only_counted_on_a_request_stream() {
         decoder.push(wire.freeze());
 
         let mut skipped = 0u32;
-        loop {
+        let refused = loop {
             match decoder.next_item() {
                 Ok(Some(Item::Skipped { .. })) => skipped += 1,
-                Ok(Some(Item::Frame(Frame::Settings(_))))
-                    if stream == StreamKind::ServerControl => {}
+                Ok(Some(Item::Frame(Frame::Settings(_)))) if control => {}
                 Ok(Some(other)) => panic!("{stream:?}: unexpected {other:?}"),
-                Ok(None) => break,
-                Err(error) => panic!("{stream:?}: grease is not counted here, got {error:?}"),
+                Ok(None) => break None,
+                Err(error) => break Some(error),
             }
+        };
+
+        if stream == StreamKind::Response {
+            let Some(Error::Protocol(violation)) = refused else {
+                panic!("{stream:?}: grease past the limit must be refused, got {refused:?}")
+            };
+            assert_eq!(violation.code(), Code::H3_EXCESSIVE_LOAD);
+            assert!(!violation.is_connection_error());
+            assert_eq!(
+                skipped, MAX_SKIPPED_FRAMES,
+                "{stream:?}: skipped up to the limit"
+            );
+            continue;
         }
+        assert_matches!(
+            refused,
+            None,
+            "{stream:?}: grease is not counted here, got {refused:?}"
+        );
         assert_eq!(
             skipped,
             MAX_SKIPPED_FRAMES + 1,
@@ -240,7 +263,7 @@ fn skipped_frames_are_only_counted_on_a_request_stream() {
 fn a_skipped_frame_is_announced_only_once_it_is_complete() {
     // Type, length and all but the last payload byte: still nothing.
     let wire = frame(0x21, b"payload");
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Request);
     decoder.push(Bytes::copy_from_slice(&wire[..wire.len() - 1]));
     assert!(decoder.next_item().expect("decodes").is_none());
     assert!(!decoder.at_frame_boundary());
@@ -262,7 +285,7 @@ fn zero_length_frames_do_not_stall_the_decoder() {
     wire.extend_from_slice(&frame(0x21, b""));
     wire.extend_from_slice(&frame(HEADERS, b""));
 
-    let items = decode_bytewise(&wire).expect("decodes");
+    let items = decode_bytewise(StreamKind::Control, &wire).expect("decodes");
     assert_matches!(
                 &items[..],
                 [
@@ -318,7 +341,7 @@ fn a_frame_past_the_buffer_limit_is_refused_before_it_is_allocated() {
     // DATA is never buffered, so no declared length can be too large.
     assert!(
         begin(
-            StreamKind::Request,
+            StreamKind::Tunnel,
             false,
             DATA,
             crate::varint::VARINT_MAX,
@@ -339,8 +362,15 @@ fn a_frame_types_verdict_comes_before_its_length() {
     for (stream, refused, allowed) in [
         (
             StreamKind::Request,
-            &[SETTINGS, GOAWAY, CANCEL_PUSH, MAX_PUSH_ID, PUSH_PROMISE][..],
-            &[DATA, HEADERS, 0x1f * 4 + 0x21][..],
+            &[
+                DATA,
+                SETTINGS,
+                GOAWAY,
+                CANCEL_PUSH,
+                MAX_PUSH_ID,
+                PUSH_PROMISE,
+            ][..],
+            &[HEADERS, 0x1f * 4 + 0x21][..],
         ),
         (
             StreamKind::Tunnel,
@@ -561,11 +591,27 @@ fn a_first_frame_that_is_not_settings_is_refused_from_its_header() {
     }
 }
 
+/// RFC 9114 §4.1: DATA before any HEADERS is refused from its header on a request stream, with no
+/// payload byte and no end of the stream to wait for.
+#[test]
+fn a_data_frame_on_a_request_stream_is_refused_from_its_header() {
+    let mut decoder = fresh_decoder(StreamKind::Request);
+    let mut wire = BytesMut::new();
+    put_header(&mut wire, DATA, 1000);
+    decoder.push(wire.freeze());
+
+    let Err(Error::Protocol(violation)) = decoder.next_item() else {
+        panic!("DATA before HEADERS must be refused from its header")
+    };
+    assert_eq!(violation.code(), Code::H3_FRAME_UNEXPECTED);
+    assert!(violation.is_connection_error());
+}
+
 /// The transition the tunnels make: a stream that accepted a field section while its request was
 /// arriving refuses one afterwards.
 #[test]
 fn answering_the_connect_narrows_what_the_stream_may_carry() {
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Request);
     assert_matches!(
         begin(decoder.stream, false, HEADERS, 200, &budget()),
         Ok(State::Buffering { .. })
@@ -587,6 +633,31 @@ fn answering_the_connect_narrows_what_the_stream_may_carry() {
         0,
         "a refused frame must not have been charged for"
     );
+}
+
+/// DATA a client sends right behind its CONNECT, in the same chunk, is the tunnel's first bytes.
+///
+/// A request stream refuses DATA, so this holds only because the decoder hands out the HEADERS
+/// before it reads the next frame's header, and `Stream::split` narrows the rules in between.
+#[test]
+fn data_in_the_chunk_of_the_connect_is_judged_under_the_tunnels_rules() {
+    let mut wire = frame(HEADERS, b"the request");
+    wire.extend_from_slice(&frame(DATA, b"sent with the request"));
+    let mut decoder = fresh_decoder(StreamKind::Request);
+    decoder.push(Bytes::from(wire));
+
+    assert_matches!(
+        decoder.next_item(),
+        Ok(Some(Item::Frame(Frame::Headers(block)))) if &block[..] == b"the request"
+    );
+    decoder.connect_completed();
+    assert_matches!(
+        decoder.next_item(),
+        Ok(Some(Item::Data(data))) if &data[..] == b"sent with the request",
+        "the DATA must come out whole, with no violation"
+    );
+    assert_matches!(decoder.next_item(), Ok(None));
+    assert!(decoder.at_frame_boundary());
 }
 
 /// A buffered frame's payload is allocated once, at the length the frame announced, so the
@@ -851,7 +922,7 @@ fn a_refused_charge_is_never_visible_to_another_stream() {
 /// the ordinary end of a request body.
 #[test]
 fn a_frame_boundary_is_where_a_stream_may_end() {
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Tunnel);
     assert!(decoder.at_frame_boundary());
 
     decoder.push(Bytes::from(frame(DATA, b"abcd")));
@@ -859,12 +930,12 @@ fn a_frame_boundary_is_where_a_stream_may_end() {
     assert!(decoder.at_frame_boundary());
 
     // Half a frame header, then half a payload: neither is a place to stop.
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Tunnel);
     decoder.push(Bytes::from_static(&[0x00]));
     assert!(decoder.next_item().expect("decodes").is_none());
     assert!(!decoder.at_frame_boundary());
 
-    let mut decoder = fresh_decoder();
+    let mut decoder = fresh_decoder(StreamKind::Tunnel);
     decoder.push(Bytes::from_static(&[0x00, 0x04, b'a']));
     assert!(decoder.next_item().expect("decodes").is_some());
     assert!(!decoder.at_frame_boundary());
@@ -875,7 +946,7 @@ fn a_frame_boundary_is_where_a_stream_may_end() {
 #[test]
 fn arbitrary_bytes_never_panic_the_frame_decoder() {
     proptest::proptest!(|(wire: Vec<u8>)| {
-        let mut decoder = fresh_decoder();
+        let mut decoder = fresh_decoder(StreamKind::Request);
         decoder.push(Bytes::from(wire));
         while let Ok(Some(_)) = decoder.next_item() {}
     });

@@ -359,7 +359,10 @@ fn refused_on(kind: StreamKind) -> &'static [u64] {
         // SETTINGS first. The strict kind's ordering is pinned by the unit test in
         // `src/h3/frame/tests.rs` and by `it_hostile`.
         StreamKind::ServerControl => &[],
+        // A request stream is read under this kind only up to its HEADERS, so DATA here comes
+        // before any HEADERS (RFC 9114 §4.1).
         StreamKind::Request => &[
+            frame::DATA,
             frame::SETTINGS,
             frame::GOAWAY,
             frame::CANCEL_PUSH,
@@ -402,10 +405,10 @@ fn frame_unexpected() -> Step {
     }
 }
 
-/// A frame every stream kind may carry, for the bytes before the one under test.
+/// A frame for the bytes before the one under test.
 ///
-/// DATA, or a type RFC 9114 §9 says to skip. Neither is refused anywhere, so a property about where
-/// the *next* frame may appear is not decided by these.
+/// DATA, or a type RFC 9114 §9 says to skip. A property about where the *next* frame may appear is
+/// not decided by these, once the DATA a stream refuses is dropped.
 fn any_allowed_frame_spec() -> impl Strategy<Value = FrameSpec> {
     prop_oneof![
         2 => payload(96).prop_map(|payload| FrameSpec { kind: frame::DATA, payload }),
@@ -823,11 +826,11 @@ proptest! {
         let refused = refused_on(kind);
         let refused_kind = refused[usize::from(choice) % refused.len()];
 
-        // A response stream refuses DATA too, so only skipped types may come before the frame under
-        // test there.
+        // A request or response stream refuses DATA too, so only skipped types may come before the
+        // frame under test there.
         let before: Vec<FrameSpec> = before
             .into_iter()
-            .filter(|spec| kind != StreamKind::Response || spec.kind != frame::DATA)
+            .filter(|spec| !refused.contains(&spec.kind))
             .collect();
 
         let mut bytes = frame_bytes(&before);
@@ -869,10 +872,11 @@ proptest! {
     //# Receipt of any other known frame type MUST be treated as a connection
     //# error of type H3_FRAME_UNEXPECTED.
     ///
-    /// The transition is the subject, so the two runs share every byte and differ only in whether
-    /// the CONNECT was answered between them. HEADERS is the type that tells them apart: a request
-    /// stream is made of it, and a tunnel may not carry one -- which is what stops a peer holding
-    /// this connection's buffering budget in field sections on a stream that is carrying a socket.
+    /// The transition is the subject, so the two runs share the request and the frame under test,
+    /// and differ in whether the CONNECT was answered between them and in the DATA frame only the
+    /// tunnel takes. HEADERS is the type that tells them apart: a request stream is made of it, and
+    /// a tunnel may not carry one -- which is what stops a peer holding this connection's buffering
+    /// budget in field sections on a stream that is carrying a socket.
     #[test]
     fn answering_the_connect_narrows_the_stream_to_data_frames(
         kind in prop::sample::select(
@@ -903,13 +907,13 @@ proptest! {
             kind, length
         );
 
-        // Without the transition the same bytes get the request stream's rules, which refuse five
-        // of the six types and accept a field section.
-        let open = through_connect(false, &request, &tail);
+        // Without the transition the request stream's rules apply. They refuse DATA, so this run
+        // leaves it out, and of the six other types they refuse five and accept a field section.
+        let open = through_connect(false, &request, &split_at(&header, &cuts));
         if refused_on(StreamKind::Request).contains(&kind) {
             prop_assert_eq!(
                 open,
-                vec![Step::Headers(block), Step::Data(body), frame_unexpected()],
+                vec![Step::Headers(block), frame_unexpected()],
                 "type {:#x} is refused on a request stream too",
                 kind
             );

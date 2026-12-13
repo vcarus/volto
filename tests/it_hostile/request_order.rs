@@ -12,10 +12,10 @@ use super::*;
 //# DATA frame before any HEADERS frame, or a HEADERS or DATA frame
 //# after the trailing HEADERS frame, is considered invalid.
 ///
-/// The one rule in this section that a frame *type* cannot settle: DATA is what a request body is
-/// made of, so nothing about it is out of place on a request stream except its arriving first. That
-/// makes this the only verdict here the reader of the request has to reach rather than the frame
-/// decoder, and the only one a peer can trip without sending a frame that is wrong anywhere.
+/// DATA is what a request body is made of, so nothing about it is out of place on a request stream
+/// except its arriving first. The frame decoder settles it from the type all the same, because it
+/// reads a request stream under the request's rules only up to the HEADERS. This is the one verdict
+/// here a peer can trip without sending a frame that is wrong anywhere.
 #[tokio::test]
 async fn a_data_frame_before_any_headers_ends_the_connection() {
     let server = TestServer::start().await;
@@ -36,5 +36,22 @@ async fn a_data_frame_before_any_headers_ends_the_connection() {
     assert!(
         reason.contains("does not begin with HEADERS"),
         "the reason {reason:?} does not name the offence"
+    );
+}
+
+/// The same verdict from the DATA frame's header alone, with no payload byte and the stream left
+/// open: the type and the place settle it.
+#[tokio::test]
+async fn a_data_frame_header_before_any_headers_ends_the_connection() {
+    let server = TestServer::start().await;
+    let (_endpoint, connection) = connect_quic(&server).await;
+
+    // Held rather than dropped, so the stream is not finished.
+    let _held = announce_frame(&connection, FRAME_DATA, 1000).await;
+
+    let (closed_with, reason) = application_close(&connection, TIMEOUT).await;
+    assert_eq!(
+        closed_with, H3_FRAME_UNEXPECTED,
+        "a request stream announcing DATA first; the reason was {reason:?}"
     );
 }
