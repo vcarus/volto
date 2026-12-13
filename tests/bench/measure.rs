@@ -243,6 +243,13 @@ mod mach {
     }
 }
 
+/// The CPU time the proxy's threads have used so far, for a benchmark that samples it during a run.
+/// The proxy runtime's threads do not exit, so the difference of two readings is the CPU between
+/// them. `None` where the threads cannot be read.
+pub(crate) fn proxy_cpu_total() -> Option<Duration> {
+    threads(PROXY_THREAD).map(|threads| Duration::from_nanos(threads.values().sum()))
+}
+
 /// The CPU time of the threads named `name` since `open` was read.
 ///
 /// A thread that is new since `open` counts in full, because all of its time falls in the window.

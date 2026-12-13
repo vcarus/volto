@@ -1,0 +1,65 @@
+name: lab accept cost
+
+# One-off measurement, not a check. It runs the two benchmarks in
+# `tests/bench/accept.rs`: `bench_accept_cost`, the cost of one
+# `Incoming::accept_with` and of the server's TLS for ECDSA P-256, ECDSA P-384
+# and ML-DSA-87; and `bench_accept_flood`, the throughput of one established
+# tunnel while flooders make the server accept new connections, below
+# `max_connections` and at it. The figures are in the log of the step "Run the
+# benchmarks" and in the artifact `accept-cost-<runner>`. It runs on a push to
+# `lab/accept-cost` and by hand, and nothing reads its result.
+
+on:
+  push:
+    branches: [lab/accept-cost]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bench:
+    name: bench (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # The release profile is fat LTO with one codegen unit, so the build is
+    # most of the time. The flood benchmark runs four times 40 s.
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the benchmarks
+        run: cargo test --release --locked --features operator-runs --test it_bench --no-run
+      - name: The machine
+        run: |
+          mkdir -p lab-out
+          {
+            uname -a
+            echo "nproc: $(nproc)"
+            lscpu | grep -E 'Model name|Architecture|^CPU\(s\)|L2|L3' || true
+            uptime
+          } | tee lab-out/machine.txt
+      - name: Run the benchmarks
+        run: |
+          set -o pipefail
+          cargo test --release --locked --features operator-runs --test it_bench bench_accept_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee lab-out/accept-cost.txt
+          cargo test --release --locked --features operator-runs --test it_bench bench_accept_flood -- --ignored --nocapture --test-threads=1 2>&1 | tee lab-out/accept-flood.txt
+      - name: Upload the figures
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: accept-cost-${{ matrix.runner }}
+          path: lab-out/

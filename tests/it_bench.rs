@@ -94,11 +94,17 @@
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 //! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |
+//! | `VOLTO_BENCH_ACCEPTS` | 2000 | accepts and handshakes per key type in `bench_accept_cost` |
+//! | `VOLTO_BENCH_FLOODERS` | 2 | flooding threads in `bench_accept_flood` |
+//! | `VOLTO_BENCH_FLOOD_SECONDS` | 20 | length of the flood in `bench_accept_flood` |
+//! | `VOLTO_BENCH_FLOOD_WINDOW` | 64 | unanswered attempts one flooder may have |
+//! | `VOLTO_BENCH_FLOOD_ML_DSA` | 1 | 0 leaves out the ML-DSA-87 runs of `bench_accept_flood` |
+//! | `VOLTO_BENCH_TUNNEL_MBIT` | 200 | the tunnel's download rate in `bench_accept_flood`; 0 is as fast as it goes |
 
 // An argued exception to the package's `unsafe_code = "deny"`: `getrusage`, `getloadavg`, and on
-// macOS `pthread_mach_thread_np` and `thread_info`, called in `bench/measure.rs`, are raw libc FFI
-// because rustix wraps no equivalent, and each only returns a value or fills memory its one call
-// site reads once.
+// macOS `pthread_mach_thread_np` and `thread_info`, called in `bench/measure.rs`, and
+// `clock_gettime` in `bench/accept.rs`, are raw libc FFI because rustix wraps no equivalent, and
+// each only returns a value or fills memory its one call site reads once.
 #![allow(unsafe_code)]
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: every `as f64`
 // here renders a number this file counted itself.
@@ -117,6 +123,9 @@ mod gate;
 
 #[path = "bench/bauta.rs"]
 mod bauta;
+
+#[path = "bench/accept.rs"]
+mod accept;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
