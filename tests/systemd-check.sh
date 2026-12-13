@@ -16,7 +16,8 @@
 # The checks:
 #   0. The install with every first-install option makes the ECH key, the
 #      ML-DSA pair and the config with their owner and modes, and the report
-#      reads the ML-DSA fingerprint with the host's openssl.
+#      reads the ML-DSA fingerprint with the host's openssl. `systemd-analyze
+#      verify` prints no line that names the installed unit.
 #   1. `systemctl restart` returns 0, the service is active, and the UDP port
 #      is bound at the moment it returns.
 #   2. With NOTIFY_SOCKET unset by a drop-in, the start fails at the start
@@ -31,7 +32,8 @@
 #   6. With `WatchdogSec=0` in a drop-in the server's environment has
 #      NOTIFY_SOCKET and no WATCHDOG_USEC.
 #   7. The timer units that script/deploy.sh writes: `systemd-analyze verify`
-#      reports no refused setting in them, and with Type=oneshot put back it
+#      prints no line that names them, apart from the one for their ExecStart=
+#      path, which this runner does not have. With Type=oneshot put back it
 #      reports the refusal on systemd 255 and older, which shows that the check
 #      would have caught the unit of 2.5.0 and 2.6.0. Then the service, with a
 #      stand-in for the script and a short RestartSec from a drop-in: systemd
@@ -126,6 +128,16 @@ grep -qE '^ml-dsa cert: (sha256|SHA256) Fingerprint=([0-9A-F]{2}:){31}[0-9A-F]{2
     fail "the report has no ML-DSA fingerprint"
 grep -qF '  # ml_dsa_certificate_sha256 = "' <<<"$report" ||
     fail "the report has no bauta file with the ML-DSA pin"
+# Here, before any drop-in, so the unit judged is the tracked one as the
+# installer wrote it. `verify` exits 0 on a directive it does not know and
+# only prints a line, so any line that names the unit fails. Lines about the
+# runner's own units are left out: systemd 259 prints some for them.
+verified="$(systemd-analyze verify "/etc/systemd/system/$UNIT.service" 2>&1 || true)"
+printf '%s\n' "$verified"
+named="$(grep -E "(^|/)$UNIT\.service[: ]" <<<"$verified" || true)"
+[ -z "$named" ] ||
+    fail "systemd $SYSTEMD_VERSION: systemd-analyze verify prints these lines for $UNIT.service: $named"
+echo "systemd $SYSTEMD_VERSION: systemd-analyze verify prints no line for $UNIT.service"
 
 echo "==> 1. systemctl restart returns once the listener is bound"
 sudo systemctl restart "$UNIT" || fail "systemctl restart failed"
@@ -228,22 +240,30 @@ grep -q '^OnCalendar=' <<<"$timer_unit" ||
 
 # `systemd-analyze verify` loads the units the way the manager does and logs
 # what it refuses: the setting with "Refusing", and the start it then cannot
-# make with "bad unit file setting". Its exit status is not read, because it
-# also fails on the ExecStart= path, which does not exist on this runner. Only
-# lines that name these units count, since the units they pull in are the
-# runner's own. The units are written under their real names, so the timer
-# finds its service.
+# make with "bad unit file setting". It also logs a directive it ignores, and
+# then still loads the unit, so every line that names these units fails, not
+# only a refusal. Only lines that name them count, since the units they pull
+# in are the runner's own. The units are written under their real names, so
+# the timer finds its service.
+#
+# One line is left out, by its whole text: the one that says the ExecStart=
+# path is not executable. The script is not installed on this runner, so that
+# path does not exist, and the line says nothing about the unit's settings.
+# That missing path is also why the exit status of `verify` is not read.
 refusals='volto-deploy.*(Refusing|bad unit file setting)'
+exec_start="$(sed -n 's/^ExecStart=//p' <<<"$timer_service")"
+[ -n "$exec_start" ] || fail "the timer service read out of script/deploy.sh has no ExecStart"
+missing_path="volto-deploy.service: Command $exec_start is not executable: No such file or directory"
 verify_dir="$(mktemp -d)"
 control_dir="$(mktemp -d)"
 printf '%s\n' "$timer_service" >"$verify_dir/volto-deploy.service"
 printf '%s\n' "$timer_unit" >"$verify_dir/volto-deploy.timer"
 verified="$(systemd-analyze verify "$verify_dir/volto-deploy.service" "$verify_dir/volto-deploy.timer" 2>&1 || true)"
 printf '%s\n' "$verified"
-if grep -Eq "$refusals" <<<"$verified"; then
-    fail "systemd $SYSTEMD_VERSION refuses a setting of the timer's units: $(grep -E "$refusals" <<<"$verified")"
-fi
-echo "systemd $SYSTEMD_VERSION: systemd-analyze verify reports no refused setting in the timer's units"
+named="$(grep -F 'volto-deploy' <<<"$verified" | grep -vxF "$missing_path" || true)"
+[ -z "$named" ] ||
+    fail "systemd $SYSTEMD_VERSION: systemd-analyze verify prints these lines for the timer's units: $named"
+echo "systemd $SYSTEMD_VERSION: systemd-analyze verify prints no line for the timer's units but the one for the missing $exec_start"
 # The control: the same service with Type=oneshot, the type of 2.5.0 and 2.6.0.
 # systemd 255 and older refuse it, and the check above must see that refusal.
 printf '%s\n' "${timer_service/Type=exec/Type=oneshot}" >"$control_dir/volto-deploy.service"

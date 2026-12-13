@@ -112,9 +112,12 @@ jobs:
     # On the same host it then runs what tests/it_installer/ and tests/it_deploy/ check with a
     # stand-in for systemctl under a temporary root: `script/deploy.sh --enable-timer`, the load
     # state of the timer's units, a second run of the installer, a run that writes a new config
-    # beside the kept certificate, and last one run of the timer's service. Both runners have
-    # systemd 255, which refuses the timer service that 2.5.0 and 2.6.0 wrote.
-    name: installed (${{ matrix.target }})
+    # beside the kept certificate, and last one run of the timer's service. The ubuntu-24.04
+    # runners have systemd 255 and the ubuntu-22.04 runner has systemd 249; both refuse the timer
+    # service that 2.5.0 and 2.6.0 wrote.
+    #
+    # The name carries the runner, because the x86_64 target runs on two of them.
+    name: installed (${{ matrix.target }}, ${{ matrix.runner }})
     needs: build
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -126,6 +129,14 @@ jobs:
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-24.04-arm
+          # systemd 249, OpenSSL 3.0.2 and OpenSSH 8.9, which no other run reaches: the seccomp
+          # form of MemoryDenyWriteExecute=, the 249 system call lists and the 249 handling of
+          # ProcSubset=pid. GitHub fails jobs on this runner for a time on the brownout days
+          # 2027-03-23, 2027-03-30, 2027-04-06 and 2027-04-13, and retires it on 2027-04-17, so
+          # this entry leaves before 2027-03-23. It is here and not in ci.yml because the release
+          # gate reads ci.yml's run, where a brownout would hold a release for no defect.
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
     env:
       VOLTO_ADDR: 127.0.0.1:14443
       VOLTO_SNI: localhost
