@@ -18,6 +18,10 @@ name: Cross
 # and the unit are what it runs, and a source change is what can add a system
 # call the unit's filter refuses or a read of a `/proc` path the unit hides.
 #
+# The third job runs this checkout's `script/deploy.sh` against the two newest published releases:
+# a first install, a rollback, an update and a run with nothing to do. It builds nothing, and
+# `script/` in the filter is what runs it for a change to the script.
+#
 # `.github/actions/release-build/` is in the filter because it is the build
 # both workflows run, and `release.yml` because it chooses how that build is
 # called: a change to either is exactly the change this workflow exists to
@@ -404,3 +408,250 @@ jobs:
               ;;
             *) fail "volto-deploy.service ended with status $status" ;;
           esac
+
+  deployed:
+    # `script/deploy.sh` on a real systemd with real releases: the first install of the second
+    # newest server release (OLD), an update to the newest (NEW) that cannot start and is rolled
+    # back, the same update when it can start, and a run with nothing to do. tests/it_deploy/ makes
+    # the same decisions against a stand-in for systemctl and no network. The deploy.sh that runs is
+    # this checkout's in every step, by hand or as the timer's copy. The binaries, the installer of
+    # the first install and the service's unit are the releases'. The job builds nothing. It needs
+    # GitHub's release downloads, so a network failure fails it with the script's own line, and it
+    # is here and not in ci.yml, whose run the release gate reads.
+    name: deployed (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          # systemd 249, OpenSSL 3.0.2 and OpenSSH 8.9, the versions of the `installed` job's
+          # entry, here for the restart, the rollback and the signature check that ssh-keygen 8.9
+          # makes. GitHub fails jobs on this runner for a time on the brownout days 2027-03-23,
+          # 2027-03-30, 2027-04-06 and 2027-04-13, and retires it on 2027-04-17, so this entry
+          # leaves before 2027-03-23.
+          - runner: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # deploy.sh needs no token: it reads github.com/<repo>/releases/latest and the release's
+      # files, which are not API calls. The list of releases is an API call, and without a token the
+      # API answers 60 requests an hour per address, which runners share.
+      - name: Find the two newest server releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          # shellcheck disable=SC2016  # The pattern matches the text ${REPO:- in the script.
+          repo="$(sed -n 's/^REPO="\${REPO:-\([^}]*\)}".*/\1/p' script/deploy.sh)"
+          [ -n "$repo" ] || fail "script/deploy.sh names no default REPO"
+          mapfile -t tags < <(gh api --paginate "repos/$repo/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
+            grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V)
+          [ "${#tags[@]}" -ge 2 ] || fail "$repo has fewer than two published server releases: ${tags[*]}"
+          new="${tags[-1]}"
+          old="${tags[-2]}"
+          # The timer's run installs the release marked latest, and the steps below expect NEW there.
+          latest="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
+          [ "$latest" = "$new" ] || fail "the release marked latest is $latest and the newest is $new"
+          { echo "RELEASES_REPO=$repo"; echo "OLD=$old"; echo "NEW=$new"; } >>"$GITHUB_ENV"
+          echo "releases: OLD=$old, NEW=$new (marked latest), from $repo"
+
+      # The one-line install of docs/deployment.md, with a fixed name and a port of the job's own.
+      # On a bare host deploy.sh runs the installer and the binary of the release it downloads. The
+      # installer runs ufw only when ufw is active, and the runner's is left as the image has it.
+      - name: Install OLD on the bare runner with this checkout's deploy.sh
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          systemctl --version | awk 'NR == 1'
+          [ ! -e /etc/volto ] && [ ! -e /usr/local/bin/volto ] || fail "the runner already has a volto install"
+          status=0
+          sudo script/deploy.sh --tag "$OLD" --enable-timer --sni localhost --port 14443 --username ci 2>&1 |
+            tee "$RUNNER_TEMP/install.txt" || status=$?
+          out="$(cat "$RUNNER_TEMP/install.txt")"
+          [ "$status" != 75 ] || fail "status 75, a network failure: $(grep -m 1 '^error: ' <<<"$out" || true)"
+          [ "$status" = 0 ] || fail "the install of $OLD ended with status $status"
+          for line in '==> no existing install, running the bundled self-signed installer' \
+            '  SHA256SUMS is signed by the release key' '  checksum verified against SHA256SUMS'; do
+            grep -qxF "$line" <<<"$out" || fail "the install printed no line: $line"
+          done
+          installed="$(/usr/local/bin/volto --version | awk '{ print $2 }')"
+          [ "$installed" = "${OLD#v}" ] || fail "the installed binary reports $installed and not ${OLD#v}"
+          [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active after the install"
+          # A run that downloaded a signed release installs that release's copy of the script.
+          released="$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/$RELEASES_REPO/$OLD/script/deploy.sh" |
+            sha256sum)" || fail "could not fetch script/deploy.sh of $OLD"
+          [ "$(sha256sum </usr/local/sbin/volto-deploy)" = "$released" ] ||
+            fail "/usr/local/sbin/volto-deploy is not the copy $OLD carries"
+          echo "install: $OLD installed by this checkout's deploy.sh after its signature and checksum checks, volto active, the timer's copy is the one $OLD carries"
+
+      # The timer runs the installed copy, which is now OLD's. A run by hand from a file installs that
+      # file as the copy, so after this run the timer's service runs this checkout's script.
+      - name: A run by hand puts this checkout's script in the timer's place
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          status=0
+          sudo script/deploy.sh --tag "$OLD" 2>&1 | tee "$RUNNER_TEMP/by-hand.txt" || status=$?
+          [ "$status" = 0 ] || fail "the run by hand ended with status $status"
+          grep -qxF "  volto ${OLD#v} is already deployed and intact ($OLD), nothing to do" "$RUNNER_TEMP/by-hand.txt" ||
+            fail "the run by hand did not find $OLD deployed and intact"
+          cmp -s script/deploy.sh /usr/local/sbin/volto-deploy || fail "the timer's copy is not this checkout's script"
+          for unit in volto-deploy.service volto-deploy.timer; do
+            state="$(systemctl show -p LoadState --value "$unit")"
+            [ "$state" = loaded ] || fail "systemd does not load $unit: LoadState=$state"
+          done
+          [ "$(systemctl is-active volto-deploy.timer || true)" = active ] || fail "volto-deploy.timer is not active"
+          echo "by hand: nothing to do for $OLD, the timer's copy is this checkout's script, both timer units loaded, the timer active"
+
+      # The drop-in fails every start whose binary does not report OLD, so the update to NEW fails
+      # at its restart, which is how a release that does not start fails, and deploy.sh rolls it
+      # back. The check runs outside the unit's sandbox (`+`), which this step does not test. The
+      # update runs as the timer's service, the path a host takes.
+      - name: An update that cannot start is rolled back
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          old="${OLD#v}"
+          new="${NEW#v}"
+          sudo mkdir -p /etc/systemd/system/volto.service.d
+          sudo tee /etc/systemd/system/volto.service.d/only-old.conf <<EOF
+          [Service]
+          ExecStartPre=+/bin/sh -c '/usr/local/bin/volto --version | grep -qxF "volto $old"'
+          EOF
+          sudo systemctl daemon-reload
+          sudo systemctl restart volto || fail "volto does not start with the drop-in and $OLD"
+          binary="$(sha256sum </usr/local/bin/volto)"
+          unit="$(sha256sum </etc/systemd/system/volto.service)"
+          copy="$(sha256sum </usr/local/sbin/volto-deploy)"
+          exited="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
+          since="$(date +%s)"
+          # The start's status is not read: a run that exits at once can fail it. The run has ended
+          # when the main process has an exit time other than the one before the start.
+          sudo systemctl start volto-deploy.service || true
+          deadline=$((SECONDS + 600))
+          while :; do
+            now="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
+            [ "$now" = 0 ] || [ "$now" = "$exited" ] || break
+            [ "$SECONDS" -lt "$deadline" ] || fail "the run of volto-deploy.service had not ended after 600 s"
+            sleep 1
+          done
+          for _ in $(seq 1 25); do
+            journal="$(sudo journalctl -u volto-deploy.service --since "@$since" --no-pager -o cat)"
+            grep -q '^error: ' <<<"$journal" && break
+            sleep 0.2
+          done
+          printf '%s\n' "$journal"
+          systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus volto-deploy.service
+          status="$(systemctl show -p ExecMainStatus --value volto-deploy.service)"
+          [ "$status" != 75 ] || fail "status 75, a network failure: $(grep -m 1 '^error: ' <<<"$journal" || true)"
+          [ "$status" = 1 ] || fail "the update that cannot start ended with status $status and not 1"
+          # RestartForceExitStatus= names 75 alone, so the service is failed and not waiting to run again.
+          sub="$(systemctl show -p SubState --value volto-deploy.service)"
+          [ "$sub" = failed ] || fail "after status 1 volto-deploy.service is $sub and not failed"
+          for line in '  SHA256SUMS is signed by the release key' "  /etc/volto/config.toml loads on volto $new" \
+            "==> updating volto $old -> $new" \
+            "error: installing volto $new failed; restored the previous binary and unit -- see: journalctl -u volto -e"; do
+            grep -qxF "$line" <<<"$journal" || fail "the run printed no line: $line"
+          done
+          installed="$(/usr/local/bin/volto --version | awk '{ print $2 }')"
+          [ "$installed" = "$old" ] || fail "after the rollback the binary reports $installed and not $old"
+          [ "$(sha256sum </usr/local/bin/volto)" = "$binary" ] || fail "the binary is not the one from before the update"
+          [ "$(sha256sum </etc/systemd/system/volto.service)" = "$unit" ] || fail "the unit is not the one from before the update"
+          # put_back copies each .prev back and keeps it, so both still hold what the update replaced.
+          [ "$(sha256sum </usr/local/bin/volto.prev)" = "$binary" ] || fail "volto.prev is not the binary from before the update"
+          [ "$(sha256sum </etc/systemd/system/volto.service.prev)" = "$unit" ] ||
+            fail "volto.service.prev is not the unit from before the update"
+          for file in /usr/local/bin/volto.new /etc/systemd/system/volto.service.new; do
+            [ ! -e "$file" ] || fail "$file is left behind"
+          done
+          # The run ended before the timer's part, so the copy it would refresh is untouched.
+          [ "$(sha256sum </usr/local/sbin/volto-deploy)" = "$copy" ] || fail "the failed run replaced the timer's copy"
+          [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active after the rollback"
+          [ "$(systemctl is-active volto-deploy.timer || true)" = active ] || fail "the timer is not active after the failed run"
+          echo "rollback: the update to $NEW failed at its restart, status 1 and not run again, $OLD restored with both .prev files kept and no .new file, volto active, the timer active"
+
+      - name: The same update succeeds when NEW can start
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          old="${OLD#v}"
+          new="${NEW#v}"
+          sudo rm /etc/systemd/system/volto.service.d/only-old.conf
+          sudo systemctl daemon-reload
+          cmp -s script/deploy.sh /usr/local/sbin/volto-deploy || fail "the timer's copy is not this checkout's script"
+          binary="$(sha256sum </usr/local/bin/volto)"
+          pid="$(systemctl show -p MainPID --value volto)"
+          exited="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
+          since="$(date +%s)"
+          sudo systemctl start volto-deploy.service || true
+          deadline=$((SECONDS + 600))
+          while :; do
+            now="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
+            [ "$now" = 0 ] || [ "$now" = "$exited" ] || break
+            [ "$SECONDS" -lt "$deadline" ] || fail "the run of volto-deploy.service had not ended after 600 s"
+            sleep 1
+          done
+          for _ in $(seq 1 25); do
+            journal="$(sudo journalctl -u volto-deploy.service --since "@$since" --no-pager -o cat)"
+            grep -Eq '^(error: |==> done$)' <<<"$journal" && break
+            sleep 0.2
+          done
+          printf '%s\n' "$journal"
+          systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus volto-deploy.service
+          status="$(systemctl show -p ExecMainStatus --value volto-deploy.service)"
+          [ "$status" != 75 ] || fail "status 75, a network failure: $(grep -m 1 '^error: ' <<<"$journal" || true)"
+          [ "$status" = 0 ] || fail "the update ended with status $status: $(grep -m 1 '^error: ' <<<"$journal" || true)"
+          for line in '  SHA256SUMS is signed by the release key' '  checksum verified against SHA256SUMS' \
+            "  /etc/volto/config.toml loads on volto $new" "==> updating volto $old -> $new" "  volto $new is running"; do
+            grep -qxF "$line" <<<"$journal" || fail "the run printed no line: $line"
+          done
+          installed="$(/usr/local/bin/volto --version | awk '{ print $2 }')"
+          [ "$installed" = "$new" ] || fail "after the update the binary reports $installed and not $new"
+          [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active after the update"
+          now_pid="$(systemctl show -p MainPID --value volto)"
+          [ "$now_pid" != 0 ] && [ "$now_pid" != "$pid" ] || fail "volto was not restarted: main PID $now_pid, was $pid"
+          kept="$(/usr/local/bin/volto.prev --version | awk '{ print $2 }')"
+          [ "$kept" = "$old" ] && [ "$(sha256sum </usr/local/bin/volto.prev)" = "$binary" ] ||
+            fail "volto.prev reports $kept and is not the binary from before the update"
+          # A run that installed a signed release installs that release's copy of the script.
+          released="$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/$RELEASES_REPO/$NEW/script/deploy.sh" |
+            sha256sum)" || fail "could not fetch script/deploy.sh of $NEW"
+          [ "$(sha256sum </usr/local/sbin/volto-deploy)" = "$released" ] ||
+            fail "/usr/local/sbin/volto-deploy is not the copy $NEW carries"
+          for unit in volto-deploy.service volto-deploy.timer; do
+            state="$(systemctl show -p LoadState --value "$unit")"
+            [ "$state" = loaded ] || fail "systemd does not load $unit: LoadState=$state"
+          done
+          echo "update: $OLD -> $NEW by the timer's service running this checkout's script, status 0, volto active under main PID $now_pid (was $pid), volto.prev reports $old, the timer's copy is the one $NEW carries"
+
+      # By hand from the checkout and without --tag, so the script looks up the latest release as
+      # the timer does, and finds it installed.
+      - name: A run with nothing to do changes nothing
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          binary="$(sha256sum </usr/local/bin/volto)"
+          pid="$(systemctl show -p MainPID --value volto)"
+          status=0
+          sudo script/deploy.sh 2>&1 | tee "$RUNNER_TEMP/nothing.txt" || status=$?
+          out="$(cat "$RUNNER_TEMP/nothing.txt")"
+          [ "$status" != 75 ] || fail "status 75, a network failure: $(grep -m 1 '^error: ' <<<"$out" || true)"
+          [ "$status" = 0 ] || fail "the run ended with status $status"
+          grep -qxF "  volto ${NEW#v} is already deployed and intact ($NEW), nothing to do" <<<"$out" ||
+            fail "the run did not find $NEW deployed and intact"
+          [ "$(sha256sum </usr/local/bin/volto)" = "$binary" ] || fail "the run changed the binary"
+          [ "$(systemctl show -p MainPID --value volto)" = "$pid" ] || fail "the run restarted volto"
+          # A run from a file puts that file in the timer's place, as the step after the install showed.
+          cmp -s script/deploy.sh /usr/local/sbin/volto-deploy || fail "the timer's copy is not this checkout's script"
+          echo "nothing to do: $NEW is the latest release and installed, binary and main PID $pid unchanged, the timer's copy is this checkout's script again"
+
+      - name: What the host shows after a failure
+        if: failure()
+        run: |
+          systemctl status volto volto-deploy.service volto-deploy.timer --no-pager --full || true
+          sudo journalctl -u volto -u volto-deploy.service --no-pager -n 300 || true
+          ls -l /usr/local/bin/ /usr/local/sbin/ /etc/systemd/system/volto* || true
