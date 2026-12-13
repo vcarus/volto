@@ -186,21 +186,36 @@ jobs:
           echo "volto-deploy.service: ExecMainStartTimestampMonotonic=$started"
           [ "$started" = 0 ] || fail "enabling volto-deploy.timer started volto-deploy.service"
           systemctl list-timers --all --no-pager volto-deploy.timer
-          # As for the service's unit below: `verify` exits 0 on a directive it does not know.
+          # `verify` exits 0 on a directive it does not know and only prints a line, so every line
+          # that names these units fails. It also prints lines about the runner's own units, such as
+          # one it cannot open as this user on systemd 249. Those say nothing about ours, so they are
+          # printed and not judged. The exit status is printed and not judged either, because it
+          # does not say which unit a fault is in.
+          verified=0
           report="$(systemd-analyze verify /etc/systemd/system/volto-deploy.service \
-            /etc/systemd/system/volto-deploy.timer 2>&1)"
+            /etc/systemd/system/volto-deploy.timer 2>&1)" || verified=$?
           printf '%s\n' "$report"
-          [ -z "$report" ] || fail "systemd-analyze verify reports the lines above for the timer's units"
-          echo "systemd-analyze verify: no output for volto-deploy.service and volto-deploy.timer"
+          echo "systemd-analyze verify exited with status $verified"
+          named="$(grep -F 'volto-deploy' <<<"$report" || true)"
+          [ -z "$named" ] || fail "systemd-analyze verify prints these lines for the timer's units: $named"
+          echo "systemd-analyze verify: no line names volto-deploy.service or volto-deploy.timer"
 
       - name: systemd accepts every directive of the unit
         run: |
           set -euo pipefail
-          # `verify` prints a line for a directive this systemd does not know
-          # and still exits 0, so any output fails.
-          report="$(systemd-analyze verify /etc/systemd/system/volto.service 2>&1)"
+          # `verify` prints a line for a directive this systemd does not know and still exits 0, so
+          # every line that names the unit fails. Lines about the runner's own units are printed and
+          # left out, for the reason the timer's step above gives.
+          verified=0
+          report="$(systemd-analyze verify /etc/systemd/system/volto.service 2>&1)" || verified=$?
           printf '%s\n' "$report"
-          [ -z "$report" ]
+          echo "systemd-analyze verify exited with status $verified"
+          named="$(grep -E '(^|/)volto\.service[: ]' <<<"$report" || true)"
+          if [ -n "$named" ]; then
+            echo "::error::systemd-analyze verify prints these lines for volto.service: $named" >&2
+            exit 1
+          fi
+          echo "systemd-analyze verify: no line names volto.service"
 
       - name: The process runs inside the unit's sandbox
         run: |
@@ -337,11 +352,21 @@ jobs:
           job_binary="$(sha256sum <volto)"
           version="$(./volto --version | awk '{ print $2 }')"
           since="$(date +%s)"
-          waited=0
-          sudo timeout 600 systemctl start --wait volto-deploy.service || waited=$?
-          [ "$waited" != 124 ] || fail "the run of volto-deploy.service had not ended after 600 s"
+          # Not `systemctl start --wait`, which returns when the unit is inactive or failed. After
+          # status 75 the unit passes through failed on its way to auto-restart, and before systemd
+          # 254 that passing state had no substate of its own. Whether a waiting client sees it on
+          # 249 is not checked, and a client that misses it waits until the next run, 10 minutes on.
+          # The main process's exit time does not depend on it: a unit never started has none, and
+          # a run that has ended has one. A run that exits at once can fail the start, so the
+          # start's status is not read.
+          sudo systemctl start volto-deploy.service || true
+          deadline=$((SECONDS + 600))
+          until [ "$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)" != 0 ]; do
+            [ "$SECONDS" -lt "$deadline" ] || fail "the run of volto-deploy.service had not ended after 600 s"
+            sleep 1
+          done
           status="$(systemctl show -p ExecMainStatus --value volto-deploy.service)"
-          # The script's last lines can reach the journal after systemctl has returned.
+          # The script's last lines can reach the journal after its process has exited.
           for _ in $(seq 1 25); do
             journal="$(sudo journalctl -u volto-deploy.service --since "@$since" --no-pager -o cat)"
             grep -Eq '^(error: |==> done$)' <<<"$journal" && break
