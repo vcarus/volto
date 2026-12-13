@@ -196,8 +196,9 @@ async fn asked_at(flow: &Flow, repairs: u8) -> Instant {
 }
 
 /// A client's loop on a loopback request stream, on tokio's clock paused from its start: its flow,
-/// and the task, which holds the connection and both halves of the stream.
-async fn paused_client_loop() -> (Arc<Flow>, tokio::task::JoinHandle<()>) {
+/// and the task, which holds the connection and both halves of the stream and returns why the loop
+/// ended.
+async fn paused_client_loop() -> (Arc<Flow>, tokio::task::JoinHandle<&'static str>) {
     let (flow, task, _) = paused_client_loop_in(&Flows::for_tests()).await;
     (flow, task)
 }
@@ -205,7 +206,7 @@ async fn paused_client_loop() -> (Arc<Flow>, tokio::task::JoinHandle<()>) {
 /// [`paused_client_loop`] with its flow in `flows`, and the server's address.
 async fn paused_client_loop_in(
     flows: &Flows,
-) -> (Arc<Flow>, tokio::task::JoinHandle<()>, SocketAddr) {
+) -> (Arc<Flow>, tokio::task::JoinHandle<&'static str>, SocketAddr) {
     let (connection, quic, mut server) = pair(true).await;
     let ((mut writer, mut reader), server_halves) = tokio::time::timeout(TIMEOUT, async {
         tokio::join!(requested(&connection), answered(&mut server))
@@ -214,13 +215,17 @@ async fn paused_client_loop_in(
     .expect("the request in time");
     let flow = Arc::new(flows.join(5, 6).expect("a free number"));
     let remote = quic.remote_address();
+    // The paused clock can jump ahead while a loopback packet is still in flight, so quinn's
+    // timers can fire early. Only its idle timeout can end the connection, and at 30 s, with no
+    // keep-alive, it lies past the virtual time of every test here. An early probe timeout only
+    // sends a packet again.
     tokio::time::pause();
     let task = tokio::spawn({
         let flow = flow.clone();
         async move {
             let _held = (connection, server, server_halves);
             let mut stream = Control::new(&mut writer, &mut reader, &quic);
-            stream.run(End::Client(CEILING), &flow).await;
+            stream.run(End::Client(CEILING), &flow).await
         }
     });
     (flow, task, remote)
@@ -258,6 +263,12 @@ async fn a_forgotten_address_is_not_taken_back_at_a_later_tick() {
     flows.forget_peer(remote);
     tokio::time::sleep(PERIOD * 3).await;
     assert!(flows.by_peer(remote).is_none());
+    // A loop that had ended would hold the assertion above with no later tick run. The reason it
+    // gives says why it ended.
+    if task.is_finished() {
+        let ended = task.await.expect("the loop's task");
+        panic!("the loop ended before its later ticks: {ended}");
+    }
     task.abort();
 }
 
