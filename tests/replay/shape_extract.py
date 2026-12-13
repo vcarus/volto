@@ -227,6 +227,7 @@ REASONS = {
     "peer_close": "peer_close",
     "drained": "drained",
     "evicted": "evicted",
+    "receive_budget": "receive_budget",
     "grace_expired": "server_shutdown",
 }
 
@@ -237,6 +238,7 @@ OUTCOMES = (
     "peer_close",
     "drained",
     "evicted",
+    "receive_budget",
     "server_shutdown",
     "unrecorded",
     "server_violation",

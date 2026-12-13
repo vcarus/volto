@@ -570,7 +570,9 @@ impl Server {
 
                 // During the handshake there is no connection to report on, and the line
                 // `over_budget` writes is the only one.
-                spent = over_budget(&quic, &authenticated) => established.map(|_| graded(spent)),
+                () = over_budget(&quic, &authenticated) => {
+                    established.map(|_| Ok(CloseReason::ReceiveBudget))
+                }
 
                 closed = async {
                     let peer = establish(&quic, handshaken, handshake_deadline, remote).await?;
@@ -713,7 +715,9 @@ fn handshake_deadline(limits: &Limits) -> Duration {
 /// that opens the connection.
 ///
 /// Returns the peer's address, or `None` for a handshake that failed or lapsed, which is logged
-/// here. [`Server::serve`] says why the deadline is one idle timeout.
+/// here. [`Server::serve`] says why the deadline is one idle timeout. A handshake that completed is
+/// served as one even when the peer has closed the connection already ([`completed`]): its closing
+/// line then reports the close.
 async fn establish(
     quic: &quicapi::Connection,
     handshaken: quicapi::ZeroRttAccepted,
@@ -721,7 +725,7 @@ async fn establish(
     remote: SocketAddr,
 ) -> Option<SocketAddr> {
     // `handshaken` resolves when the handshake ends either way, to `false` for a completed one too,
-    // since the server accepts no 0-RTT. The close reason says which.
+    // since the server accepts no 0-RTT.
     if tokio::time::timeout(deadline, handshaken).await.is_err() {
         // Routine, and logged at DEBUG like a failed handshake: a flood is exactly when this fires.
         debug!(
@@ -731,38 +735,48 @@ async fn establish(
         );
         return None;
     }
-    if let Some(error) = quic.close_reason() {
-        handshake_failed(remote, error);
+    let Some(handshake) = completed(quic) else {
+        // The handshake ended without completing, so the connection is closed and has a reason.
+        if let Some(error) = quic.close_reason() {
+            handshake_failed(remote, error);
+        }
         return None;
-    }
+    };
 
     // Behind a UDP relay this is the relay's address.
     let peer = quic.remote_address();
-    let handshake = quic
-        .handshake_data()
-        .and_then(|data| data.downcast::<HandshakeData>().ok());
-    let handshake = handshake.as_deref();
-    let alpn = handshake
-        .and_then(|data| data.protocol.as_deref())
-        .map(String::from_utf8_lossy);
+    let alpn = handshake.protocol.as_deref().map(String::from_utf8_lossy);
     // The inner name when ECH was accepted.
-    let server_name = handshake.and_then(|data| data.server_name.as_deref());
+    let server_name = handshake.server_name.as_deref();
     info!(
         log_id = "7l4svyo3",
         remote = %peer,
         alpn = %crate::logfmt::or_dash(alpn),
         server_name = %crate::logfmt::or_dash(server_name),
         // Whether this handshake used ECH. The startup line's `ech=` says whether a key is loaded.
-        ech = handshake.is_some_and(|data| data.ech_accepted),
+        ech = handshake.ech_accepted,
         // Every group the server accepts is post-quantum (D137), so this says which one a client
         // chose.
-        group = %crate::logfmt::or_dash(handshake.and_then(|data| data.group)),
+        group = %crate::logfmt::or_dash(handshake.group),
         // At this point the estimate comes from the handshake samples alone; the close logs carry
         // the lifetime smoothed value.
         rtt_ms = quic.rtt().as_millis(),
         "connection established"
     );
     Some(peer)
+}
+
+/// What the TLS handshake of `quic` reports, once it has completed.
+///
+/// `None` until the server has verified the client's Finished, and for a handshake that failed.
+/// Read from the TLS session, whose completion a close does not undo, and not from the close
+/// reason: a client that connects and closes at once sends its Finished and its close together, and
+/// both can be read before the connection's task runs. A key export would not do either: libssl
+/// allows one from the server's Finished on, a round trip before the client's.
+fn completed(quic: &quicapi::Connection) -> Option<Box<HandshakeData>> {
+    quic.handshake_data()
+        .and_then(|data| data.downcast::<HandshakeData>().ok())
+        .filter(|data| data.complete)
 }
 
 /// Logs a QUIC handshake that failed.
@@ -787,19 +801,15 @@ fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError) {
 const RECEIVE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Closes a connection that has received more than [`UNAUTHENTICATED_RECEIVE_BUDGET`] before a
-/// request on it authenticated, and returns the error `conn::handle` returns for a quiet close.
-/// Once a request has authenticated it never returns and reads nothing.
+/// request on it authenticated, and returns once it has. Once a request has authenticated it never
+/// returns and reads nothing.
 ///
 /// Read on an interval because no event of this crate sees every byte: a datagram quinn cannot
 /// decrypt, or one whose data quinn holds already, wakes nothing here. The close is the one D76's
-/// silence bound makes: `H3_NO_ERROR`, a DEBUG line, and the closing line's idle grading, since the
-/// peer broke no rule of the protocol. Before the handshake completes quinn sends it as
-/// `APPLICATION_ERROR` with no reason (RFC 9000 §10.2.3).
-async fn over_budget(
-    quic: &quicapi::Connection,
-    authenticated: &AuthGate,
-) -> h3api::ConnectionError {
-    const REASON: &str = "received too much before a request authenticated";
+/// silence bound makes, `H3_NO_ERROR` and a DEBUG line, since the peer broke no rule of the
+/// protocol; the closing line names it [`CloseReason::ReceiveBudget`]. Before the handshake
+/// completes quinn sends it as `APPLICATION_ERROR` with no reason (RFC 9000 §10.2.3).
+async fn over_budget(quic: &quicapi::Connection, authenticated: &AuthGate) {
     loop {
         if authenticated.is_open() {
             return std::future::pending().await;
@@ -813,9 +823,11 @@ async fn over_budget(
                 budget_bytes = UNAUTHENTICATED_RECEIVE_BUDGET,
                 "closing a connection that received more than its budget before authenticating"
             );
-            let code = h3api::Code::H3_NO_ERROR;
-            quic.close(h3api::varint(code), REASON.as_bytes());
-            return h3api::ConnectionError::Local(h3api::Violation::connection(code, REASON));
+            quic.close(
+                h3api::varint(h3api::Code::H3_NO_ERROR),
+                b"received too much before a request authenticated",
+            );
+            return;
         }
         tokio::time::sleep(RECEIVE_CHECK_INTERVAL).await;
     }

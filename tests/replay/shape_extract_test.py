@@ -384,6 +384,7 @@ class CloseOutcome(unittest.TestCase):
         ({"reason": '"peer_close"'}, "peer_close"),
         ({"reason": '"drained"'}, "drained"),
         ({"reason": '"evicted"'}, "evicted"),
+        ({"reason": '"receive_budget"'}, "receive_budget"),
         ({"reason": '"grace_expired"'}, "server_shutdown"),
         ({"idle": "true"}, "idle"),
         ({"idle": "false"}, "peer_close"),

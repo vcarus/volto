@@ -767,15 +767,15 @@ impl JointTable {
 ///   nearest the replay may send.
 /// * `server_violation` and `other_error` are endings the replay cannot make the server produce;
 ///   the client closes cleanly instead.
-/// * `evicted` and `unrecorded` are a client that went quiet as far as the replay can tell: an
-///   evicted connection never authenticated, which the replay's client always does, and an
-///   unrecorded one has no reason at all.
+/// * `evicted`, `receive_budget` and `unrecorded` are a client that went quiet as far as the replay
+///   can tell: an evicted connection and one closed for its receive budget never authenticated,
+///   which the replay's client always does, and an unrecorded one has no reason at all.
 fn ending_of(outcome: &str) -> Ending {
     match outcome {
         "protocol_violation" => Ending::ProtocolViolation,
         "peer_close" | "peer_error" | "server_violation" | "other_error" => Ending::PeerClose,
         "drained" | "server_shutdown" => Ending::Outlive,
-        "idle" | "evicted" | "unrecorded" => Ending::Idle,
+        "idle" | "evicted" | "receive_budget" | "unrecorded" => Ending::Idle,
         other => panic!(
             "the profile names the outcome `{other}`, which the planner has no ending for: \
              give it an arm in `ending_of` and a name in `OUTCOMES` in shape_extract.py"
@@ -1097,6 +1097,7 @@ mod tests {
         let expected = [
             ("idle", Ending::Idle),
             ("evicted", Ending::Idle),
+            ("receive_budget", Ending::Idle),
             ("unrecorded", Ending::Idle),
             ("peer_close", Ending::PeerClose),
             ("peer_error", Ending::PeerClose),

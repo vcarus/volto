@@ -22,6 +22,9 @@ pub(super) enum CloseReason {
     Drained,
     /// The peer went silent and the idle timeout expired.
     Idle,
+    /// The connection received more than [`super::UNAUTHENTICATED_RECEIVE_BUDGET`] before a request
+    /// on it authenticated, and this endpoint closed it.
+    ReceiveBudget,
     /// The peer closed the connection cleanly: an application close with code 0 or `H3_NO_ERROR`,
     /// or a transport close with `NO_ERROR`.
     PeerClosed,
@@ -111,6 +114,7 @@ impl CloseReason {
             Self::Evicted => "evicted",
             Self::Drained => "drained",
             Self::Idle => "idle",
+            Self::ReceiveBudget => "receive_budget",
             Self::PeerClosed => "peer_close",
             Self::GraceExpired => "grace_expired",
         }

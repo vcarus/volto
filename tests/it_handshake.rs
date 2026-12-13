@@ -111,6 +111,33 @@ async fn an_ordinary_client_is_untouched_by_the_deadline() {
     echoes(&mut tunnel, b"payload").await;
 }
 
+/// A client that closes the moment its handshake completes is logged as a connection: the line
+/// that opens one, and the closing line of a peer's clean close.
+///
+/// The client's Finished leaves before its close, and the server may read the two in one receive
+/// or in two. The test holds in both orders, because the TLS handshake completed in both.
+#[tokio::test]
+async fn a_client_that_closes_as_its_handshake_completes_is_logged_as_a_connection() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let mark = log.mark();
+    let server = TestServer::start().await;
+    let endpoint = client_endpoint(&server.ca, &["h3"]);
+    let connection = finish_connect(&endpoint, server.addr)
+        .await
+        .expect("the handshake completes");
+    connection.close(quicapi::VarInt::from_u32(0), b"");
+
+    let client = endpoint.local_addr().expect("the client's address");
+    log.wait_for_own_line(mark, client, &[" INFO ", "connection established"])
+        .await;
+    log.wait_for_own_line(
+        mark,
+        client,
+        &[" INFO ", "connection closed", "reason=\"peer_close\""],
+    )
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // D76: an unauthenticated connection may not sit on a slot for ever
 // ---------------------------------------------------------------------------
@@ -459,10 +486,17 @@ async fn a_connection_that_receives_more_than_its_budget_unauthenticated_is_clos
 
     let reason = close_reason(&connection, H3_NO_ERROR, Duration::from_secs(10)).await;
     assert_eq!(reason, "received too much before a request authenticated");
+    let client = endpoint.local_addr().expect("the client's address");
     log.wait_for_own_line(
         mark,
-        endpoint.local_addr().expect("the client's address"),
+        client,
         &["closing a connection that received more than its budget before authenticating"],
+    )
+    .await;
+    log.wait_for_own_line(
+        mark,
+        client,
+        &[" INFO ", "connection closed", "reason=\"receive_budget\""],
     )
     .await;
 }

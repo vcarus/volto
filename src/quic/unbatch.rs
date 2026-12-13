@@ -97,7 +97,9 @@ impl Held {
         let mut chunks = self.buffers.chunks_mut(self.entry);
         let mut bufs: [IoSliceMut<'_>; BATCH_SIZE] =
             std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
-        self.filled = std::task::ready!(inner.poll_recv(cx, &mut bufs, &mut self.metas))?;
+        // No more than the buffers passed down, since `hand_up` indexes them by this count.
+        self.filled =
+            std::task::ready!(inner.poll_recv(cx, &mut bufs, &mut self.metas))?.min(bufs.len());
         self.next = 0;
         self.offset = 0;
         Poll::Ready(Ok(()))
@@ -459,6 +461,48 @@ mod tests {
             if up.is_none() {
                 break;
             }
+        }
+    }
+
+    /// A socket that answers more datagrams than the buffers it was given is held to those buffers,
+    /// and the next call receives again.
+    #[test]
+    fn a_count_past_the_buffers_passed_down_is_clamped_to_them() {
+        let layer = unbatched(Arc::new(Overcounting));
+        for _ in 0..2 {
+            let up = receive(&*layer, BATCH_SIZE).expect("ready");
+            assert_eq!(up.len(), BATCH_SIZE);
+        }
+    }
+
+    /// A socket that answers one more datagram than the buffers it is given, and fills none.
+    #[derive(Debug)]
+    struct Overcounting;
+
+    impl AsyncUdpSocket for Overcounting {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unimplemented!()
+        }
+
+        fn try_send(&self, _: &Transmit) -> io::Result<()> {
+            unimplemented!()
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            bufs: &mut [IoSliceMut<'_>],
+            _: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bufs.len() + 1))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            unimplemented!()
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            SEGMENTS
         }
     }
 

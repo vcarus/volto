@@ -598,6 +598,7 @@ impl crypto::Session for Session {
             return None;
         }
         Some(Box::new(HandshakeData {
+            complete: !self.handshaking,
             protocol: self.alpn().map(<[u8]>::to_vec),
             server_name: self.sni(),
             ech_accepted: self.ech_accepted(),

@@ -399,3 +399,67 @@ async fn a_fired_trigger_ends_the_accept_loop_as_a_shutdown() {
         .expect("the accept loop task");
     assert_eq!(stopped, Stopped::Shutdown);
 }
+
+/// A client on quinn's rustls provider that trusts the certificate in the PEM file `cert` alone.
+fn client_trusting(cert: &Path) -> quicapi::ClientConfig {
+    use rustls::pki_types::pem::PemObject as _;
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from_pem_file(cert).expect("read the certificate"))
+        .expect("trust the certificate");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    quicapi::ClientConfig::new(Arc::new(
+        quicapi::crypto::QuicClientConfig::try_from(crypto).expect("quic tls"),
+    ))
+}
+
+/// The server's side of one handshake from `client` to `bound`, taken as `serve` takes it, once
+/// the handshake has ended and the connection has closed. A client whose handshake completes closes
+/// the connection at once.
+async fn ended_handshake(bound: &Bound, client: quicapi::ClientConfig) -> quicapi::Connection {
+    let addr = bound.server.local_addr().expect("the server's address");
+    let endpoint = quicapi::Endpoint::client("127.0.0.1:0".parse().expect("bind address"))
+        .expect("client endpoint");
+    let connecting = endpoint
+        .connect_with(client, addr, "localhost")
+        .expect("start connecting");
+    let incoming = bound.server.endpoint.accept().await.expect("an arrival");
+    let Ok((quic, handshaken)) = incoming.accept().expect("accepted").into_0rtt() else {
+        panic!("`into_0rtt` succeeds on a server");
+    };
+    if let Ok(connection) = connecting.await {
+        connection.close(0u32.into(), b"");
+    }
+    handshaken.await;
+    tokio::time::timeout(Duration::from_secs(10), quic.closed())
+        .await
+        .expect("the connection closes");
+    quic
+}
+
+/// A handshake that completed stays completed after the peer has closed the connection.
+#[tokio::test]
+async fn a_completed_handshake_stays_completed_after_the_peer_closes() {
+    let bound = bound_server("");
+    let quic = ended_handshake(&bound, client_trusting(&bound.minted.cert)).await;
+    assert_eq!(
+        quic.close_reason(),
+        Some(quicapi::application_closed(0, ""))
+    );
+    assert!(completed(&quic).is_some());
+}
+
+/// A handshake the client refused never completed, although the server sent its Finished.
+#[tokio::test]
+async fn a_handshake_the_client_refused_never_completed() {
+    let bound = bound_server("");
+    let other = Minted::new(&["localhost"], &rcgen::PKCS_ECDSA_P256_SHA256);
+    let quic = ended_handshake(&bound, client_trusting(&other.cert)).await;
+    assert!(completed(&quic).is_none());
+}

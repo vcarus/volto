@@ -70,10 +70,13 @@ pub use server::ServerConfig;
 pub(crate) use server::server_config;
 use session::{Level, Origin, Session, Shared, lock, shared, start};
 
-/// What a finished handshake reports to `quic::establish`, which downcasts
-/// `Session::handshake_data` to this type. A client session reports the same type.
+/// What a handshake reports to `quic::establish`, which downcasts `Session::handshake_data` to this
+/// type. A client session reports the same type.
 #[derive(Debug)]
 pub(crate) struct HandshakeData {
+    /// Whether the handshake has completed: on a server, the client's Finished has been verified.
+    /// Once true it stays true, after the connection closes too.
+    pub(crate) complete: bool,
     /// The negotiated ALPN identifier.
     pub(crate) protocol: Option<Vec<u8>>,
     /// The SNI the client sent, if it is a DNS name (see `server_name`). The inner ClientHello's
