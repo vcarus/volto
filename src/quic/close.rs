@@ -81,6 +81,31 @@ pub(super) fn graded(error: h3api::ConnectionError) -> Result<CloseReason, h3api
     }
 }
 
+/// The `reason` and `code` fields of the line `bauta` writes when its connection to the server
+/// ended with `error`.
+///
+/// The endings [`graded`] calls routine keep the names line `8ro19wv6` gives them. The others are
+/// named by who ended the connection, since `bauta` has no WARN line for them. `code` is the code
+/// of the server's close, of either kind, and `None` for any other ending.
+pub(crate) fn client_ending(error: quicapi::ConnectionError) -> (&'static str, Option<u64>) {
+    use h3api::ConnectionError::{ApplicationClose, Transport};
+    use quicapi::ConnectionError::{ApplicationClosed, ConnectionClosed, LocallyClosed, Reset};
+    let code = match &error {
+        ApplicationClosed(close) => Some(close.error_code.into_inner()),
+        ConnectionClosed(close) => Some(u64::from(close.error_code)),
+        _ => None,
+    };
+    let reason = match graded(error.into()) {
+        Ok(reason) => reason.as_str(),
+        Err(ApplicationClose { .. } | Transport(ConnectionClosed(_))) => "peer_error",
+        Err(Transport(LocallyClosed)) => "local_close",
+        Err(Transport(Reset)) => "reset",
+        // A violation of QUIC that this end found, a version mismatch or no connection ID left.
+        Err(_) => "transport_error",
+    };
+    (reason, code)
+}
+
 /// How a connection that ended after the shutdown grace period ran out is reported, given how it
 /// would be reported otherwise.
 ///
@@ -318,6 +343,39 @@ mod tests {
         let transport =
             quicapi::transport_closed(quicapi::TransportErrorCode::PROTOCOL_VIOLATION, "");
         assert!(graded(ConnectionError::from(transport)).is_err());
+    }
+
+    /// `bauta`'s ending of a connection: the idle timeout and the server's goodbye by the names of
+    /// the server's line, every other close by who made it, and the code of each close the server
+    /// sent.
+    #[test]
+    fn the_client_names_each_ending_and_the_servers_code() {
+        use quicapi::{ConnectionError, TransportErrorCode, application_closed, transport_closed};
+        for (error, ending) in [
+            (ConnectionError::TimedOut, ("idle", None)),
+            (
+                application_closed(0x100, "bye"),
+                ("peer_close", Some(0x100)),
+            ),
+            (application_closed(0, "bye"), ("peer_close", Some(0))),
+            (
+                transport_closed(TransportErrorCode::NO_ERROR, "bye"),
+                ("peer_close", Some(0)),
+            ),
+            (
+                application_closed(0x102, "bye"),
+                ("peer_error", Some(0x102)),
+            ),
+            (
+                transport_closed(TransportErrorCode::PROTOCOL_VIOLATION, "bye"),
+                ("peer_error", Some(0xa)),
+            ),
+            (ConnectionError::LocallyClosed, ("local_close", None)),
+            (ConnectionError::Reset, ("reset", None)),
+            (ConnectionError::VersionMismatch, ("transport_error", None)),
+        ] {
+            assert_eq!(client_ending(error.clone()), ending, "{error}");
+        }
     }
 
     /// Once the grace period has run out, the two endings the endpoint's close draws are the cut,

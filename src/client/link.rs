@@ -176,6 +176,7 @@ impl Link {
 
         match self.open().await {
             Ok((connection, quic)) => {
+                self.log_end(&connection, quic.clone());
                 self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
                 self.protect(&connection, quic);
@@ -243,6 +244,29 @@ impl Link {
             {
                 state.current = None;
             }
+        });
+    }
+
+    /// Starts a task that writes how `connection`, whose QUIC connection is `quic`, ended, once it
+    /// has: the reason, the server's close code, the age in seconds and whether GOAWAY came first.
+    ///
+    /// The task holds a handle of the QUIC connection and not `connection`, so it keeps nothing
+    /// open: the drop of `connection` closes the QUIC connection whatever handles remain.
+    fn log_end(&self, connection: &ClientConnection, quic: quicapi::Connection) {
+        let goaway = connection.goaway();
+        let server = self.server.to_string();
+        let opened = Instant::now();
+        tokio::spawn(async move {
+            let (reason, code) = crate::quic::client_ending(quic.closed().await);
+            info!(
+                log_id = "i5hynbmv",
+                %server,
+                reason,
+                code,
+                age_s = opened.elapsed().as_secs(),
+                goaway = goaway.borrow().is_some(),
+                "the connection to the server ended"
+            );
         });
     }
 

@@ -17,6 +17,7 @@ mod transport;
 mod unbatch;
 
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
+pub(crate) use close::client_ending;
 #[doc(hidden)]
 pub use fec::{FecReceiving, fec_messages};
 #[doc(hidden)]

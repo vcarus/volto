@@ -929,6 +929,16 @@ const ACCOUNTED: &[Accounted] = &[
                  one ended or received GOAWAY.",
     },
     Accounted {
+        id: "i5hynbmv",
+        file: "client/link.rs",
+        level: Level::Info,
+        message: "the connection to the server ended",
+        fields: &["log_id", "server", "reason", "code", "age_s", "goaway"],
+        bound: Bound::PerConnection,
+        reason: "Once per connection the client opened, when it ends, so at most \
+                 one per `rz70dow1` line.",
+    },
+    Accounted {
         id: "fq3c8x1e",
         file: "quic/fec/control.rs",
         level: Level::Info,

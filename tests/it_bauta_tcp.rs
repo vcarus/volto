@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::bauta::{
@@ -21,8 +21,9 @@ use common::bauta::{
 };
 use common::rawstream::{H3_NO_ERROR, application_close};
 use common::{
-    ALLOW_PRIVATE, H3Client, RFC_ORDER, TIMEOUT, TempDir, TestServer, auth_section, closed_address,
-    echoes, open_tcp_tunnel, spawn_echo_target, spawn_tcp_target, until,
+    ALLOW_PRIVATE, H3Client, Leg, RFC_ORDER, Relayed, TIMEOUT, TempDir, TestServer, auth_section,
+    closed_address, echoes, field_text, maybe_field, numeric_field, open_tcp_tunnel,
+    spawn_echo_target, spawn_tcp_target, udp_relay, until,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -478,6 +479,84 @@ async fn after_goaway_the_client_closes_the_connection_no_tunnel_holds() {
     assert_eq!(reply, SUCCEEDED);
     assert_reset(&mut socket).await;
     assert_eq!(server.await.expect("the server task"), H3_NO_ERROR);
+}
+
+/// The client's line for a connection that ended, from `log` after `mark`, for the server at
+/// `server`.
+async fn connection_ended(log: &common::SharedBuffer, mark: usize, server: SocketAddr) -> String {
+    log.wait_for_line(
+        mark,
+        &[
+            "the connection to the server ended",
+            &format!("server={server} "),
+        ],
+    )
+    .await
+}
+
+/// A server that goes silent ends the connection at the idle timeout, and the client's line names
+/// that reason with no close code. The server's own keep-alive holds the connection open, with an
+/// idle timeout of 3 s, until a relay drops everything the server sends.
+#[tokio::test]
+async fn a_silent_server_ends_the_connection_at_the_idle_timeout() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start_with(&format!(
+        "{ALLOW_PRIVATE}[limits]\nmax_idle_timeout = 3\nkeep_alive_interval = 1\n"
+    ))
+    .await;
+    let silent = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(server.addr, {
+        let silent = silent.clone();
+        move |leg, _| {
+            if leg == Leg::FromServer && silent.load(Ordering::Relaxed) {
+                Relayed::Drop
+            } else {
+                Relayed::Forward
+            }
+        }
+    })
+    .await;
+    let bauta = start_bauta_at(relay.addr, &server.ca, "unused").await;
+    let (mut socket, reply) = connect_to(bauta.addr, spawn_echo_target().await).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut socket, b"before").await, b"before");
+
+    let mark = log.mark();
+    silent.store(true, Ordering::Relaxed);
+    let line = connection_ended(&log, mark, relay.addr).await;
+    assert_eq!(field_text(&line, "reason"), "\"idle\"", "{line}");
+    assert_eq!(maybe_field(&line, "code"), None, "{line}");
+    assert_eq!(field_text(&line, "goaway"), "false", "{line}");
+    numeric_field(&line, "age_s");
+}
+
+/// A close from the server ends the connection, and the client's line names it with the server's
+/// code. The server is the crate's HTTP/3 server half on a bare QUIC endpoint, which answers the
+/// one request 502 and then drops its half, which closes the connection with H3_NO_ERROR.
+#[tokio::test]
+async fn a_close_from_the_server_is_named_with_its_code() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let (endpoint, ca) = common::h3_server_endpoint();
+    let addr = endpoint.local_addr().expect("the server's address");
+    let mark = log.mark();
+    let server = tokio::spawn(async move {
+        let (_quic, connection, mut stream) = common::one_request(&endpoint).await;
+        stream
+            .respond_within(Status::BAD_GATEWAY, Fields::default())
+            .await
+            .expect("the 502");
+        drop((stream, connection));
+        endpoint.wait_idle().await;
+    });
+
+    let bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (_socket, reply) = connect_to(bauta.addr, spawn_echo_target().await).await;
+    assert_eq!(reply, SUCCEEDED);
+    let line = connection_ended(&log, mark, addr).await;
+    assert_eq!(field_text(&line, "reason"), "\"peer_close\"", "{line}");
+    assert_eq!(numeric_field(&line, "code"), H3_NO_ERROR, "{line}");
+    assert_eq!(field_text(&line, "goaway"), "false", "{line}");
+    server.await.expect("the server task");
 }
 
 /// Two tunnels at once each get their own bytes back.
