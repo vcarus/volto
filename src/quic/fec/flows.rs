@@ -127,6 +127,10 @@ impl Flows {
     /// when the number is 2048 or more or already registered. Needs a tokio runtime, as
     /// [`Flows::assign`] does.
     ///
+    /// A registered number keeps its flow. One server name may answer for two hosts, whose flows
+    /// may share a number, so the flow held may be live. The client meets a number held for a
+    /// connection to an earlier server process by asking again (`control::protect`).
+    ///
     /// The flow starts with the table's memory: it asks the server first for what the last flow
     /// asked last ([`Flow::first_ask`]), and plans what the server asked of the last flow until the
     /// server's REPORT says otherwise. It writes both to the memory as they change.

@@ -73,8 +73,10 @@ impl Equation {
 /// drops them and pivots each other over the rest. Measured in release on the development host
 /// (`fec::tests::decode_cost` and `fec::tests::decode_worst_case`): about 20 us per repair at
 /// R = 32 with full windows and 27 percent of the sources missing; under garbage repairs of 1502
-/// bytes over windows of missing sources, a median call of 44 to 120 us and the largest of about
-/// 400 us, for 126 repairs over windows of 64 that slide by one.
+/// bytes over windows of missing sources, a median call of 44 to 125 us. The largest call is the
+/// source that moves the ring past every held equation when the windows cross the ring's end, so
+/// that the oldest sources are not pivots: about 750 us at the median and 1.1 ms at the largest,
+/// after 64 repairs over two windows of 64 that meet in one source.
 pub struct Decoder {
     newest: Option<u32>,
     slots: Vec<Slot>,

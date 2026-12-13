@@ -49,7 +49,7 @@ async fn halves(
 }
 
 /// The client's task on `connection`, asking for [`CEILING`] with no credentials. The caller holds
-/// the connection, as the link does: the task lets go of it after the response, and the last
+/// the connection, as the link does: the task holds it only to send a request, and the last
 /// holder's drop closes it.
 fn protecting(
     connection: &Arc<ClientConnection>,
@@ -345,26 +345,111 @@ fn the_settling_rate_is_read_across_the_wrap() {
     assert!(!settling(None, None, SETTLING_PERIOD));
 }
 
-/// A number the client cannot join ends the extension, not the connection.
+/// A client whose table holds flow 0 for a connection to an earlier server process, against a
+/// server process that numbers from 0: the client ends the request on which the server named 0,
+/// asks again on the same connection, and joins the number the server names next.
+#[tokio::test]
+async fn a_client_that_holds_the_named_number_asks_again_and_joins_the_next() {
+    let flows = Flows::for_tests();
+    let _earlier = flows.join(0, 0).expect("a free number");
+    let (client, server_quic) = crate::quic::tests::default_loopback_pair().await;
+    let (connection, quic, mut server) = halves(client, server_quic.clone(), true).await;
+    let task = protecting(&connection, quic, &flows);
+    let server_flows = Flows::for_tests();
+    for number in [0, 1] {
+        let (writer, reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+            .await
+            .expect("a request in time");
+        let flow = server_flows.assign().expect("a free number");
+        assert_eq!(flow.number(), number);
+        let server_quic = server_quic.clone();
+        tokio::spawn(async move { serve(flow, writer, reader, &server_quic).await });
+    }
+    tokio::time::timeout(TIMEOUT, async {
+        while flows.by_number(1).is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the client joins flow 1");
+    assert!(!task.is_finished(), "the client's loop runs");
+}
+
+/// Answers the next request on `server` with `messages`, then reads until the client ends its half
+/// and ends the server's, as `serve` does.
+async fn name(server: &mut Connection, messages: &[Message]) {
+    let (mut writer, mut reader) = answered(server).await;
+    for &message in messages {
+        let _ = writer.send_data_in_place(message.encode()).await;
+    }
+    while let Ok(Some(_)) = reader.recv_data().await {}
+    let _ = writer.finish();
+}
+
+/// Whether a request arrives on `server` within 300 ms.
+async fn asked_again(server: &mut Connection) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), server.accept())
+        .await
+        .is_ok()
+}
+
+/// A number the client cannot join ends the extension, not the connection. A server that names a
+/// number the client holds on every request is asked [`TRIES`] times and no more.
 #[tokio::test]
 async fn a_number_that_cannot_be_joined_ends_only_the_extension() {
     let (connection, quic, mut server) = pair(true).await;
     let flows = Flows::for_tests();
     let _taken = flows.join(9, 0).expect("a free number");
     let task = protecting(&connection, quic.clone(), &flows);
-    let (mut writer, _reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
-        .await
-        .expect("the request in time");
-    for number in [9, 1 << 20] {
-        let _ = writer
-            .send_data_in_place(Message::Flow { number, salt: 0 }.encode())
-            .await;
+    for _ in 0..TRIES {
+        let held = Message::Flow { number: 9, salt: 0 };
+        tokio::time::timeout(TIMEOUT, name(&mut server, &[held]))
+            .await
+            .expect("each request in time");
     }
     tokio::time::timeout(TIMEOUT, task)
         .await
         .expect("the task ends")
         .expect("the task");
+    assert!(!asked_again(&mut server).await, "no request after the last");
     assert!(quic.close_reason().is_none(), "the connection goes on");
+}
+
+/// A server that sends a REPORT first, names a number of 2048 or more, or names no flow within
+/// [`PATIENCE`] is asked once: the client ends the extension and sends no other request.
+#[tokio::test]
+async fn only_a_held_number_is_asked_for_again() {
+    let report = Message::Report {
+        repairs: 0,
+        ceiling: None,
+    };
+    let beyond = |number| Message::Flow { number, salt: 0 };
+    let firsts = [
+        Some(report),
+        Some(beyond(u64::from(FLOWS))),
+        Some(beyond(1 << 20)),
+        // Waits out `PATIENCE` on tokio's clock, paused from then on.
+        None,
+    ];
+    for first in firsts {
+        let (connection, quic, mut server) = pair(true).await;
+        let task = protecting(&connection, quic, &Flows::for_tests());
+        let (mut writer, _reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+            .await
+            .expect("the request in time");
+        match first {
+            Some(message) => writer
+                .send_data_in_place(message.encode())
+                .await
+                .expect("the message"),
+            None => tokio::time::pause(),
+        }
+        tokio::time::timeout(PATIENCE + TIMEOUT, task)
+            .await
+            .expect("the task ends")
+            .expect("the task");
+        assert!(!asked_again(&mut server).await, "{first:?}");
+    }
 }
 
 /// Against a server whose SETTINGS do not offer the extension the client sends no request.

@@ -930,9 +930,12 @@ type Garbage = (u32, u8, u8);
 /// reduces against each other, then a source 128 past the last window, which expires every slot and
 /// pivots each held equation over the others. The windows are three: 63 repairs over one window of
 /// 64 (32 keys, so half reduce to nothing), 126 repairs over windows of 64 sliding by one, and 64
-/// over two windows of 64 that meet in one source. The median and the largest of every call, then
-/// of the far source's call alone. Release mode: `cargo test --release --lib
-/// fec::tests::decode_worst_case -- --ignored --nocapture`.
+/// over two windows of 64 that meet in one source. Each runs from sequence number 0 and again from
+/// 100, where its windows cross the ring's end: the pivot is the lowest slot, so from 0 every pivot
+/// is the oldest source and the far source's expiries combine nothing, and from 100 the oldest
+/// sources are not pivots and each expiry combines every equation that names its slot. The median
+/// and the largest of every call, then of the far source's call alone. Release mode: `cargo test
+/// --release --lib fec::tests::decode_worst_case -- --ignored --nocapture`.
 #[test]
 #[ignore = "a measurement, not a check"]
 fn decode_worst_case() {
@@ -952,7 +955,7 @@ fn decode_worst_case() {
     ];
     let mut rng = Rng::new(13);
     let micros = |d: Duration| d.as_secs_f64() * 1e6;
-    for (name, repairs) in &schedules {
+    for ((name, repairs), base) in schedules.iter().flat_map(|s| [(s, 0), (s, 100)]) {
         let (mut calls, mut far) = (Vec::new(), Vec::new());
         for _ in 0..50 {
             let mut decoder = Decoder::default();
@@ -960,9 +963,9 @@ fn decode_worst_case() {
             for &(first, size, index) in repairs {
                 let symbol = rng.bytes(MAX_DATAGRAM + 2);
                 let begin = Instant::now();
-                std::hint::black_box(decoder.repair(first, size, index, &symbol).count());
+                std::hint::black_box(decoder.repair(base + first, size, index, &symbol).count());
                 calls.push(begin.elapsed());
-                last = last.max(first + u32::from(size) - 1);
+                last = last.max(base + first + u32::from(size) - 1);
             }
             let source = rng.bytes(MAX_DATAGRAM);
             let begin = Instant::now();
@@ -973,8 +976,8 @@ fn decode_worst_case() {
         calls.sort_unstable();
         far.sort_unstable();
         println!(
-            "{name}: every call median {:.1} us, largest {:.1} us; the far source median {:.1} \
-             us, largest {:.1} us",
+            "{name} from {base}: every call median {:.1} us, largest {:.1} us; the far source \
+             median {:.1} us, largest {:.1} us",
             micros(calls[calls.len() / 2]),
             micros(calls[calls.len() - 1]),
             micros(far[far.len() / 2]),

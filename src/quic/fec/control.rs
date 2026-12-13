@@ -5,8 +5,9 @@
 //! identifier from both ends, and an authenticated request. `bauta` sends the request once the
 //! server's SETTINGS carry the identifier; the server routes it here only when its own key is on and
 //! the client's SETTINGS carry it too. The server answers 200 and names the flow and its salt in the
-//! first capsule ([`Message::Flow`]); the client registers the flow under that number and salt. The
-//! capsule travels on the request stream, inside QUIC, so only the two ends know the salt.
+//! first capsule ([`Message::Flow`]); the client registers the flow under that number and salt, and
+//! sends the request again when its table already holds the number ([`protect`]). The capsule
+//! travels on the request stream, inside QUIC, so only the two ends know the salt.
 //!
 //! # The loop
 //!
@@ -33,6 +34,7 @@
 //! it fails or takes longer than [`PATIENCE`], or when the connection ends. The flow is dropped
 //! with it, and the connection and its tunnels go on unprotected.
 
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -42,6 +44,7 @@ use tracing::{debug, info};
 use super::ceiling::{MOST_DEPTH, MOST_RATE};
 use super::flows::{Flow, Flows};
 use super::message::{Ceiling, Message, TYPES};
+use super::trailer::FLOWS;
 use crate::capsule::CapsuleDecoder;
 use crate::h3api::{ClientConnection, Code, Fields, Reader, StreamError, Writer};
 use crate::quicapi;
@@ -68,6 +71,11 @@ const SETTLING_SOURCES: u32 = 8;
 /// How long an end waits for a write of a message, and the client for the server's FLOW. A message
 /// is a few bytes, so a peer that takes none in this time is not reading the stream.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The most requests `bauta` sends on one connection while the server names a number the client's
+/// table holds. Ours: each request moves the server's number on by at least one, and a client
+/// holds few flows of an earlier server process, those of connections whose close was lost.
+const TRIES: usize = 4;
 
 /// The request stream's path. The codec requires one of an extended CONNECT, and the server reads
 /// none.
@@ -117,10 +125,19 @@ pub(crate) async fn serve(
 /// the server gives, with `ceiling` on what this end sends, and the loop. Writes the flow's counts
 /// when it ends.
 ///
-/// The connection is held only until the response, so a connection that received GOAWAY is still
-/// closed by its last tunnel.
+/// The table is shared by every connection of the client, and holds a flow until its connection
+/// ends, which for a connection whose close was lost is its idle timeout. A server process that
+/// started since numbers its flows from 0, so it may name a number the table holds. Then the client
+/// ends the request in order ([`Control::close`]) and sends it again on the same connection, up to
+/// [`TRIES`] requests in all: the server gives each request the next free number from the one it
+/// gave last. Any other failure ends the extension at once, and so does a held number on the last
+/// try. The flow the table holds stays, since it may be a live flow of another host the server's
+/// name answers for.
+///
+/// The connection is held only to send each request, so a connection that received GOAWAY is
+/// still closed by its last tunnel.
 pub(crate) async fn protect(
-    connection: std::sync::Arc<ClientConnection>,
+    connection: Arc<ClientConnection>,
     quic: quicapi::Connection,
     flows: Flows,
     ceiling: Ceiling,
@@ -136,64 +153,99 @@ pub(crate) async fn protect(
         );
         return;
     }
-    let request = connection
-        .extended_connect(PROTOCOL, &authority, PATH, &fields)
-        .await;
+    let held = Arc::downgrade(&connection);
     drop(connection);
+    for tried in 1..=TRIES {
+        let Some((mut writer, mut reader)) = request(&held, &authority, &fields).await else {
+            return;
+        };
+        let mut stream = Control::new(&mut writer, &mut reader, &quic);
+        let flow = match stream.flow(&flows).await {
+            Ok(flow) => flow,
+            Err(Unjoined::Held) if tried < TRIES => {
+                stream.close().await;
+                continue;
+            }
+            Err(unjoined) => {
+                stream.end(Code::H3_REQUEST_CANCELLED);
+                let ended = match unjoined {
+                    Unjoined::Held => NOT_JOINED,
+                    Unjoined::Other(ended) => ended,
+                };
+                debug!(ended, "the server named no flow this end could join");
+                return;
+            }
+        };
+        flow.set_ceiling(ceiling.depth, ceiling.rate);
+        let ended = stream.run(End::Client(ceiling), &flow).await;
+        let counts = flow.tally().counts();
+        info!(
+            log_id = "fq3c8x1e",
+            remote = %quic.remote_address(),
+            flow = flow.number(),
+            ended,
+            fec_sent = counts.sources_sent,
+            fec_protected = counts.sources_protected,
+            fec_over = counts.sources_over,
+            fec_bursts = counts.bursts_closed,
+            fec_repairs_sent = counts.repairs_sent,
+            fec_repairs_extra = counts.repairs_extra,
+            fec_repairs_refused = counts.repairs_refused,
+            fec_covered = counts.covered,
+            fec_arrived = counts.sources_arrived,
+            fec_lost = counts.sources_lost,
+            fec_recovered = counts.recovered,
+            fec_repairs_received = counts.repairs_received,
+            fec_asked = counts.asked,
+            fec_asked_most = counts.asked_most,
+            "fec flow ended"
+        );
+        return;
+    }
+}
+
+/// Sends the request on `connection` while it exists, and waits for the answer: the stream's two
+/// halves after a 200, or `None`, logged unless the connection is gone.
+async fn request(
+    connection: &Weak<ClientConnection>,
+    authority: &str,
+    fields: &Fields,
+) -> Option<(Writer, Reader)> {
+    let request = connection
+        .upgrade()?
+        .extended_connect(PROTOCOL, authority, PATH, fields)
+        .await;
     let (mut writer, response) = match request {
         Ok(request) => (request.writer, request.response),
         Err(error) => {
             debug!(%error, "the fec request could not be sent");
-            return;
+            return None;
         }
     };
-    let mut reader = match response.response().await {
+    match response.response().await {
         Ok(answered) => match answered.tunnel {
-            Some(reader) => reader,
-            None => {
-                debug!(
-                    status = answered.status.as_str(),
-                    "the server refused the fec request"
-                );
-                writer.reset(Code::H3_REQUEST_CANCELLED);
-                return;
-            }
+            Some(reader) => return Some((writer, reader)),
+            None => debug!(
+                status = answered.status.as_str(),
+                "the server refused the fec request"
+            ),
         },
-        Err(error) => {
-            debug!(%error, "the fec request has no response");
-            writer.reset(Code::H3_REQUEST_CANCELLED);
-            return;
-        }
-    };
-    let mut stream = Control::new(&mut writer, &mut reader, &quic);
-    let Some(flow) = stream.flow(&flows).await else {
-        return;
-    };
-    flow.set_ceiling(ceiling.depth, ceiling.rate);
-    let ended = stream.run(End::Client(ceiling), &flow).await;
-    let counts = flow.tally().counts();
-    info!(
-        log_id = "fq3c8x1e",
-        remote = %quic.remote_address(),
-        flow = flow.number(),
-        ended,
-        fec_sent = counts.sources_sent,
-        fec_protected = counts.sources_protected,
-        fec_over = counts.sources_over,
-        fec_bursts = counts.bursts_closed,
-        fec_repairs_sent = counts.repairs_sent,
-        fec_repairs_extra = counts.repairs_extra,
-        fec_repairs_refused = counts.repairs_refused,
-        fec_covered = counts.covered,
-        fec_arrived = counts.sources_arrived,
-        fec_lost = counts.sources_lost,
-        fec_recovered = counts.recovered,
-        fec_repairs_received = counts.repairs_received,
-        fec_asked = counts.asked,
-        fec_asked_most = counts.asked_most,
-        "fec flow ended"
-    );
+        Err(error) => debug!(%error, "the fec request has no response"),
+    }
+    writer.reset(Code::H3_REQUEST_CANCELLED);
+    None
 }
+
+/// Why the server's first message on a request gave the client no flow.
+enum Unjoined {
+    /// The number is below 2048 and the client's table holds it, for a flow of another connection.
+    Held,
+    /// Any other reason, as the log names it.
+    Other(&'static str),
+}
+
+/// The log's reason for a number the client cannot join.
+const NOT_JOINED: &str = "not_joined";
 
 /// The extension's request stream, from either end.
 struct Control<'a> {
@@ -229,9 +281,10 @@ impl<'a> Control<'a> {
     }
 
     /// The client's wait for the server's first message, which names the flow: the flow joined
-    /// under that number and salt, or `None` when the stream ends first, the message is not a FLOW,
-    /// or the number cannot be joined. Each `None` is logged.
-    async fn flow(&mut self, flows: &Flows) -> Option<Flow> {
+    /// under that number and salt. The error says why there is none: the number is one the table
+    /// holds, or the stream ended first, the message is not a FLOW within [`PATIENCE`], or the
+    /// number is 2048 or more.
+    async fn flow(&mut self, flows: &Flows) -> Result<Flow, Unjoined> {
         let first = tokio::time::timeout(PATIENCE, async {
             loop {
                 if let Some(message) = self.next_message() {
@@ -241,21 +294,26 @@ impl<'a> Control<'a> {
             }
         })
         .await;
-        let joined = match first {
-            Ok(Ok(Message::Flow { number, salt })) => u16::try_from(number)
-                .ok()
-                .and_then(|number| flows.join(number, salt))
-                .ok_or("not_joined"),
-            Ok(Ok(Message::Report { .. })) => Err("no_flow"),
-            Ok(Err(ended)) => Err(ended),
-            Err(_elapsed) => Err("no_flow"),
-        };
-        joined
-            .inspect_err(|&ended| {
-                self.end(Code::H3_REQUEST_CANCELLED);
-                debug!(ended, "the server named no flow this end could join");
-            })
-            .ok()
+        match first {
+            Ok(Ok(Message::Flow { number, salt })) => match u16::try_from(number) {
+                Ok(number) if number < FLOWS => flows.join(number, salt).ok_or(Unjoined::Held),
+                _ => Err(Unjoined::Other(NOT_JOINED)),
+            },
+            Ok(Ok(Message::Report { .. })) | Err(_) => Err(Unjoined::Other("no_flow")),
+            Ok(Err(ended)) => Err(Unjoined::Other(ended)),
+        }
+    }
+
+    /// Ends the client's request in order: finishes this end's half and reads until the server's
+    /// half ends, within [`PATIENCE`]. The server ends its half when it reads the end of the
+    /// client's, and in the same step drops the flow and frees the connection's one flow, so the
+    /// next request is not refused as a second flow while the server still holds this one.
+    async fn close(&mut self) {
+        let _ = self.writer.finish();
+        let ended = tokio::time::timeout(PATIENCE, async { while self.read().await.is_ok() {} });
+        if ended.await.is_err() {
+            self.end(Code::H3_REQUEST_CANCELLED);
+        }
     }
 
     /// The loop of the module documentation, for `end`'s side of `flow`. Returns why it ended.

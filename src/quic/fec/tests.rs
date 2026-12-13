@@ -908,6 +908,25 @@ async fn a_burst_filled_through_a_new_socket_sends_its_repairs_through_it() {
     assert_eq!((sources, repairs.len()), (vec![31], 32), "the new socket");
 }
 
+/// A burst opened through one socket and continued through another without filling, as after a
+/// rebind, closes on time and sends its repairs through the second: the socket of its last source.
+/// Its four sources are alone in their window and get need(4, 32) = 8 repairs.
+#[tokio::test(start_paused = true)]
+async fn a_burst_continued_through_a_new_socket_and_closed_on_time_sends_its_repairs_through_it() {
+    let (old, _client, on_server, _on_client) = pair(1, 32);
+    let new = End::with(SERVER, 1, old.flows.clone());
+    let mut rng = Rng::new(51);
+    for id in 0..3 {
+        old.source(&mut rng, id, 500);
+    }
+    new.source(&mut rng, 3, 500);
+    pass(flows::BURST_TIME).await;
+    let (sources, repairs) = opened(&on_server, &old.wire.take());
+    assert_eq!((sources.len(), repairs.len()), (3, 0), "the old socket");
+    let (sources, repairs) = opened(&on_server, &new.wire.take());
+    assert_eq!((sources, repairs.len()), (vec![3], 8), "the new socket");
+}
+
 /// The flow's first burst is alone in its window, so its three sources get need(3, 32) = 6 repairs.
 #[tokio::test(start_paused = true)]
 async fn a_burst_of_three_gets_its_repairs_five_ms_after_its_first_source() {
@@ -1243,6 +1262,37 @@ async fn repairs_beyond_their_bursts_sources_drain_the_ceiling() {
     mixed[7] = 1400;
     let over = first_over(&mixed, millis(30), false).await;
     assert!(over.is_some_and(|over| over <= millis(200)), "{over:?}");
+}
+
+/// A ceiling of 3000 bytes filled at 1000 a second. A lone source of 1000 bytes leaves 2000 in the
+/// bucket, and its need(1, 32) = 4 repairs of 1000 bytes take 3000 beyond it: the fourth finds the
+/// bucket short and puts the flow over. From then on no source opens a burst until the bucket holds
+/// half its depth, 1500 bytes, and the first source after that opens one.
+#[tokio::test(start_paused = true)]
+async fn after_a_repair_puts_the_flow_over_no_burst_opens_until_the_bucket_holds_half() {
+    let (server, _client, on_server, _on_client) = pair(1, 32);
+    on_server.set_ceiling(3000, 1000);
+    let mut rng = Rng::new(52);
+    server.source(&mut rng, 0, 1000);
+    pass(flows::BURST_TIME).await;
+    assert_eq!(on_server.tally().counts().repairs_sent, 4);
+    let counted = || {
+        let counts = on_server.tally().counts();
+        (counts.sources_protected, counts.sources_over)
+    };
+    // Empty after the fourth repair; without the repairs it would hold 2005 bytes.
+    server.source(&mut rng, 1, 100);
+    assert_eq!(counted(), (1, 1), "over at once");
+    // 1490 bytes, and 1390 after the source.
+    tokio::time::advance(Duration::from_millis(1490)).await;
+    server.source(&mut rng, 2, 100);
+    assert_eq!(counted(), (1, 2), "over short of half");
+    // 1510 bytes.
+    tokio::time::advance(Duration::from_millis(120)).await;
+    server.source(&mut rng, 3, 100);
+    assert_eq!(counted(), (2, 2), "a burst opens at half");
+    pass(flows::BURST_TIME).await;
+    assert_eq!(on_server.tally().counts().repairs_sent, 8);
 }
 
 /// A full burst, a burst of three whose repairs the socket refuses, five sources with R = 0 and
