@@ -249,18 +249,21 @@ fn curl_seconds(call: &str, flag: &str) -> Option<u64> {
     )
 }
 
-/// Every network call is bounded, and together they fit inside the timer service's start timeout.
+/// Every network call is bounded, and together they fit inside the bounds on the timer service's
+/// run.
 ///
-/// systemd disables the start timeout for `Type=oneshot`, so the timer service carries its own
-/// `TimeoutStartSec`. When that timeout fires, systemd sends SIGTERM. Inside the binary swap window
-/// the script then rolls the update back (`a_signal_inside_the_swap_window_rolls_the_update_back`),
-/// so the release is not installed, and the rollback has only the service's stop timeout to finish
-/// in. So the worst case of every curl call, added up, must leave time for the rest of the run.
+/// The timer service bounds its run with `RuntimeMaxSec`. A run that began under the
+/// `Type=oneshot` unit of 2.5.0 or 2.6.0 and rewrote that unit stays in the start state, so the
+/// service's `TimeoutStartSec` bounds such a run, and it is held to the same sum. When either bound
+/// is reached, systemd sends SIGTERM. Inside the binary swap window the script then rolls the update
+/// back (`a_signal_inside_the_swap_window_rolls_the_update_back`), so the release is not installed,
+/// and the rollback has only the service's stop timeout to finish in. So the worst case of every
+/// curl call, added up, must leave time for the rest of the run.
 ///
 /// The rest of the run is read from the unit and the script, so raising `TimeoutStopSec`,
-/// `TimeoutStartSec` or the health wait turns this red: a restart and a rollback restart, each a
-/// stop and a start at the unit's timeouts, the health wait between them, and a minute for the
-/// local steps (the checksum, the unpack, the config check and the copies).
+/// `TimeoutStartSec` of `script/masque.service` or the health wait turns this red: a restart and a
+/// rollback restart, each a stop and a start at the unit's timeouts, the health wait between them,
+/// and a minute for the local steps (the checksum, the unpack, the config check and the copies).
 ///
 /// The worst case of one call is `--max-time` when it does not retry. With `--retry` it is
 /// `--retry-max-time`, after which curl starts no retry, plus the longest default backoff sleep
@@ -307,24 +310,7 @@ fn every_network_call_and_the_timer_service_are_bounded() {
         };
     }
 
-    let service = text
-        .find("[Service]")
-        .expect("the timer service heredoc must carry a [Service] section");
-    let heredoc = &text[service..];
-    let end = heredoc
-        .find("\nEOF")
-        .expect("the timer service heredoc must be closed");
-    let timeout = heredoc[..end]
-        .lines()
-        .find_map(|line| line.strip_prefix("TimeoutStartSec="))
-        .unwrap_or_else(|| {
-            panic!(
-                "the timer service carries no TimeoutStartSec, so a stalled network \
-                 path holds the daily run indefinitely: {}",
-                &heredoc[..end]
-            )
-        });
-    let timeout = systemd_seconds(timeout);
+    let timer = timer_service(&text);
 
     let unit = fs::read_to_string(repo_root().join("script/masque.service"))
         .expect("the unit must be readable");
@@ -349,12 +335,15 @@ fn every_network_call_and_the_timer_service_are_bounded() {
         .parse()
         .expect("the health wait in whole seconds");
     let rest_of_the_run = 2 * (stop + start) + health_wait + 60;
-    assert!(
-        worst_case + rest_of_the_run <= timeout,
-        "the curl calls can take {worst_case} s, which with {rest_of_the_run} s for \
-         the rest of the run exceeds TimeoutStartSec ({timeout} s): systemd could \
-         stop the run inside the binary swap window"
-    );
+    for key in ["RuntimeMaxSec", "TimeoutStartSec"] {
+        let bound = systemd_seconds(unit_value(timer, key));
+        assert!(
+            worst_case + rest_of_the_run <= bound,
+            "the curl calls can take {worst_case} s, which with {rest_of_the_run} s for \
+             the rest of the run exceeds the timer service's {key} ({bound} s): systemd \
+             could stop the run inside the binary swap window"
+        );
+    }
 }
 
 /// A systemd time span in whole hours (`3h`), minutes (`15min`) or seconds (`15s`, `15`).
@@ -378,16 +367,58 @@ fn unit_value<'a>(unit: &'a str, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("the timer service sets no {key}: {unit}"))
 }
 
+/// The text of the timer's service in the deploy script `text`: its heredoc, from the line that
+/// opens it to the line before `EOF`.
+fn timer_service(text: &str) -> &str {
+    let start = text
+        .find("cat >\"$TIMER_SERVICE.new\" <<'EOF'\n")
+        .expect("the script writes the timer service from a heredoc");
+    let heredoc = &text[start..];
+    &heredoc[..heredoc
+        .find("\nEOF")
+        .expect("the timer service heredoc must be closed")]
+}
+
+/// The timer's service is one that every systemd from 249 on loads.
+///
+/// systemd 255 and older refuse a `Type=oneshot` service that sets `RestartForceExitStatus=`: its
+/// `LoadState` is `bad-setting`, and the timer cannot start it. 2.5.0 and 2.6.0 wrote such a unit,
+/// and CI, on systemd 259, did not see it. The type that is not oneshot must still bound the run,
+/// and `RuntimeMaxSec=` is the setting that does so for it; on `Type=oneshot` it has no effect.
+#[test]
+fn the_timer_service_loads_on_systemd_249_and_later() {
+    let text = fs::read_to_string(repo_root().join("script/deploy.sh"))
+        .expect("the deploy script must be readable");
+    let unit = timer_service(&text);
+    let kind = unit
+        .lines()
+        .find_map(|line| line.strip_prefix("Type="))
+        .unwrap_or("simple");
+
+    assert!(
+        kind != "oneshot"
+            || !unit
+                .lines()
+                .any(|line| line.starts_with("RestartForceExitStatus=")),
+        "systemd 255 and older refuse a Type=oneshot service that sets RestartForceExitStatus=: \
+         {unit}"
+    );
+    assert!(
+        kind != "oneshot" && !unit_value(unit, "RuntimeMaxSec").is_empty(),
+        "the run must be bounded by RuntimeMaxSec=, which has no effect on Type=oneshot: {unit}"
+    );
+}
+
 /// The timer's service runs again after a run the network did not answer, and only after such a
 /// run, and the retries end.
 ///
 /// `RestartForceExitStatus=` names the status the script keeps for that failure, so the two must
 /// agree. There is no `Restart=`: a refusal or a rolled-back update waits for a person. systemd
 /// refuses the start after `StartLimitBurst` starts inside `StartLimitIntervalSec`. A run and the
-/// wait after it take at most `TimeoutStartSec` plus `RestartSec`, so the retries end when the
-/// burst times that sum fits inside the interval. The interval stays under 23 hours, the shortest
-/// time between two timer runs (`OnCalendar=daily` with `RandomizedDelaySec=1h`), so one day's
-/// retries never refuse the next day's run.
+/// wait after it take at most `RuntimeMaxSec` plus `RestartSec`, so the retries end when the burst
+/// times that sum fits inside the interval. The interval stays under 23 hours, the shortest time
+/// between two timer runs (`OnCalendar=daily` with `RandomizedDelaySec=1h`), so one day's retries
+/// never refuse the next day's run.
 #[test]
 fn the_timer_service_retries_a_network_failure_and_the_retries_end() {
     let text = fs::read_to_string(repo_root().join("script/deploy.sh"))
@@ -396,14 +427,7 @@ fn the_timer_service_retries_a_network_failure_and_the_retries_end() {
         .lines()
         .find_map(|line| line.strip_prefix("TEMPORARY_FAILURE="))
         .expect("the script names the status of a run the network did not answer");
-
-    let start = text
-        .find("cat >\"$TIMER_SERVICE.new\" <<'EOF'\n")
-        .expect("the script writes the timer service from a heredoc");
-    let heredoc = &text[start..];
-    let unit = &heredoc[..heredoc
-        .find("\nEOF")
-        .expect("the timer service heredoc must be closed")];
+    let unit = timer_service(&text);
 
     assert_eq!(
         unit_value(unit, "RestartForceExitStatus"),
@@ -419,7 +443,7 @@ fn the_timer_service_retries_a_network_failure_and_the_retries_end() {
         .parse()
         .expect("StartLimitBurst is a count");
     let interval = systemd_seconds(unit_value(unit, "StartLimitIntervalSec"));
-    let one_try = systemd_seconds(unit_value(unit, "TimeoutStartSec"))
+    let one_try = systemd_seconds(unit_value(unit, "RuntimeMaxSec"))
         + systemd_seconds(unit_value(unit, "RestartSec"));
     assert!(
         burst * one_try < interval,

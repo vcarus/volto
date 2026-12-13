@@ -184,7 +184,10 @@ impl Host {
         // `show` is a query, recorded apart from the calls that act on the service so that every
         // sequence asserted below stays the sequence of actions. It answers the unit's Environment=
         // words from `logs/unit-environment` and its EnvironmentFile= list from
-        // `logs/unit-environment-files`, empty when the file is absent.
+        // `logs/unit-environment-files`, empty when the file is absent. A unit's LoadState is the
+        // text of `logs/load-state` when a test wrote one. Otherwise it is what systemd 255 says of
+        // the file under the root: `bad-setting` for a `Type=oneshot` service that sets
+        // `RestartForceExitStatus=`, `not-found` for no file, and `loaded` for any other.
         write_executable(
             &host.stubs.join("systemctl"),
             &format!(
@@ -192,6 +195,14 @@ impl Host {
                  case \"$*\" in\n\
                  \x20 'show -p Environment --value volto') printf '%s\\n' \"$*\" >> '{shown}'; cat '{environment}' 2>/dev/null; exit 0 ;;\n\
                  \x20 'show -p EnvironmentFiles --value volto') printf '%s\\n' \"$*\" >> '{shown}'; cat '{files}' 2>/dev/null; exit 0 ;;\n\
+                 \x20 'show -p LoadState --value '*)\n\
+                 \x20   printf '%s\\n' \"$*\" >> '{shown}'\n\
+                 \x20   [ ! -f '{forced}' ] || {{ cat '{forced}'; exit 0; }}\n\
+                 \x20   file='{units}'/\"$5\"\n\
+                 \x20   if [ ! -f \"$file\" ]; then echo not-found\n\
+                 \x20   elif grep -qx 'Type=oneshot' \"$file\" && grep -q '^RestartForceExitStatus=' \"$file\"; then echo bad-setting\n\
+                 \x20   else echo loaded; fi\n\
+                 \x20   exit 0 ;;\n\
                  esac\n\
                  printf '%s\\n' \"$*\" >> '{log}'\n\
                  {interrupt}\
@@ -205,6 +216,8 @@ impl Host {
                 shown = host.logs.join("systemctl-show").display(),
                 environment = host.logs.join("unit-environment").display(),
                 files = host.logs.join("unit-environment-files").display(),
+                forced = host.logs.join("load-state").display(),
+                units = host.root.join("etc/systemd/system").display(),
             ),
         );
         write_executable(
@@ -550,6 +563,12 @@ case \"$1\" in -m) echo {machine} ;; *) echo Linux ;; esac\n"
     pub(crate) fn set_unit_environment(&self, words: &str) {
         fs::write(self.logs.join("unit-environment"), format!("{words}\n"))
             .expect("the unit's environment must be writable");
+    }
+
+    /// Makes `systemctl show -p LoadState` answer `state` for every unit.
+    pub(crate) fn set_load_state(&self, state: &str) {
+        fs::write(self.logs.join("load-state"), format!("{state}\n"))
+            .expect("the load state must be writable");
     }
 
     /// What one stub recorded, one call per line.

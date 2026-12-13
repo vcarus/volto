@@ -1618,3 +1618,85 @@ fn a_signature_the_server_says_is_not_there_is_an_unsigned_release() {
         "the release's binary must be installed: {stdout}"
     );
 }
+
+/// The timer's service that 2.5.0 and 2.6.0 wrote, which systemd 255 and older refuse.
+const REFUSED_TIMER_SERVICE: &str = "[Unit]\nDescription=Deploy or update volto from the latest \
+     GitHub release\nStartLimitIntervalSec=3h\nStartLimitBurst=6\n\n[Service]\nType=oneshot\n\
+     TimeoutStartSec=15min\nExecStart=/usr/local/sbin/volto-deploy\nRestartForceExitStatus=75\n\
+     RestartSec=10min\n";
+
+/// A run with nothing new to install replaces a timer service that systemd refused, and says so.
+///
+/// On systemd 255 and older the timer cannot start the service 2.5.0 and 2.6.0 wrote, so the one
+/// repair is a run by hand, and on most hosts that run has no release to install. The stand-in
+/// `systemctl` answers `bad-setting` for that text, as systemd 255 does, and `loaded` for the text
+/// the run writes in its place.
+#[test]
+fn a_run_with_nothing_to_install_replaces_a_refused_timer_service() {
+    let host = Host::new("refused-timer", Service::ComesUp);
+    host.plant_install();
+    let units = host.root.join("etc/systemd/system");
+    fs::write(units.join("volto-deploy.service"), REFUSED_TIMER_SERVICE)
+        .expect("the refused timer service must be writable");
+    fs::write(units.join("volto-deploy.timer"), "[Unit]\n").expect("the timer must be writable");
+
+    let output = host.run(&["--tag", "v1.3.6"]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stdout.contains("already deployed and intact"),
+        "the run must be the one with nothing to install: {stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "replaced volto-deploy.service, which systemd had refused (LoadState=bad-setting)"
+        ),
+        "the run must say that it replaced a refused unit: {stdout}"
+    );
+    let written = fs::read_to_string(units.join("volto-deploy.service")).unwrap_or_default();
+    assert!(
+        !written.contains("Type=oneshot") && written.contains("RestartForceExitStatus="),
+        "the run must write the service that systemd 255 loads: {written}"
+    );
+    assert!(stdout.contains("==> done"), "{stdout}");
+
+    // The next run finds the unit loaded and says nothing about it.
+    let again = host.run(&["--tag", "v1.3.6"]);
+    let stdout = stdout_of(&again);
+    assert!(again.status.success(), "{}", stderr_of(&again));
+    assert!(!stdout.contains("which systemd had refused"), "{stdout}");
+}
+
+/// A run whose timer units systemd does not load fails, and keeps the release it installed.
+///
+/// The run of 2.5.0 and 2.6.0 on systemd 255 printed `==> done` over a timer that could not start
+/// its service. A fault in the timer's text is no fault of the release, so the binary and the
+/// unit stay, the service is not restarted again, and the timer is not enabled.
+#[test]
+fn timer_units_that_do_not_load_fail_the_run_and_keep_the_release() {
+    let host = Host::new("timer-not-loaded", Service::ComesUp);
+    host.plant_install();
+    let candidate = host.publish(UNSIGNED_TAG, Candidate::LoadsTheConfig);
+    host.set_load_state("bad-setting");
+
+    let output = host.run(&["--allow-unsigned", "--tag", UNSIGNED_TAG, "--enable-timer"]);
+
+    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+    assert_eq!(output.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("systemd does not load volto-deploy.service (LoadState=bad-setting)"),
+        "the failure must name the unit and its state: {stderr}"
+    );
+    assert!(!stdout.contains("==> done"), "{stdout}");
+    assert_eq!(
+        fs::read_to_string(host.bin()).ok(),
+        Some(candidate),
+        "the release's binary must stay installed: {stderr}"
+    );
+    assert_eq!(
+        host.calls("systemctl"),
+        "daemon-reload\nrestart volto\nis-active --quiet volto\ndaemon-reload\n",
+        "the update must not be rolled back and the timer must not be enabled: {stderr}"
+    );
+}

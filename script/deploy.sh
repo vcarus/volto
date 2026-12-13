@@ -1022,7 +1022,7 @@ else
         esac
     fi
 
-    # Every network call fits inside the timer service's TimeoutStartSec=15min
+    # Every network call fits inside the timer service's RuntimeMaxSec=15min
     # (900 s), so systemd cannot stop the run inside the binary swap window
     # below. curl starts no retry after --retry-max-time, and the longest
     # default backoff sleep before the third retry is 4 s, so one call takes at
@@ -1232,21 +1232,39 @@ if [ "$ENABLE_TIMER" -eq 1 ] || [ -f "$TIMER_UNIT" ]; then
     [ -f "$SELF_INSTALLED" ] ||
         die "there is no copy of this script to install as $SELF_INSTALLED, so the timer was not enabled -- run this script from a file, or deploy a signed release"
 
-    # systemd disables the start timeout for Type=oneshot, and this oneshot runs
-    # a network download. Without a bound a stalled path holds the daily run
-    # indefinitely, and the next tick cannot start.
+    # Type=exec, not Type=oneshot: systemd 255 and older refuse a Type=oneshot service that sets
+    # RestartForceExitStatus=, and leave it in LoadState bad-setting, where the timer cannot start
+    # it. Under Type=exec the service is started once the script has been executed and runs until
+    # the script exits, so `systemctl start` returns before the run ends.
     #
-    # The timer runs once a day, so a run whose lookup or download failed would
-    # leave the host a day behind. Such a run ends with TEMPORARY_FAILURE, and
-    # RestartForceExitStatus= runs the service again after RestartSec=. There is
-    # no Restart=: a refusal or a rolled-back update waits for a person. The
-    # start limit ends the retries: a run and the wait after it take at most
-    # TimeoutStartSec= plus RestartSec=, 25 minutes, so the seventh start falls
-    # inside the 3 hours and is refused. `systemctl reset-failed` clears the
-    # count for a start by hand.
+    # RuntimeMaxSec= bounds the run. The script downloads, and without a bound a stalled network
+    # path would hold the daily run indefinitely, and the next tick could not start it. A run
+    # stopped at the bound leaves the service failed with Result=timeout.
     #
-    # Both units are written beside their target and renamed over it, as the
-    # service's unit is. systemd loads no file whose name ends in .new.
+    # TimeoutStartSec= bounds only the time before the script is executed, with one exception. A
+    # run that began under the Type=oneshot unit of 2.5.0 or 2.6.0 writes this text and reloads
+    # systemd while it runs, and systemd keeps such a run in the start state. Its start timeout is
+    # then this one, counted from the run's start. Without the line it would be the manager's
+    # default, 90 seconds unless the host changed it, which would stop a run that has downloaded a
+    # release.
+    #
+    # The timer runs once a day, so a run whose lookup or download failed would leave the host a
+    # day behind. Such a run ends with TEMPORARY_FAILURE, and RestartForceExitStatus= runs the
+    # service again after RestartSec=. There is no Restart=: a refusal, a rolled-back update and a
+    # run stopped at RuntimeMaxSec= wait for a person. The start limit ends the retries: a run and
+    # the wait after it take at most RuntimeMaxSec= plus RestartSec=, 25 minutes, so the seventh
+    # start falls inside the 3 hours and is refused. `systemctl reset-failed` clears the count for
+    # a start by hand.
+    #
+    # Both units are written beside their target and renamed over it, as the service's unit is.
+    # systemd loads no file whose name ends in .new.
+    #
+    # systemd still holds the text it parsed last, so its LoadState read here says whether it
+    # refused the unit this run replaces.
+    previous_state=""
+    if [ -f "$TIMER_SERVICE" ]; then
+        previous_state="$(systemctl show -p LoadState --value "$TIMER_NAME.service" 2>/dev/null || true)"
+    fi
     cat >"$TIMER_SERVICE.new" <<'EOF'
 [Unit]
 Description=Deploy or update volto from the latest GitHub release
@@ -1256,7 +1274,8 @@ StartLimitIntervalSec=3h
 StartLimitBurst=6
 
 [Service]
-Type=oneshot
+Type=exec
+RuntimeMaxSec=15min
 TimeoutStartSec=15min
 ExecStart=/usr/local/sbin/volto-deploy
 RestartForceExitStatus=75
@@ -1280,6 +1299,23 @@ EOF
     mv -f "$TIMER_UNIT.new" "$TIMER_UNIT"
 
     systemctl daemon-reload
+
+    # A unit systemd does not load is a timer that installs nothing, and that the run would
+    # otherwise report as done. The release this run installed stays: the fault is in the timer's
+    # text, not in the release. A mask is an operator's choice and passes.
+    for unit in "$TIMER_NAME.service" "$TIMER_NAME.timer"; do
+        state="$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)"
+        case "$state" in
+            loaded | masked) ;;
+            *) die "systemd does not load $unit (LoadState=${state:-unknown}), so the timer installs no release; volto ${VERSION} stays installed -- see: systemctl status $unit" ;;
+        esac
+    done
+    case "$previous_state" in
+        bad-setting | error)
+            note "replaced $TIMER_NAME.service, which systemd had refused (LoadState=$previous_state); the timer can start it again"
+            ;;
+    esac
+
     if [ "$ENABLE_TIMER" -eq 1 ]; then
         systemctl enable --now "$TIMER_NAME.timer"
         note "enabled $TIMER_NAME.timer (daily, randomized by up to an hour)"
