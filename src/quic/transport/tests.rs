@@ -351,6 +351,84 @@ fn an_authenticated_gate_cannot_be_evicted() {
     assert_eq!(gate.mark(), MarkOutcome::Already);
 }
 
+/// What the total holds now.
+fn sum(total: &UnauthenticatedTotal) -> u64 {
+    total.0.load(Ordering::SeqCst)
+}
+
+/// A connection's share leaves the total when its gate opens, and later reads add nothing.
+#[test]
+fn a_share_leaves_the_total_when_a_request_authenticates() {
+    let total = UnauthenticatedTotal::default();
+    let first = AuthGate::counted_in(&total);
+    let second = AuthGate::counted_in(&total);
+
+    assert_eq!(first.count(100), Some(100));
+    assert_eq!(second.count(50), Some(150));
+    assert_eq!(
+        first.count(10),
+        Some(160),
+        "a later read adds what arrived since"
+    );
+
+    assert_eq!(first.mark(), MarkOutcome::First);
+    assert_eq!(sum(&total), 50, "the opened gate's 110 bytes are gone");
+    assert_eq!(
+        first.count(1000),
+        None,
+        "an authenticated connection is not counted"
+    );
+    assert_eq!(sum(&total), 50);
+}
+
+/// A connection's share leaves the total when the gate's last clone is dropped, however the
+/// connection ended, and an evicted gate is counted until then.
+#[test]
+fn a_share_leaves_the_total_when_its_last_gate_is_dropped() {
+    let total = UnauthenticatedTotal::default();
+    let gate = AuthGate::counted_in(&total);
+    let clone = gate.clone();
+    assert!(gate.evict());
+    assert_eq!(
+        gate.count(70),
+        Some(70),
+        "an evicted connection is still counted"
+    );
+
+    drop(gate);
+    assert_eq!(sum(&total), 70, "a clone still holds the share");
+    drop(clone);
+    assert_eq!(sum(&total), 0);
+}
+
+/// Many gates counting, opening and dropping at once leave the total at zero.
+#[test]
+fn concurrent_counts_and_releases_return_the_total_to_zero() {
+    let total = UnauthenticatedTotal::default();
+    std::thread::scope(|scope| {
+        for n in 0..8u64 {
+            let total = &total;
+            scope.spawn(move || {
+                for round in 0..1000u64 {
+                    let gate = AuthGate::counted_in(total);
+                    let reader = gate.clone();
+                    let counting = std::thread::spawn(move || {
+                        for _ in 0..4 {
+                            let _ = reader.count(n + round + 1);
+                        }
+                    });
+                    if round % 2 == 0 {
+                        let _ = gate.mark();
+                    }
+                    counting.join().expect("the counting thread");
+                    drop(gate);
+                }
+            });
+        }
+    });
+    assert_eq!(sum(&total), 0);
+}
+
 /// What the handshake advertises is the clamp, not `max_streams_bidi`.
 ///
 /// The shipped default is 1024, and finding it here would mean every peer that can complete a

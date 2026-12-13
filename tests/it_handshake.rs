@@ -8,7 +8,8 @@
 //! The rest of the file is the other half of the same problem (D76): a peer that completes both
 //! handshakes and then says nothing, or sends a request it never finishes. Both are bounded while
 //! the connection has never authenticated, and both bounds vanish the moment one has. So does the
-//! bound on the bytes such a connection may receive, `UNAUTHENTICATED_RECEIVE_BUDGET`.
+//! bound on the bytes such a connection may receive, `UNAUTHENTICATED_RECEIVE_BUDGET`, and the
+//! bound on what all of them may receive together, `UNAUTHENTICATED_RECEIVE_TOTAL`.
 //!
 //! Bounding one connection is not the same as bounding a poolful of them, and the last group of
 //! tests is that difference: at `max_connections` the oldest connection that has never
@@ -40,7 +41,9 @@ use rustls::client::{
     Tls13ClientSessionValue,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
-use volto::quic::UNAUTHENTICATED_RECEIVE_BUDGET;
+use volto::quic::{
+    UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
+};
 use volto::quicapi;
 
 /// APPLICATION_ERROR (RFC 9000 §20.1), the transport code a server sends when it closes for an
@@ -533,6 +536,150 @@ async fn an_authenticated_connection_is_not_held_to_the_budget() {
         &connection,
         Duration::from_secs(1),
         "an authenticated connection has no budget",
+    )
+    .await;
+    still_serving(&connection).await;
+}
+
+/// Connections that each stay under their budget and together pass the total.
+const ATTACKERS: u64 = 8;
+
+/// What each of [`ATTACKERS`] sends: seven eighths of the budget, so that no budget closes one.
+///
+/// Together they send 28 MiB, 1.75 times the total. On the loopback of the dev host the server
+/// received about four fifths of what six such senders sent at once, so the margin is for loss.
+/// Which of them are closed depends on when each one's check falls: every close takes that
+/// connection's share off the sum, and a check that then reads the sum under the total closes
+/// nothing. So the test asserts that the total closed some and how, not how many.
+const EACH: u64 = UNAUTHENTICATED_RECEIVE_BUDGET / 8 * 7;
+
+const _: () = assert!(EACH < UNAUTHENTICATED_RECEIVE_BUDGET);
+const _: () = assert!(EACH * ATTACKERS >= UNAUTHENTICATED_RECEIVE_TOTAL / 4 * 7);
+// What the authenticated connection sends is far more than the floor.
+const _: () = assert!(3 * UNAUTHENTICATED_RECEIVE_BUDGET > 16 * UNAUTHENTICATED_RECEIVE_FLOOR);
+
+/// [`ATTACKERS`] connections that have not authenticated, each sending [`EACH`] at once, and then
+/// ten reads of the check.
+async fn attack(server: &TestServer) -> Vec<(quicapi::Endpoint, quicapi::Connection)> {
+    let mut peers = Vec::new();
+    for _ in 0..ATTACKERS {
+        peers.push(silent_peer(server).await);
+    }
+    let mut sending = tokio::task::JoinSet::new();
+    for (_, connection) in &peers {
+        let connection = connection.clone();
+        sending.spawn(async move { send_unclaimed(&connection, EACH).await });
+    }
+    while sending.join_next().await.is_some() {}
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    peers
+}
+
+/// When the connections that have not authenticated pass the total together, those past the floor
+/// are closed, the way the budget closes one, and the DEBUG line names the total. A connection
+/// under the floor stays open meanwhile, and its request then authenticates.
+#[tokio::test]
+async fn connections_past_the_floor_are_closed_when_together_they_pass_the_total() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let mark = log.mark();
+    let server = TestServer::start().await;
+    // Its handshake alone, a few KB: under the floor.
+    let (_quiet_endpoint, quiet) = silent_peer(&server).await;
+
+    let peers = attack(&server).await;
+
+    let closed: Vec<_> = peers
+        .iter()
+        .filter(|(_, connection)| connection.close_reason().is_some())
+        .collect();
+    let sent: Vec<_> = peers
+        .iter()
+        .map(|(_, connection)| connection.stats().udp_tx.bytes)
+        .collect();
+    assert!(
+        !closed.is_empty(),
+        "none of {ATTACKERS} connections past the floor was closed with the total passed; UDP \
+         bytes each sent: {sent:?}"
+    );
+    for (endpoint, connection) in closed {
+        let reason = close_reason(connection, H3_NO_ERROR, Duration::from_secs(1)).await;
+        assert_eq!(reason, "received too much before a request authenticated");
+        let client = endpoint.local_addr().expect("the client's address");
+        log.wait_for_own_line(
+            mark,
+            client,
+            &[
+                "closing a connection past the floor while the connections that have not \
+                 authenticated received more than their total",
+                &format!("total_bytes={UNAUTHENTICATED_RECEIVE_TOTAL}"),
+                "unauthenticated_bytes=",
+            ],
+        )
+        .await;
+        log.wait_for_own_line(
+            mark,
+            client,
+            &[" INFO ", "connection closed", "reason=\"receive_budget\""],
+        )
+        .await;
+    }
+
+    assert!(
+        quiet.close_reason().is_none(),
+        "a connection under the floor is not closed by the total"
+    );
+    authenticate(&quiet, None).await;
+    still_serving(&quiet).await;
+}
+
+/// The total holds nothing of a connection that has ended: once the connections that passed it
+/// are gone, a new connection may receive more than the floor.
+#[tokio::test]
+async fn the_total_holds_nothing_of_connections_that_ended() {
+    let server = TestServer::start().await;
+
+    for (endpoint, connection) in attack(&server).await {
+        connection.close(0u32.into(), b"done");
+        endpoint.wait_idle().await;
+    }
+
+    // More than the floor, and less than the total even if every share of the open attackers
+    // were still in it, so only a share kept after its connection ended can close this one.
+    let (_endpoint, connection) = silent_peer(&server).await;
+    send_unclaimed(&connection, 1024 * 1024).await;
+    stays_open(
+        &connection,
+        Duration::from_secs(1),
+        "a new connection past the floor, with every earlier one gone",
+    )
+    .await;
+    still_serving(&connection).await;
+}
+
+/// An authenticated connection is neither counted in the total nor closed by it, however much it
+/// receives while the connections that have not authenticated are over it.
+#[tokio::test]
+async fn an_authenticated_connection_is_not_held_to_the_total() {
+    let server = TestServer::start().await;
+    let (_endpoint, connection) = silent_peer(&server).await;
+    // No `[auth]` section, so any completed request authenticates.
+    authenticate(&connection, None).await;
+
+    let sending = {
+        let connection = connection.clone();
+        tokio::spawn(async move {
+            send_unclaimed(&connection, 3 * UNAUTHENTICATED_RECEIVE_BUDGET).await;
+        })
+    };
+    let _peers = attack(&server).await;
+    sending
+        .await
+        .expect("the authenticated connection's sender");
+
+    stays_open(
+        &connection,
+        Duration::from_secs(1),
+        "an authenticated connection is not held to the total",
     )
     .await;
     still_serving(&connection).await;

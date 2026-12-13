@@ -2,7 +2,7 @@
 //! records its authentication.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 
@@ -228,11 +228,23 @@ pub(crate) fn admit_configured_streams(quic: &quicapi::Connection, max_streams_b
 /// it got, because the unknown-to-authenticated edge is what raises the stream allowance and must
 /// happen exactly once however many requests authenticate at the same moment; `evict` reports
 /// whether it won, because only a winning eviction may remove the slot and notify the connection. A
-/// newtype rather than the `Arc<AtomicU8>` it wraps, because that invariant cannot survive as a
-/// convention across three modules: a plain `store` written anywhere in them compiles and silently
-/// skips the raise or reopens an evicted connection.
+/// newtype rather than the atomic it wraps, because that invariant cannot survive as a convention
+/// across three modules: a plain `store` written anywhere in them compiles and silently skips the
+/// raise or reopens an evicted connection.
+///
+/// The gate also holds the connection's share of [`UnauthenticatedTotal`], because the transition
+/// to authenticated is the moment the share has to leave the total. `mark` releases it on that
+/// transition, and the gate's last clone releases it when it is dropped, however the connection
+/// ends.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct AuthGate(Arc<AtomicU8>);
+pub(crate) struct AuthGate(Arc<Gate>);
+
+/// The cell of an [`AuthGate`] and the connection's share of the total.
+#[derive(Debug, Default)]
+struct Gate {
+    state: AtomicU8,
+    share: Share,
+}
 
 /// Nothing has passed through this gate yet.
 const UNKNOWN: u8 = 0;
@@ -254,23 +266,59 @@ pub(crate) enum MarkOutcome {
 }
 
 impl AuthGate {
-    /// A gate nothing has passed yet.
+    /// A gate nothing has passed yet, whose share counts in a total of its own.
+    #[cfg(test)]
     pub(crate) fn closed() -> Self {
         Self::default()
+    }
+
+    /// A gate nothing has passed yet, whose share counts in `total`.
+    pub(super) fn counted_in(total: &UnauthenticatedTotal) -> Self {
+        Self(Arc::new(Gate {
+            state: AtomicU8::new(UNKNOWN),
+            share: Share {
+                total: total.clone(),
+                counted: AtomicU64::new(0),
+            },
+        }))
+    }
+
+    /// Adds `more` received bytes to the connection's share of the total and returns the total,
+    /// or `None` once a request has authenticated, which counts nothing.
+    ///
+    /// The gate is read again after the add. A `mark` that opened the gate before that read is seen
+    /// here, and the share is released here. A `mark` after it releases what this call added,
+    /// because its release follows its own compare-and-swap. Every operation is `SeqCst`, so the
+    /// two orders are the only ones.
+    pub(super) fn count(&self, more: u64) -> Option<u64> {
+        if self.is_open() {
+            return None;
+        }
+        let total = self.0.share.add(more);
+        if self.is_open() {
+            self.0.share.release();
+            return None;
+        }
+        Some(total)
     }
 
     /// Records that a request passed the credentials check.
     ///
     /// `First` if this call won the transition and so must raise the stream allowance, `Already` if
-    /// it was open, `Evicted` if the accept loop had already taken the slot. `Relaxed` for the same
-    /// reason the reads are: what is ordered against is the cell itself, and a compare-and-swap
-    /// names exactly one winner however many race.
+    /// it was open, `Evicted` if the accept loop had already taken the slot. A compare-and-swap
+    /// names exactly one winner however many race. `SeqCst` because the release of the share that
+    /// follows a win is ordered against [`AuthGate::count`], which reads this cell around its add.
     pub(crate) fn mark(&self) -> MarkOutcome {
-        match self
-            .0
-            .compare_exchange(UNKNOWN, AUTHENTICATED, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            Ok(_) => MarkOutcome::First,
+        match self.0.state.compare_exchange(
+            UNKNOWN,
+            AUTHENTICATED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => {
+                self.0.share.release();
+                MarkOutcome::First
+            }
             Err(AUTHENTICATED) => MarkOutcome::Already,
             // The failure value is the cell as it stood, and the two states a compare-and-swap from
             // `UNKNOWN` can lose to are authenticated and evicted. Only the latter reaches this
@@ -287,7 +335,8 @@ impl AuthGate {
     /// a connection that is going to stay.
     pub(super) fn evict(&self) -> bool {
         self.0
-            .compare_exchange(UNKNOWN, EVICTED, Ordering::Relaxed, Ordering::Relaxed)
+            .state
+            .compare_exchange(UNKNOWN, EVICTED, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
@@ -296,7 +345,47 @@ impl AuthGate {
     /// True only for the authenticated state: a gate an eviction took answers false, so the
     /// connection stays under every pre-authentication bound for the moment it has left.
     pub(crate) fn is_open(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == AUTHENTICATED
+        self.0.state.load(Ordering::SeqCst) == AUTHENTICATED
+    }
+}
+
+/// The bytes the receive check last read on every live connection of one endpoint that has not
+/// authenticated, summed; see [`UNAUTHENTICATED_RECEIVE_TOTAL`].
+///
+/// Each connection adds to it through its [`AuthGate`], and only what it added is ever taken off,
+/// so the sum never goes below zero and holds nothing of a connection that has ended.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnauthenticatedTotal(Arc<AtomicU64>);
+
+/// One connection's part of an [`UnauthenticatedTotal`].
+///
+/// The total is raised before `counted` and `counted` is taken before the total is lowered, so at
+/// every moment the total is at least the sum of every share's `counted`, and a release cannot
+/// take it below zero.
+#[derive(Debug, Default)]
+struct Share {
+    total: UnauthenticatedTotal,
+    counted: AtomicU64,
+}
+
+impl Share {
+    /// Adds `more` and returns the total just after.
+    fn add(&self, more: u64) -> u64 {
+        let total = self.total.0.fetch_add(more, Ordering::SeqCst) + more;
+        self.counted.fetch_add(more, Ordering::SeqCst);
+        total
+    }
+
+    /// Takes everything this share added off the total. A second call takes nothing.
+    fn release(&self) {
+        let counted = self.counted.swap(0, Ordering::SeqCst);
+        self.total.0.fetch_sub(counted, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -383,17 +472,19 @@ pub const INITIAL_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(1024 * 10
 /// the datagrams the data keeps alive, so this count, not a receive window, bounds what a peer that
 /// has proved nothing can make the process hold. A connection past it is closed from its accept
 /// until its first request passes the credentials check (`server::over_budget`); an authenticated
-/// connection is never counted. Across the server it is 4 MiB times `max_connections`, 1 GiB at the
-/// default 256, and a connection can pass it by what arrives in one interval of the check.
+/// connection is never counted. A connection can pass it by what arrives in one interval of the
+/// check. What all such connections may receive together is [`UNAUTHENTICATED_RECEIVE_TOTAL`].
 ///
-/// What it does not count is quinn's bookkeeping for the pieces of stream and CRYPTO data it holds.
+/// What one connection can make the process hold is the datagrams it received and quinn's
+/// bookkeeping for the pieces of stream and CRYPTO data it holds, which this count does not see.
 /// quinn keeps at most 2048 pieces in one reassembly buffer before it merges them, and a connection
 /// has at most 35 such buffers before it authenticates: one per stream it may open
 /// ([`INITIAL_BIDI_STREAMS`], [`MAX_PEER_UNI_STREAMS`]) and one for the CRYPTO frames of each
 /// packet number space, which quinn keeps after it discards the space's keys. A piece costs 96
 /// bytes beyond its datagram, a 56-byte heap entry and the 40-byte shared header of its `Bytes`, so
-/// this is about 7 MB per connection, 1.8 GB at the default 256, whatever the budget. Measured on
-/// quinn-proto 0.11.19 (D151).
+/// the bookkeeping is at most about 7 MB. With its datagrams, a connection at this budget holds at
+/// most about 11.5 MB. A connection whose peer has sent 1-RTT packets also holds about 0.19 MB that
+/// does not grow with what it receives. Measured on quinn-proto 0.11.19 (D151).
 ///
 /// A client sends less before its first request authenticates: its handshake flights, a few KB; a
 /// SETTINGS frame of at most 64 KiB; the HEADERS of its first requests, within the 1 MiB budget;
@@ -402,6 +493,43 @@ pub const INITIAL_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(1024 * 10
 /// packet headers, AEAD tags and retransmissions. A client authenticates one round trip after its
 /// handshake, when its congestion window has let it send a small part of that.
 pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 4 * 1024 * 1024;
+
+/// Bytes of UDP datagrams that the connections of one endpoint which have not authenticated may
+/// have received together before those past [`UNAUTHENTICATED_RECEIVE_FLOOR`] are closed.
+///
+/// The sum is of what the receive check last read on each such connection (`server::over_budget`).
+/// A connection's share leaves it when a request on the connection authenticates and when the
+/// connection ends, whichever way it ends, because its `AuthGate` takes the share off on both.
+/// While the sum is at or under this total, each connection has its
+/// [`UNAUTHENTICATED_RECEIVE_BUDGET`]. While the sum is over it, a connection that has not
+/// authenticated and has received more than the floor is closed at its next check, the close the
+/// budget makes.
+///
+/// So the sum is at most the larger of this total and `max_connections` times the floor, plus what
+/// arrives within one interval of the check. At the default `max_connections` of 256 both terms are
+/// 16 MiB. With `max_connections` = 0, which sets no cap, the second term grows with the number of
+/// connections.
+///
+/// A counted byte makes the process hold at most about 4.1 bytes of heap, 4.4 bytes in allocator
+/// blocks: that is a piece of one byte in the smallest datagram that leaves a piece held, 31 bytes.
+/// So 16 MiB of counted bytes holds at most about 69 MB, 74 MB in allocator blocks, and each
+/// connection adds the 0.19 MB that does not grow. Measured on quinn-proto 0.11.19 with the macOS
+/// allocator and with mimalloc (D151).
+pub const UNAUTHENTICATED_RECEIVE_TOTAL: u64 = 16 * 1024 * 1024;
+
+/// Bytes a connection that has not authenticated may receive whatever the other such connections
+/// have received; see [`UNAUTHENTICATED_RECEIVE_TOTAL`].
+///
+/// A client of ours is far under it when its first request authenticates. Measured at the server at
+/// that moment: 3955 bytes in 4 datagrams from `bauta`, and 3940 bytes in 5 datagrams from the test
+/// client on rustls that offers ECH with X25519MLKEM768 first. A client sends its first request in
+/// its first flight after the handshake, which its initial congestion window limits; RFC 9002 §7.2
+/// recommends ten datagrams, about 14 KB. So the floor does not reach a client whose first request
+/// authenticates, also while the total is exceeded.
+pub const UNAUTHENTICATED_RECEIVE_FLOOR: u64 = 64 * 1024;
+
+const _: () = assert!(UNAUTHENTICATED_RECEIVE_FLOOR < UNAUTHENTICATED_RECEIVE_BUDGET);
+const _: () = assert!(UNAUTHENTICATED_RECEIVE_BUDGET < UNAUTHENTICATED_RECEIVE_TOTAL);
 
 /// Per-stream flow-control window, in bytes.
 ///
