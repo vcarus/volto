@@ -1,6 +1,6 @@
 //! The CI workflows: concurrency, the pages group, the shellcheck floor, the macOS checks of
-//! `bauta` and why they are not in ci.yml, where the cmake-libclang action runs, the interop log
-//! check and the parity of `run-local.sh` with the interop job.
+//! `bauta` and why they are not in ci.yml, where the cmake-libclang action runs, the runners of the
+//! systemd check, the interop log check and the parity of `run-local.sh` with the interop job.
 
 use super::*;
 
@@ -655,6 +655,41 @@ fn the_bauta_workflow_runs_on_every_path_that_can_change_bauta() {
     );
 }
 
+/// The `runs-on:` value of `job` in `.github/workflows/<name>`.
+fn job_runner(name: &str, job: &str) -> String {
+    job_code(name, job)
+        .iter()
+        .find_map(|line| line.strip_prefix("runs-on: "))
+        .unwrap_or_else(|| panic!("the `{job}` job of {name} has no `runs-on:`"))
+        .to_owned()
+}
+
+/// The update timer's checks in `tests/systemd-check.sh` run on systemd 255 as well as on the
+/// systemd of ubuntu-latest.
+///
+/// 2.5.0 and 2.6.0 wrote a timer service that systemd 255 and older refuse, and the check passed on
+/// the systemd 259 of ubuntu-latest alone. The `interop` job runs the check there, and the `systemd`
+/// job runs it on ubuntu-24.04, whose systemd is 255.
+#[test]
+fn the_systemd_check_runs_on_systemd_255_as_well() {
+    const CHECK: &str = "tests/systemd-check.sh target/debug/volto";
+    for job in ["interop", "systemd"] {
+        assert!(
+            job_code("ci.yml", job)
+                .iter()
+                .any(|line| line.ends_with(CHECK)),
+            "the `{job}` job of ci.yml no longer runs `{CHECK}`"
+        );
+    }
+    for (job, runner) in [("interop", "ubuntu-latest"), ("systemd", "ubuntu-24.04")] {
+        assert_eq!(
+            job_runner("ci.yml", job),
+            runner,
+            "the `{job}` job of ci.yml no longer runs on {runner}"
+        );
+    }
+}
+
 /// Every Ubuntu job of ci.yml and [`BAUTA_WORKFLOW`] that compiles the crate calls the
 /// cmake-libclang action, and no job on another runner calls it.
 ///
@@ -680,10 +715,7 @@ fn the_cmake_libclang_action_runs_on_every_ubuntu_build_and_nowhere_else() {
         );
         for job in &jobs {
             let code = job_code(name, job);
-            let runner = code
-                .iter()
-                .find_map(|line| line.strip_prefix("runs-on: "))
-                .unwrap_or_else(|| panic!("the `{job}` job of {name} has no `runs-on:`"));
+            let runner = job_runner(name, job);
             let calls = code.iter().any(|line| line.ends_with(CMAKE_LIBCLANG_USES));
             let compiles = code
                 .iter()

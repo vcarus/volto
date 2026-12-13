@@ -527,8 +527,9 @@ jobs:
 
       # The unit under a real systemd: the start waits for READY=1, a start
       # without it fails at the start timeout, keep-alives pass the unit's
-      # sandbox, a stopped process is restarted by the watchdog, and the update
-      # timer's service runs again after status 75 alone. No cargo
+      # sandbox, a stopped process is restarted by the watchdog, systemd loads
+      # the update timer's units, and their service runs again after status 75
+      # alone. The `systemd` job runs the same check on systemd 255. No cargo
       # test can reach these, and the dev host has no systemd. It needs root,
       # which sudo gives on the runner without a password, and the debug
       # binary `cargo build` above has built. It runs here rather than in the
@@ -549,3 +550,28 @@ jobs:
             exit 1
           done
           tests/systemd-check.sh target/debug/volto
+
+  systemd:
+    # tests/systemd-check.sh, which the `interop` job runs on ubuntu-latest, on systemd 255, which
+    # hosts still run. ubuntu-latest has systemd 259, and 2.5.0 and 2.6.0 shipped a timer service
+    # that systemd 255 and older refuse, which no job here could see. ubuntu-24.04 has systemd 255.
+    #
+    # A job of its own and not a matrix on `interop`: branch protection requires that job by its
+    # name. It builds its own binary, because a binary built on the newer image of `interop` needs
+    # a newer glibc.
+    name: systemd (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --locked --bin volto
+      # Its log names the systemd version on every result line of the timer's checks.
+      - name: The unit under systemd
+        run: tests/systemd-check.sh target/debug/volto

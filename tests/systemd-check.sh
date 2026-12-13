@@ -30,11 +30,25 @@
 #      NRestarts grows, and the service is active again under a new main PID.
 #   6. With `WatchdogSec=0` in a drop-in the server's environment has
 #      NOTIFY_SOCKET and no WATCHDOG_USEC.
-#   7. The timer service that script/deploy.sh writes, with a stand-in for the
-#      script and a short RestartSec from a drop-in: after status 75 systemd
-#      runs it again, after status 1 it does not, and with status 75 every time
-#      the start limit ends the runs at StartLimitBurst.
+#   7. The timer units that script/deploy.sh writes: `systemd-analyze verify`
+#      reports no refused setting in them, and with Type=oneshot put back it
+#      reports the refusal on systemd 255 and older, which shows that the check
+#      would have caught the unit of 2.5.0 and 2.6.0. Then the service, with a
+#      stand-in for the script and a short RestartSec from a drop-in: systemd
+#      loads it, after status 75 it runs it again, after status 1 it does not,
+#      a run past a short RuntimeMaxSec is stopped and not run again, and with
+#      status 75 every time the start limit ends the runs at StartLimitBurst.
+#      Each result line names the systemd version.
+#   8. The change of type on a host whose systemd loads the Type=oneshot unit
+#      of 2.5.0 and 2.6.0: a run that began under that unit writes the unit of
+#      script/deploy.sh and reloads systemd while it runs. It is not stopped at
+#      the reload and ends with Result=success, and a status 75 after the
+#      reload is still run again. On systemd 255 and older, which refuse that
+#      unit, no run starts under it, and the section says it is skipped.
 # On any failure the script prints `systemctl status` and the unit's journal.
+#
+# The `interop` job runs it on ubuntu-latest (systemd 259), and the `systemd`
+# job on ubuntu-24.04 (systemd 255).
 #
 # Usage: tests/systemd-check.sh BINARY
 
@@ -80,6 +94,7 @@ remove_dropin() {
 }
 
 systemctl --version | head -n 1
+SYSTEMD_VERSION="$(systemctl --version | awk 'NR == 1 { print $2 }')"
 
 echo "==> installing $BINARY with script/install-selfsigned.sh and every first-install option"
 # Every option, so the files they make get the real chown and chmod, and the
@@ -194,29 +209,77 @@ if grep -q '^WATCHDOG_USEC=' <<<"$environment"; then
 fi
 remove_dropin no-watchdog
 
-echo "==> 7. the update timer's service runs again after status 75 and no other, up to the start limit"
-# From here on `fail` prints this unit. The text is the heredoc of
-# script/deploy.sh, so the settings under test are the ones a host gets. The
-# stand-in counts its runs and exits with its first argument until the run
-# named by its second, and with 0 from then on.
+echo "==> 7. systemd $SYSTEMD_VERSION loads the update timer's units, and its service runs again after status 75 and no other, up to the start limit"
+# From here on `fail` prints this unit. The texts are the heredocs of
+# script/deploy.sh, so the settings under test are the ones a host gets.
 UNIT=volto-deploy-check
 RETRY_UNIT_FILE=/etc/systemd/system/$UNIT.service
 RETRY_STUB=/usr/local/sbin/volto-deploy-check
 RETRY_COUNT=/run/volto-deploy-check.count
 DROPINS=/etc/systemd/system/$UNIT.service.d
-awk '/TIMER_SERVICE\.new" <<.EOF.$/ { f = 1; next } /^EOF$/ { f = 0 } f' script/deploy.sh |
-    sudo tee "$RETRY_UNIT_FILE" >/dev/null
-grep -q '^RestartForceExitStatus=' "$RETRY_UNIT_FILE" ||
+# Prints the heredoc of script/deploy.sh that writes the file whose variable is $1.
+heredoc() { awk -v name="$1" 'index($0, "cat >\"$" name ".new\"") { f = 1; next } /^EOF$/ { f = 0 } f' script/deploy.sh; }
+timer_service="$(heredoc TIMER_SERVICE)"
+timer_unit="$(heredoc TIMER_UNIT)"
+grep -q '^RestartForceExitStatus=' <<<"$timer_service" ||
     fail "the timer service read out of script/deploy.sh has no RestartForceExitStatus"
+grep -q '^OnCalendar=' <<<"$timer_unit" ||
+    fail "the timer read out of script/deploy.sh has no OnCalendar"
+
+# `systemd-analyze verify` loads the units the way the manager does and logs
+# what it refuses: the setting with "Refusing", and the start it then cannot
+# make with "bad unit file setting". Its exit status is not read, because it
+# also fails on the ExecStart= path, which does not exist on this runner. Only
+# lines that name these units count, since the units they pull in are the
+# runner's own. The units are written under their real names, so the timer
+# finds its service.
+refusals='volto-deploy.*(Refusing|bad unit file setting)'
+verify_dir="$(mktemp -d)"
+control_dir="$(mktemp -d)"
+printf '%s\n' "$timer_service" >"$verify_dir/volto-deploy.service"
+printf '%s\n' "$timer_unit" >"$verify_dir/volto-deploy.timer"
+verified="$(systemd-analyze verify "$verify_dir/volto-deploy.service" "$verify_dir/volto-deploy.timer" 2>&1 || true)"
+printf '%s\n' "$verified"
+if grep -Eq "$refusals" <<<"$verified"; then
+    fail "systemd $SYSTEMD_VERSION refuses a setting of the timer's units: $(grep -E "$refusals" <<<"$verified")"
+fi
+echo "systemd $SYSTEMD_VERSION: systemd-analyze verify reports no refused setting in the timer's units"
+# The control: the same service with Type=oneshot, the type of 2.5.0 and 2.6.0.
+# systemd 255 and older refuse it, and the check above must see that refusal.
+printf '%s\n' "${timer_service/Type=exec/Type=oneshot}" >"$control_dir/volto-deploy.service"
+grep -qx 'Type=oneshot' "$control_dir/volto-deploy.service" ||
+    fail "the control has no Type=oneshot: the timer service is no longer Type=exec"
+control="$(systemd-analyze verify "$control_dir/volto-deploy.service" 2>&1 || true)"
+if grep -Eq "$refusals" <<<"$control"; then
+    echo "systemd $SYSTEMD_VERSION: the Type=oneshot control is refused: $(grep -E "$refusals" <<<"$control" | head -n 1)"
+elif [ "$SYSTEMD_VERSION" -le 255 ]; then
+    printf '%s\n' "$control"
+    fail "systemd $SYSTEMD_VERSION does not report the refusal of the Type=oneshot control, so the check above proves nothing here"
+else
+    echo "systemd $SYSTEMD_VERSION: the Type=oneshot control loads, as it does from systemd 256 on"
+fi
+rm -rf "$verify_dir" "$control_dir"
+
 status="$(sed -n 's/^TEMPORARY_FAILURE=//p' script/deploy.sh)"
-burst="$(sed -n 's/^StartLimitBurst=//p' "$RETRY_UNIT_FILE")"
+burst="$(sed -n 's/^StartLimitBurst=//p' <<<"$timer_service")"
 [ -n "$status" ] || fail "script/deploy.sh names no TEMPORARY_FAILURE"
 [ -n "$burst" ] || fail "the timer service sets no StartLimitBurst"
+printf '%s\n' "$timer_service" | sudo tee "$RETRY_UNIT_FILE" >/dev/null
+sudo systemctl daemon-reload
+load_state="$(systemctl show -p LoadState --value "$UNIT")"
+[ "$load_state" = loaded ] ||
+    fail "systemd $SYSTEMD_VERSION does not load the timer's service: LoadState=$load_state"
+echo "systemd $SYSTEMD_VERSION: the timer's service is $load_state"
+
+# The stand-in counts its runs. With `stall` as its first argument it then
+# sleeps past any bound here. Otherwise it exits with its first argument until
+# the run named by its second, and with 0 from then on.
 sudo tee "$RETRY_STUB" >/dev/null <<STUB
 #!/bin/sh
 runs=\$(cat $RETRY_COUNT 2>/dev/null || echo 0)
 runs=\$((runs + 1))
 echo "\$runs" > $RETRY_COUNT
+[ "\$1" != stall ] || exec sleep 600
 [ "\$runs" -ge "\$2" ] || exit "\$1"
 STUB
 sudo chmod 0755 "$RETRY_STUB"
@@ -224,13 +287,17 @@ sudo chmod 0755 "$RETRY_STUB"
 runs() { cat "$RETRY_COUNT" 2>/dev/null || echo 0; }
 state() { systemctl show -p ActiveState --value "$UNIT"; }
 result() { systemctl show -p Result --value "$UNIT"; }
-# Sets the stand-in's arguments $1 and $2, clears the run count and the start
-# limit's count, and starts the service. The start reports the first run, which
-# fails in every case here.
+# Sets the stand-in's arguments $1 and $2 and the drop-in's further lines $3,
+# clears the run count and the start limit's count, and starts the service. The
+# service is not Type=oneshot, so the start returns once the stand-in has been
+# executed and says nothing of how the run ends. A stand-in that exits at once
+# can still end before systemd has finished the start, which then fails, so the
+# checks read the state and not the start's status.
 start_retry_unit() {
     write_dropin stand-in "ExecStart=
 ExecStart=$RETRY_STUB $1 $2
-RestartSec=1"
+RestartSec=1
+${3:-}"
     sudo rm -f "$RETRY_COUNT"
     sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
     sudo systemctl start "$UNIT" || true
@@ -245,13 +312,27 @@ until [ "$(runs)" = 2 ] && [ "$(state)" = inactive ]; do
 done
 # NRestarts is 0 again once the second run has ended, so the run count is the evidence.
 [ "$(result)" = success ] || fail "the second run ended with Result=$(result) and not success"
-echo "status $status: $(runs) runs, $(state), Result=$(result)"
+echo "systemd $SYSTEMD_VERSION: status $status: $(runs) runs, $(state), Result=$(result)"
 
 start_retry_unit 1 2
 sleep 5
 [ "$(runs)" = 1 ] || fail "after status 1 the service ran $(runs) times and not once"
 [ "$(state)" = failed ] || fail "after status 1 the service is $(state) and not failed"
-echo "status 1: $(runs) run, $(state)"
+echo "systemd $SYSTEMD_VERSION: status 1: $(runs) run, $(state)"
+
+# A short RuntimeMaxSec in place of the 15 minutes: the stalled run is stopped
+# at the bound, and the signal that stops it is not status 75.
+start_retry_unit stall 0 "RuntimeMaxSec=2"
+deadline=$((SECONDS + 20))
+until [ "$(state)" = failed ]; do
+    [ "$SECONDS" -lt "$deadline" ] ||
+        fail "a run past RuntimeMaxSec=2 was not stopped and failed within 20s: $(runs) run(s), $(state)"
+    sleep 1
+done
+sleep 3
+[ "$(runs)" = 1 ] || fail "a run stopped at RuntimeMaxSec ran $(runs) times and not once"
+[ "$(result)" = timeout ] || fail "a run stopped at RuntimeMaxSec ended with Result=$(result) and not timeout"
+echo "systemd $SYSTEMD_VERSION: stalled: $(runs) run, $(state), Result=$(result)"
 
 start_retry_unit "$status" 1000
 deadline=$((SECONDS + 2 * burst + 20))
@@ -266,10 +347,100 @@ sleep 3
 [ "$(runs)" = "$burst" ] ||
     fail "the start limit ended the runs at $(runs) and not at StartLimitBurst=$burst"
 [ "$(state)" = failed ] || fail "after the start limit the service is $(state) and not failed"
-echo "status $status every time: $(runs) runs, $(state)"
+echo "systemd $SYSTEMD_VERSION: status $status every time: $(runs) runs, $(state), Result=$(result)"
 
 sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
 sudo rm -rf "$DROPINS" "$RETRY_UNIT_FILE" "$RETRY_STUB" "$RETRY_COUNT"
+sudo systemctl daemon-reload
+
+echo "==> 8. systemd $SYSTEMD_VERSION: a run under the Type=oneshot unit of 2.5.0 and 2.6.0 replaces it with the current unit and goes on"
+# The text 2.5.0 and 2.6.0 wrote for the timer's service, as a literal: those
+# releases are what a host runs before its first run of the current script.
+OLD_TIMER_SERVICE='[Unit]
+Description=Deploy or update volto from the latest GitHub release
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=3h
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+TimeoutStartSec=15min
+ExecStart=/usr/local/sbin/volto-deploy
+RestartForceExitStatus=75
+RestartSec=10min'
+NEXT_TEXT=/run/volto-deploy-check.next
+SEEN=/run/volto-deploy-check.seen
+printf '%s\n' "$timer_service" | sudo tee "$NEXT_TEXT" >/dev/null
+
+# The stand-in counts its runs, and only its first run does more. Two seconds
+# in, it replaces the unit file with the current text by rename, as
+# script/deploy.sh does, and reloads systemd. It records the type and sub-state
+# systemd then reports for it, runs $2 seconds more, records that it reached its
+# end and exits with $1. Every later run exits 0 at once. The drop-in that
+# names it is a file of its own, so the rewrite of the unit file keeps it.
+sudo tee "$RETRY_STUB" >/dev/null <<STUB
+#!/bin/sh
+runs=\$(cat $RETRY_COUNT 2>/dev/null || echo 0)
+runs=\$((runs + 1))
+echo "\$runs" > $RETRY_COUNT
+[ "\$runs" -eq 1 ] || exit 0
+sleep 2
+cp $NEXT_TEXT $RETRY_UNIT_FILE.new
+mv -f $RETRY_UNIT_FILE.new $RETRY_UNIT_FILE
+systemctl daemon-reload
+echo "Type=\$(systemctl show -p Type --value $UNIT) SubState=\$(systemctl show -p SubState --value $UNIT)" > $SEEN
+sleep "\$2"
+echo "reached its end" >> $SEEN
+exit "\$1"
+STUB
+sudo chmod 0755 "$RETRY_STUB"
+
+# Writes the old text, the stand-in's drop-in with the arguments $1 and $2,
+# clears the counts and starts the service without waiting: a start of a
+# Type=oneshot service returns only when its run has ended.
+start_under_old_unit() {
+    printf '%s\n' "$OLD_TIMER_SERVICE" | sudo tee "$RETRY_UNIT_FILE" >/dev/null
+    write_dropin stand-in "ExecStart=
+ExecStart=$RETRY_STUB $1 $2
+RestartSec=1"
+    sudo rm -f "$RETRY_COUNT" "$SEEN"
+    sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+    sudo systemctl start --no-block "$UNIT"
+}
+
+printf '%s\n' "$OLD_TIMER_SERVICE" | sudo tee "$RETRY_UNIT_FILE" >/dev/null
+sudo systemctl daemon-reload
+old_state="$(systemctl show -p LoadState --value "$UNIT")"
+if [ "$old_state" != loaded ]; then
+    echo "systemd $SYSTEMD_VERSION: section 8 skipped: systemd $SYSTEMD_VERSION does not load the Type=oneshot unit of 2.5.0 and 2.6.0 (LoadState=$old_state), so no run starts under it"
+else
+    start_under_old_unit 0 4
+    deadline=$((SECONDS + 20))
+    until [ "$(runs)" = 1 ] && sudo grep -q 'reached its end' "$SEEN" 2>/dev/null && [ "$(state)" = inactive ]; do
+        [ "$SECONDS" -lt "$deadline" ] ||
+            fail "the run that replaced its own unit did not reach its end and leave the service inactive within 20s: $(runs) run(s), $(state), Result=$(result)"
+        sleep 1
+    done
+    [ "$(result)" = success ] || fail "the run that replaced its own unit ended with Result=$(result) and not success"
+    seen="$(sudo head -n 1 "$SEEN")"
+    [ "$(systemctl show -p Type --value "$UNIT")" = exec ] ||
+        fail "after the run the service is Type=$(systemctl show -p Type --value "$UNIT") and not exec"
+    echo "systemd $SYSTEMD_VERSION: transition: 1 run, after the reload $seen, reached its end, $(state), Result=$(result)"
+
+    start_under_old_unit "$status" 1
+    deadline=$((SECONDS + 20))
+    until [ "$(runs)" = 2 ] && [ "$(state)" = inactive ]; do
+        [ "$SECONDS" -lt "$deadline" ] ||
+            fail "after status $status from the run that replaced its own unit the service did not run a second time and end inactive within 20s: $(runs) run(s), $(state)"
+        sleep 1
+    done
+    [ "$(result)" = success ] || fail "the second run after the change of type ended with Result=$(result) and not success"
+    echo "systemd $SYSTEMD_VERSION: transition with status $status: $(runs) runs, $(state), Result=$(result)"
+fi
+
+sudo systemctl reset-failed "$UNIT" 2>/dev/null || true
+sudo rm -rf "$DROPINS" "$RETRY_UNIT_FILE" "$RETRY_STUB" "$RETRY_COUNT" "$NEXT_TEXT" "$SEEN"
 sudo systemctl daemon-reload
 
 echo "==> every check passed"
