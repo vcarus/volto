@@ -120,10 +120,9 @@ pub(crate) async fn serve(
     debug!(remote = %quic.remote_address(), flow = flow.number(), ended, "fec flow ended");
 }
 
-/// `bauta`'s half on `connection`, whose QUIC connection is `quic`: the request to `authority`
-/// with `fields`, once the server's SETTINGS offer the extension, then the flow under the number
-/// the server gives, with `ceiling` on what this end sends, and the loop. Writes the flow's counts
-/// when it ends.
+/// `bauta`'s half on `connection`: the request to `authority` with `fields`, once the server's
+/// SETTINGS offer the extension, then the flow under the number the server gives, with `ceiling`
+/// on what this end sends, and the loop. Writes the flow's counts when it ends.
 ///
 /// The table is shared by every connection of the client, and holds a flow until its connection
 /// ends, which for a connection whose close was lost is its idle timeout. After a restart of the
@@ -137,15 +136,17 @@ pub(crate) async fn serve(
 /// table holds stays, since it may be a live flow of another host the server's name answers for.
 ///
 /// The connection is held only to send each request, so a connection that received GOAWAY is
-/// still closed by its last tunnel.
+/// still closed by its last tunnel. The task keeps a handle of the QUIC connection for the
+/// stream's loop and the log lines, which keeps nothing open: the drop of the last holder of
+/// `connection` closes the QUIC connection whatever handles remain.
 pub(crate) async fn protect(
     connection: Arc<ClientConnection>,
-    quic: quicapi::Connection,
     flows: Flows,
     ceiling: Ceiling,
     authority: String,
     fields: Fields,
 ) {
+    let quic = connection.quic().clone();
     let settings = connection.peer_settings();
     settings.read().await;
     if !settings.fec() {

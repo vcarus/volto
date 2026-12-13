@@ -51,14 +51,9 @@ async fn halves(
 /// The client's task on `connection`, asking for [`CEILING`] with no credentials. The caller holds
 /// the connection, as the link does: the task holds it only to send a request, and the last
 /// holder's drop closes it.
-fn protecting(
-    connection: &Arc<ClientConnection>,
-    quic: quicapi::Connection,
-    flows: &Flows,
-) -> tokio::task::JoinHandle<()> {
+fn protecting(connection: &Arc<ClientConnection>, flows: &Flows) -> tokio::task::JoinHandle<()> {
     tokio::spawn(protect(
         connection.clone(),
-        quic,
         flows.clone(),
         CEILING,
         "localhost".to_owned(),
@@ -98,11 +93,10 @@ async fn next(reader: &mut Reader, decoder: &mut CapsuleDecoder) -> Message {
 /// the stream and the task.
 async fn first_report(
     connection: &Arc<ClientConnection>,
-    quic: &quicapi::Connection,
     server: &mut Connection,
     flows: &Flows,
 ) -> (Message, Writer, Reader, tokio::task::JoinHandle<()>) {
-    let task = protecting(connection, quic.clone(), flows);
+    let task = protecting(connection, flows);
     let (mut writer, mut reader) = tokio::time::timeout(TIMEOUT, answered(server))
         .await
         .expect("the request in time");
@@ -125,7 +119,7 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
     let flows = Flows::for_tests();
     let (connection, quic, mut server) = pair(true).await;
     let (first, mut writer, mut reader, task) =
-        first_report(&connection, &quic, &mut server, &flows).await;
+        first_report(&connection, &mut server, &flows).await;
     assert_eq!(
         first,
         Message::Report {
@@ -161,8 +155,8 @@ async fn the_client_joins_the_named_flow_reports_and_lets_go_at_the_end() {
 async fn the_first_report_asks_for_what_the_tables_last_flow_asked() {
     let flows = Flows::for_tests();
     flows.join(1, 0).expect("a free number").asked(7);
-    let (connection, quic, mut server) = pair(true).await;
-    let (first, ..) = first_report(&connection, &quic, &mut server, &flows).await;
+    let (connection, _, mut server) = pair(true).await;
+    let (first, ..) = first_report(&connection, &mut server, &flows).await;
     assert_eq!(
         first,
         Message::Report {
@@ -398,8 +392,8 @@ async fn a_client_that_holds_the_named_number_asks_again_and_joins_the_next() {
     let flows = Flows::for_tests();
     let _earlier = flows.join(0, 0).expect("a free number");
     let (client, server_quic) = crate::quic::tests::default_loopback_pair().await;
-    let (connection, quic, mut server) = halves(client, server_quic.clone(), true).await;
-    let task = protecting(&connection, quic, &flows);
+    let (connection, _, mut server) = halves(client, server_quic.clone(), true).await;
+    let task = protecting(&connection, &flows);
     let server_flows = Flows::for_tests();
     let (writer, reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
         .await
@@ -477,7 +471,7 @@ async fn a_number_that_cannot_be_joined_ends_only_the_extension() {
     let (connection, quic, mut server) = pair(true).await;
     let flows = Flows::for_tests();
     let _taken = flows.join(9, 0).expect("a free number");
-    let task = protecting(&connection, quic.clone(), &flows);
+    let task = protecting(&connection, &flows);
     for _ in 0..TRIES {
         let held = Message::Flow { number: 9, salt: 0 };
         tokio::time::timeout(TIMEOUT, name(&mut server, &[held]))
@@ -509,8 +503,8 @@ async fn only_a_held_number_is_asked_for_again() {
         None,
     ];
     for first in firsts {
-        let (connection, quic, mut server) = pair(true).await;
-        let task = protecting(&connection, quic, &Flows::for_tests());
+        let (connection, _, mut server) = pair(true).await;
+        let task = protecting(&connection, &Flows::for_tests());
         let (mut writer, _reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
             .await
             .expect("the request in time");
@@ -532,8 +526,8 @@ async fn only_a_held_number_is_asked_for_again() {
 /// Against a server whose SETTINGS do not offer the extension the client sends no request.
 #[tokio::test]
 async fn a_client_asks_nothing_of_a_server_that_does_not_offer() {
-    let (connection, quic, mut server) = pair(false).await;
-    let task = protecting(&connection, quic, &Flows::for_tests());
+    let (connection, _, mut server) = pair(false).await;
+    let task = protecting(&connection, &Flows::for_tests());
     tokio::time::timeout(TIMEOUT, task)
         .await
         .expect("the task ends")

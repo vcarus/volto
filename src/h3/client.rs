@@ -66,6 +66,12 @@ impl ClientConnection {
         self.core.peer_settings()
     }
 
+    /// The QUIC connection this connection runs on. A clone of it keeps quinn's state of the
+    /// connection, not the connection open: the drop of this connection closes it.
+    pub(crate) fn quic(&self) -> &quicapi::Connection {
+        &self.core.handle.quic
+    }
+
     /// Whether a new request may be sent: the connection is open, and the server has sent no
     /// GOAWAY.
     pub(crate) fn takes_requests(&self) -> bool {

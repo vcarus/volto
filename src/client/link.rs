@@ -37,7 +37,6 @@ use crate::h3api::{self, ClientConnection, Code, Fields};
 use crate::logfmt::or_dash;
 use crate::quic::fec::{self, Ceiling};
 use crate::quic::{ClientEndpoint, Target};
-use crate::quicapi;
 use crate::tls::HandshakeData;
 
 /// How long an attempt may take: the questions to Surge for a name, and the QUIC and HTTP/3
@@ -175,11 +174,11 @@ impl Link {
         }
 
         match self.open().await {
-            Ok((connection, quic)) => {
-                self.log_end(&connection, quic.clone());
+            Ok(connection) => {
+                self.log_end(&connection);
                 self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
-                self.protect(&connection, quic);
+                self.protect(&connection);
                 *state = State {
                     current: Some(connection.clone()),
                     ..State::default()
@@ -247,12 +246,13 @@ impl Link {
         });
     }
 
-    /// Starts a task that writes how `connection`, whose QUIC connection is `quic`, ended, once it
-    /// has: the reason, the server's close code, the age in seconds and whether GOAWAY came first.
+    /// Starts a task that writes how `connection` ended, once it has: the reason, the server's
+    /// close code, the age in seconds and whether GOAWAY came first.
     ///
     /// The task holds a handle of the QUIC connection and not `connection`, so it keeps nothing
     /// open: the drop of `connection` closes the QUIC connection whatever handles remain.
-    fn log_end(&self, connection: &ClientConnection, quic: quicapi::Connection) {
+    fn log_end(&self, connection: &ClientConnection) {
+        let quic = connection.quic().clone();
         let goaway = connection.goaway();
         let server = self.server.to_string();
         let opened = Instant::now();
@@ -270,13 +270,12 @@ impl Link {
         });
     }
 
-    /// Starts the task that asks the server to protect `connection`, whose QUIC connection is
-    /// `quic`, when the client asks for it and the endpoint protects.
-    fn protect(&self, connection: &Arc<ClientConnection>, quic: quicapi::Connection) {
+    /// Starts the task that asks the server to protect `connection`, when the client asks for it
+    /// and the endpoint protects.
+    fn protect(&self, connection: &Arc<ClientConnection>) {
         if let (Some(flows), Some(ceiling)) = (self.endpoint.fec(), self.fec) {
             tokio::spawn(fec::protect(
                 connection.clone(),
-                quic,
                 flows.clone(),
                 ceiling,
                 self.sni.clone(),
@@ -288,7 +287,7 @@ impl Link {
     /// Runs one attempt within [`HANDSHAKE_TIMEOUT`]. For a name it asks Surge where the server is
     /// and has the endpoint send there through that interface; then it runs the QUIC and the HTTP/3
     /// handshakes.
-    async fn open(&self) -> Result<(ClientConnection, quicapi::Connection)> {
+    async fn open(&self) -> Result<ClientConnection> {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             let (remote, route) = match &self.server {
                 Address::Ip(address) => (*address, None),
@@ -335,7 +334,7 @@ impl Link {
                 signature = %or_dash(handshake.and_then(|data| data.signature)),
                 "connected to the server"
             );
-            anyhow::Ok((connection, quic))
+            anyhow::Ok(connection)
         })
         .await
         .context("the attempt did not finish in time")?
