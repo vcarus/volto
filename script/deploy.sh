@@ -633,8 +633,9 @@ open_terminal() {
 # Writes the line $1, unless it is empty, and the question $2 with the default
 # $3 in brackets, then reads the answer into ANSWER. An empty answer is the
 # default: $4 when there is a fourth argument, $3 otherwise, and with a
-# fourth argument an answer equal to $3 is the default too. With -s before
-# the arguments the answer is not echoed.
+# fourth argument an answer equal to $3 is the default too. An empty $3 shows
+# no brackets, for a question with no default. With -s before the arguments
+# the answer is not echoed.
 ask() {
     local silent=0
     if [ "$1" = -s ]; then
@@ -642,7 +643,11 @@ ask() {
         shift
     fi
     [ -z "$1" ] || printf '\n%s\n' "$1" >&4
-    printf '%s [%s]: ' "$2" "$3" >&4
+    if [ -n "$3" ]; then
+        printf '%s [%s]: ' "$2" "$3" >&4
+    else
+        printf '%s: ' "$2" >&4
+    fi
     if [ "$silent" -eq 1 ]; then
         IFS= read -r -s -u 3 ANSWER || die "the terminal closed before the question was answered"
         # The Enter that ended the answer was not echoed either.
@@ -1029,8 +1034,9 @@ else
     # most --retry-max-time + 4 + --max-time. The tarball takes at most
     # 120 + 4 + 300 = 424 s, and SHA256SUMS and its signature 60 + 4 + 60 =
     # 124 s each. With the 30 s latest-release request that is 702 s, which
-    # leaves 198 s for the rest of the run. --retry-max-time also stops a server's Retry-After header from
-    # setting a longer sleep.
+    # leaves 198 s for the rest of the run. --retry-max-time also stops a
+    # server's Retry-After header from setting a longer sleep, from curl 7.79.0
+    # on, so the bound holds from that version.
     echo "==> downloading $NAME.tar.gz ($TAG)"
     curl -fsSL --retry 3 --retry-max-time 120 --connect-timeout 10 --max-time 300 \
         -o "$TMP/$NAME.tar.gz" "$BASE/$NAME.tar.gz" ||

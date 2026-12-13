@@ -104,7 +104,10 @@ fn an_install_whose_service_is_active_reports_success() {
 /// service reloaded, which keeps its tunnels.
 #[test]
 fn a_rerun_on_a_configured_host_keeps_the_binary_and_the_unit() {
-    for (name, args) in [("rerun-plain", &[][..]), ("rerun-force", &["--force"][..])] {
+    for (name, args) in [
+        ("rerun-plain", &[][..]),
+        ("rerun-force", &["--force", "--sni", "volto.test"][..]),
+    ] {
         let root = configured_root(name, "");
         let stubs = plant_root_stubs(&root, 0, "active");
 
@@ -394,7 +397,7 @@ fn a_new_certificate_reloads_only_a_running_service() {
     let root = configured_root("rerun-force-inactive", "");
     let stubs = plant_root_stubs(&root, 0, "inactive");
 
-    let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+    let output = run_full_install_with_stubs(&root, &stubs, &["--force", "--sni", "volto.test"]);
 
     let stdout = stdout_of(&output);
     assert!(!output.status.success(), "{stdout}");

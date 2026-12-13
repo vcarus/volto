@@ -72,6 +72,62 @@ fn a_run_on_a_configured_host_opens_and_reports_the_port_of_its_config() {
     );
 }
 
+/// An active ufw on a host whose locale is not English is still found and opened. ufw is Python,
+/// and Python's gettext takes the first of `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` that is
+/// set and not empty; the stand-in answers by that rule. `LANGUAGE` and `LANG` both name French
+/// here, so a run that forces only one of `LANGUAGE` and `LC_ALL` still reads the French line.
+#[test]
+fn an_active_ufw_is_found_whatever_the_locale() {
+    let root = configured_root("ufw-locale", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let opened = stubs.join("ufw.log");
+    write_executable(
+        &stubs.join("ufw"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = status ]; then\n\
+             \x20 for value in \"$LANGUAGE\" \"$LC_ALL\" \"$LC_MESSAGES\" \"$LANG\"; do\n\
+             \x20   [ -n \"$value\" ] && break\n\
+             \x20 done\n\
+             \x20 case \"$value\" in\n\
+             \x20   ''|C|C.*|POSIX) echo 'Status: active' ;;\n\
+             \x20   *) echo 'Statut : actif' ;;\n\
+             \x20 esac\n\
+             \x20 exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> '{}'\n",
+            opened.display()
+        ),
+    );
+
+    let output = run_within_deadline(
+        installer(&installer_script())
+            .args([
+                "--binary",
+                real_binary().to_str().expect("a UTF-8 path to the binary"),
+                "-u",
+                "alice",
+                "-w",
+                "correct-horse-battery",
+            ])
+            .env("VOLTO_INSTALL_ROOT", &root)
+            .env("PATH", path_with_stubs(&stubs))
+            .env("LANGUAGE", "fr")
+            .env("LANG", "fr_FR.UTF-8")
+            .env_remove("LC_ALL")
+            .env_remove("LC_MESSAGES"),
+    );
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        fs::read_to_string(&opened).unwrap_or_default(),
+        "allow 443/udp\n",
+        "the active ufw must be opened: {stdout}"
+    );
+    assert!(stdout.contains("ufw: allowed 443/udp"), "{stdout}");
+}
+
 /// A run on a host that has a config and keeps its certificate uses the first DNS name of that
 /// certificate for its report, and not the default. A certificate it cannot read names the
 /// certificate `<unknown>` in the report.
@@ -208,6 +264,84 @@ fn a_config_beside_a_kept_certificate_with_no_name_is_not_written() {
     );
     assert!(!root.join("usr/local/bin/volto").exists());
     assert!(!root.join("etc/systemd/system/volto.service").exists());
+}
+
+/// The text form of the certificate at `path`, as the host's openssl prints it.
+fn certificate_text(path: &Path) -> String {
+    let output = run_within_deadline(
+        Command::new(real_tool("openssl"))
+            .args(["x509", "-noout", "-text", "-in"])
+            .arg(path),
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    stdout_of(&output)
+}
+
+/// A `--force` run without `--sni` puts the old certificate's name on the new one, read the way a
+/// kept certificate's name is, because the kept config's `expected_sni` and every client hold that
+/// name. The report says where the name came from.
+#[test]
+fn a_forced_run_puts_the_old_certificates_name_on_the_new_one() {
+    let root = configured_root("force-name", "");
+    let dir = root.join("etc/volto");
+    plant_certificate_for(&dir, &["127.0.0.1", "host.example", "other.example"]);
+    let old = fs::read(dir.join("cert.pem")).expect("the planted certificate");
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_ne!(
+        fs::read(dir.join("cert.pem")).expect("the new certificate"),
+        old,
+        "--force must regenerate the certificate"
+    );
+    let text = certificate_text(&dir.join("cert.pem"));
+    assert!(
+        text.contains("DNS:host.example") && !text.contains("volto.internal"),
+        "the new certificate must carry the old one's name: {text}"
+    );
+    for printed in [
+        "==> installing volto (self-signed, sni=host.example,",
+        ", sni=host.example, ",
+        "\"server_name\": \"host.example\",",
+        "name:        host.example  (the first DNS name of ",
+        ", which this run replaced)",
+    ] {
+        assert!(
+            stdout.contains(printed),
+            "{printed:?} must be printed: {stdout}"
+        );
+    }
+    assert!(!stdout.contains("volto.internal"), "{stdout}");
+}
+
+/// A `--force` run without `--sni` over a certificate whose name it cannot read, and with no
+/// terminal to ask, stops before it changes anything and names `--sni`: a default name on the new
+/// certificate would be one no client sends.
+#[test]
+fn a_forced_run_over_a_certificate_with_no_name_stops_without_a_terminal() {
+    let root = configured_root("force-name-unknown", "");
+    let before = conf_dir_entries(&root);
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+
+    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        stderr.contains(
+            "the new certificate needs a name -- pass the name the clients send as SNI with --sni"
+        ),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("==> installing"), "{stdout}");
+    assert_eq!(conf_dir_entries(&root), before);
+    assert_eq!(
+        fs::read_to_string(root.join("etc/volto/cert.pem")).expect("the certificate"),
+        "not a certificate\n"
+    );
 }
 
 /// The report must survive a certificate that openssl cannot read.

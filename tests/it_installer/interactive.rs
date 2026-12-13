@@ -564,3 +564,89 @@ fn a_configured_host_on_a_terminal_takes_the_typed_name_where_the_certificate_gi
         );
     }
 }
+
+/// On a configured host whose stdin is a terminal, a `--force` run without `--sni` over a
+/// certificate whose name the installer cannot read asks for the name of the new certificate, with
+/// no default, and the typed name is the one the new certificate and the report carry.
+#[test]
+fn a_forced_run_on_a_terminal_asks_the_name_the_old_certificate_does_not_give() {
+    if !python3_on_path(
+        "a_forced_run_on_a_terminal_asks_the_name_the_old_certificate_does_not_give",
+    ) {
+        return;
+    }
+    let root = configured_root("interactive-force-typed", "");
+
+    let (output, written) = run_configured_on_a_terminal(&root, &["--force"], "volto.test\n");
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{stdout}\n{}", stderr_of(&output));
+    assert_eq!(written, "", "--interactive must ask none of its questions");
+    assert!(
+        !stdout.contains("volto.internal") && !stdout.contains("sni=<unknown>"),
+        "the typed name is the only name the run prints: {stdout}"
+    );
+    for printed in [
+        "neither --sni, SNI nor the certificate gave one",
+        "Certificate domain/SNI for the new certificate, the name the clients send: ",
+        "==> installing volto (self-signed, sni=volto.test,",
+        ", sni=volto.test, ",
+        "name:        volto.test  (typed at the prompt, since ",
+    ] {
+        assert!(
+            stdout.contains(printed),
+            "{printed:?} must be printed: {stdout}"
+        );
+    }
+}
+
+/// On a first install beside a certificate whose name the installer cannot read, `--interactive`
+/// asks for the name with no default: the unknown name is no answer the check takes, so Enter is
+/// refused and asked again. That holds for a run that keeps the certificate and for one that
+/// replaces it with `--force`.
+#[test]
+fn the_name_question_offers_no_default_when_the_certificate_gives_none() {
+    for (name, args, about) in [
+        (
+            "interactive-name-kept",
+            &[][..],
+            "which this run keeps and which has no DNS name this run accepts",
+        ),
+        (
+            "interactive-name-forced",
+            &["--force"][..],
+            "The name on the new certificate.",
+        ),
+    ] {
+        let root = host_root(name);
+        plant_placeholder_certificates(&root.join("etc/volto"));
+
+        let (output, written) = run_interactive(
+            &root,
+            &real_binary(),
+            args,
+            &[],
+            &format!("\nvolto.test\n{}", "\n".repeat(8)),
+        );
+
+        let stdout = stdout_of(&output);
+        assert!(
+            output.status.success(),
+            "{name}: {written}{}",
+            stderr_of(&output)
+        );
+        assert!(
+            written.contains(about) && !written.contains("[<unknown>]"),
+            "{name}: {written}"
+        );
+        assert_eq!(
+            written.matches("Certificate name (SNI): ").count(),
+            2,
+            "{name}: Enter must be refused and the name asked again: {written}"
+        );
+        assert!(
+            stdout.contains("==> installing volto (self-signed, sni=volto.test,"),
+            "{name}: {stdout}"
+        );
+    }
+}

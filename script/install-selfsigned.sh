@@ -108,9 +108,10 @@ Options:
                        is set, asked for by --interactive on a first install,
                        and otherwise on stdin when that is a terminal;
                        default: volto.internal; when this run keeps a
-                       certificate, the first DNS name on it, asked on stdin
-                       with no default only when it has none, and a run that
-                       writes a config stops without one); a host name:
+                       certificate, or replaces one with --force, the first
+                       DNS name on it, asked on stdin with no default only
+                       when it has none, and a run that writes a config or
+                       a certificate stops without one); a host name:
                        letters, digits, hyphens and dots, not ending in a
                        number
   -p, --port PORT      UDP port to listen on     (default: 443, and on a host
@@ -150,8 +151,9 @@ Options:
                        curl | bash too. On an installed host it asks none of
                        them, and the certificate name is still asked on stdin
                        as --sni says
-  -f, --force          regenerate the certificate even if one exists, and
-                       reload the service so it serves the new one
+  -f, --force          regenerate the certificate even if one exists, under
+                       the old one's name unless --sni or SNI gives another,
+                       and reload the service so it serves the new one
       --replace-binary on a host that already has /etc/volto/config.toml,
                        replace the installed binary and unit too: the new
                        binary is asked about the existing config first, the
@@ -284,8 +286,9 @@ open_terminal() {
 # Writes the line $1, unless it is empty, and the question $2 with the default
 # $3 in brackets, then reads the answer into ANSWER. An empty answer is the
 # default: $4 when there is a fourth argument, $3 otherwise, and with a
-# fourth argument an answer equal to $3 is the default too. With -s before
-# the arguments the answer is not echoed.
+# fourth argument an answer equal to $3 is the default too. An empty $3 shows
+# no brackets, for a question with no default. With -s before the arguments
+# the answer is not echoed.
 ask() {
     local silent=0
     if [ "$1" = -s ]; then
@@ -293,7 +296,11 @@ ask() {
         shift
     fi
     [ -z "$1" ] || printf '\n%s\n' "$1" >&4
-    printf '%s [%s]: ' "$2" "$3" >&4
+    if [ -n "$3" ]; then
+        printf '%s [%s]: ' "$2" "$3" >&4
+    else
+        printf '%s: ' "$2" >&4
+    fi
     if [ "$silent" -eq 1 ]; then
         IFS= read -r -s -u 3 ANSWER || die "the terminal closed before the question was answered"
         # The Enter that ended the answer was not echoed either.
@@ -900,19 +907,31 @@ fi
 # A run that keeps the certificate takes the name on it, config or not: the
 # first DNS entry of its subjectAltName that check_sni accepts, wherever it
 # stands on the line. That name is given, so nothing asks for another: an
-# answer could change nothing on the certificate. Without one the name is
-# unknown (SNI_KNOWN=0) and a terminal is asked for it below. With no answer
+# answer could change nothing on the certificate. A --force run that replaces
+# a certificate takes the old one's name the same way, because a kept config's
+# expected_sni and every client's sni= hold that name, and a new certificate
+# under another name would turn them all away. When the certificate gives no
+# name, the name is unknown (SNI_KNOWN=0) and a terminal is asked for it below. With no answer
 # the report and the steps by hand of a configured host say so, and a run that
-# writes a config stops. SNI_SOURCE says in the report where the name came
-# from. The entries are split at commas by `read`, which evaluates nothing it
+# writes a config or a certificate stops. SNI_SOURCE says in the report where
+# the name came from, and CERT_ROLE what this run does with the certificate it
+# reads. The entries are split at commas by `read`, which evaluates nothing it
 # reads. An empty line is skipped, since bash before 4.4 takes the expansion
 # of an empty array for an unbound variable under `set -u`.
+CERT_ROLE=""
+if [ "$SNI_GIVEN" -eq 0 ]; then
+    if [ "$KEEP_CERT" -eq 1 ]; then
+        CERT_ROLE="which this run kept"
+    elif [ "$FORCE" -eq 1 ] && [ -f "$CERT" ]; then
+        CERT_ROLE="which this run replaced"
+    fi
+fi
 SNI_KNOWN=1
 SNI_SOURCE=""
-if [ "$KEEP_CERT" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ]; then
+if [ -n "$CERT_ROLE" ]; then
     SNI="<unknown>"
     SNI_KNOWN=0
-    SNI_SOURCE="$CERT, which this run kept, has no DNS name this run accepts"
+    SNI_SOURCE="$CERT, $CERT_ROLE, has no DNS name this run accepts"
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         IFS=, read -r -a entries <<<"$line"
@@ -922,7 +941,7 @@ if [ "$KEEP_CERT" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ]; then
                 SNI="${entry#DNS:}"
                 SNI_KNOWN=1
                 SNI_GIVEN=1
-                SNI_SOURCE="the first DNS name of $CERT, which this run kept"
+                SNI_SOURCE="the first DNS name of $CERT, $CERT_ROLE"
                 break 2
             fi
         done
@@ -931,8 +950,8 @@ fi
 
 # --- choices ----------------------------------------------------------------
 
-# Takes the name $1 that a prompt was answered with. For a kept certificate
-# whose name was unknown, the report says that the answer is the name.
+# Takes the name $1 that a prompt was answered with. For a certificate whose
+# name was unknown, the report says that the answer is the name.
 take_sni() {
     SNI="$1"
     [ "$SNI_KNOWN" -eq 1 ] || SNI_SOURCE="typed at the prompt, since $SNI_SOURCE"
@@ -955,9 +974,18 @@ ask_choices() {
     printf '%s\n' "==> questions for the install; Enter takes the default in brackets" >&4
     if [ "$SNI_GIVEN" -eq 0 ]; then
         local about="The name on the certificate. Clients send it as SNI. It need not resolve."
-        [ "$SNI_KNOWN" -eq 1 ] ||
-            about="The name on $CERT, which this run keeps and which has no DNS name this run accepts. Clients send it as SNI."
-        until ask "$about" "Certificate name (SNI)" "$SNI" && check_sni "$ANSWER"; do show_problem; done
+        local default="$SNI"
+        # An unknown name is no answer check_sni takes, so it is offered as
+        # no default.
+        if [ "$SNI_KNOWN" -eq 0 ]; then
+            default=""
+            if [ "$KEEP_CERT" -eq 1 ]; then
+                about="The name on $CERT, which this run keeps and which has no DNS name this run accepts. Clients send it as SNI."
+            else
+                about="The name on the new certificate. $CERT, which this run replaces, has no DNS name this run accepts. Clients send it as SNI."
+            fi
+        fi
+        until ask "$about" "Certificate name (SNI)" "$default" && check_sni "$ANSWER"; do show_problem; done
         take_sni "$ANSWER"
         SNI_GIVEN=1
     fi
@@ -1052,7 +1080,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         # The test of the prompt for the certificate name below, which asks on
         # every run from a terminal that was given no name.
         note "--interactive asks none of its questions here: $CONF exists, and no run rewrites it"
-        if [ "$KEEP_CERT" -eq 1 ]; then
+        if [ -n "$CERT_ROLE" ]; then
             note "the certificate name is still asked below, because stdin is a terminal and neither --sni, SNI nor the certificate gave one"
         else
             note "the certificate name is still asked below, because stdin is a terminal and neither --sni nor SNI gave one"
@@ -1088,14 +1116,16 @@ fi
 # client sends as `sni=`, so it is worth asking for rather than defaulting
 # silently. Only when a human is there to answer: with no terminal (cloud-init,
 # CI, a pipe) the default stands and the run remains non-interactive. For a
-# kept certificate whose name is unknown the prompt offers no default, since a
+# certificate whose name is unknown the prompt offers no default, since a
 # default is not the name on it, and an empty answer leaves the name unknown.
 if [ "$SNI_GIVEN" -eq 0 ] && [ -t 0 ]; then
     answer=""
     if [ "$SNI_KNOWN" -eq 1 ]; then
         read -r -p "Certificate domain/SNI [$SNI]: " answer || answer=""
-    else
+    elif [ "$KEEP_CERT" -eq 1 ]; then
         read -r -p "Certificate domain/SNI, the name on $CERT: " answer || answer=""
+    else
+        read -r -p "Certificate domain/SNI for the new certificate, the name the clients send: " answer || answer=""
     fi
     [ -z "$answer" ] || take_sni "$answer"
 fi
@@ -1104,6 +1134,10 @@ fi
 # ask_choices; this check is for the name typed at the prompt above, and for
 # the default.
 [ "$SNI_KNOWN" -eq 0 ] || require check_sni "$SNI"
+
+# A new certificate needs a name, and a default would be a name no client sends.
+[ "$SNI_KNOWN" -eq 1 ] || [ "$KEEP_CERT" -eq 1 ] ||
+    die "$CERT, which this run would replace, has no DNS name this run accepts, and the new certificate needs a name -- pass the name the clients send as SNI with --sni"
 
 # A config written with a name that is not the certificate's would turn every
 # client away under the SNI gate, and an ML-DSA certificate made for it would
@@ -1535,7 +1569,14 @@ fi
 
 # --- firewall ---------------------------------------------------------------
 
-if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+# ufw translates its status line through gettext, and sudo on Ubuntu sets the
+# system locale from /etc/default/locale, so on a host whose locale is not
+# English an active ufw would read as none and the port would stay closed.
+# Python's gettext, which ufw uses, takes the first of LANGUAGE, LC_ALL,
+# LC_MESSAGES and LANG that is set and not empty, so LANGUAGE is emptied and
+# LC_ALL set to C to get the English line.
+if command -v ufw >/dev/null 2>&1 &&
+    LANGUAGE='' LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
     ufw allow "$PORT/udp" >/dev/null
     note "ufw: allowed $PORT/udp"
 else

@@ -203,7 +203,7 @@ fn a_failed_ownership_change_restores_the_previous_certificate_pair() {
     let stubs = plant_root_stubs(&root, 0, "active");
     write_executable(&stubs.join("chown"), CHOWN_FAILS_ON_THE_PAIR);
 
-    let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+    let output = run_full_install_with_stubs(&root, &stubs, &["--force", "--sni", "volto.test"]);
     let stderr = stderr_of(&output);
 
     assert!(
@@ -388,7 +388,8 @@ fn a_backup_name_that_is_taken_is_refused() {
         let cert = fs::read(dir.join("cert.pem")).expect("the planted certificate");
         let key = fs::read(dir.join("key.pem")).expect("the planted key");
 
-        let output = run_full_install_with_stubs(&root, &stubs, &["--force"]);
+        let output =
+            run_full_install_with_stubs(&root, &stubs, &["--force", "--sni", "volto.test"]);
 
         let stderr = stderr_of(&output);
         assert!(!output.status.success(), "{file}: {}", stdout_of(&output));
