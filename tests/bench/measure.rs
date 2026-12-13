@@ -243,11 +243,41 @@ mod mach {
     }
 }
 
-/// The CPU time the proxy's threads have used so far, for a benchmark that samples it during a run.
-/// The proxy runtime's threads do not exit, so the difference of two readings is the CPU between
-/// them. `None` where the threads cannot be read.
-pub(crate) fn proxy_cpu_total() -> Option<Duration> {
-    threads(PROXY_THREAD).map(|threads| Duration::from_nanos(threads.values().sum()))
+/// The CPU time the threads named `name` have used so far, for a benchmark that samples it during a
+/// run. A runtime's threads do not exit while it runs, so the difference of two readings is the CPU
+/// between them. `None` where the threads cannot be read.
+pub(crate) fn named_cpu_total(name: &str) -> Option<Duration> {
+    threads(name).map(|threads| Duration::from_nanos(threads.values().sum()))
+}
+
+/// A runtime for one server, apart from [`proxy_runtime`]: multi-thread, every driver enabled,
+/// `workers` worker threads, its threads named `name`. On Linux each thread runs `on_start` as it
+/// starts, which is where a benchmark pins it to CPUs. Outside Linux `on_start` is not run and the
+/// thread hooks of [`mach`] are installed instead, so [`named_cpu_total`] can read the threads.
+///
+/// The caller ends it with `shutdown_background`, since a runtime cannot be dropped inside another
+/// one's task.
+pub(crate) fn server_runtime(
+    name: &'static str,
+    workers: usize,
+    on_start: impl Fn() + Send + Sync + 'static,
+) -> tokio::runtime::Runtime {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
+        .enable_all()
+        .thread_name(name)
+        .worker_threads(workers.max(1))
+        .thread_keep_alive(Duration::from_secs(3600));
+    #[cfg(target_os = "linux")]
+    builder.on_thread_start(on_start);
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(on_start);
+        mach::install(&mut builder, name);
+    }
+    builder
+        .build()
+        .unwrap_or_else(|error| panic!("build the runtime of {name}: {error}"))
 }
 
 /// The CPU time of the threads named `name` since `open` was read.

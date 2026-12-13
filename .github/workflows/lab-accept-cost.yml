@@ -1,13 +1,16 @@
 name: lab accept cost
 
-# One-off measurement, not a check. It runs the two benchmarks in
+# One-off measurement, not a check. It runs the three benchmarks in
 # `tests/bench/accept.rs`: `bench_accept_cost`, the cost of one
 # `Incoming::accept_with` and of the server's TLS for ECDSA P-256, ECDSA P-384
-# and ML-DSA-87; and `bench_accept_flood`, the throughput of one established
-# tunnel while flooders make the server accept new connections, below
-# `max_connections` and at it. The figures are in the log of the step "Run the
-# benchmarks" and in the artifact `accept-cost-<runner>`. It runs on a push to
-# `lab/accept-cost` and by hand, and nothing reads its result.
+# and ML-DSA-87; `bench_accept_flood`, the throughput of one established tunnel
+# while flooders make the server accept new connections, below
+# `max_connections` and at it; and `bench_accept_sweep`, the same at the cap
+# with the server pinned to CPU 0 and then to CPUs 0-1, every other thread on
+# the remaining CPUs, against a paced attempt rate. The figures are in the logs
+# of the steps "Run the benchmarks" and "Run the sweep" and in the artifact
+# `accept-cost-<runner>`. It runs on a push to `lab/accept-cost` and by hand,
+# and nothing reads its result.
 
 on:
   push:
@@ -29,9 +32,12 @@ jobs:
       matrix:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
-    # The release profile is fat LTO with one codegen unit, so the build is
-    # most of the time. The flood benchmark runs four times 40 s.
-    timeout-minutes: 75
+    # The release profile is fat LTO with one codegen unit: the build takes 2
+    # to 3 minutes. The flood benchmark runs four times 40 s. The sweep runs 56
+    # cells of 14 s and a little setup, about 14 minutes; its phases are 2 s,
+    # 10 s and 2 s, not the 3 s, 10 s and 3 s first asked for, to keep the job
+    # near 20 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
@@ -57,6 +63,18 @@ jobs:
           set -o pipefail
           cargo test --release --locked --features operator-runs --test it_bench bench_accept_cost -- --ignored --nocapture --test-threads=1 2>&1 | tee lab-out/accept-cost.txt
           cargo test --release --locked --features operator-runs --test it_bench bench_accept_flood -- --ignored --nocapture --test-threads=1 2>&1 | tee lab-out/accept-flood.txt
+      # The server on CPU 0, then on CPUs 0-1 (`VOLTO_BENCH_SERVER_CPUS`); the
+      # test pins every other thread of its process to the CPUs left. Each
+      # cell prints the affinity read back from /proc. Bounded on its own so
+      # that the figures of a sweep that runs long are still uploaded.
+      - name: Run the sweep
+        timeout-minutes: 19
+        env:
+          VOLTO_BENCH_SERVER_CPUS: "0;0-1"
+          VOLTO_BENCH_SWEEP_SECONDS: "2,10,2"
+        run: |
+          set -o pipefail
+          cargo test --release --locked --features operator-runs --test it_bench bench_accept_sweep -- --ignored --nocapture --test-threads=1 2>&1 | tee lab-out/accept-sweep.txt
       - name: Upload the figures
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

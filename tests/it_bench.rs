@@ -100,11 +100,18 @@
 //! | `VOLTO_BENCH_FLOOD_WINDOW` | 64 | unanswered attempts one flooder may have |
 //! | `VOLTO_BENCH_FLOOD_ML_DSA` | 1 | 0 leaves out the ML-DSA-87 runs of `bench_accept_flood` |
 //! | `VOLTO_BENCH_TUNNEL_MBIT` | 200 | the tunnel's download rate in `bench_accept_flood`; 0 is as fast as it goes |
+//! | `VOLTO_BENCH_SERVER_CPUS` | unset | CPU lists separated by `;`, such as `0;0-1`: the server of the flood benchmarks gets a runtime of its own with one worker per CPU, pinned to those CPUs on Linux, and every other thread is pinned to the rest; `bench_accept_flood` uses the first list, `bench_accept_sweep` each in turn (default `0;0-1` there) |
+//! | `VOLTO_BENCH_FLOOD_RATE` | unset | the flooders' attempts a second together in `bench_accept_flood`; unset or 0 is as fast as the server answers |
+//! | `VOLTO_BENCH_SWEEP_RATES` | 50,100,200,400,800,1600,0 | the attempt rates of `bench_accept_sweep`; 0 is unpaced |
+//! | `VOLTO_BENCH_SWEEP_TUNNEL_MBIT` | 200,20 | the tunnel rates of `bench_accept_sweep` |
+//! | `VOLTO_BENCH_SWEEP_SECONDS` | 3,10,3 | before, flood and after, in seconds, of each `bench_accept_sweep` cell |
 
 // An argued exception to the package's `unsafe_code = "deny"`: `getrusage`, `getloadavg`, and on
 // macOS `pthread_mach_thread_np` and `thread_info`, called in `bench/measure.rs`, and
-// `clock_gettime` in `bench/accept.rs`, are raw libc FFI because rustix wraps no equivalent, and
-// each only returns a value or fills memory its one call site reads once.
+// `clock_gettime` in `bench/accept.rs`, are raw libc FFI because rustix wraps no equivalent. On
+// Linux `sched_setaffinity` and `CPU_SET` in `bench/confine.rs` are libc too: rustix wraps them
+// behind its `thread` feature, which the dev-dependency does not enable. Each call only returns a
+// value, fills memory its one call site reads once, or reads a set its caller built.
 #![allow(unsafe_code)]
 // The package-wide default is `deny` (`Cargo.toml`); this file argues for its allow: every `as f64`
 // here renders a number this file counted itself.
@@ -126,6 +133,9 @@ mod bauta;
 
 #[path = "bench/accept.rs"]
 mod accept;
+
+#[path = "bench/confine.rs"]
+mod confine;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
