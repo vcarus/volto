@@ -345,7 +345,13 @@ impl Link {
     }
 
     /// Starts a task that writes how `connection` ended, once it has: the reason, the server's
-    /// close code, the age in seconds and whether GOAWAY came first.
+    /// close code, the age in seconds and whether GOAWAY came first, then quinn's counts of the
+    /// connection: the datagrams and bytes it sent and received, the packets it declared lost, the
+    /// smoothed round trip time, and the ACK frames it sent and received.
+    ///
+    /// The counts are quinn's, so they count the QUIC datagrams and not what the layers under quinn
+    /// add or send of their own: the trailers and the repairs of forward error correction are not
+    /// in them.
     ///
     /// The task holds a handle of the QUIC connection and not `connection`, so it keeps nothing
     /// open: the drop of `connection` closes the QUIC connection whatever handles remain.
@@ -356,6 +362,7 @@ impl Link {
         let opened = Instant::now();
         tokio::spawn(async move {
             let (reason, code) = crate::quic::client_ending(quic.closed().await);
+            let stats = quic.stats();
             info!(
                 log_id = "i5hynbmv",
                 %server,
@@ -363,6 +370,14 @@ impl Link {
                 code,
                 age_s = opened.elapsed().as_secs(),
                 goaway = goaway.borrow().is_some(),
+                tx_datagrams = stats.udp_tx.datagrams,
+                tx_bytes = stats.udp_tx.bytes,
+                rx_datagrams = stats.udp_rx.datagrams,
+                rx_bytes = stats.udp_rx.bytes,
+                lost_packets = stats.path.lost_packets,
+                rtt_ms = stats.path.rtt.as_millis(),
+                acks_sent = stats.frame_tx.acks,
+                acks_received = stats.frame_rx.acks,
                 "the connection to the server ended"
             );
         });
