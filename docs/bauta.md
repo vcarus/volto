@@ -15,7 +15,7 @@ A release of `bauta` is on the [releases page](https://github.com/vcarus/volto/r
 Each release carries `SHA256SUMS`, which lists the archive's digest, and `SHA256SUMS.sig`, a signature over it made with the release key that also signs the server's releases. The signature uses the namespace `bauta-release`, where the server's releases use `volto-release`, so a signature of one cannot pass as a signature of the other. The public half of the key is the `RELEASE_SIGNER` line of `script/deploy.sh`. To download and check a release:
 
 ```sh
-version=0.3.1                  # whatever the releases page shows
+version=0.6.0                  # whatever the releases page shows
 name="bauta-${version}-universal-apple-darwin"
 base="https://github.com/vcarus/volto/releases/download/bauta-v${version}"
 
