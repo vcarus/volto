@@ -787,9 +787,10 @@ async fn a_stop_after_a_quiet_stop_stops_at_once() {
 /// A SOCKS5 client that connects once a quiet stop has taken effect is refused at once, and not
 /// accepted by the kernel and reset when the run ends.
 ///
-/// The link holds a connection with no tunnel on it, so the run's end waits while that connection
-/// closes. The test runs on the client's thread, so its connect comes after the run has stopped
-/// accepting.
+/// The client closes its listener and then its connection to the server, so its line that the
+/// connection ended with `reason="local_close"` comes after the listener has closed. The test
+/// connects once it has read that line. The run then still waits while the connection drains, so a
+/// listener kept open until the run ends would take the connect.
 #[tokio::test]
 async fn a_connect_during_the_stop_is_refused() {
     let log = common::SharedBuffer::shared("volto=debug");
@@ -804,8 +805,17 @@ async fn a_connect_during_the_stop_is_refused() {
     let authority = format!("localhost:{}", target.port());
     log.wait_for_line(mark, &["tunnel ended", &authority]).await;
 
+    let mark = log.mark();
     bauta.stop_when_quiet(QUIET);
-    tokio::task::yield_now().await;
+    log.wait_for_line(
+        mark,
+        &[
+            "the connection to the server ended",
+            &format!("server={} ", server.addr),
+            "reason=\"local_close\"",
+        ],
+    )
+    .await;
     let connected = TcpStream::connect(bauta.addr).await;
     assert!(
         matches!(&connected, Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused),
@@ -946,36 +956,80 @@ async fn a_request_waiting_for_its_first_byte_is_served_through_a_quiet_stop() {
     bauta.ends().await;
 }
 
-/// A request accepted after the stop's request, which waits most of a silence for the link's
-/// connection, is answered and carries bytes.
+/// A request accepted after the stop's request, which waits for the link's connection until the
+/// silence counted from the stop's request has passed, is answered and carries bytes.
 ///
-/// The wait is Surge's answer to the server's name: the script sleeps half a silence, and its two
-/// runs took about 0.4 s more in a debug build on macOS. The silence is twice the other tests', so
-/// that the wait ends between half a silence and a whole one after the accept. The socket datapath
-/// keeps the handshake out of the wait: on Network.framework the first attempt to a named server
-/// took more than a second.
+/// The test decides when the client's lookup of the server's name returns. The stand-in for Surge
+/// answers `dump summary`, the second of the lookup's two questions, only once the file `release`
+/// exists beside it, and the test writes that file. So the order is fixed by the test: the stop is
+/// asked for, the request is accepted half a silence later and waits on the link, the silence
+/// counted from the stop's request passes, the test releases the lookup, and the request is
+/// answered. The stand-in runs once before the client starts, so the system's check of a new
+/// executable comes before every window the test measures.
+///
+/// What still depends on durations, each with a margin of about half the silence, 2 s:
+/// - the request's accept must come before the silence counted from the stop's request ends, after
+///   the test's sleep of half a silence;
+/// - after the release, the stand-in's last poll (50 ms), the QUIC and HTTP/3 handshakes on
+///   loopback and the SOCKS5 answer must come before the silence counted from the accept ends.
+///
+/// The attempt the request waits for must also end within the client's 10 s for an attempt. The
+/// client starts that attempt when it starts to serve, and it is released about 4.2 s later.
+///
+/// The socket datapath keeps the path out of the wait: on Network.framework the first attempt to a
+/// named server took more than a second.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_request_waiting_for_its_connection_is_served_through_a_quiet_stop() {
+    let silence = QUIET * 4;
     let server = TestServer::start().await;
     let target = spawn_echo_target().await;
-    let dir = TempDir::new("bauta-slow-name");
+    let dir = TempDir::new("bauta-held-name");
+    let release = dir.path().join("release");
     let cli = surge_cli(
         &dir,
         r#"case "$*" in
-  "dns lookup example.com")
-    sleep 1
-    printf 'Domain: example.com\nA: 127.0.0.1\nAAAA: (none)\n' ;;
-  "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
+  "dns lookup example.com") printf 'Domain: example.com\nA: 127.0.0.1\nAAAA: (none)\n' ;;
+  "dump summary")
+    while [ ! -e "$(dirname "$0")/release" ]; do sleep 0.05; done
+    printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
   *) exit 1 ;;
 esac"#,
     );
+    let _ = tokio::process::Command::new(&cli)
+        .arg("first run")
+        .output()
+        .await
+        .expect("run the stand-in once");
     let text = named_config(&server, &cli, Some("socket"));
     let mut bauta = common::bauta::start_bauta_with(dir, &text).await;
-    let (_holding, mut late) =
-        a_request_half_a_silence_after_the_stop(&mut bauta, QUIET * 2, target).await;
+
+    let holding = greet(bauta.addr).await;
+    bauta.stop_when_quiet(silence);
+    let stopped = Instant::now();
+    tokio::time::sleep(silence / 2).await;
+    let mut late = greet(bauta.addr).await;
+    let mut request = vec![5, 1, 0, 3, 9];
+    request.extend_from_slice(b"localhost");
+    request.extend_from_slice(&target.port().to_be_bytes());
+    late.write_all(&request).await.expect("send the request");
+    let released = stopped + silence + Duration::from_millis(200);
+    tokio::time::sleep(released.saturating_duration_since(Instant::now())).await;
+    std::fs::write(&release, "").expect("release the lookup");
+
+    let mut reply = [0; 10];
+    tokio::time::timeout(TIMEOUT, late.read_exact(&mut reply))
+        .await
+        .expect("the reply must arrive")
+        .expect("read the reply");
+    assert_eq!(
+        reply[..2],
+        [5, SUCCEEDED],
+        "the request waited for its connection"
+    );
     assert_eq!(echo(&mut late, b"late").await, b"late");
     finish(&mut late).await;
+    drop(holding);
     bauta.ends().await;
 }
 
