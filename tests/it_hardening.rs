@@ -221,15 +221,10 @@ async fn a_zero_connection_cap_admits_everyone_and_evicts_nobody() {
     let mut third = H3Client::connect(&server).await;
 
     // None of the earlier ones lost its place to a later one. At any cap of one or two, the oldest
-    // of these would have been evicted by now.
-    for (name, client) in [("first", &first), ("second", &second)] {
-        stays_open(
-            &client.quic,
-            Duration::from_millis(200),
-            format!("the {name} connection must not have been evicted"),
-        )
-        .await;
-    }
+    // of these would have been evicted by now: the accept loop decides an eviction before the
+    // arrival's handshake starts, and a request on an evicted connection is never answered.
+    still_serving(&first.quic).await;
+    still_serving(&second.quic).await;
 
     // And the newest is a working connection rather than a refused one.
     let _stream = open_tcp_tunnel(&mut third, &target.to_string()).await;
@@ -954,18 +949,18 @@ async fn headers_buffered_across_a_connection_are_bounded() {
         );
     }
 
+    let (more, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(200), batch.answers.recv()),
+        stays_open(
+            &connection,
+            Duration::from_millis(200),
+            "a request the connection cannot hold must not cost it the connection",
+        ),
+    );
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), batch.answers.recv())
-            .await
-            .is_err(),
+        more.is_err(),
         "only the streams the budget could not hold may be refused"
     );
-    stays_open(
-        &connection,
-        Duration::from_millis(200),
-        "a request the connection cannot hold must not cost it the connection",
-    )
-    .await;
 }
 
 /// The other half of the bound: a client that finishes what it starts, one request at a time, is
@@ -1122,18 +1117,18 @@ async fn a_request_past_the_buffering_budget_costs_only_that_request() {
         "the peer must be told which rule the request it lost broke"
     );
 
+    let (more, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_millis(200), batch.answers.recv()),
+        stays_open(
+            &connection,
+            Duration::from_millis(200),
+            "a request the connection cannot hold must not cost it the connection",
+        ),
+    );
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), batch.answers.recv())
-            .await
-            .is_err(),
+        more.is_err(),
         "only the one request the budget could not hold may be refused"
     );
-    stays_open(
-        &connection,
-        Duration::from_millis(200),
-        "a request the connection cannot hold must not cost it the connection",
-    )
-    .await;
 }
 
 /// The name of the cheapest field that still costs a whole field's worth of the advertised section

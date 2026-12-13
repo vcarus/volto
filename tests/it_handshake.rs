@@ -595,12 +595,10 @@ async fn the_oldest_unauthenticated_connection_is_the_one_evicted() {
     echoes(&mut tunnel, b"payload").await;
 
     close_reason(&older.quic, H3_NO_ERROR, TIMEOUT).await;
-    stays_open(
-        &younger.quic,
-        Duration::from_millis(200),
-        "only one slot was needed, so the younger parked connection must keep its own",
-    )
-    .await;
+    // Only one slot was needed. The accept loop decides every eviction an arrival makes before its
+    // handshake starts, and a request on an evicted connection is never answered, so an answer
+    // here shows that the younger parked connection kept its slot.
+    still_serving(&younger.quic).await;
 }
 
 /// Lowering `max_connections` under a running roster evicts down to the new cap in one arrival,
@@ -633,18 +631,19 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
     server.reload().expect("the lowered cap must load");
 
     // The reload alone evicts nobody: connections already accepted are promised their
-    // configuration, and the squaring below happens at the next arrival.
-    for (index, client) in parked.iter().enumerate() {
+    // configuration, and the squaring below happens at the next arrival. A request would
+    // authenticate them, so the four are watched for one window instead.
+    let [first, second, third, fourth] = std::array::from_fn(|index| {
         stays_open(
-            &client.quic,
+            &parked[index].quic,
             Duration::from_millis(200),
             format!(
                 "connection {index}: a reload is applied at arrivals, not to the connections \
                  already accepted"
             ),
         )
-        .await;
-    }
+    });
+    tokio::join!(first, second, third, fourth);
 
     // The arrival. It is over the cap the moment it knocks, so it pays the validation round trip
     // (quinn answers the Retry without telling anybody) and then takes its slot from the oldest
@@ -657,13 +656,10 @@ async fn lowering_the_connection_cap_evicts_down_to_it() {
     for victim in &parked[..3] {
         close_reason(&victim.quic, H3_NO_ERROR, TIMEOUT).await;
     }
-    stays_open(
-        &parked[3].quic,
-        Duration::from_millis(200),
-        "the newcomer and the youngest parked connection fit the new cap of two, \
-         so the fourth eviction must not happen",
-    )
-    .await;
+    // The newcomer and the youngest parked connection fit the new cap of two, so the fourth
+    // eviction must not happen. The answer decides it, as in
+    // `the_oldest_unauthenticated_connection_is_the_one_evicted`.
+    still_serving(&parked[3].quic).await;
 }
 
 /// A newcomer may only evict once it has proved it can receive at the address it claims.
@@ -737,12 +733,9 @@ async fn a_server_with_room_asks_no_newcomer_to_validate_its_address() {
         0,
         "a server with a free slot must not make a client pay a round trip for it"
     );
-    stays_open(
-        &parked.quic,
-        Duration::from_millis(200),
-        "with room to spare nobody's slot is taken",
-    )
-    .await;
+    // With room to spare nobody's slot is taken. The newcomer's handshake is complete, so any
+    // eviction it made is decided, and an evicted connection would not be answered.
+    still_serving(&parked.quic).await;
 }
 
 /// A client that has been here before evicts without paying the round trip.

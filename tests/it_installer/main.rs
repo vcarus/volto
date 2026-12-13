@@ -285,9 +285,7 @@ fn a_run_that_does_not_end_is_killed_at_its_deadline() {
     let started = std::time::Instant::now();
     let outcome = std::panic::catch_unwind(|| {
         scripts::run_within(
-            Command::new("bash")
-                .args(["-c", "while :; do :; done"])
-                .stdin(Stdio::null()),
+            Command::new("sleep").arg("600").stdin(Stdio::null()),
             std::time::Duration::from_secs(1),
         )
     });

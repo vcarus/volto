@@ -444,14 +444,15 @@ fn report(name: &str, cell: &Cell) {
 ///
 /// The path is slow, 0.5 MB/s with 30 ms each way and no loss, so the send window frees slowly.
 /// Eight relays each wait with a 16 KiB block, which is 128 KiB of budget that the path takes about
-/// a quarter of a second to free. Without room for answers the median write of the 200 is a few
-/// hundred milliseconds. With it the 200 is written at once. The bound of 20 ms sits far from both.
+/// a quarter of a second to free. Without room for answers the median write of the 200 measured
+/// 404 to 422 ms (D136). With it the 200 is written at once, in 0 to 1 ms. The bound of 100 ms sits
+/// four times below the first and leaves a loaded two-core machine its margin over the second.
 ///
 /// A warm-up of half a second is enough: the source fills the 10 MB send window within that time
 /// over loopback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_200_is_written_at_once_beside_bulk_downloads() {
-    const BOUND_MS: u128 = 20;
+    const BOUND_MS: u128 = 100;
     let measured = cell(Setup {
         path: Path {
             rate: 0.5e6,

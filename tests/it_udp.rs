@@ -387,14 +387,15 @@ async fn a_datagram_sent_before_its_request_reaches_the_target() {
         held.trim_end().ends_with("quarter_stream_id=0 released=1"),
         "the claim must take the one held datagram: {held}"
     );
-    let again = tokio::time::timeout(Duration::from_millis(300), client.quic.read_datagram()).await;
-    assert!(
-        again.is_err(),
-        "the held datagram was delivered more than once: {again:?}"
-    );
 
+    // A second delivery of the held datagram would be made by the claim, before `later` is sent,
+    // and its echo would come back on the same path first.
     let echoed = udp_round_trip(&client, qsid, b"later").await;
-    assert_eq!(&echoed[..], b"later");
+    assert_eq!(
+        &echoed[..],
+        b"later",
+        "the held datagram was delivered more than once"
+    );
 }
 
 /// The order an Apple relay client uses: the request, then at once a datagram for it, before any
@@ -1142,11 +1143,8 @@ async fn oversized_target_packets_are_dropped_not_sent_as_capsules() {
 
     send_udp_payload(&client.quic, qsid, b"give me a big one");
 
-    // Nothing must arrive: neither a datagram...
-    let stray = tokio::time::timeout(Duration::from_millis(500), client.quic.read_datagram()).await;
-    assert!(stray.is_err(), "an oversized packet must not be forwarded");
-
-    // ...nor a capsule on the request stream.
+    // No capsule may arrive on the request stream. A datagram is not ordered against the stream, so
+    // the stream is watched.
     let capsule = tokio::time::timeout(Duration::from_millis(200), stream.recv_data()).await;
     assert!(
         capsule.is_err(),
@@ -1154,7 +1152,13 @@ async fn oversized_target_packets_are_dropped_not_sent_as_capsules() {
     );
 
     // The session that dropped the packet is still alive: a small reply on it still gets through.
-    assert_eq!(&udp_round_trip(&client, qsid, b"small").await[..], b"small");
+    // The target answers in order, so a datagram forwarded from the oversized reply would arrive
+    // before this one.
+    assert_eq!(
+        &udp_round_trip(&client, qsid, b"small").await[..],
+        b"small",
+        "an oversized packet must not be forwarded"
+    );
 }
 
 /// Bytes that finish no capsule must not postpone the session timeout.

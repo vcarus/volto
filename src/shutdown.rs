@@ -181,13 +181,15 @@ pub(crate) mod tests {
             .expect("the signal survived the cancellations");
     }
 
+    /// One poll decides: `wait_for` finds the value unfired and every sender gone within it, so
+    /// `fired` is then either finished or in its `pending`.
     #[tokio::test]
     async fn an_unfired_signal_with_no_trigger_left_never_resolves() {
         let (trigger, mut shutdown) = channel();
         drop(trigger);
 
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), shutdown.fired())
+            tokio::time::timeout(Duration::ZERO, shutdown.fired())
                 .await
                 .is_err(),
             "a dropped trigger must not be mistaken for a shutdown"

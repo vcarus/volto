@@ -945,7 +945,8 @@ async fn a_response_read_abandoned_midway_cancels_the_request() {
     let mut exchange = raw.request().await;
 
     let pending = exchange.pending.take().expect("an unread response");
-    let abandoned = tokio::time::timeout(Duration::from_millis(50), pending.response()).await;
+    // One poll enters the read of the response, which then waits for a frame.
+    let abandoned = tokio::time::timeout(Duration::ZERO, pending.response()).await;
     assert!(abandoned.is_err(), "no response was sent");
     assert_eq!(
         stopped_with(&exchange.send).await,

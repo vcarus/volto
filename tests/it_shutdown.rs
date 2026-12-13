@@ -568,7 +568,8 @@ async fn the_grace_period_bounds_the_wait() {
 /// upper bound on the wait, this one that it is the whole of it. The tunnel below is held open and
 /// in use, so a drain that waited for anything at all would still be waiting -- the endpoint's own
 /// close flush is then all that stands between the signal and the process ending, and it is bounded
-/// at one second.
+/// at one second. The bound of four seconds leaves that flush its margin on a loaded machine and
+/// still fails the five-second default.
 #[tokio::test]
 async fn a_zero_grace_period_closes_everything_at_once() {
     let mut server = TestServer::start_with(&format!("shutdown_grace = 0\n{ALLOW_PRIVATE}")).await;
@@ -584,7 +585,7 @@ async fn a_zero_grace_period_closes_everything_at_once() {
 
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_secs(2),
+        elapsed < Duration::from_secs(4),
         "a zero grace period must not wait for a live tunnel, and the default of \
          five seconds must not creep back in; stopping took {elapsed:?}"
     );

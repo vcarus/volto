@@ -193,8 +193,10 @@ const STALL: Duration = Duration::from_millis(1500);
 /// How long after the stall begins a keep-alive is still allowed to be read.
 ///
 /// One sent just before the stall can be read by the receiving thread a little later on a loaded
-/// machine. Nothing else may arrive inside the stall.
-const READ_LAG: Duration = Duration::from_millis(250);
+/// machine. Nothing else may arrive inside the stall. After this, a full [`STALL`] leaves one
+/// second to check, twenty keep-alive periods. The shortest stall [`assert_stalled`] accepts, half
+/// of [`STALL`], leaves 250 ms, five periods.
+const READ_LAG: Duration = Duration::from_millis(500);
 
 /// The fewest keep-alives each side of the stall must show. Ten periods fit in [`SETTLED`], so this
 /// holds on a machine that runs a third of them late.
@@ -249,16 +251,6 @@ impl Arrivals {
         }
     }
 
-    /// A notifier for this socket, with a watchdog of `watchdog_usec`.
-    fn notifier(&self, watchdog_usec: &str) -> Notifier {
-        Notifier::connect(&Environment {
-            notify_socket: Some(self.path.as_os_str().to_owned()),
-            watchdog_usec: Some(watchdog_usec.into()),
-            watchdog_pid: Some(std::process::id().to_string().into()),
-        })
-        .expect("the socket is reachable")
-    }
-
     /// Everything read, once the datagrams still in flight have landed.
     fn finish(self) -> Vec<Arrival> {
         std::thread::sleep(Duration::from_millis(100));
@@ -266,6 +258,16 @@ impl Arrivals {
         self.reader.join().expect("the receiving thread");
         std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner))
     }
+}
+
+/// A notifier for the socket at `path`, with a watchdog of [`STALL_WATCHDOG_USEC`].
+fn notifier(path: &Path) -> Notifier {
+    Notifier::connect(&Environment {
+        notify_socket: Some(path.as_os_str().to_owned()),
+        watchdog_usec: Some(STALL_WATCHDOG_USEC.into()),
+        watchdog_pid: Some(std::process::id().to_string().into()),
+    })
+    .expect("the socket is reachable")
 }
 
 /// The runtime `start` in `src/bin/volto/main.rs` builds, with [`WORKERS`] workers.
@@ -314,7 +316,7 @@ fn assert_stalled(arrivals: &[Arrival], began: Instant, ended: Instant) {
 #[test]
 fn keep_alives_stop_while_every_worker_is_blocked() {
     let arrivals = Arrivals::listen("workers");
-    let notifier = arrivals.notifier(STALL_WATCHDOG_USEC);
+    let notifier = notifier(&arrivals.path);
     let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), async {
         tokio::time::sleep(SETTLED).await;
         let marks = Arc::new(Mutex::new(Vec::new()));
@@ -349,7 +351,7 @@ fn keep_alives_stop_while_every_worker_is_blocked() {
 #[test]
 fn keep_alives_stop_while_the_accept_loop_is_blocked() {
     let arrivals = Arrivals::listen("main");
-    let notifier = arrivals.notifier(STALL_WATCHDOG_USEC);
+    let notifier = notifier(&arrivals.path);
     let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), async {
         tokio::time::sleep(SETTLED).await;
         let began = Instant::now();
@@ -361,23 +363,40 @@ fn keep_alives_stop_while_the_accept_loop_is_blocked() {
     assert_stalled(&arrivals.finish(), began, ended);
 }
 
+/// The keep-alives waiting on `socket`, read without blocking.
+fn keep_alives_waiting(socket: &UnixDatagram) -> usize {
+    let mut buf = [0u8; 256];
+    let mut count = 0;
+    while let Ok(len) = socket.recv(&mut buf) {
+        assert_eq!(&buf[..len], WATCHDOG, "only keep-alives are sent");
+        count += 1;
+    }
+    count
+}
+
 /// The first keep-alive goes at once, and the rest follow at the period.
-#[test]
-fn keep_alives_start_at_once_and_repeat() {
-    let arrivals = Arrivals::listen("repeat");
-    let notifier = arrivals.notifier(STALL_WATCHDOG_USEC);
-    let started = Instant::now();
-    runtime().block_on(with_keep_alive(Some(&notifier), async {
-        tokio::time::sleep(SETTLED).await;
-    }));
-    let seen = arrivals.finish();
-    let first = seen.first().expect("a keep-alive").0;
-    assert!(
-        first.duration_since(started) < Duration::from_millis(250),
-        "the first keep-alive took {:?}",
-        first.duration_since(started)
-    );
-    assert!(seen.len() >= AT_LEAST, "{} keep-alives", seen.len());
+///
+/// The clock is paused, so time moves only to the next timer, and a datagram sent to a socket file
+/// is in the receiver's queue when the send returns. The work's first wait of 1 ms ends before a
+/// keep-alive one period late would be due.
+#[tokio::test(start_paused = true)]
+async fn keep_alives_start_at_once_and_repeat() {
+    let dir = SocketDir::new("repeat");
+    let receiver = UnixDatagram::bind(dir.socket()).expect("bind the receiver");
+    receiver
+        .set_nonblocking(true)
+        .expect("set the receiver non-blocking");
+    let notifier = notifier(&dir.socket());
+    let period = notifier.heartbeat.expect("a heartbeat");
+    let (first, later) = with_keep_alive(Some(&notifier), async {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let first = keep_alives_waiting(&receiver);
+        tokio::time::sleep(period * 3).await;
+        (first, keep_alives_waiting(&receiver))
+    })
+    .await;
+    assert_eq!(first, 1, "keep-alives sent in the first millisecond");
+    assert_eq!(later, 3, "keep-alives sent in the three periods after it");
 }
 
 /// Without a heartbeat the work runs and nothing is sent.

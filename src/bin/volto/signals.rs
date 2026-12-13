@@ -207,11 +207,13 @@ mod tests {
         use tokio::signal::unix::{SignalKind, signal};
 
         let terminate = signal(SignalKind::terminate()).expect("a SIGTERM stream");
-        let waiting = tokio::spawn(first_termination(Some(terminate), None));
+        let mut waiting = std::pin::pin!(first_termination(Some(terminate), None));
         // Before any signal the wait is still on: a stream is waited on, not taken as having fired.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // One poll decides, because both branches reach their `Pending` without yielding first.
         assert!(
-            !waiting.is_finished(),
+            tokio::time::timeout(Duration::ZERO, &mut waiting)
+                .await
+                .is_err(),
             "the wait ended before any signal was sent"
         );
 
@@ -219,8 +221,7 @@ mod tests {
 
         let name = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
-            .expect("SIGTERM must end the wait")
-            .expect("the waiting task");
+            .expect("SIGTERM must end the wait");
         assert_eq!(name, Some("SIGTERM"));
 
         assert_eq!(first_termination(None, None).await, None);

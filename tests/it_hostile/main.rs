@@ -97,9 +97,9 @@ use common::rawstream::{
 };
 use common::{
     ALLOW_PRIVATE, DELIBERATE, H3Client, IMPATIENT, TIMEOUT, TestServer, auth_section,
-    basic_credentials, client_endpoint, client_endpoint_with_transport, connect_quic, echoes,
-    finish_connect, open_tcp_tunnel, send_udp_payload, silent_peer, spawn_echo_target,
-    windowless_transport,
+    basic_credentials, client_endpoint, client_endpoint_with_transport, connect_quic,
+    connect_request, echoes, finish_connect, open_tcp_tunnel, send_udp_payload, silent_peer,
+    spawn_echo_target, windowless_transport,
 };
 use volto::datagram;
 use volto::quicapi;

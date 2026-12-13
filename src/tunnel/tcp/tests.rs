@@ -562,7 +562,7 @@ async fn a_setup_cut_while_its_200_is_written_resets_the_target() {
         mut stream,
         send: _send,
         recv: _recv,
-        _client,
+        _client: client,
     } = setup_on(
         narrow_loopback_pair().await,
         "answer_before_connect = false",
@@ -586,11 +586,21 @@ async fn a_setup_cut_while_its_200_is_written_resets_the_target() {
             accepted.expect("the target is dialled").expect("accept").0
         }
     };
-    let parked = tokio::time::timeout(Duration::from_millis(300), &mut setup).await;
-    assert!(
-        parked.is_err(),
-        "the 200 fitted the client's window, so nothing was cut while it was written: {parked:?}"
-    );
+    // The client never reads, so once the server reports the 200 blocked by the window the setup
+    // stays parked in its write.
+    let blocked = async {
+        while client.stats().frame_rx.stream_data_blocked == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        tcp = &mut setup => panic!(
+            "the 200 fitted the client's window, so nothing was cut while it was written: {tcp:?}"
+        ),
+        waited = tokio::time::timeout(PROMPTLY, blocked) => {
+            waited.expect("the server reports the 200 blocked by the client's window");
+        }
+    }
     drop(setup);
 
     the_target_reads_a_reset(&mut target).await;

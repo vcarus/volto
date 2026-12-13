@@ -267,10 +267,6 @@ async fn stopping_a_stream_empties_its_read_ahead() {
     assert!(reader.recv.ahead_is_empty());
 }
 
-/// A wait that finds nothing, short enough for a test and long enough for the reader to have asked
-/// quinn.
-const NOTHING_QUEUED: std::time::Duration = std::time::Duration::from_millis(50);
-
 /// Reads DATA items until `expected` bytes have come out, and returns them.
 async fn read_bytes(reader: &mut FrameReader, expected: usize) -> Vec<u8> {
     let mut delivered = Vec::new();
@@ -287,14 +283,15 @@ async fn read_bytes(reader: &mut FrameReader, expected: usize) -> Vec<u8> {
     delivered
 }
 
-/// Waits twice on a stream with nothing queued and drops each wait.
+/// Waits twice on a stream with nothing queued and drops each wait after one poll.
 ///
 /// The first wait asks quinn, which stores the reader's waker. The second is one the record of
-/// quinn's wakes answers without asking.
+/// quinn's wakes answers without asking. One poll is the whole wait: each reaches its answer or its
+/// `Pending` without yielding first.
 async fn wait_and_drop_twice(reader: &mut FrameReader) {
     for _ in 0..2 {
         assert!(
-            tokio::time::timeout(NOTHING_QUEUED, reader.next())
+            tokio::time::timeout(std::time::Duration::ZERO, reader.next())
                 .await
                 .is_err(),
             "nothing is queued, so the read must wait"
@@ -380,8 +377,8 @@ async fn the_end_of_the_connection_wakes_a_parked_read() {
     let (read, ()) = tokio::join!(
         tokio::time::timeout(loopback::TIMEOUT, reader.next()),
         async {
-            // Long enough for the read to have asked quinn and parked.
-            tokio::time::sleep(NOTHING_QUEUED).await;
+            // The read asks quinn and parks on its first poll, which comes before this resumes.
+            tokio::task::yield_now().await;
             upload.client.close(quicapi::VarInt::from_u32(0), b"");
         }
     );
