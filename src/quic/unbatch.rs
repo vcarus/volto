@@ -1,19 +1,22 @@
-//! The outermost layer of a socket that joins datagrams: it hands quinn each datagram in a buffer
-//! of its own.
+//! The lowest layer over a socket that joins datagrams: it hands the layers over it, and quinn,
+//! each datagram in a buffer of its own.
 //!
 //! quinn copies each buffer a receive call fills into one allocation and cuts the buffer's
 //! datagrams out of it, and the stream and CRYPTO data quinn keeps until it can be read are slices
 //! of their datagrams. So one piece of data kept keeps alive every datagram the kernel joined into
 //! the same buffer, up to 64 of them on Linux with GRO, and quinn's own accounting counts neither
-//! that memory nor those datagrams. Under this layer each of quinn's buffers holds one datagram, so
+//! that memory nor those datagrams. Over this layer each of quinn's buffers holds one datagram, so
 //! what quinn keeps for a connection is bounded by the bytes of the datagrams routed to that
 //! connection, which quinn counts and the server bounds before authentication
 //! (`UNAUTHENTICATED_RECEIVE_BUDGET`).
 //!
-//! The socket under the layer receives as many datagrams per call as it would without it, into
-//! buffers of the layer as large as quinn's own, so the kernel's batching and the layers below
-//! (the SNI gate, the mask, forward error correction) work on whole buffers. The cost is one copy
-//! of each datagram, and one allocation per datagram in quinn rather than one per buffer.
+//! The layer sits directly on the socket, under the mask, forward error correction and the SNI
+//! gate, so those receive one datagram per buffer too, on a socket that joins datagrams as on one
+//! that joins none. The socket under the layer receives as many datagrams per call as it would
+//! without it, into buffers of the layer as large as the caller's times the datagrams the socket
+//! joins in one, so the kernel's batching is kept. The cost is one copy of each datagram, one
+//! allocation per datagram in quinn rather than one per buffer, and one call into each layer over
+//! this one for every call quinn makes, rather than one for every receive call of the kernel.
 
 use std::fmt;
 use std::io::{self, IoSliceMut};
@@ -43,8 +46,9 @@ pub(super) fn unbatched(inner: Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocke
 /// A socket that hands quinn one datagram per buffer, whatever the socket under it joined.
 ///
 /// It answers 1 from `max_receive_segments`, so quinn sizes each of its buffers for its largest
-/// datagram, which is the `max_udp_payload_size` this endpoint advertises. Everything but the
-/// receive path and that answer is the inner socket's.
+/// datagram, which is the `max_udp_payload_size` this endpoint advertises, and the layers between
+/// read one datagram per buffer. Everything but the receive path and that answer is the inner
+/// socket's.
 struct Unbatched {
     inner: Arc<dyn AsyncUdpSocket>,
     /// Taken by the receive path alone, which quinn polls from one task.
@@ -55,8 +59,8 @@ struct Unbatched {
 struct Held {
     /// [`BATCH_SIZE`] buffers of `entry` bytes, which the inner socket receives into.
     buffers: Vec<u8>,
-    /// One of quinn's buffers times the datagrams the inner socket joins in one: the size quinn
-    /// gives its own buffers when it is told the inner socket's segment count.
+    /// One of the caller's buffers times the datagrams the inner socket joins in one: the size
+    /// quinn gives its own buffers when it is told the inner socket's segment count.
     entry: usize,
     metas: [RecvMeta; BATCH_SIZE],
     /// How many buffers the last receive filled.
@@ -84,8 +88,8 @@ impl Held {
         self.next < self.filled
     }
 
-    /// Receives from `inner` into the layer's buffers, sized from `slot`, the length of one of
-    /// quinn's.
+    /// Receives from `inner` into the layer's buffers, sized from `slot`, the length of one of the
+    /// caller's.
     fn receive(
         &mut self,
         cx: &mut Context,
@@ -108,12 +112,16 @@ impl Held {
     /// Copies held datagrams into `bufs`, one to a buffer and in the order they arrived, and says
     /// how many.
     ///
-    /// Every datagram the inner socket received is one entry, so quinn's work limit counts each.
-    /// A datagram longer than its buffer is cut to it, as the kernel cuts one on a socket that
-    /// joins no datagrams, and quinn then fails to read it there as here. quinn's buffer is the
-    /// `max_udp_payload_size` this endpoint advertises, a size RFC 9000 §18.2 has the peer keep to:
-    /// "It is expected that this is the space an endpoint dedicates to holding incoming packets." A
-    /// datagram of no bytes is an entry of no bytes.
+    /// Every datagram the inner socket received is one entry, so quinn's work limit counts each. A
+    /// datagram longer than its buffer is cut to it, as the kernel cuts one on a socket that joins
+    /// no datagrams. The caller's buffer is quinn's, the `max_udp_payload_size` this endpoint
+    /// advertises, a size RFC 9000 §18.2 has the peer keep to: "It is expected that this is the
+    /// space an endpoint dedicates to holding incoming packets." quinn reads what it can of a cut
+    /// datagram there as here. While a flow of `fec` is registered the caller's buffer is that
+    /// layer's, of 1514 bytes, the largest datagram it frames with its trailer. Where that is more
+    /// than quinn's buffer, as it is with quinn's 1472 bytes on the server and the 1422 bytes
+    /// `bauta` advertises, `fec` cuts what does not fit quinn's buffer further, or drops it when it
+    /// is a framed source. A datagram of no bytes is an entry of no bytes.
     fn hand_up(&mut self, bufs: &mut [IoSliceMut<'_>], metas: &mut [RecvMeta]) -> usize {
         let room = bufs.len().min(metas.len());
         let mut handed = 0;
@@ -168,8 +176,9 @@ impl AsyncUdpSocket for Unbatched {
     /// So `Pending` comes only from the inner socket, which has then registered the waker, and a
     /// layer that holds datagrams is always `Ready`: quinn calls again after every `Ready`, until
     /// the socket is `Pending` or its work limiter wakes it to go on (quinn's
-    /// `RecvState::poll_socket`). That limiter counts what each call returns and is consulted
-    /// between calls, so one call receives at most once and returns every datagram as an entry.
+    /// `RecvState::poll_socket`), and each layer between makes one call here for each of quinn's.
+    /// That limiter counts what each call returns and is consulted between calls, so one call
+    /// receives at most once and returns every datagram as an entry.
     fn poll_recv(
         &self,
         cx: &mut Context,

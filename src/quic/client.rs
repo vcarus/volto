@@ -106,19 +106,20 @@ fn endpoint_config(keys: Option<&obfuscation::Keys>, fec: bool) -> Result<quicap
     Ok(config)
 }
 
-/// The one place that puts a socket under the client's endpoint, masked by `obfuscation` when
-/// `[server] obfuscation_key` is set, protected under the mask by `fec` when `[server] fec` is set
-/// too, under the layer of `unbatch` when the socket joins datagrams, and as it is otherwise.
+/// The one place that puts a socket under the client's endpoint: the layer of `unbatch` directly
+/// over the socket when the socket joins datagrams, then the mask of `obfuscation` when
+/// `[server] obfuscation_key` is set, protecting under it by `fec` when `[server] fec` is set too.
+/// A socket that joins no datagrams with no key goes to the endpoint as it is.
 ///
 /// Every socket the endpoint takes comes through it: the first one, the new socket of a retarget
 /// ([`Under::socket`]), each Network.framework flow and the socket of the fallback (`nw`). quinn
 /// sizes its receive buffers from the first socket alone, and a later one that answered more from
-/// `max_receive_segments` would have its joined datagrams cut short; under the layer every socket
-/// answers 1. Without the key, on a socket that joins no datagrams, it changes nothing that quinn
-/// would do:
-/// `Endpoint::new` and `Endpoint::rebind` are `runtime.wrap_udp_socket` followed by
-/// `new_with_abstract_socket` and `rebind_abstract` (quinn 0.11.12 `src/endpoint.rs`), and this is
-/// the same runtime the endpoint runs on.
+/// `max_receive_segments` would have its joined datagrams cut short; over the layer every socket
+/// answers 1, and the mask and `fec` receive one datagram per buffer. Without the key, on a socket
+/// that joins no datagrams, it changes nothing that quinn would do: `Endpoint::new` and
+/// `Endpoint::rebind` are `runtime.wrap_udp_socket` followed by `new_with_abstract_socket` and
+/// `rebind_abstract` (quinn 0.11.12 `src/endpoint.rs`), and this is the same runtime the endpoint
+/// runs on.
 #[derive(Clone)]
 pub(crate) struct ClientSockets {
     runtime: Arc<dyn quicapi::Runtime>,
@@ -141,20 +142,21 @@ impl ClientSockets {
         })
     }
 
-    /// `socket`, masked if the client masks, protected under the mask if it protects, and under the
-    /// layer of `unbatch` if it joins datagrams.
+    /// `socket` with the layer of `unbatch` over it if it joins datagrams, then masked if the
+    /// client masks, and protected under the mask if it protects.
     pub(super) fn wrap(
         &self,
         socket: Arc<dyn quicapi::AsyncUdpSocket>,
     ) -> Arc<dyn quicapi::AsyncUdpSocket> {
-        unbatch::unbatched(match &self.keys {
+        let socket = unbatch::unbatched(socket);
+        match &self.keys {
             None => socket,
             Some(keys) => Arc::new(obfuscation::Obfuscated::client(
                 socket,
                 keys.clone(),
                 self.flows.clone(),
             )),
-        })
+        }
     }
 
     /// A new [`client_socket`] bound as `binding` says, on the runtime, masked if the client masks.

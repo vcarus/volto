@@ -93,6 +93,38 @@ pub struct Server {
     unauthenticated: UnauthenticatedTotal,
 }
 
+/// The server's socket layers over the runtime's `socket`, from the bottom up, and the key of the
+/// endpoint's connection ID generator when there is a mask.
+///
+/// * `unbatch`, where the socket joins datagrams, so every layer over it and quinn receive one
+///   datagram per buffer. What quinn keeps of one datagram then keeps no other alive.
+/// * With `[server] obfuscation_key`, the mask of `obfuscation`, which tells the server's own
+///   connection IDs by the key it returns, so that the endpoint's generator is built with it. With
+///   `[server] fec` as well, the mask holds the layer of `fec` under it and hands it only the
+///   datagrams it masked: the layer adds its trailer to a masked datagram, and the trailer masks
+///   its own fields.
+/// * The gate (`crate::gate`), over the mask so that it judges unmasked datagrams, which refuses a
+///   datagram quinn would *answer* before quinn sees it (D106). It is built whether or not it has
+///   a policy to enforce, because the policy is reloadable and the socket is not: with none every
+///   datagram passes through untouched, and a `SIGHUP` can then turn the gate on without a
+///   restart.
+pub(super) fn layered(
+    socket: Arc<dyn quicapi::AsyncUdpSocket>,
+    obfuscation_keys: Option<&Arc<obfuscation::Keys>>,
+    fec: Option<Flows>,
+    expected: Expected,
+) -> Result<(Arc<dyn quicapi::AsyncUdpSocket>, Option<u64>)> {
+    let socket = unbatch::unbatched(socket);
+    let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match obfuscation_keys {
+        None => (socket, None),
+        Some(keys) => {
+            let (masked, own_cids) = obfuscation::Obfuscated::server(socket, keys.clone(), fec)?;
+            (Arc::new(masked), Some(own_cids))
+        }
+    };
+    Ok((Arc::new(Gate::new(socket, expected)), own_cids))
+}
+
 impl Server {
     /// Binds the UDP socket and prepares the QUIC server configuration.
     ///
@@ -105,22 +137,8 @@ impl Server {
     /// quinn's default with the connection ID generator of `cid`, so that the endpoint never sends
     /// a Stateless Reset.
     ///
-    /// The second reason for expanding it is `Gate`, which wraps the socket the runtime hands back
-    /// so that a datagram quinn would *answer* can be refused before quinn sees it (D106). The
-    /// wrapper is installed whether or not `[security] expected_sni` is set, because the list is
-    /// reloadable and the socket is not: with an empty list every datagram passes through
-    /// untouched, and a `SIGHUP` can then turn the gate on without a restart.
-    ///
-    /// With `[server] obfuscation_key`, the layer of `obfuscation` sits between the runtime's
-    /// socket and the gate, and the endpoint's connection ID generator is keyed with the value that
-    /// layer tells the server's own connection IDs by. Without the key neither is built. With
-    /// `[server] fec` as well, the mask holds the layer of `fec` over the runtime's socket and hands
-    /// it only the datagrams it masked: the layer adds its trailer to a masked datagram, and the
-    /// trailer masks its own fields. Without the key the stack is the one before it.
-    ///
-    /// Over the gate, where the socket joins datagrams, is the layer of `unbatch`, which hands
-    /// quinn each datagram in a buffer of its own so that what quinn keeps of one keeps no other
-    /// alive. Everything under it works on whole received buffers.
+    /// The second reason for expanding it is the socket layers between the runtime's socket and
+    /// quinn, which `layered` builds.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
         let Built { live, ech, policy } = server_config(&config)?;
 
@@ -135,8 +153,6 @@ impl Server {
             .wrap_udp_socket(socket)
             .context("failed to hand the UDP socket to the async runtime")?;
 
-        // The mask sits under the gate, so the gate judges unmasked datagrams. Without the key
-        // there is no layer.
         let obfuscation_keys = config
             .server
             .obfuscation_key
@@ -148,17 +164,13 @@ impl Server {
             .as_ref()
             .filter(|_| config.server.fec)
             .map(|keys| Flows::new(keys.clone(), config.limits.mtu_upper_bound().into()));
-        let (socket, own_cids): (Arc<dyn quicapi::AsyncUdpSocket>, _) = match &obfuscation_keys {
-            None => (socket, None),
-            Some(keys) => {
-                let (masked, own_cids) =
-                    obfuscation::Obfuscated::server(socket, keys.clone(), fec.clone())?;
-                (Arc::new(masked), Some(own_cids))
-            }
-        };
-
         let expected = Expected::new(policy);
-        let socket = unbatch::unbatched(Arc::new(Gate::new(socket, expected.clone())));
+        let (socket, own_cids) = layered(
+            socket,
+            obfuscation_keys.as_ref(),
+            fec.clone(),
+            expected.clone(),
+        )?;
 
         // quinn's default endpoint configuration, with the one change that the endpoint never sends
         // a Stateless Reset; `cid` says why and how. The endpoint and the slot start on the same

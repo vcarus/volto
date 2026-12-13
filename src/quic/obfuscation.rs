@@ -37,14 +37,16 @@
 //!
 //! # The server
 //!
-//! [`Obfuscated::server`] sits between the runtime's socket and the SNI gate, so the gate and quinn
-//! see unmasked datagrams. It judges each datagram by its first packet alone. Its one state is the
-//! set of first datagrams it admitted, which the next section describes. A received datagram is
-//! plain when its first packet is a version 1 long header, or a short header addressed to a
-//! connection ID the server's own generator made. Otherwise its first [`HEAD_LEN`] bytes are
-//! unmasked into a copy, and the same two tests are applied to the copy; if one passes, the
-//! datagram is unmasked in place, with no byte passed through AES twice. Anything else goes up
-//! exactly as it arrived, so the gate and quinn treat it as they did without the key.
+//! [`Obfuscated::server`] sits under the SNI gate and over the layer of `super::unbatch` on a
+//! socket that joins datagrams (Linux with GRO), or over the runtime's socket itself where it joins
+//! none (macOS), so it receives one datagram per buffer, and the gate and quinn see unmasked
+//! datagrams. It judges each datagram by its first packet alone. Its one state is the set of first
+//! datagrams it admitted, which the next section describes. A received datagram is plain when its
+//! first packet is a version 1 long header, or a short header addressed to a connection ID the
+//! server's own generator made. Otherwise its first [`HEAD_LEN`] bytes are unmasked into a copy,
+//! and the same two tests are applied to the copy; if one passes, the datagram is unmasked in
+//! place, with no byte passed through AES twice. Anything else goes up exactly as it arrived, so
+//! the gate and quinn treat it as they did without the key.
 //!
 //! A datagram is masked on its way out when its first packet is a version 1 long header or a short
 //! header addressed to a connection ID `bauta`'s generator made. `bauta` keys that generator with a

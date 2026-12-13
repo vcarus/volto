@@ -2,8 +2,8 @@
 //!
 //! Every item here exists for `fuzz/`. It is public and hidden, and `crate::quic` re-exports it, so
 //! its path is `volto::quic::FecReceiving`. [`FecReceiving`] runs the function `poll_recv` calls
-//! for every buffer the socket fills, then the queue's delivery, on a table with one registered
-//! flow. The socket is what is left out.
+//! for every datagram the socket hands up, then the queue's delivery, on a table with one
+//! registered flow. The socket is what is left out.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -96,20 +96,30 @@ impl FecReceiving {
         framed
     }
 
-    /// Receives `buf`, the datagrams of one receive call `stride` bytes apart, and returns what
-    /// goes up: the datagrams kept in the buffer, then those the queue delivers.
+    /// Receives `buf`, the datagrams of one receive call `stride` bytes apart, each as the layer
+    /// receives it, in a buffer of its own, and returns what goes up: each datagram the layer
+    /// kept, in order, then those the queue delivers.
     pub fn receive(&mut self, buf: &mut [u8], stride: usize) -> Vec<Vec<u8>> {
-        let mut meta = RecvMeta {
-            addr: PEER,
-            len: buf.len(),
-            stride,
-            ..RecvMeta::default()
-        };
-        receive(&self.flows, &mut self.queue, &mut meta, buf);
-        let mut up: Vec<Vec<u8>> = buf[..meta.len]
-            .chunks(meta.stride.max(1))
-            .map(<[u8]>::to_vec)
-            .collect();
+        let mut up = Vec::new();
+        let mut clock = None;
+        for datagram in buf.chunks(stride.max(1)) {
+            let mut meta = RecvMeta {
+                addr: PEER,
+                len: datagram.len(),
+                stride: datagram.len(),
+                ..RecvMeta::default()
+            };
+            receive(
+                &self.flows,
+                &mut self.queue,
+                &mut meta,
+                datagram,
+                &mut clock,
+            );
+            if meta.len > 0 {
+                up.push(datagram[..meta.len].to_vec());
+            }
+        }
         let mut slot = vec![0; 1 << 16];
         while !self.queue.is_empty() {
             let mut metas = [RecvMeta::default()];

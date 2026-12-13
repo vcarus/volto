@@ -14,6 +14,7 @@ use crate::config::OBFUSCATION_KEY_LEN;
 use crate::fec::SEQ_BITS;
 use crate::fec::tests::{Rng, fixture};
 use crate::quic::obfuscation::Keys;
+use crate::quic::unbatch::unbatched;
 use crate::quicapi::UdpPoller;
 
 const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
@@ -240,12 +241,16 @@ impl Sent {
     }
 }
 
-/// The most datagrams a [`Link`] joins into one received buffer, and so the most a [`Wire`] says
-/// it delivers in one unless a test sets fewer.
+/// The most datagrams a [`Link`] joins into one received buffer, and what a [`Wire`] says it
+/// delivers in one unless a test sets fewer before an end is built over it.
 const GRO_SEGMENTS: usize = 8;
 
 /// A socket that records what it sends, receives what a test queues for it, and refuses to send
 /// while `refuse` is set. It cuts a received buffer to the caller's buffer, as a socket does.
+///
+/// It joins datagrams as GRO does, so an end's layer sits over the layer of `unbatch` over it, as
+/// `Server::bind` and `ClientSockets` build it, and `polls` counts the receive calls of the
+/// kernel.
 struct Wire {
     local: SocketAddr,
     segments: usize,
@@ -376,7 +381,7 @@ impl AsyncUdpSocket for Wire {
     }
 }
 
-/// One end: its wire, its layer and its table.
+/// One end: its wire, its layer over the layer of `unbatch` over the wire, and its table.
 struct End {
     wire: Arc<Wire>,
     layer: Protected,
@@ -390,8 +395,12 @@ impl End {
 
     /// An end whose layer protects the flows of `flows`.
     fn with(local: SocketAddr, segments: usize, flows: Flows) -> Self {
-        let wire = Wire::new(local, segments);
-        let layer = Protected::new(wire.clone(), flows.clone());
+        Self::over(Wire::new(local, segments), flows)
+    }
+
+    /// An end over `wire`, whose layer protects the flows of `flows`.
+    fn over(wire: Arc<Wire>, flows: Flows) -> Self {
+        let layer = Protected::new(unbatched(wire.clone()), flows.clone());
         Self { wire, layer, flows }
     }
 
@@ -467,7 +476,15 @@ where
 /// A server and a client end with one flow between them, which the server protects with
 /// `repairs`.
 fn pair(segments: usize, repairs: u8) -> (End, End, Flow, Flow) {
-    let (server, client) = (End::new(SERVER, segments), End::new(CLIENT, segments));
+    pair_over(
+        End::new(SERVER, segments),
+        End::new(CLIENT, segments),
+        repairs,
+    )
+}
+
+/// [`pair`] between `server` and `client`.
+fn pair_over(server: End, client: End, repairs: u8) -> (End, End, Flow, Flow) {
     let on_server = server.flows.assign().expect("a free number");
     let on_client = client
         .flows
@@ -641,6 +658,9 @@ async fn the_line_with_runs_delivers_only_what_was_sent() {
     back_to_back("runs-33-percent.txt", 100, PLAIN).await;
 }
 
+/// With transmits of several segments, buffers the socket joined, mixed lengths and reordering,
+/// each end receives only what the other sent, once: the joined buffers reach the layer one
+/// datagram per buffer through `unbatch`, in as few slots per call as one.
 #[tokio::test(start_paused = true)]
 async fn segments_gro_mixed_sizes_and_reordering_deliver_only_what_was_sent() {
     for file in ["independent-27-percent.txt", "runs-33-percent.txt"] {
@@ -678,7 +698,8 @@ async fn segments_gro_mixed_sizes_and_reordering_deliver_only_what_was_sent() {
 // ---------------------------------------------------------------------------
 
 /// The layer frames no datagram for an address with no flow, and sends nothing for it, so the mask
-/// sends it unframed; a datagram with no trailer comes up unchanged, with its buffer's shape.
+/// sends it unframed; a datagram with no trailer comes up unchanged as an entry of its own, alone
+/// or joined with others by the socket.
 #[tokio::test]
 async fn a_client_without_a_flow_passes_both_paths_unchanged() {
     let (server, _client, _on_server, _on_client) = pair(1, 32);
@@ -700,24 +721,32 @@ async fn a_client_without_a_flow_passes_both_paths_unchanged() {
         assert!(server.wire.take().is_empty());
     }
     for input in &inputs {
-        // A stride longer than the datagram, which a buffer of one keeps as it arrived.
+        // A stride longer than the datagram, as a buffer of one may say.
         server.wire.arrive(OTHER, input.clone(), 1500);
-        assert_unchanged(&server, input, 1500);
+        assert_unchanged(&server, input, 1);
+    }
+    let joined: Vec<Vec<u8>> = (0..GRO_SEGMENTS)
+        .map(|n| rng.bytes(if n + 1 == GRO_SEGMENTS { 300 } else { 700 }))
+        .collect();
+    server.wire.arrive(OTHER, joined.concat(), 700);
+    for (n, input) in joined.iter().enumerate() {
+        assert_unchanged(&server, input, usize::from(n == 0));
     }
 }
 
-/// Receives one buffer through `end`'s layer and asserts that it comes up as it arrived.
-fn assert_unchanged(end: &End, input: &[u8], stride: usize) {
+/// Receives one entry through `end`'s layer, through one slot, and asserts that it comes up as it
+/// arrived, a datagram alone, after `polled` receive calls of the socket.
+fn assert_unchanged(end: &End, input: &[u8], polled: usize) {
     let mut storage = vec![0; 1 << 16];
     let mut bufs = [IoSliceMut::new(&mut storage)];
     let mut metas = [RecvMeta::default()];
     let polls = end.wire.polls.load(Ordering::Relaxed);
     let mut cx = Context::from_waker(Waker::noop());
     let Poll::Ready(Ok(1)) = end.layer.poll_recv(&mut cx, &mut bufs, &mut metas) else {
-        panic!("one buffer");
+        panic!("one entry");
     };
-    assert_eq!(end.wire.polls.load(Ordering::Relaxed), polls + 1);
-    assert_eq!((metas[0].len, metas[0].stride), (input.len(), stride));
+    assert_eq!(end.wire.polls.load(Ordering::Relaxed), polls + polled);
+    assert_eq!((metas[0].len, metas[0].stride), (input.len(), input.len()));
     assert_eq!(metas[0].addr, OTHER);
     assert_eq!(&bufs[0][..input.len()], input);
 }
@@ -738,7 +767,7 @@ fn with_no_flow_the_layer_does_nothing() {
         },
     );
     end.wire.arrive(OTHER, framed.clone(), framed.len());
-    assert_unchanged(&end, &framed, framed.len());
+    assert_unchanged(&end, &framed, 1);
     let transmit = Transmit {
         destination: OTHER,
         ecn: None,
@@ -1799,6 +1828,10 @@ async fn a_recovered_datagram_goes_up_from_the_address_that_completed_it() {
     assert_eq!(on_client.tally().counts().recovered, 1);
 }
 
+/// The 32 repairs that recover a burst whose sources were all lost arrive joined in one buffer.
+/// Through one slot per call, each repair is an entry of no bytes until the last, whose slot takes
+/// the first recovered datagram; the other 31 wait in the queue and go up one per call before the
+/// socket is polled again, so the kernel is asked once.
 #[tokio::test]
 async fn recovered_datagrams_wait_for_free_slots() {
     let (server, client, on_server, on_client) = pair(32, 32);
@@ -1817,17 +1850,21 @@ async fn recovered_datagrams_wait_for_free_slots() {
     let mut storage = vec![0; 1 << 16];
     let mut cx = Context::from_waker(Waker::noop());
     let mut received = Vec::new();
-    for call in 0..32 {
+    for call in 0..63 {
         let mut bufs = [IoSliceMut::new(&mut storage)];
         let mut metas = [RecvMeta::default()];
         let Poll::Ready(Ok(1)) = client.layer.poll_recv(&mut cx, &mut bufs, &mut metas) else {
-            panic!("call {call} delivers one");
+            panic!("call {call} gives one entry");
         };
+        let len = if call < 31 { 0 } else { 300 };
         assert_eq!(
             (metas[0].addr, metas[0].len, metas[0].stride),
-            (SERVER, 300, 300)
+            (SERVER, len, len),
+            "call {call}"
         );
-        received.push(bufs[0][..300].to_vec());
+        if len > 0 {
+            received.push(bufs[0][..300].to_vec());
+        }
     }
     assert_eq!(received, sent);
     assert_eq!(
@@ -1841,18 +1878,17 @@ async fn recovered_datagrams_wait_for_free_slots() {
 }
 
 /// A client's endpoint takes datagrams no longer than the size it advertises, and its buffers hold
-/// that size for each segment the socket delivers in one. The server's datagrams of that size
-/// arrive longer by the trailer, alone or as many as the socket joins, and each comes up whole, the
-/// one the path lost too.
+/// that size, since the layers under it hand up one datagram per buffer. The server's datagrams of
+/// that size arrive longer by the trailer, alone or as many as the socket joins, and each comes up
+/// whole, the one the path lost too.
 #[tokio::test]
 async fn full_size_datagrams_come_up_whole_in_buffers_of_the_advertised_size() {
     const ADVERTISED: usize = 1422;
     for joined in [1, GRO_SEGMENTS] {
-        let (server, client, _on_server, on_client) = pair(32, 32);
-        client
-            .wire
-            .receive_segments
-            .store(joined, Ordering::Relaxed);
+        let wire = Wire::new(CLIENT, 32);
+        wire.receive_segments.store(joined, Ordering::Relaxed);
+        let (server, client, _on_server, on_client) =
+            pair_over(End::new(SERVER, 32), End::over(wire, flows()), 32);
         let mut rng = Rng::new(16);
         let sent: Vec<Vec<u8>> = (0..32)
             .map(|id| datagram(&mut rng, id, ADVERTISED))
@@ -1874,7 +1910,7 @@ async fn full_size_datagrams_come_up_whole_in_buffers_of_the_advertised_size() {
                 .arrive(SERVER, batch.concat(), ADVERTISED + TRAILER_LEN);
         }
         let mut received: Vec<Vec<u8>> = client
-            .receive_into(2, ADVERTISED * joined)
+            .receive_into(2, ADVERTISED)
             .into_iter()
             .map(|(addr, datagram)| {
                 assert_eq!(addr, SERVER);
@@ -1898,6 +1934,101 @@ async fn full_size_datagrams_come_up_whole_in_buffers_of_the_advertised_size() {
     }
 }
 
+/// A datagram that is not a framed source of a registered flow and is longer than the caller's
+/// buffer goes up cut to it, with a flow registered as with none, whether `unbatch` cut it first to
+/// the layer's buffer or not: what a peer that asked for no extension meets does not depend on
+/// another peer's flow. Only a framed source whose body does not fit is an entry of no bytes, and a
+/// datagram that fits after them still comes up whole.
+#[tokio::test]
+async fn an_unframed_datagram_longer_than_the_buffer_is_cut_and_a_framed_source_dropped() {
+    const QUINN: usize = 1472;
+    let (server, client, _on_server, _on_client) = pair(1, 32);
+    let mut rng = Rng::new(44);
+    server.one(CLIENT, &datagram(&mut rng, 0, QUINN + 8));
+    let framed = server.wire.take().remove(0).contents;
+    assert_eq!(framed.len(), QUINN + 8 + TRAILER_LEN);
+    let arriving = [
+        (OTHER, rng.bytes(SLOT + 100)),
+        (OTHER, rng.bytes(QUINN + 20)),
+        (SERVER, framed),
+        (OTHER, rng.bytes(QUINN)),
+    ];
+    let entries = |end: &End| {
+        for (from, datagram) in &arriving {
+            end.wire.arrive(*from, datagram.clone(), datagram.len());
+        }
+        let mut storage = vec![0; QUINN];
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut entries = Vec::new();
+        loop {
+            let mut bufs = [IoSliceMut::new(&mut storage)];
+            let mut metas = [RecvMeta::default()];
+            match end.layer.poll_recv(&mut cx, &mut bufs, &mut metas) {
+                Poll::Pending => return entries,
+                Poll::Ready(count) => assert_eq!(count.expect("the receive"), 1),
+            }
+            let meta = metas[0];
+            assert_eq!(meta.stride, meta.len, "one datagram");
+            entries.push((meta.addr, bufs[0][..meta.len].to_vec()));
+        }
+    };
+    // Where each came from and its length first, so that a failure names the entry.
+    let shape = |entries: &[(SocketAddr, Vec<u8>)]| -> Vec<(SocketAddr, usize)> {
+        entries
+            .iter()
+            .map(|(addr, bytes)| (*addr, bytes.len()))
+            .collect()
+    };
+    let cut = |n: usize| (arriving[n].0, arriving[n].1[..QUINN].to_vec());
+    let with_a_flow = [cut(0), cut(1), (SERVER, Vec::new()), arriving[3].clone()];
+    let up = entries(&client);
+    assert_eq!(shape(&up), shape(&with_a_flow), "with a flow");
+    assert!(up == with_a_flow, "with a flow, the bytes");
+    let with_no_flow = [cut(0), cut(1), cut(2), arriving[3].clone()];
+    let up = entries(&End::new(CLIENT, 1));
+    assert_eq!(shape(&up), shape(&with_no_flow), "with no flow");
+    assert!(up == with_no_flow, "with no flow, the bytes");
+}
+
+/// `receive` judges the bytes `meta` names and no more: a length past the end of the buffer is
+/// clamped to it, a datagram judged within that is framed or not by its own last bytes, and a
+/// framed source in a buffer longer than it is read from its own trailer, not from the buffer's
+/// end.
+#[tokio::test]
+async fn receive_judges_only_the_bytes_its_meta_names() {
+    let (server, client, _on_server, _on_client) = pair(1, 32);
+    let mut rng = Rng::new(45);
+    let body = datagram(&mut rng, 0, 300);
+    server.one(CLIENT, &body);
+    let framed = server.wire.take().remove(0).contents;
+    let judge = |buf: &[u8], len: usize| {
+        let mut meta = RecvMeta {
+            addr: SERVER,
+            len,
+            stride: len,
+            ..RecvMeta::default()
+        };
+        let mut queue = Queue::default();
+        let framed = receive(&client.flows, &mut queue, &mut meta, buf, &mut None);
+        assert!(!framed || meta.stride == meta.len);
+        (framed, meta.len)
+    };
+    let plain = rng.bytes(200);
+    assert_eq!(judge(&plain, 250), (false, 200), "clamped, not framed");
+    assert_eq!(
+        judge(&framed, framed.len() + 50),
+        (true, 300),
+        "clamped, then framed"
+    );
+    let mut longer = framed.clone();
+    longer.extend(rng.bytes(SLOT - framed.len()));
+    assert_eq!(
+        judge(&longer, framed.len()),
+        (true, 300),
+        "the trailer at the end of what the meta names"
+    );
+}
+
 #[test]
 fn the_queue_drops_the_oldest_recovered_datagram_at_its_bound() {
     let mut queue = Queue::default();
@@ -1905,7 +2036,6 @@ fn the_queue_drops_the_oldest_recovered_datagram_at_its_bound() {
     for n in 0..queue::RECOVERED + 10 {
         queue.recovered(meta, &u32::try_from(n).expect("fits").to_be_bytes());
     }
-    queue.arrived(&meta, b"arrived");
     assert_eq!(queue.recovered_len(), queue::RECOVERED);
     let mut storage = [[0; 8]; 2];
     let [a, b] = &mut storage;
@@ -1914,14 +2044,10 @@ fn the_queue_drops_the_oldest_recovered_datagram_at_its_bound() {
     assert_eq!(queue.deliver(&mut bufs, &mut metas, 0), 2);
     assert_eq!(
         &bufs[0][..metas[0].len],
-        b"arrived",
-        "what arrived goes first"
-    );
-    assert_eq!(
-        &bufs[1][..metas[1].len],
         10u32.to_be_bytes(),
         "the oldest ten are gone"
     );
+    assert_eq!(&bufs[1][..metas[1].len], 11u32.to_be_bytes());
 }
 
 /// The rule answers once the client has seen 512 fates of the server's sources, and a line that
@@ -2008,9 +2134,9 @@ fn first_initial(last: u8) -> Vec<u8> {
 fn across(client: &Flows, server: &Flows, datagram: &[u8]) -> Vec<u8> {
     use crate::quic::obfuscation::Obfuscated;
     let (to, from) = (Wire::new(CLIENT, 1), Wire::new(SERVER, 1));
-    let sender = Obfuscated::client(to.clone(), keys(), Some(client.clone()));
-    let (receiver, _) =
-        Obfuscated::server(from.clone(), keys(), Some(server.clone())).expect("the server's mask");
+    let sender = Obfuscated::client(unbatched(to.clone()), keys(), Some(client.clone()));
+    let (receiver, _) = Obfuscated::server(unbatched(from.clone()), keys(), Some(server.clone()))
+        .expect("the server's mask");
     sender
         .try_send(&Transmit {
             destination: SERVER,
@@ -2274,8 +2400,11 @@ async fn a_close_holds_up_no_other_send_through_the_mask() {
     const ELSEWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 7)), 9);
     let wire = Wire::new(CLIENT, 1);
     let flows = flows();
-    let socket =
-        crate::quic::obfuscation::Obfuscated::client(wire.clone(), keys(), Some(flows.clone()));
+    let socket = crate::quic::obfuscation::Obfuscated::client(
+        unbatched(wire.clone()),
+        keys(),
+        Some(flows.clone()),
+    );
     let closing = flows.join(1, SALT).expect("a free number");
     closing.set_peer(SERVER);
     closing.set_repairs(32);
@@ -2471,7 +2600,7 @@ async fn receive_copy_cost() {
             stride: 1200,
             ..RecvMeta::default()
         };
-        hand_up(&mut meta, std::hint::black_box(&own), &mut buf);
+        hand_up(&mut meta, std::hint::black_box(&own), &mut buf, false);
         std::hint::black_box((&meta, &buf));
     }
     let copy = each(begin);

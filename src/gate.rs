@@ -68,11 +68,11 @@
 //!
 //! # How a datagram is refused
 //!
-//! Not by removing it from the batch. A single `recvmmsg` buffer can hold a whole GRO run of
-//! datagrams described by one stride, and cutting one out of the middle would mean rewriting the
-//! run. Instead the refused datagram is left in place with its Destination Connection ID *length*
-//! byte overwritten by a value no connection ID may have (RFC 9000 §17.2 caps it at 20 bytes),
-//! which quinn's decoder rejects without a reply (`blind` says why).
+//! Not by removing it from the batch. Each datagram is an entry of the receive call, and taking
+//! one out would mean moving every later entry's bytes and metadata into its place. Instead the
+//! refused datagram is left in place with its Destination Connection ID *length* byte overwritten
+//! by a value no connection ID may have (RFC 9000 §17.2 caps it at 20 bytes), which quinn's
+//! decoder rejects without a reply (`blind` says why).
 //!
 //! The obvious alternative, clearing the fixed bit, does not work here: quinn accepts either value
 //! for it unless `EndpointConfig::grease_quic_bit` is turned off, and it defaults to on.
@@ -268,10 +268,12 @@ const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 /// A UDP socket that hands quinn only the datagrams the gate admits.
 ///
 /// Everything except [`AsyncUdpSocket::poll_recv`] is passed straight through, including the
-/// capability answers. `max_receive_segments` sizes the buffers the gate is handed, quinn's or
-/// those of the layer over it (`quic::unbatch`), and a smaller answer would have the datagrams the
-/// kernel joined cut short. `may_fragment` controls whether MTU discovery runs. So a wrapper that
-/// answered them itself would quietly change the transport.
+/// capability answers. `max_receive_segments` sizes the buffers quinn hands the gate, and what is
+/// under the gate answers 1, so each buffer holds one datagram: the layer of `quic::unbatch` over a
+/// socket that joins datagrams (Linux with GRO), or a socket that joins none (macOS), with the mask
+/// between when there is one, which passes the answer through. A socket that joins datagrams with
+/// no layer between would have them cut short by a smaller answer. `may_fragment` controls whether
+/// MTU discovery runs. So a wrapper that answered them itself would quietly change the transport.
 #[derive(Debug)]
 pub(crate) struct Gate {
     inner: Arc<dyn AsyncUdpSocket>,
@@ -321,10 +323,9 @@ impl Gate {
     /// Hands quinn the datagrams of admitted flights, one per buffer, and says how many.
     ///
     /// Each goes into a buffer of its own with `stride` equal to its length, so quinn reads it as
-    /// one datagram whatever GRO did to the batch it first arrived in. The buffers the gate is
-    /// handed each hold the largest datagram quinn accepts times the segment count the gate answers
-    /// (quinn's `RecvState::new`, or `quic::unbatch`), and one that would not fit is dropped rather
-    /// than cut, which a datagram the socket itself received never needs.
+    /// one datagram. The buffers the gate is handed each hold the largest datagram quinn accepts
+    /// times the segment count the gate answers (quinn's `RecvState::new`), and one that would not
+    /// fit is dropped rather than cut, which a datagram the socket itself received never needs.
     fn deliver(&self, bufs: &mut [IoSliceMut<'_>], metas: &mut [RecvMeta]) -> usize {
         let mut memory = self.expected.memory();
         let room = bufs.len().min(metas.len());
@@ -511,9 +512,8 @@ impl AsyncUdpSocket for Gate {
         // released inside an earlier call of this function, which returned `Ready`, and quinn's
         // endpoint driver calls again after every `Ready`: `RecvState::poll_socket` loops until the
         // socket is `Pending`, and when its work limiter stops the loop first it reports
-        // `keep_going` and the driver wakes itself. The layer over the gate, where there is one
-        // (`quic::unbatch`), calls again once it has handed up what it holds, which it does over
-        // those calls. So a release needs no waker of its own and waits for no timer.
+        // `keep_going` and the driver wakes itself. So a release needs no waker of its own and
+        // waits for no timer.
         if self.expected.0.releasing.load(Ordering::Acquire) {
             let delivered = self.deliver(bufs, metas);
             if delivered > 0 {
@@ -558,10 +558,11 @@ impl AsyncUdpSocket for Gate {
 
 /// Calls `screen` on each datagram of one received buffer.
 ///
-/// Exactly how quinn's own receive loop walks a GRO run: `len` bytes of buffer holding datagrams
-/// `stride` bytes apart, the last one possibly shorter. A datagram the gate holds or refuses is
-/// blinded where it lies rather than cut out, so the strides stay as they were; see the module
-/// documentation. The obfuscation layer under the gate walks a buffer the same way
+/// As quinn's own receive loop walks a buffer: `len` bytes holding datagrams `stride` bytes apart,
+/// the last one possibly shorter. The server's layers receive one datagram per buffer
+/// (`crate::quic::unbatch`), so the walk is one datagram there, and it keeps the gate correct over
+/// any socket. A datagram the gate holds or refuses is blinded where it lies rather than cut out;
+/// see the module documentation. The obfuscation layer under the gate walks a buffer the same way
 /// (`crate::quic::obfuscation`).
 pub(crate) fn each_datagram(meta: &RecvMeta, buf: &mut [u8], screen: impl FnMut(&mut [u8])) {
     // `len` is at most the buffer's length, so the slice is in range, and a zero stride, which
@@ -744,8 +745,7 @@ mod tests {
 
         assert_eq!(datagram[DCID_LENGTH_OFFSET], IMPOSSIBLE_CID_LENGTH);
         assert!(usize::from(datagram[DCID_LENGTH_OFFSET]) > MAX_CONNECTION_ID);
-        // Nothing else moved: the datagram keeps its length and its first bytes, so a GRO run's
-        // strides still line up.
+        // Nothing else moved: the datagram keeps its length and its first bytes.
         assert_eq!(
             &datagram[..DCID_LENGTH_OFFSET],
             &[0xc0, 0x00, 0x00, 0x00, 0x01]
