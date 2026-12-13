@@ -8,7 +8,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use super::flows::Flow;
-use super::trailer::{Direction, Origin, frame};
+use super::trailer::{Direction, Fields, Origin, frame};
 use super::*;
 use crate::config::OBFUSCATION_KEY_LEN;
 use crate::fec::SEQ_BITS;
@@ -760,7 +760,7 @@ fn opened(flow: &Flow, sent: &[Sent]) -> (Vec<u32>, Vec<(u32, u8, u8)>) {
     let keys = keys();
     let (mut sources, mut repairs) = (Vec::new(), Vec::new());
     for datagram in sent.iter().flat_map(Sent::datagrams) {
-        let fields = open(&keys, flow.shared().sending(), datagram).expect("framed");
+        let fields = open(&keys, flow.shared().sender().sending(), datagram).expect("framed");
         match fields.kind {
             Kind::Source => sources.push(fields.seq),
             Kind::Repair { size, index, .. } => repairs.push((fields.seq, size, index)),
@@ -789,7 +789,8 @@ async fn a_repair_is_as_long_on_the_wire_as_the_longest_source_of_its_window() {
     let mut sources = std::collections::HashMap::new();
     let mut repairs = 0;
     for sent in server.wire.take() {
-        let fields = open(&keys, on_server.shared().sending(), &sent.contents).expect("framed");
+        let fields =
+            open(&keys, on_server.shared().sender().sending(), &sent.contents).expect("framed");
         match fields.kind {
             Kind::Source => {
                 sources.insert(fields.seq, sent.contents.len());
@@ -839,7 +840,7 @@ async fn a_repair_body_on_the_wire_is_not_the_codes_symbol() {
             .map(|sent| sent.contents)
             .filter(|datagram| {
                 matches!(
-                    open(&keys, on_server.shared().sending(), datagram).map(|f| f.kind),
+                    open(&keys, on_server.shared().sender().sending(), datagram).map(|f| f.kind),
                     Some(Kind::Repair { .. })
                 )
             })
@@ -1443,7 +1444,7 @@ async fn a_flow_that_goes_quiet_after_a_short_burst_sends_two_more_repairs() {
     sent.extend(quiet);
     let keys = keys();
     for datagram in sent.iter().flat_map(Sent::datagrams) {
-        let fields = open(&keys, on_server.shared().sending(), datagram).expect("framed");
+        let fields = open(&keys, on_server.shared().sender().sending(), datagram).expect("framed");
         let lost = match fields.kind {
             Kind::Source => fields.seq == 34,
             Kind::Repair { size, index, .. } => size == 35 && index < 3,
@@ -1657,13 +1658,12 @@ async fn no_two_flows_or_directions_share_a_body_keystream() {
             end.one(to, &datagram(&mut rng, id, 300));
         }
         let keys = keys();
-        let sending = flow.shared().sending();
         end.wire
             .take()
             .into_iter()
             .filter_map(|sent| {
                 let datagram = sent.contents;
-                let fields = open(&keys, sending, &datagram)?;
+                let fields = open(&keys, flow.shared().sender().sending(), &datagram)?;
                 let body = &datagram[..datagram.len() - TRAILER_LEN];
                 matches!(fields.kind, Kind::Repair { .. }).then(|| body.to_vec())
             })
@@ -2182,7 +2182,7 @@ async fn receive_check_cost() {
                 };
                 framed(
                     flows.keys(),
-                    flow.shared().sending(),
+                    flow.shared().sender().sending(),
                     &rng.bytes(1186),
                     fields,
                 )

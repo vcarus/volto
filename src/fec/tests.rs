@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use super::code::key;
 use super::encoder::Encoder;
+use super::encoder::Repair;
 use super::gf::{inverse, mul};
 use super::rule::need;
-use super::{
-    Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, Repair, SEQ_MASK, Window, add, distance,
-};
+use super::{Decoder, MAX_BURST, MAX_DATAGRAM, MAX_WINDOW, SEQ_MASK, Window, add, distance};
 
 /// A splitmix64 generator, so a test's inputs follow from its seed.
 pub(crate) struct Rng(u64);

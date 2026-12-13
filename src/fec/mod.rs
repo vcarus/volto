@@ -27,7 +27,7 @@ pub(crate) mod tests;
 mod tinymt;
 
 pub use decoder::Decoder;
-pub(crate) use encoder::{Encoder, Repair, Window};
+pub(crate) use encoder::{Encoder, Window};
 pub(crate) use rule::{Fates, MOST, repairs};
 
 /// The width of a sequence number. The wire trailer packs a type bit, an 11-bit flow number, the

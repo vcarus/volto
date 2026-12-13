@@ -192,6 +192,7 @@ mod flows;
 mod message;
 mod queue;
 mod seam;
+mod sender;
 mod trailer;
 
 use std::io::{self, IoSliceMut};
@@ -206,7 +207,6 @@ pub(crate) use ceiling::{DEPTH, MOST_DEPTH, MOST_RATE, RATE};
 pub(crate) use control::{PROTOCOL, protect, serve};
 #[cfg(doc)]
 use flows::Flow;
-use flows::Route;
 pub(crate) use flows::{Counts, Flows, Tally};
 pub(crate) use message::Ceiling;
 #[doc(hidden)]
@@ -214,8 +214,9 @@ pub use message::fec_messages;
 use queue::Queue;
 #[doc(hidden)]
 pub use seam::FecReceiving;
+use sender::Route;
 pub(crate) use trailer::TRAILER_LEN;
-use trailer::{Fields, Kind, NONCE_LEN, frame_from, read, verify};
+use trailer::{Kind, NONCE_LEN, read, verify};
 
 /// The flow number in the trailer of `datagram` as it is on the wire, read under the fields key
 /// of `keys`, when it reads as a source's; see `crate::quic::fec_flow`.
@@ -307,15 +308,10 @@ impl Protected {
         let mut sender = flow.sender();
         buf.clear();
         for (n, datagram) in (0..).zip(transmit.contents.chunks(segment)) {
-            let fields = Fields {
-                flow: flow.number(),
-                seq: crate::fec::add(sender.next, n),
-                kind: Kind::Source,
-            };
             let start = buf.len();
             buf.extend_from_slice(datagram);
             mask(&mut buf[start..]);
-            frame_from(self.flows.keys(), flow.sending(), buf, start, fields);
+            sender.frame_source(n, buf, start);
         }
         let framed = Transmit {
             destination: transmit.destination,
@@ -335,7 +331,9 @@ impl Protected {
         let sources = buf
             .chunks(segment + TRAILER_LEN)
             .map(|framed| &framed[..framed.len() - TRAILER_LEN]);
-        flow.sent(&mut sender, sources, &route, now());
+        if sender.sent(sources, &route, now()) {
+            flow.opened();
+        }
         Some(Ok(()))
     }
 
