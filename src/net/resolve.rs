@@ -87,12 +87,9 @@ pub(crate) fn literal(host: &str, port: u16) -> Option<SocketAddr> {
 }
 
 /// The answer of a lookup [`System::spawn`] started.
-///
-/// Takes the handle by reference so that a caller that stops waiting keeps it and can wait again
-/// later ([`OtherFamily::addresses`]). A handle must not be polled again once this has returned.
 async fn answered(
     host: &str,
-    lookup: &mut JoinHandle<io::Result<Vec<SocketAddr>>>,
+    lookup: JoinHandle<io::Result<Vec<SocketAddr>>>,
 ) -> io::Result<Vec<SocketAddr>> {
     let addresses = match lookup.await {
         Ok(addresses) => addresses?,
@@ -149,8 +146,9 @@ impl System {
     /// Starts a lookup of `host` in `family`, or in both families for `None`, holding `slot` until
     /// it returns.
     ///
-    /// `None` is the call `std::net::ToSocketAddrs` makes, unchanged. A family is asked through
-    /// [`one_family`].
+    /// `None` is the call `std::net::ToSocketAddrs` makes. A family is asked through
+    /// [`one_family`]. Either answer is cut to [`MAX_ADDRESSES_PER_FAMILY`] of each family
+    /// ([`kept`]).
     ///
     /// The blocking task is spawned here rather than left to `tokio::net::lookup_host`, which
     /// spawns the same task, because the slot has to be dropped by the *thread*, not by the future.
@@ -172,7 +170,7 @@ impl System {
             Self::Getaddrinfo => tokio::task::spawn_blocking(move || {
                 let addresses = match family {
                     None => std::net::ToSocketAddrs::to_socket_addrs(&(owned.as_str(), port))
-                        .map(Iterator::collect),
+                        .map(|answers| kept(answers.map(Ok), port, None)),
                     Some(family) => one_family(&owned, port, family),
                 };
                 // Explicit, and last: the slot is what the thread is holding, so it is given back
@@ -219,10 +217,10 @@ fn one_family(host: &str, port: u16, family: Family) -> io::Result<Vec<SocketAdd
     };
 
     let answers = dns_lookup::getaddrinfo(Some(host), None, Some(hints)).map_err(lookup_error)?;
-    Ok(one_family_list(
+    Ok(kept(
         answers.map(|answer| answer.map(|answer| answer.sockaddr)),
         port,
-        family,
+        Some(family),
     ))
 }
 
@@ -234,22 +232,42 @@ fn lookup_error(error: dns_lookup::LookupError) -> io::Error {
     }
 }
 
-/// The addresses of one family's answer, in the resolver's order, each once and with `port` set.
+/// The most addresses of one family a lookup keeps, the first in the resolver's order.
 ///
-/// The C library hands back every address with port 0, because no service was named. An entry it
-/// cannot read is skipped, as `std` skips one. An address of the other family is dropped, so the
-/// list is of `family` whatever the C library does with the hint. An address it lists twice is kept
-/// once: glibc lists `127.0.0.1` twice for `localhost` under an IPv4 hint, because it reads the
-/// `::1 localhost` line of `/etc/hosts` as `127.0.0.1` too.
-fn one_family_list(
+/// Our own bound. The C library's is the only other one: musl stops at 48 addresses for a name
+/// (`MAXADDRS` in its `lookup.h`), and glibc has no limit, so an answer that came over TCP can
+/// carry thousands. Each address kept costs a tunnel up to two `bind(2)` probes of the own-address
+/// check on a worker thread. A TCP walk starts one address every
+/// [`CONNECT_ATTEMPT_DELAY`](crate::tunnel::CONNECT_ATTEMPT_DELAY) while none fails, so the
+/// default budget of five seconds starts at most 20. Sixteen of each family, 32 in all, is more
+/// than that, and bounds the probes at 64 per name.
+const MAX_ADDRESSES_PER_FAMILY: usize = 16;
+
+/// The addresses of an answer, in the resolver's order, each once, with `port` set, and at most
+/// [`MAX_ADDRESSES_PER_FAMILY`] of each family.
+///
+/// The C library hands back every address of a lookup of one family with port 0, because no
+/// service was named. An entry it cannot read is skipped, as `std` skips one. With `family`, an
+/// address of the other family is dropped, so the list is of `family` whatever the C library does
+/// with the hint. An address it lists twice is kept once: glibc lists `127.0.0.1` twice for
+/// `localhost` under an IPv4 hint, because it reads the `::1 localhost` line of `/etc/hosts` as
+/// `127.0.0.1` too.
+fn kept(
     answers: impl Iterator<Item = io::Result<SocketAddr>>,
     port: u16,
-    family: Family,
+    family: Option<Family>,
 ) -> Vec<SocketAddr> {
     let mut addresses: Vec<SocketAddr> = Vec::new();
     for mut address in answers.filter_map(Result::ok) {
         address.set_port(port);
-        if family.holds(&address) && !addresses.contains(&address) {
+        let of_its_family = addresses
+            .iter()
+            .filter(|kept| kept.is_ipv6() == address.is_ipv6())
+            .count();
+        if family.is_none_or(|family| family.holds(&address))
+            && of_its_family < MAX_ADDRESSES_PER_FAMILY
+            && !addresses.contains(&address)
+        {
             addresses.push(address);
         }
     }
@@ -440,7 +458,7 @@ impl ConnectionResolver {
         }
 
         let slot = self.acquire().await;
-        answered(host, &mut self.system.spawn(host, port, None, slot)).await
+        answered(host, self.system.spawn(host, port, None, slot)).await
     }
 
     /// `lookup` of `family` alone, with the lookup of the other family started beside it when this
@@ -462,9 +480,9 @@ impl ConnectionResolver {
         other: &mut OtherFamily,
     ) -> io::Result<Vec<SocketAddr>> {
         let slot = self.acquire().await;
-        let mut lookup = self.system.spawn(host, port, Some(family), slot);
+        let lookup = self.system.spawn(host, port, Some(family), slot);
         other.start_if_spare(self);
-        answered(host, &mut lookup).await
+        answered(host, lookup).await
     }
 
     /// A slot for a lookup nobody waits for yet, if one is free right now.
@@ -591,8 +609,6 @@ enum OtherState {
     NotStarted,
     /// The lookup is running, or has returned and not been read yet.
     Running(JoinHandle<io::Result<Vec<SocketAddr>>>),
-    /// [`OtherFamily::addresses`] has returned the answer.
-    Read,
 }
 
 impl OtherFamily {
@@ -617,45 +633,34 @@ impl OtherFamily {
             return;
         }
         if let Some(slot) = resolver.spare() {
-            self.start(resolver, slot);
+            self.state = OtherState::Running(self.spawn(resolver, slot));
         }
     }
 
-    fn start(&mut self, resolver: &ConnectionResolver, slot: LookupSlot) {
-        self.state = OtherState::Running(resolver.system.spawn(
-            &self.host,
-            self.port,
-            Some(self.family),
-            slot,
-        ));
+    fn spawn(
+        &self,
+        resolver: &ConnectionResolver,
+        slot: LookupSlot,
+    ) -> JoinHandle<io::Result<Vec<SocketAddr>>> {
+        resolver
+            .system
+            .spawn(&self.host, self.port, Some(self.family), slot)
     }
 
     /// The answer of this lookup, starting it now if it has not started.
     ///
     /// A lookup started here takes its slot the normal way, as [`ConnectionResolver::lookup`] does,
-    /// because it is now the lookup a tunnel waits for. Safe to stop awaiting and await again: a
-    /// slot not yet taken is given back, and a lookup already started stays started. Gives the
-    /// answer once; after that it is an error.
+    /// because it is now the lookup a tunnel waits for. A caller that stops waiting drops the slot
+    /// not yet taken, and a lookup already started runs on with its slot, as every lookup does.
     pub(crate) async fn addresses(
-        &mut self,
+        self,
         resolver: &ConnectionResolver,
     ) -> io::Result<Vec<SocketAddr>> {
-        loop {
-            match &mut self.state {
-                OtherState::NotStarted => {
-                    let slot = resolver.acquire().await;
-                    self.start(resolver, slot);
-                }
-                OtherState::Running(lookup) => {
-                    let answer = answered(&self.host, lookup).await;
-                    self.state = OtherState::Read;
-                    return answer;
-                }
-                OtherState::Read => {
-                    return Err(io::Error::other("this lookup's answer was already read"));
-                }
-            }
-        }
+        let lookup = match self.state {
+            OtherState::NotStarted => self.spawn(resolver, resolver.acquire().await),
+            OtherState::Running(lookup) => lookup,
+        };
+        answered(&self.host, lookup).await
     }
 }
 

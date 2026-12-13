@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::IpFamilyPreference;
 use crate::h3api::{Fields, Stream};
@@ -70,11 +70,24 @@ pub(crate) struct Admitted {
 /// most two forms. That is per request and never per packet, and it is paid only by addresses the
 /// policy has already let through.
 ///
+/// `holds` asks the kernel ([`crate::net::holds_address`]). A form it holds makes the address the
+/// proxy's own. Otherwise a form it has no answer for makes the answer unknown, and only when every
+/// form is shown not to be held is the address someone else's.
+///
 /// [`Policy`]: crate::policy::Policy
-fn is_the_proxys_own(address: std::net::SocketAddr) -> bool {
-    own_address_probes(address)
-        .into_iter()
-        .any(crate::net::holds_address)
+fn is_the_proxys_own(
+    address: std::net::SocketAddr,
+    holds: impl Fn(std::net::SocketAddr) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
+    let mut unknown = None;
+    for probe in own_address_probes(address) {
+        match holds(probe) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(error) => unknown = Some(error),
+        }
+    }
+    unknown.map_or(Ok(false), Err)
 }
 
 /// The addresses [`is_the_proxys_own`] binds to ask whether `address` is this host's, each at
@@ -161,8 +174,10 @@ fn own_address_probes(address: std::net::SocketAddr) -> Vec<std::net::SocketAddr
 ///   together ([`judge`]).
 ///
 /// A target whose every address is the unspecified one is accepted and closed on the spot
-/// ([`accept_then_close`], decision D49); every other refusal keeps its 403 with the RFC 9209
-/// reason.
+/// ([`accept_then_close`], decision D49). A target with no address left to dial, one of which the
+/// policy allowed and the own-address probe had no answer for, gets the 500 of
+/// `proxy_internal_error`, because this host ran short of something and the target is not to blame
+/// (D89). Every other refusal keeps its 403 with the RFC 9209 reason.
 ///
 /// `accepted_fields` supplies what an accepted response of the caller's tunnel type has to carry:
 /// nothing for a TCP tunnel, the RFC 9297 `Capsule-Protocol` field for CONNECT-UDP. Deferred, so
@@ -249,33 +264,105 @@ pub(crate) async fn admit_target(
             refuse_because(stream, ProxyError::DestinationIpProhibited).await;
             None
         }
+        Judged::Unknown => {
+            refuse_because(stream, ProxyError::ProxyInternalError).await;
+            None
+        }
     }
 }
 
-/// The addresses of `addresses` the destination policy lets a tunnel dial, in the same order: the
-/// ones [`Policy`] allows that are not [`is_the_proxys_own`].
+/// What the destination policy made of a list of addresses.
+#[derive(Debug, Default)]
+pub(crate) struct Usable {
+    /// The addresses a tunnel may dial, in the order given.
+    pub(crate) addresses: Vec<std::net::SocketAddr>,
+    /// How many addresses the policy allowed that this host holds.
+    pub(super) own: usize,
+    /// The addresses the policy allowed that the own-address probe had no answer for, each with
+    /// the probe's error. None of them is dialled.
+    pub(super) unknown: Vec<(std::net::SocketAddr, std::io::Error)>,
+}
+
+/// The addresses of `addresses` that [`Policy`] allows and that `holds` shows are not
+/// [`is_the_proxys_own`], in the same order, an IPv4-mapped one in its [`policy::canonical`] form.
+///
+/// Every other address is kept as it came, so an IPv6 scope, which selects the interface of a
+/// link-local address, survives. Both tunnel kinds dial an IPv4-mapped address (`::ffff:a.b.c.d`)
+/// as the IPv4 address the policy judged. On an IPv6 socket a host with
+/// `net.ipv6.bindv6only = 1` refuses the connect, and a UDP session's packets would leave as IPv4
+/// without the IPv4 "don't fragment" setting.
 ///
 /// [`Policy`]: crate::policy::Policy
+pub(super) fn sift(
+    policy: &policy::Policy,
+    addresses: &[std::net::SocketAddr],
+    holds: impl Fn(std::net::SocketAddr) -> std::io::Result<bool>,
+) -> Usable {
+    let mut usable = Usable::default();
+    for address in policy.allowed_addresses(addresses) {
+        match is_the_proxys_own(address, &holds) {
+            Ok(false) => usable
+                .addresses
+                .push(match policy::canonical(address.ip()) {
+                    ipv4 @ std::net::IpAddr::V4(_) => {
+                        std::net::SocketAddr::new(ipv4, address.port())
+                    }
+                    std::net::IpAddr::V6(_) => address,
+                }),
+            Ok(true) => usable.own += 1,
+            Err(error) => usable.unknown.push((address, error)),
+        }
+    }
+    usable
+}
+
+/// [`sift`] with the kernel's answer, and its lines.
+///
+/// An address whose probe had no answer writes a WARN on a doubling schedule, for the reason
+/// [`Context::unknown_probes`] gives.
 pub(crate) fn usable_addresses(
     ctx: &Context,
     stream_id: u64,
     host: &str,
     port: u16,
     addresses: &[std::net::SocketAddr],
-) -> Vec<std::net::SocketAddr> {
-    let mut allowed = ctx.generation.policy.allowed_addresses(addresses);
-    let judged = allowed.len();
-    allowed.retain(|address| !is_the_proxys_own(*address));
-    if allowed.len() < judged {
+) -> Usable {
+    let usable = sift(&ctx.generation.policy, addresses, crate::net::holds_address);
+    if usable.own > 0 {
         debug!(
             stream_id,
             host,
             port,
-            refused = judged - allowed.len(),
+            refused = usable.own,
             "refused an address this host holds as one of the proxy's own"
         );
     }
-    allowed
+    for (address, error) in &usable.unknown {
+        match ctx.unknown_probes.record() {
+            Some(unknown) => warn!(
+                log_id = "2htspka7",
+                remote = %ctx.remote,
+                stream_id,
+                host,
+                port,
+                %address,
+                %error,
+                unknown,
+                "could not tell whether this host holds a target address, so it is not dialled; \
+                 further ones on this connection are logged at debug level until the count doubles"
+            ),
+            None => debug!(
+                remote = %ctx.remote,
+                stream_id,
+                host,
+                port,
+                %address,
+                %error,
+                "could not tell whether this host holds a target address, so it is not dialled"
+            ),
+        }
+    }
+    usable
 }
 
 /// What [`judge`] decided about a target.
@@ -289,6 +376,9 @@ pub(super) enum Judged {
     Blackhole(Vec<std::net::SocketAddr>),
     /// No address passed the policy. These are all of them, of both families.
     Prohibited(Vec<std::net::SocketAddr>),
+    /// No address is left to dial, and the own-address probe had no answer for one the policy
+    /// allowed.
+    Unknown,
 }
 
 /// Resolves a target and applies `usable`, the destination policy, to what it resolved to.
@@ -304,7 +394,7 @@ pub(super) async fn judge(
     resolver: &crate::net::ConnectionResolver,
     budget: Option<Duration>,
     family: IpFamilyPreference,
-    usable: impl Fn(&[std::net::SocketAddr]) -> Vec<std::net::SocketAddr>,
+    usable: impl Fn(&[std::net::SocketAddr]) -> Usable,
 ) -> Judged {
     let (resolved, mut resolve) = timed(resolve_within(host, port, resolver, budget, family)).await;
     let resolved = match resolved {
@@ -312,10 +402,10 @@ pub(super) async fn judge(
         Err(failure) => return Judged::Unresolved(failure, resolve),
     };
 
-    let allowed = usable(&resolved.addresses);
-    if !allowed.is_empty() {
+    let first = usable(&resolved.addresses);
+    if !first.addresses.is_empty() {
         return Judged::Admitted(Admitted {
-            addresses: allowed,
+            addresses: first.addresses,
             later: resolved.other,
             deadline: resolved.deadline,
             resolve,
@@ -323,13 +413,16 @@ pub(super) async fn judge(
     }
 
     let mut addresses = resolved.addresses;
+    let mut unknown = !first.unknown.is_empty();
     let mut allowed = Vec::new();
-    if let Some(mut other) = resolved.other {
+    if let Some(other) = resolved.other {
         let limit = resolved.deadline.zip(budget);
-        let (found, took) = timed(ask_other(&mut other, resolver, limit)).await;
+        let (found, took) = timed(ask_other(other, resolver, limit)).await;
         resolve += took;
         if let Ok(found) = found {
-            allowed = usable(&found);
+            let other = usable(&found);
+            unknown |= !other.unknown.is_empty();
+            allowed = other.addresses;
             addresses.extend(found);
         }
     }
@@ -341,6 +434,8 @@ pub(super) async fn judge(
             deadline: resolved.deadline,
             resolve,
         })
+    } else if unknown {
+        Judged::Unknown
     } else if policy::is_dns_blackhole(&addresses) {
         Judged::Blackhole(addresses)
     } else {
@@ -354,6 +449,11 @@ mod tests {
     use crate::tunnel::lab::{Answer, Lab, at, ms};
     use std::net::{IpAddr, SocketAddr};
 
+    /// [`is_the_proxys_own`] with the kernel's answer, which these tests need to be a known one.
+    fn own(address: SocketAddr) -> bool {
+        is_the_proxys_own(address, crate::net::holds_address).expect("the probe answers")
+    }
+
     /// The RFC 9298 §7 class, in both directions.
     ///
     /// Loopback is the case worth pinning: it *is* an address this host holds, the kernel binds it
@@ -364,25 +464,20 @@ mod tests {
     fn only_a_non_loopback_address_of_this_host_is_the_proxys_own() {
         for literal in ["127.0.0.1:0", "[::1]:0", "[::ffff:127.0.0.1]:0"] {
             assert!(
-                !is_the_proxys_own(literal.parse().expect("a socket address")),
+                !own(literal.parse().expect("a socket address")),
                 "{literal} is the localhost class, not this one"
             );
         }
 
         // RFC 5737 TEST-NET-1: on no interface anywhere.
-        assert!(!is_the_proxys_own(
-            "192.0.2.1:0".parse().expect("a socket address")
-        ));
+        assert!(!own("192.0.2.1:0".parse().expect("a socket address")));
 
         // And the class itself, on a host that has an address to show it with.
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind a probe socket");
         if socket.connect("192.0.2.1:9").is_ok() {
-            let own = socket.local_addr().expect("a local address");
-            if !own.ip().is_loopback() && !own.ip().is_unspecified() {
-                assert!(
-                    is_the_proxys_own(own),
-                    "{own} is an address this host holds"
-                );
+            let held = socket.local_addr().expect("a local address");
+            if !held.ip().is_loopback() && !held.ip().is_unspecified() {
+                assert!(own(held), "{held} is an address this host holds");
             }
         }
     }
@@ -517,7 +612,7 @@ mod tests {
             return;
         }
 
-        let own = match socket.local_addr().expect("a local address").ip() {
+        let mine = match socket.local_addr().expect("a local address").ip() {
             std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() => v4,
             _ => {
                 skip(
@@ -526,7 +621,7 @@ mod tests {
                 return;
             }
         };
-        let octets = own.octets();
+        let octets = mine.octets();
 
         // 64:ff9b::/96: the address is in the last 32 bits.
         let mut nat64 = [0u8; 16];
@@ -552,8 +647,8 @@ mod tests {
         ] {
             let address = std::net::SocketAddr::new(form, 0);
             assert!(
-                is_the_proxys_own(address),
-                "the {name} form {address} carries this host's own {own} and must be \
+                own(address),
+                "the {name} form {address} carries this host's own {mine} and must be \
                  recognised as one of the proxy's own"
             );
         }
@@ -652,11 +747,8 @@ mod tests {
                 allow_private_networks,
                 ..crate::config::Security::default()
             });
-            let usable = |addresses: &[SocketAddr]| {
-                let mut allowed = policy.allowed_addresses(addresses);
-                allowed.retain(|address| !is_the_proxys_own(*address));
-                allowed
-            };
+            let usable =
+                |addresses: &[SocketAddr]| sift(&policy, addresses, crate::net::holds_address);
 
             // A name answered with multicast addresses alone, in each family.
             let lab = Lab::new(
@@ -708,5 +800,167 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The destination policy with private space open, so the documentation addresses below pass
+    /// it, and a probe that holds nothing and has no answer for an address ending in `66`, as a
+    /// host out of descriptors has none.
+    fn sift_without_an_answer_for_66(addresses: &[SocketAddr]) -> Usable {
+        let policy = crate::policy::Policy::new(&crate::config::Security {
+            allow_private_networks: true,
+            ..crate::config::Security::default()
+        });
+        let unknown = [at("192.0.2.66").ip(), at("2001:db8::66").ip()];
+        sift(&policy, addresses, |probe: SocketAddr| {
+            if unknown.contains(&probe.ip()) {
+                Err(rustix::io::Errno::MFILE.into())
+            } else {
+                Ok(false)
+            }
+        })
+    }
+
+    /// An address the own-address probe has no answer for is not dialled. With no address left,
+    /// the answer is this host's fault ([`Judged::Unknown`], the 500 of `proxy_internal_error`),
+    /// not a refusal of the target, whatever the other family's addresses were. With an address
+    /// left, of either family, the tunnel goes on with it.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_the_probe_has_no_answer_for_is_not_dialled() {
+        let cases: [(Answer, Answer, Option<Vec<SocketAddr>>); 4] = [
+            (
+                Answer::Addresses(ms(10), vec!["192.0.2.66"]),
+                Answer::NoData(ms(20)),
+                None,
+            ),
+            (
+                Answer::Addresses(ms(10), vec!["192.0.2.66"]),
+                Answer::Addresses(ms(20), vec!["ff02::1"]),
+                None,
+            ),
+            (
+                Answer::Addresses(ms(10), vec!["192.0.2.66", "192.0.2.1"]),
+                Answer::Never,
+                Some(vec![at("192.0.2.1")]),
+            ),
+            (
+                Answer::Addresses(ms(10), vec!["192.0.2.66"]),
+                Answer::Addresses(ms(20), vec!["2001:db8::1"]),
+                Some(vec![at("2001:db8::1")]),
+            ),
+        ];
+
+        for (v4_answer, v6_answer, expected) in cases {
+            let lab = Lab::new(v4_answer.clone(), v6_answer.clone(), Answer::Never);
+            let judged = judge(
+                "example.test",
+                443,
+                &lab.resolver,
+                Some(ms(5_000)),
+                IpFamilyPreference::Ipv4,
+                sift_without_an_answer_for_66,
+            )
+            .await;
+
+            let case = format!("{v4_answer:?} then {v6_answer:?}: {judged:?}");
+            match (expected, judged) {
+                (None, Judged::Unknown) => {}
+                (Some(addresses), Judged::Admitted(admitted)) => {
+                    assert_eq!(admitted.addresses, addresses, "{case}");
+                }
+                _ => panic!("{case}"),
+            }
+        }
+    }
+
+    /// The other family's addresses meet the same rule when they join a walk: one the probe has no
+    /// answer for is left out, and the walk goes on with the rest.
+    #[tokio::test(start_paused = true)]
+    async fn the_other_familys_address_the_probe_has_no_answer_for_is_not_dialled() {
+        use crate::tunnel::lab::Dial;
+
+        let lab = Lab::new(
+            Answer::Addresses(ms(10), vec!["192.0.2.1"]),
+            Answer::Addresses(ms(20), vec!["2001:db8::66", "2001:db8::1"]),
+            Answer::Never,
+        );
+        let judged = judge(
+            "example.test",
+            443,
+            &lab.resolver,
+            Some(ms(5_000)),
+            IpFamilyPreference::Ipv4,
+            sift_without_an_answer_for_66,
+        )
+        .await;
+        let Judged::Admitted(Admitted {
+            addresses, later, ..
+        }) = judged
+        else {
+            panic!("the target was not admitted: {judged:?}");
+        };
+        let later = later.map(|other| {
+            crate::tunnel::later_addresses(other, &lab.resolver, |addresses| {
+                sift_without_an_answer_for_66(addresses).addresses
+            })
+        });
+
+        crate::tunnel::first_reachable_then(
+            addresses,
+            later,
+            Some(ms(5_000)),
+            lab.dialler(|_| Dial::Refuses(ms(1))),
+            || Some(()),
+            crate::tunnel::nothing_remembered,
+            "test",
+        )
+        .await;
+
+        let dialled: Vec<SocketAddr> = lab.dialled().into_iter().map(|(at, _)| at).collect();
+        assert_eq!(dialled, vec![at("192.0.2.1"), at("2001:db8::1")]);
+    }
+
+    /// Both tunnel kinds dial an IPv4-mapped target as the IPv4 address it stands for, which is
+    /// also the address the policy judged, and the policy's verdict is the same in both forms.
+    #[test]
+    fn a_mapped_address_is_dialled_as_ipv4() {
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+        for allow_private_networks in [true, false] {
+            let policy = crate::policy::Policy::new(&crate::config::Security {
+                allow_private_networks,
+                ..crate::config::Security::default()
+            });
+            let usable = sift(&policy, &[mapped], |_| Ok(false));
+            let expected = if allow_private_networks {
+                vec![at("192.0.2.1")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(usable.addresses, expected, "{allow_private_networks}");
+        }
+    }
+
+    /// An allowed IPv6 address comes out as it came, scope included, because the scope selects the
+    /// interface a link-local address is reached on. Only a mapped one is rewritten, to IPv4.
+    #[test]
+    fn sift_keeps_the_scope_and_rewrites_only_a_mapped_address() {
+        let policy = crate::policy::Policy::new(&crate::config::Security {
+            allow_private_networks: true,
+            ..crate::config::Security::default()
+        });
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            443,
+            0,
+            7,
+        ));
+        let mapped: SocketAddr = "[::ffff:192.0.2.1]:443".parse().unwrap();
+
+        let usable = sift(&policy, &[scoped, mapped], |_| Ok(false));
+
+        assert_eq!(usable.addresses, vec![scoped, at("192.0.2.1")]);
+        let SocketAddr::V6(kept) = usable.addresses[0] else {
+            panic!("an IPv6 address stays IPv6");
+        };
+        assert_eq!(kept.scope_id(), 7);
     }
 }

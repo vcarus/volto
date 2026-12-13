@@ -53,7 +53,8 @@
 // No `unsafe` in the server outside one module. The raw socket and resource calls it needs go
 // through the safe wrappers of rustix and socket2: rustix carries `getrlimit` for the startup fd
 // check and `IP_MTU_DISCOVER` for the DF bit, and socket2 carries `SO_RCVBUF` and `SO_SNDBUF` on
-// the endpoint socket and the vectored read of a target socket in `tunnel::udp`.
+// the endpoint socket and the vectored read of a target socket in `tunnel::udp`. nix carries
+// `IP_BIND_ADDRESS_NO_PORT` for the own-address probe on Linux.
 //
 // The exception is `tls::awslc`, the binding to AWS-LC's libssl that runs the server's TLS (D115).
 // rustls has no server-side ECH, and no safe Rust crate wraps libssl's QUIC and ECH interfaces, so

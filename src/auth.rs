@@ -37,8 +37,9 @@ pub const CREDENTIAL_FIELDS: [&str; 2] = ["proxy-authorization", "authorization"
 /// The most credential field values one request may carry.
 ///
 /// One per accepted field name (D3). A request carrying more is refused with 400 before any value
-/// is tried, and every value tried and refused is charged one failure (D76), so this bounds both
-/// the work and the guesses one request carries.
+/// is tried. A refused request is charged one failure per value tried (D76), and a request that one
+/// of its values authenticates is charged nothing, so this bounds both the work and the guesses one
+/// request carries.
 pub const MAX_CREDENTIAL_VALUES: usize = CREDENTIAL_FIELDS.len();
 
 /// The challenge offered when credentials are missing or wrong.

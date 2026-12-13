@@ -6,12 +6,13 @@ use std::net::SocketAddr;
 
 use tokio::net::UdpSocket;
 
-/// Whether this host holds `address`, meaning a socket of this process may be bound to it.
+/// Whether this host holds `address`: `Ok(true)` when a socket of this process may be bound to it,
+/// `Ok(false)` when the kernel's refusal says the host cannot hold the address, and the error when
+/// the answer is unknown ([`bind_answer`]).
 ///
-/// One `bind(2)` on a UDP socket at an ephemeral port, and the socket is dropped on the way out.
-/// The kernel answers `EADDRNOTAVAIL` for an address no local interface carries and succeeds for
-/// one it does, on both Linux and macOS, so this asks the kernel the question directly. There is no
-/// interface enumeration in `std` to ask instead.
+/// One `bind(2)` of a new UDP socket at port 0, dropped on the way out. There is no interface
+/// enumeration in `std` to ask instead. On Linux the bind takes no ephemeral port ([`no_port`]), so
+/// a host whose UDP port range is in use still gets an answer.
 ///
 /// The `SocketAddr` rather than the `IpAddr` is what keeps an IPv6 scope ID: binding a link-local
 /// address without the scope that selects its interface fails even when the host holds the address,
@@ -21,18 +22,82 @@ use tokio::net::UdpSocket;
 /// packet, an interface can come and go while the server runs, and a cache would need invalidating
 /// by an event this process has no portable way to see.
 ///
-/// An error that is not "this address is not ours", an empty descriptor table or an exhausted
-/// ephemeral port range, answers `false` as well. That is D89's rule: local exhaustion is this
-/// proxy's own fault and must not turn into a verdict about the target. The tunnel that follows
-/// fails on its own socket a moment later and reports `proxy_internal_error`, which is the truthful
-/// answer.
-///
 /// Known limit: on a Linux host with `net.ipv4.ip_nonlocal_bind` or `net.ipv6.ip_nonlocal_bind`
 /// set, the kernel accepts a bind to an address it does not hold. This probe then answers `true`
 /// for every address of that family, and every tunnel to that family is refused as the proxy's own.
 /// The failure is closed: no target is reached that should have been refused.
-pub(crate) fn holds_address(address: SocketAddr) -> bool {
-    std::net::UdpSocket::bind(address).is_ok()
+pub(crate) fn holds_address(address: SocketAddr) -> io::Result<bool> {
+    bind_answer(probe(address).map(drop))
+}
+
+/// The probe socket of [`holds_address`], bound to `address`.
+fn probe(address: SocketAddr) -> io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(address),
+        socket2::Type::DGRAM,
+        None,
+    )?;
+    no_port(&socket)?;
+    socket.bind(&address.into())?;
+    Ok(socket)
+}
+
+/// What the probe's bind says about the address: the host holds it, cannot hold it, or the error
+/// when it says neither.
+///
+/// Only an error about the address itself answers `false`: no interface of this host carries it, or
+/// this host cannot reach it at all, so a dial to it reaches nothing of this host.
+///
+/// * `EADDRNOTAVAIL`: no interface carries the address. Linux and macOS both answer it.
+/// * `EAFNOSUPPORT`: the kernel has no such address family, which Linux answers to `socket(2)` when
+///   IPv6 is disabled at boot. A host without the family neither holds nor reaches the address.
+/// * `EINVAL`: on a new socket bound at port 0, the address cannot be bound as given. Linux answers
+///   it for a link-local IPv6 address without a scope ("Binding to link-local address requires an
+///   interface"), and its connect refuses the same address with the same error. macOS answers it
+///   for a scope that names no interface, and refuses the connect the same way.
+/// * `ENODEV`: Linux's answer for a scope that names no interface.
+///
+/// Every other error is unknown, `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM` and `EADDRINUSE` above
+/// all: a resource of this host ran short, which says nothing about the address (D89).
+///
+/// Known limit, on macOS only: XNU's bind answers `EADDRNOTAVAIL` for an exhausted ephemeral port
+/// range as well, and for a link-local address without a scope that its connect still reaches.
+fn bind_answer(bound: io::Result<()>) -> io::Result<bool> {
+    use rustix::io::Errno;
+
+    match bound {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                Errno::from_io_error(&error),
+                Some(Errno::ADDRNOTAVAIL | Errno::AFNOSUPPORT | Errno::INVAL | Errno::NODEV)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Sets `IP_BIND_ADDRESS_NO_PORT`, so the probe's bind reserves no ephemeral port.
+///
+/// Linux's `__inet_bind` and `__inet6_bind` both call `get_port` for port 0 only when the bit is
+/// clear, and a UDP socket of either family sets it through `ip_setsockopt`, IPv6 by way of
+/// `ipv6_setsockopt`. The address check comes before, so the answer is unchanged.
+#[cfg(target_os = "linux")]
+fn no_port(socket: &socket2::Socket) -> io::Result<()> {
+    nix::sys::socket::setsockopt(
+        socket,
+        nix::sys::socket::sockopt::IpBindAddressNoPort,
+        &true,
+    )
+    .map_err(io::Error::from)
+}
+
+/// No such option outside Linux: the bind takes a port.
+#[cfg(not(target_os = "linux"))]
+fn no_port(_socket: &socket2::Socket) -> io::Result<()> {
+    Ok(())
 }
 
 /// The process's `RLIMIT_NOFILE`, soft limit first and hard limit second.
@@ -105,14 +170,7 @@ fn limit_column(column: &str) -> Option<Option<u64>> {
 /// the correct 5-tuple." The kernel drops a packet from any other source from the connect on, and
 /// [`connect`] discards what the socket received between the bind and the connect. So every packet
 /// the session reads is the target's.
-///
-/// An IPv4-mapped IPv6 target (`::ffff:a.b.c.d`) is connected as the IPv4 address it stands for,
-/// which is also how [`crate::policy`] judged it. On an IPv6 socket its packets would leave as IPv4
-/// without the IPv4 "don't fragment" setting, and a host with `net.ipv6.bindv6only = 1` would
-/// refuse the connect.
 pub(crate) async fn connected_udp_socket(target: SocketAddr) -> io::Result<UdpSocket> {
-    let target = SocketAddr::new(crate::policy::canonical(target.ip()), target.port());
-
     let bind: SocketAddr = if target.is_ipv4() {
         (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
@@ -309,13 +367,60 @@ mod tests {
     #[test]
     fn the_bind_probe_tells_this_hosts_addresses_from_everything_else() {
         assert!(
-            holds_address("127.0.0.1:0".parse().unwrap()),
+            holds_address("127.0.0.1:0".parse().unwrap()).expect("an answer"),
             "loopback is held by every host"
         );
         assert!(
-            !holds_address("192.0.2.1:0".parse().unwrap()),
+            !holds_address("192.0.2.1:0".parse().unwrap()).expect("an answer"),
             "a documentation address is on no interface"
         );
+    }
+
+    /// A refusal about the address says the host does not hold it. A refusal for want of a resource
+    /// says nothing, so it is no answer.
+    #[test]
+    fn only_a_refusal_about_the_address_answers_not_held() {
+        use rustix::io::Errno;
+
+        assert!(bind_answer(Ok(())).expect("an answer"));
+        for errno in [
+            Errno::ADDRNOTAVAIL,
+            Errno::AFNOSUPPORT,
+            Errno::INVAL,
+            Errno::NODEV,
+        ] {
+            assert!(
+                !bind_answer(Err(errno.into())).expect("an answer"),
+                "{errno:?}"
+            );
+        }
+        for errno in [
+            Errno::ADDRINUSE,
+            Errno::MFILE,
+            Errno::NFILE,
+            Errno::NOBUFS,
+            Errno::NOMEM,
+            Errno::ACCESS,
+        ] {
+            assert!(bind_answer(Err(errno.into())).is_err(), "{errno:?}");
+        }
+        assert!(bind_answer(Err(io::Error::other("unnamed"))).is_err());
+    }
+
+    /// The probe's bind takes no ephemeral port, in either family, so a host whose UDP port range
+    /// is in use still answers. Linux only, as the option is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_binds_without_a_port() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let socket = probe(address.parse().unwrap()).expect("bind the probe");
+            let bound = socket.local_addr().expect("getsockname");
+            assert_eq!(
+                bound.as_socket().map(|bound| bound.port()),
+                Some(0),
+                "{address}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -348,23 +453,6 @@ mod tests {
         assert_eq!(
             rustix::net::sockopt::ipv6_mtu_discover(&v6).expect("IPV6_MTU_DISCOVER"),
             Ipv6PathMtuDiscovery::DO
-        );
-    }
-
-    /// A target written as an IPv4-mapped IPv6 address is an IPv4 target, as the destination policy
-    /// already judges it, and gets an IPv4 socket. On an IPv6 socket the Linux "don't fragment"
-    /// setting would be the IPv6 one, which the kernel does not apply to the IPv4 packets it sends.
-    #[tokio::test]
-    async fn a_mapped_target_gets_an_ipv4_socket() {
-        let socket = connected_udp_socket("[::ffff:127.0.0.1]:9".parse().unwrap())
-            .await
-            .expect("connect udp");
-
-        let local = socket.local_addr().expect("local addr");
-        assert!(local.is_ipv4(), "bound as {local}");
-        assert_eq!(
-            socket.peer_addr().expect("peer addr"),
-            "127.0.0.1:9".parse().unwrap()
         );
     }
 

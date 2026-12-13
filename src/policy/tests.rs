@@ -328,6 +328,22 @@ fn ipv4_mapped_addresses_are_matched_as_ipv4() {
     assert!(permissive.allows_address(ip("::ffff:127.0.0.1")));
 }
 
+/// Azure's platform address is private in each form a target can write it, and its neighbours stay
+/// public.
+#[test]
+fn the_azure_platform_address_is_private_and_its_neighbours_are_not() {
+    for address in [
+        "168.63.129.16",
+        "::ffff:168.63.129.16",
+        "64:ff9b::a83f:8110",
+    ] {
+        assert_eq!(verdicts(ip(address)), (false, true), "{address}");
+    }
+    for address in ["168.63.129.15", "168.63.129.17"] {
+        assert_eq!(verdicts(ip(address)), (true, true), "{address}");
+    }
+}
+
 /// `192.0.0.0/24` is refused whole, its two anycast service addresses (`192.0.0.9`, `192.0.0.10`)
 /// and the NAT64 discovery addresses included, and all of them still follow the switch. The row
 /// says why.

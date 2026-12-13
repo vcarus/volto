@@ -19,8 +19,9 @@
 //!   all multicast. These are not unicast targets at all; sending to them is an
 //!   amplification primitive, so `allow_private_networks` does not unlock them.
 //! * **Private**: the special-purpose space this proxy might actually reach,
-//!   drawn from the IANA registries that RFC 6890 set up, and the IPv6 space
-//!   the IANA address space registry reserves. The list is one table,
+//!   drawn from the IANA registries that RFC 6890 set up, the IPv6 space the
+//!   IANA address space registry reserves, and one cloud vendor's platform
+//!   address. The list is one table,
 //!   `PRIVATE_PREFIXES`: each row is a prefix with its name, its source and, in
 //!   the comment above it, the reason it is refused. Denied by default, unlocked
 //!   by `allow_private_networks`.
@@ -209,7 +210,7 @@ struct Prefix {
     /// The allocation's name, as the IANA registry or its RFC gives it.
     #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests"))]
     name: &'static str,
-    /// The RFC or registry the allocation is defined in.
+    /// The RFC, registry or vendor document the allocation is defined in.
     #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests"))]
     source: &'static str,
 }
@@ -294,9 +295,10 @@ const fn v6(leading: &[u16], len: u32, name: &'static str, source: &'static str)
 ///
 /// The list is drawn from the IANA special-purpose address registries that RFC 6890 set up, minus
 /// the entries [`is_never_allowed`] has already claimed, and from the IPv6 address space registry's
-/// "Reserved by IETF" blocks. Everything on it is either not globally reachable or not a
-/// destination an internet-facing proxy has any business dialling, and a missing row is a way past
-/// `allow_private_networks = false`. Each row states its own reason.
+/// "Reserved by IETF" blocks. One row comes from a cloud vendor instead. Everything on it is either
+/// not globally reachable or not a destination an internet-facing proxy has any business
+/// dialling, and a missing row is a way past `allow_private_networks = false`. Each row states its
+/// own reason.
 ///
 /// Where an allocation has an IPv4 and an IPv6 half, the two rows sit together under one comment.
 /// `docs/configuration.md` and `script/config.example.toml` name every row; a unit test below holds
@@ -332,6 +334,17 @@ const PRIVATE_PREFIXES: &[Prefix] = &[
     // is the cloud metadata address.
     v4([169, 254, 0, 0], 16, "Link Local", "RFC 3927"),
     v6(&[0xfe80], 10, "Link-Local Unicast", "RFC 4291"),
+    // `168.63.129.16`, which Azure gives every virtual machine for its platform services: DNS,
+    // DHCP, the VM agent and the load balancer's health probes. It is public by its number, and no
+    // registry lists it. The vendor's documentation calls it "a virtual IP of the host node", so
+    // from inside an Azure machine it reaches that machine's host, as the link-local metadata
+    // address does. A single address, because the documentation names no more.
+    v4(
+        [168, 63, 129, 16],
+        32,
+        "Azure platform services",
+        "Microsoft Azure documentation",
+    ),
     // `fec0::/10`, the IPv6 site-local prefix RFC 3879 deprecated. It is here despite having left
     // the registry. New stacks treat it as global unicast, which is exactly why it is worth
     // denying: a network that numbered its interior with it before 2004 still routes it, and

@@ -174,6 +174,13 @@ pub(crate) struct Context {
     /// nothing, and without sampling every further request would be a warning for as long as it
     /// kept asking.
     pub(crate) limit_refusals: crate::logfmt::Sampler,
+    /// How many target addresses this connection could not dial because the own-address probe had
+    /// no answer for them.
+    ///
+    /// The line is a WARN, because the cause is this host running short of something, which an
+    /// operator has to see (D89). A peer can provoke one per address it names while the shortage
+    /// lasts, so the line is sampled.
+    pub(crate) unknown_probes: crate::logfmt::Sampler,
     /// A lower bound of the room left in quinn's outgoing datagram queue, shared by the
     /// connection's sessions because they share the queue.
     pub(super) datagram_room: budget::DatagramRoom,
@@ -246,6 +253,7 @@ impl Context {
             unanswered: budget::Unanswered::new(config.security.unanswered_packet_budget),
             policy_refusals: crate::logfmt::Sampler::new(),
             limit_refusals: crate::logfmt::Sampler::new(),
+            unknown_probes: crate::logfmt::Sampler::new(),
             unanswered_closures: crate::logfmt::Sampler::new(),
             datagram_room: budget::DatagramRoom::default(),
             generation,

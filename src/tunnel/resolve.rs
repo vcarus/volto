@@ -86,7 +86,7 @@ pub(crate) async fn resolve_within(
         Err(failure) => failure,
     };
 
-    match ask_other(&mut other, resolver, limit).await {
+    match ask_other(other, resolver, limit).await {
         Ok(addresses) => Ok(Resolved {
             addresses,
             other: None,
@@ -111,7 +111,7 @@ fn reported(first: ResolveFailure, second: ResolveFailure) -> ResolveFailure {
 /// A lookup that was never started is not started once the deadline has passed, because nothing
 /// would wait for its answer.
 pub(super) async fn ask_other(
-    other: &mut crate::net::OtherFamily,
+    other: crate::net::OtherFamily,
     resolver: &crate::net::ConnectionResolver,
     limit: Option<(tokio::time::Instant, Duration)>,
 ) -> Result<Vec<std::net::SocketAddr>, ResolveFailure> {

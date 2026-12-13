@@ -708,6 +708,28 @@ const ACCOUNTED: &[Accounted] = &[
                  them. `Context::policy_refusals` turns that into 16.",
     },
     Accounted {
+        id: "2htspka7",
+        file: "tunnel/admit.rs",
+        level: Level::Warn,
+        message: "could not tell whether this host holds a target address, so it is not dialled; \
+                  further ones on this connection are logged at debug level until the count \
+                  doubles",
+        fields: &[
+            "log_id",
+            "remote",
+            "stream_id",
+            "host",
+            "port",
+            "address",
+            "error",
+            "unknown",
+        ],
+        bound: Bound::Sampled,
+        reason: "While this host is short of descriptors or buffers, every address a peer \
+                 names can draw one. `Context::unknown_probes` puts the connection's lines \
+                 on the doubling schedule.",
+    },
+    Accounted {
         id: "rr3u3t70",
         file: "tunnel/tcp.rs",
         level: Level::Info,

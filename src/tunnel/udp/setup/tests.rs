@@ -34,11 +34,10 @@ async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails
         )
         .await
         .expect("the name resolves");
-        let mut other = resolved
+        let other = resolved
             .other
             .expect("the other family is still to be read");
-        let later =
-            tunnel::later_addresses(&mut other, &lab.resolver, <[std::net::SocketAddr]>::to_vec);
+        let later = tunnel::later_addresses(other, &lab.resolver, <[std::net::SocketAddr]>::to_vec);
 
         let dial = |address: std::net::SocketAddr| async move {
             if address.is_ipv4() && !has_ipv4_route {
@@ -76,6 +75,57 @@ async fn udp_goes_on_to_the_other_family_only_when_every_preferred_address_fails
             assert_eq!(walk.addresses, vec![at("192.0.2.1"), at("2001:db8::1")]);
         }
     }
+}
+
+/// The other family's addresses meet the destination policy before the walk opens a socket to
+/// them. The name answers with a documentation address, which the open policy allows and which has
+/// no route here, and with an IPv6 multicast address, which no setting allows: only the first is
+/// dialled.
+#[tokio::test]
+async fn the_other_familys_address_the_policy_refuses_is_not_dialled() {
+    use crate::tunnel::lab::{Answer, Lab, at, ms};
+
+    let (client, server) = crate::quic::tests::default_loopback_pair().await;
+    let (mut send, _recv) = client.open_bi().await.expect("open a request stream");
+    send.write_all(&[0x00, 0x00])
+        .await
+        .expect("write an empty DATA frame");
+    let (server_send, server_recv) = server.accept_bi().await.expect("accept the stream");
+    let mut stream = crate::h3api::read_stream(server.clone(), server_send, server_recv);
+    let config: crate::config::Config = toml::from_str(
+        "[server]\nlisten = \"127.0.0.1:0\"\ncert = \"unused.pem\"\nkey = \"unused.pem\"\n\
+         [security]\nallow_private_networks = true\n",
+    )
+    .expect("the test configuration must parse");
+    let ctx = Context::new(
+        std::sync::Arc::new(tunnel::Generation::new(std::sync::Arc::new(config))),
+        server,
+        crate::h3api::PeerSettings::for_tests(true),
+        Lab::new(
+            Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+            Answer::Addresses(ms(0), vec!["ff02::1"]),
+            Answer::Never,
+        )
+        .resolver,
+        std::sync::Arc::default(),
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        std::sync::Arc::new(tunnel::FailedSetups::default()),
+        crate::quic::AuthGate::closed(),
+    );
+    let mut request = connect_udp_request();
+    request.path = Some("/.well-known/masque/udp/example.test/443/".into());
+    let dialled = std::cell::RefCell::new(Vec::new());
+
+    let session = establish(&request, &mut stream, &ctx, |address| {
+        dialled.borrow_mut().push(address);
+        std::future::ready(Err::<UdpSocket, _>(std::io::Error::from(
+            std::io::ErrorKind::NetworkUnreachable,
+        )))
+    })
+    .await;
+
+    assert!(session.is_none(), "a socket with no route opens nothing");
+    assert_eq!(dialled.into_inner(), vec![at("192.0.2.1")]);
 }
 
 #[test]

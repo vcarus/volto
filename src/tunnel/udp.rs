@@ -59,7 +59,9 @@ pub use setup::{WELL_KNOWN_PREFIX, parse_target, validate};
 
 /// Establishes a UDP tunnel for a `connect-udp` request and runs it.
 pub(crate) async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
-    let Some((socket, inbound)) = establish(req, &mut stream, ctx).await else {
+    let Some((socket, inbound)) =
+        establish(req, &mut stream, ctx, crate::net::connected_udp_socket).await
+    else {
         return;
     };
 

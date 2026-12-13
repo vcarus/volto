@@ -506,12 +506,43 @@ fn a_family_list_has_each_address_once_with_its_port() {
     ];
 
     assert_eq!(
-        one_family_list(answers.into_iter(), 443, Family::Ipv4),
+        kept(answers.into_iter(), 443, Some(Family::Ipv4)),
         vec![
             "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
             "192.0.2.7:443".parse().unwrap(),
         ]
     );
+}
+
+/// An answer keeps the first [`MAX_ADDRESSES_PER_FAMILY`] addresses of each family, in order,
+/// however many the resolver gave.
+#[test]
+fn an_answer_keeps_a_bounded_number_of_each_family() {
+    let v4 = |index: u32| {
+        SocketAddr::new(
+            std::net::Ipv4Addr::from_bits(0x0a00_0000 + index).into(),
+            443,
+        )
+    };
+    let v6 = |index: u32| {
+        SocketAddr::new(
+            std::net::Ipv6Addr::from_bits(0x2001_0db8 << 96 | u128::from(index)).into(),
+            443,
+        )
+    };
+    let answer = || (0..1000).flat_map(|index| [Ok(v4(index)), Ok(v6(index))]);
+    let first = |count: usize, form: fn(u32) -> SocketAddr| -> Vec<SocketAddr> {
+        (0..).take(count).map(form).collect()
+    };
+    let bound = MAX_ADDRESSES_PER_FAMILY;
+
+    let both = kept(answer(), 443, None);
+    let (v4s, v6s): (Vec<SocketAddr>, Vec<SocketAddr>) =
+        both.into_iter().partition(SocketAddr::is_ipv4);
+    assert_eq!(v4s, first(bound, v4));
+    assert_eq!(v6s, first(bound, v6));
+
+    assert_eq!(kept(answer(), 443, Some(Family::Ipv6)), first(bound, v6));
 }
 
 /// `EAI_NODATA` is "no address in this family" and keeps the resolver's text. Nothing else is, an

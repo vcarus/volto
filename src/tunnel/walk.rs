@@ -453,7 +453,7 @@ async fn expiry(at: Option<tokio::time::Instant>) {
 /// The lookup was started at resolution, or is started when the walk first waits for it if the
 /// connection had no slot to spare then. A lookup that fails gives no address.
 pub(crate) fn later_addresses<'a>(
-    other: &'a mut crate::net::OtherFamily,
+    other: crate::net::OtherFamily,
     resolver: &'a crate::net::ConnectionResolver,
     usable: impl Fn(&[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> + 'a,
 ) -> Later<impl std::future::Future<Output = Vec<std::net::SocketAddr>> + 'a> {

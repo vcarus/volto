@@ -3,9 +3,10 @@
 //!
 //! A stand-in takes the place of `getaddrinfo` behind the real lookup budget, and answers each
 //! family after a delay on tokio's paused clock, so a test can assert which lookups ran, when, and
-//! which addresses were dialled when (D123). [`Lab::tcp`] is the tunnels' own composition:
-//! [`judge`], then [`SlowAddresses::walk`] with [`later_addresses`] over the lab's table, which is
-//! the call [`super::tcp`] makes.
+//! which addresses were dialled when (D123). [`Lab::tcp`] composes what [`super::tcp`] does:
+//! [`judge`], then [`SlowAddresses::walk`] with [`later_addresses`] over the lab's table. It allows
+//! every address of both families, so the tests of the destination policy on the other family's
+//! addresses go through the tunnels' own setup instead.
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
@@ -18,7 +19,7 @@ use tokio::time::Instant;
 use crate::config::IpFamilyPreference;
 use crate::net::{ConnectionResolver, Family, ResolverBudget, StandIn};
 
-use super::admit::{Judged, judge};
+use super::admit::{Judged, Usable, judge};
 use super::walk::Walk;
 use super::{Admitted, Later, SlowAddresses, later_addresses};
 
@@ -269,7 +270,10 @@ impl Lab {
             &self.resolver,
             budget,
             preference,
-            |addresses| addresses.iter().copied().filter(allowed).collect(),
+            |addresses| Usable {
+                addresses: addresses.iter().copied().filter(allowed).collect(),
+                ..Usable::default()
+            },
         )
         .await
     }
@@ -285,16 +289,15 @@ impl Lab {
         let judged = self.judge(preference, budget, |_| true).await;
         let Judged::Admitted(Admitted {
             addresses,
-            mut later,
+            later,
             resolve,
             ..
         }) = judged
         else {
             panic!("the target was not admitted: {judged:?}");
         };
-        let later = later
-            .as_mut()
-            .map(|other| later_addresses(other, &self.resolver, <[SocketAddr]>::to_vec));
+        let later =
+            later.map(|other| later_addresses(other, &self.resolver, <[SocketAddr]>::to_vec));
         let walk = self
             .slow
             .walk(

@@ -13,8 +13,8 @@ use tracing::{debug, info};
 
 use crate::datagram;
 use crate::h3api::{DatagramReceiver, FieldValue, Fields, Request, Status, Stream};
+use crate::tunnel;
 use crate::tunnel::Context;
-use crate::{net, tunnel};
 
 /// Path prefix of the RFC 9298 §2 default URI template.
 pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
@@ -23,7 +23,8 @@ pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 /// 200, or answers the refusal and returns `None`.
 ///
 /// A step of its own so that what the setup holds (the host, the address lists, the other family's
-/// lookup) is dropped before the session starts.
+/// lookup) is dropped before the session starts. `dial` opens the socket to one address:
+/// `net::connected_udp_socket`, or a test's stand-in.
 ///
 /// # The walk
 ///
@@ -36,11 +37,16 @@ pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 /// ever overtaken either, so there is nothing to remember, and `nothing_remembered` keeps
 /// resolution order (D134). The address of the last attempt travels with the error, for the
 /// RFC 9209 `next-hop` parameter.
-pub(super) async fn establish(
+pub(super) async fn establish<D, F>(
     req: &Request,
     stream: &mut Stream,
     ctx: &Context,
-) -> Option<(UdpSocket, DatagramReceiver)> {
+    dial: D,
+) -> Option<(UdpSocket, DatagramReceiver)>
+where
+    D: Fn(std::net::SocketAddr) -> F,
+    F: Future<Output = std::io::Result<UdpSocket>>,
+{
     let stream_id = stream.id();
     // The start of what the established line reports as `setup_ms`.
     let started = tokio::time::Instant::now();
@@ -79,16 +85,16 @@ pub(super) async fn establish(
     // (D49).
     let tunnel::Admitted {
         addresses: first,
-        mut later,
+        later,
         deadline,
         resolve,
     } = tunnel::admit_target(&host, port, ctx, stream, capsule_fields).await?;
     // The other family is read only once every address of the first one has failed to connect, and
     // inside what is left of the resolution budget.
-    let later = later.as_mut().map(|other| {
+    let later = later.map(|other| {
         let tunnel::Later { started, addresses } =
             tunnel::later_addresses(other, &ctx.resolver, |addresses| {
-                tunnel::usable_addresses(ctx, stream_id, &host, port, addresses)
+                tunnel::usable_addresses(ctx, stream_id, &host, port, addresses).addresses
             });
         tunnel::Later {
             started,
@@ -109,7 +115,7 @@ pub(super) async fn establish(
         first,
         later,
         None,
-        net::connected_udp_socket,
+        dial,
         tunnel::no_spare_slot,
         tunnel::nothing_remembered,
         OPEN_FAILED,

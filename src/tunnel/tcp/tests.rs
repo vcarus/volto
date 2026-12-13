@@ -557,6 +557,39 @@ fn a_client_that_leaves_after_the_200_ends_its_tunnel_as_a_client_abort() {
     );
 }
 
+/// The other family's addresses meet the destination policy before the walk dials them. The name
+/// answers with a documentation address, which the open policy allows and which refuses the
+/// connect, and with an IPv6 multicast address, which no setting allows: only the first is dialled.
+#[tokio::test]
+async fn the_other_familys_address_the_policy_refuses_is_not_dialled() {
+    use crate::tunnel::lab::{Answer, Lab, at, ms};
+
+    let mut setup = setup("", false).await;
+    setup.ctx.resolver = Lab::new(
+        Answer::Addresses(ms(0), vec!["192.0.2.1"]),
+        Answer::Addresses(ms(0), vec!["ff02::1"]),
+        Answer::Never,
+    )
+    .resolver;
+    let dialled = std::cell::RefCell::new(Vec::new());
+
+    let tcp = super::establish(
+        "example.test:443",
+        &mut setup.stream,
+        &setup.ctx,
+        |address| {
+            dialled.borrow_mut().push(address);
+            std::future::ready(Err::<TcpStream, _>(io::Error::from(
+                io::ErrorKind::ConnectionRefused,
+            )))
+        },
+    )
+    .await;
+
+    assert!(tcp.is_none(), "a refused dial establishes nothing");
+    assert_eq!(dialled.into_inner(), vec![at("192.0.2.1")]);
+}
+
 /// A 200 that cannot be written starts no dial.
 #[tokio::test]
 async fn a_200_that_is_not_sent_dials_nothing() {
