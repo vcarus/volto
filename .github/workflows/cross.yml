@@ -108,6 +108,12 @@ jobs:
     # The aarch64 half runs on an arm runner, so the claim that AWS-LC finds
     # the CPU's features there without `/proc/cpuinfo` is tested and not read
     # from its source.
+    #
+    # On the same host it then runs what tests/it_installer/ and tests/it_deploy/ check with a
+    # stand-in for systemctl under a temporary root: `script/deploy.sh --enable-timer`, the load
+    # state of the timer's units, a second run of the installer, a run that writes a new config
+    # beside the kept certificate, and last one run of the timer's service. Both runners have
+    # systemd 255, which refuses the timer service that 2.5.0 and 2.6.0 wrote.
     name: installed (${{ matrix.target }})
     needs: build
     runs-on: ${{ matrix.runner }}
@@ -136,11 +142,45 @@ jobs:
       - name: Install with the release's installer
         run: |
           set -euo pipefail
+          systemctl --version | awk 'NR == 1'
+          # The installer opens the port with ufw only when ufw is active. The runner's ufw is left
+          # as the image has it, because turning it on would filter the traffic of every later step.
+          if sudo sh -c 'command -v ufw' >/dev/null; then sudo ufw status; else echo "ufw is not installed"; fi
           chmod +x volto
           ./volto --version
           sudo env PASSWORD="$VOLTO_PASSWORD" script/install-selfsigned.sh \
             --binary ./volto --sni "$VOLTO_SNI" --port "${VOLTO_ADDR##*:}" --username "$VOLTO_USER"
           systemctl is-active volto
+
+      # The installer has no --enable-timer: deploy.sh writes the timer's units. On a bare host
+      # deploy.sh would install the latest release in place of the job's binary, so it runs here on
+      # the installed host, with --tag naming the job's own version. It then finds that version
+      # deployed, downloads nothing, and writes the units of this checkout.
+      - name: Enable the update timer with deploy.sh
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          sudo script/deploy.sh --enable-timer --tag "v$(./volto --version | awk '{ print $2 }')"
+          for unit in volto-deploy.service volto-deploy.timer; do
+            state="$(systemctl show -p LoadState --value "$unit")"
+            echo "$unit: LoadState=$state"
+            [ "$state" = loaded ] || fail "systemd does not load $unit"
+          done
+          timer="$(systemctl is-active volto-deploy.timer || true)"
+          echo "volto-deploy.timer: ActiveState=$timer"
+          [ "$timer" = active ] || fail "volto-deploy.timer is $timer and not active"
+          # Under Persistent= the timer starts the service at once only when its stamp file shows a
+          # missed run, and a new timer has no stamp file. The run at the end of the job is the only one.
+          started="$(systemctl show -p ExecMainStartTimestampMonotonic --value volto-deploy.service)"
+          echo "volto-deploy.service: ExecMainStartTimestampMonotonic=$started"
+          [ "$started" = 0 ] || fail "enabling volto-deploy.timer started volto-deploy.service"
+          systemctl list-timers --all --no-pager volto-deploy.timer
+          # As for the service's unit below: `verify` exits 0 on a directive it does not know.
+          report="$(systemd-analyze verify /etc/systemd/system/volto-deploy.service \
+            /etc/systemd/system/volto-deploy.timer 2>&1)"
+          printf '%s\n' "$report"
+          [ -z "$report" ] || fail "systemd-analyze verify reports the lines above for the timer's units"
+          echo "systemd-analyze verify: no output for volto-deploy.service and volto-deploy.timer"
 
       - name: systemd accepts every directive of the unit
         run: |
@@ -170,6 +210,66 @@ jobs:
           expect "$mounts" ' /proc .*subset=pid' 'ProcSubset=pid is not in force'
           expect "$mounts" ' /proc .*hidepid=invisible' 'ProtectProc=invisible is not in force'
           [ "$(id -u volto)" = "$(printf '%s\n' "$status" | awk '$1 == "Uid:" { print $2 }')" ]
+
+      # A second run with no --port and no --sni, as an operator makes one. The installer's defaults
+      # are port 443 and the name volto.internal, so a report with 14443 and localhost shows that
+      # both were read from the host. Such a run keeps every file and does not restart the service.
+      - name: A second run reports the host's port and name and changes nothing
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          port="${VOLTO_ADDR##*:}"
+          files=(/etc/volto/config.toml /etc/volto/cert.pem /etc/volto/key.pem
+            /usr/local/bin/volto /etc/systemd/system/volto.service)
+          before="$(sudo sha256sum "${files[@]}")"
+          pid="$(systemctl show -p MainPID --value volto)"
+          sudo script/install-selfsigned.sh --binary ./volto | tee "$RUNNER_TEMP/second-run.txt"
+          report="$(cat "$RUNNER_TEMP/second-run.txt")"
+          grep -qxF "==> installing volto (self-signed, sni=$VOLTO_SNI, port=$port)" <<<"$report" ||
+            fail "the second run did not take port $port and the name $VOLTO_SNI from the host"
+          grep -qE "^name: +$VOLTO_SNI +\(the first DNS name of /etc/volto/cert\.pem, which this run kept\)$" \
+            <<<"$report" || fail "the report does not say that the name came from the kept certificate"
+          grep -qE "^  volto = masque, [^,]*, $port, sni=$VOLTO_SNI, " <<<"$report" ||
+            fail "the Surge policy line does not carry port $port and sni=$VOLTO_SNI"
+          grep -qF "\"server_port\": $port," <<<"$report" ||
+            fail "the sing-box outbound does not carry port $port"
+          after="$(sudo sha256sum "${files[@]}")"
+          printf 'before the run:\n%s\nafter the run:\n%s\n' "$before" "$after"
+          [ "$before" = "$after" ] || fail "the second run changed a file"
+          [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active after the second run"
+          [ "$(systemctl show -p MainPID --value volto)" = "$pid" ] || fail "the second run restarted volto"
+          echo "second run: port $port and name $VOLTO_SNI read from the host, ${#files[@]} files unchanged, volto active under main PID $pid"
+
+      # The documented way to have the config written again is to remove it and run the installer,
+      # which keeps the certificate. With --sni-gate and no --sni, the installer of 2.4.0 and 2.5.0
+      # wrote the default name into expected_sni, which the kept certificate does not carry, and the
+      # gate then refused every client. --port and --username keep what the aioquic drive below
+      # uses. PASSWORD is given because a run without a terminal on a host that has a binary refuses
+      # to generate one.
+      - name: A new config beside the kept certificate takes the certificate's name
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          keys="$(sudo sha256sum /etc/volto/cert.pem /etc/volto/key.pem)"
+          pid="$(systemctl show -p MainPID --value volto)"
+          sudo mv /etc/volto/config.toml "$RUNNER_TEMP/config.toml.first"
+          sudo env PASSWORD="$VOLTO_PASSWORD" script/install-selfsigned.sh --binary ./volto \
+            --port "${VOLTO_ADDR##*:}" --username "$VOLTO_USER" --sni-gate | tee "$RUNNER_TEMP/new-config.txt"
+          report="$(cat "$RUNNER_TEMP/new-config.txt")"
+          name="$(sudo openssl x509 -in /etc/volto/cert.pem -noout -ext subjectAltName | sed -n 's/^ *DNS://p')"
+          gate="$(sudo grep '^expected_sni = ' /etc/volto/config.toml || true)"
+          echo "the certificate's name: $name"
+          echo "the new config: $gate"
+          [ -n "$name" ] || fail "openssl read no DNS name from /etc/volto/cert.pem"
+          [ "$gate" = "expected_sni = [\"$name\"]" ] || fail "expected_sni is not the certificate's name $name"
+          grep -qE "^name: +$name +\(the first DNS name of /etc/volto/cert\.pem, which this run kept\)$" \
+            <<<"$report" || fail "the report does not say that the name came from the kept certificate"
+          [ "$(sudo sha256sum /etc/volto/cert.pem /etc/volto/key.pem)" = "$keys" ] ||
+            fail "the run replaced the kept certificate or key"
+          [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active on the new config"
+          now="$(systemctl show -p MainPID --value volto)"
+          [ "$now" != "$pid" ] || fail "volto was not restarted, so it does not run the new config"
+          echo "new config: expected_sni = [\"$name\"] from the kept certificate, which is unchanged; volto active under main PID $now, was $pid"
 
       # The suite's targets are echo servers on loopback, which the installed
       # configuration refuses, as it must on a real host. The reload is also
@@ -211,3 +311,60 @@ jobs:
           [ "$(systemctl show -p Result --value volto)" = success ]
           [ "$(systemctl show -p NRestarts --value volto)" = 0 ]
           if printf '%s\n' "$journal" | grep -E ' ERROR |panicked'; then exit 1; fi
+
+      # Last, because on a branch behind the latest release this run installs that release in place
+      # of the job's binary, and no later step may test what it installed. On any other branch it
+      # installs nothing, because deploy.sh compares the version string alone. The job's binary then
+      # has the latest release's version, or a newer one on the commit of a release whose tag is not
+      # yet published, and deploy.sh refuses to put the older latest release over it, with status 1.
+      # The run asks GitHub for the latest release, so status 75 is accepted as well, with the
+      # network failure the script printed.
+      - name: One run of the update timer's service
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          job_binary="$(sha256sum <volto)"
+          version="$(./volto --version | awk '{ print $2 }')"
+          since="$(date +%s)"
+          waited=0
+          sudo timeout 600 systemctl start --wait volto-deploy.service || waited=$?
+          [ "$waited" != 124 ] || fail "the run of volto-deploy.service had not ended after 600 s"
+          status="$(systemctl show -p ExecMainStatus --value volto-deploy.service)"
+          # The script's last lines can reach the journal after systemctl has returned.
+          for _ in $(seq 1 25); do
+            journal="$(sudo journalctl -u volto-deploy.service --since "@$since" --no-pager -o cat)"
+            grep -Eq '^(error: |==> done$)' <<<"$journal" && break
+            sleep 0.2
+          done
+          printf '%s\n' "$journal"
+          systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus volto-deploy.service
+          refusal='^error: the latest release is v([0-9.]+) and this host runs ([0-9.]+) -- refusing to go back'
+          case "$status" in
+            0)
+              if grep -q ' is already deployed and intact ' <<<"$journal"; then
+                [ "$(sha256sum </usr/local/bin/volto)" = "$job_binary" ] ||
+                  fail "the run reported nothing to do and the installed binary changed"
+                echo "status 0: the latest release is $version, the run installed nothing, and the job's binary is still installed"
+              else
+                update="$(grep -m 1 '^==> updating ' <<<"$journal" || true)"
+                [ -n "$update" ] || fail "status 0, and the journal says neither that nothing was to do nor what was updated"
+                echo "status 0: ${update#==> }, so the run replaced the job's binary with the latest release's"
+              fi
+              ;;
+            75)
+              error="$(grep -m 1 '^error: ' <<<"$journal" || true)"
+              [ -n "$error" ] || fail "status 75, and the journal has no error line"
+              echo "status 75, a network failure the script names: ${error#error: }"
+              ;;
+            1)
+              line="$(grep -m 1 -E "$refusal" <<<"$journal" || true)"
+              [[ "$line" =~ $refusal ]] || fail "status 1: $(grep -m 1 '^error: ' <<<"$journal" || echo 'no error line')"
+              latest="${BASH_REMATCH[1]}"
+              host="${BASH_REMATCH[2]}"
+              order="$(printf '%s\n' "$latest" "$version" | sort -V)"
+              [ "$host" = "$version" ] && [ "$latest" != "$version" ] && [ "${order%%$'\n'*}" = "$latest" ] ||
+                fail "status 1: the refusal names $host and v$latest, and the job's binary is $version"
+              echo "status 1, accepted: the job's binary $version is newer than the latest release v$latest, which deploy.sh refuses to put over it"
+              ;;
+            *) fail "volto-deploy.service ended with status $status" ;;
+          esac
