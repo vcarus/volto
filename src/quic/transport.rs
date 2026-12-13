@@ -388,11 +388,12 @@ pub const INITIAL_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(1024 * 10
 ///
 /// What it does not count is quinn's bookkeeping for the pieces of stream and CRYPTO data it holds.
 /// quinn keeps at most 2048 pieces in one reassembly buffer before it merges them, and a connection
-/// has at most 33 such buffers before it authenticates: one per stream it may open
-/// ([`INITIAL_BIDI_STREAMS`], [`MAX_PEER_UNI_STREAMS`]) and one for the CRYPTO frames of the packet
-/// number space in use. A piece costs up to 112 bytes of entry, and the datagram it keeps up to
-/// about 100 bytes more than the budget counts for it, so this is about 14 MB per connection, 3.6
-/// GB at the default 256, whatever the budget.
+/// has at most 35 such buffers before it authenticates: one per stream it may open
+/// ([`INITIAL_BIDI_STREAMS`], [`MAX_PEER_UNI_STREAMS`]) and one for the CRYPTO frames of each
+/// packet number space, which quinn keeps after it discards the space's keys. A piece costs 96
+/// bytes beyond its datagram, a 56-byte heap entry and the 40-byte shared header of its `Bytes`, so
+/// this is about 7 MB per connection, 1.8 GB at the default 256, whatever the budget. Measured on
+/// quinn-proto 0.11.19 (D151).
 ///
 /// A client sends less before its first request authenticates: its handshake flights, a few KB; a
 /// SETTINGS frame of at most 64 KiB; the HEADERS of its first requests, within the 1 MiB budget;
