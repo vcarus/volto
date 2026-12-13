@@ -186,23 +186,7 @@ async fn a_client_without_the_identifier_is_answered_the_same_byte_for_byte() {
     assert_eq!(statuses, ["200", "200", "501", "407", "407"]);
     assert_eq!(on, off);
 
-    let silent = Arc::new(AtomicBool::new(false));
-    let record: Record = Arc::default();
-    let relay = udp_relay(server.addr, {
-        let (silent, record) = (silent.clone(), record.clone());
-        move |leg, datagram| {
-            record
-                .lock()
-                .expect("the record")
-                .push((leg, datagram.to_vec(), true));
-            if leg == Leg::FromClient && silent.load(Ordering::Relaxed) {
-                Relayed::Drop
-            } else {
-                Relayed::Forward
-            }
-        }
-    })
-    .await;
+    let (relay, record, silent) = silencing_relay(server.addr, Leg::FromClient).await;
     let bauta = masked_bauta(relay.addr, &server, true, USER.1).await;
     let target = spawn_echo_target().await;
     tokio::time::timeout(TIMEOUT * 3, async {
@@ -294,6 +278,30 @@ async fn recording_relay(
     (relay, record, losing)
 }
 
+/// A relay to `server` that records every datagram and drops each on `leg` while the switch it
+/// returns with them is on. The switch starts off.
+async fn silencing_relay(server: SocketAddr, leg: Leg) -> (common::Relay, Record, Arc<AtomicBool>) {
+    let record: Record = Arc::default();
+    let silent = Arc::new(AtomicBool::new(false));
+    let relay = udp_relay(server, {
+        let (record, silent) = (record.clone(), silent.clone());
+        move |on, datagram| {
+            let dropped = on == leg && silent.load(Ordering::Relaxed);
+            record
+                .lock()
+                .expect("the record")
+                .push((on, datagram.to_vec(), !dropped));
+            if dropped {
+                Relayed::Drop
+            } else {
+                Relayed::Forward
+            }
+        }
+    })
+    .await;
+    (relay, record, silent)
+}
+
 /// The flow number in the trailer of `datagram` under [`OBFUSCATION_KEY`], read off the datagram as
 /// it was on the wire: the trailer is outside the mask. Only a source's trailer is read, and its
 /// check is not verified, so about one datagram in 2^27 without a trailer reads as one.
@@ -309,9 +317,12 @@ fn trailer(datagram: &[u8]) -> Option<u16> {
 
 /// The flow numbers in the trailers recorded on `leg`.
 fn trailers(record: &Record, leg: Leg) -> Vec<u16> {
-    record
-        .lock()
-        .expect("the record")
+    trailers_after(record, leg, 0)
+}
+
+/// [`trailers`] of the datagrams recorded after the first `from`.
+fn trailers_after(record: &Record, leg: Leg, from: usize) -> Vec<u16> {
+    record.lock().expect("the record")[from..]
         .iter()
         .filter(|(on, _, _)| *on == leg)
         .filter_map(|(_, datagram, _)| trailer(datagram))
@@ -548,6 +559,56 @@ async fn a_new_connection_is_protected_from_its_first_datagrams() {
         .await;
     assert!(protected(&first) < 90, "{first}");
     assert!(protected(&second) >= 99, "{second}");
+}
+
+/// A server restart whose close `bauta` never receives, while a tunnel holds the old connection
+/// open: the old connection's flow still holds the server's address on the client, and the new
+/// process does not hold that flow. The new connection's handshake goes out unframed all the same,
+/// the new process reads it, and the new connection then gets a flow under another number.
+#[tokio::test]
+async fn a_connection_after_a_restart_whose_close_was_lost_starts_unframed() {
+    let log = log();
+    let mut server = open_server(true).await;
+    let (relay, record, silent) = silencing_relay(server.addr, Leg::FromServer).await;
+    let bauta = masked_bauta(relay.addr, &server, true, "unused").await;
+    let target = spawn_echo_target().await;
+    let _held = tcp_connect(&bauta, target).await;
+    tokio::time::timeout(TIMEOUT * 3, async {
+        while trailers(&record, Leg::FromClient).is_empty() {
+            echo_through(&bauta, target, 200_000).await;
+        }
+    })
+    .await
+    .expect("bauta frames for its flow");
+    let old = trailers(&record, Leg::FromClient)[0];
+
+    let mark = log.mark();
+    server.shutdown();
+    log.wait_for_line(mark, &["the server sent GOAWAY"]).await;
+    // The close at the end of the drain is lost, so the tunnel keeps the old connection open.
+    silent.store(true, Ordering::Relaxed);
+    server.restart().await;
+    silent.store(false, Ordering::Relaxed);
+    let from = record.lock().expect("the record").len();
+    echo_through(&bauta, target, 10_000).await;
+
+    let first_initial = record.lock().expect("the record")[from..]
+        .iter()
+        .find(|(leg, datagram, _)| *leg == Leg::FromClient && datagram.len() >= 1200)
+        .map(|(_, datagram, _)| datagram.clone())
+        .expect("the new connection's first Initial");
+    assert_eq!(trailer(&first_initial), None, "the handshake unframed");
+    tokio::time::timeout(TIMEOUT * 3, async {
+        while !trailers_after(&record, Leg::FromClient, from)
+            .iter()
+            .any(|&flow| flow != old)
+        {
+            echo_through(&bauta, target, 10_000).await;
+        }
+    })
+    .await
+    .expect("a flow of the new connection under another number");
+    stop(bauta).await;
 }
 
 /// A `bauta` with `fec` in front of a server without it works unprotected: it sends no request for

@@ -60,7 +60,7 @@ struct Memory {
 #[derive(Default)]
 struct Registry {
     by_number: HashMap<u16, Arc<Shared>>,
-    /// The flow that set each address last.
+    /// The flow that frames what is sent to each address ([`Flows::by_peer`]).
     by_peer: HashMap<SocketAddr, Arc<Shared>>,
     /// Where the server's search for a free number starts: one past the number it gave last, so a
     /// freed number is given again after every other, and late datagrams of an ended flow rarely
@@ -186,11 +186,26 @@ impl Flows {
         self.0.count.load(Ordering::Acquire) > 0
     }
 
-    /// The flow that set `peer` last.
+    /// The flow that frames every masked datagram sent to `peer`, of whichever connection: the one
+    /// that set it last, unless that flow ended or set another since, or the table forgot it
+    /// ([`Flows::forget_peer`]).
     pub(super) fn by_peer(&self, peer: SocketAddr) -> Option<Arc<Shared>> {
         self.any()
             .then(|| self.registry().by_peer.get(&peer).cloned())
             .flatten()
+    }
+
+    /// Forgets which flow frames what is sent to `peer`, so it goes out unframed until a flow sets
+    /// `peer` again. The flow stays registered and still receives, and it does not take `peer`
+    /// back by itself. Its drop releases only an address it still holds, so an entry that a later
+    /// flow set stays.
+    ///
+    /// The client calls it before each connection attempt. A flow of an older connection to the
+    /// same address may be one the server process there no longer holds, which then reads none of
+    /// the new connection's handshake. Unframed, every server process reads it, and the new
+    /// connection's flow takes the address once it joins.
+    pub(crate) fn forget_peer(&self, peer: SocketAddr) {
+        self.registry().by_peer.remove(&peer);
     }
 
     pub(super) fn by_number(&self, number: u16) -> Option<Arc<Shared>> {
@@ -212,8 +227,8 @@ pub(crate) struct Flow {
     shared: Arc<Shared>,
     timer: AbortHandle,
     salt: u64,
-    /// The address set last, which the flow holds in the table unless a later flow set it. Taken
-    /// under the table's lock.
+    /// The address set last, which the flow holds in the table unless a later flow set it or the
+    /// table forgot it. Taken under the table's lock.
     peer: Mutex<Option<SocketAddr>>,
     /// The table's memory on a flow the client joined, `None` on the server's.
     memory: Option<Arc<Memory>>,
@@ -229,8 +244,9 @@ impl Flow {
         self.salt
     }
 
-    /// Sends the flow's masked datagrams to `peer` framed. The address belongs to the flow that set
-    /// it last; another flow that set it before sends unframed until it sets one again.
+    /// Frames under this flow every masked datagram sent to `peer`, of whichever connection, until
+    /// the flow ends or sets another address, a later flow sets `peer`, or the table forgets it
+    /// ([`Flows::forget_peer`]). A flow that lost the address does not take it back by itself.
     pub(crate) fn set_peer(&self, peer: SocketAddr) {
         let mut registry = self.flows.registry();
         if let Some(old) = self.peer().replace(peer) {

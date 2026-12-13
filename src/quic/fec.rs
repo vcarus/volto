@@ -57,10 +57,18 @@
 //! salt, and [`Flows::join`] on the client, under the number and the salt the server gave) and
 //! holds a [`Flow`], whose drop ends it. The table is shared by every layer over a socket of the
 //! endpoint, so a flow outlives a move of the client's endpoint to a new socket. The send path
-//! finds a flow by the destination of a transmit, which is the peer address the caller set; the
-//! receive path finds it by the flow number in the trailer. Two connections on one address pair
-//! share that address, and it belongs to the flow that set it last: the other sends unframed and
-//! still receives.
+//! finds a flow by the destination of a transmit alone, which is the peer address the caller set
+//! ([`Flow::set_peer`]); the receive path finds it by the flow number in the trailer. So two
+//! connections to one address send under one flow, the one that set the address last, and a peer
+//! that holds both flows reads both; that flow's fates and repairs then cover both connections. A
+//! flow that lost its address to a later one sends unframed once the later one ends, and still
+//! receives.
+//!
+//! `bauta` makes the table forget who holds an address before each connection attempt to it
+//! ([`Flows::forget_peer`]). The flow there may belong to a connection whose close was lost, to a
+//! server process that started since and does not hold it; that process would read nothing of the
+//! new connection's handshake framed under it. Every connection to the address then sends
+//! unframed, which every server process reads, until the new connection's flow sets it.
 //!
 //! A client's table remembers the repairs per full burst its last flow asked of the server and
 //! those the server asked of it, and a flow it joins starts with both, since a new connection of

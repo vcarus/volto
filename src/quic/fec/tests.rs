@@ -433,21 +433,32 @@ impl End {
 
     /// [`Self::receive`], through slots of `size` bytes.
     fn receive_into(&self, slots: usize, size: usize) -> Vec<(SocketAddr, Vec<u8>)> {
-        let mut storage = vec![vec![0; size]; slots];
-        let mut received = Vec::new();
-        let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            let mut bufs: Vec<IoSliceMut<'_>> =
-                storage.iter_mut().map(|b| IoSliceMut::new(b)).collect();
-            let mut metas = vec![RecvMeta::default(); slots];
-            let count = match self.layer.poll_recv(&mut cx, &mut bufs, &mut metas) {
-                Poll::Pending => return received,
-                Poll::Ready(count) => count.expect("the receive"),
-            };
-            for (meta, buf) in metas.iter().zip(&bufs).take(count) {
-                for datagram in buf[..meta.len].chunks(meta.stride.max(1)) {
-                    received.push((meta.addr, datagram.to_vec()));
-                }
+        drain(slots, size, |cx, bufs, metas| {
+            self.layer.poll_recv(cx, bufs, metas)
+        })
+    }
+}
+
+/// Every datagram `poll_recv` hands up, through `slots` slots of `size` bytes per call, until it is
+/// pending; each with the address it came from.
+fn drain<P>(slots: usize, size: usize, poll_recv: P) -> Vec<(SocketAddr, Vec<u8>)>
+where
+    P: Fn(&mut Context, &mut [IoSliceMut<'_>], &mut [RecvMeta]) -> Poll<io::Result<usize>>,
+{
+    let mut storage = vec![vec![0; size]; slots];
+    let mut received = Vec::new();
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        let mut bufs: Vec<IoSliceMut<'_>> =
+            storage.iter_mut().map(|b| IoSliceMut::new(b)).collect();
+        let mut metas = vec![RecvMeta::default(); slots];
+        let count = match poll_recv(&mut cx, &mut bufs, &mut metas) {
+            Poll::Pending => return received,
+            Poll::Ready(count) => count.expect("the receive"),
+        };
+        for (meta, buf) in metas.iter().zip(&bufs).take(count) {
+            for datagram in buf[..meta.len].chunks(meta.stride.max(1)) {
+                received.push((meta.addr, datagram.to_vec()));
             }
         }
     }
@@ -1974,6 +1985,110 @@ async fn the_address_belongs_to_the_flow_that_set_it_last() {
     drop(owner);
     drop(new);
     assert!(flows.by_peer(CLIENT).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// An address between two connections
+// ---------------------------------------------------------------------------
+
+/// A version 1 Initial of 1200 bytes addressed to a first connection ID of [`keys`] made now, as
+/// `bauta`'s first flight starts, ending in `last` so that two of them differ in their tails.
+fn first_initial(last: u8) -> Vec<u8> {
+    let id = keys().first_ids()();
+    let len = u8::try_from(id.len()).expect("a short ID");
+    let mut bytes = vec![0xc0, 0, 0, 0, 1, len];
+    bytes.extend_from_slice(&id);
+    bytes.resize(1200, 0x5a);
+    bytes[1199] = last;
+    bytes
+}
+
+/// What a server's stack over `server` (the mask with the layer, as `Server::bind` assembles it)
+/// hands quinn for `datagram` sent to it through a client's stack over `client`.
+fn across(client: &Flows, server: &Flows, datagram: &[u8]) -> Vec<u8> {
+    use crate::quic::obfuscation::Obfuscated;
+    let (to, from) = (Wire::new(CLIENT, 1), Wire::new(SERVER, 1));
+    let sender = Obfuscated::client(to.clone(), keys(), Some(client.clone()));
+    let (receiver, _) =
+        Obfuscated::server(from.clone(), keys(), Some(server.clone())).expect("the server's mask");
+    sender
+        .try_send(&Transmit {
+            destination: SERVER,
+            ecn: None,
+            contents: datagram,
+            segment_size: None,
+            src_ip: None,
+        })
+        .expect("the send");
+    for sent in to.take() {
+        from.arrive(CLIENT, sent.contents, 1500);
+    }
+    let mut received = drain(1, 1500, |cx, bufs, metas| {
+        receiver.poll_recv(cx, bufs, metas)
+    });
+    assert_eq!(received.len(), 1);
+    received.remove(0).1
+}
+
+/// A datagram the client frames under a flow the server's table does not hold reaches the server's
+/// QUIC as noise 14 bytes longer than it was sent: the server started since and holds no flow, or
+/// gave the number to another flow under another salt. The mask then reads trailer bytes as its
+/// tail. A server that holds the flow reads it, and every server reads it unframed.
+#[tokio::test]
+async fn a_datagram_framed_under_a_flow_the_server_does_not_hold_is_not_read() {
+    let (client, held) = (flows(), flows());
+    let on_server = held.assign().expect("a free number");
+    let on_client = client
+        .join(on_server.number(), on_server.salt())
+        .expect("the number");
+    on_client.set_peer(SERVER);
+    let restarted = flows();
+    let other = restarted.assign().expect("a free number");
+    assert_eq!(other.number(), on_client.number(), "one salt apart");
+
+    let initial = first_initial(1);
+    assert_eq!(across(&client, &held, &initial), initial, "the flow held");
+    for (server, last) in [(flows(), 2), (restarted, 3)] {
+        let initial = first_initial(last);
+        let up = across(&client, &server, &initial);
+        assert_eq!(up.len(), initial.len() + TRAILER_LEN);
+        assert_ne!(up[..initial.len()], initial[..]);
+    }
+    let unframed = flows();
+    for (server, last) in [(flows(), 4), (held, 5)] {
+        let initial = first_initial(last);
+        assert_eq!(across(&unframed, &server, &initial), initial, "unframed");
+    }
+}
+
+/// A forgotten address is sent to unframed, while its flow stays registered and still receives. The
+/// forgotten flow's drop leaves the entry a later flow set.
+#[tokio::test]
+async fn a_forgotten_address_is_sent_to_unframed_and_its_flow_still_receives() {
+    let (server, client, _on_server, on_client) = pair(1, 0);
+    client.flows.forget_peer(SERVER);
+    assert!(client.flows.by_peer(SERVER).is_none());
+    assert!(client.flows.by_number(on_client.number()).is_some());
+    let mut rng = Rng::new(42);
+    let (up, down) = (datagram(&mut rng, 0, 300), datagram(&mut rng, 1, 300));
+    client.one(SERVER, &up);
+    let sent: Vec<Vec<u8>> = client.wire.take().into_iter().map(|t| t.contents).collect();
+    assert_eq!(sent, [up], "unframed");
+
+    server.one(CLIENT, &down);
+    for sent in server.wire.take() {
+        client.wire.arrive(SERVER, sent.contents, 1500);
+    }
+    assert_eq!(client.receive(1), [(SERVER, down)], "the trailer taken off");
+
+    let later = client
+        .flows
+        .join(on_client.number() + 1, SALT)
+        .expect("a free number");
+    later.set_peer(SERVER);
+    drop(on_client);
+    let owner = client.flows.by_peer(SERVER).expect("kept");
+    assert_eq!(owner.number(), later.number());
 }
 
 /// What `flow` starts with when `end` sends to `to`: the count it asks for first, and the repairs

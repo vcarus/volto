@@ -3,7 +3,7 @@ use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use super::*;
@@ -346,8 +346,14 @@ fn the_settling_rate_is_read_across_the_wrap() {
 }
 
 /// A client whose table holds flow 0 for a connection to an earlier server process, against a
-/// server process that numbers from 0: the client ends the request on which the server named 0,
-/// asks again on the same connection, and joins the number the server names next.
+/// server process that numbers from 0 and, as the server does, refuses a request with 409 while
+/// the connection's one flow is open: the client ends the request on which the server named 0 in
+/// order, asks again on the same connection, and joins the number the server names next.
+///
+/// The server takes up the next request before it lets the first `serve` see the end of its
+/// stream, an order the real server can take too: its request tasks run on several threads, and a
+/// lost packet can hold the end back. Only an end in order, which waits for the server's own end,
+/// keeps the next request from meeting the first flow still open.
 #[tokio::test]
 async fn a_client_that_holds_the_named_number_asks_again_and_joins_the_next() {
     let flows = Flows::for_tests();
@@ -356,12 +362,44 @@ async fn a_client_that_holds_the_named_number_asks_again_and_joins_the_next() {
     let (connection, quic, mut server) = halves(client, server_quic.clone(), true).await;
     let task = protecting(&connection, quic, &flows);
     let server_flows = Flows::for_tests();
-    for number in [0, 1] {
-        let (writer, reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+    let (writer, reader) = tokio::time::timeout(TIMEOUT, answered(&mut server))
+        .await
+        .expect("a request in time");
+    let flow = server_flows.assign().expect("a free number");
+    assert_eq!(flow.number(), 0);
+    let open = AtomicBool::new(true);
+    let first = async {
+        serve(flow, writer, reader, &server_quic).await;
+        open.store(false, Ordering::Release);
+    };
+    tokio::pin!(first);
+    let next = server.accept();
+    tokio::pin!(next);
+    let mut served = false;
+    let next = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            tokio::select! {
+                biased;
+                next = &mut next => break next,
+                () = &mut first, if !served => served = true,
+            }
+        }
+    })
+    .await
+    .expect("a request in time")
+    .expect("a request");
+    let (request, mut stream) = next.resolve().await.expect("an extended CONNECT");
+    assert_eq!(request.protocol.as_deref(), Some(PROTOCOL));
+    if open.load(Ordering::Acquire) {
+        let _ = stream.respond_within(Status::CONFLICT, Fields::new()).await;
+    } else {
+        stream
+            .respond_within(Status::OK, Fields::new())
             .await
-            .expect("a request in time");
+            .expect("the response");
+        let (writer, reader) = stream.split();
         let flow = server_flows.assign().expect("a free number");
-        assert_eq!(flow.number(), number);
+        assert_eq!(flow.number(), 1);
         let server_quic = server_quic.clone();
         tokio::spawn(async move { serve(flow, writer, reader, &server_quic).await });
     }

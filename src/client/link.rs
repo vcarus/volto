@@ -280,6 +280,11 @@ impl Link {
             // For an IP address the target never changes. On Network.framework, an endpoint whose
             // fallback could not open its socket opens it here; otherwise this moves nothing.
             self.endpoint.retarget(Target { remote, interface }).await?;
+            // A flow of an older connection to `remote` may be one the server process there no
+            // longer holds, which would then read nothing of this handshake framed under it.
+            if let Some(flows) = self.endpoint.fec() {
+                flows.forget_peer(remote);
+            }
             let started = Instant::now();
             let quic = self.endpoint.connect(remote, &self.sni)?.await?;
             let handshake = quic

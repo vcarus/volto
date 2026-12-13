@@ -126,13 +126,15 @@ pub(crate) async fn serve(
 /// when it ends.
 ///
 /// The table is shared by every connection of the client, and holds a flow until its connection
-/// ends, which for a connection whose close was lost is its idle timeout. A server process that
-/// started since numbers its flows from 0, so it may name a number the table holds. Then the client
-/// ends the request in order ([`Control::close`]) and sends it again on the same connection, up to
-/// [`TRIES`] requests in all: the server gives each request the next free number from the one it
-/// gave last. Any other failure ends the extension at once, and so does a held number on the last
-/// try. The flow the table holds stays, since it may be a live flow of another host the server's
-/// name answers for.
+/// ends, which for a connection whose close was lost is its idle timeout. After a restart of the
+/// server the sequence is this. The attempt that opened `connection` made the table forget who
+/// holds the server's address ([`Flows::forget_peer`]), so the handshake went out unframed and the
+/// new process read it. That process numbers its flows from 0, so it may name a number the table
+/// still holds for the old connection. Then the client ends the request in order
+/// ([`Control::close`]) and sends it again on the same connection, up to [`TRIES`] requests in
+/// all: the server gives each request the next free number from the one it gave last. Any other
+/// failure ends the extension at once, and so does a held number on the last try. The flow the
+/// table holds stays, since it may be a live flow of another host the server's name answers for.
 ///
 /// The connection is held only to send each request, so a connection that received GOAWAY is
 /// still closed by its last tunnel.
