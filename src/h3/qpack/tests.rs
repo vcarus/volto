@@ -169,6 +169,32 @@ fn a_prefixed_integer_that_overflows_is_refused() {
     assert!(!error.is_connection_error(), "{error}");
 }
 
+/// A prefixed integer padded with zero continuation bytes past any encoding of a `u64` is refused
+/// at the eleventh continuation byte, whose shift of 70 bits the overflow guard refuses, and not
+/// read on. RFC 7541 §5.1 names the case: "It is also possible for an encoder to send a large
+/// number of zero values, which can waste octets and could be used to overflow integer values." The
+/// class is RFC 9204 §7.4's stream error, as for the value that overflows above.
+#[test]
+fn a_prefixed_integer_padded_with_zero_continuations_is_refused() {
+    let mut body = vec![0xff];
+    body.extend_from_slice(&[0x80; 16]);
+
+    let mut reader = Reader::new(&body);
+    let error = reader.take_int(6).expect_err("refused");
+    assert_eq!(error.code(), Code::QPACK_DECOMPRESSION_FAILED);
+    assert!(!error.is_connection_error(), "{error}");
+    assert!(error.to_string().contains("overflows"), "{error}");
+    assert_eq!(
+        reader.buf.len(),
+        16 - 11,
+        "the eleventh continuation byte ends the read"
+    );
+
+    let error = decode(&section(&body), super::super::MAX_FIELD_SECTION_SIZE).expect_err("refused");
+    assert_eq!(error.code(), Code::QPACK_DECOMPRESSION_FAILED);
+    assert!(!error.is_connection_error(), "{error}");
+}
+
 /// Prefixed integers round-trip at every boundary the prefix widths this codec uses can hit (RFC
 /// 7541 §5.1).
 #[test]

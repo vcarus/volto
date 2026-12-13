@@ -1,5 +1,7 @@
 use super::split_authority;
+use crate::h3api::Code;
 use crate::quicapi;
+use crate::tunnel::lab::Answer;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
@@ -212,6 +214,10 @@ enum Then {
     Connects,
     /// Fails as a port nobody listens on fails.
     Refuses,
+    /// Refuses on its first call and connects on every later one.
+    RefusesFirst,
+    /// Fails as a host with no descriptor left fails, a failure of this host's own (D89).
+    Exhausted,
 }
 
 /// A dial step that counts its calls, waits for a permit of `gate`, and then does what `then` says.
@@ -222,12 +228,17 @@ fn gated_dial<'a>(
 ) -> impl Fn(SocketAddr) -> std::pin::Pin<Box<dyn Future<Output = io::Result<TcpStream>>>> + 'a {
     move |address| {
         calls.set(calls.get() + 1);
+        let first = calls.get() == 1;
         let gate = gate.clone();
         Box::pin(async move {
             let _permit = gate.acquire().await.expect("the gate stays open");
             match then {
                 Then::Connects => TcpStream::connect(address).await,
-                Then::Refuses => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+                Then::RefusesFirst if !first => TcpStream::connect(address).await,
+                Then::Refuses | Then::RefusesFirst => {
+                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                }
+                Then::Exhausted => Err(io::Error::from(rustix::io::Errno::MFILE)),
             }
         })
     }
@@ -243,15 +254,15 @@ async fn reads_the_200(recv: &mut quicapi::RecvStream, what: &str) {
     assert_eq!(answer, ANSWERED_200, "{what}: the response is the 200");
 }
 
-/// Asserts that both halves of the client's request stream were ended with
-/// H3_CONNECT_ERROR: the response direction reset, the upload stopped.
-async fn ends_with_connect_error(send: &quicapi::SendStream, recv: &mut quicapi::RecvStream) {
-    let connect_error = crate::h3api::Code::H3_CONNECT_ERROR.value();
+/// Asserts that both halves of the client's request stream were ended with `code`: the response
+/// direction reset, the upload stopped.
+async fn ends_with(code: Code, send: &quicapi::SendStream, recv: &mut quicapi::RecvStream) {
+    let code = code.value();
     let next = tokio::time::timeout(PROMPTLY, recv.read_chunk(usize::MAX, true))
         .await
         .expect("the response direction ends");
     match next {
-        Err(quicapi::ReadError::Reset(code)) => assert_eq!(code.into_inner(), connect_error),
+        Err(quicapi::ReadError::Reset(reset)) => assert_eq!(reset.into_inner(), code),
         other => panic!("after the 200 the response must be reset, not {other:?}"),
     }
     let stopped = tokio::time::timeout(PROMPTLY, send.stopped())
@@ -259,7 +270,7 @@ async fn ends_with_connect_error(send: &quicapi::SendStream, recv: &mut quicapi:
         .expect("the upload is stopped");
     assert_eq!(
         stopped.ok().flatten().map(quicapi::VarInt::into_inner),
-        Some(connect_error),
+        Some(code),
         "the upload must be stopped with the code the response was reset with"
     );
 }
@@ -306,26 +317,62 @@ async fn the_200_goes_out_before_the_target_answers() {
 /// splits it.
 #[tokio::test]
 async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
-    let Setup {
+    let setup = setup("", false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let authority = listener.local_addr().expect("address").to_string();
+
+    let calls = relays_bytes_sent_behind_the_200(setup, listener, &authority, Then::Connects).await;
+    assert_eq!(calls, 1, "one address, one dial");
+}
+
+/// The same when the target's first address refuses and a later one connects.
+#[tokio::test]
+async fn bytes_sent_behind_the_200_survive_a_first_address_that_fails() {
+    let mut setup = setup("", false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    // The name resolves to an address the dial refuses, then to the listener's.
+    setup.ctx.resolver = crate::tunnel::lab::Lab::new(
+        Answer::Addresses(Duration::ZERO, vec!["127.0.0.2", "127.0.0.1"]),
+        Answer::NoData(Duration::ZERO),
+        Answer::Never,
+    )
+    .resolver;
+    let authority = format!("example.test:{port}");
+
+    let calls =
+        relays_bytes_sent_behind_the_200(setup, listener, &authority, Then::RefusesFirst).await;
+    assert_eq!(calls, 2, "the first address failed, the second connected");
+}
+
+/// Sets a tunnel to `authority` up with its dial held until the client has sent two DATA frames
+/// behind the 200, then lets the dial do what `then` says and relays. Asserts that the target that
+/// `listener` accepts reads both frames whole and in order, and returns how many dials were made.
+async fn relays_bytes_sent_behind_the_200(
+    Setup {
         ctx,
         mut stream,
         mut send,
         mut recv,
         ..
-    } = setup("", false).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let authority = listener.local_addr().expect("address").to_string();
+    }: Setup,
+    listener: tokio::net::TcpListener,
+    authority: &str,
+    then: Then,
+) -> usize {
     let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let calls = std::cell::Cell::new(0);
 
     let (tcp, ()) = tokio::join!(
         super::establish(
-            &authority,
+            authority,
             &mut stream,
             &ctx,
-            gated_dial(&gate, &calls, Then::Connects)
+            gated_dial(&gate, &calls, then)
         ),
         async {
             reads_the_200(&mut recv, "with the dial held").await;
@@ -343,7 +390,7 @@ async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
     let tcp = tcp.expect("the target answered once the gate opened");
 
     let relayed = tokio::time::timeout(PROMPTLY, async {
-        tokio::join!(super::relay::relay(&authority, stream, tcp, &ctx), async {
+        tokio::join!(super::relay::relay(authority, stream, tcp, &ctx), async {
             let (mut target, _) = listener.accept().await.expect("accept");
             let mut received = [0u8; 12];
             tokio::io::AsyncReadExt::read_exact(&mut target, &mut received)
@@ -358,12 +405,25 @@ async fn bytes_sent_behind_the_200_reach_the_target_in_order() {
     })
     .await;
     assert!(relayed.is_ok(), "the relay ended");
+    calls.get()
 }
 
 /// A dial that fails after the 200 ends the stream with H3_CONNECT_ERROR on both halves, sends no
 /// other status, and is counted as a failed connect.
 #[tokio::test]
 async fn a_connect_that_fails_after_the_200_ends_both_halves_with_connect_error() {
+    let ctx = fails_after_the_200(Then::Refuses, Code::H3_CONNECT_ERROR).await;
+    let (resolves, connects, _) = ctx.failed_setups.read();
+    assert_eq!(
+        (resolves, connects),
+        (0, 1),
+        "one failed connect is counted"
+    );
+}
+
+/// Sets a tunnel up whose dial, held until the client has read the 200, then fails as `then` says,
+/// and asserts that both halves of the stream end with `code`. Returns the connection's context.
+async fn fails_after_the_200(then: Then, code: Code) -> crate::tunnel::Context {
     let Setup {
         ctx,
         mut stream,
@@ -379,7 +439,7 @@ async fn a_connect_that_fails_after_the_200_ends_both_halves_with_connect_error(
             "127.0.0.1:9",
             &mut stream,
             &ctx,
-            gated_dial(&gate, &calls, Then::Refuses)
+            gated_dial(&gate, &calls, then)
         ),
         async {
             reads_the_200(&mut recv, "with the dial held").await;
@@ -387,14 +447,9 @@ async fn a_connect_that_fails_after_the_200_ends_both_halves_with_connect_error(
         },
     );
 
-    assert!(tcp.is_none(), "a refused dial establishes nothing");
-    ends_with_connect_error(&send, &mut recv).await;
-    let (resolves, connects, _) = ctx.failed_setups.read();
-    assert_eq!(
-        (resolves, connects),
-        (0, 1),
-        "one failed connect is counted"
-    );
+    assert!(tcp.is_none(), "a dial that fails establishes nothing");
+    ends_with(code, &send, &mut recv).await;
+    ctx
 }
 
 /// The budget ending after the 200 ends the stream the same way.
@@ -427,8 +482,79 @@ async fn the_budget_ending_after_the_200_ends_both_halves_with_connect_error() {
         started.elapsed() >= Duration::from_secs(1),
         "the budget, not something sooner, ended the setup"
     );
-    ends_with_connect_error(&send, &mut recv).await;
+    ends_with(Code::H3_CONNECT_ERROR, &send, &mut recv).await;
     assert_eq!(ctx.failed_setups.read().1, 1);
+}
+
+/// A dial that fails after the 200 because this host has no descriptor left ends the stream with
+/// H3_INTERNAL_ERROR on both halves: the failure says nothing about the target (D89).
+#[tokio::test]
+async fn a_local_failure_after_the_200_ends_both_halves_with_internal_error() {
+    fails_after_the_200(Then::Exhausted, Code::H3_INTERNAL_ERROR).await;
+}
+
+/// A client that gives its request up after the early 200, while the target still connects, is
+/// noticed once the target has answered: the established line, then the close line with
+/// `ended=client_abort`, and the target meets a reset.
+#[test]
+fn a_client_that_leaves_after_the_200_ends_its_tunnel_as_a_client_abort() {
+    let logged = crate::logfmt::captured("volto::tunnel=debug", || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let Setup {
+                ctx,
+                mut stream,
+                mut send,
+                mut recv,
+                ..
+            } = setup("", false).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let authority = listener.local_addr().expect("address").to_string();
+            let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+            let calls = std::cell::Cell::new(0);
+
+            let (tcp, ()) = tokio::join!(
+                super::establish(
+                    &authority,
+                    &mut stream,
+                    &ctx,
+                    gated_dial(&gate, &calls, Then::Connects)
+                ),
+                async {
+                    reads_the_200(&mut recv, "with the dial held").await;
+                    // The client gives the request up on both halves, with H3_REQUEST_CANCELLED.
+                    let cancelled = quicapi::VarInt::from_u32(0x10c);
+                    send.reset(cancelled).expect("reset the upload");
+                    recv.stop(cancelled).expect("stop the response");
+                    gate.add_permits(1);
+                },
+            );
+            let tcp = tcp.expect("the tunnel is established once the target answers");
+            let (mut target, _) = listener.accept().await.expect("accept");
+
+            tokio::time::timeout(PROMPTLY, super::relay::relay(&authority, stream, tcp, &ctx))
+                .await
+                .expect("the relay ends");
+            the_target_reads_a_reset(&mut target).await;
+        });
+    });
+
+    let established = logged
+        .find("tcp tunnel established")
+        .unwrap_or_else(|| panic!("the tunnel was established:\n{logged}"));
+    let closed = logged[established..]
+        .lines()
+        .find(|line| line.contains("tcp tunnel closed"))
+        .unwrap_or_else(|| panic!("the close line follows the established one:\n{logged}"));
+    assert!(
+        closed.contains("ended=client_abort"),
+        "the tunnel ends as a client abort: {closed}"
+    );
 }
 
 /// A 200 that cannot be written starts no dial.

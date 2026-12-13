@@ -426,10 +426,10 @@ pub struct Limits {
     /// A client that sends its first bytes only after the 200 saves the shorter of the target's
     /// connect time and its own round trip on every new TCP tunnel. The cost is the answer to a
     /// connect that fails: with this on it is a stream reset with `H3_CONNECT_ERROR` after the 200,
-    /// in place of a 502, 503 or 504 with `Proxy-Status`. `false` is the order RFC 9114 §4.4
-    /// describes: "Once this connection is successfully established, the proxy sends a HEADERS
-    /// frame containing a 2xx series status code to the client". CONNECT-UDP is not affected. See
-    /// `tunnel::tcp`'s `establish`.
+    /// or `H3_INTERNAL_ERROR` for a failure of this host's own, in place of a 502, 503, 504 or 500
+    /// with `Proxy-Status`. `false` is the order RFC 9114 §4.4 describes: "Once this connection is
+    /// successfully established, the proxy sends a HEADERS frame containing a 2xx series status
+    /// code to the client". CONNECT-UDP is not affected. See `tunnel::tcp`'s `establish`.
     pub(crate) answer_before_connect: bool,
     /// Concurrent client-initiated bidirectional streams per QUIC connection, once a request on it
     /// has passed the credentials check.

@@ -151,8 +151,22 @@ pub const RELAY_BUF_SIZE: usize = 16 * 1024;
 /// | 64 to 16383 bytes | 2 | 1.37x, from 67 counted per 69 used at 64 bytes |
 /// | 1 to 63 bytes | 3 | 2.67x, from 3 counted per 6 used at 1 byte |
 ///
-/// All three are bounded. A frame header in a `Bytes` of its own, cut from a separate scratch
-/// block, would cost more per small frame than the unused room does.
+/// A frame header in a `Bytes` of its own, cut from a separate scratch block, would cost more per
+/// small frame than the unused room does.
+///
+/// # What quinn keeps per frame
+///
+/// The table counts blocks only. quinn-proto 0.11.19 (`send_buffer.rs`) keeps each frame it is
+/// handed as one `Bytes` handle in the stream's queue of unacknowledged segments, 32 bytes on a
+/// 64-bit target, until the frame and everything before it on the stream is acknowledged. The queue
+/// grows by doubling and shrinks only when an acknowledgement leaves it under a quarter full, so
+/// its capacity is at most twice the most handles it has held: 32 to 64 bytes per frame. At 1 byte
+/// per read a frame is 3 counted bytes beside 8 bytes of block, so the whole is 13x to 24x what the
+/// window counts. A target that sends one byte at a time, to a client that grants credit and
+/// acknowledges nothing, fills the 10 MB window with 3.3 million frames: 133 to 240 MB per
+/// connection, and 32 to 57 GiB at the default `max_connections` of 256. At 64 bytes per read it
+/// is 1.85x to 2.3x. These figures are computed from that source, not measured. They need an
+/// authenticated client and a target that cooperates with it.
 ///
 /// # What it costs at rest
 ///
@@ -190,8 +204,8 @@ impl Teardown {
     /// The HTTP/3 error code this ending puts on the direction that did not see it (RFC 9114 §4.4).
     ///
     /// One table rather than one per pump: §4.4 gives both directions the same answer, so the two
-    /// pumps differing about it could only ever be a defect. [`super::end_for_target_error`] reads
-    /// it too, for a connect that fails after an early 200.
+    /// pumps differing about it could only ever be a defect. [`super::end_after_the_200`] reads it
+    /// too, for a connect to the target that fails after an early 200.
     pub(super) fn code(self) -> h3api::Code {
         match self {
             // A target error is what the pump that saw it already put on the response direction.
@@ -261,18 +275,23 @@ enum State {
 /// If the other pump ended some other way, or ends some other way after its clean ending, the state
 /// is `TornDown`, and this stays pending for good: no pump writes after a teardown while this pump
 /// is still running (see [`State`]). The teardown arm beside this one acts on that state.
-///
-/// Written as the same check-then-`changed` loop as [`torn_down`], for the reason given there.
 async fn stalled(rx: &mut watch::Receiver<State>, other: State, budget: Duration) {
-    ended_by(rx, |now| now == other).await;
+    until(rx, |now| (now == other).then_some(())).await;
     tokio::time::sleep(budget).await;
 }
 
-/// Resolves once the channel holds a state `ended` accepts, and stays pending for good if it never
-/// does. The first half of [`stalled`], which says why, and of the bound on the wait for the end of
-/// the response.
-async fn ended_by(rx: &mut watch::Receiver<State>, ended: impl Fn(State) -> bool) {
-    while !ended(*rx.borrow_and_update()) {
+/// Resolves with what `pick` makes of the first state on the channel it accepts, and stays pending
+/// for good if it accepts none.
+///
+/// A loop that checks the value before it awaits `changed`, rather than `Receiver::wait_for`: tokio
+/// counts `wait_for` against the task's cooperative budget from its first check, so with the budget
+/// spent a fresh arm would miss a state that is already set, and a later arm of the `biased` select
+/// would win in its place. `borrow_and_update` is not counted.
+async fn until<T>(rx: &mut watch::Receiver<State>, pick: impl Fn(State) -> Option<T>) -> T {
+    loop {
+        if let Some(picked) = pick(*rx.borrow_and_update()) {
+            return picked;
+        }
         rx.changed()
             .await
             .expect("the sender lives in `relay` and outlives both pumps");
@@ -743,6 +762,7 @@ async fn target_to_client(
                         now,
                         State::ClientFinished | State::TornDown(Teardown::TargetError)
                     )
+                    .then_some(())
                 };
                 let delivered = tokio::select! {
                     biased;
@@ -752,7 +772,7 @@ async fn target_to_client(
                     Teardown::ClientAbort = torn_down(&mut teardown_rx) => return,
                     delivered = progress::until_delivered(
                         stopped.as_mut(),
-                        ended_by(&mut half_close_rx, upload_over),
+                        until(&mut half_close_rx, upload_over),
                         quic,
                         budget,
                     ) => delivered,
@@ -933,22 +953,12 @@ fn raise(state: &watch::Sender<State>, reason: Teardown) -> Teardown {
 
 /// Resolves once either direction has asked for the tunnel to be torn down, with the reason it
 /// gave. A clean ending on the channel does not resolve it.
-///
-/// A loop that checks the value before it awaits `changed`, rather than
-/// `Receiver::wait_for`: tokio counts `wait_for` against the task's
-/// cooperative budget from its first check, so with the budget spent a fresh
-/// arm would miss a teardown that is already set, and a later arm of the
-/// `biased` select would win in its place. `borrow_and_update` is not counted.
 async fn torn_down(teardown_rx: &mut watch::Receiver<State>) -> Teardown {
-    loop {
-        if let State::TornDown(reason) = *teardown_rx.borrow_and_update() {
-            return reason;
-        }
-        teardown_rx
-            .changed()
-            .await
-            .expect("the sender lives in `relay` and outlives both pumps");
-    }
+    until(teardown_rx, |now| match now {
+        State::TornDown(reason) => Some(reason),
+        _ => None,
+    })
+    .await
 }
 
 #[cfg(test)]

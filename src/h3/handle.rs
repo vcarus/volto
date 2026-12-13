@@ -24,6 +24,7 @@ use super::control::{route_datagrams, serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, Violation};
 use super::frame::{self, BufferBudget};
 use super::router::{DatagramReceiver, Router};
+use super::settings::Settings;
 use super::varint;
 
 /// Control stream (RFC 9114 §6.2.1).
@@ -233,14 +234,6 @@ impl Shared {
         }
     }
 
-    /// Records that the peer's SETTINGS enabled extended CONNECT.
-    ///
-    /// Called before [`Self::settings_arrived`], so a request that the arrival wakes reads the flag
-    /// as the frame set it.
-    pub(super) fn connect_protocol_arrived(&self) {
-        self.peer_connect_protocol.store(true, Ordering::Relaxed);
-    }
-
     /// Records the identifier of a GOAWAY the peer sent.
     pub(super) fn goaway_arrived(&self, identifier: u64) {
         self.peer_goaway.send_replace(Some(identifier));
@@ -256,18 +249,15 @@ impl Shared {
         *self.peer_goaway.borrow()
     }
 
-    /// Records that the peer's SETTINGS frame has been read, and whether it enabled HTTP Datagrams
-    /// and forward error correction.
-    ///
-    /// The flags start false, so each is written only when it is true.
-    pub(super) fn settings_arrived(&self, datagrams: bool, fec: bool) {
-        if datagrams {
-            self.peer_datagrams.store(true, Ordering::Relaxed);
-        }
-        if fec {
-            self.peer_fec.store(true, Ordering::Relaxed);
-        }
-        // After the flag, so a request this wakes reads the flag as the frame set it.
+    /// Records the peer's SETTINGS: whether they enabled HTTP Datagrams, extended CONNECT and
+    /// forward error correction, and then that the frame has been read.
+    pub(super) fn settings_arrived(&self, settings: &Settings) {
+        self.peer_datagrams
+            .store(settings.datagrams, Ordering::Relaxed);
+        self.peer_connect_protocol
+            .store(settings.connect_protocol == 1, Ordering::Relaxed);
+        self.peer_fec.store(settings.fec, Ordering::Relaxed);
+        // After the flags, so a request this wakes reads them as the frame set them.
         self.settings_read.send_replace(true);
     }
 

@@ -10,7 +10,7 @@ use std::io;
 use tokio::net::TcpStream;
 use tracing::{debug, info};
 
-use crate::h3api::{Fields, Status, Stream};
+use crate::h3api::{Code, Fields, Status, Stream};
 use crate::tunnel;
 use crate::tunnel::Context;
 
@@ -52,7 +52,8 @@ pub(crate) async fn run(authority: &str, mut stream: Stream, ctx: &Context) {
 /// target that fails, which is §4.4's own signal for an error on the TCP connection: "A TCP
 /// connection error is signaled by abruptly terminating the stream. A proxy treats any error in the
 /// TCP connection, which includes receiving a TCP segment with the RST bit set, as a stream error
-/// of type H3_CONNECT_ERROR." See [`end_for_target_error`].
+/// of type H3_CONNECT_ERROR." A failure of this host's own gets `H3_INTERNAL_ERROR` instead; see
+/// [`end_after_the_200`].
 ///
 /// # The established line
 ///
@@ -169,7 +170,7 @@ where
             );
             if early {
                 // The 200 is out, so no status can follow it.
-                end_for_target_error(stream);
+                end_after_the_200(stream, &failure);
             } else {
                 // RFC 9114 §4.4's order: the connection was not established, so no 2xx was sent,
                 // and the answer is a non-2xx status. Which non-2xx follows from the RFC 9209 type,
@@ -278,16 +279,26 @@ async fn answer_ok(stream: &mut Stream) -> bool {
 }
 
 /// Ends a request stream whose 200 has gone out and whose target could not be reached: the sending
-/// side is reset and the receiving side stopped, both with `H3_CONNECT_ERROR` (D135).
+/// side is reset and the receiving side stopped, both with one code (D135).
 ///
-/// The code is [`Teardown::code`]'s for a target error, the one the relay puts on both halves when
-/// a target fails after the tunnel has started, so a connect that fails after an early 200 reaches
-/// the client as a target that failed. The stream is whole here rather than split, so its two ends
-/// are closed through [`Stream::reset`] and [`Stream::stop_receiving`]. No second HEADERS frame and
-/// no DATA are sent. The reset leaves at once whatever flow-control credit the client grants, and a
-/// 200 still in quinn's send buffer at that moment is discarded with the rest of the stream's data.
-fn end_for_target_error(stream: &mut Stream) {
-    let code = Teardown::TargetError.code();
+/// A failure of the target's gets the code [`Teardown::code`] gives a target error, the one the
+/// relay puts on both halves when a target fails after the tunnel has started. RFC 9114 §8.1
+/// defines that code for the target's connection: "H3_CONNECT_ERROR (0x010f): The TCP connection
+/// established in response to a CONNECT request was reset or abnormally closed." A failure of this
+/// host's own (no descriptor, source port or memory to dial with) says nothing about the target.
+/// It is the class that RFC 9114 §4.4's order answers with 500 `proxy_internal_error` (D89), and
+/// here it gets §8.1's "H3_INTERNAL_ERROR (0x0102): An internal error has occurred in the HTTP
+/// stack."
+///
+/// The stream is whole here rather than split, so its two ends are closed through
+/// [`Stream::reset`] and [`Stream::stop_receiving`]. No second HEADERS frame and no DATA are sent.
+/// The reset leaves at once whatever flow-control credit the client grants, and a 200 still in
+/// quinn's send buffer at that moment is discarded with the rest of the stream's data.
+fn end_after_the_200(stream: &mut Stream, failure: &tunnel::Unreachable) {
+    let code = match tunnel::ProxyError::from_connect_error(&failure.error) {
+        tunnel::ProxyError::ProxyInternalError => Code::H3_INTERNAL_ERROR,
+        _ => Teardown::TargetError.code(),
+    };
     stream.reset(code);
     stream.stop_receiving(code);
 }

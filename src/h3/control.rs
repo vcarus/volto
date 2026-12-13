@@ -254,10 +254,7 @@ impl Control {
                 if shared.role == Role::Client {
                     client_connect_protocol(settings.connect_protocol)?;
                 }
-                if settings.connect_protocol == 1 {
-                    shared.connect_protocol_arrived();
-                }
-                shared.settings_arrived(settings.datagrams, settings.fec);
+                shared.settings_arrived(&settings);
                 Ok(())
             }
 

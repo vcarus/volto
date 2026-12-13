@@ -801,6 +801,46 @@ async fn interim_responses_and_unknown_frames_are_passed_over() {
     assert_eq!(read_exactly(&mut tunnel, 6).await, b"tunnel");
 }
 
+/// A server that sends interim responses for longer than the idle timeout holds the request for one
+/// idle timeout and no longer: `read_response` counts none of them, and the caller's bound ends the
+/// read at the idle time.
+#[tokio::test(start_paused = true)]
+async fn interim_responses_sent_without_end_are_cut_at_the_idle_timeout() {
+    const EVERY: Duration = Duration::from_millis(250);
+    let raw = Raw::start().await;
+    let mut exchange = raw.request().await;
+    let pending = exchange.pending.take().expect("the response is unread");
+    let send = &mut exchange.send;
+    let interim = headers(&[(b":status", b"100")]);
+    let started = tokio::time::Instant::now();
+
+    let ((response, ended), sent) = tokio::join!(
+        async { (pending.response().await, started.elapsed()) },
+        async {
+            let mut sent = 0;
+            while started.elapsed() < 2 * IDLE && send.write_all(&interim).await.is_ok() {
+                sent += 1;
+                tokio::time::sleep(EVERY).await;
+            }
+            sent
+        },
+    );
+
+    assert!(
+        sent >= IDLE.as_millis() / EVERY.as_millis(),
+        "{sent} interim responses"
+    );
+    assert_eq!(ended, IDLE, "the read ends at the idle time");
+    if let Err(StreamError::Local(violation)) = &response {
+        let detail = violation.to_string();
+        assert!(
+            detail.contains("no final response arrived within one idle timeout"),
+            "{detail}"
+        );
+    }
+    assert_stream_error(response, Code::H3_REQUEST_CANCELLED);
+}
+
 /// RFC 9114 §4.4: once the CONNECT has completed, only DATA may follow.
 #[tokio::test]
 async fn a_frame_other_than_data_on_the_tunnel_is_refused() {

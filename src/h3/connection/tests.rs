@@ -3,6 +3,7 @@ use bytes::BytesMut;
 
 use crate::h3::error::Violation;
 use crate::h3::handle::{Established, Handle, Shared};
+use crate::h3::settings::Settings;
 
 /// The stream ids of client-initiated bidirectional streams are multiples of four, so "the next
 /// one" is four past the last (RFC 9000 §2.1).
@@ -41,7 +42,10 @@ async fn settings_that_were_read_are_not_waited_for() {
     let shared = Shared::default();
     let start = tokio::time::Instant::now();
     let settings = shared.peer_settings(start + PEER_SETTINGS_WAIT);
-    shared.settings_arrived(true, false);
+    shared.settings_arrived(&Settings {
+        datagrams: true,
+        ..Settings::default()
+    });
 
     settings.read().await;
 
@@ -63,7 +67,11 @@ async fn the_wait_ends_when_the_settings_are_read() {
         let reader = shared.clone();
         tokio::spawn(async move {
             tokio::time::sleep(LATER).await;
-            reader.settings_arrived(datagrams, !datagrams);
+            reader.settings_arrived(&Settings {
+                datagrams,
+                fec: !datagrams,
+                ..Settings::default()
+            });
         });
         settings.read().await;
 
