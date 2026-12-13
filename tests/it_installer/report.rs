@@ -164,20 +164,70 @@ fn an_unknown_name_without_a_terminal_prints_no_default_anywhere() {
     }
 }
 
+/// A run that writes a config beside a certificate it keeps, as after the config was removed to be
+/// made again, writes the name on that certificate into the config.
+#[test]
+fn a_config_written_beside_a_kept_certificate_names_that_certificate() {
+    let root = host_root("regenerate-name");
+    plant_certificate_for(&root.join("etc/volto"), &["host.example"]);
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--sni-gate"]);
+
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let config = fs::read_to_string(root.join("etc/volto/config.toml")).expect("the config");
+    assert!(
+        config.contains("expected_sni = [\"host.example\"]") && !config.contains("volto.internal"),
+        "the config must name the kept certificate's name: {config}"
+    );
+}
+
+/// The same run beside a kept certificate whose name it cannot read, with no terminal to ask,
+/// stops before it changes anything and names `--sni`.
+#[test]
+fn a_config_beside_a_kept_certificate_with_no_name_is_not_written() {
+    let root = host_root("regenerate-name-unknown");
+    let dir = root.join("etc/volto");
+    plant_placeholder_certificates(&dir);
+    let before = conf_dir_entries(&root);
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--sni-gate"]);
+
+    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+    assert!(!output.status.success(), "{stdout}");
+    assert!(
+        stderr.contains("pass the name on the certificate with --sni"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("==> installing"), "{stdout}");
+    assert_eq!(conf_dir_entries(&root), before);
+    assert_eq!(
+        fs::read_to_string(dir.join("cert.pem")).expect("the certificate"),
+        "not a certificate\n"
+    );
+    assert!(!root.join("usr/local/bin/volto").exists());
+    assert!(!root.join("etc/systemd/system/volto.service").exists());
+}
+
 /// The report must survive a certificate that openssl cannot read.
 ///
 /// Under `set -euo pipefail` the plain assignments that read the fingerprint and the expiry end the
 /// script when `openssl x509` fails. By that point the certificate may have been regenerated and
 /// the service restarted, so the exit is silent, prints no fingerprint, and lands exactly when
 /// every client's pinned fingerprint has just gone stale. The report is the point of a re-run.
+///
+/// The run writes a config beside the certificate it keeps, so `--sni` gives the name the
+/// certificate cannot.
 #[test]
 fn an_unreadable_certificate_still_prints_the_report() {
     let root = host_root("corrupt-certificate");
     let conf_dir = root.join("etc/volto");
     fs::write(conf_dir.join("cert.pem"), "not a certificate\n").expect("cert must be writable");
     fs::write(conf_dir.join("key.pem"), "not a key\n").expect("key must be writable");
+    let stubs = plant_root_stubs(&root, 0, "active");
 
-    let output = run_full_install(&root, "active");
+    let output = run_full_install_with_stubs(&root, &stubs, &["--sni", "volto.test"]);
 
     assert!(output.status.success(), "{}", stderr_of(&output));
     let stdout = stdout_of(&output);

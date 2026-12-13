@@ -107,11 +107,12 @@ Options:
   -s, --sni NAME       certificate name and SNI  (when neither this nor $SNI
                        is set, asked for by --interactive on a first install,
                        and otherwise on stdin when that is a terminal;
-                       default: volto.internal; on a host with a config whose
-                       certificate this run keeps, the first DNS name on that
-                       certificate, and asked on stdin with no default only
-                       when it has none); a host name: letters, digits,
-                       hyphens and dots, not ending in a number
+                       default: volto.internal; when this run keeps a
+                       certificate, the first DNS name on it, asked on stdin
+                       with no default only when it has none, and a run that
+                       writes a config stops without one); a host name:
+                       letters, digits, hyphens and dots, not ending in a
+                       number
   -p, --port PORT      UDP port to listen on     (default: 443, and on a host
                        with a config the port that config listens on)
   -u, --username NAME  proxy username            (default: surge)
@@ -889,22 +890,31 @@ if [ "$HAD_CONFIG" -eq 1 ] && [ "$PORT_GIVEN" -eq 0 ]; then
         "can read -- pass the port it listens on with --port"
 fi
 
-# A run that keeps the certificate of a host with a config takes the name on
-# it: the first DNS entry of its subjectAltName that check_sni accepts, wherever
-# it stands on the line. That name is given, so nothing asks for another: an
+# Whether this run keeps the certificate pair, decided once: the name below and
+# the certificate step both act on it.
+KEEP_CERT=0
+if [ -f "$CERT" ] && [ -f "$KEY" ] && [ "$FORCE" -eq 0 ]; then
+    KEEP_CERT=1
+fi
+
+# A run that keeps the certificate takes the name on it, config or not: the
+# first DNS entry of its subjectAltName that check_sni accepts, wherever it
+# stands on the line. That name is given, so nothing asks for another: an
 # answer could change nothing on the certificate. Without one the name is
-# unknown (SNI_KNOWN=0), a terminal is asked for it below, and with no answer
-# the report and the steps by hand say so. SNI_SOURCE says in the report where
-# the name came from. The entries are split at commas by `read`, which
-# evaluates nothing it reads.
+# unknown (SNI_KNOWN=0) and a terminal is asked for it below. With no answer
+# the report and the steps by hand of a configured host say so, and a run that
+# writes a config stops. SNI_SOURCE says in the report where the name came
+# from. The entries are split at commas by `read`, which evaluates nothing it
+# reads. An empty line is skipped, since bash before 4.4 takes the expansion
+# of an empty array for an unbound variable under `set -u`.
 SNI_KNOWN=1
 SNI_SOURCE=""
-if [ "$HAD_CONFIG" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ] && [ "$FORCE" -eq 0 ] &&
-    [ -f "$CERT" ] && [ -f "$KEY" ]; then
+if [ "$KEEP_CERT" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ]; then
     SNI="<unknown>"
     SNI_KNOWN=0
     SNI_SOURCE="$CERT, which this run kept, has no DNS name this run accepts"
     while IFS= read -r line; do
+        [ -n "$line" ] || continue
         IFS=, read -r -a entries <<<"$line"
         for entry in "${entries[@]}"; do
             entry="${entry#"${entry%%[![:space:]]*}"}"
@@ -921,6 +931,14 @@ fi
 
 # --- choices ----------------------------------------------------------------
 
+# Takes the name $1 that a prompt was answered with. For a kept certificate
+# whose name was unknown, the report says that the answer is the name.
+take_sni() {
+    SNI="$1"
+    [ "$SNI_KNOWN" -eq 1 ] || SNI_SOURCE="typed at the prompt, since $SNI_SOURCE"
+    SNI_KNOWN=1
+}
+
 # Yes or no, for the summary.
 yes_no() {
     if [ "$1" = 1 ]; then echo yes; else echo no; fi
@@ -936,9 +954,11 @@ ask_choices() {
     open_terminal
     printf '%s\n' "==> questions for the install; Enter takes the default in brackets" >&4
     if [ "$SNI_GIVEN" -eq 0 ]; then
-        until ask "The name on the certificate. Clients send it as SNI. It need not resolve." \
-            "Certificate name (SNI)" "$SNI" && check_sni "$ANSWER"; do show_problem; done
-        SNI="$ANSWER"
+        local about="The name on the certificate. Clients send it as SNI. It need not resolve."
+        [ "$SNI_KNOWN" -eq 1 ] ||
+            about="The name on $CERT, which this run keeps and which has no DNS name this run accepts. Clients send it as SNI."
+        until ask "$about" "Certificate name (SNI)" "$SNI" && check_sni "$ANSWER"; do show_problem; done
+        take_sni "$ANSWER"
         SNI_GIVEN=1
     fi
     if [ "$PORT_GIVEN" -eq 0 ]; then
@@ -1032,7 +1052,11 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         # The test of the prompt for the certificate name below, which asks on
         # every run from a terminal that was given no name.
         note "--interactive asks none of its questions here: $CONF exists, and no run rewrites it"
-        note "the certificate name is still asked below, because stdin is a terminal and neither --sni, SNI nor the certificate gave one"
+        if [ "$KEEP_CERT" -eq 1 ]; then
+            note "the certificate name is still asked below, because stdin is a terminal and neither --sni, SNI nor the certificate gave one"
+        else
+            note "the certificate name is still asked below, because stdin is a terminal and neither --sni nor SNI gave one"
+        fi
     elif [ "$HAD_CONFIG" -eq 1 ]; then
         note "--interactive asks nothing here: $CONF exists, and no run rewrites it"
     else
@@ -1073,17 +1097,19 @@ if [ "$SNI_GIVEN" -eq 0 ] && [ -t 0 ]; then
     else
         read -r -p "Certificate domain/SNI, the name on $CERT: " answer || answer=""
     fi
-    if [ -n "$answer" ]; then
-        SNI="$answer"
-        [ "$SNI_KNOWN" -eq 1 ] || SNI_SOURCE="typed at the prompt, since $SNI_SOURCE"
-        SNI_KNOWN=1
-    fi
+    [ -z "$answer" ] || take_sni "$answer"
 fi
 
 # A given name was checked with the other values, and an answered one by
 # ask_choices; this check is for the name typed at the prompt above, and for
 # the default.
 [ "$SNI_KNOWN" -eq 0 ] || require check_sni "$SNI"
+
+# A config written with a name that is not the certificate's would turn every
+# client away under the SNI gate, and an ML-DSA certificate made for it would
+# not match either.
+[ "$SNI_KNOWN" -eq 1 ] || [ "$HAD_CONFIG" -eq 1 ] ||
+    die "$CERT, which this run keeps, has no DNS name this run accepts, and the new $CONF needs that name -- pass the name on the certificate with --sni"
 
 # What a step by hand puts where the name goes. An unknown name is no name a
 # step may print, so the step says which name belongs there.
@@ -1192,7 +1218,7 @@ restore_previous_pair() {
 }
 
 CERT_CHANGED=0
-if [ -f "$CERT" ] && [ -f "$KEY" ] && [ "$FORCE" -eq 0 ]; then
+if [ "$KEEP_CERT" -eq 1 ]; then
     note "certificate already exists, keeping it (use --force to regenerate)"
 else
     CERT_CHANGED=1
