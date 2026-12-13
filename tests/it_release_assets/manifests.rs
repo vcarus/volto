@@ -327,6 +327,29 @@ fn the_readme_release_badge_states_the_current_crate_version() {
     );
 }
 
+/// The tarball example of `docs/deployment.md` names the crate's version on a line of its own, as
+/// release.yml's Package step greps for it: `version=<version>` at the start of a line, then
+/// whitespace or the line's end. That step runs only after the tag is pushed, and a tag that fails
+/// it spends its version number, so the bump is checked here, where it is made.
+#[test]
+fn the_deployment_page_names_the_current_crate_version() {
+    let root = repo_root();
+    let version = package_version(&root.join("Cargo.toml"));
+    let named = read_text(&root.join("docs/deployment.md"))
+        .lines()
+        .any(|line| {
+            line.strip_prefix("version=")
+                .and_then(|rest| rest.strip_prefix(version.as_str()))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        });
+
+    assert!(
+        named,
+        "docs/deployment.md has no line `version={version}`; move its tarball example with the \
+         version bump"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The release build compiles one TLS implementation
 // ---------------------------------------------------------------------------
