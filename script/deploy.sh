@@ -1337,7 +1337,10 @@ fi
 echo
 echo "==> done"
 echo "volto:   $("$BIN" --version 2>/dev/null || echo "not installed") ($BIN)"
-echo "service: $SERVICE_NAME is $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo unknown)"
+# `systemctl is-active` prints the state and exits nonzero for every state but
+# active, so its line is the whole answer, and only no line at all is unknown.
+service_state="$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)"
+echo "service: $SERVICE_NAME is ${service_state:-unknown}"
 if systemctl is-active --quiet "$TIMER_NAME.timer" 2>/dev/null; then
     echo "timer:   $TIMER_NAME.timer is active; it deploys new releases daily"
     echo "         (journalctl -u $TIMER_NAME.service shows what each run did)"

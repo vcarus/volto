@@ -104,16 +104,20 @@ configuration file when the config holds an obfuscation key.
 
 Options:
   -b, --binary PATH    volto binary to install   (default: ./target/release/volto)
-  -s, --sni NAME       certificate name and SNI  (when neither this nor $SNI
-                       is set, asked for by --interactive on a first install,
-                       and otherwise on stdin when that is a terminal;
-                       default: volto.internal; when this run keeps a
-                       certificate, or replaces one with --force, the first
-                       DNS name on it, asked on stdin with no default only
-                       when it has none, and a run that writes a config or
-                       a certificate stops without one); a host name:
-                       letters, digits, hyphens and dots, not ending in a
-                       number
+  -s, --sni NAME       certificate name and SNI; a host name: letters,
+                       digits, hyphens and dots, not ending in a number.
+                       When neither this nor $SNI is set and a kept config
+                       sets expected_sni: the certificate's name that it
+                       holds, else the first name of expected_sni. Otherwise
+                       the first DNS
+                       name of the certificate in place, kept or replaced;
+                       else volto.internal on a first install, asked for by
+                       --interactive or on stdin when that is a terminal.
+                       With a config kept and no name found, stdin is asked
+                       with no default, and a run that writes a certificate
+                       stops without an answer. A name given or typed must
+                       be in a kept config's expected_sni when that is set,
+                       or the run stops before it changes anything
   -p, --port PORT      UDP port to listen on     (default: 443, and on a host
                        with a config the port that config listens on)
   -u, --username NAME  proxy username            (default: surge)
@@ -152,8 +156,8 @@ Options:
                        them, and the certificate name is still asked on stdin
                        as --sni says
   -f, --force          regenerate the certificate even if one exists, under
-                       the old one's name unless --sni or SNI gives another,
-                       and reload the service so it serves the new one
+                       the name --sni gives, and reload the service so it
+                       serves the new one
       --replace-binary on a host that already has /etc/volto/config.toml,
                        replace the installed binary and unit too: the new
                        binary is asked about the existing config first, the
@@ -904,57 +908,297 @@ if [ -f "$CERT" ] && [ -f "$KEY" ] && [ "$FORCE" -eq 0 ]; then
     KEEP_CERT=1
 fi
 
-# A run that keeps the certificate takes the name on it, config or not: the
-# first DNS entry of its subjectAltName that check_sni accepts, wherever it
-# stands on the line. That name is given, so nothing asks for another: an
-# answer could change nothing on the certificate. A --force run that replaces
-# a certificate takes the old one's name the same way, because a kept config's
-# expected_sni and every client's sni= hold that name, and a new certificate
-# under another name would turn them all away. When the certificate gives no
-# name, the name is unknown (SNI_KNOWN=0) and a terminal is asked for it below. With no answer
-# the report and the steps by hand of a configured host say so, and a run that
-# writes a config or a certificate stops. SNI_SOURCE says in the report where
-# the name came from, and CERT_ROLE what this run does with the certificate it
-# reads. The entries are split at commas by `read`, which evaluates nothing it
-# reads. An empty line is skipped, since bash before 4.4 takes the expansion
-# of an empty array for an unbound variable under `set -u`.
-CERT_ROLE=""
-if [ "$SNI_GIVEN" -eq 0 ]; then
-    if [ "$KEEP_CERT" -eq 1 ]; then
-        CERT_ROLE="which this run kept"
-    elif [ "$FORCE" -eq 1 ] && [ -f "$CERT" ]; then
-        CERT_ROLE="which this run replaced"
-    fi
-fi
-SNI_KNOWN=1
-SNI_SOURCE=""
-if [ -n "$CERT_ROLE" ]; then
-    SNI="<unknown>"
-    SNI_KNOWN=0
-    SNI_SOURCE="$CERT, $CERT_ROLE, has no DNS name this run accepts"
+# Whether the line $1 has the word expected_sni where a key stands: before
+# the line's first `=`, or after a `{` that opens an inline table. A mention
+# after a `#` that starts a comment, or in a value after the first `=`, is no
+# key, so a comment or a password that holds the word is passed over. The
+# `=`, `#` and `{` that count are those outside double and single quotes.
+names_the_key() {
+    local LC_ALL=C
+    local line="$1" rest="$1" before at=0 i c quote="" eq=-1 hash=-1 brace=-1
+    for ((i = 0; i < ${#line}; i++)); do
+        c="${line:i:1}"
+        if [ -n "$quote" ]; then
+            if [ "$quote" = '"' ] && [ "$c" = "\\" ]; then
+                i=$((i + 1))
+            elif [ "$c" = "$quote" ]; then
+                quote=""
+            fi
+            continue
+        fi
+        case "$c" in
+            '"' | "'") quote="$c" ;;
+            '=') [ "$eq" -ge 0 ] || eq=$i ;;
+            '{') [ "$brace" -ge 0 ] || brace=$i ;;
+            '#') hash=$i; break ;;
+        esac
+    done
+    while [[ "$rest" == *expected_sni* ]]; do
+        before="${rest%%expected_sni*}"
+        at=$((at + ${#before}))
+        [ "$hash" -lt 0 ] || [ "$at" -lt "$hash" ] || return 1
+        [ "$eq" -ge 0 ] && [ "$at" -gt "$eq" ] || return 0
+        [ "$brace" -lt 0 ] || [ "$brace" -gt "$at" ] || return 0
+        at=$((at + 12))
+        rest="${line:at}"
+    done
+    return 1
+}
+
+# Reads expected_sni out of the kept config into CONF_SNI, one name per
+# element, and sets CONF_SNI_STATE: `absent` when no line sets it, `empty` for
+# an empty array, `set` when it holds names, and `unreadable` for any form
+# this function does not read with certainty. The form read is the one
+# config.example.toml and --sni-gate write: the key at the start of its line,
+# and an array of double-quoted names without escapes, on one line or over
+# several, with a `#` comment at the end of a line, which holds no `]` unless
+# it follows the closing one. Only a line that names the key counts (names_the_key). A
+# literal string, an escape, a quoted or dotted key, an inline table, or any
+# other text after the closing `]` is unreadable, rather than guessed at. Two
+# spellings are read wrongly, and are left so: a key written with an escape,
+# such as "expected\u005fsni", reads as absent, so the run goes as it did
+# before the installer read the key; and a multi-line string value that
+# holds a line shaped like the key reads as that key, which needs a config
+# nobody writes by accident, on a host whose owner wrote it. Read in the C
+# locale, so a character is a byte.
+read_expected_sni() {
+    local LC_ALL=C
+    local line text="" found=0 i c entry expect=open rest
+    CONF_SNI=()
+    CONF_SNI_STATE=absent
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [ "$found" -eq 0 ]; then
+            [[ "$line" == *expected_sni* ]] || continue
+            names_the_key "$line" || continue
+            if [[ ! "$line" =~ ^[[:space:]]*expected_sni[[:space:]]*=(.*)$ ]]; then
+                CONF_SNI_STATE=unreadable
+                return 0
+            fi
+            found=1
+            line="${BASH_REMATCH[1]}"
+        fi
+        text+="$line"$'\n'
+        # A host name holds no `]`, so the first one ends the array, and a
+        # `]` inside a quoted value is refused below with it.
+        [[ "$line" != *']'* ]] || break
+    done <"$CONF"
+    [ "$found" -eq 1 ] || return 0
+    CONF_SNI_STATE=unreadable
+    for ((i = 0; i < ${#text}; i++)); do
+        c="${text:i:1}"
+        case "$expect:$c" in
+            *:' ' | *:$'\t' | *:$'\r' | *:$'\n') ;;
+            open:'[') expect=item ;;
+            item:'#' | next:'#')
+                rest="${text:i}"
+                rest="${rest%%$'\n'*}"
+                i=$((i + ${#rest} - 1))
+                ;;
+            item:'"')
+                rest="${text:i+1}"
+                [[ "$rest" == *'"'* ]] || return 0
+                entry="${rest%%\"*}"
+                [[ "$entry" != *[\\$'\n']* ]] || return 0
+                CONF_SNI+=("$entry")
+                i=$((i + ${#entry} + 1))
+                expect=next
+                ;;
+            next:',') expect=item ;;
+            item:']' | next:']')
+                rest="${text:i+1}"
+                rest="${rest%%$'\n'*}"
+                [[ "$rest" =~ ^[[:space:]]*(#.*)?$ ]] || return 0
+                CONF_SNI_STATE=empty
+                [ "${#CONF_SNI[@]}" -eq 0 ] || CONF_SNI_STATE="set"
+                return 0
+                ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+CONF_SNI=()
+CONF_SNI_STATE=absent
+[ "$HAD_CONFIG" -eq 0 ] || read_expected_sni
+
+# Whether expected_sni holds the name $1, as the gate matches names: ASCII
+# case ignored, and one trailing dot.
+in_expected_sni() {
+    local LC_ALL=C
+    local name="${1%.}" entry
+    [ "$CONF_SNI_STATE" = set ] || return 1
+    for entry in "${CONF_SNI[@]}"; do
+        entry="${entry%.}"
+        [ "${entry,,}" != "${name,,}" ] || return 0
+    done
+    return 1
+}
+
+# Sets CERT_NAME to a DNS name of the subjectAltName of $CERT that check_sni
+# accepts, or to nothing when the file is missing or has none: the first such
+# name that expected_sni holds, since the gate answers only those, and
+# otherwise the first such name. CERT_NAME_HELD says which. CERT_NAMES keeps
+# every DNS name, for cert_carries, and CERT_READ is 1 when openssl could read
+# the file as a certificate. The entries are split at commas by `read`,
+# which evaluates nothing it reads. An empty line is skipped, since bash
+# before 4.4 takes the expansion of an empty array for an unbound variable
+# under `set -u`.
+cert_name() {
+    local line entry entries
+    CERT_NAME=""
+    CERT_NAME_HELD=0
+    CERT_NAMES=()
+    CERT_READ=0
+    [ -f "$CERT" ] || return 0
+    ! openssl x509 -in "$CERT" -noout 2>/dev/null || CERT_READ=1
     while IFS= read -r line; do
         [ -n "$line" ] || continue
         IFS=, read -r -a entries <<<"$line"
         for entry in "${entries[@]}"; do
             entry="${entry#"${entry%%[![:space:]]*}"}"
-            if [[ "$entry" == DNS:* ]] && check_sni "${entry#DNS:}"; then
-                SNI="${entry#DNS:}"
-                SNI_KNOWN=1
-                SNI_GIVEN=1
-                SNI_SOURCE="the first DNS name of $CERT, $CERT_ROLE"
-                break 2
+            [[ "$entry" == DNS:* ]] || continue
+            entry="${entry#DNS:}"
+            CERT_NAMES+=("$entry")
+            check_sni "$entry" || continue
+            if in_expected_sni "$entry" && [ "$CERT_NAME_HELD" -eq 0 ]; then
+                CERT_NAME="$entry"
+                CERT_NAME_HELD=1
             fi
+            [ -n "$CERT_NAME" ] || CERT_NAME="$entry"
         done
     done < <(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null || true)
-fi
+}
+
+# Whether $CERT carries the name $1, judged the way the server judges it in
+# names_not_covered (src/tls.rs), which hands the name with one trailing dot
+# taken off to webpki's check of the certificate's DNS names. Followed here:
+# ASCII case is ignored; a DNS name that ends in a dot covers nothing; a
+# wildcard is a first label that is exactly `*`, followed by at least two
+# labels, and it stands for exactly one non-empty label. So `*.a.example`
+# covers `b.a.example` but neither `a.example` nor `c.b.a.example`, and
+# `*.example` covers nothing.
+cert_carries() {
+    local LC_ALL=C
+    local name="${1%.}" entry
+    name="${name,,}"
+    for entry in "${CERT_NAMES[@]+"${CERT_NAMES[@]}"}"; do
+        entry="${entry,,}"
+        [[ "$entry" != *. ]] || continue
+        if [[ "$entry" != '*.'* ]]; then
+            [ "$entry" != "$name" ] || return 0
+            continue
+        fi
+        entry="${entry#\*.}"
+        [[ "$entry" == *.* ]] || continue
+        [[ "$entry" != *'*'* ]] || continue
+        [[ "$name" == [!.]*.* ]] || continue
+        [ "${name#*.}" != "$entry" ] || return 0
+    done
+    return 1
+}
+
+# The name of this run's certificate and of the clients' SNI, by one rule for
+# a run given none with --sni or SNI. With a kept config whose expected_sni
+# names hosts, the gate decides which names are answered, so the name is one
+# of them: the certificate's name that the gate holds (cert_name), else the
+# gate's first name that check_sni accepts once one trailing dot is taken
+# off. A kept certificate need not carry
+# it, since the printed client lines pin the certificate by its fingerprint.
+# Otherwise, in this order: a DNS name on the certificate in place, whether
+# this run keeps it or replaces it, and for any reason it replaces it; else,
+# with a config or a certificate kept, no name, which a terminal is asked for
+# below; else, on a first install that writes both, the default, which a
+# terminal may change below. A name given is taken as given. Sets SNI,
+# SNI_FROM (given, typed, certificate, gate, default or unknown), SNI_KNOWN
+# (0 while the name is unknown), SNI_SOURCE, which the report prints after the
+# name, NAME_MISSING, which says why a name is unknown, and GATE_HOSTS, 1 when
+# expected_sni holds a name check_sni accepts that way. A name learned here sets
+# SNI_GIVEN, so nothing asks for another: the certificate or the config
+# already holds it.
+resolve_name() {
+    local role="which this run replaced" entry gate_name=""
+    [ "$KEEP_CERT" -eq 0 ] || role="which this run kept"
+    SNI_KNOWN=1
+    NAME_MISSING=""
+    GATE_HOSTS=0
+    if [ "$CONF_SNI_STATE" = set ]; then
+        for entry in "${CONF_SNI[@]}"; do
+            # The gate ignores one trailing dot (in_expected_sni), and the
+            # certificate takes none.
+            entry="${entry%.}"
+            check_sni "$entry" || continue
+            GATE_HOSTS=1
+            gate_name="$entry"
+            break
+        done
+    fi
+    cert_name
+    if [ "$SNI_GIVEN" -eq 1 ]; then
+        SNI_FROM=given
+        SNI_SOURCE="given with --sni or SNI"
+        return 0
+    fi
+    if [ "$CERT_NAME_HELD" -eq 1 ]; then
+        SNI="$CERT_NAME"
+        SNI_FROM=certificate
+        SNI_GIVEN=1
+        SNI_SOURCE="the first DNS name of $CERT that expected_sni holds, $role"
+        return 0
+    fi
+    NAME_MISSING="$CERT has no DNS name this run accepts"
+    if [ -f "$CERT" ]; then
+        [ "$CERT_READ" -eq 1 ] || NAME_MISSING="$CERT could not be read"
+    elif [ -e "$CERT" ] || [ -L "$CERT" ]; then
+        NAME_MISSING="$CERT is not a regular file"
+    else
+        NAME_MISSING="there is no $CERT"
+    fi
+    if [ "$GATE_HOSTS" -eq 1 ]; then
+        SNI="$gate_name"
+        SNI_FROM=gate
+        SNI_GIVEN=1
+        [ -z "$CERT_NAME" ] || NAME_MISSING="$CERT, $role, carries none of its names"
+        SNI_SOURCE="the first name of expected_sni in $CONF, since $NAME_MISSING"
+        return 0
+    fi
+    if [ -n "$CERT_NAME" ]; then
+        SNI="$CERT_NAME"
+        SNI_FROM=certificate
+        SNI_GIVEN=1
+        SNI_SOURCE="the first DNS name of $CERT, $role"
+        return 0
+    fi
+    if [ "$HAD_CONFIG" -eq 1 ]; then
+        case "$CONF_SNI_STATE" in
+            unreadable) NAME_MISSING+=", and expected_sni in $CONF is in a form this run cannot read" ;;
+            set) NAME_MISSING+=", and expected_sni in $CONF names no host this run accepts" ;;
+            *) NAME_MISSING+=", and $CONF sets no expected_sni" ;;
+        esac
+    fi
+    if [ "$HAD_CONFIG" -eq 1 ] || [ "$KEEP_CERT" -eq 1 ]; then
+        SNI="<unknown>"
+        SNI_FROM=unknown
+        SNI_KNOWN=0
+        SNI_SOURCE="$NAME_MISSING"
+        return 0
+    fi
+    SNI_FROM=default
+    SNI_SOURCE="the default, since $NAME_MISSING"
+}
+resolve_name
 
 # --- choices ----------------------------------------------------------------
 
-# Takes the name $1 that a prompt was answered with. For a certificate whose
-# name was unknown, the report says that the answer is the name.
+# Takes the name $1 that a prompt was answered with, and says so in the
+# report, with the reason no name was known when none was.
 take_sni() {
     SNI="$1"
-    [ "$SNI_KNOWN" -eq 1 ] || SNI_SOURCE="typed at the prompt, since $SNI_SOURCE"
+    SNI_FROM=typed
+    if [ "$SNI_KNOWN" -eq 1 ]; then
+        SNI_SOURCE="typed at the prompt"
+    else
+        SNI_SOURCE="typed at the prompt, since $NAME_MISSING"
+    fi
     SNI_KNOWN=1
 }
 
@@ -975,18 +1219,15 @@ ask_choices() {
     if [ "$SNI_GIVEN" -eq 0 ]; then
         local about="The name on the certificate. Clients send it as SNI. It need not resolve."
         local default="$SNI"
-        # An unknown name is no answer check_sni takes, so it is offered as
-        # no default.
+        # Only a kept certificate leaves a first install without a name, and
+        # an unknown name is no answer check_sni takes, so it is offered as no
+        # default.
         if [ "$SNI_KNOWN" -eq 0 ]; then
             default=""
-            if [ "$KEEP_CERT" -eq 1 ]; then
-                about="The name on $CERT, which this run keeps and which has no DNS name this run accepts. Clients send it as SNI."
-            else
-                about="The name on the new certificate. $CERT, which this run replaces, has no DNS name this run accepts. Clients send it as SNI."
-            fi
+            about="The name the clients send as SNI. $NAME_MISSING, and this run keeps it, so it gives no name."
         fi
         until ask "$about" "Certificate name (SNI)" "$default" && check_sni "$ANSWER"; do show_problem; done
-        take_sni "$ANSWER"
+        [ "$ANSWER" = "$default" ] || take_sni "$ANSWER"
         SNI_GIVEN=1
     fi
     if [ "$PORT_GIVEN" -eq 0 ]; then
@@ -1080,11 +1321,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         # The test of the prompt for the certificate name below, which asks on
         # every run from a terminal that was given no name.
         note "--interactive asks none of its questions here: $CONF exists, and no run rewrites it"
-        if [ -n "$CERT_ROLE" ]; then
-            note "the certificate name is still asked below, because stdin is a terminal and neither --sni, SNI nor the certificate gave one"
-        else
-            note "the certificate name is still asked below, because stdin is a terminal and neither --sni nor SNI gave one"
-        fi
+        note "the certificate name is still asked below, because stdin is a terminal and neither --sni, SNI, the certificate nor the config gave one"
     elif [ "$HAD_CONFIG" -eq 1 ]; then
         note "--interactive asks nothing here: $CONF exists, and no run rewrites it"
     else
@@ -1123,7 +1360,7 @@ if [ "$SNI_GIVEN" -eq 0 ] && [ -t 0 ]; then
     if [ "$SNI_KNOWN" -eq 1 ]; then
         read -r -p "Certificate domain/SNI [$SNI]: " answer || answer=""
     elif [ "$KEEP_CERT" -eq 1 ]; then
-        read -r -p "Certificate domain/SNI, the name on $CERT: " answer || answer=""
+        read -r -p "Certificate domain/SNI, the name the clients send: " answer || answer=""
     else
         read -r -p "Certificate domain/SNI for the new certificate, the name the clients send: " answer || answer=""
     fi
@@ -1135,15 +1372,82 @@ fi
 # the default.
 [ "$SNI_KNOWN" -eq 0 ] || require check_sni "$SNI"
 
-# A new certificate needs a name, and a default would be a name no client sends.
-[ "$SNI_KNOWN" -eq 1 ] || [ "$KEEP_CERT" -eq 1 ] ||
-    die "$CERT, which this run would replace, has no DNS name this run accepts, and the new certificate needs a name -- pass the name the clients send as SNI with --sni"
+# A gate that names no host this run accepts leaves no name it answers, so
+# a new certificate under a name given or typed would only be refused below.
+# The way out is in the config.
+GATE_NO_HOST="expected_sni in $CONF holds no name this run accepts as a host name, so this run has no name for the new certificate that the SNI gate answers -- write the name the clients send as SNI into expected_sni in $CONF and run again"
 
-# A config written with a name that is not the certificate's would turn every
-# client away under the SNI gate, and an ML-DSA certificate made for it would
-# not match either.
+# A new certificate beside a kept config needs a name, and a default would be
+# a name no client sends.
+if [ "$SNI_KNOWN" -eq 0 ] && [ "$KEEP_CERT" -eq 0 ]; then
+    [ "$CONF_SNI_STATE" != set ] || die "$GATE_NO_HOST"
+    die "$NAME_MISSING, and the new certificate needs a name -- pass the name the clients send as SNI with --sni"
+fi
+
+# The new config and the client lines need the name the clients send, and a
+# default would be a name no client sends.
 [ "$SNI_KNOWN" -eq 1 ] || [ "$HAD_CONFIG" -eq 1 ] ||
-    die "$CERT, which this run keeps, has no DNS name this run accepts, and the new $CONF needs that name -- pass the name on the certificate with --sni"
+    die "$NAME_MISSING, and this run keeps it, so the new $CONF has no name -- pass the name the clients send as SNI with --sni"
+
+# The invariant a kept config sets for the name: when its expected_sni names
+# hosts, a name given with --sni or SNI, or typed at a prompt, is one of them,
+# so the gate answers the clients given the report's line. A name learned in
+# resolve_name is one of them already, except where the gate names no host
+# this run accepts. Checked once, here, before the first write. A kept config
+# is never rewritten, so a name outside it stops the run, which names both and
+# the two ways out. A gate that names no host this run accepts stops a run
+# that writes a certificate, and a run that keeps it says so. A form of
+# expected_sni this run cannot read stops a run that writes a certificate,
+# since nothing then shows that the gate answers the new name. A run that
+# keeps the certificate changes no name, so it only says that it could not
+# check.
+check_name_invariant() {
+    local held
+    [ "$HAD_CONFIG" -eq 1 ] || return 0
+    case "$CONF_SNI_STATE" in
+        set)
+            [ "$SNI_KNOWN" -eq 0 ] || ! in_expected_sni "$SNI" || return 0
+            if [ "$GATE_HOSTS" -eq 0 ] && [ "$SNI_FROM" != given ] && [ "$SNI_FROM" != typed ]; then
+                [ "$KEEP_CERT" -eq 1 ] || die "$GATE_NO_HOST"
+                note "expected_sni in $CONF holds no name this run accepts as a host name, so the name of $CERT, which this run keeps, was not checked against it"
+                return 0
+            fi
+            held="$(printf '"%s", ' "${CONF_SNI[@]}")"
+            held="${held%, }"
+            if [ "$KEEP_CERT" -eq 1 ]; then
+                die "the name $SNI of this run is not in expected_sni = [$held] of $CONF, so the SNI gate would refuse every client given this run's line -- pass a name the config holds with --sni, or add $SNI to expected_sni in $CONF and run again"
+            fi
+            die "the name $SNI that this run would put on the new certificate is not in expected_sni = [$held] of $CONF, so the SNI gate would refuse every client that sends it -- pass a name the config holds with --sni, or add $SNI to expected_sni in $CONF and run again"
+            ;;
+        unreadable)
+            if [ "$KEEP_CERT" -eq 0 ]; then
+                # The way on names the form this run reads, for a key that is
+                # already there, and never asks for a gate a host lacks.
+                local ways="write that line in the one form this run reads, expected_sni = [\"name\", ...] at the start of its line under [security], one double-quoted name per entry and nothing after the ], and run again"
+                [ "$FORCE" -eq 0 ] || [ ! -f "$CERT" ] || [ ! -f "$KEY" ] ||
+                    ways+=", or run without --force, which keeps the certificate and goes on without this check"
+                die "expected_sni in $CONF is written in a form this run cannot read, so it cannot check the name $SNI of the new certificate against it -- $ways"
+            fi
+            note "expected_sni in $CONF is in a form this run cannot read, so the name $SNI was not checked against it"
+            ;;
+    esac
+}
+check_name_invariant
+
+# A kept certificate need not carry the name the clients send, because the
+# client lines of the report pin it by its fingerprint. A client that checks
+# the name against the certificate refuses it, so the report says when it
+# does not carry the name.
+# A certificate openssl could not read is not said to lack the name, only to
+# be unreadable.
+NAME_OFF_CERT=0
+if [ "$KEEP_CERT" -eq 1 ] && [ "$SNI_KNOWN" -eq 1 ]; then
+    if [ "$CERT_READ" -eq 0 ]; then
+        NAME_OFF_CERT=2
+    elif ! cert_carries "$SNI"; then
+        NAME_OFF_CERT=1
+    fi
+fi
 
 # What a step by hand puts where the name goes. An unknown name is no name a
 # step may print, so the step says which name belongs there.
@@ -1574,9 +1878,15 @@ fi
 # English an active ufw would read as none and the port would stay closed.
 # Python's gettext, which ufw uses, takes the first of LANGUAGE, LC_ALL,
 # LC_MESSAGES and LANG that is set and not empty, so LANGUAGE is emptied and
-# LC_ALL set to C to get the English line.
-if command -v ufw >/dev/null 2>&1 &&
-    LANGUAGE='' LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+# LC_ALL set to C to get the English line. The status is read whole into a
+# variable: `grep -q` on a pipe stops reading at its first match, and ufw,
+# writing a rule set larger than the pipe holds, then dies on the closed pipe,
+# which pipefail would read as no active ufw.
+ufw_status=""
+if command -v ufw >/dev/null 2>&1; then
+    ufw_status="$(LANGUAGE='' LC_ALL=C ufw status 2>/dev/null || true)"
+fi
+if [[ $'\n'"$ufw_status" == *$'\n''Status: active'* ]]; then
     ufw allow "$PORT/udp" >/dev/null
     note "ufw: allowed $PORT/udp"
 else
@@ -1666,7 +1976,11 @@ echo "==> done"
 echo "service:     $SERVICE_NAME is $status  (journalctl -u $SERVICE_NAME -f)"
 echo "certificate: $fingerprint"
 echo "expires:     $expiry"
-[ -z "$SNI_SOURCE" ] || echo "name:        $SNI  ($SNI_SOURCE)"
+echo "name:        $SNI  ($SNI_SOURCE)"
+case "$NAME_OFF_CERT" in
+    1) echo "             $CERT does not carry this name, so the lines below suit a client that pins the certificate by its fingerprint, and a client that checks the name against the certificate would refuse it." ;;
+    2) echo "             $CERT could not be read, so this run cannot say whether it carries this name." ;;
+esac
 [ -z "$ml_dsa_fingerprint" ] || echo "ml-dsa cert: $ml_dsa_fingerprint"
 echo
 echo "Surge policy line (replace the address if this host is behind a relay):"

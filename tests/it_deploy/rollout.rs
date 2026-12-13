@@ -1625,6 +1625,29 @@ const REFUSED_TIMER_SERVICE: &str = "[Unit]\nDescription=Deploy or update volto 
      TimeoutStartSec=15min\nExecStart=/usr/local/sbin/volto-deploy\nRestartForceExitStatus=75\n\
      RestartSec=10min\n";
 
+/// The report names the service's state on one line. `systemctl is-active` prints the state and
+/// exits nonzero for every state but active, so a fallback that runs on that status would add a
+/// second line.
+#[test]
+fn the_report_names_an_inactive_service_on_one_line() {
+    let host = Host::new("report-inactive", Service::DiesAfterRestart);
+    host.plant_install();
+
+    let output = host.run(&["--tag", "v1.3.6"]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(stdout.contains("already deployed and intact"), "{stdout}");
+    let report: Vec<&str> = stdout
+        .lines()
+        .skip_while(|line| *line != "==> done")
+        .collect();
+    assert!(
+        report.contains(&"service: volto is failed") && !report.contains(&"unknown"),
+        "{stdout}"
+    );
+}
+
 /// A run with nothing new to install replaces a timer service that systemd refused, and says so.
 ///
 /// On systemd 255 and older the timer cannot start the service 2.5.0 and 2.6.0 wrote, so the one

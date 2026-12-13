@@ -324,7 +324,10 @@ fn a_key_that_is_a_hard_link_or_not_a_file_is_refused() {
             fs::create_dir(&key).expect("the directory must be creatable");
         }
 
-        let output = run_full_install_with_stubs(&root, &stubs, &[]);
+        // The placeholder certificate has no DNS name and the config sets no `expected_sni`, so a
+        // run that would write a certificate stops for want of a name before it looks at the key.
+        // A name given here lets the run reach the key.
+        let output = run_full_install_with_stubs(&root, &stubs, &["--sni", "volto.test"]);
 
         let stderr = stderr_of(&output);
         assert!(!output.status.success(), "{name}: {}", stdout_of(&output));

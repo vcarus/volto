@@ -26,6 +26,7 @@ mod scripts;
 mod config;
 mod ech;
 mod interactive;
+mod name;
 mod options;
 mod report;
 mod secrets;
@@ -262,6 +263,17 @@ fn conf_dir_entries(root: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// The text form of the certificate at `path`, as the host's openssl prints it.
+fn certificate_text(path: &Path) -> String {
+    let output = run_within_deadline(
+        Command::new(real_tool("openssl"))
+            .args(["x509", "-noout", "-text", "-in"])
+            .arg(path),
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    stdout_of(&output)
 }
 
 /// The installed binary and unit [`configured_root`] plants.

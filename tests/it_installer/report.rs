@@ -128,6 +128,75 @@ fn an_active_ufw_is_found_whatever_the_locale() {
     assert!(stdout.contains("ufw: allowed 443/udp"), "{stdout}");
 }
 
+/// An active ufw whose status is longer than a pipe holds is still found and opened. The stand-in
+/// writes about 200 KiB of rules after its status line, and fails when the pipe it writes to is
+/// closed, as a writer does that is not the last to read it.
+#[test]
+fn an_active_ufw_with_a_long_rule_set_is_found() {
+    let root = configured_root("ufw-long", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let opened = stubs.join("ufw.log");
+    write_executable(
+        &stubs.join("ufw"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = status ]; then\n\
+             \x20 echo 'Status: active'\n\
+             \x20 awk 'BEGIN {{ for (i = 0; i < 2500; i++) printf \"%-60s ALLOW IN    Anywhere\\n\", \"10.0.\" i }}' || exit 1\n\
+             \x20 exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> '{}'\n",
+            opened.display()
+        ),
+    );
+
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(
+        fs::read_to_string(&opened).unwrap_or_default(),
+        "allow 443/udp\n",
+        "the active ufw must be opened: {stdout}"
+    );
+    assert!(stdout.contains("ufw: allowed 443/udp"), "{stdout}");
+}
+
+/// A ufw that is installed and not active is left alone: `Status: inactive` holds the word
+/// `active`, and is no active ufw.
+#[test]
+fn an_inactive_ufw_is_left_alone() {
+    let root = configured_root("ufw-inactive", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let calls = stubs.join("ufw.log");
+    write_executable(
+        &stubs.join("ufw"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = status ]; then\n\
+             \x20 echo 'Status: inactive'\n\
+             \x20 exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$*\" >> '{}'\n",
+            calls.display()
+        ),
+    );
+
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap_or_default(),
+        "",
+        "an inactive ufw must not be changed: {stdout}{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("no active ufw detected"),
+        "{stdout}{stderr}"
+    );
+}
+
 /// A run on a host that has a config and keeps its certificate uses the first DNS name of that
 /// certificate for its report, and not the default. A certificate it cannot read names the
 /// certificate `<unknown>` in the report.
@@ -253,7 +322,8 @@ fn a_config_beside_a_kept_certificate_with_no_name_is_not_written() {
     let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
     assert!(!output.status.success(), "{stdout}");
     assert!(
-        stderr.contains("pass the name on the certificate with --sni"),
+        stderr.contains("could not be read, and this run keeps it, so the new ")
+            && stderr.contains("pass the name the clients send as SNI with --sni"),
         "{stderr}"
     );
     assert!(!stdout.contains("==> installing"), "{stdout}");
@@ -264,17 +334,6 @@ fn a_config_beside_a_kept_certificate_with_no_name_is_not_written() {
     );
     assert!(!root.join("usr/local/bin/volto").exists());
     assert!(!root.join("etc/systemd/system/volto.service").exists());
-}
-
-/// The text form of the certificate at `path`, as the host's openssl prints it.
-fn certificate_text(path: &Path) -> String {
-    let output = run_within_deadline(
-        Command::new(real_tool("openssl"))
-            .args(["x509", "-noout", "-text", "-in"])
-            .arg(path),
-    );
-    assert!(output.status.success(), "{}", stderr_of(&output));
-    stdout_of(&output)
 }
 
 /// A `--force` run without `--sni` puts the old certificate's name on the new one, read the way a

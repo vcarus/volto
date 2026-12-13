@@ -40,7 +40,6 @@ pub(crate) const INSTALLER_TOOLS: &[&str] = &[
     "cut",
     "date",
     "dirname",
-    "grep",
     "hostname",
     "id",
     "install",
