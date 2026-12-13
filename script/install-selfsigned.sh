@@ -107,8 +107,11 @@ Options:
   -s, --sni NAME       certificate name and SNI  (when neither this nor $SNI
                        is set, asked for by --interactive on a first install,
                        and otherwise on stdin when that is a terminal;
-                       default: volto.internal); a host name: letters,
-                       digits, hyphens and dots, not ending in a number
+                       default: volto.internal; on a host with a config whose
+                       certificate this run keeps, the first DNS name on that
+                       certificate, and asked on stdin with no default only
+                       when it has none); a host name: letters, digits,
+                       hyphens and dots, not ending in a number
   -p, --port PORT      UDP port to listen on     (default: 443, and on a host
                        with a config the port that config listens on)
   -u, --username NAME  proxy username            (default: surge)
@@ -886,21 +889,33 @@ if [ "$HAD_CONFIG" -eq 1 ] && [ "$PORT_GIVEN" -eq 0 ]; then
         "can read -- pass the port it listens on with --port"
 fi
 
-# A run that keeps the certificate of a host with a config names it by the
-# first DNS name of its subjectAltName, in the report and as the prompt's
-# default. Without a name check_sni accepts, the report names it <unknown>.
-SNI_SHOWN=""
+# A run that keeps the certificate of a host with a config takes the name on
+# it: the first DNS entry of its subjectAltName that check_sni accepts, wherever
+# it stands on the line. That name is given, so nothing asks for another: an
+# answer could change nothing on the certificate. Without one the name is
+# unknown (SNI_KNOWN=0), a terminal is asked for it below, and with no answer
+# the report and the steps by hand say so. SNI_SOURCE says in the report where
+# the name came from. The entries are split at commas by `read`, which
+# evaluates nothing it reads.
+SNI_KNOWN=1
+SNI_SOURCE=""
 if [ "$HAD_CONFIG" -eq 1 ] && [ "$SNI_GIVEN" -eq 0 ] && [ "$FORCE" -eq 0 ] &&
     [ -f "$CERT" ] && [ -f "$KEY" ]; then
-    SNI_SHOWN="<unknown>"
+    SNI="<unknown>"
+    SNI_KNOWN=0
+    SNI_SOURCE="$CERT, which this run kept, has no DNS name this run accepts"
     while IFS= read -r line; do
-        [[ "$line" =~ ^[[:space:]]*DNS:([^,]*)(,.*)?$ ]] || continue
-        san_name="${BASH_REMATCH[1]}"
-        if check_sni "$san_name"; then
-            SNI="$san_name"
-            SNI_SHOWN="$san_name"
-        fi
-        break
+        IFS=, read -r -a entries <<<"$line"
+        for entry in "${entries[@]}"; do
+            entry="${entry#"${entry%%[![:space:]]*}"}"
+            if [[ "$entry" == DNS:* ]] && check_sni "${entry#DNS:}"; then
+                SNI="${entry#DNS:}"
+                SNI_KNOWN=1
+                SNI_GIVEN=1
+                SNI_SOURCE="the first DNS name of $CERT, which this run kept"
+                break 2
+            fi
+        done
     done < <(openssl x509 -in "$CERT" -noout -ext subjectAltName 2>/dev/null || true)
 fi
 
@@ -1017,7 +1032,7 @@ if [ "$INTERACTIVE" -eq 1 ]; then
         # The test of the prompt for the certificate name below, which asks on
         # every run from a terminal that was given no name.
         note "--interactive asks none of its questions here: $CONF exists, and no run rewrites it"
-        note "the certificate name is still asked below, because stdin is a terminal and neither --sni nor SNI gave one"
+        note "the certificate name is still asked below, because stdin is a terminal and neither --sni, SNI nor the certificate gave one"
     elif [ "$HAD_CONFIG" -eq 1 ]; then
         note "--interactive asks nothing here: $CONF exists, and no run rewrites it"
     else
@@ -1048,17 +1063,32 @@ fi
 # The name goes into the certificate (CN and SAN) and has to match what the
 # client sends as `sni=`, so it is worth asking for rather than defaulting
 # silently. Only when a human is there to answer: with no terminal (cloud-init,
-# CI, a pipe) the default stands and the run remains non-interactive.
+# CI, a pipe) the default stands and the run remains non-interactive. For a
+# kept certificate whose name is unknown the prompt offers no default, since a
+# default is not the name on it, and an empty answer leaves the name unknown.
 if [ "$SNI_GIVEN" -eq 0 ] && [ -t 0 ]; then
     answer=""
-    read -r -p "Certificate domain/SNI [$SNI]: " answer || answer=""
-    [ -z "$answer" ] || SNI="$answer"
+    if [ "$SNI_KNOWN" -eq 1 ]; then
+        read -r -p "Certificate domain/SNI [$SNI]: " answer || answer=""
+    else
+        read -r -p "Certificate domain/SNI, the name on $CERT: " answer || answer=""
+    fi
+    if [ -n "$answer" ]; then
+        SNI="$answer"
+        [ "$SNI_KNOWN" -eq 1 ] || SNI_SOURCE="typed at the prompt, since $SNI_SOURCE"
+        SNI_KNOWN=1
+    fi
 fi
 
 # A given name was checked with the other values, and an answered one by
 # ask_choices; this check is for the name typed at the prompt above, and for
 # the default.
-require check_sni "$SNI"
+[ "$SNI_KNOWN" -eq 0 ] || require check_sni "$SNI"
+
+# What a step by hand puts where the name goes. An unknown name is no name a
+# step may print, so the step says which name belongs there.
+SNI_STEP="$SNI"
+[ "$SNI_KNOWN" -eq 1 ] || SNI_STEP="<the name on $CERT>"
 
 echo "==> installing volto (self-signed, sni=$SNI, port=$PORT)"
 
@@ -1279,13 +1309,13 @@ if [ -f "$CONF" ]; then
             "systemctl reload $SERVICE_NAME"
     fi
     if [ "$SNI_GATE" = 1 ]; then
-        by_hand --sni-gate "turn on the SNI gate, once every client sends $SNI as SNI" \
-            "set expected_sni = [\"$SNI\"] under [security] in $CONF" \
+        by_hand --sni-gate "turn on the SNI gate, once every client sends $SNI_STEP as SNI" \
+            "set expected_sni = [\"$SNI_STEP\"] under [security] in $CONF" \
             "systemctl reload $SERVICE_NAME"
     fi
     if [ "$ML_DSA" = 1 ]; then
         by_hand --ml-dsa "add an ML-DSA certificate to it" \
-            "volto ml-dsa-keygen --name $SNI --cert $ML_DSA_CERT --key $ML_DSA_KEY" \
+            "volto ml-dsa-keygen --name $SNI_STEP --cert $ML_DSA_CERT --key $ML_DSA_KEY" \
             "set ml_dsa_cert = \"$ML_DSA_CERT\" and ml_dsa_key = \"$ML_DSA_KEY\" under [server] in $CONF" \
             "systemctl reload $SERVICE_NAME"
         note "then run this script again: it prints the ML-DSA pin with the bauta configuration file"
@@ -1564,14 +1594,12 @@ fi
 conf_string obfuscation_key
 conf_obfuscation_key="$CONF_VALUE"
 
-# The certificate this run kept is named in the report as it was read above.
-[ -z "$SNI_SHOWN" ] || SNI="$SNI_SHOWN"
-
 echo
 echo "==> done"
 echo "service:     $SERVICE_NAME is $status  (journalctl -u $SERVICE_NAME -f)"
 echo "certificate: $fingerprint"
 echo "expires:     $expiry"
+[ -z "$SNI_SOURCE" ] || echo "name:        $SNI  ($SNI_SOURCE)"
 [ -z "$ml_dsa_fingerprint" ] || echo "ml-dsa cert: $ml_dsa_fingerprint"
 echo
 echo "Surge policy line (replace the address if this host is behind a relay):"

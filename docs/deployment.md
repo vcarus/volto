@@ -30,7 +30,7 @@ The two forms mix: `--interactive` asks only for the choices the options and the
 | Flag | Default | Meaning |
 |---|---|---|
 | `--sni NAME` | `volto.internal` | The name on the certificate, and the SNI clients send. It need not resolve. |
-| `--port PORT` | `443` | The UDP port to listen on. |
+| `--port PORT` | `443`, and on a host with a config the port that config listens on | The UDP port to listen on. |
 | `--username NAME` | `surge` | The proxy user. |
 | `--password PASS` | generated | The proxy password. Leave it out; see below. |
 | `--ech-public-name NAME` | none | Also set up [Encrypted Client Hello](#encrypted-client-hello), with this public name. |
@@ -102,7 +102,7 @@ To install without the installer, follow the manual steps under [systemd](#syste
 
 ### What the installer does
 
-`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and stdin is a terminal, it asks for the certificate name on stdin, on an installed host as well. `--interactive` asks for every first-install choice instead, on `/dev/tty`. On an installed host it asks none of them, says so, and the question for the certificate name still comes when stdin is a terminal and no name was given.
+`install-selfsigned.sh` creates the `volto` system user, installs the binary and the systemd unit, generates an EC P-384 certificate valid for ten years, derives `/etc/volto/config.toml` from [`script/config.example.toml`](https://github.com/vcarus/volto/blob/main/script/config.example.toml), opens the port in ufw if ufw is active, and starts the service. It prints the fingerprint, the expiry date, the Surge policy line and the sing-box outbound. It takes the flags of the table above, plus `-b, --binary PATH` for the binary to install (default `./target/release/volto`, or `BINARY` in the environment). When neither `--sni` nor `SNI` is set and stdin is a terminal, it asks for the certificate name on stdin. On an installed host that keeps its certificate, the name is the one on that certificate, and the question comes only when the installer cannot read one there. `--interactive` asks for every first-install choice instead, on `/dev/tty`. On an installed host it asks none of them, says so, and the question for the certificate name still comes as above.
 
 It refuses input it cannot carry through unchanged:
 
@@ -114,7 +114,7 @@ Before it installs the generated `config.toml`, it asks the binary being install
 
 `/etc/volto` belongs to root, and the service reads it through its group: the directory is `root:volto` 0750, the config and the key are `root:volto` 0640, and the certificate is `root:volto` 0644. The service user can change nothing in it. Releases before v1.6.0 gave the directory to the `volto` user. `deploy.sh` moves such a host to the new layout on the run after the first update to v1.6.0 or later, because the first update still runs the old copy of the script. A host that stays on the old copy keeps the old layout, which still works.
 
-Re-running is safe. On a host that already has `/etc/volto/config.toml`, the config, the certificate, the user, the binary and the unit are kept, and the service is not restarted. Only a missing binary or unit is installed. The port the run opens in ufw and prints is the one the config listens on, unless `--port` names another, and without `--sni` or `--force` the name it prints is the first DNS name of the kept certificate, or `<unknown>` when it has none the installer accepts. The first-install options from `--ech-public-name` on write nothing there, and the run prints the steps that do the same by hand. Two flags change what a re-run does:
+Re-running is safe. On a host that already has `/etc/volto/config.toml`, the config, the certificate, the user, the binary and the unit are kept, and the service is not restarted. Only a missing binary or unit is installed. The port the run opens in ufw and prints is the one the config listens on, unless `--port` names another. The installer reads that port from the `listen` value in double quotes. A run that cannot read it stops before it changes anything and names `--port`, which gets past the stop. Without `--sni` or `--force`, the name the run uses and prints is the first DNS name of the kept certificate that the installer accepts, wherever it stands in the subjectAltName, and the run asks for no other. When the certificate has none, a run on a terminal asks for the name and uses the answer everywhere. A run without an answer prints `<unknown>` as the name, and each step by hand that needs the name says that the name on the certificate goes there. The report says where the name came from. The first-install options from `--ech-public-name` on write nothing there, and the run prints the steps that do the same by hand. Two flags change what a re-run does:
 
 - `--force` regenerates the certificate and reloads the service. It never rewrites `config.toml`, so hand edits survive. The fingerprint changes, and every client has to be given the new one.
 - `--replace-binary` replaces the installed binary. It asks the new binary whether it can load the existing config, keeps the current binary and unit as `.prev`, restarts the service, and puts both back if the service does not stay up. On a host the timer keeps updated, `volto-deploy --tag` is the usual way to change the binary.
@@ -402,7 +402,7 @@ Deleting `/etc/volto/config.toml` and running again is the supported way to rege
 
 `--dry-run` prints which of the three a run would pick and stops. It needs `--tag`, since resolving the newest release is a network call.
 
-`--force` takes the download, verify, install and restart path even when the installed version already matches. It needs `--tag`, keeps the rollback guard, and rewrites neither the config nor the certificate. It is for a release that was deleted and published again under the same tag: a host that already reports that version keeps the bytes of the first upload until a run is forced.
+`--force` takes the download, verify, install and restart path even when the installed version already matches. It needs `--tag`, keeps the rollback guard, and rewrites neither the config nor the certificate. It is for a binary that reports the wanted version with other bytes than the release's: the version check reads the version string alone, so such a binary stays until a run is forced.
 
 Every run except `--dry-run` and `--verify-signature` holds a lock on `/run/volto-deploy.lock`, so a run started by hand while the timer's run is going fails at once and changes nothing.
 
@@ -680,4 +680,4 @@ A plain `cargo build --target x86_64-unknown-linux-musl` with Debian's `musl-too
 
 A musl build also compiles mimalloc with the same C compiler and uses it as the global allocator in place of musl's `malloc`. Every other target keeps the platform allocator. The comment above the `mimalloc` dependency in `Cargo.toml` says why.
 
-The release workflow builds both targets this way and attaches the archives to each tagged release, with `SHA256SUMS` and `SHA256SUMS.sig`, the release key's signature over it ([The release signature](#the-release-signature)).
+The release workflow builds both targets this way and attaches the archives and `SHA256SUMS` to a draft of each tagged release. The maintainer adds `SHA256SUMS.sig`, the release key's signature over `SHA256SUMS`, before the release is published ([The release signature](#the-release-signature)).

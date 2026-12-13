@@ -452,47 +452,89 @@ fn a_configured_host_and_the_print_flag_ask_nothing() {
     );
 }
 
-/// On a configured host whose stdin is a terminal, and with no `--sni`, `--interactive` asks none of
-/// its questions and says that the certificate name is still asked. The prompt for that name then
-/// asks on stdin, as it does without `--interactive`, and the typed name is the one the run uses.
+/// `args` run with `--interactive` on a configured host whose stdin is a terminal, into which
+/// `typed` is typed: the run, and what `--interactive` wrote to its own terminal.
 ///
 /// `VOLTO_TTY` stands in for the terminal of `--interactive` alone, and the prompt for the name
 /// reads stdin only when stdin is a terminal, so [`a_configured_host_and_the_print_flag_ask_nothing`]
 /// cannot see it. Python's `pty.spawn` gives this run a terminal and copies the typed name into it
-/// from a file. The test is skipped, with the reason printed, only when no `python3` is on `PATH`.
+/// from a file.
+fn run_configured_on_a_terminal(root: &Path, args: &[&str], typed: &str) -> (Output, String) {
+    let stubs = plant_root_stubs(root, 0, "active");
+    let terminal = root.join("terminal");
+    fs::write(&terminal, "").expect("the terminal file must be writable");
+    let typed_file = root.join("typed");
+    fs::write(&typed_file, typed).expect("the typed name must be writable");
+    let output = run_within_deadline(
+        install_on_a_terminal(root, &stubs, &[&["--interactive"], args].concat())
+            .env("VOLTO_TTY", &terminal)
+            .stdin(fs::File::open(&typed_file).expect("the typed name must be readable")),
+    );
+    let written = fs::read_to_string(&terminal).expect("the terminal file must be readable");
+    (output, written)
+}
+
+/// On a configured host whose stdin is a terminal, and with no `--sni`, a kept certificate that
+/// gives a name the installer accepts is the name of the run: `--interactive` asks none of its
+/// questions, nothing asks for the name, and the report says where the name came from. The test
+/// is skipped, with the reason printed, only when no `python3` is on `PATH`.
 #[test]
-fn a_configured_host_on_a_terminal_says_that_the_certificate_name_is_still_asked() {
+fn a_configured_host_on_a_terminal_asks_no_name_when_the_kept_certificate_gives_one() {
     if !python3_on_path(
-        "a_configured_host_on_a_terminal_says_that_the_certificate_name_is_still_asked",
+        "a_configured_host_on_a_terminal_asks_no_name_when_the_kept_certificate_gives_one",
     ) {
         return;
     }
     let root = configured_root("interactive-configured-terminal", "");
-    let stubs = plant_root_stubs(&root, 0, "active");
-    let terminal = root.join("terminal");
-    fs::write(&terminal, "").expect("the terminal file must be writable");
-    let typed = root.join("typed");
-    fs::write(&typed, "volto.test\n").expect("the typed name must be writable");
+    plant_certificate_for(&root.join("etc/volto"), &["host.example"]);
 
-    let output = run_within_deadline(
-        install_on_a_terminal(&root, &stubs, &["--interactive"])
-            .env("VOLTO_TTY", &terminal)
-            .stdin(fs::File::open(&typed).expect("the typed name must be readable")),
-    );
+    let (output, written) = run_configured_on_a_terminal(&root, &[], "volto.test\n");
 
     let stdout = stdout_of(&output);
     assert!(output.status.success(), "{stdout}\n{}", stderr_of(&output));
-    assert_eq!(
-        fs::read_to_string(&terminal).expect("the terminal file must be readable"),
-        "",
-        "--interactive must ask none of its questions"
+    assert_eq!(written, "", "--interactive must ask none of its questions");
+    assert!(
+        stdout.contains("--interactive asks nothing here")
+            && !stdout.contains("Certificate domain/SNI"),
+        "a run whose certificate gives the name must ask for none: {stdout}"
     );
+    for printed in [
+        "==> installing volto (self-signed, sni=host.example,",
+        ", sni=host.example, ",
+        "name:        host.example  (the first DNS name of ",
+    ] {
+        assert!(
+            stdout.contains(printed),
+            "{printed:?} must be printed: {stdout}"
+        );
+    }
+}
+
+/// On a configured host whose stdin is a terminal, and with no `--sni`, a kept certificate whose
+/// name the installer cannot read has the name asked, with no default, after `--interactive` said
+/// so. The typed name is the one the whole run uses: the installing line, the steps by hand and
+/// the report. The test is skipped, with the reason printed, only when no `python3` is on `PATH`.
+#[test]
+fn a_configured_host_on_a_terminal_takes_the_typed_name_where_the_certificate_gives_none() {
+    if !python3_on_path(
+        "a_configured_host_on_a_terminal_takes_the_typed_name_where_the_certificate_gives_none",
+    ) {
+        return;
+    }
+    let root = configured_root("interactive-configured-typed", "");
+
+    let (output, written) =
+        run_configured_on_a_terminal(&root, &["--sni-gate", "--ml-dsa"], "volto.test\n");
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{stdout}\n{}", stderr_of(&output));
+    assert_eq!(written, "", "--interactive must ask none of its questions");
     let position = |text: &str| {
         stdout
             .find(text)
             .unwrap_or_else(|| panic!("{text:?} must be printed: {stdout}"))
     };
-    let prompt = position("Certificate domain/SNI [");
+    let prompt = position("Certificate domain/SNI, the name on ");
     assert!(
         position("--interactive asks none of its questions here") < prompt
             && position("the certificate name is still asked below") < prompt,
@@ -503,7 +545,22 @@ fn a_configured_host_on_a_terminal_says_that_the_certificate_name_is_still_asked
         "a run that asks must not say that it asks nothing: {stdout}"
     );
     assert!(
-        stdout.contains("==> installing volto (self-signed, sni=volto.test,"),
-        "the typed name must be the one the run uses: {stdout}"
+        !stdout.contains("volto.internal")
+            && !stdout.contains("sni=<unknown>")
+            && !stdout.contains("<the name on "),
+        "the typed name is the only name the run prints: {stdout}"
     );
+    for printed in [
+        "==> installing volto (self-signed, sni=volto.test,",
+        "set expected_sni = [\"volto.test\"]",
+        "volto ml-dsa-keygen --name volto.test ",
+        ", sni=volto.test, ",
+        "\"server_name\": \"volto.test\",",
+        "name:        volto.test  (typed at the prompt, since ",
+    ] {
+        assert!(
+            stdout.contains(printed),
+            "{printed:?} must be printed: {stdout}"
+        );
+    }
 }

@@ -79,12 +79,7 @@ fn a_run_on_a_configured_host_opens_and_reports_the_port_of_its_config() {
 fn a_run_that_keeps_the_certificate_reports_the_name_on_it() {
     let root = configured_root("rerun-name", "");
     let dir = root.join("etc/volto");
-    let issued =
-        rcgen::generate_simple_self_signed(vec!["host.example".into(), "other.example".into()])
-            .expect("a certificate");
-    fs::write(dir.join("cert.pem"), issued.cert.pem()).expect("cert must be writable");
-    fs::write(dir.join("key.pem"), issued.signing_key.serialize_pem())
-        .expect("key must be writable");
+    plant_certificate_for(&dir, &["host.example", "other.example"]);
     let stubs = plant_root_stubs(&root, 0, "active");
 
     let output = run_full_install_with_stubs(&root, &stubs, &[]);
@@ -107,6 +102,66 @@ fn a_run_that_keeps_the_certificate_reports_the_name_on_it() {
         stdout.contains(", sni=<unknown>, ") && stdout.contains("\"server_name\": \"<unknown>\","),
         "an unreadable certificate's name must print as <unknown>: {stdout}"
     );
+}
+
+/// The name of a kept certificate is the first DNS entry of its subjectAltName that the installer
+/// accepts, wherever it stands: after an IP address, and after a DNS name that is no host name.
+/// The report says where the name came from.
+#[test]
+fn a_kept_certificate_is_named_by_its_first_dns_name_the_installer_accepts() {
+    let root = configured_root("rerun-name-later", "");
+    plant_certificate_for(
+        &root.join("etc/volto"),
+        &[
+            "127.0.0.1",
+            "*.wild.example",
+            "host.example",
+            "other.example",
+        ],
+    );
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        stdout.contains(", sni=host.example, ")
+            && stdout.contains("\"server_name\": \"host.example\",")
+            && stdout.contains("name:        host.example  (the first DNS name of ")
+            && !stdout.contains("volto.internal"),
+        "the report must name the certificate's first DNS name it accepts: {stdout}"
+    );
+}
+
+/// A run with `--sni-gate` and `--ml-dsa` on a host that keeps a certificate whose name it cannot
+/// read, and with no terminal to ask: every place the name goes says `<unknown>` or says which
+/// name belongs there, and none prints a default.
+#[test]
+fn an_unknown_name_without_a_terminal_prints_no_default_anywhere() {
+    let root = configured_root("rerun-name-unknown", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--sni-gate", "--ml-dsa"]);
+
+    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !stdout.contains("volto.internal") && !stderr.contains("volto.internal"),
+        "no step may print the default name: {stdout}{stderr}"
+    );
+    for printed in [
+        "==> installing volto (self-signed, sni=<unknown>,",
+        "set expected_sni = [\"<the name on ",
+        "volto ml-dsa-keygen --name <the name on ",
+        ", sni=<unknown>, ",
+        "name:        <unknown>  (",
+    ] {
+        assert!(
+            stdout.contains(printed),
+            "{printed:?} must be printed: {stdout}"
+        );
+    }
 }
 
 /// The report must survive a certificate that openssl cannot read.

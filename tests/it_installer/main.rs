@@ -238,6 +238,16 @@ fn configured_root(name: &str, body: &str) -> Scratch {
     root
 }
 
+/// Replaces the certificate pair in `dir` with a self-signed one whose subjectAltName lists `names`
+/// in order: an IP address for a name that reads as one, a DNS name otherwise.
+fn plant_certificate_for(dir: &Path, names: &[&str]) {
+    let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    let issued = rcgen::generate_simple_self_signed(names).expect("a certificate");
+    fs::write(dir.join("cert.pem"), issued.cert.pem()).expect("cert must be writable");
+    fs::write(dir.join("key.pem"), issued.signing_key.serialize_pem())
+        .expect("key must be writable");
+}
+
 /// What is in `root`'s `/etc/volto`, by file name.
 fn conf_dir_entries(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(root.join("etc/volto"))
