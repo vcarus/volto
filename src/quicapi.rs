@@ -46,7 +46,7 @@ pub use quinn::{
 #[doc(no_inline)]
 pub use quinn::{
     Connecting, Endpoint, EndpointConfig, IdleTimeout, Incoming, MtuDiscoveryConfig, Runtime,
-    ServerConfig, TransportConfig, default_runtime,
+    ServerConfig, TransportConfig, ZeroRttAccepted, default_runtime,
 };
 
 // The client side of an endpoint: the configuration `crate::tls::client_config` returns, and the
@@ -73,6 +73,10 @@ pub mod udp {
 
     #[doc(no_inline)]
     pub use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit};
+
+    /// For the tests of `crate::quic::unbatch`, which check that a datagram keeps its ECN bits.
+    #[cfg(test)]
+    pub(crate) use quinn::udp::EcnCodepoint;
 }
 
 pub mod congestion {

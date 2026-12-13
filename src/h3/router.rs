@@ -469,11 +469,11 @@ impl Routes {
 
 /// Puts one payload on a session's queue, and says whether it fit.
 ///
-/// The payload is a slice of the buffer quinn received its whole batch into, up to 64 packets with
-/// GRO, and a slice keeps that buffer allocated. So a payload that will wait behind others is
-/// copied, at most `max_udp_payload_size` bytes. One that goes into an empty queue is passed on as
-/// it is: the copy would cost every datagram of a session that keeps up, and the queue then holds
-/// at most one slice. A full queue refuses the payload without a copy. The caller holds the routing
+/// The payload is a slice of the datagram quinn received it in, and a slice keeps that datagram
+/// allocated with whatever else it carried. So a payload that will wait behind others is copied, at
+/// most `max_udp_payload_size` bytes. One that goes into an empty queue is passed on as it is: the
+/// copy would cost every datagram of a session that keeps up, and the queue then holds at most one
+/// slice. A full queue refuses the payload without a copy. The caller holds the routing
 /// lock, the only way into the queue, so the capacity read here is still true at the send, except
 /// that the session may take a payload in between, which only makes room.
 fn enqueue(inbound: &mpsc::Sender<Bytes>, payload: Bytes) -> bool {
@@ -491,11 +491,11 @@ fn enqueue(inbound: &mpsc::Sender<Bytes>, payload: Bytes) -> bool {
 /// socket exists, where it holds what RFC 9298 §5 calls optimistically sent packets, and while it
 /// runs. So this constant is the whole per-session bound on queued datagrams.
 ///
-/// A session holds four buffers: this queue (at most 63 copies and one GRO batch, see `enqueue`),
-/// the payload it is sending to the target, the target receive block of `crate::tunnel`'s UDP
-/// path, and one DATAGRAM capsule value ([`crate::capsule::MAX_DATAGRAM_CAPSULE_VALUE`]). The
-/// payload in hand can be a slice of one GRO batch, and the queue it left empty takes a slice of
-/// another uncopied while the send waits, so a session keeps at most two GRO batches. All four are
+/// A session holds four buffers: this queue (at most 63 copies and one slice, see `enqueue`), the
+/// payload it is sending to the target, the target receive block of `crate::tunnel`'s UDP path,
+/// and one DATAGRAM capsule value ([`crate::capsule::MAX_DATAGRAM_CAPSULE_VALUE`]). The payload in
+/// hand can be a slice, and the queue it left empty takes another uncopied while the send waits, so
+/// a session keeps at most two received datagrams. All four are
 /// released by dropping what owns them
 /// (`tests/it_bounds.rs::a_connection_keeps_nothing_for_the_sessions_it_has_closed`). Registering
 /// a session before its target socket exists does not raise the bound. D99 holds the ledger and

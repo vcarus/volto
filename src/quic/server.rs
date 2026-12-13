@@ -15,13 +15,14 @@ use super::fec::Flows;
 use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
-use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation};
+use super::transport::UNAUTHENTICATED_RECEIVE_BUDGET;
+use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
 use crate::config::{Config, Limits};
-use crate::conn;
 use crate::gate::{Expected, Gate};
 use crate::quicapi::{self, VarInt};
 use crate::shutdown::{self, Shutdown, Trigger};
 use crate::tls::HandshakeData;
+use crate::{conn, h3api};
 
 /// A bound QUIC endpoint ready to accept connections.
 pub struct Server {
@@ -106,6 +107,10 @@ impl Server {
     /// `[server] fec` as well, the mask holds the layer of `fec` over the runtime's socket and hands
     /// it only the datagrams it masked: the layer adds its trailer to a masked datagram, and the
     /// trailer masks its own fields. Without the key the stack is the one before it.
+    ///
+    /// Over the gate, where the socket joins datagrams, is the layer of `unbatch`, which hands
+    /// quinn each datagram in a buffer of its own so that what quinn keeps of one keeps no other
+    /// alive. Everything under it works on whole received buffers.
     pub fn bind(config: Arc<Config>) -> Result<Self> {
         let Built { live, ech, policy } = server_config(&config)?;
 
@@ -143,7 +148,7 @@ impl Server {
         };
 
         let expected = Expected::new(policy);
-        let socket = Arc::new(Gate::new(socket, expected.clone()));
+        let socket = unbatch::unbatched(Arc::new(Gate::new(socket, expected.clone())));
 
         // quinn's default endpoint configuration, with the one change that the endpoint never sends
         // a Stateless Reset; `cid` says why and how. The endpoint and the slot start on the same
@@ -458,20 +463,26 @@ impl Server {
     ///
     /// One idle timeout bounds it, for the same reason it bounds the HTTP/3 handshake: a peer that
     /// cannot finish a handshake in the time it is allowed to say nothing at all is not going to
-    /// finish it. Dropping the future ends the connection and frees the slot with it.
+    /// finish it. The task then ends, and dropping the connection ends it and frees the slot.
     ///
     /// The drop is not a refusal: by then quinn has answered the Initial (the accept below is
-    /// eager), so dropping the `Connecting` sends CONNECTION_CLOSE with APPLICATION_ERROR and an
-    /// empty reason (RFC 9000 §10.2.3), not CONNECTION_REFUSED.
+    /// eager), so dropping the half-built connection sends CONNECTION_CLOSE with APPLICATION_ERROR
+    /// and an empty reason (RFC 9000 §10.2.3), not CONNECTION_REFUSED.
     ///
     /// # Eviction
     ///
     /// The same drop is what an eviction uses. A connection that has never authenticated may have
     /// its slot taken by a newcomer once the server is full ([`Roster`]), and the signal reaches it
     /// here: whichever stage it is in, its work is dropped. Before the handshake completes that is
-    /// the `Connecting` close described above; after it, dropping `conn::handle`'s future drops the
-    /// HTTP/3 connection, whose own `Drop` closes the QUIC connection with H3_NO_ERROR. Nothing
-    /// went wrong; the slot was owed to somebody else.
+    /// the close of the half-built connection described above; after it, dropping `conn::handle`'s
+    /// future drops the HTTP/3 connection, whose own `Drop` closes the QUIC connection with
+    /// H3_NO_ERROR. Nothing went wrong; the slot was owed to somebody else.
+    ///
+    /// # The receive budget
+    ///
+    /// From the accept until a request authenticates, a connection that has received more than
+    /// [`UNAUTHENTICATED_RECEIVE_BUDGET`] is closed ([`over_budget`]). The connection is taken out
+    /// of the `Connecting` at once for that, so that the handshake's bytes are counted as well.
     ///
     /// # The configuration snapshot
     ///
@@ -527,19 +538,28 @@ impl Server {
             // this task ends.
             let _registration = registration;
 
+            // The connection from the accept on, so that its received bytes are counted during the
+            // handshake too. The server sends nothing on it before the handshake completes.
+            let (quic, handshaken) = match accepted.map(quicapi::Connecting::into_0rtt) {
+                Ok(Ok(half_open)) => half_open,
+                // Unreachable as quinn stands: it refuses only a client's connection.
+                Ok(Err(_connecting)) => return,
+                Err(error) => return handshake_failed(remote, error),
+            };
+
             // Created here rather than inside the connection so they survive it: `conn::handle`
             // hands them to the requests and to the HTTP/3 datagram router, and they are read
             // below, once, after the connection is over.
             let counts = conn::Counts::default();
 
-            // Set once the handshake completes: the closing line reads the path from it, and its
-            // absence marks an eviction during the handshake. `remote_now` differing from `remote`
-            // is the only trace of a migration.
-            let mut established: Option<(SocketAddr, quicapi::Connection)> = None;
+            // The peer's address once the handshake completes: the closing line reads the path from
+            // it, and its absence marks an ending during the handshake. `remote_now` differing from
+            // `remote` is the only trace of a migration.
+            let mut established = None;
 
-            // One wait on the eviction for the whole connection, handshake and all. `select!` drops
-            // the connection's future before it runs the eviction arm, so the borrow of
-            // `established` has ended there.
+            // One wait on the eviction and on the budget for the whole connection, handshake and
+            // all. `select!` drops the connection's future before it runs another arm, so the
+            // borrow of `established` has ended there.
             let closed = tokio::select! {
                 // The newcomer that took this slot is already being served; all that is left here
                 // is to stop. Before the handshake completes, dropping the half-built connection
@@ -548,18 +568,22 @@ impl Server {
                 // rather than as an error, because nothing about this connection failed.
                 () = evicted.notified() => Some(Ok(CloseReason::Evicted)),
 
+                // During the handshake there is no connection to report on, and the line
+                // `over_budget` writes is the only one.
+                spent = over_budget(&quic, &authenticated) => established.map(|_| graded(spent)),
+
                 closed = async {
-                    let (peer, quic) = establish(accepted, handshake_deadline, remote).await?;
-                    established = Some((peer, quic.clone()));
+                    let peer = establish(&quic, handshaken, handshake_deadline, remote).await?;
+                    established = Some(peer);
 
                     let handled = conn::handle(
-                        quic,
+                        quic.clone(),
                         generation,
                         shutdown,
                         resolver,
                         slow_addresses,
                         counts.clone(),
-                        authenticated,
+                        authenticated.clone(),
                         fec,
                     )
                     .await;
@@ -579,19 +603,18 @@ impl Server {
                 } => closed,
             };
 
-            // `None` is a handshake that failed or lapsed, already logged where it was decided.
+            // `None` is a handshake that failed, lapsed or overspent, already logged where it was
+            // decided.
             let Some(closed) = closed else { return };
             match established {
-                // Only an eviction ends a connection before its handshake has completed. DEBUG
-                // rather than the INFO the established case gets: there is no connection yet, so
-                // there is nothing to report about one.
+                // Only an eviction reaches here before the handshake has completed. DEBUG rather
+                // than the INFO the established case gets: there is no connection yet, so there is
+                // nothing to report about one.
                 None => debug!(
                     %remote,
                     "evicted before its QUIC handshake completed: the server is full"
                 ),
-                Some((remote, rtt_probe)) => {
-                    log_connection_closed(remote, &rtt_probe, closed, &counts)
-                }
+                Some(remote) => log_connection_closed(remote, &quic, closed, &counts),
             }
         }
     }
@@ -686,42 +709,32 @@ fn handshake_deadline(limits: &Limits) -> Duration {
     limits.max_idle_timeout()
 }
 
-/// Completes one connection's QUIC handshake within `deadline`, and says so in the line that opens
-/// the connection.
+/// Waits for the QUIC handshake of `quic` to complete within `deadline`, and says so in the line
+/// that opens the connection.
 ///
-/// Returns the peer's address with the connection, or `None` for a handshake that failed or lapsed,
-/// which is logged here. [`Server::serve`] says why the deadline is one idle timeout.
+/// Returns the peer's address, or `None` for a handshake that failed or lapsed, which is logged
+/// here. [`Server::serve`] says why the deadline is one idle timeout.
 async fn establish(
-    accepted: Result<quicapi::Connecting, quicapi::ConnectionError>,
+    quic: &quicapi::Connection,
+    handshaken: quicapi::ZeroRttAccepted,
     deadline: Duration,
     remote: SocketAddr,
-) -> Option<(SocketAddr, quicapi::Connection)> {
-    let quic = match tokio::time::timeout(deadline, async { accepted?.await }).await {
-        Ok(Ok(quic)) => quic,
-        Ok(Err(error)) => {
-            // A failed handshake is routine on a public port: scanners, version negotiation, stale
-            // retries.
-            //
-            // Through `peer_error` because a peer that closes during the handshake writes the
-            // reason phrase inside this error, and `Display` escapes nothing.
-            debug!(
-                %remote,
-                error = %crate::logfmt::peer_error(error),
-                "QUIC handshake failed"
-            );
-            return None;
-        }
-        // Equally routine, and logged at the same level for the same reason: a flood is exactly
-        // when this fires.
-        Err(_elapsed) => {
-            debug!(
-                %remote,
-                timeout_secs = deadline.as_secs(),
-                "QUIC handshake did not complete in time"
-            );
-            return None;
-        }
-    };
+) -> Option<SocketAddr> {
+    // `handshaken` resolves when the handshake ends either way, to `false` for a completed one too,
+    // since the server accepts no 0-RTT. The close reason says which.
+    if tokio::time::timeout(deadline, handshaken).await.is_err() {
+        // Routine, and logged at DEBUG like a failed handshake: a flood is exactly when this fires.
+        debug!(
+            %remote,
+            timeout_secs = deadline.as_secs(),
+            "QUIC handshake did not complete in time"
+        );
+        return None;
+    }
+    if let Some(error) = quic.close_reason() {
+        handshake_failed(remote, error);
+        return None;
+    }
 
     // Behind a UDP relay this is the relay's address.
     let peer = quic.remote_address();
@@ -749,7 +762,63 @@ async fn establish(
         rtt_ms = quic.rtt().as_millis(),
         "connection established"
     );
-    Some((peer, quic))
+    Some(peer)
+}
+
+/// Logs a QUIC handshake that failed.
+///
+/// DEBUG: a failed handshake is routine on a public port, from scanners, version negotiation and
+/// stale retries. Through `peer_error` because a peer that closes during the handshake writes the
+/// reason phrase inside this error, and `Display` escapes nothing.
+fn handshake_failed(remote: SocketAddr, error: quicapi::ConnectionError) {
+    debug!(
+        %remote,
+        error = %crate::logfmt::peer_error(error),
+        "QUIC handshake failed"
+    );
+}
+
+/// How often [`over_budget`] reads what a connection has received.
+///
+/// A connection can receive this long's worth past the budget before it is closed: 2.5 MB at
+/// 200 Mbit/s, 12.5 MB at 1 Gbit/s, and the connections arriving on one link share that rate. A
+/// read is a lock of the connection's state and a copy of its counts, so `max_connections`
+/// unauthenticated connections at the default 256 make 2560 a second.
+const RECEIVE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Closes a connection that has received more than [`UNAUTHENTICATED_RECEIVE_BUDGET`] before a
+/// request on it authenticated, and returns the error `conn::handle` returns for a quiet close.
+/// Once a request has authenticated it never returns and reads nothing.
+///
+/// Read on an interval because no event of this crate sees every byte: a datagram quinn cannot
+/// decrypt, or one whose data quinn holds already, wakes nothing here. The close is the one D76's
+/// silence bound makes: `H3_NO_ERROR`, a DEBUG line, and the closing line's idle grading, since the
+/// peer broke no rule of the protocol. Before the handshake completes quinn sends it as
+/// `APPLICATION_ERROR` with no reason (RFC 9000 §10.2.3).
+async fn over_budget(
+    quic: &quicapi::Connection,
+    authenticated: &AuthGate,
+) -> h3api::ConnectionError {
+    const REASON: &str = "received too much before a request authenticated";
+    loop {
+        if authenticated.is_open() {
+            return std::future::pending().await;
+        }
+        let received = quic.stats().udp_rx.bytes;
+        if received > UNAUTHENTICATED_RECEIVE_BUDGET {
+            // One line per connection, which ends here (D97).
+            debug!(
+                remote = %quic.remote_address(),
+                received_bytes = received,
+                budget_bytes = UNAUTHENTICATED_RECEIVE_BUDGET,
+                "closing a connection that received more than its budget before authenticating"
+            );
+            let code = h3api::Code::H3_NO_ERROR;
+            quic.close(h3api::varint(code), REASON.as_bytes());
+            return h3api::ConnectionError::Local(h3api::Violation::connection(code, REASON));
+        }
+        tokio::time::sleep(RECEIVE_CHECK_INTERVAL).await;
+    }
 }
 
 /// Answers an unvalidated arrival at a full server: a Retry, or a refusal when quinn cannot send

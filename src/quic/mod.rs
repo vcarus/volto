@@ -14,6 +14,7 @@ mod roster;
 mod server;
 mod socket;
 mod transport;
+mod unbatch;
 
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
 #[doc(hidden)]
@@ -27,6 +28,7 @@ pub(crate) use transport::{AuthGate, MarkOutcome};
 pub use transport::{
     BLACK_HOLE_COOLDOWN, CONNECTION_RECEIVE_WINDOW, INITIAL_BIDI_STREAMS,
     INITIAL_CONNECTION_RECEIVE_WINDOW, MAX_PEER_UNI_STREAMS, SEND_WINDOW, STREAM_RECEIVE_WINDOW,
+    UNAUTHENTICATED_RECEIVE_BUDGET,
 };
 pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams};
 

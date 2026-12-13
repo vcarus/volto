@@ -7,7 +7,8 @@
 //!
 //! The rest of the file is the other half of the same problem (D76): a peer that completes both
 //! handshakes and then says nothing, or sends a request it never finishes. Both are bounded while
-//! the connection has never authenticated, and both bounds vanish the moment one has.
+//! the connection has never authenticated, and both bounds vanish the moment one has. So does the
+//! bound on the bytes such a connection may receive, `UNAUTHENTICATED_RECEIVE_BUDGET`.
 //!
 //! Bounding one connection is not the same as bounding a poolful of them, and the last group of
 //! tests is that difference: at `max_connections` the oldest connection that has never
@@ -39,6 +40,7 @@ use rustls::client::{
     Tls13ClientSessionValue,
 };
 use rustls::pki_types::{CertificateDer, ServerName};
+use volto::quic::UNAUTHENTICATED_RECEIVE_BUDGET;
 use volto::quicapi;
 
 /// APPLICATION_ERROR (RFC 9000 §20.1), the transport code a server sends when it closes for an
@@ -413,6 +415,92 @@ async fn a_batch_of_stalled_requests_is_reset_stream_by_stream() {
         "the bound is per stream: a batch of stalled requests must not cost the connection"
     );
     // And it is a working connection, not merely an unclosed one.
+    still_serving(&connection).await;
+}
+
+// ---------------------------------------------------------------------------
+// What an unauthenticated connection may receive
+// ---------------------------------------------------------------------------
+
+/// Sends at least `bytes` of HTTP Datagrams that no session claims, waiting for room as it goes,
+/// and stops early if the connection ends.
+///
+/// Quarter Stream ID 0, which nothing on these connections claims, so the server drops each one.
+/// Datagrams are the plainest way to send bytes without authenticating, since no flow control
+/// counts them.
+async fn send_unclaimed(connection: &quicapi::Connection, bytes: u64) {
+    let size = connection
+        .max_datagram_size()
+        .expect("the server takes datagrams");
+    let datagram = bytes::Bytes::from(vec![0; size]);
+    let mut sent = 0;
+    while sent < bytes {
+        if connection
+            .send_datagram_wait(datagram.clone())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        sent += u64::try_from(size).expect("a datagram size fits");
+    }
+}
+
+/// A connection that has received more than the budget before a request authenticated is closed,
+/// with nothing to report, and the server says why in one line.
+#[tokio::test]
+async fn a_connection_that_receives_more_than_its_budget_unauthenticated_is_closed() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let mark = log.mark();
+    let server = TestServer::start().await;
+    let (endpoint, connection) = silent_peer(&server).await;
+
+    send_unclaimed(&connection, 2 * UNAUTHENTICATED_RECEIVE_BUDGET).await;
+
+    let reason = close_reason(&connection, H3_NO_ERROR, Duration::from_secs(10)).await;
+    assert_eq!(reason, "received too much before a request authenticated");
+    log.wait_for_own_line(
+        mark,
+        endpoint.local_addr().expect("the client's address"),
+        &["closing a connection that received more than its budget before authenticating"],
+    )
+    .await;
+}
+
+/// Half the budget is no reason to close, however long the connection then waits.
+#[tokio::test]
+async fn a_connection_under_its_budget_is_not_closed() {
+    let server = TestServer::start().await;
+    let (_endpoint, connection) = silent_peer(&server).await;
+
+    send_unclaimed(&connection, UNAUTHENTICATED_RECEIVE_BUDGET / 2).await;
+
+    // Ten reads of what the connection has received.
+    stays_open(
+        &connection,
+        Duration::from_secs(1),
+        "half the budget is no reason to close",
+    )
+    .await;
+    still_serving(&connection).await;
+}
+
+/// The budget is lifted with the first request that authenticates, for the life of the connection.
+#[tokio::test]
+async fn an_authenticated_connection_is_not_held_to_the_budget() {
+    let server = TestServer::start().await;
+    let (_endpoint, connection) = silent_peer(&server).await;
+
+    // No `[auth]` section, so any completed request authenticates.
+    authenticate(&connection, None).await;
+    send_unclaimed(&connection, 3 * UNAUTHENTICATED_RECEIVE_BUDGET).await;
+
+    stays_open(
+        &connection,
+        Duration::from_secs(1),
+        "an authenticated connection has no budget",
+    )
+    .await;
     still_serving(&connection).await;
 }
 

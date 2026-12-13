@@ -268,9 +268,10 @@ const IMPOSSIBLE_CID_LENGTH: u8 = 0xff;
 /// A UDP socket that hands quinn only the datagrams the gate admits.
 ///
 /// Everything except [`AsyncUdpSocket::poll_recv`] is passed straight through, including the
-/// capability answers. `max_receive_segments` controls whether GRO is used at all and
-/// `may_fragment` controls whether MTU discovery runs, so a wrapper that answered them itself would
-/// quietly change the transport.
+/// capability answers. `max_receive_segments` sizes the buffers the gate is handed, quinn's or
+/// those of the layer over it (`quic::unbatch`), and a smaller answer would have the datagrams the
+/// kernel joined cut short. `may_fragment` controls whether MTU discovery runs. So a wrapper that
+/// answered them itself would quietly change the transport.
 #[derive(Debug)]
 pub(crate) struct Gate {
     inner: Arc<dyn AsyncUdpSocket>,
@@ -320,10 +321,10 @@ impl Gate {
     /// Hands quinn the datagrams of admitted flights, one per buffer, and says how many.
     ///
     /// Each goes into a buffer of its own with `stride` equal to its length, so quinn reads it as
-    /// one datagram whatever GRO did to the batch it first arrived in. quinn's receive buffers each
-    /// hold the largest datagram it accepts (`RecvState::new` sizes them at the maximum UDP payload
-    /// times the GRO segment count), and one that would not fit is dropped rather than cut, which a
-    /// datagram quinn itself received never needs.
+    /// one datagram whatever GRO did to the batch it first arrived in. The buffers the gate is
+    /// handed each hold the largest datagram quinn accepts times the segment count the gate answers
+    /// (quinn's `RecvState::new`, or `quic::unbatch`), and one that would not fit is dropped rather
+    /// than cut, which a datagram the socket itself received never needs.
     fn deliver(&self, bufs: &mut [IoSliceMut<'_>], metas: &mut [RecvMeta]) -> usize {
         let mut memory = self.expected.memory();
         let room = bufs.len().min(metas.len());
@@ -510,8 +511,9 @@ impl AsyncUdpSocket for Gate {
         // released inside an earlier call of this function, which returned `Ready`, and quinn's
         // endpoint driver calls again after every `Ready`: `RecvState::poll_socket` loops until the
         // socket is `Pending`, and when its work limiter stops the loop first it reports
-        // `keep_going` and the driver wakes itself. So a release needs no waker of its own and
-        // waits for no timer.
+        // `keep_going` and the driver wakes itself. The layer over the gate, where there is one
+        // (`quic::unbatch`), calls again once it has handed up what it holds, which it does over
+        // those calls. So a release needs no waker of its own and waits for no timer.
         if self.expected.0.releasing.load(Ordering::Acquire) {
             let delivered = self.deliver(bufs, metas);
             if delivered > 0 {

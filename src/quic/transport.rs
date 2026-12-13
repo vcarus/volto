@@ -326,7 +326,7 @@ fn congestion_factory(
 /// grow with it to gigabytes of receive buffer on one connection. A connection is accepted on
 /// [`INITIAL_CONNECTION_RECEIVE_WINDOW`] and given this value by its first authenticated request
 /// (`admit_configured_streams`), so what a peer that has proved nothing can make this process hold
-/// is bounded there, not here.
+/// is bounded before that request ([`UNAUTHENTICATED_RECEIVE_BUDGET`]), not here.
 ///
 /// The cap only constrains data that has arrived and not yet been read, and both tunnel pumps read
 /// continuously, so it binds exactly when the target is slower than the client, which is the case
@@ -349,10 +349,11 @@ pub const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024)
 /// minus what has been read, so bytes past a withheld byte count in full and cannot be read until
 /// the gap is filled. Before authentication a connection has 16 bidirectional streams
 /// ([`INITIAL_BIDI_STREAMS`], D98) and 16 unidirectional ones ([`MAX_PEER_UNI_STREAMS`]) of the 2
-/// MiB [`STREAM_RECEIVE_WINDOW`], 64 MiB of per-stream credit, so this window is what binds. Across
-/// the server it is 1 MiB times `max_connections`, 256 MiB at the default 256, beside the 320 MB of
-/// `DATAGRAM_RECEIVE_BUFFER`. DATAGRAM frames do not count against it, and neither do CRYPTO
-/// frames: quinn holds those in their own buffers, the two pinned below.
+/// MiB [`STREAM_RECEIVE_WINDOW`], 64 MiB of per-stream credit, so this window is what binds. It
+/// bounds stream data and not the memory that data keeps: a piece quinn holds keeps alive the
+/// datagram it arrived in, whatever else that datagram carried. That memory is bounded by
+/// [`UNAUTHENTICATED_RECEIVE_BUDGET`]. DATAGRAM frames do not count against this window, and
+/// neither do CRYPTO frames: quinn holds those in their own buffers, the two pinned below.
 ///
 /// Why it cannot hold up a client. The HTTP/3 layer reads every byte a request needs before it is
 /// judged as it arrives: the control stream, the QPACK stream types, and each request's HEADERS,
@@ -372,6 +373,34 @@ pub const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024)
 /// server, the server MUST NOT reduce any limits or alter any values that might be violated by the
 /// client with its 0-RTT data."
 pub const INITIAL_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(1024 * 1024);
+
+/// Bytes of UDP datagrams a connection may receive before a request on it authenticates.
+///
+/// What quinn keeps for a connection is a slice of a datagram routed to it, each datagram in an
+/// allocation of its own (`unbatch`). quinn counts every datagram it routes to a connection, whole,
+/// in the connection's received bytes: one it cannot decrypt, one whose data it holds already, and
+/// the packets coalesced behind the first. Its flow control counts stream data by offset and not
+/// the datagrams the data keeps alive, so this count, not a receive window, bounds what a peer that
+/// has proved nothing can make the process hold. A connection past it is closed from its accept
+/// until its first request passes the credentials check (`server::over_budget`); an authenticated
+/// connection is never counted. Across the server it is 4 MiB times `max_connections`, 1 GiB at the
+/// default 256, and a connection can pass it by what arrives in one interval of the check.
+///
+/// What it does not count is quinn's bookkeeping for the pieces of stream and CRYPTO data it holds.
+/// quinn keeps at most 2048 pieces in one reassembly buffer before it merges them, and a connection
+/// has at most 33 such buffers before it authenticates: one per stream it may open
+/// ([`INITIAL_BIDI_STREAMS`], [`MAX_PEER_UNI_STREAMS`]) and one for the CRYPTO frames of the packet
+/// number space in use. A piece costs up to 112 bytes of entry, and the datagram it keeps up to
+/// about 100 bytes more than the budget counts for it, so this is about 14 MB per connection, 3.6
+/// GB at the default 256, whatever the budget.
+///
+/// A client sends less before its first request authenticates: its handshake flights, a few KB; a
+/// SETTINGS frame of at most 64 KiB; the HEADERS of its first requests, within the 1 MiB budget;
+/// stream data within [`INITIAL_CONNECTION_RECEIVE_WINDOW`], 1 MiB; and HTTP Datagrams within
+/// `DATAGRAM_RECEIVE_BUFFER`, 1.25 MB. That is about 3.4 MB, and 4 MiB leaves a fifth on top for
+/// packet headers, AEAD tags and retransmissions. A client authenticates one round trip after its
+/// handshake, when its congestion window has let it send a small part of that.
+pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 4 * 1024 * 1024;
 
 /// Per-stream flow-control window, in bytes.
 ///

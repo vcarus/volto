@@ -98,11 +98,10 @@ async fn dropping_the_receiver_gives_up_the_quarter_stream_id() {
 /// A datagram that waits behind others in a session's queue is a copy, and one that goes into an
 /// empty queue is passed on as it is.
 ///
-/// A datagram's payload is a slice of the buffer quinn received its whole batch into, and a slice
-/// keeps that buffer allocated. With GRO on Linux a batch is up to 64 packets, so a queue of slices
-/// could hold up to 64 batches. The copy is what keeps the queue at `INBOUND_QUEUE_DEPTH` payloads,
-/// and passing the first one uncopied is what keeps the copy off the path where the session keeps
-/// up.
+/// A datagram's payload is a slice of the buffer quinn received it in, and a slice keeps that
+/// buffer allocated, so a queue of slices would hold buffers rather than payloads. The copy is what
+/// keeps the queue at `INBOUND_QUEUE_DEPTH` payloads, and passing the first one uncopied is what
+/// keeps the copy off the path where the session keeps up.
 #[tokio::test]
 async fn a_datagram_that_waits_is_copied_out_of_its_batch() {
     /// A receive batch whose first packet is a datagram for session 1, and that datagram decoded as
