@@ -16,10 +16,11 @@
 //!
 //! The provider seams are where an upgrade is felt. They are the traits volto implements and the
 //! types their signatures carry: [`AsyncUdpSocket`] in `crate::gate`, in the obfuscation layer of
-//! `crate::quic` and in the client's Network.framework flows (`quic/nw/socket.rs`), [`UdpPoller`]
-//! in those flows, [`congestion::Controller`] in `crate::congestion`, the [`crypto`] traits in
-//! `crate::tls`, and [`ConnectionIdGenerator`] in `crate::quic`. A change to one of them breaks its
-//! implementor, not this file.
+//! `crate::quic`, in the layer that hands quinn one datagram per buffer (`quic/unbatch.rs`) and in
+//! the client's Network.framework flows (`quic/nw/socket.rs`), [`UdpPoller`] in those flows,
+//! [`congestion::Controller`] in `crate::congestion`, the [`crypto`] traits in `crate::tls`, and
+//! [`ConnectionIdGenerator`] in `crate::quic`. A change to one of them breaks its implementor, not
+//! this file.
 //!
 //! [`Connection`] shares its name with `h3api::Connection`, and [`ConnectionError`] with
 //! `h3api::ConnectionError`. Neither is renamed here. A file that holds both writes
@@ -54,8 +55,8 @@ pub use quinn::{
 #[doc(no_inline)]
 pub use quinn::{ClientConfig, ConnectError};
 
-// Provider seams: the socket the endpoint runs on, which `crate::gate` and the obfuscation layer
-// wrap and the client's Network.framework flows implement.
+// Provider seams: the socket the endpoint runs on, which `crate::gate`, the obfuscation layer and
+// the layer of `quic/unbatch.rs` wrap and the client's Network.framework flows implement.
 #[doc(no_inline)]
 pub use quinn::{AsyncUdpSocket, UdpPoller};
 
