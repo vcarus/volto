@@ -1,9 +1,11 @@
 //! The QUIC connection to the server, and its replacement.
 //!
-//! The link opens no connection until the first request needs one. A server may close a connection
-//! on which no request has authenticated, and `bauta` has no request to send before its first
-//! SOCKS5 client. After that the connection is kept open by its keep-alive, and every tunnel goes
-//! on it.
+//! The link opens its first connection when the client starts to serve ([`Link::open_at_start`]):
+//! Surge starts `bauta` when a request is coming, so the request finds the connection open or being
+//! opened. A request that finds no connection that takes requests opens the next one. A server
+//! closes a connection on which no request has authenticated once its bound for that has passed,
+//! and `bauta` sends no request before its first SOCKS5 client, except the one for forward error
+//! correction. Otherwise the connection is kept open by its keep-alive, and every tunnel goes on it.
 //!
 //! A connection stops taking new tunnels when it ends or when the server sends GOAWAY. The next
 //! request then opens a new connection. A connection that ended takes its tunnels with it. A
@@ -101,13 +103,24 @@ struct State {
 }
 
 impl State {
-    /// Counts a request that gets no connection against the run of failures, and gives it `None`.
-    fn refuse(&mut self) -> Option<Arc<ClientConnection>> {
-        if let Some(outage) = &mut self.outage {
+    /// Gives `asker` no connection. A request is counted against the run of failures.
+    fn refuse(&mut self, asker: Asker) -> Option<Arc<ClientConnection>> {
+        if asker == Asker::Request
+            && let Some(outage) = &mut self.outage
+        {
             outage.refused += 1;
         }
         None
     }
+}
+
+/// What asks the link for a connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asker {
+    /// A tunnel or a UDP flow.
+    Request,
+    /// The client as it starts to serve ([`Link::open_at_start`]).
+    Start,
 }
 
 /// A run of failed attempts, which the next connection's line and the line written at the stop
@@ -236,6 +249,20 @@ impl Link {
     /// behind a failing attempt would run a whole attempt of its own, one after another, and the
     /// queue would grow for as long as the server stays unreachable.
     pub(super) async fn connection(&self) -> Option<Arc<ClientConnection>> {
+        self.connect(Asker::Request).await
+    }
+
+    /// Runs the first attempt, as [`Link::connection`] does for a request, so that the first
+    /// request finds the connection open or waits for this attempt as for any other. Its failure
+    /// is logged and counted as any failure is, and it refuses no request. It starts no wait before
+    /// the next attempt: a request that arrives after it makes an attempt of its own at once, as the
+    /// first request would if this attempt had not been made.
+    pub(super) async fn open_at_start(&self) {
+        let _ = self.connect(Asker::Start).await;
+    }
+
+    /// [`Link::connection`] for `asker`.
+    async fn connect(&self, asker: Asker) -> Option<Arc<ClientConnection>> {
         // Read before the wait. The lock orders the read after the wait with the increment.
         let failures = self.failures.load(Ordering::Relaxed);
         let mut state = self.state.lock().await;
@@ -245,12 +272,12 @@ impl Link {
             return Some(current.clone());
         }
         if self.failures.load(Ordering::Relaxed) != failures {
-            return state.refuse();
+            return state.refuse(asker);
         }
         let path_events = self.endpoint.path_events();
         state.retry = state.retry.filter(|&(_, _, seen)| seen == path_events);
         if state.retry.is_some_and(|(at, ..)| Instant::now() < at) {
-            return state.refuse();
+            return state.refuse(asker);
         }
 
         match self.open(state.outage).await {
@@ -267,10 +294,14 @@ impl Link {
             }
             Err(failed) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
-                let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last, _)| {
-                    (last * 2).min(LAST_RETRY_DELAY)
-                });
-                state.retry = Some((Instant::now() + delay, delay, path_events));
+                // Surge's first request comes about half a second after the start, inside the
+                // first wait, so a failure at the start leaves it to make its own attempt.
+                if asker == Asker::Request {
+                    let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last, _)| {
+                        (last * 2).min(LAST_RETRY_DELAY)
+                    });
+                    state.retry = Some((Instant::now() + delay, delay, path_events));
+                }
                 state
                     .outage
                     .get_or_insert(Outage {
@@ -295,7 +326,7 @@ impl Link {
                     );
                     state.logged = Some(reason);
                 }
-                state.refuse()
+                state.refuse(asker)
             }
         }
     }

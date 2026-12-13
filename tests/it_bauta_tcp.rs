@@ -380,6 +380,74 @@ async fn a_failing_surge_is_the_reason_the_client_gives() {
     .await;
 }
 
+/// The client connects to the server when it starts to serve: the server holds a connection from
+/// it though no SOCKS5 client has connected.
+#[tokio::test]
+async fn the_client_connects_before_its_first_request() {
+    let server = TestServer::start().await;
+    let _bauta = start_bauta(&server, "unused").await;
+    until("the server holds a connection from the client", || {
+        server.open_connections() == 1
+    })
+    .await;
+}
+
+/// The first attempt, which the client makes as it starts to serve, fails as for a server that
+/// cannot be reached yet. A request right after that failure, well inside the 500 ms wait that
+/// follows any other failed attempt, makes an attempt of its own and is served, and the
+/// connection's line counts the failed attempt and no refused request.
+///
+/// The stand-in for Surge fails its first lookup and answers every later one.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_first_request_after_a_failed_first_attempt_is_served() {
+    let log = common::SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let dir = TempDir::new("bauta-first-attempt-fails");
+    let cli = surge_cli(
+        &dir,
+        r#"case "$*" in
+  "dns lookup example.com")
+    if [ "$(grep -c 'dns lookup' "$(dirname "$0")/asked")" -eq 1 ]; then
+      echo 'Error: the first lookup fails' >&2; exit 1
+    fi
+    printf 'Domain: example.com\nA: 127.0.0.1\nAAAA: (none)\n' ;;
+  "dump summary") printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n' ;;
+  *) exit 1 ;;
+esac"#,
+    );
+    let text = named_config(&server, &cli, Some("socket"));
+    let mark = log.mark();
+    let bauta = start_bauta_with(dir, &text).await;
+    log.wait_for_line(
+        mark,
+        &[
+            "cannot connect to the server",
+            "Error: the first lookup fails",
+            "step=lookup",
+        ],
+    )
+    .await;
+
+    let (mut socket, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut socket, b"served").await, b"served");
+    finish(&mut socket).await;
+    let line = log
+        .wait_for_line(
+            mark,
+            &[
+                "connected to the server",
+                &format!("server=example.com:{} ", server.addr.port()),
+            ],
+        )
+        .await;
+    assert_eq!(numeric_field(&line, "failed_attempts"), 1, "{line}");
+    assert_eq!(numeric_field(&line, "refused_requests"), 0, "{line}");
+    assert!(numeric_field(&line, "failing_for_s") < 5, "{line}");
+}
+
 /// A server restarted between two requests is reached on a new connection.
 #[tokio::test]
 async fn a_restarted_server_is_reached_on_a_new_connection() {

@@ -79,7 +79,7 @@ pub struct Client {
 
 impl Client {
     /// Logs the configuration's warnings, then binds the SOCKS5 listener and the QUIC endpoint, and
-    /// logs the listener's address. No connection to the server is opened until the first request.
+    /// logs the listener's address. The first connection to the server is opened by [`Client::run`].
     ///
     /// The client's own lines are written here, under the `volto` target, so that every log filter
     /// the configuration accepts keeps them.
@@ -138,6 +138,11 @@ impl Client {
     /// Serves SOCKS5 clients until it stops, then closes every connection with H3_NO_ERROR and ends
     /// every tunnel and association.
     ///
+    /// It starts the first connection attempt at once, in a task of its own, so neither the listener
+    /// nor the first accept waits for it. Surge starts `bauta` when a request is coming, and the
+    /// request then finds the connection open, or waits for that attempt as a request waits for any
+    /// attempt in progress.
+    ///
     /// It stops when `stop` completes. Once `quiet` has completed, it also stops at the first
     /// moment when no SOCKS5 connection is open, or when nothing has been relayed in either
     /// direction for the stop's silence, and at the latest at the stop's limit. An accepted SOCKS5
@@ -148,6 +153,8 @@ impl Client {
         // Once a quiet stop is asked for: its silence, and the moment its limit ends the wait.
         let mut asked: Option<(Duration, Instant)> = None;
         let started = Instant::now();
+        let link = self.link.clone();
+        let opening = tokio::spawn(async move { link.open_at_start().await });
         tokio::pin!(stop, quiet);
         loop {
             // The arms that wait on these are polled only once asked, so the defaults are never
@@ -197,6 +204,9 @@ impl Client {
         // The listener closes first, so that a SOCKS5 client that connects during the stop is
         // refused at once, and not reset after a wait in the backlog.
         drop(self.listener);
+        // A first attempt still running ends here, so the close below does not fail it and write a
+        // failure that the stop caused.
+        opening.abort();
         // The connections close before any task is aborted. An aborted task drops its request
         // stream, and on an open connection that drop finishes the stream: the server would pass a
         // clean end to the target, and a UDP flow could leave half a capsule followed by a FIN.
