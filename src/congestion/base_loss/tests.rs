@@ -382,7 +382,8 @@ fn a_probe_reads_the_base_loss_of_the_packets_sent_while_it_held_its_window() {
 }
 
 /// A sender that goes idle in a probe ends it at the next ACK batch, long after its scheduled end.
-/// The reading still spans the probe's own time, so it is judged by the arrivals of that time.
+/// The reading still spans the probe's own time, so it is judged by the arrivals of that time. It
+/// closes two smoothed RTTs after that batch.
 #[test]
 fn a_probe_that_outlasts_its_acks_is_read_over_its_scheduled_span() {
     let t0 = Instant::now();
@@ -403,15 +404,59 @@ fn a_probe_that_outlasts_its_acks_is_read_over_its_scheduled_span() {
     ack(&mut c, late, MIN_RTT, 1_000_000, false);
     end_acks(&mut c, late, false);
     assert!(c.probe.is_none());
+    assert!(
+        c.base.open(),
+        "the batch that ended the probe does not close its reading"
+    );
     end_acks(&mut c, late + 2 * SRTT, false);
     assert_eq!(
-        c.last_closed.map(|(_, closed)| closed),
-        Some(Closed::Unverified {
-            ratio_ppm: Some(1_000_000),
-            sent_ppm: Some(1_000_000)
-        }),
+        c.last_closed,
+        Some((
+            late + 2 * SRTT,
+            Closed::Unverified {
+                ratio_ppm: Some(1_000_000),
+                sent_ppm: Some(1_000_000)
+            }
+        )),
         "as much arrived in the probe as before it"
     );
+}
+
+/// An outage inside the span outlasts the probe. The batch after it ends the probe, and quinn
+/// declares the span's packets lost after that batch, so the reading is still open to count them.
+#[test]
+fn the_losses_an_outage_reveals_after_the_probe_ended_are_read() {
+    let t0 = Instant::now();
+    let mut c = estimated(t0);
+    let t1 = t0 + ms(10_001);
+    ack(&mut c, t1, ms(120), 0, false);
+    c.on_end_acks(t1, 0, false, None);
+    let until = t1 + ms(200);
+    ack(&mut c, t1 + ms(30), MIN_RTT, 60_000, false);
+    ack(&mut c, t1 + ms(150), MIN_RTT, 40_000, false);
+    end_acks(&mut c, t1 + ms(150), false);
+
+    // The first ACK after the outage acknowledges a packet sent after the span, ends the probe,
+    // and only then are the span's packets declared lost, as quinn orders the calls.
+    let late = until + ms(2_000);
+    ack(&mut c, late, MIN_RTT, 1_200, false);
+    end_acks(&mut c, late, false);
+    assert!(c.probe.is_none());
+    c.on_congestion_event(late, until - ms(50), false, 160_000);
+    assert_eq!(
+        c.last_closed, None,
+        "the reading is open when the losses come"
+    );
+
+    end_acks(&mut c, late + 2 * SRTT - ms(1), false);
+    assert_eq!(c.last_closed, None, "not before two smoothed RTTs");
+    end_acks(&mut c, late + 2 * SRTT, false);
+    assert_eq!(
+        c.last_closed,
+        Some((late + 2 * SRTT, Closed::Dropped { cleared: false })),
+        "160 kB lost of 200 kB: an outage"
+    );
+    assert!(!c.base.has_reading());
 }
 
 #[test]

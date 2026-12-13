@@ -3,8 +3,8 @@ use std::assert_matches;
 use bytes::BytesMut;
 
 use super::*;
-use crate::h3::error::StreamError;
-use crate::h3::frame::{DATA, HEADERS, put_header};
+use crate::h3::error::{ConnectionError, StreamError};
+use crate::h3::frame::{DATA, Frame, HEADERS, put_header};
 
 // -----------------------------------------------------------------------
 // The reader over a live QUIC stream
@@ -342,6 +342,46 @@ async fn stopping_a_stream_empties_its_read_ahead() {
     assert!(reader.recv.ahead_is_empty());
 }
 
+/// A request refused after its HEADERS, with DATA behind them in the same chunk, ends as the stop
+/// says: the peer is asked to stop with the refusal's code, every later read is the end of the
+/// stream, and the DATA is never handed out.
+#[tokio::test]
+async fn a_refused_request_discards_the_data_behind_its_headers() {
+    let mut wire = BytesMut::new();
+    put_header(&mut wire, HEADERS, 2);
+    wire.extend_from_slice(&[0, 0]);
+    put_header(&mut wire, DATA, 5);
+    wire.extend_from_slice(b"hello");
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = FrameReader::on_request_stream(upload.take_recv(), BufferBudget::unshared());
+
+    assert_matches!(
+        reader.next().await,
+        Ok(Some(Item::Frame(Frame::Headers(_))))
+    );
+    assert!(
+        !reader.decoder.chunk.is_empty(),
+        "the DATA must be in the chunk the HEADERS came from"
+    );
+    reader.stop(Code::H3_REQUEST_REJECTED);
+    assert!(
+        reader.decoder.chunk.is_empty(),
+        "the stop discards the DATA"
+    );
+
+    for _ in 0..2 {
+        let again = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("a read after stop must be answered at once");
+        assert_matches!(again, Ok(None), "the DATA must not be handed out");
+    }
+    let stopped = tokio::time::timeout(loopback::TIMEOUT, upload.send.stopped())
+        .await
+        .expect("the stop must reach the peer")
+        .expect("the connection is still up");
+    assert_eq!(stopped, Some(crate::h3::varint(Code::H3_REQUEST_REJECTED)));
+}
+
 /// Reads DATA items until `expected` bytes have come out, and returns them.
 async fn read_bytes(reader: &mut FrameReader, expected: usize) -> Vec<u8> {
     let mut delivered = Vec::new();
@@ -467,6 +507,30 @@ async fn the_end_of_the_connection_wakes_a_parked_read() {
     );
 }
 
+/// A lost connection is the answer to every later read, with the peer's close each time.
+#[tokio::test]
+async fn a_lost_connection_is_reported_on_every_later_read() {
+    let (wire, payload) = loopback::numbered_frames(1, 100);
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    upload
+        .client
+        .close(crate::h3::varint(Code::H3_INTERNAL_ERROR), b"");
+    for _ in 0..2 {
+        let again = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("the end of the connection must be answered");
+        assert_matches!(
+            again,
+            Err(Error::Stream(StreamError::Connection(ConnectionError::ApplicationClose { code })))
+                if code == Code::H3_INTERNAL_ERROR,
+            "every read must report the peer's close, got {again:?}"
+        );
+    }
+}
+
 /// A read after `stop` is answered at once with the end of the stream. quinn drops a stopped
 /// stream's waker without waking it, so a read that waited on quinn would wait for ever.
 #[tokio::test]
@@ -501,6 +565,41 @@ async fn a_read_after_stop_inside_a_frame_is_the_end_of_the_stream() {
             .await
             .expect("a read after stop must be answered at once");
         assert_matches!(again, Ok(None), "a stopped stream has nothing to read");
+    }
+}
+
+/// A stop after the peer's reset keeps the reset as the answer to every later read: the stream had
+/// already ended when this side stopped it.
+#[tokio::test]
+async fn a_stop_after_a_reset_keeps_the_reset() {
+    let (wire, payload) = loopback::numbered_frames(1, 100);
+    let mut upload = loopback::Upload::start(&wire).await;
+    let mut reader = tunnel_reader(upload.take_recv());
+    assert_eq!(read_bytes(&mut reader, payload.len()).await, payload);
+
+    upload
+        .send
+        .reset(crate::h3::varint(Code::H3_REQUEST_CANCELLED))
+        .expect("reset the request stream");
+    upload.settle().await;
+    let first = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+        .await
+        .expect("the reset must be answered at once");
+    assert_matches!(
+        first,
+        Err(Error::Stream(StreamError::RemoteTerminate { code })) if code.value() == 0x10c
+    );
+
+    reader.stop(Code::H3_INTERNAL_ERROR);
+    for _ in 0..2 {
+        let again = tokio::time::timeout(loopback::TIMEOUT, reader.next())
+            .await
+            .expect("a read after stop must be answered at once");
+        assert_matches!(
+            again,
+            Err(Error::Stream(StreamError::RemoteTerminate { code })) if code.value() == 0x10c,
+            "every read must still report the peer's reset, got {again:?}"
+        );
     }
 }
 

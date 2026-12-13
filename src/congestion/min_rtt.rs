@@ -185,6 +185,7 @@ impl Bbr {
                 self.min_rtt = Some((min, now));
                 self.low = LowSamples::default();
                 self.probe = None;
+                self.base.probe_ended(now);
                 return true;
             }
             _ => {}

@@ -27,8 +27,9 @@
 //! there would take in the idle time and the first flight after it and pass the arrival test below
 //! whatever the path did. quinn reports a loss detection pass as one congestion event with the send
 //! time of the newest packet it found lost, so a pass counts whole when that packet was sent in the
-//! span. The reading closes [`CLOSE_RTTS`] smoothed RTTs after the span, and the next probe waits
-//! for it to close. [`Closed`] lists what a closed reading can come to.
+//! span. The reading closes [`CLOSE_RTTS`] smoothed RTTs after the later of the span's end and the
+//! ACK batch that ended the probe, for the reason [`BaseLoss::close`] gives, and the next probe
+//! waits for it to close. [`Closed`] lists what a closed reading can come to.
 //!
 //! A probe that counted fewer than [`READING_PACKETS`] is not dropped: its bytes are carried into
 //! the next probe's, and the reading completes at the probe where the sum reaches them. A probe at
@@ -82,8 +83,8 @@ pub(super) const READINGS: usize = 4;
 /// reading of 100 packets at a quarter lost has a standard error of about 0.04.
 pub(super) const READING_PACKETS: u64 = 100;
 
-/// How many smoothed RTTs after the probe was due to end a reading closes. Our own value. A packet
-/// sent just before that is acknowledged one round trip later or declared lost
+/// How many smoothed RTTs after its probe ended a reading closes ([`BaseLoss::close`]). Our own
+/// value. A packet of the span is acknowledged one round trip after it was sent or declared lost
 /// [`super::LOSS_DELAY_EXTRA_PERMILLE`] of a round trip after that, and the second round trip
 /// leaves room for a queue.
 const CLOSE_RTTS: u32 = 2;
@@ -218,6 +219,8 @@ struct Reading {
     from: Instant,
     /// When the probe was due to end, however late the ACK batch that ends it.
     until: Instant,
+    /// What the close counts from: `until`, or the ACK batch that ended the probe when it is later.
+    ended: Instant,
     /// Bytes acknowledged of the packets sent in between.
     acked: u64,
     /// Bytes lost of the packets sent in between.
@@ -303,6 +306,7 @@ impl BaseLoss {
         self.before = Some(Reading {
             from: now.checked_sub(span).unwrap_or(now),
             until: now,
+            ended: now,
             acked: 0,
             lost: 0,
         });
@@ -314,9 +318,17 @@ impl BaseLoss {
         self.reading = Some(Reading {
             from,
             until,
+            ended: until,
             acked: 0,
             lost: 0,
         });
+    }
+
+    /// Records that the ACK batch at `now` ended the probe of the reading in progress.
+    pub(super) fn probe_ended(&mut self, now: Instant) {
+        if let Some(reading) = &mut self.reading {
+            reading.ended = reading.until.max(now);
+        }
     }
 
     /// Counts an acknowledged packet sent at `sent`.
@@ -351,14 +363,17 @@ impl BaseLoss {
         }
     }
 
-    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the probe was due to end. The ACK
-    /// batch that closes it has ended the probe first. A reading completes at `least` bytes.
-    /// [`Closed`] lists the outcomes.
+    /// Closes the reading [`CLOSE_RTTS`] smoothed RTTs after the later of the probe's scheduled end
+    /// and the ACK batch that ended the probe ([`Self::probe_ended`]). quinn-proto calls
+    /// `Controller::on_end_acks` for an ACK frame before it runs the loss detection that frame
+    /// triggers (`Connection::on_ack_received`), so the losses of a span that an outage outlasted
+    /// arrive after the batch that ends its probe. A reading completes at `least` bytes. [`Closed`]
+    /// lists the outcomes.
     pub(super) fn close(&mut self, now: Instant, srtt: Duration, least: u64) -> Closed {
         let Some(reading) = self.reading else {
             return Closed::No;
         };
-        if now < reading.until + srtt * CLOSE_RTTS {
+        if now < reading.ended + srtt * CLOSE_RTTS {
             return Closed::No;
         }
         self.reading = None;

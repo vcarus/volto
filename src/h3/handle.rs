@@ -173,7 +173,8 @@ pub(crate) struct Shared {
     peer_datagrams: Arc<AtomicBool>,
     /// Whether the peer's SETTINGS enabled extended CONNECT (RFC 8441 §3).
     ///
-    /// Both roles write it when the peer's SETTINGS carry the value 1. Only the client reads it.
+    /// Both roles write it from the peer's SETTINGS, true for the value 1 and false otherwise. Only
+    /// the client reads it.
     /// Its own `Arc` because every [`PeerSettings`] holds it.
     peer_connect_protocol: Arc<AtomicBool>,
     /// Whether the peer's SETTINGS carried `SETTING_VOLTO_FEC = 1`. Its own `Arc` because every
