@@ -37,8 +37,9 @@
 //!
 //! # The server
 //!
-//! [`Obfuscated::server`] sits between the runtime's socket and the SNI gate, so the gate and quinn
-//! see unmasked datagrams. It judges each datagram by its first packet alone. Its one state is the
+//! [`Obfuscated::server`] sits between the layer of `super::unbatch` over the runtime's socket and
+//! the SNI gate, so it receives one datagram per buffer, and the gate and quinn see unmasked
+//! datagrams. It judges each datagram by its first packet alone. Its one state is the
 //! set of first datagrams it admitted, which the next section describes. A received datagram is
 //! plain when its first packet is a version 1 long header, or a short header addressed to a
 //! connection ID the server's own generator made. Otherwise its first [`HEAD_LEN`] bytes are

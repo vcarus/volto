@@ -26,7 +26,7 @@ pub use fec::{FecReceiving, fec_messages};
 pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;
 #[doc(hidden)]
-pub use seam::{ClientSender, Fec, Order, ReceiveStack};
+pub use seam::{ClientSender, Fec, ReceiveStack};
 pub use server::Server;
 pub use socket::FD_HEADROOM;
 pub use transport::{

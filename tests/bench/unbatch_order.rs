@@ -1,12 +1,14 @@
-//! The receive cost of the order of the server's socket layers (D151): `unbatch` at the top, as
-//! `Server::bind` builds the stack today, against `unbatch` directly over the socket.
+//! The receive cost of the server's socket layers in their order (D151): `unbatch` directly over
+//! the socket, the mask with FEC over it, the gate over the mask. The stack with `unbatch` at the
+//! top is gone from the tree, so each cell is printed beside the figures run 49131130787 measured
+//! for both orders on the two Linux runners.
 //!
-//! Both stacks are built by `volto::quic::ReceiveStack` from the constructors `Server::bind` calls,
-//! over a stand-in for the kernel's socket that returns what a Linux kernel with GRO returns under
+//! The stack is built by `volto::quic::ReceiveStack` in the order `Server::bind` builds it, over a
+//! stand-in for the kernel's socket that returns what a Linux kernel with GRO returns under
 //! load: per call [`BATCH_SIZE`] buffers, each [`SEGMENTS`] datagrams of one size joined, with
 //! `stride` set to that size. The consumer stands in for quinn's endpoint driver
 //! (`RecvState::poll_socket` in quinn 0.11.12): [`BATCH_SIZE`] buffers of [`QUINN_SLOT`] bytes,
-//! because the top of both stacks answers 1 to `max_receive_segments`, polled again after every
+//! because the top of the stack answers 1 to `max_receive_segments`, polled again after every
 //! `Ready`, reading the first bytes of each datagram.
 //!
 //! Every datagram is a short-header packet of an established connection. Each layer takes its
@@ -43,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use volto::gate::{Names, Policy};
-use volto::quic::{ClientSender, Fec, Order, ReceiveStack};
+use volto::quic::{ClientSender, Fec, ReceiveStack};
 use volto::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
 use volto::quicapi::{
     self, AsyncUdpSocket, ConnectionIdGenerator, HashedConnectionIdGenerator, UdpPoller,
@@ -308,7 +310,66 @@ const CASES: [Case; 5] = [
     },
 ];
 
-const ORDERS: [(Order, &str); 2] = [(Order::Today, "today"), (Order::UnbatchedFirst, "new")];
+/// What run 49131130787 measured on one runner for one datagram size, in ns per datagram: the
+/// quinn floor, and for each of [`CASES`] the stack with `unbatch` at the top (`today` then) and
+/// the stack with `unbatch` over the socket before the FEC layer was simplified (`new` then).
+struct Logged {
+    arch: &'static str,
+    wire: usize,
+    quinn: f64,
+    cases: [(f64, f64); 5],
+}
+
+const LOGGED: [Logged; 4] = [
+    Logged {
+        arch: "aarch64",
+        wire: 1200,
+        quinn: 1275.4,
+        cases: [
+            (41.2, 40.2),
+            (49.0, 49.5),
+            (91.4, 90.3),
+            (91.3, 90.9),
+            (371.5, 363.8),
+        ],
+    },
+    Logged {
+        arch: "aarch64",
+        wire: 80,
+        quinn: 545.7,
+        cases: [
+            (10.2, 10.3),
+            (16.5, 18.0),
+            (60.2, 64.9),
+            (60.2, 65.3),
+            (199.6, 261.6),
+        ],
+    },
+    Logged {
+        arch: "x86_64",
+        wire: 1200,
+        quinn: 1086.8,
+        cases: [
+            (37.0, 37.8),
+            (44.2, 46.8),
+            (101.9, 102.3),
+            (101.8, 101.6),
+            (336.8, 345.2),
+        ],
+    },
+    Logged {
+        arch: "x86_64",
+        wire: 80,
+        quinn: 559.5,
+        cases: [
+            (11.8, 11.8),
+            (19.1, 20.5),
+            (72.7, 81.2),
+            (72.5, 79.6),
+            (220.5, 263.7),
+        ],
+    },
+];
 
 /// The gate's policy: off, or what production runs, an ECH key with `require_ech` on.
 fn policy(on: bool) -> Policy {
@@ -344,7 +405,7 @@ struct Built {
     quic: Vec<u8>,
 }
 
-fn build(case: &Case, order: Order, wire: usize, counting: bool) -> Built {
+fn build(case: &Case, wire: usize, counting: bool) -> Built {
     let kernel = Arc::new(Kernel {
         wire,
         fill: Mutex::new(Fill {
@@ -368,7 +429,6 @@ fn build(case: &Case, order: Order, wire: usize, counting: bool) -> Built {
     };
     let stack = ReceiveStack::build(
         kernel.clone(),
-        order,
         case.mask,
         case.fec,
         policy(case.gate),
@@ -489,10 +549,10 @@ struct Counts {
 }
 
 /// Counts the calls into each layer over 8 kernel batches, checking every datagram quinn receives.
-fn count(case: &Case, order: Order, wire: usize) -> Counts {
+fn count(case: &Case, wire: usize) -> Counts {
     const BATCHES: u64 = 8;
     let batch = u64::try_from(BATCH_SIZE * SEGMENTS).expect("small");
-    let built = build(case, order, wire, true);
+    let built = build(case, wire, true);
     let (got, calls) =
         Quinn::new().receive(&*built.stack.top(), BATCHES * batch, Some(&built.quic));
     assert_eq!(got, BATCHES * batch);
@@ -510,11 +570,8 @@ fn count(case: &Case, order: Order, wire: usize) -> Counts {
     let kernel = built.kernel.calls.load(Ordering::Relaxed);
     // The gate takes its lock once in every call in which the layer under it returned `Ready`
     // (`Gate::poll_recv`, when the policy is on, the gate is not closed and nothing is released).
-    let under_gate = match (order, case.mask) {
-        (_, true) => layer("mask").map(|c| c.ready.load(Ordering::Relaxed)),
-        (Order::Today, false) => Some(kernel),
-        (Order::UnbatchedFirst, false) => layer("unbatch").map(|c| c.ready.load(Ordering::Relaxed)),
-    };
+    let under_gate =
+        layer(if case.mask { "mask" } else { "unbatch" }).map(|c| c.ready.load(Ordering::Relaxed));
     Counts {
         quinn: per(calls),
         unbatch: calls_of("unbatch"),
@@ -755,8 +812,9 @@ async fn quinn_reference(wire: usize, datagrams: u64) -> (Vec<f64>, usize) {
 // The benchmark
 // ---------------------------------------------------------------------------
 
-/// The receive cost per datagram of each order of the server's socket layers, with the calls into
-/// each layer and the gate's lock acquisitions per 2048 datagrams, beside quinn's own cost.
+/// The receive cost per datagram of the server's socket layers, with the calls into each layer and
+/// the gate's lock acquisitions per 2048 datagrams, beside quinn's own cost and the figures of run
+/// 49131130787 for both orders.
 ///
 /// Every figure but the stand-in's is wall time on one thread with the stand-in's own time taken
 /// out, so it is CPU time of the layers and of the consumer's loop.
@@ -779,7 +837,9 @@ async fn bench_unbatch_order() {
     println!(
         "bench unbatch_order: ns/dgram is the minimum over the repetitions, spread is (max - \
          min) / min; stand-in is the time inside the kernel stand-in, which every other figure \
-         leaves out; calls and gate locks are per 2048 datagrams"
+         leaves out; calls and gate locks are per 2048 datagrams; \"then\" is run 49131130787's \
+         ns/dgram on that runner, unbatch at the top / unbatch over the socket before FEC took \
+         one datagram per buffer"
     );
 
     for wire in SIZES {
@@ -790,11 +850,22 @@ async fn bench_unbatch_order() {
              frames not processed), {length}-byte 1-RTT datagrams: {quinn_min:.1} ns/dgram, \
              spread {quinn_spread:.1}%"
         );
+        let logged = |arch: &str| {
+            LOGGED
+                .iter()
+                .find(|logged| logged.arch == arch && logged.wire == wire)
+                .expect("both runners logged both sizes")
+        };
+        let (arm, x86) = (logged("aarch64"), logged("x86_64"));
         println!(
-            "bench unbatch_order {wire} B: {:<32} {:>5} {:>9} {:>7} {:>9} {:>9} | {:>6} {:>7} \
-             {:>6} {:>6} {:>6} {:>10}",
+            "bench unbatch_order {wire} B: run 49131130787 quinn floor: aarch64 {:.1}, x86_64 {:.1} \
+             ns/dgram",
+            arm.quinn, x86.quinn
+        );
+        println!(
+            "bench unbatch_order {wire} B: {:<32} {:>9} {:>7} {:>9} {:>9} | {:>6} {:>7} {:>6} \
+             {:>6} {:>6} {:>10} | {:>15} {:>15}",
             "case",
-            "order",
             "ns/dgram",
             "spread",
             "Mdgram/s",
@@ -805,50 +876,41 @@ async fn bench_unbatch_order() {
             "mask",
             "kernel",
             "gate locks",
+            "aarch64 then",
+            "x86_64 then",
         );
-        for case in &CASES {
-            let built: Vec<Built> = ORDERS
-                .iter()
-                .map(|&(order, _)| build(case, order, wire, false))
-                .collect();
-            let mut quinns: Vec<Quinn> = ORDERS.iter().map(|_| Quinn::new()).collect();
-            let mut figures = vec![(Vec::new(), Vec::new()); ORDERS.len()];
-            // One warm-up, then the repetitions, the two orders taking turns within each.
+        for (index, case) in CASES.iter().enumerate() {
+            let built = build(case, wire, false);
+            let mut quinn = Quinn::new();
+            let (mut layers, mut kernels) = (Vec::new(), Vec::new());
+            // One warm-up, then the repetitions.
             for rep_index in 0..=REPS {
-                for (index, built) in built.iter().enumerate() {
-                    let (layers, kernel) = rep(built, &mut quinns[index], datagrams);
-                    if rep_index > 0 {
-                        figures[index].0.push(layers);
-                        figures[index].1.push(kernel);
-                    }
+                let (layer, kernel) = rep(&built, &mut quinn, datagrams);
+                if rep_index > 0 {
+                    layers.push(layer);
+                    kernels.push(kernel);
                 }
             }
-            let mut mins = Vec::new();
-            for (index, &(order, name)) in ORDERS.iter().enumerate() {
-                let (min, spread) = min_spread(&figures[index].0);
-                let (kernel, _) = min_spread(&figures[index].1);
-                let counts = count(case, order, wire);
-                println!(
-                    "bench unbatch_order {wire} B: {:<32} {name:>5} {min:>9.1} {spread:>6.1}% \
-                     {:>9.2} {kernel:>9.1} | {:>6.0} {:>7.0} {:>6.0} {:>6.0} {:>6.0} {:>10.0}",
-                    case.name,
-                    1e3 / min,
-                    counts.quinn,
-                    counts.unbatch,
-                    counts.gate,
-                    counts.mask,
-                    counts.kernel,
-                    counts.gate_locks,
-                );
-                mins.push(min);
-            }
-            let delta = mins[1] - mins[0];
+            let (min, spread) = min_spread(&layers);
+            let (kernel, _) = min_spread(&kernels);
+            let counts = count(case, wire);
+            let then = |logged: &Logged| {
+                let (today, new) = logged.cases[index];
+                format!("{today:.1} / {new:.1}")
+            };
             println!(
-                "bench unbatch_order {wire} B: {:<32} new - today {delta:+.1} ns/dgram, \
-                 {:+.1}% of the quinn floor, {:+.1}% of the quinn floor plus today's layers",
+                "bench unbatch_order {wire} B: {:<32} {min:>9.1} {spread:>6.1}% {:>9.2} \
+                 {kernel:>9.1} | {:>6.0} {:>7.0} {:>6.0} {:>6.0} {:>6.0} {:>10.0} | {:>15} {:>15}",
                 case.name,
-                delta / quinn_min * 100.0,
-                delta / (quinn_min + mins[0]) * 100.0,
+                1e3 / min,
+                counts.quinn,
+                counts.unbatch,
+                counts.gate,
+                counts.mask,
+                counts.kernel,
+                counts.gate_locks,
+                then(arm),
+                then(x86),
             );
         }
     }

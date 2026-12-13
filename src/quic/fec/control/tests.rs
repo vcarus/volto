@@ -622,8 +622,12 @@ async fn protected_pair(
             .wrap_udp_socket(socket)
             .expect("the runtime's socket")
     };
-    let (masked, own) =
-        Obfuscated::server(socket(), keys.clone(), Some(flows.clone())).expect("the layer");
+    let (masked, own) = Obfuscated::server(
+        crate::quic::unbatch::unbatched(socket()),
+        keys.clone(),
+        Some(flows.clone()),
+    )
+    .expect("the layer");
     let server = quicapi::Endpoint::new_with_abstract_socket(
         crate::quic::cid::endpoint_config(Some(own)),
         Some(server_config),

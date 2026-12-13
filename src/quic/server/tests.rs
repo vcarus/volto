@@ -463,3 +463,269 @@ async fn a_handshake_the_client_refused_never_completed() {
     let quic = ended_handshake(&bound, client_trusting(&other.cert)).await;
     assert!(completed(&quic).is_none());
 }
+
+/// The server's socket layers as `layered` builds them, over a stand-in for a kernel socket that
+/// joins datagrams.
+mod stack {
+    use std::collections::VecDeque;
+    use std::fmt;
+    use std::io::{self, IoSliceMut};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Context, Waker};
+
+    use super::*;
+    use crate::fec::MAX_DATAGRAM;
+    use crate::gate::{Names, Policy};
+    use crate::quic::fec::TRAILER_LEN;
+    use crate::quicapi::udp::{BATCH_SIZE, RecvMeta, Transmit};
+    use crate::quicapi::{
+        AsyncUdpSocket, ConnectionIdGenerator, HashedConnectionIdGenerator, UdpPoller,
+    };
+
+    const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+    const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+
+    /// The most datagrams the stand-in joins into one buffer.
+    const SEGMENTS: usize = 8;
+
+    /// quinn's buffers over a socket that answers 1 segment: its default `max_udp_payload_size`.
+    const QUINN: usize = 1472;
+
+    /// A socket that records what it sends, and receives what a test queues as GRO joins it: in
+    /// each buffer a run of up to [`SEGMENTS`] datagrams of one length, the last of which may be
+    /// shorter, one buffer for each the caller passes. `polls` counts its receive calls.
+    #[derive(Default)]
+    struct Kernel {
+        sent: Mutex<Vec<Vec<u8>>>,
+        incoming: Mutex<VecDeque<Vec<u8>>>,
+        polls: AtomicUsize,
+    }
+
+    impl fmt::Debug for Kernel {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("Kernel")
+        }
+    }
+
+    impl AsyncUdpSocket for Kernel {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unimplemented!("the test polls by hand")
+        }
+
+        fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+            assert_eq!(transmit.segment_size, None, "one datagram per transmit");
+            self.sent
+                .lock()
+                .expect("the record")
+                .push(transmit.contents.to_vec());
+            Ok(())
+        }
+
+        fn poll_recv(
+            &self,
+            _: &mut Context,
+            bufs: &mut [IoSliceMut<'_>],
+            metas: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            let mut incoming = self.incoming.lock().expect("the queue");
+            let mut count = 0;
+            for (buf, meta) in bufs.iter_mut().zip(metas.iter_mut()) {
+                let Some(first) = incoming.pop_front() else {
+                    break;
+                };
+                let stride = first.len();
+                let mut run = first;
+                for joined in 1..SEGMENTS {
+                    match incoming.front() {
+                        Some(next)
+                            if next.len() <= stride && run.len() + next.len() <= buf.len() =>
+                        {
+                            let next = incoming.pop_front().expect("the front");
+                            let shorter = next.len() < stride;
+                            run.extend_from_slice(&next);
+                            if shorter || joined + 1 == SEGMENTS {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                assert!(run.len() <= buf.len(), "the buffer holds the run");
+                buf[..run.len()].copy_from_slice(&run);
+                *meta = RecvMeta {
+                    addr: CLIENT,
+                    len: run.len(),
+                    stride,
+                    ..RecvMeta::default()
+                };
+                count += 1;
+            }
+            if count == 0 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(count))
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SERVER)
+        }
+
+        fn max_receive_segments(&self) -> usize {
+            SEGMENTS
+        }
+    }
+
+    /// `len` bytes of a short header addressed to `cid`, numbered `n` after it.
+    fn short_header(len: usize, cid: &[u8], n: usize) -> Vec<u8> {
+        let mut bytes = vec![0x41];
+        bytes.extend_from_slice(cid);
+        bytes.extend_from_slice(&u32::try_from(n).expect("fits").to_be_bytes());
+        bytes.extend((0..len - bytes.len()).map(|i| (i * 7 + n).to_le_bytes()[0]));
+        bytes
+    }
+
+    /// What the server's stack does with joined buffers, with the mask when `mask` is set, the
+    /// layer of `fec` when `fec` is, and one flow when `flow` is.
+    ///
+    /// Every datagram the client sent comes up once and in order, each an entry of its own, and a
+    /// repair as an entry of no bytes. A call of quinn's makes at most one receive call of the
+    /// kernel, and the kernel is asked once for each [`BATCH_SIZE`] buffers it fills, then once
+    /// more for its `Pending`.
+    async fn delivers_each_once_in_order(mask: bool, fec: bool, flow: bool) {
+        let keys = mask.then(|| Arc::new(obfuscation::Keys::derive(&[9; 32])));
+        let flows = keys
+            .as_ref()
+            .filter(|_| fec)
+            .map(|keys| Flows::new(keys.clone(), MAX_DATAGRAM + TRAILER_LEN));
+        let assigned = flows
+            .as_ref()
+            .filter(|_| flow)
+            .map(|flows| flows.assign().expect("a free number"));
+        let kernel = Arc::new(Kernel::default());
+        let expected = Expected::new(Policy::new(Names::new(&[]), None, false));
+        let (top, own) =
+            layered(kernel.clone(), keys.as_ref(), flows, expected).expect("the stack");
+        assert_eq!(top.max_receive_segments(), 1);
+
+        let wire = Arc::new(Kernel::default());
+        let joined = assigned.as_ref().map(|assigned| {
+            let keys = keys.clone().expect("the mask");
+            let flows = Flows::new(keys, MAX_DATAGRAM + TRAILER_LEN);
+            let joined = flows
+                .join(assigned.number(), assigned.salt())
+                .expect("the number");
+            joined.set_peer(SERVER);
+            joined.set_repairs(8);
+            (flows, joined)
+        });
+        let client: Arc<dyn AsyncUdpSocket> = match &keys {
+            None => wire.clone(),
+            Some(keys) => Arc::new(obfuscation::Obfuscated::client(
+                unbatch::unbatched(wire.clone()),
+                keys.clone(),
+                joined.as_ref().map(|(flows, _)| flows.clone()),
+            )),
+        };
+        let cid = own.map_or_else(
+            || vec![0x5a; 8],
+            |key| HashedConnectionIdGenerator::from_key(key).generate_cid()[..].to_vec(),
+        );
+        // Runs of one length up to more than the kernel joins, some with a shorter last.
+        let mut sent = Vec::new();
+        for run in 0..40 {
+            let len = 100 + (run * 211) % 1300;
+            for n in 0..=(run % 11) {
+                let len = if n == 9 { len / 2 + 20 } else { len };
+                let datagram = short_header(len, &cid, sent.len());
+                client
+                    .try_send(&Transmit {
+                        destination: SERVER,
+                        ecn: None,
+                        contents: &datagram,
+                        segment_size: None,
+                        src_ip: None,
+                    })
+                    .expect("the send");
+                sent.push(datagram);
+            }
+        }
+        let on_wire = std::mem::take(&mut *wire.sent.lock().expect("the record"));
+        let repairs = joined.as_ref().map_or(0, |(_, joined)| {
+            usize::try_from(joined.tally().counts().repairs_sent).expect("fits")
+        });
+        assert_eq!(on_wire.len(), sent.len() + repairs);
+        if flow {
+            assert!(repairs > 0, "the client sent repairs");
+        }
+        let buffers = buffers(&on_wire);
+        assert!(buffers < on_wire.len(), "the kernel joins datagrams");
+        kernel.incoming.lock().expect("the queue").extend(on_wire);
+
+        let mut storage = vec![0; QUINN * BATCH_SIZE];
+        let mut cx = Context::from_waker(Waker::noop());
+        let (mut received, mut empty) = (Vec::new(), 0);
+        loop {
+            let polls = kernel.polls.load(Ordering::Relaxed);
+            let mut chunks = storage.chunks_mut(QUINN);
+            let mut bufs: [IoSliceMut<'_>; BATCH_SIZE] =
+                std::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
+            let mut metas = [RecvMeta::default(); BATCH_SIZE];
+            let poll = top.poll_recv(&mut cx, &mut bufs, &mut metas);
+            assert!(kernel.polls.load(Ordering::Relaxed) <= polls + 1);
+            let Poll::Ready(count) = poll else {
+                break;
+            };
+            let count = count.expect("the receive");
+            assert!((1..=BATCH_SIZE).contains(&count));
+            for (meta, buf) in metas.iter().zip(&bufs).take(count) {
+                assert_eq!(meta.stride, meta.len, "one datagram per entry");
+                assert_eq!(meta.addr, CLIENT);
+                if meta.len == 0 {
+                    empty += 1;
+                } else {
+                    received.push(buf[..meta.len].to_vec());
+                }
+            }
+        }
+        assert!(received == sent, "each once and in order");
+        assert_eq!(empty, repairs, "a repair is an entry of no bytes");
+        assert_eq!(
+            kernel.polls.load(Ordering::Relaxed),
+            buffers.div_ceil(BATCH_SIZE) + 1,
+            "the kernel is asked once per full batch, then for its Pending"
+        );
+    }
+
+    /// How many buffers [`Kernel`] fills with `datagrams`.
+    fn buffers(datagrams: &[Vec<u8>]) -> usize {
+        let mut buffers = 0;
+        let mut rest = datagrams.iter().map(Vec::len).peekable();
+        while let Some(stride) = rest.next() {
+            buffers += 1;
+            for joined in 1..SEGMENTS {
+                match rest.peek() {
+                    Some(&next) if next <= stride => {
+                        rest.next();
+                        if next < stride || joined + 1 == SEGMENTS {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        buffers
+    }
+
+    #[tokio::test]
+    async fn joined_buffers_come_up_once_and_in_order_through_the_real_order() {
+        delivers_each_once_in_order(false, false, false).await;
+        delivers_each_once_in_order(true, false, false).await;
+        delivers_each_once_in_order(true, true, false).await;
+        delivers_each_once_in_order(true, true, true).await;
+    }
+}

@@ -1,10 +1,11 @@
-//! The server's receive stack in either order of its layers, for the benchmark of that order in
+//! The server's receive stack, for the benchmark of the order of its layers in
 //! `tests/bench/unbatch_order.rs`.
 //!
 //! Every item here exists for that benchmark. It is public and hidden, and `crate::quic`
-//! re-exports it, so its path is `volto::quic::ReceiveStack`. The stack is built from the
-//! constructors `Server::bind` calls, over a socket the caller gives in place of the runtime's,
-//! and nothing about how the server is wired changes.
+//! re-exports it, so its path is `volto::quic::ReceiveStack`. The stack is built in the order
+//! `super::server::layered` builds it, from the same constructors, over a socket the caller gives
+//! in place of the runtime's, with a caller's wrapper around each layer, and nothing about how the
+//! server is wired changes.
 
 use std::any::Any;
 use std::io;
@@ -24,17 +25,6 @@ use crate::quicapi::udp::Transmit;
 
 /// The obfuscation key both ends of the stack use.
 const KEY: [u8; OBFUSCATION_KEY_LEN] = [7; OBFUSCATION_KEY_LEN];
-
-/// Where the layer of `unbatch` sits.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Order {
-    /// As `Server::bind` builds it today: the mask with FEC over the runtime's socket, the gate over
-    /// the mask, and `unbatch` over the gate.
-    Today,
-    /// `unbatch` over the runtime's socket, the mask with FEC over it, and the gate over the mask.
-    UnbatchedFirst,
-}
 
 /// What forward error correction the stack has. It needs the mask, as the server's configuration
 /// does.
@@ -63,8 +53,9 @@ pub struct ReceiveStack {
 }
 
 impl ReceiveStack {
-    /// The stack over `kernel` in `order`, with the mask when `mask` is set and the FEC of `fec`,
-    /// and the gate judging under `policy`.
+    /// The stack over `kernel`, with the mask when `mask` is set and the FEC of `fec`, and the gate
+    /// judging under `policy`: `unbatch` over `kernel`, the mask with FEC over it, and the gate
+    /// over the mask.
     ///
     /// `shim` is called on each layer as it is built, with the layer's name (`mask`, `gate` or
     /// `unbatch`), and what it returns is what the next layer is built over. A caller that counts
@@ -74,7 +65,6 @@ impl ReceiveStack {
     /// With a flow, this needs a tokio runtime, which the flow's timer is spawned on.
     pub fn build(
         kernel: Arc<dyn AsyncUdpSocket>,
-        order: Order,
         mask: bool,
         fec: Fec,
         policy: Policy,
@@ -105,17 +95,8 @@ impl ReceiveStack {
                 }
             })
         };
-        let top = match order {
-            Order::Today => {
-                let socket = masked(kernel)?;
-                let gate = shim(Arc::new(Gate::new(socket, expected)), "gate");
-                shim(unbatched(gate), "unbatch")
-            }
-            Order::UnbatchedFirst => {
-                let socket = masked(shim(unbatched(kernel), "unbatch"))?;
-                shim(Arc::new(Gate::new(socket, expected)), "gate")
-            }
-        };
+        let socket = masked(shim(unbatched(kernel), "unbatch"))?;
+        let top = shim(Arc::new(Gate::new(socket, expected)), "gate");
         Ok(Self {
             top,
             keys,

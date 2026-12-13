@@ -1,4 +1,4 @@
-//! The datagrams a layer hands up outside the buffers they arrived in.
+//! The recovered datagrams a layer hands up outside the buffers of the datagrams that arrived.
 
 use std::collections::VecDeque;
 use std::io::IoSliceMut;
@@ -10,14 +10,9 @@ use crate::quicapi::udp::RecvMeta;
 /// 188 KiB, as many as a decoder's ring holds.
 pub(super) const RECOVERED: usize = 128;
 
-/// Datagrams waiting for a receive slot, one per slot.
-///
-/// Those that arrived and did not fit the shape of their buffer are never dropped. They are at
-/// most as many as one call's buffers held, because the layer polls its inner socket only when the
-/// queue is empty, and they go first.
+/// Recovered datagrams waiting for a receive slot, one per slot.
 #[derive(Default)]
 pub(super) struct Queue {
-    arrived: VecDeque<Queued>,
     recovered: VecDeque<Queued>,
 }
 
@@ -28,12 +23,7 @@ struct Queued {
 
 impl Queue {
     pub(super) fn is_empty(&self) -> bool {
-        self.arrived.is_empty() && self.recovered.is_empty()
-    }
-
-    /// Queues `bytes`, which arrived as `meta` says.
-    pub(super) fn arrived(&mut self, meta: &RecvMeta, bytes: &[u8]) {
-        self.arrived.push_back(queued(*meta, bytes));
+        self.recovered.is_empty()
     }
 
     /// Queues `bytes`, recovered as from `meta`'s address, dropping the oldest at the bound.
@@ -45,9 +35,9 @@ impl Queue {
     }
 
     /// Moves queued datagrams into the free slots and returns how many slots are filled. The
-    /// first `count` hold what the socket gave, and those it left empty are free too. A datagram
-    /// longer than its slot's buffer is dropped, which a buffer quinn sized for its largest
-    /// datagram never makes happen.
+    /// first `count` hold what the socket gave, and those left as entries of no bytes are free too.
+    /// A datagram longer than its slot's buffer is dropped, which a buffer quinn sized for its
+    /// largest datagram never makes happen.
     pub(super) fn deliver(
         &mut self,
         bufs: &mut [IoSliceMut<'_>],
@@ -60,11 +50,7 @@ impl Queue {
                 continue;
             }
             let delivered = loop {
-                let Some(next) = self
-                    .arrived
-                    .pop_front()
-                    .or_else(|| self.recovered.pop_front())
-                else {
+                let Some(next) = self.recovered.pop_front() else {
                     return filled;
                 };
                 if let Some(room) = buf.get_mut(..next.bytes.len()) {
