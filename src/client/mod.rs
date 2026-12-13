@@ -203,7 +203,15 @@ impl Client {
         self.link.close();
         tunnels.shutdown().await;
         self.link.closed().await;
-        info!(log_id = "9fl3u4f6", "bauta stopped");
+        // A run of failures still going at the stop: no attempt has succeeded since it began.
+        let outage = self.link.outage().await;
+        let failed_attempts = outage.map(|outage| outage.attempts);
+        let refused_requests = outage.map(|outage| outage.refused);
+        let failing_for_s = outage.map(|outage| outage.seconds());
+        info!(
+            log_id = "9fl3u4f6",
+            failed_attempts, refused_requests, failing_for_s, "bauta stopped"
+        );
     }
 }
 

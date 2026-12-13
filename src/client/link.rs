@@ -21,11 +21,11 @@
 //! attempt names that address, which moves the endpoint only after a failed fallback (`quic::nw`).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{debug, error, info};
@@ -37,6 +37,7 @@ use crate::h3api::{self, ClientConnection, Code, Fields};
 use crate::logfmt::or_dash;
 use crate::quic::fec::{self, Ceiling};
 use crate::quic::{ClientEndpoint, Target};
+use crate::quicapi;
 use crate::tls::HandshakeData;
 
 /// How long an attempt may take: the questions to Surge for a name, and the QUIC and HTTP/3
@@ -94,6 +95,85 @@ struct State {
     /// The reason of the last failure that was logged. A failure with the same reason is not logged
     /// again until an attempt succeeds.
     logged: Option<String>,
+    /// The run of failed attempts since the last attempt that succeeded, while the last attempt
+    /// failed.
+    outage: Option<Outage>,
+}
+
+impl State {
+    /// Counts a request that gets no connection against the run of failures, and gives it `None`.
+    fn refuse(&mut self) -> Option<Arc<ClientConnection>> {
+        if let Some(outage) = &mut self.outage {
+            outage.refused += 1;
+        }
+        None
+    }
+}
+
+/// A run of failed attempts, which the next connection's line and the line written at the stop
+/// report.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Outage {
+    /// When the first attempt of the run failed.
+    since: Instant,
+    /// The attempts of the run, all failed.
+    pub(super) attempts: u64,
+    /// The requests that got no connection during the run.
+    pub(super) refused: u64,
+}
+
+impl Outage {
+    /// The whole seconds from the first failure of the run to now.
+    pub(super) fn seconds(&self) -> u64 {
+        self.since.elapsed().as_secs()
+    }
+}
+
+/// The step of an attempt, named on the line its failure writes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Step {
+    /// Asking Surge for the address of the server's name and the interface to send through.
+    #[default]
+    Lookup,
+    /// Moving the endpoint to the server's address.
+    Retarget,
+    /// The QUIC handshake until the server's answer has been read: its TLS ServerHello and the
+    /// extensions after it, which name the protocol.
+    Answer,
+    /// The rest of the QUIC handshake: the server's certificate, its check, and the end of TLS.
+    Handshake,
+    /// The HTTP/3 handshake: opening this end's control stream and QPACK streams. It does not wait
+    /// for the server's SETTINGS.
+    Http3,
+}
+
+impl Step {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lookup => "lookup",
+            Self::Retarget => "retarget",
+            Self::Answer => "answer",
+            Self::Handshake => "handshake",
+            Self::Http3 => "h3",
+        }
+    }
+}
+
+/// How far an attempt has come, read when it fails or runs out of time.
+#[derive(Default)]
+struct Progress {
+    step: Step,
+    /// The QUIC connection, once the QUIC handshake has completed.
+    quic: Option<quicapi::Connection>,
+}
+
+/// An attempt that failed.
+struct Failed {
+    error: anyhow::Error,
+    step: Step,
+    /// What the attempt's QUIC connection received from the server: datagrams and bytes. `None`
+    /// before the QUIC handshake completed, since quinn gives no counts for a handshake in progress.
+    received: Option<(u64, u64)>,
 }
 
 impl Link {
@@ -165,15 +245,15 @@ impl Link {
             return Some(current.clone());
         }
         if self.failures.load(Ordering::Relaxed) != failures {
-            return None;
+            return state.refuse();
         }
         let path_events = self.endpoint.path_events();
         state.retry = state.retry.filter(|&(_, _, seen)| seen == path_events);
         if state.retry.is_some_and(|(at, ..)| Instant::now() < at) {
-            return None;
+            return state.refuse();
         }
 
-        match self.open().await {
+        match self.open(state.outage).await {
             Ok(connection) => {
                 self.log_end(&connection);
                 self.release_after_goaway(&connection);
@@ -185,26 +265,44 @@ impl Link {
                 };
                 Some(connection)
             }
-            Err(failure) => {
+            Err(failed) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last, _)| {
                     (last * 2).min(LAST_RETRY_DELAY)
                 });
                 state.retry = Some((Instant::now() + delay, delay, path_events));
-                let reason = format!("{failure:#}");
+                state
+                    .outage
+                    .get_or_insert(Outage {
+                        since: Instant::now(),
+                        attempts: 0,
+                        refused: 0,
+                    })
+                    .attempts += 1;
+                let reason = format!("{:#}", failed.error);
                 if state.logged.as_ref() != Some(&reason) {
+                    let rx_datagrams = failed.received.map(|(datagrams, _)| datagrams);
+                    let rx_bytes = failed.received.map(|(_, bytes)| bytes);
                     error!(
                         log_id = "sb751up7",
                         server = %self.server,
                         reason = %reason,
+                        step = %failed.step.name(),
+                        rx_datagrams,
+                        rx_bytes,
                         "cannot connect to the server; further failures are logged only when \
                          the reason changes or after a connection succeeds"
                     );
                     state.logged = Some(reason);
                 }
-                None
+                state.refuse()
             }
         }
+    }
+
+    /// The run of failed attempts, while the last attempt failed.
+    pub(super) async fn outage(&self) -> Option<Outage> {
+        self.state.lock().await.outage
     }
 
     /// Starts a task that clears [`State::current`] once `connection` has received GOAWAY, if it is
@@ -284,60 +382,105 @@ impl Link {
         }
     }
 
-    /// Runs one attempt within [`HANDSHAKE_TIMEOUT`]. For a name it asks Surge where the server is
-    /// and has the endpoint send there through that interface; then it runs the QUIC and the HTTP/3
-    /// handshakes.
-    async fn open(&self) -> Result<ClientConnection> {
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let (remote, route) = match &self.server {
-                Address::Ip(address) => (*address, None),
-                Address::Name { name, port, cli } => {
-                    let route = surge::route(cli, name).await?;
-                    (SocketAddr::new(route.address, *port), Some(route))
-                }
-            };
-            let interface = route
-                .as_ref()
-                .map(|route| crate::quic::interface_index(&route.interface))
-                .transpose()?;
-            // For an IP address the target never changes. On Network.framework, an endpoint whose
-            // fallback could not open its socket opens it here; otherwise this moves nothing.
-            self.endpoint.retarget(Target { remote, interface }).await?;
-            // A flow of an older connection to `remote` may be one the server process there no
-            // longer holds, which would then read nothing of this handshake framed under it.
-            if let Some(flows) = self.endpoint.fec() {
-                flows.forget_peer(remote);
+    /// Runs one attempt within [`HANDSHAKE_TIMEOUT`], after the run of failures `outage`, if any.
+    /// A failure says the step it stopped in and what the server's datagrams had brought by then.
+    async fn open(&self, outage: Option<Outage>) -> Result<ClientConnection, Failed> {
+        let progress = std::sync::Mutex::new(Progress::default());
+        let attempt =
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.attempt(&progress, outage)).await;
+        let error = match attempt {
+            Ok(Ok(connection)) => return Ok(connection),
+            Ok(Err(error)) => error,
+            Err(elapsed) => {
+                anyhow::Error::new(elapsed).context("the attempt did not finish in time")
             }
-            let started = Instant::now();
-            let quic = self.endpoint.connect(remote, &self.sni)?.await?;
-            let handshake = quic
-                .handshake_data()
-                .and_then(|data| data.downcast::<HandshakeData>().ok());
-            let connection = ClientConnection::handshake(
-                quic.clone(),
-                crate::quic::CLIENT_IDLE_TIMEOUT,
-                crate::quic::SEND_WINDOW,
-                Arc::default(),
-                self.endpoint.fec().is_some(),
-            )
-            .await
-            .map_err(AsClient)?;
-            info!(
-                log_id = "rz70dow1",
-                server = %self.server,
-                address = %or_dash(route.as_ref().map(|route| route.address)),
-                interface = %or_dash(route.as_ref().map(|route| &route.interface)),
-                datapath = %self.endpoint.datapath(),
-                handshake_ms = started.elapsed().as_millis(),
-                ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
-                group = %or_dash(handshake.as_ref().and_then(|data| data.group)),
-                signature = %or_dash(handshake.and_then(|data| data.signature)),
-                "connected to the server"
-            );
-            anyhow::Ok(connection)
+        };
+        let progress = progress
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let received = progress.quic.map(|quic| {
+            let received = quic.stats().udp_rx;
+            (received.datagrams, received.bytes)
+        });
+        Err(Failed {
+            error,
+            step: progress.step,
+            received,
         })
+    }
+
+    /// The attempt [`Link::open`] runs, which records in `progress` the step it is in. For a name it
+    /// asks Surge where the server is and has the endpoint send there through that interface; then
+    /// it runs the QUIC and the HTTP/3 handshakes.
+    async fn attempt(
+        &self,
+        progress: &std::sync::Mutex<Progress>,
+        outage: Option<Outage>,
+    ) -> Result<ClientConnection> {
+        let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
+        let (remote, route) = match &self.server {
+            Address::Ip(address) => (*address, None),
+            Address::Name { name, port, cli } => {
+                let route = surge::route(cli, name).await?;
+                (SocketAddr::new(route.address, *port), Some(route))
+            }
+        };
+        let interface = route
+            .as_ref()
+            .map(|route| crate::quic::interface_index(&route.interface))
+            .transpose()?;
+        progress().step = Step::Retarget;
+        // For an IP address the target never changes. On Network.framework, an endpoint whose
+        // fallback could not open its socket opens it here; otherwise this moves nothing.
+        self.endpoint.retarget(Target { remote, interface }).await?;
+        // A flow of an older connection to `remote` may be one the server process there no
+        // longer holds, which would then read nothing of this handshake framed under it.
+        if let Some(flows) = self.endpoint.fec() {
+            flows.forget_peer(remote);
+        }
+        let started = Instant::now();
+        progress().step = Step::Answer;
+        let mut connecting = self.endpoint.connect(remote, &self.sni)?;
+        // Ready once the server's answer has been read, or once the handshake has failed, whose
+        // error the handshake's own result gives below.
+        let _ = connecting.handshake_data().await;
+        progress().step = Step::Handshake;
+        let quic = connecting.await?;
+        *progress() = Progress {
+            step: Step::Http3,
+            quic: Some(quic.clone()),
+        };
+        let handshake = quic
+            .handshake_data()
+            .and_then(|data| data.downcast::<HandshakeData>().ok());
+        let connection = ClientConnection::handshake(
+            quic.clone(),
+            crate::quic::CLIENT_IDLE_TIMEOUT,
+            crate::quic::SEND_WINDOW,
+            Arc::default(),
+            self.endpoint.fec().is_some(),
+        )
         .await
-        .context("the attempt did not finish in time")?
+        .map_err(AsClient)?;
+        let failed_attempts = outage.map(|outage| outage.attempts);
+        let refused_requests = outage.map(|outage| outage.refused);
+        let failing_for_s = outage.map(|outage| outage.seconds());
+        info!(
+            log_id = "rz70dow1",
+            server = %self.server,
+            address = %or_dash(route.as_ref().map(|route| route.address)),
+            interface = %or_dash(route.as_ref().map(|route| &route.interface)),
+            datapath = %self.endpoint.datapath(),
+            handshake_ms = started.elapsed().as_millis(),
+            ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
+            group = %or_dash(handshake.as_ref().and_then(|data| data.group)),
+            signature = %or_dash(handshake.and_then(|data| data.signature)),
+            failed_attempts,
+            refused_requests,
+            failing_for_s,
+            "connected to the server"
+        );
+        Ok(connection)
     }
 
     /// Closes every connection the link has opened with H3_NO_ERROR: the current one, and any that

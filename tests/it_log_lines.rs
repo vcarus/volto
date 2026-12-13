@@ -922,6 +922,9 @@ const ACCOUNTED: &[Accounted] = &[
             "ech",
             "group",
             "signature",
+            "failed_attempts",
+            "refused_requests",
+            "failing_for_s",
         ],
         bound: Bound::PerConnection,
         reason: "The client's line for a connection it opened, once per handshake \
@@ -974,7 +977,14 @@ const ACCOUNTED: &[Accounted] = &[
         level: Level::Error,
         message: "cannot connect to the server; further failures are logged only when \
                   the reason changes or after a connection succeeds",
-        fields: &["log_id", "server", "reason"],
+        fields: &[
+            "log_id",
+            "server",
+            "reason",
+            "step",
+            "rx_datagrams",
+            "rx_bytes",
+        ],
         bound: Bound::PerConnection,
         reason: "At most one per failed attempt, and attempts are at least 0.5 s \
                  apart, doubling to 10 s. A failure with the reason already logged \
@@ -1004,7 +1014,12 @@ const ACCOUNTED: &[Accounted] = &[
         file: "client/mod.rs",
         level: Level::Info,
         message: "bauta stopped",
-        fields: &["log_id"],
+        fields: &[
+            "log_id",
+            "failed_attempts",
+            "refused_requests",
+            "failing_for_s",
+        ],
         bound: Bound::Lifecycle,
         reason: "The last line the client writes, after SIGTERM or SIGINT, or at the quiet \
                  moment or the limit after SIGUSR1.",
