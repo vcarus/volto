@@ -418,14 +418,30 @@ async fn handle_request(
     let stream_id = stream.id();
     log_request(&req, stream_id);
 
+    // A refusal is decided, the request dropped, and only then the answer written. The write waits
+    // up to one idle timeout on a peer that grants no stream credit. A decoded request of one-byte
+    // indexed fields held about 145 KiB, each field a vector entry and two allocations, so 16 held
+    // across their writes kept about 2.3 MB on a connection that had proved nothing (D153).
     if let Some(refusal) = refused_as_a_message(&req) {
         refusal.log(stream_id);
+        drop(req);
         tunnel::refuse(&mut stream, Status::BAD_REQUEST).await;
         return;
     }
 
-    if !authenticate(&req, &context, &mut stream).await {
-        return;
+    match authenticate(&req, &context, &stream) {
+        Verdict::Pass => {}
+        Verdict::Refuse => {
+            drop(req);
+            tunnel::refuse_with(
+                &mut stream,
+                Status::PROXY_AUTHENTICATION_REQUIRED,
+                auth::challenge_fields(),
+            )
+            .await;
+            return;
+        }
+        Verdict::Closed => return,
     }
 
     if let Some(fec) = fec
@@ -518,9 +534,21 @@ fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
     None
 }
 
-/// Checks the request's credentials, and answers it when they fail.
-///
-/// `true` means the request may go on to the route and the quota.
+/// What [`authenticate`] decided about a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// The credentials passed; the request goes on to the route and the quota.
+    Pass,
+    /// The credentials failed and the connection stays: the caller answers 407, after it has
+    /// dropped the request.
+    Refuse,
+    /// The request must not be answered: an eviction claimed the connection, or this failure spent
+    /// the connection's allowance and closed it.
+    Closed,
+}
+
+/// Checks the request's credentials and decides what becomes of it. It writes nothing, so the
+/// caller can drop the request before it answers.
 ///
 /// # Counting a failure
 ///
@@ -530,7 +558,7 @@ fn refused_as_a_message(req: &Request) -> Option<MessageRefusal> {
 /// flow-control window would never reach it and would guess for free until it ran out of streams.
 /// The close is decided there too, before the 407 is written, so a peer that will not take the
 /// answer cannot keep the connection for another idle timeout while the write waits on it.
-async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stream) -> bool {
+fn authenticate(req: &Request, context: &Context, stream: &h3api::Stream) -> Verdict {
     let stream_id = stream.id();
 
     // Before routing, not after: an unauthenticated client should not be able to tell from the
@@ -550,12 +578,12 @@ async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stre
             // the accept loop is already closing it, and the request must not be routed or
             // answered.
             if !context.mark_authenticated(user) {
-                return false;
+                return Verdict::Closed;
             }
             if let Some(username) = user {
                 debug!(stream_id, username, "request authenticated");
             }
-            true
+            Verdict::Pass
         }
         Err(denials) => {
             // One line per refused request, not one per refused value: the first refusal comes from
@@ -600,16 +628,10 @@ async fn authenticate(req: &Request, context: &Context, stream: &mut h3api::Stre
                     h3api::AUTH_FAILURE_LIMIT_CODE,
                     "too many authentication failures",
                 );
-                return false;
+                return Verdict::Closed;
             }
 
-            tunnel::refuse_with(
-                stream,
-                Status::PROXY_AUTHENTICATION_REQUIRED,
-                auth::challenge_fields(),
-            )
-            .await;
-            false
+            Verdict::Refuse
         }
     }
 }

@@ -5,6 +5,7 @@
 mod cid;
 mod client;
 mod close;
+mod drivers;
 pub(crate) mod fec;
 #[cfg(target_os = "macos")]
 mod nw;
@@ -33,6 +34,7 @@ pub use transport::{
 pub(crate) use transport::{CLIENT_IDLE_TIMEOUT, admit_configured_streams};
 pub(crate) use unauthenticated::{AuthGate, MarkOutcome};
 pub use unauthenticated::{
+    UNAUTHENTICATED_CLOSING_PERIOD, UNAUTHENTICATED_DATAGRAM_CHARGE, UNAUTHENTICATED_FRAME_CHARGE,
     UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
 };
 

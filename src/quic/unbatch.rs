@@ -6,9 +6,10 @@
 //! of their datagrams. So one piece of data kept keeps alive every datagram the kernel joined into
 //! the same buffer, up to 64 of them on Linux with GRO, and quinn's own accounting counts neither
 //! that memory nor those datagrams. Over this layer each of quinn's buffers holds one datagram, so
-//! what quinn keeps for a connection is bounded by the bytes of the datagrams routed to that
-//! connection, which quinn counts and the server bounds before authentication
-//! (`UNAUTHENTICATED_RECEIVE_BUDGET`).
+//! what quinn keeps for a connection follows the datagrams routed to that connection and the frames
+//! they carried, which quinn counts and the server bounds before authentication, in bytes and a
+//! charge per datagram and per frame (`UNAUTHENTICATED_RECEIVE_BUDGET`,
+//! `UNAUTHENTICATED_DATAGRAM_CHARGE`, `UNAUTHENTICATED_FRAME_CHARGE`).
 //!
 //! The layer sits directly on the socket, under the mask, forward error correction and the SNI
 //! gate, so those receive one datagram per buffer too, on a socket that joins datagrams as on one

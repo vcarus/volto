@@ -33,7 +33,7 @@
 
 use std::sync::Arc;
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes};
 
 use crate::quicapi;
 use crate::varint::{TypeLength, peek_varint, put_varint, take_from};
@@ -243,8 +243,8 @@ enum State {
         kind: BufferedKind,
         /// Payload bytes still to arrive.
         remaining: usize,
-        /// What has arrived of the payload.
-        payload: BytesMut,
+        /// What has arrived of the payload, in an allocation that grows with it.
+        payload: Vec<u8>,
         /// The budget share for the whole announced length, held for its `Drop`.
         _charge: Charge,
     },
@@ -408,11 +408,18 @@ impl FrameDecoder {
                     ..
                 } => {
                     let take = (*remaining).min(self.chunk.len());
-                    // Allocated once, at the announced length, when the first payload byte arrives:
-                    // the allocation then equals what the budget was charged, where growth by
-                    // doubling could reach nearly twice that.
-                    if payload.is_empty() && take > 0 {
-                        payload.reserve(*remaining);
+                    // Our rule, the same on every connection: the allocation grows as the payload
+                    // arrives, to twice what has arrived or to what this chunk needs, whichever is
+                    // more, and never past the announced length. So it is at most twice the bytes
+                    // received and at most what the budget was charged, and a frame that announces
+                    // 64 KiB and sends one byte holds one byte. A payload that arrives in one chunk
+                    // is one allocation of its exact size. One sent a byte at a time is copied
+                    // about as many times as its length has binary digits, not once per byte.
+                    let announced = payload.len() + *remaining;
+                    let needed = payload.len() + take;
+                    if needed > payload.capacity() {
+                        let grown = needed.max(2 * payload.len()).min(announced);
+                        payload.reserve_exact(grown - payload.len());
                     }
                     payload.extend_from_slice(&self.chunk[..take]);
                     self.chunk.advance(take);
@@ -421,10 +428,11 @@ impl FrameDecoder {
                         return Ok(None);
                     }
 
-                    // The whole allocation goes with the frozen payload, and leaving the state
-                    // drops the charge, before the parse, which may fail: the frame is held no
-                    // longer either way, and this decoder holds nothing between frames.
-                    let payload = std::mem::take(payload).freeze();
+                    // The whole allocation goes with the payload, whose capacity is now its length,
+                    // and leaving the state drops the charge, before the parse, which may fail: the
+                    // frame is held no longer either way, and this decoder holds nothing between
+                    // frames.
+                    let payload = Bytes::from(std::mem::take(payload));
                     self.state = State::Header;
                     let frame = parse(self.stream, kind, payload)?;
                     self.settings_seen |= matches!(frame, Frame::Settings(_));
@@ -543,7 +551,7 @@ fn begin(
     Ok(State::Buffering {
         kind: buffered,
         remaining,
-        payload: BytesMut::new(),
+        payload: Vec::new(),
         _charge: budget.charge(remaining)?,
     })
 }

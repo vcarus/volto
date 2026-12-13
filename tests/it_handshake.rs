@@ -20,8 +20,8 @@ mod common;
 
 use std::assert_matches;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::rawstream::{
@@ -30,10 +30,10 @@ use common::rawstream::{
     expect_reset, read_frame, server_control_stream, status_of, stays_open, still_serving,
 };
 use common::{
-    ALLOW_PRIVATE, H3Client, IMPATIENT, Leg, Offer, Relayed, TIMEOUT, TestServer, auth_section,
-    basic_credentials, client_endpoint, client_endpoint_with_transport, echoes, endpoint_from,
-    finish_connect, open_tcp_tunnel, open_tcp_tunnel_as, roots_of, rustls_client, silent_peer,
-    spawn_echo_target, udp_relay,
+    ALLOW_PRIVATE, CLIENT_IDLE, H3Client, IMPATIENT, Leg, Offer, Relayed, TIMEOUT, TestServer,
+    auth_section, basic_credentials, client_endpoint, client_endpoint_with_transport, echoes,
+    endpoint_from, finish_connect, open_tcp_tunnel, open_tcp_tunnel_as, roots_of, rustls_client,
+    silent_peer, spawn_echo_target, udp_relay,
 };
 use rustls::NamedGroup;
 use rustls::client::{
@@ -42,7 +42,9 @@ use rustls::client::{
 };
 use rustls::pki_types::{CertificateDer, ServerName};
 use volto::quic::{
-    UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR, UNAUTHENTICATED_RECEIVE_TOTAL,
+    INITIAL_BIDI_STREAMS, UNAUTHENTICATED_CLOSING_PERIOD, UNAUTHENTICATED_DATAGRAM_CHARGE,
+    UNAUTHENTICATED_FRAME_CHARGE, UNAUTHENTICATED_RECEIVE_BUDGET, UNAUTHENTICATED_RECEIVE_FLOOR,
+    UNAUTHENTICATED_RECEIVE_TOTAL,
 };
 use volto::quicapi;
 
@@ -452,19 +454,25 @@ async fn a_batch_of_stalled_requests_is_reset_stream_by_stream() {
 // What an unauthenticated connection may receive
 // ---------------------------------------------------------------------------
 
-/// Sends at least `bytes` of HTTP Datagrams that no session claims, waiting for room as it goes,
-/// and stops early if the connection ends.
+/// Sends HTTP Datagrams that no session claims until they count at least `count` at the server,
+/// waiting for room as it goes, and stops early if the connection ends.
 ///
-/// Quarter Stream ID 0, which nothing on these connections claims, so the server drops each one.
-/// Datagrams are the plainest way to send bytes without authenticating, since no flow control
-/// counts them.
-async fn send_unclaimed(connection: &quicapi::Connection, bytes: u64) {
+/// Each is as large as the path allows, so it fills a UDP datagram of its own, and counts its
+/// payload, [`UNAUTHENTICATED_FRAME_CHARGE`] for its DATAGRAM frame and
+/// [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for its UDP datagram. The server counts a little more: each
+/// packet's header and AEAD tag, and the handshake. Quarter Stream ID 0, which nothing on these
+/// connections claims, so the server drops each one. Datagrams are the plainest way to send without
+/// authenticating, since no flow control counts them.
+async fn send_unclaimed(connection: &quicapi::Connection, count: u64) {
     let size = connection
         .max_datagram_size()
         .expect("the server takes datagrams");
     let datagram = bytes::Bytes::from(vec![0; size]);
+    let each = u64::try_from(size).expect("a datagram size fits")
+        + UNAUTHENTICATED_FRAME_CHARGE
+        + UNAUTHENTICATED_DATAGRAM_CHARGE;
     let mut sent = 0;
-    while sent < bytes {
+    while sent < count {
         if connection
             .send_datagram_wait(datagram.clone())
             .await
@@ -472,7 +480,7 @@ async fn send_unclaimed(connection: &quicapi::Connection, bytes: u64) {
         {
             return;
         }
-        sent += u64::try_from(size).expect("a datagram size fits");
+        sent += each;
     }
 }
 
@@ -502,6 +510,225 @@ async fn a_connection_that_receives_more_than_its_budget_unauthenticated_is_clos
         &[" INFO ", "connection closed", "reason=\"receive_budget\""],
     )
     .await;
+}
+
+/// A connection that sends its stream data a byte to a frame is closed by the budget once its bytes
+/// and [`UNAUTHENTICATED_FRAME_CHARGE`] for each frame pass it, with its bytes far under it.
+///
+/// Each request stream opens a frame of a reserved type (RFC 9114 §7.2.8) that the server skips by
+/// its length without buffering it, and then gets one byte at a time, so each STREAM frame the
+/// client sends carries one byte. The client stops at three times the budget in that count, and its
+/// bytes are then under a quarter of the budget, so a count of bytes alone would close nothing. The
+/// close comes within twice the budget, so a charge much smaller than the client's would fail too.
+#[tokio::test]
+async fn a_connection_that_sends_a_byte_to_a_frame_is_closed_at_the_count_of_its_frames() {
+    let server = TestServer::start().await;
+    let (_endpoint, connection) = silent_peer(&server).await;
+
+    // Type 0x21, the first reserved type, and a length of 1 MiB as a four-byte varint.
+    const RESERVED_FRAME: [u8; 5] = [0x21, 0x80, 0x10, 0x00, 0x00];
+    let mut streams = Vec::new();
+    for _ in 0..INITIAL_BIDI_STREAMS {
+        let (mut send, _recv) = connection.open_bi().await.expect("open a request stream");
+        send.write_all(&RESERVED_FRAME)
+            .await
+            .expect("open a reserved frame");
+        streams.push(send);
+    }
+
+    'sending: while client_count(&connection).1 < 3 * UNAUTHENTICATED_RECEIVE_BUDGET {
+        for send in &mut streams {
+            if send.write_all(&[0]).await.is_err() {
+                break 'sending;
+            }
+        }
+        // About 5.2 KB of count a round, 16 frames, a datagram and their bytes, and a round a
+        // millisecond or more, so the server's check,
+        // every 100 ms, closes the connection well within twice the budget. That bound relies on
+        // the test's runtime having one thread: `TestServer::start` runs the server on it, so the
+        // server's check and this client share one thread and one timer.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    closed_at_the_count_of_its_frames(&connection).await;
+}
+
+/// What `connection` has sent as the server counts it: its bytes, and those bytes with
+/// [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for each UDP datagram and [`UNAUTHENTICATED_FRAME_CHARGE`]
+/// for each STREAM, CRYPTO and DATAGRAM frame.
+fn client_count(connection: &quicapi::Connection) -> (u64, u64) {
+    let stats = connection.stats();
+    let frames = stats.frame_tx.stream + stats.frame_tx.crypto + stats.frame_tx.datagram;
+    (
+        stats.udp_tx.bytes,
+        stats.udp_tx.bytes
+            + stats.udp_tx.datagrams * UNAUTHENTICATED_DATAGRAM_CHARGE
+            + frames * UNAUTHENTICATED_FRAME_CHARGE,
+    )
+}
+
+/// Asserts that the server closed `connection`, which sent its frames small, for its budget, with
+/// the client's bytes under a quarter of the budget and its count past the budget and within twice
+/// it: a count of bytes alone would have closed nothing, and a charge much smaller than the
+/// client's would have closed it later.
+async fn closed_at_the_count_of_its_frames(connection: &quicapi::Connection) {
+    let reason = close_reason(connection, H3_NO_ERROR, Duration::from_secs(10)).await;
+    assert_eq!(reason, "received too much before a request authenticated");
+    let (bytes, counted) = client_count(connection);
+    assert!(
+        bytes < UNAUTHENTICATED_RECEIVE_BUDGET / 4,
+        "the client sent {bytes} bytes, too many to show that the frames closed it"
+    );
+    assert!(
+        (UNAUTHENTICATED_RECEIVE_BUDGET..2 * UNAUTHENTICATED_RECEIVE_BUDGET).contains(&counted),
+        "closed at a count of {counted}, against a budget of {UNAUTHENTICATED_RECEIVE_BUDGET}"
+    );
+}
+
+/// A connection that sends one-byte DATAGRAM frames while it holds the server's HTTP/3 handshake
+/// back is closed by the budget at the count of its frames, with its bytes far under it.
+///
+/// The client grants the server no unidirectional stream, so the server cannot open its control
+/// stream and nothing reads quinn's DATAGRAM queue until an idle timeout has passed: what quinn
+/// holds for these frames is bounded by their charge alone. Each frame is an HTTP Datagram of
+/// Quarter Stream ID 0 and no payload, a byte, and quinn packs many into a packet. The client stops
+/// at three times the budget in the server's count.
+#[tokio::test]
+async fn a_connection_that_holds_its_handshake_and_sends_small_datagrams_is_closed_at_their_count()
+{
+    let server = TestServer::start().await;
+    let mut transport = quicapi::TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
+    let connection = finish_connect(&endpoint, server.addr)
+        .await
+        .expect("the handshake");
+
+    let datagram = bytes::Bytes::from_static(&[0]);
+    'sending: while client_count(&connection).1 < 3 * UNAUTHENTICATED_RECEIVE_BUDGET {
+        for _ in 0..64 {
+            if connection
+                .send_datagram_wait(datagram.clone())
+                .await
+                .is_err()
+            {
+                break 'sending;
+            }
+        }
+        // About 16 KB of count a round and a round a millisecond or more, so the server's check,
+        // every 100 ms, closes the connection well within twice the budget. That bound relies on
+        // the test's runtime having one thread: `TestServer::start` runs the server on it, so the
+        // server's check and this client share one thread and one timer.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    closed_at_the_count_of_its_frames(&connection).await;
+}
+
+/// A connection that sends packets with no frame of data in them, PINGs and the acknowledgements
+/// its replies draw, is closed by the budget at the count of its datagrams.
+///
+/// quinn's keep-alive with an interval of a microsecond sends a PING whenever its congestion window
+/// allows, and the client sends no frame of data after its handshake but CRYPTO frames of the
+/// handshake sent again. Each such datagram is some 30 to 40 bytes and draws a reply the server
+/// keeps a record of, which is what [`UNAUTHENTICATED_DATAGRAM_CHARGE`] prices: a count of bytes
+/// and frames of data alone would close nothing here. The close comes within twice the budget, so a
+/// charge much smaller than the client's would fail too.
+#[tokio::test]
+async fn a_connection_that_sends_only_pings_is_closed_at_the_count_of_its_datagrams() {
+    let server = TestServer::start().await;
+    let mut transport = quicapi::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_micros(1)));
+    let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
+    let connection = finish_connect(&endpoint, server.addr)
+        .await
+        .expect("the handshake");
+
+    let reason = close_reason(&connection, H3_NO_ERROR, Duration::from_secs(60)).await;
+    assert_eq!(reason, "received too much before a request authenticated");
+
+    let sent = connection.stats().frame_tx;
+    assert_eq!(
+        (sent.stream, sent.datagram),
+        (0, 0),
+        "the client sent STREAM or DATAGRAM frames"
+    );
+    assert!(sent.ping > 1000, "the client sent {} PINGs", sent.ping);
+    let (bytes, counted) = client_count(&connection);
+    // Its bytes and its CRYPTO frames, the handshake's and any sent again, without the charge for
+    // each datagram.
+    let without_datagrams = bytes + sent.crypto * UNAUTHENTICATED_FRAME_CHARGE;
+    assert!(
+        without_datagrams < UNAUTHENTICATED_RECEIVE_BUDGET / 2,
+        "the client sent a count of {without_datagrams} without its datagrams, too much to show \
+         that its datagrams closed it"
+    );
+    assert!(
+        (UNAUTHENTICATED_RECEIVE_BUDGET..2 * UNAUTHENTICATED_RECEIVE_BUDGET).contains(&counted),
+        "closed at a count of {counted}, against a budget of {UNAUTHENTICATED_RECEIVE_BUDGET}"
+    );
+}
+
+/// A connection that sends packets with neither a PING nor a frame of data in them is closed by the
+/// budget at the count of its datagrams too, because the charge is for each datagram and names no
+/// frame type.
+///
+/// Each round raises the client's receive window by a byte, so the client sends a MAX_DATA frame in
+/// a packet of its own, and the server acknowledges it. The client's keep-alive is off. A charge on
+/// PING frames, or on frames of data, would close nothing here.
+#[tokio::test]
+async fn a_connection_that_sends_only_max_data_is_closed_at_the_count_of_its_datagrams() {
+    let server = TestServer::start().await;
+    let endpoint =
+        client_endpoint_with_transport(&server.ca, &["h3"], quicapi::TransportConfig::default());
+    let connection = finish_connect(&endpoint, server.addr)
+        .await
+        .expect("the handshake");
+
+    let mut window = 16u32 * 1024 * 1024;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while connection.close_reason().is_none() && tokio::time::Instant::now() < deadline {
+        // The raises of a round leave in one packet or a few, and a round takes a millisecond or
+        // more: about 1 MB of count a second on the dev host, so the server's check, every 100 ms
+        // on the same thread, closes the connection well within twice the budget.
+        for _ in 0..4 {
+            window += 1;
+            connection.set_receive_window(window.into());
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let reason = close_reason(&connection, H3_NO_ERROR, Duration::from_secs(1)).await;
+    assert_eq!(reason, "received too much before a request authenticated");
+
+    let sent = connection.stats().frame_tx;
+    assert_eq!(
+        (sent.stream, sent.datagram),
+        (0, 0),
+        "the client sent STREAM or DATAGRAM frames"
+    );
+    assert!(
+        sent.max_data > 1000,
+        "the client sent {} MAX_DATA frames",
+        sent.max_data
+    );
+    assert!(
+        sent.ping < sent.max_data / 100,
+        "the client sent {} PINGs, too many to show that datagrams without one closed it",
+        sent.ping
+    );
+    let (bytes, counted) = client_count(&connection);
+    // Its bytes and its CRYPTO frames, without the charge for each datagram.
+    let without_datagrams = bytes + sent.crypto * UNAUTHENTICATED_FRAME_CHARGE;
+    assert!(
+        without_datagrams < UNAUTHENTICATED_RECEIVE_BUDGET / 2,
+        "the client sent a count of {without_datagrams} without its datagrams, too much to show \
+         that its datagrams closed it"
+    );
+    assert!(
+        (UNAUTHENTICATED_RECEIVE_BUDGET..2 * UNAUTHENTICATED_RECEIVE_BUDGET).contains(&counted),
+        "closed at a count of {counted}, against a budget of {UNAUTHENTICATED_RECEIVE_BUDGET}"
+    );
 }
 
 /// Half the budget is no reason to close, however long the connection then waits.
@@ -544,11 +771,12 @@ async fn an_authenticated_connection_is_not_held_to_the_budget() {
 /// Connections that each stay under their budget and together pass the total.
 const ATTACKERS: u64 = 8;
 
-/// What each of [`ATTACKERS`] sends: seven eighths of the budget, so that no budget closes one.
+/// What each of [`ATTACKERS`] sends, in the server's count: seven eighths of the budget, so that no
+/// budget closes one.
 ///
-/// Together they send 28 MiB, 1.75 times the total. On the loopback of the dev host the server
-/// received about four fifths of what six such senders sent at once, so the margin is for loss.
-/// Which of them are closed depends on when each one's check falls: every close takes that
+/// Together they send a count of 63 MiB, 3.94 times the total. On the loopback of the dev host the
+/// server received about four fifths of what six such senders sent at once, so the margin is for
+/// loss. Which of them are closed depends on when each one's check falls: every close takes that
 /// connection's share off the sum, and a check that then reads the sum under the total closes
 /// nothing. So the test asserts that the total closed some and how, not how many.
 const EACH: u64 = UNAUTHENTICATED_RECEIVE_BUDGET / 8 * 7;
@@ -643,8 +871,9 @@ async fn the_total_holds_nothing_of_connections_that_ended() {
         endpoint.wait_idle().await;
     }
 
-    // More than the floor, and less than the total even if every share of the open attackers
-    // were still in it, so only a share kept after its connection ended can close this one.
+    // More than the floor and less than the budget, so only the total can close this one. The
+    // attackers the total left open held close to the total between them when they ended, so a
+    // share kept after its connection ended can put the sum over it and close this one.
     let (_endpoint, connection) = silent_peer(&server).await;
     send_unclaimed(&connection, 1024 * 1024).await;
     stays_open(
@@ -683,6 +912,257 @@ async fn an_authenticated_connection_is_not_held_to_the_total() {
     )
     .await;
     still_serving(&connection).await;
+}
+
+/// How long the relay of [`late_peer`] holds each datagram of the client once it is told to. The
+/// server's RTT estimate then grows towards it with each acknowledgement it takes a sample from,
+/// and quinn's closing period, three probe timeouts, grows faster: after the five seconds the tests
+/// wait it is above 10 s, against the [`UNAUTHENTICATED_CLOSING_PERIOD`] of 3 s.
+const LATE: Duration = Duration::from_secs(2);
+
+/// What the server may take beyond [`UNAUTHENTICATED_CLOSING_PERIOD`] to forget a connection: its
+/// task ends a moment after the close, and the endpoint is told a moment after the state goes.
+const SLACK: Duration = Duration::from_millis(1500);
+
+/// The server sends a PING every second, so the client acknowledges something every second and
+/// the server takes an RTT sample from each acknowledgement.
+const PINGING: &str = "[limits]\nkeep_alive_interval = 1\n";
+
+/// A connection whose datagrams to the server pass a relay that can hold them for [`LATE`], and
+/// the last short-header datagram of the client the relay carried.
+struct LatePeer {
+    endpoint: quicapi::Endpoint,
+    connection: quicapi::Connection,
+    relay: common::Relay,
+    late: Arc<AtomicBool>,
+    recorded: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl LatePeer {
+    /// Sends datagrams that no session claims to a count of `count`, and waits until the client has
+    /// sent all of them or the connection has ended, so that none is left to hold up its
+    /// CONNECTION_CLOSE behind the congestion window once the relay holds what it sends.
+    async fn fill(&self, count: u64) {
+        let room = self.connection.datagram_send_buffer_space();
+        send_unclaimed(&self.connection, count).await;
+        while self.connection.datagram_send_buffer_space() < room
+            && self.connection.close_reason().is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// Holds every datagram of the client for [`LATE`] from now on, and waits until the server has
+    /// taken samples from several of them.
+    async fn acknowledge_late(&self) {
+        self.late.store(true, Ordering::SeqCst);
+        tokio::time::sleep(LATE + Duration::from_secs(3)).await;
+        self.late.store(false, Ordering::SeqCst);
+    }
+
+    /// Waits until the server's endpoint holds at most `left` connections, and returns how long
+    /// that took from `since`, or `None` if it still held more at `until`.
+    async fn forgotten(
+        server: &TestServer,
+        since: tokio::time::Instant,
+        until: Duration,
+        left: usize,
+    ) -> Option<Duration> {
+        while server.open_connections() > left {
+            if since.elapsed() > until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Some(since.elapsed())
+    }
+}
+
+/// A connection through its own relay of [`late_peer`] on which a request authenticated, so that
+/// it keeps quinn's own closing period.
+///
+/// A test of the period makes the server's RTT estimate long for it as for the connection it
+/// tests, at the same time, and closes it at the moment that connection is closed. That it is still
+/// held when the window ends shows, in the same run, that quinn's own period under that relay was
+/// longer than the window, so the bound is what ended the other connection.
+async fn control(server: &TestServer) -> LatePeer {
+    let control = late_peer(server).await;
+    // No `[auth]` section, so any completed request authenticates.
+    authenticate(&control.connection, None).await;
+    control
+}
+
+/// Asserts that the server forgets one connection between half [`UNAUTHENTICATED_CLOSING_PERIOD`]
+/// and the period and [`SLACK`] after `since`, and that it still holds `held` connections when that
+/// window ends, among them the [`control`] closed at `since`.
+///
+/// The lower bound shows that the server's own close had the period to leave: a driver ended at
+/// once would forget the connection within a few milliseconds.
+async fn forgotten_while_the_control_is_held(
+    server: &TestServer,
+    since: tokio::time::Instant,
+    held: usize,
+) {
+    let window = UNAUTHENTICATED_CLOSING_PERIOD + SLACK;
+    let forgotten = LatePeer::forgotten(server, since, window, held)
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "the server still holds {} connections {:?} after the close",
+                server.open_connections(),
+                since.elapsed()
+            )
+        });
+    assert!(
+        forgotten > UNAUTHENTICATED_CLOSING_PERIOD / 2,
+        "forgotten {forgotten:?} after the close, before the period could end it"
+    );
+    tokio::time::sleep_until(since + window).await;
+    assert_eq!(
+        server.open_connections(),
+        held,
+        "the control was forgotten within the window: quinn's own period was no longer than the \
+         window, so this run shows nothing about the bound"
+    );
+}
+
+/// Connects to `server` through a relay whose holding [`LatePeer::acknowledge_late`] turns on.
+async fn late_peer(server: &TestServer) -> LatePeer {
+    let late = Arc::new(AtomicBool::new(false));
+    let recorded = Arc::new(Mutex::new(None));
+    let relay = udp_relay(server.addr, {
+        let late = late.clone();
+        let recorded = recorded.clone();
+        move |leg, datagram| {
+            if leg == Leg::FromClient {
+                if datagram.first().is_some_and(|first| first & 0x80 == 0) {
+                    *recorded.lock().expect("the record") = Some(datagram.to_vec());
+                }
+                if late.load(Ordering::SeqCst) {
+                    return Relayed::ForwardAt(tokio::time::Instant::now() + LATE);
+                }
+            }
+            Relayed::Forward
+        }
+    })
+    .await;
+    let mut transport = quicapi::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
+    let connection = finish_connect(&endpoint, relay.addr)
+        .await
+        .expect("a handshake through the relay");
+    LatePeer {
+        endpoint,
+        connection,
+        relay,
+        late,
+        recorded,
+    }
+}
+
+/// A connection that never authenticated, whose peer made the server's RTT estimate long and then
+/// closed it, is forgotten [`UNAUTHENTICATED_CLOSING_PERIOD`] after the close rather than three of
+/// its long probe timeouts after. A packet of it that arrives afterwards draws no answer.
+#[tokio::test]
+async fn a_connection_closed_by_its_unauthenticated_peer_is_forgotten_within_the_period() {
+    let server = TestServer::start_with(PINGING).await;
+    let control = control(&server).await;
+    let peer = late_peer(&server).await;
+    peer.fill(512 * 1024).await;
+    tokio::join!(peer.acknowledge_late(), control.acknowledge_late());
+
+    peer.connection.close(0u32.into(), b"done");
+    control.connection.close(0u32.into(), b"done");
+    let closed = tokio::time::Instant::now();
+    forgotten_while_the_control_is_held(&server, closed, 1).await;
+
+    let packet = peer
+        .recorded
+        .lock()
+        .expect("the record")
+        .clone()
+        .expect("the client sent a short-header packet");
+    peer.relay.task.abort();
+    let _ = peer.relay.socket.send_to(&packet, server.addr).await;
+    let mut answer = vec![0u8; usize::from(u16::MAX)];
+    let heard = tokio::time::timeout(CLIENT_IDLE, peer.relay.socket.recv_from(&mut answer)).await;
+    assert!(
+        heard.is_err(),
+        "a packet of the forgotten connection drew {heard:?}"
+    );
+    drop(peer.endpoint);
+    drop(control.endpoint);
+}
+
+/// A connection that never authenticated, whose peer made the server's RTT estimate long and which
+/// the server closed for its budget, is forgotten [`UNAUTHENTICATED_CLOSING_PERIOD`] after the
+/// close.
+#[tokio::test]
+async fn a_connection_closed_for_its_budget_is_forgotten_within_the_period() {
+    let server = TestServer::start_with(PINGING).await;
+    let control = control(&server).await;
+    let peer = late_peer(&server).await;
+    peer.fill(UNAUTHENTICATED_RECEIVE_BUDGET / 8 * 7).await;
+    tokio::join!(peer.acknowledge_late(), control.acknowledge_late());
+
+    peer.fill(UNAUTHENTICATED_RECEIVE_BUDGET / 4).await;
+    // The server's CONNECTION_CLOSE has reached the client, which a driver ended at once could
+    // prevent; the period is then measured from here.
+    let reason = close_reason(&peer.connection, H3_NO_ERROR, TIMEOUT).await;
+    assert_eq!(reason, "received too much before a request authenticated");
+    control.connection.close(0u32.into(), b"done");
+    let closed = tokio::time::Instant::now();
+    forgotten_while_the_control_is_held(&server, closed, 1).await;
+    drop(peer.endpoint);
+    drop(control.endpoint);
+}
+
+/// A connection that never authenticated, whose peer made the server's RTT estimate long and which
+/// a newcomer evicted at the cap, is forgotten [`UNAUTHENTICATED_CLOSING_PERIOD`] after the close.
+#[tokio::test]
+async fn an_evicted_connection_is_forgotten_within_the_period() {
+    let server = TestServer::start_with(&format!("{PINGING}{TWO_SLOTS}")).await;
+    let control = control(&server).await;
+    let peer = late_peer(&server).await;
+    tokio::join!(peer.acknowledge_late(), control.acknowledge_late());
+
+    // At the cap, so the newcomer draws a Retry and then takes the slot of `peer`, the oldest
+    // connection that never authenticated.
+    let (_newcomer_endpoint, _newcomer) = silent_peer(&server).await;
+    close_reason(&peer.connection, H3_NO_ERROR, TIMEOUT).await;
+    control.connection.close(0u32.into(), b"done");
+    let closed = tokio::time::Instant::now();
+    // The newcomer and the control.
+    forgotten_while_the_control_is_held(&server, closed, 2).await;
+    drop(peer.endpoint);
+    drop(control.endpoint);
+}
+
+/// A connection on which a request authenticated keeps quinn's whole closing period, which its
+/// peer's late acknowledgements made longer than [`UNAUTHENTICATED_CLOSING_PERIOD`].
+#[tokio::test]
+async fn an_authenticated_connection_keeps_quinns_closing_period() {
+    let server = TestServer::start_with(PINGING).await;
+    let peer = late_peer(&server).await;
+    // No `[auth]` section, so any completed request authenticates.
+    authenticate(&peer.connection, None).await;
+    peer.acknowledge_late().await;
+
+    peer.connection.close(0u32.into(), b"done");
+    let closed = tokio::time::Instant::now();
+    tokio::time::sleep(UNAUTHENTICATED_CLOSING_PERIOD + SLACK).await;
+    assert_eq!(
+        server.open_connections(),
+        1,
+        "the server forgot an authenticated connection within the period for those that never \
+         authenticated"
+    );
+    LatePeer::forgotten(&server, closed, Duration::from_secs(60), 0)
+        .await
+        .expect("quinn's own closing period ends");
+    drop(peer.endpoint);
 }
 
 /// A QUIC handshake that never finishes must not sit on a connection slot.

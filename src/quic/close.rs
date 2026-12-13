@@ -22,10 +22,12 @@ pub(super) enum CloseReason {
     Drained,
     /// The peer went silent and the idle timeout expired.
     Idle,
-    /// The connection received more than [`super::UNAUTHENTICATED_RECEIVE_BUDGET`] before a request
-    /// on it authenticated, or more than [`super::UNAUTHENTICATED_RECEIVE_FLOOR`] while the
-    /// connections of the endpoint that had not authenticated had received more than
-    /// [`super::UNAUTHENTICATED_RECEIVE_TOTAL`] together, and this endpoint closed it.
+    /// The connection's receive count passed [`super::UNAUTHENTICATED_RECEIVE_BUDGET`] before a
+    /// request on it authenticated, or passed [`super::UNAUTHENTICATED_RECEIVE_FLOOR`] while the
+    /// counts of the endpoint's connections that had not authenticated passed
+    /// [`super::UNAUTHENTICATED_RECEIVE_TOTAL`] together, and this endpoint closed it. The count is
+    /// bytes received, a charge for each datagram and a charge for each frame of data
+    /// (`super::unauthenticated`).
     ReceiveBudget,
     /// The peer closed the connection cleanly: an application close with code 0 or `H3_NO_ERROR`,
     /// or a transport close with `NO_ERROR`.

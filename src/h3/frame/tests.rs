@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::h3::HEADERS_BUFFER_BUDGET;
+use bytes::BytesMut;
 use std::assert_matches;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -660,37 +661,119 @@ fn data_in_the_chunk_of_the_connect_is_judged_under_the_tunnels_rules() {
     assert!(decoder.at_frame_boundary());
 }
 
-/// A buffered frame's payload is allocated once, at the length the frame announced, so the
-/// allocation equals what the D77 budget is charged.
-///
-/// Grown by doubling instead, a peer that announces a length just past a doubling point and
-/// withholds the last byte makes each frame's allocation close to twice its charge.
-#[test]
-fn a_buffered_frame_is_allocated_at_its_announced_length() {
-    let budget = Arc::new(BufferBudget::default());
-    let mut decoder = FrameDecoder::new(StreamKind::Request, budget);
-
+/// Feeds a request decoder a HEADERS frame announcing `length` bytes in `chunks`, none of which
+/// completes it, and returns the payload buffer's length and capacity after each chunk.
+fn capacities(length: usize, chunks: &[usize]) -> (FrameDecoder, Vec<(usize, usize)>) {
+    let mut decoder = FrameDecoder::new(StreamKind::Request, budget());
     let mut wire = BytesMut::new();
-    put_header(&mut wire, HEADERS, 38402);
-    wire.extend_from_slice(&[0x5a; 1200]);
+    put_header(&mut wire, HEADERS, length as u64);
     decoder.push(wire.freeze());
     assert!(decoder.next_item().expect("decodes").is_none());
-    assert_eq!(buffered(&decoder).capacity(), 38402);
-
-    for _ in 0..31 {
-        decoder.push(Bytes::from(vec![0x5a; 1200]));
+    let mut seen = Vec::new();
+    for &chunk in chunks {
+        decoder.push(Bytes::from(vec![0x5a; chunk]));
         assert!(decoder.next_item().expect("decodes").is_none());
+        seen.push((buffered(&decoder).len(), buffered(&decoder).capacity()));
     }
-    assert_eq!(buffered(&decoder).len(), 38400);
-    assert_eq!(
-        buffered(&decoder).capacity(),
-        38402,
-        "the payload buffer grew past the announced length"
-    );
+    (decoder, seen)
+}
+
+/// A frame that announces 64 KiB and sends one byte holds about one byte, not the 64 KiB it
+/// announced: the allocation follows what has arrived.
+#[test]
+fn one_byte_of_a_64_kib_frame_holds_about_one_byte() {
+    let (_decoder, seen) = capacities(64 * 1024, &[1]);
+    assert_eq!(seen, [(1, 1)]);
+}
+
+/// At every step of a frame that arrives a byte at a time, and of one in chunks of odd sizes, the
+/// payload buffer is at most twice what has arrived and never past the announced length (which
+/// is what the D77 budget was charged). A byte at a time it is grown about as many times as the
+/// length has binary digits, not once per byte.
+#[test]
+fn the_payload_buffer_stays_within_twice_what_arrived_and_the_announced_length() {
+    for (length, chunks) in [
+        (64 * 1024, vec![1; 64 * 1024 - 1]),
+        (38402, vec![1200; 32]),
+        (5000, vec![3, 1, 4095, 900]),
+    ] {
+        let (_decoder, seen) = capacities(length, &chunks);
+        for &(len, capacity) in &seen {
+            assert!(
+                capacity <= 2 * len,
+                "{len} bytes of {length} in a buffer of {capacity}"
+            );
+            assert!(
+                capacity <= length,
+                "a buffer of {capacity} for a frame of {length}"
+            );
+        }
+        let mut grown = seen
+            .iter()
+            .map(|&(_, capacity)| capacity)
+            .collect::<Vec<_>>();
+        grown.dedup();
+        assert!(
+            grown.len() <= usize::BITS as usize - length.leading_zeros() as usize + 1,
+            "the buffer of a {length}-byte frame was grown {} times",
+            grown.len()
+        );
+    }
+}
+
+/// A frame whose payload arrives in one chunk is one allocation of exactly its length, so a frame
+/// that arrives whole costs no more than it did when the buffer was sized from the header.
+#[test]
+fn a_frame_that_arrives_whole_is_one_allocation_of_its_length() {
+    for length in [1, 1000, 38402, 64 * 1024] {
+        let mut decoder = fresh_decoder(StreamKind::Request);
+        decoder.push(Bytes::from(frame(HEADERS, &vec![0x5a; length])));
+        let Some(Item::Frame(Frame::Headers(block))) = decoder.next_item().expect("decodes") else {
+            panic!("a {length}-byte HEADERS frame did not come out whole");
+        };
+        let block = block
+            .try_into_mut()
+            .expect("the decoder keeps no reference to the payload");
+        assert_eq!((block.len(), block.capacity()), (length, length));
+    }
+}
+
+/// A frame whose buffer grew several times before its last chunk is handed on as one allocation of
+/// exactly its length: the last growth stops at the announced length, so the payload keeps no slack
+/// from the doubling. That the capacity read back is the one asked for rests on std's `Vec`, which
+/// does not promise it, so this test is what would show a change.
+#[test]
+fn a_frame_completed_after_several_growths_is_an_allocation_of_its_length() {
+    for (length, chunks) in [
+        (38402, vec![1200; 32]),
+        (64 * 1024, vec![1; 1000]),
+        (5000, vec![3, 1, 4095]),
+    ] {
+        let (mut decoder, seen) = capacities(length, &chunks);
+        let mut grown = seen
+            .iter()
+            .map(|&(_, capacity)| capacity)
+            .collect::<Vec<_>>();
+        grown.dedup();
+        assert!(
+            grown.len() >= 3,
+            "the buffer of a {length}-byte frame grew {} times before its last chunk",
+            grown.len()
+        );
+        let arrived: usize = chunks.iter().sum();
+        decoder.push(Bytes::from(vec![0x5a; length - arrived]));
+        let Some(Item::Frame(Frame::Headers(block))) = decoder.next_item().expect("decodes") else {
+            panic!("a {length}-byte HEADERS frame did not complete");
+        };
+        let block = block
+            .try_into_mut()
+            .expect("the decoder keeps no reference to the payload");
+        assert_eq!((block.len(), block.capacity()), (length, length));
+    }
 }
 
 /// The payload a decoder in the middle of a buffered frame holds.
-fn buffered(decoder: &FrameDecoder) -> &BytesMut {
+fn buffered(decoder: &FrameDecoder) -> &Vec<u8> {
     let State::Buffering { payload, .. } = &decoder.state else {
         panic!("the decoder is not buffering a frame: {:?}", decoder.state)
     };

@@ -389,14 +389,23 @@ const _: () = assert!(
 /// Exactly what quinn already defaults to, pinned for the reason given on [`SEND_WINDOW`]. Here a
 /// moved default would also change what an unauthenticated peer can make this process hold.
 ///
-/// It is 1.25 MB per connection, 320 MB across the default `max_connections`, and every byte of it
-/// is reachable before a credential has been seen: quinn buffers whatever the peer sends,
-/// `route_datagrams` drains the queue, and before authentication every datagram in it is routed to
-/// the `Unroutable` drop because the session table is empty, apart from the few the connection
-/// holds for a session about to claim them (`h3::router::EARLY_DATAGRAMS`, about 11.5 KiB). It is
-/// larger than the 1 MiB [`INITIAL_CONNECTION_RECEIVE_WINDOW`] beside it, and is still pinned
-/// rather than lowered: the HTTP/3 router drains it as it fills, so it holds what arrived since the
-/// last drain, and the same buffer carries an authenticated connection's CONNECT-UDP traffic.
+/// It is 1.25 MB per connection, counted by quinn as each frame's length and 32 bytes, and it is
+/// reachable before a credential has been seen: quinn buffers whatever the peer sends, and
+/// `route_datagrams` drains the queue only once the HTTP/3 handshake has completed, which a peer
+/// can hold back for an idle timeout. Before authentication every datagram the router reads is
+/// routed to the `Unroutable` drop because the session table is empty, apart from the few the
+/// connection holds for a session about to claim them (`h3::router::EARLY_DATAGRAMS`, about
+/// 11.5 KiB). What a connection that has not authenticated can fill this queue with is bounded by
+/// the receive count of `crate::quic::unauthenticated`, which charges every DATAGRAM frame, and not
+/// by this size: one-byte frames that nothing reads, 390 to a datagram of 1200 bytes, would fill it
+/// at about 37,900 frames and 2.26 MB of heap, a count of about 9.9 MB. At the budget such a
+/// connection holds about 2.2 MB, some 36,000 frames, and the check closes it there when it sends
+/// slower than about 0.45 Mbit/s. A
+/// faster peer can fill the queue within one 100 ms interval of the check, so it holds up to
+/// quinn's 2.26 MB before it is closed (D153). It is larger than the 1 MiB
+/// [`INITIAL_CONNECTION_RECEIVE_WINDOW`] beside it, and is still pinned rather than lowered:
+/// the HTTP/3 router drains it as it fills, so it holds what arrived since the last drain, and the
+/// same buffer carries an authenticated connection's CONNECT-UDP traffic.
 ///
 /// Not `None`, which would disable inbound datagrams altogether and with them CONNECT-UDP, and not
 /// a `[limits]` key, for D47's reason: three coupled numbers that operations can diagnose neither

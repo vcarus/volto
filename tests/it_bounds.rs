@@ -31,13 +31,18 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use common::rawstream::{FRAME_HEADERS, connect_headers_frame, grease_type, read_frame, status_of};
+use common::rawstream::{
+    FRAME_HEADERS, H3_NO_ERROR, connect_headers_frame, grease_type, headers_frame, read_frame,
+    status_of,
+};
 use common::{
-    ClientStream, H3Client, TIMEOUT, TestServer, close_and_drain, connect_quic, connect_request,
+    ClientStream, H3Client, TIMEOUT, TestServer, auth_section, basic_credentials,
+    client_endpoint_with_transport, close_and_drain, connect_quic, connect_request, finish_connect,
     open_tcp_tunnel, open_udp_session, send_and_respond, spawn_echo_target, spawn_udp_echo_target,
     udp_round_trip,
 };
 use volto::h3api::{FieldValue, Request, Status};
+use volto::quicapi;
 use volto::varint::put_varint;
 
 // ---------------------------------------------------------------------------
@@ -298,6 +303,188 @@ fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
             "each tunnel holds {per_tunnel} bytes of decoded request for its whole \
          life, past the {HELD_PER_TUNNEL_CEILING} this server accounts for \
          ({padded_held} against {plain_held} for {TUNNELS} tunnels)"
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A refused request, while its answer waits
+// ---------------------------------------------------------------------------
+
+/// `age: 0` fields in each refused request: with their RFC 9114 §4.2.2 size of 36 bytes each, the
+/// request stays some 1.2 KB under the 64 KiB the server advertises, credentials included.
+const AGE_FIELDS: usize = 1780;
+
+/// Live bytes one refused request may leave on the scales while the peer will not take its answer.
+///
+/// The decoded request is some 70 KB of requested bytes at [`AGE_FIELDS`], and that is what this
+/// ceiling keeps out: the order in `conn::handle_request` reaches the verdict, drops the request
+/// and only then writes the answer. What a refusal still holds is its stream and the answer it is
+/// writing, a few KB.
+const HELD_PER_REFUSAL_CEILING: i64 = 24 * 1024;
+
+/// The connection receive window of a peer that takes no answer: the 21 bytes the server's three
+/// unidirectional streams open with (the 19-byte SETTINGS preface and the two QPACK stream types).
+/// The peer never reads them, so no credit comes back, and a refusal's write waits one idle
+/// timeout. A window per stream cannot do this, because the 5-byte 400 is smaller than the SETTINGS
+/// preface the same window has to admit.
+const DEAF_CONNECTION_WINDOW: u32 = 21;
+
+/// A HEADERS frame of a CONNECT with [`AGE_FIELDS`] `age: 0` fields after `extra`.
+fn many_fielded_request(extra: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let head = [
+        (b":method".as_slice(), b"CONNECT".as_slice()),
+        (b":authority", b"localhost:443"),
+    ];
+    let ages = std::iter::repeat_n((b"age".as_slice(), b"0".as_slice()), AGE_FIELDS);
+    headers_frame(head.into_iter().chain(extra.iter().copied()).chain(ages))
+}
+
+/// A peer that takes no answer, the request streams it opened, and what was left live per request
+/// while the server's answers waited.
+struct Refused {
+    _endpoint: quicapi::Endpoint,
+    connection: quicapi::Connection,
+    streams: Vec<(quicapi::SendStream, quicapi::RecvStream)>,
+    per_request: i64,
+}
+
+/// Sends `count` requests that `extra` completes on a connection of a peer that takes no answer,
+/// waits until the server has stopped each stream with H3_NO_ERROR, which it does just before it
+/// writes a refusal, and returns what was left live per request. Each request is encoded inside the
+/// window, so the client's copies cancel out.
+async fn refused_and_waiting(
+    server: &TestServer,
+    count: usize,
+    extra: &[(&[u8], &[u8])],
+) -> Refused {
+    let mut transport = quicapi::TransportConfig::default();
+    transport.receive_window(DEAF_CONNECTION_WINDOW.into());
+    let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
+    let connection = finish_connect(&endpoint, server.addr)
+        .await
+        .expect("the handshake");
+
+    let (streams, held) = while_holding(async {
+        let mut streams = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
+            send.write_all(&many_fielded_request(extra))
+                .await
+                .expect("send a request");
+            streams.push((send, recv));
+        }
+        for (index, (send, _)) in streams.iter().enumerate() {
+            let stopped = tokio::time::timeout(TIMEOUT, send.stopped())
+                .await
+                .unwrap_or_else(|_| panic!("request {index} was never refused"));
+            // The stop a refusal sends before its answer. A request the server refused before it
+            // was decoded, which holds nothing, is stopped with another code or reset.
+            assert_eq!(
+                stopped.ok().flatten().map(|code| code.into_inner()),
+                Some(H3_NO_ERROR),
+                "request {index} was not stopped the way a refusal stops it"
+            );
+        }
+        // The client's copies of what it sent are freed once they are acknowledged.
+        settle(|live| live < count as i64 * HELD_PER_REFUSAL_CEILING).await;
+        streams
+    })
+    .await;
+    Refused {
+        _endpoint: endpoint,
+        connection,
+        streams,
+        per_request: held / count as i64,
+    }
+}
+
+impl Refused {
+    /// Asserts that every answer was still waiting when the tally was read: nothing has arrived on
+    /// a request stream and none was reset, because the connection's window is spent on the
+    /// server's stream prefaces. Then it reads those prefaces, which returns credit, and asserts
+    /// that they are [`DEAF_CONNECTION_WINDOW`] bytes, so that a change of their length fails here
+    /// rather than letting the answers leave and the test pass with the request held.
+    async fn assert_the_answers_waited(&mut self, path: &str) {
+        for (index, (_, recv)) in self.streams.iter_mut().enumerate() {
+            let read = tokio::time::timeout(
+                Duration::from_millis(200),
+                recv.read_chunk(usize::MAX, true),
+            )
+            .await;
+            assert!(
+                read.is_err(),
+                "the {path} answer on request {index} did not wait: {read:?}"
+            );
+        }
+        let mut preface = 0;
+        for _ in 0..3 {
+            let mut uni = tokio::time::timeout(TIMEOUT, self.connection.accept_uni())
+                .await
+                .expect("the server's unidirectional streams")
+                .expect("a unidirectional stream");
+            while let Ok(Ok(Some(chunk))) =
+                tokio::time::timeout(Duration::from_millis(200), uni.read_chunk(usize::MAX, true))
+                    .await
+            {
+                preface += chunk.bytes.len();
+            }
+        }
+        assert_eq!(
+            preface, DEAF_CONNECTION_WINDOW as usize,
+            "the server's unidirectional streams open with {preface} bytes, not the window this \
+             test grants: set the window to the new length"
+        );
+    }
+}
+
+/// A request refused with 400 or 407 is dropped before its answer is written, so a peer that
+/// grants no window to take the answer holds no decoded request on the server for the idle timeout
+/// that write may wait.
+///
+/// Each path has a server of its own, and the first path's server and connection live until both
+/// readings are taken, so nothing the first path frees can fall inside the second window. Each
+/// reading asserts that the requests were stopped the way a refusal stops them and that every
+/// answer was still waiting.
+///
+/// Measured on the dev host (macOS, debug build): with the request held across the write, about
+/// 81,600 bytes were left live for each request refused with 400 and 52,900 for each refused with
+/// 407; with this order, about 9,000 for either.
+#[test]
+fn a_refused_request_is_dropped_before_its_answer_waits() {
+    on_the_scales(async {
+        let auth = auth_section(&[("user", "s3cret")]);
+
+        // A connection-specific field: 400 before any credential is read, on every request stream
+        // the handshake allows.
+        let server_400 = TestServer::start_with(&auth).await;
+        let mut refused_400 = refused_and_waiting(&server_400, 16, &[(b"keep-alive", b"x")]).await;
+        let per_400 = refused_400.per_request;
+
+        // Wrong credentials: 407, four times, which the default `max_auth_failures` of 5 allows
+        // before the connection is closed.
+        let server_407 = TestServer::start_with(&auth).await;
+        let credentials = basic_credentials("user", "wrong");
+        let mut refused_407 = refused_and_waiting(
+            &server_407,
+            4,
+            &[(b"proxy-authorization", credentials.as_bytes())],
+        )
+        .await;
+        let per_407 = refused_407.per_request;
+        eprintln!("left live per refused request: 400 {per_400} bytes, 407 {per_407} bytes");
+
+        refused_400.assert_the_answers_waited("400").await;
+        refused_407.assert_the_answers_waited("407").await;
+        assert!(
+            per_400 < HELD_PER_REFUSAL_CEILING,
+            "each request refused with 400 left {per_400} bytes live while its answer waited, \
+             past the {HELD_PER_REFUSAL_CEILING} of a refusal that has dropped its request"
+        );
+        assert!(
+            per_407 < HELD_PER_REFUSAL_CEILING,
+            "each request refused with 407 left {per_407} bytes live while its answer waited, \
+             past the {HELD_PER_REFUSAL_CEILING} of a refusal that has dropped its request"
         );
     });
 }

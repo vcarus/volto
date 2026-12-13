@@ -30,9 +30,10 @@
 //! [`crate::varint`], which is volto's own coding of the frame and capsule headers.
 
 // A connection and its streams: what the HTTP/3 layer, `conn` and the tunnels hold, and the integer
-// quinn takes for error codes and limits.
+// quinn takes for error codes and limits. `ConnectionStats` is what `Connection::stats` returns,
+// which the receive check of `crate::quic` reads.
 #[doc(no_inline)]
-pub use quinn::{Connection, RecvStream, SendStream, VarInt};
+pub use quinn::{Connection, ConnectionStats, RecvStream, SendStream, VarInt};
 
 // The errors of a connection and of its streams, and the two close frames a `ConnectionError`
 // carries. `ReadToEndError` is named only by the integration tests, which read a stream to its end.
@@ -43,11 +44,12 @@ pub use quinn::{
 };
 
 // The endpoint, the handshake it accepts, the configuration `crate::quic` builds for both, and the
-// runtime that turns a socket into the endpoint's.
+// runtime that turns a socket into the endpoint's. `crate::quic` implements `Runtime` over quinn's
+// own, so that it can end the task of a connection's driver, and `AsyncTimer` is in its signature.
 #[doc(no_inline)]
 pub use quinn::{
-    Connecting, Endpoint, EndpointConfig, IdleTimeout, Incoming, MtuDiscoveryConfig, Runtime,
-    ServerConfig, TransportConfig, ZeroRttAccepted, default_runtime,
+    AsyncTimer, Connecting, Endpoint, EndpointConfig, IdleTimeout, Incoming, MtuDiscoveryConfig,
+    Runtime, ServerConfig, TransportConfig, ZeroRttAccepted, default_runtime,
 };
 
 // The client side of an endpoint: the configuration `crate::tls::client_config` returns, and the

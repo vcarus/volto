@@ -565,6 +565,21 @@ fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
             (volto::quic::UNAUTHENTICATED_RECEIVE_FLOOR, Dimension::Bytes),
         ),
         (
+            "UNAUTHENTICATED_FRAME_CHARGE",
+            (volto::quic::UNAUTHENTICATED_FRAME_CHARGE, Dimension::Bytes),
+        ),
+        (
+            "UNAUTHENTICATED_DATAGRAM_CHARGE",
+            (
+                volto::quic::UNAUTHENTICATED_DATAGRAM_CHARGE,
+                Dimension::Bytes,
+            ),
+        ),
+        (
+            "UNAUTHENTICATED_CLOSING_PERIOD",
+            millis(volto::quic::UNAUTHENTICATED_CLOSING_PERIOD),
+        ),
+        (
             "MAX_FIELD_SECTION_SIZE",
             (volto::h3api::MAX_FIELD_SECTION_SIZE, Dimension::Bytes),
         ),

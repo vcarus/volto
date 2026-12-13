@@ -11,12 +11,15 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::close::{CloseReason, cut_by_the_grace, graded, log_connection_closed};
+use super::drivers::{self, Driver};
 use super::fec::Flows;
 use super::reload::{Built, Live, LiveSlot, server_config};
 use super::roster::Roster;
 use super::socket::{SocketBuffers, warn_if_fd_budget_is_tight};
 use super::unauthenticated::UnauthenticatedTotal;
-use super::{AuthGate, ReloadHandle, Stopped, cid, obfuscation, unbatch};
+use super::{
+    AuthGate, ReloadHandle, Stopped, UNAUTHENTICATED_CLOSING_PERIOD, cid, obfuscation, unbatch,
+};
 use crate::config::{Config, Limits};
 use crate::conn;
 use crate::gate::{Expected, Gate};
@@ -175,11 +178,14 @@ impl Server {
         // quinn's default endpoint configuration, with the one change that the endpoint never sends
         // a Stateless Reset; `cid` says why and how. The endpoint and the slot start on the same
         // generation, which is the invariant `reload` then maintains.
+        // quinn's runtime, which also keeps the task of each accepted connection's driver, so that
+        // `serve` can end quinn's state of a connection that never authenticated; `drivers` says
+        // why.
         let endpoint = quicapi::Endpoint::new_with_abstract_socket(
             cid::endpoint_config(own_cids),
             Some((*live.quic).clone()),
             socket,
-            runtime,
+            Arc::new(drivers::Runtime::new(runtime)),
         )
         .context("failed to build the QUIC endpoint over the gated socket")?;
 
@@ -503,12 +509,12 @@ impl Server {
     ///
     /// # The receive budget
     ///
-    /// From the accept until a request authenticates, a connection that has received more than
+    /// From the accept until a request authenticates, a connection whose receive count passes
     /// [`UNAUTHENTICATED_RECEIVE_BUDGET`] is closed, and so is one past
-    /// [`UNAUTHENTICATED_RECEIVE_FLOOR`] while the connections that have not authenticated have
-    /// received more than [`UNAUTHENTICATED_RECEIVE_TOTAL`] together ([`AuthGate::over_budget`]).
-    /// The connection is taken out of the `Connecting` at once for that, so that the handshake's
-    /// bytes are counted as well.
+    /// [`UNAUTHENTICATED_RECEIVE_FLOOR`] while the counts of the connections that have not
+    /// authenticated pass [`UNAUTHENTICATED_RECEIVE_TOTAL`] together ([`AuthGate::over_budget`],
+    /// which says what is counted). The connection is taken out of the `Connecting` at once for
+    /// that, so that the handshake is counted as well.
     ///
     /// # The configuration snapshot
     ///
@@ -543,7 +549,7 @@ impl Server {
         // here, before the task exists; "The configuration snapshot" above says why.
         let live = self.live();
         let generation = live.generation.clone();
-        let accepted = incoming.accept_with(live.quic.clone());
+        let (accepted, driver) = drivers::accepting(|| incoming.accept_with(live.quic.clone()));
 
         let shutdown = self.shutdown.clone();
         let grace_expired = self.grace_expired.clone();
@@ -564,7 +570,17 @@ impl Server {
             authenticated: gate.clone(),
         };
 
+        let forget = Forget {
+            driver,
+            gate: gate.clone(),
+        };
+
         async move {
+            // The task's first local, so dropped after the task's other locals: it ends quinn's
+            // task for a connection that never authenticated, a period after this one ended,
+            // however this one ends.
+            let _forget = forget;
+
             // Held for the whole connection: dropping it takes the slot off the roster, however
             // this task ends.
             let _registration = registration;
@@ -724,6 +740,34 @@ impl Server {
             self.endpoint.wait_idle().await;
         })
         .await;
+    }
+}
+
+/// What ends quinn's state of a connection that never authenticated, once the connection's task
+/// has ended: [`UNAUTHENTICATED_CLOSING_PERIOD`] later, the task quinn drives the connection with
+/// is ended (`super::drivers`). A connection on which a request authenticated keeps quinn's own
+/// closing period, and so does one whose driver `drivers::accepting` did not find.
+///
+/// The gate is read once, as the guard drops. A request task that `conn::handle` asked to abort as
+/// it returned can still be inside a poll on another thread, and can mark the gate open after that
+/// read; that connection then loses quinn's period after the bound, as if it had not authenticated.
+/// Every close that can race so is one the server made because the connection had not
+/// authenticated: its budget, the total, the silence bound or the handshake deadline. An eviction
+/// cannot, because it and the authentication take the gate by one compare-and-swap. So the
+/// connection was closed already, and only its closing period is cut.
+struct Forget {
+    driver: Option<Driver>,
+    gate: AuthGate,
+}
+
+impl Drop for Forget {
+    fn drop(&mut self) {
+        if self.gate.is_open() {
+            return;
+        }
+        if let Some(driver) = self.driver.take() {
+            driver.end_after(UNAUTHENTICATED_CLOSING_PERIOD);
+        }
     }
 }
 
