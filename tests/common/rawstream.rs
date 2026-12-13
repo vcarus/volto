@@ -17,6 +17,7 @@
 // encoding, mirroring the server's own byte-level packing.
 #![allow(clippy::as_conversions)]
 
+use std::net::SocketAddr;
 use std::panic::Location;
 use std::time::Duration;
 
@@ -313,6 +314,68 @@ async fn expect_denied(
         "at {caller}: the answer must be a response"
     );
     assert_eq!(status_of(&payload), "403", "at {caller}: {what}");
+}
+
+/// Opens a tunnel to `target` and uploads into it until the client's own writes stall, which is
+/// when the proxy's pumps are parked. The two halves of the raw request stream come back open.
+///
+/// With a target that never reads and keeps writing, the client → target pump ends up inside
+/// `write_all`, because every buffer between the proxy and the target is full. The other pump ends
+/// up inside `send_data_in_place`, because nothing here reads the response direction and its
+/// flow-control window is spent. Neither pump reads the request stream in that state. A target that
+/// ended its own sending side before the upload leaves only the first pump to park. The upload is
+/// the same either way: what it needs of a target is that it does not read.
+#[track_caller]
+pub fn park_both_pumps(
+    connection: &quicapi::Connection,
+    target: SocketAddr,
+) -> impl Future<Output = (quicapi::SendStream, quicapi::RecvStream)> + '_ {
+    let caller = Location::caller();
+    let request = connect_headers_frame(&target.to_string());
+
+    async move {
+        let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
+        send.write_all(&request)
+            .await
+            .expect("send the CONNECT request");
+
+        let (kind, payload) = read_frame(&mut recv).await;
+        assert_eq!(
+            kind, FRAME_HEADERS,
+            "at {caller}: the tunnel must open with a response"
+        );
+        assert_eq!(
+            status_of(&payload),
+            "200",
+            "at {caller}: the tunnel must be accepted"
+        );
+
+        // Upload until a write no longer completes. Loopback buffers on macOS are large and the
+        // server's own stream window is 2 MB, so the stall is found by writing rather than by
+        // predicting how much it takes.
+        let chunk = vec![0xa5u8; 64 * 1024];
+        let mut stalled = false;
+        for _ in 0..512 {
+            match tokio::time::timeout(
+                Duration::from_millis(200),
+                send.write_all(&frame(FRAME_DATA, &chunk)),
+            )
+            .await
+            {
+                Ok(result) => result.expect("the upload must not fail before it stalls"),
+                Err(_) => {
+                    stalled = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            stalled,
+            "at {caller}: the upload never stalled, so the proxy was never parked in its write"
+        );
+
+        (send, recv)
+    }
 }
 
 /// Opens a unidirectional stream, names its type, and writes `bytes` after it.

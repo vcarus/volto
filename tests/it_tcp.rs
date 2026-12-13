@@ -4,7 +4,6 @@ mod common;
 
 use std::assert_matches;
 use std::net::SocketAddr;
-use std::panic::Location;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,8 +11,8 @@ use common::forwarder::tunnel_via;
 use common::h3client::{arrives_whole, ends_with_no_body, ends_with_reset};
 use common::rawstream::{
     FRAME_DATA, FRAME_HEADERS, H3_CONNECT_ERROR, H3_FRAME_UNEXPECTED, H3_MESSAGE_ERROR,
-    H3_REQUEST_CANCELLED, close_reason, connect_headers_frame, frame, headers_frame, read_frame,
-    status_of, withheld_200_is_reset,
+    H3_REQUEST_CANCELLED, close_reason, connect_headers_frame, frame, headers_frame,
+    park_both_pumps, read_frame, status_of, withheld_200_is_reset,
 };
 use common::{
     ALLOW_PRIVATE, ConnectionEnd, H3Client, IMPATIENT, RFC_ORDER, TIMEOUT, TestServer, answer_of,
@@ -678,73 +677,6 @@ async fn spawn_deaf_flooding_target()
 /// Two orders of magnitude under the wait a stalled `write_all` or `send_data_in_place` would
 /// impose, which is unbounded.
 const CLOSE_WITHIN: Duration = Duration::from_secs(2);
-
-/// Opens a tunnel to a deaf, flooding target and uploads into it until the client's own writes
-/// stall, which is when both of the proxy's pumps are parked.
-///
-/// The client → target pump ends up inside `write_all`, because the target never reads and every
-/// buffer between here and it is full; the target → client pump ends up inside
-/// `send_data_in_place`, because nothing here reads the response direction and its flow-control
-/// window is spent. Neither is reading the request stream in that state, which is what the two
-/// tests below start from — they differ only in how the client then abandons it.
-///
-/// One later caller has only one pump to park, its target having ended its own sending side before
-/// the upload begins. The upload loop is the same either way: what it needs of a target is that it
-/// does not read.
-///
-/// The two halves of the raw request stream come back still open.
-#[track_caller]
-fn park_both_pumps(
-    connection: &quicapi::Connection,
-    target: SocketAddr,
-) -> impl Future<Output = (quicapi::SendStream, quicapi::RecvStream)> + '_ {
-    let caller = Location::caller();
-    let request = connect_headers_frame(&target.to_string());
-
-    async move {
-        let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
-        send.write_all(&request)
-            .await
-            .expect("send the CONNECT request");
-
-        let (kind, payload) = read_frame(&mut recv).await;
-        assert_eq!(
-            kind, FRAME_HEADERS,
-            "at {caller}: the tunnel must open with a response"
-        );
-        assert_eq!(
-            status_of(&payload),
-            "200",
-            "at {caller}: the tunnel must be accepted"
-        );
-
-        // Upload until a write no longer completes. Loopback buffers on macOS are large and the
-        // server's own stream window is 2 MB, so the stall is found by writing rather than by
-        // predicting how much it takes.
-        let chunk = vec![0xa5u8; 64 * 1024];
-        let mut stalled = false;
-        for _ in 0..512 {
-            match tokio::time::timeout(
-                Duration::from_millis(200),
-                send.write_all(&frame(FRAME_DATA, &chunk)),
-            )
-            .await
-            {
-                Ok(result) => result.expect("the upload must not fail before it stalls"),
-                Err(_) => {
-                    stalled = true;
-                    break;
-                }
-            }
-        }
-        assert!(
-            stalled,
-            "at {caller}: the upload never stalled, so the proxy was never parked in its write"
-        );
-
-        (send, recv)
-    }
-}
 
 /// A teardown must not wait behind a write to a target that stopped reading.
 ///

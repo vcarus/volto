@@ -26,17 +26,18 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::forwarder::{Direction, Forwarder, Loss, half_closed_tunnel};
+use common::forwarder::{Direction, Forwarder, Loss, half_closed_tunnel, tunnel_via};
 use common::h3client::{arrives_whole, ends_with_reset};
 use common::rawstream::{
-    H3_REQUEST_CANCELLED, connect_headers_frame, connect_udp_headers_frame, withheld_200_is_reset,
+    H3_REQUEST_CANCELLED, connect_headers_frame, connect_udp_headers_frame, park_both_pumps,
+    withheld_200_is_reset,
 };
 use common::{
     ALLOW_PRIVATE, ClientStream, DELIBERATE, H3Client, RFC_ORDER, SharedBuffer, TestServer,
     answer_of, close_and_drain, closed_address, connect_request, echoes, field_text, numeric_field,
     open_tcp_tunnel, open_udp_session, requests_for_no_tunnel, respond_to, send_udp_payload,
     spawn_drain_then_reply_target, spawn_echo_target, spawn_reset_after_read_target,
-    spawn_udp_target, udp_round_trip, unresolvable_host,
+    spawn_tcp_target, spawn_udp_target, udp_round_trip, unresolvable_host,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -630,6 +631,31 @@ async fn a_tcp_tunnel_whose_target_resets_reports_a_target_error() {
     );
 }
 
+/// A TCP tunnel whose target stops reading after its own EOF, while the client still uploads, is
+/// cut one budget into the stalled write and reports a target error: the target is at fault.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tcp_tunnel_whose_target_stops_reading_after_its_eof_reports_a_target_error() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with_udp_timeout(1).await;
+    let target = spawn_tcp_target(|mut socket| async move {
+        let _ = socket.shutdown().await;
+        // Held and never read, so the proxy's writes to it park.
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let client = H3Client::connect(&server).await;
+    let mark = buffer.mark();
+
+    let _stream = park_both_pumps(&client.quic, target).await;
+
+    let line = tcp_closed(&buffer, mark, target).await;
+    assert_eq!(
+        field_text(&line, "ended"),
+        "target_error",
+        "line was:\n{line}"
+    );
+}
+
 /// D127: a TCP tunnel that is still open when the client closes the QUIC connection writes its
 /// close line, with what it carried so far.
 ///
@@ -760,11 +786,13 @@ async fn a_udp_session_the_client_resets_reports_a_client_abort() {
 //
 // A tunnel or session that has finished its side waits until the client has acknowledged it
 // (D147). A wait cut by silence or by the end of the connection ends without the client having the
-// end, and the close line says `client_abort`, never `finished`. A UDP session whose client stops
-// the stream in the wait keeps its ending: after the session's end the server owes that client
-// nothing but the end of the stream. In each test but the slow downloads, the forwarder loses
-// everything the server sends from a moment before the end, so nothing of the end is acknowledged.
-// The slow downloads lose nothing: the forwarder carries the answer slowly.
+// end, and the close line says `client_abort`, never `finished`. So does a TCP tunnel whose client
+// stops the stream in the wait. A UDP session whose client stops the stream in the wait keeps its
+// ending: after the session's end the server owes that client nothing but the end of the stream.
+// The bound on a TCP tunnel's wait is armed once the upload is over, by the client's FIN or by a
+// failure of the target. In each test but the slow downloads, the forwarder loses everything the
+// server sends from a moment before the end, so nothing of the end is acknowledged. The slow
+// downloads lose nothing: the forwarder carries the answer slowly.
 
 /// Time for loopback to carry what a test just did and for the server to act on it, which takes
 /// microseconds.
@@ -774,8 +802,8 @@ const SETTLE: Duration = Duration::from_millis(200);
 /// both waits.
 const BUDGET: Duration = Duration::from_secs(1);
 
-/// Cuts the path to the client of a [`half_closed_tunnel`], whose client has nothing left to send
-/// again, then has its `target` send an answer and close.
+/// Cuts the path to the client of a tunnel through `forwarder`, then has its `target` send an
+/// answer and close. After [`half_closed_tunnel`] the client has nothing left to send again.
 async fn answer_nobody_hears(forwarder: &Forwarder, mut target: TcpStream) {
     forwarder.cut_to_client(true);
     target
@@ -839,6 +867,96 @@ async fn a_tcp_tunnel_whose_end_nothing_acknowledges_is_reset_as_a_client_abort(
         "an answer the client acknowledged none of",
     )
     .await;
+}
+
+/// The silence bound on the wait of a TCP tunnel is armed only once the upload is over. A client
+/// whose upload is open hears nothing for three budgets after the target's end, and still gets the
+/// answer whole, with the server's FIN.
+///
+/// Until the upload is over, the upload pump holds the tunnel open anyway. A bound armed at the
+/// target's end resets this stream one budget later, since the client sends nothing in the cut.
+#[tokio::test]
+async fn the_bound_on_the_wait_waits_for_the_end_of_the_upload() {
+    let server = TestServer::start_with_udp_timeout(1).await;
+    let (_client, mut stream, forwarder, target) = tunnel_via(&server).await;
+    answer_nobody_hears(&forwarder, target).await;
+    tokio::time::sleep(BUDGET * 3).await;
+    forwarder.cut_to_client(false);
+
+    arrives_whole(
+        &mut stream,
+        &[0x5a; 64 * 1024],
+        "an answer whose client still uploads",
+    )
+    .await;
+}
+
+/// A failure of the target on the upload side, after it ended its answer, arms the bound on the
+/// wait. The client hears nothing, so the stream is reset within a few budgets and the line says
+/// `client_abort`, long before the idle timeout would end the connection.
+///
+/// The client's upload after the target's reset makes the server's write to the target fail. The
+/// client then sends only quinn's probes of that upload, at intervals that double past a budget
+/// within about two seconds. `SETTLE` gives the server the time to relay the answer and its end
+/// before the reset. The cut is lifted once the line is written, after the reset.
+#[tokio::test]
+async fn a_target_error_after_the_answer_arms_the_bound_on_the_wait() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with_udp_timeout(1).await;
+    let mark = buffer.mark();
+    let (_client, mut stream, forwarder, mut target) = tunnel_via(&server).await;
+    let authority = target.local_addr().expect("the target's address");
+
+    forwarder.cut_to_client(true);
+    target
+        .write_all(&[0x5a; 64 * 1024])
+        .await
+        .expect("send the answer");
+    target.shutdown().await.expect("end the answer");
+    tokio::time::sleep(SETTLE).await;
+    target.set_zero_linger().expect("arm a reset");
+    drop(target);
+    stream
+        .send_data(Bytes::from_static(b"after"))
+        .await
+        .expect("upload after the reset");
+
+    let line = tcp_closed(&buffer, mark, authority).await;
+    assert_eq!(
+        figures(&line, &TCP_COUNTS),
+        (vec![0, 64 * 1024], "client_abort"),
+        "line was:\n{line}"
+    );
+    forwarder.cut_to_client(false);
+    ends_with_reset(
+        &mut stream,
+        H3_REQUEST_CANCELLED,
+        "an answer whose target failed after it",
+    )
+    .await;
+}
+
+/// A TCP tunnel whose client stops reading the stream while the server waits for its end to be
+/// acknowledged reports a client abort. The budget is the default, so only the stop can end the
+/// wait within the time the test waits for the line.
+#[tokio::test]
+async fn a_tcp_tunnel_stopped_in_the_wait_reports_a_client_abort() {
+    let buffer = SharedBuffer::shared(FILTER);
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let mark = buffer.mark();
+    let (_client, stream, forwarder, target) = half_closed_tunnel(&server).await;
+    let authority = target.local_addr().expect("the target's address");
+    answer_nobody_hears(&forwarder, target).await;
+    tokio::time::sleep(SETTLE).await;
+
+    drop(stream);
+
+    let line = tcp_closed(&buffer, mark, authority).await;
+    assert_eq!(
+        figures(&line, &TCP_COUNTS),
+        (vec![0, 64 * 1024], "client_abort"),
+        "line was:\n{line}"
+    );
 }
 
 /// A UDP session through a forwarder, its request stream, and the forwarder, which loses

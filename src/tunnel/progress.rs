@@ -62,9 +62,10 @@ pub(crate) enum Delivery {
 /// Waits until the client has acknowledged a finished stream, whose `Writer::stopped` future is
 /// `stopped`, and says how the wait ended.
 ///
-/// The bound is [`silent_for`], armed once `bounded_from` resolves, so a caller can hold it off
-/// while something else bounds the tunnel. `stopped` is polled first, so an acknowledgement that
-/// arrives with the lapse of the bound counts.
+/// The bound lapses once a whole `budget` has passed in which `quic` received no ACK frame, and the
+/// module documentation says why that count. It is armed once `bounded_from` resolves, so a caller
+/// can hold it off while something else bounds the tunnel. `stopped` is polled first, so an
+/// acknowledgement that arrives with the lapse of the bound counts.
 pub(crate) async fn until_delivered(
     stopped: impl Future<Output = StreamError>,
     bounded_from: impl Future<Output = ()>,
@@ -80,24 +81,19 @@ pub(crate) async fn until_delivered(
         },
         () = async {
             bounded_from.await;
-            silent_for(quic, budget).await;
+            silent(budget, || quic.stats().frame_rx.acks).await;
         } => Delivery::Silent,
     }
 }
 
-/// How many times per budget [`silent_for`] reads the connection's count.
+/// How many times per budget [`silent`] reads the count.
 ///
 /// Each read takes the connection's lock once, which costs nothing at four per budget. A lower
 /// number lets the wait run on longer past a whole budget of silence.
 const READS_PER_BUDGET: u32 = 4;
 
-/// Resolves once a whole `budget` has passed in which `quic` received no ACK frame, counted from
-/// the call. The module documentation says why that count.
-async fn silent_for(quic: &quicapi::Connection, budget: Duration) {
-    silent(budget, || quic.stats().frame_rx.acks).await;
-}
-
-/// [`silent_for`] over any source of the count, so that its tests can move it by hand.
+/// Resolves once a whole `budget` has passed in which the count that `acks` returns did not change,
+/// counted from the call. `acks` is a closure so that the tests can move the count by hand.
 ///
 /// The wait sleeps until the read that last saw the count change is a whole budget old, or until
 /// the next read is due if that comes first, so a connection on which nothing arrives is cut
@@ -127,7 +123,8 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::tunnel::timed;
+    use crate::h3api::{Code, Violation};
+    use crate::tunnel::{poll_once, timed};
 
     const BUDGET: Duration = Duration::from_secs(180);
 
@@ -193,5 +190,43 @@ mod tests {
             "the count stopped too early"
         );
         assert_eq!(start + took, last_move + BUDGET);
+    }
+
+    /// An acknowledgement that is ready in the same poll as the lapse of the bound ends the wait as
+    /// acknowledged.
+    ///
+    /// The count is read from a connection that its peer has closed, so it stands still, and the
+    /// clock is paused only once nothing more can arrive. Each wait is polled at its start and once
+    /// more a budget later. The second wait shows that the bound has lapsed at that poll.
+    #[tokio::test]
+    async fn an_acknowledgement_that_arrives_with_the_lapse_of_the_bound_counts() {
+        let (client, server) = crate::quic::tests::default_loopback_pair().await;
+        client.close(quicapi::VarInt::from_u32(0), b"");
+        server.closed().await;
+        tokio::time::pause();
+
+        let acknowledged = async {
+            tokio::time::sleep(BUDGET).await;
+            StreamError::Local(Violation::stream(Code::H3_NO_ERROR, "acknowledged"))
+        };
+        let with_acknowledgement =
+            until_delivered(acknowledged, std::future::ready(()), &server, BUDGET);
+        let without = until_delivered(
+            std::future::pending(),
+            std::future::ready(()),
+            &server,
+            BUDGET,
+        );
+        tokio::pin!(with_acknowledgement, without);
+        assert!(poll_once(with_acknowledgement.as_mut()).is_none());
+        assert!(poll_once(without.as_mut()).is_none());
+
+        tokio::time::sleep(BUDGET).await;
+
+        assert!(matches!(poll_once(without), Some(Delivery::Silent)));
+        assert!(matches!(
+            poll_once(with_acknowledgement),
+            Some(Delivery::Acknowledged)
+        ));
     }
 }
