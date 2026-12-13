@@ -63,6 +63,18 @@ pub fn server_endpoint(
     alpn: &[&str],
     transport: quicapi::TransportConfig,
 ) -> (quicapi::Endpoint, CertificateDer<'static>) {
+    let (config, certificate) = server_config(alpn, transport);
+    let endpoint = quicapi::Endpoint::server(config, "127.0.0.1:0".parse().expect("bind address"))
+        .expect("bind the server endpoint");
+    (endpoint, certificate)
+}
+
+/// The server configuration of [`server_endpoint`], for a test that builds the endpoint over a
+/// socket of its own.
+pub fn server_config(
+    alpn: &[&str],
+    transport: quicapi::TransportConfig,
+) -> (quicapi::ServerConfig, CertificateDer<'static>) {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("generate a self-signed certificate");
     let certificate = issued.cert.der().clone();
@@ -81,10 +93,7 @@ pub fn server_endpoint(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic tls"),
     ));
     config.transport_config(Arc::new(transport));
-    let endpoint = quicapi::Endpoint::server(config, "127.0.0.1:0".parse().expect("bind address"))
-        .expect("bind the server endpoint");
-
-    (endpoint, certificate)
+    (config, certificate)
 }
 
 /// A rustls TLS configuration with no identity at all, as a source of Initial keys for building

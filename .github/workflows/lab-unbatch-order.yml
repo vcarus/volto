@@ -1,0 +1,50 @@
+name: lab unbatch order
+
+# One-off measurement, not a check. It runs `bench_unbatch_order` in
+# `tests/bench/unbatch_order.rs`, which times the server's receive stack in the
+# order `Server::bind` builds it and with `unbatch` directly over the socket
+# (D151), over a stand-in socket that returns what Linux returns with GRO. The
+# table is in the log of the step "Run the benchmark". It runs on a push to
+# `lab/unbatch-order` and nowhere else, and nothing reads its result.
+
+on:
+  push:
+    branches: [lab/unbatch-order]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bench:
+    name: bench (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # The release profile is fat LTO with one codegen unit, so the build is
+    # most of the time.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Why and from where: the header of .github/actions/cmake-libclang/action.yml.
+      - name: Install cmake and libclang
+        uses: ./.github/actions/cmake-libclang
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the benchmark
+        run: cargo test --release --locked --features operator-runs --test it_bench --no-run
+      - name: The machine
+        run: |
+          uname -a
+          nproc
+          lscpu | grep -E 'Model name|Architecture|^CPU\(s\)|L2|L3' || true
+          uptime
+      - name: Run the benchmark
+        run: cargo test --release --locked --features operator-runs --test it_bench bench_unbatch_order -- --ignored --nocapture --test-threads=1

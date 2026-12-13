@@ -11,6 +11,7 @@ mod nw;
 mod obfuscation;
 mod reload;
 mod roster;
+mod seam;
 mod server;
 mod socket;
 mod transport;
@@ -24,6 +25,8 @@ pub use fec::{FecReceiving, fec_messages};
 #[doc(hidden)]
 pub use obfuscation::Unmasking;
 pub use reload::ReloadHandle;
+#[doc(hidden)]
+pub use seam::{ClientSender, Fec, Order, ReceiveStack};
 pub use server::Server;
 pub use socket::FD_HEADROOM;
 pub use transport::{

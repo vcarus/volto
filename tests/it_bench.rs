@@ -94,6 +94,8 @@
 //! | `VOLTO_BENCH_FLIGHTS` | 20000 | first flights per gate-cost measurement |
 //! | `VOLTO_BENCH_HANDSHAKES` | 2000 | TLS handshakes per gate-cost comparison |
 //! | `VOLTO_BENCH_MASK` | 1 | 0 runs the `bauta` scenarios without `obfuscation_key`, so the mask's cost is the difference |
+//! | `VOLTO_BENCH_ORDER_BATCHES` | 200 | kernel batches of 2048 datagrams per repetition of `bench_unbatch_order` |
+//! | `VOLTO_BENCH_ORDER_REPLAYED` | 200000 | datagrams per repetition of quinn's reference in `bench_unbatch_order` |
 
 // An argued exception to the package's `unsafe_code = "deny"`: `getrusage`, `getloadavg`, and on
 // macOS `pthread_mach_thread_np` and `thread_info`, called in `bench/measure.rs`, are raw libc FFI
@@ -117,6 +119,9 @@ mod gate;
 
 #[path = "bench/bauta.rs"]
 mod bauta;
+
+#[path = "bench/unbatch_order.rs"]
+mod unbatch_order;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
