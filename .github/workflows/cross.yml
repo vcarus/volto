@@ -190,6 +190,16 @@ jobs:
           echo "volto-deploy.service: ExecMainStartTimestampMonotonic=$started"
           [ "$started" = 0 ] || fail "enabling volto-deploy.timer started volto-deploy.service"
           systemctl list-timers --all --no-pager volto-deploy.timer
+          # The timer fires once a day after 00:00 UTC, with a random delay of up to an hour, and a
+          # job that runs across that time would see a run of its own between two steps. Now that
+          # the timer is judged, it is stopped. It stays enabled, and only the last step runs its
+          # service, by hand.
+          sudo systemctl stop volto-deploy.timer
+          timer="$(systemctl is-active volto-deploy.timer || true)"
+          enabled="$(systemctl is-enabled volto-deploy.timer || true)"
+          [ "$timer" = inactive ] && [ "$enabled" = enabled ] ||
+            fail "after the stop volto-deploy.timer is $timer and $enabled, not inactive and enabled"
+          echo "volto-deploy.timer: stopped for the rest of the job, $enabled"
           # `verify` exits 0 on a directive it does not know and only prints a line, so every line
           # that names these units fails. It also prints lines about the runner's own units, such as
           # one it cannot open as this user on systemd 249. Those say nothing about ours, so they are
@@ -203,6 +213,23 @@ jobs:
           named="$(grep -F 'volto-deploy' <<<"$report" || true)"
           [ -z "$named" ] || fail "systemd-analyze verify prints these lines for the timer's units: $named"
           echo "systemd-analyze verify: no line names volto-deploy.service or volto-deploy.timer"
+          # The check above passes on silence, which a verify that never loaded the units would also
+          # give. The control is the same two units, the service with one directive no systemd
+          # knows, and the same pattern must catch the line that names it. systemd prints that line
+          # on every version. The copies keep their names, so the pattern is the same string, in a
+          # directory of their own, which verify searches first and the manager never reads.
+          control_dir="$(mktemp -d)"
+          awk '{ print } $0 == "[Service]" { print "VoltoVerifyControl=yes" }' \
+            /etc/systemd/system/volto-deploy.service >"$control_dir/volto-deploy.service"
+          cp /etc/systemd/system/volto-deploy.timer "$control_dir/"
+          grep -qx 'VoltoVerifyControl=yes' "$control_dir/volto-deploy.service" ||
+            fail "the control has no unknown directive: volto-deploy.service has no [Service] line"
+          control="$(systemd-analyze verify "$control_dir/volto-deploy.service" \
+            "$control_dir/volto-deploy.timer" 2>&1 || true)"
+          caught="$(grep -F 'volto-deploy' <<<"$control" | grep -F VoltoVerifyControl || true)"
+          [ -n "$caught" ] ||
+            fail "the pattern catches no line about the control's unknown directive, so the check above proves nothing here: $control"
+          echo "systemd-analyze verify: the control with an unknown directive is caught: $(head -n 1 <<<"$caught")"
 
       - name: systemd accepts every directive of the unit
         run: |
@@ -214,12 +241,30 @@ jobs:
           report="$(systemd-analyze verify /etc/systemd/system/volto.service 2>&1)" || verified=$?
           printf '%s\n' "$report"
           echo "systemd-analyze verify exited with status $verified"
-          named="$(grep -E '(^|/)volto\.service[: ]' <<<"$report" || true)"
+          pattern='(^|/)volto\.service[: ]'
+          named="$(grep -E "$pattern" <<<"$report" || true)"
           if [ -n "$named" ]; then
             echo "::error::systemd-analyze verify prints these lines for volto.service: $named" >&2
             exit 1
           fi
           echo "systemd-analyze verify: no line names volto.service"
+          # The control, for the reason the timer's step gives: the unit with one directive no
+          # systemd knows, under its own name in a directory of its own, and the same pattern.
+          control_dir="$(mktemp -d)"
+          awk '{ print } $0 == "[Service]" { print "VoltoVerifyControl=yes" }' \
+            /etc/systemd/system/volto.service >"$control_dir/volto.service"
+          if ! grep -qx 'VoltoVerifyControl=yes' "$control_dir/volto.service"; then
+            echo "::error::the control has no unknown directive: volto.service has no [Service] line" >&2
+            exit 1
+          fi
+          control="$(systemd-analyze verify "$control_dir/volto.service" 2>&1 || true)"
+          caught="$(grep -E "$pattern" <<<"$control" | grep -F VoltoVerifyControl || true)"
+          if [ -z "$caught" ]; then
+            printf '%s\n' "$control"
+            echo "::error::the pattern catches no line about the control's unknown directive, so the check above proves nothing here" >&2
+            exit 1
+          fi
+          echo "systemd-analyze verify: the control with an unknown directive is caught: $(head -n 1 <<<"$caught")"
 
       - name: The process runs inside the unit's sandbox
         run: |
@@ -412,12 +457,14 @@ jobs:
   deployed:
     # `script/deploy.sh` on a real systemd with real releases: the first install of the second
     # newest server release (OLD), an update to the newest (NEW) that cannot start and is rolled
-    # back, the same update when it can start, and a run with nothing to do. tests/it_deploy/ makes
-    # the same decisions against a stand-in for systemctl and no network. The deploy.sh that runs is
-    # this checkout's in every step, by hand or as the timer's copy. The binaries, the installer of
-    # the first install and the service's unit are the releases'. The job builds nothing. It needs
-    # GitHub's release downloads, so a network failure fails it with the script's own line, and it
-    # is here and not in ci.yml, whose run the release gate reads.
+    # back, one that starts and dies and is rolled back by the health check, the same update when it
+    # can start and stay up, and a run with nothing to do. tests/it_deploy/ makes the same decisions
+    # against a stand-in for systemctl and no network. The deploy.sh that runs is this checkout's in
+    # every step, by hand or as the timer's copy. The binaries, the installer of the first install
+    # and the service's unit are the releases', apart from the comment lines the job appends to the
+    # installed unit. The job builds nothing. It needs GitHub's release downloads, so a network
+    # failure fails it with the script's own line, and it is here and not in ci.yml, whose run the
+    # release gate reads.
     name: deployed (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
@@ -486,7 +533,24 @@ jobs:
             sha256sum)" || fail "could not fetch script/deploy.sh of $OLD"
           [ "$(sha256sum </usr/local/sbin/volto-deploy)" = "$released" ] ||
             fail "/usr/local/sbin/volto-deploy is not the copy $OLD carries"
-          echo "install: $OLD installed by this checkout's deploy.sh after its signature and checksum checks, volto active, the timer's copy is the one $OLD carries"
+          for unit in volto-deploy.service volto-deploy.timer; do
+            state="$(systemctl show -p LoadState --value "$unit")"
+            [ "$state" = loaded ] || fail "systemd does not load $unit: LoadState=$state"
+          done
+          [ "$(systemctl is-active volto-deploy.timer || true)" = active ] ||
+            fail "--enable-timer left volto-deploy.timer not active"
+          [ "$(systemctl show -p ExecMainStartTimestampMonotonic --value volto-deploy.service)" = 0 ] ||
+            fail "volto-deploy.service has run already, before any step started it"
+          # The timer fires once a day after 00:00 UTC, with a random delay of up to an hour. A run
+          # of its own in a job that runs across that time would install NEW between two steps.
+          # Now that --enable-timer is judged, the timer is stopped and stays enabled. No later run
+          # passes --enable-timer, and deploy.sh starts the timer only under that option, so every
+          # later step finds it stopped and enabled, and starts the service by hand where it runs
+          # it.
+          sudo systemctl stop volto-deploy.timer
+          [ "$(systemctl is-active volto-deploy.timer || true)" = inactive ] || fail "volto-deploy.timer did not stop"
+          [ "$(systemctl is-enabled volto-deploy.timer || true)" = enabled ] || fail "volto-deploy.timer is not enabled"
+          echo "install: $OLD installed by this checkout's deploy.sh after its signature and checksum checks, volto active, the timer's copy is the one $OLD carries, both timer units loaded, the timer enabled and active, then stopped by the job"
 
       # The timer runs the installed copy, which is now OLD's. A run by hand from a file installs that
       # file as the copy, so after this run the timer's service runs this checkout's script.
@@ -504,19 +568,31 @@ jobs:
             state="$(systemctl show -p LoadState --value "$unit")"
             [ "$state" = loaded ] || fail "systemd does not load $unit: LoadState=$state"
           done
-          [ "$(systemctl is-active volto-deploy.timer || true)" = active ] || fail "volto-deploy.timer is not active"
-          echo "by hand: nothing to do for $OLD, the timer's copy is this checkout's script, both timer units loaded, the timer active"
+          # The run wrote both timer units again and reloaded systemd. A reload starts no stopped
+          # timer.
+          timer="$(systemctl is-active volto-deploy.timer || true)/$(systemctl is-enabled volto-deploy.timer || true)"
+          [ "$timer" = inactive/enabled ] || fail "volto-deploy.timer is $timer and not inactive/enabled"
+          echo "by hand: nothing to do for $OLD, the timer's copy is this checkout's script, both timer units loaded, the timer still stopped and enabled"
 
       # The drop-in fails every start whose binary does not report OLD, so the update to NEW fails
       # at its restart, which is how a release that does not start fails, and deploy.sh rolls it
       # back. The check runs outside the unit's sandbox (`+`), which this step does not test. The
       # update runs as the timer's service, the path a host takes.
+      #
+      # Two releases can carry the same script/masque.service, and then a unit put back and a unit
+      # left as the new release's are the same file. So the job appends a comment line to the
+      # installed unit first, which changes nothing systemd does. deploy.sh writes the release's
+      # unit over the installed one at every update and keeps the one it replaces as
+      # volto.service.prev, so after a rollback the mark is in both files.
       - name: An update that cannot start is rolled back
         run: |
           set -euo pipefail
           fail() { echo "::error::$*" >&2; exit 1; }
           old="${OLD#v}"
           new="${NEW#v}"
+          mark='# marked by the deployed job before the update that cannot start'
+          ! grep -qxF "$mark" /etc/systemd/system/volto.service || fail "the unit carries the mark before the job wrote it"
+          printf '%s\n' "$mark" | sudo tee -a /etc/systemd/system/volto.service >/dev/null
           sudo mkdir -p /etc/systemd/system/volto.service.d
           sudo tee /etc/systemd/system/volto.service.d/only-old.conf <<EOF
           [Service]
@@ -557,12 +633,19 @@ jobs:
             "error: installing volto $new failed; restored the previous binary and unit -- see: journalctl -u volto -e"; do
             grep -qxF "$line" <<<"$journal" || fail "the run printed no line: $line"
           done
+          # deploy.sh restarts the service after it has written the new binary and the new unit, so
+          # a start refused by the drop-in shows that both had been written when the run failed.
+          service_journal="$(sudo journalctl -u volto --since "@$since" --no-pager -o cat)"
+          grep -F 'Control process exited, code=exited, status=1/FAILURE' <<<"$service_journal" ||
+            fail "the journal of volto shows no start refused by the drop-in"
           installed="$(/usr/local/bin/volto --version | awk '{ print $2 }')"
           [ "$installed" = "$old" ] || fail "after the rollback the binary reports $installed and not $old"
           [ "$(sha256sum </usr/local/bin/volto)" = "$binary" ] || fail "the binary is not the one from before the update"
+          grep -qxF "$mark" /etc/systemd/system/volto.service || fail "the unit has no mark: the release's unit was not rolled back"
           [ "$(sha256sum </etc/systemd/system/volto.service)" = "$unit" ] || fail "the unit is not the one from before the update"
           # put_back copies each .prev back and keeps it, so both still hold what the update replaced.
           [ "$(sha256sum </usr/local/bin/volto.prev)" = "$binary" ] || fail "volto.prev is not the binary from before the update"
+          grep -qxF "$mark" /etc/systemd/system/volto.service.prev || fail "volto.service.prev has no mark"
           [ "$(sha256sum </etc/systemd/system/volto.service.prev)" = "$unit" ] ||
             fail "volto.service.prev is not the unit from before the update"
           for file in /usr/local/bin/volto.new /etc/systemd/system/volto.service.new; do
@@ -571,8 +654,121 @@ jobs:
           # The run ended before the timer's part, so the copy it would refresh is untouched.
           [ "$(sha256sum </usr/local/sbin/volto-deploy)" = "$copy" ] || fail "the failed run replaced the timer's copy"
           [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active after the rollback"
-          [ "$(systemctl is-active volto-deploy.timer || true)" = active ] || fail "the timer is not active after the failed run"
-          echo "rollback: the update to $NEW failed at its restart, status 1 and not run again, $OLD restored with both .prev files kept and no .new file, volto active, the timer active"
+          timer="$(systemctl is-active volto-deploy.timer || true)/$(systemctl is-enabled volto-deploy.timer || true)"
+          [ "$timer" = inactive/enabled ] || fail "volto-deploy.timer is $timer and not inactive/enabled"
+          echo "rollback: the update to $NEW failed at its restart, status 1 and not run again, $OLD restored with the marked unit, both .prev files kept, the unit's with the mark, and no .new file, volto active, the timer still stopped and enabled"
+
+      # The other rollback of deploy.sh: NEW starts and reports ready, so the restart succeeds, and
+      # then dies before the health check, which asks `systemctl is-active` 3 s after the restart
+      # has returned. The drop-in runs a helper once the service has reported ready, outside the
+      # sandbox (`+`). For any binary but OLD it starts a process that kills the main process 1 s
+      # later, and does not wait for it, since the restart returns only after the helper has ended.
+      # NEW's unit has Restart=on-failure, which starts the service again after a death by SIGKILL,
+      # but only after RestartSec=, so at the health check the unit waits to restart and is not
+      # active. The step checks that NEW's RestartSec= leaves that gap. A release that dies later
+      # than the check, or that is up again by then, is not caught by deploy.sh, and not tested
+      # here.
+      - name: An update that dies after its start is rolled back by the health check
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          old="${OLD#v}"
+          new="${NEW#v}"
+          new_unit="$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/$RELEASES_REPO/$NEW/script/masque.service")" ||
+            fail "could not fetch script/masque.service of $NEW"
+          restart="$(sed -n 's/^Restart=//p' <<<"$new_unit")"
+          restart_sec="$(sed -n 's/^RestartSec=//p' <<<"$new_unit")"
+          [ "$restart" = on-failure ] && [[ "$restart_sec" =~ ^([0-9]+)s?$ ]] && [ "${BASH_REMATCH[1]}" -ge 3 ] ||
+            fail "$NEW's unit has Restart=$restart and RestartSec=$restart_sec, and this step needs on-failure and 3 s or more"
+          mark='# marked by the deployed job before the update that dies after its start'
+          printf '%s\n' "$mark" | sudo tee -a /etc/systemd/system/volto.service >/dev/null
+          sudo rm /etc/systemd/system/volto.service.d/only-old.conf
+          sudo tee /usr/local/sbin/volto-ci-kill-new >/dev/null <<'EOF'
+          #!/bin/sh
+          # $1 is the version left running. systemd gives the main PID in MAINPID.
+          running="$(/usr/local/bin/volto --version)"
+          [ "$running" = "volto $1" ] && exit 0
+          echo "the deployed job kills main PID $MAINPID in 1 s: $running"
+          (sleep 1; kill -KILL "$MAINPID") >/dev/null 2>&1 &
+          EOF
+          sudo chmod 0755 /usr/local/sbin/volto-ci-kill-new
+          sudo tee /etc/systemd/system/volto.service.d/kill-new.conf <<EOF
+          [Service]
+          ExecStartPost=+/usr/local/sbin/volto-ci-kill-new $old
+          EOF
+          sudo systemctl daemon-reload
+          # The helper lets OLD run: the service is still up under the same main PID after the time
+          # in which the helper would have killed it.
+          sudo systemctl restart volto || fail "volto does not start with the drop-in and $OLD"
+          pid="$(systemctl show -p MainPID --value volto)"
+          sleep 3
+          [ "$(systemctl is-active volto || true)" = active ] && [ "$(systemctl show -p MainPID --value volto)" = "$pid" ] ||
+            fail "the drop-in does not let $OLD run"
+          binary="$(sha256sum </usr/local/bin/volto)"
+          unit="$(sha256sum </etc/systemd/system/volto.service)"
+          copy="$(sha256sum </usr/local/sbin/volto-deploy)"
+          exited="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
+          since="$(date +%s)"
+          sudo systemctl start volto-deploy.service || true
+          deadline=$((SECONDS + 600))
+          while :; do
+            now="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
+            [ "$now" = 0 ] || [ "$now" = "$exited" ] || break
+            [ "$SECONDS" -lt "$deadline" ] || fail "the run of volto-deploy.service had not ended after 600 s"
+            sleep 1
+          done
+          for _ in $(seq 1 25); do
+            journal="$(sudo journalctl -u volto-deploy.service --since "@$since" --no-pager -o cat)"
+            grep -Eq '^(error: |==> done$)' <<<"$journal" && break
+            sleep 0.2
+          done
+          printf '%s\n' "$journal"
+          systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus volto-deploy.service
+          status="$(systemctl show -p ExecMainStatus --value volto-deploy.service)"
+          [ "$status" != 75 ] || fail "status 75, a network failure: $(grep -m 1 '^error: ' <<<"$journal" || true)"
+          [ "$status" = 1 ] || fail "the update that dies after its start ended with status $status and not 1"
+          sub="$(systemctl show -p SubState --value volto-deploy.service)"
+          [ "$sub" = failed ] || fail "after status 1 volto-deploy.service is $sub and not failed"
+          for line in '  SHA256SUMS is signed by the release key' "  /etc/volto/config.toml loads on volto $new" \
+            "==> updating volto $old -> $new" \
+            "error: volto $new failed to start; rolled the binary and unit back to $old -- see: journalctl -u volto -e"; do
+            grep -qxF "$line" <<<"$journal" || fail "the run printed no line: $line"
+          done
+          ! grep -qxF "  volto $new is running" <<<"$journal" || fail "the run reported $NEW running"
+          # The service's journal shows NEW started and killed: the helper names the binary it
+          # found, and systemd logs the death by SIGKILL.
+          service_journal="$(sudo journalctl -u volto --since "@$since" --no-pager -o cat)"
+          printf '%s\n' "$service_journal"
+          killed_line="^the deployed job kills main PID ([0-9]+) in 1 s: volto $new\$"
+          [[ "$(grep -m 1 -E "$killed_line" <<<"$service_journal" || true)" =~ $killed_line ]] ||
+            fail "the journal of volto shows no start of $NEW for the helper to kill"
+          killed="${BASH_REMATCH[1]}"
+          grep -qF 'Main process exited, code=killed, status=9/KILL' <<<"$service_journal" ||
+            fail "the journal of volto shows no main process killed by SIGKILL"
+          installed="$(/usr/local/bin/volto --version | awk '{ print $2 }')"
+          [ "$installed" = "$old" ] || fail "after the rollback the binary reports $installed and not $old"
+          [ "$(sha256sum </usr/local/bin/volto)" = "$binary" ] || fail "the binary is not the one from before the update"
+          grep -qxF "$mark" /etc/systemd/system/volto.service || fail "the unit has no mark: the release's unit was not rolled back"
+          [ "$(sha256sum </etc/systemd/system/volto.service)" = "$unit" ] || fail "the unit is not the one from before the update"
+          # This run wrote both .prev files again, so they carry this step's mark.
+          [ "$(sha256sum </usr/local/bin/volto.prev)" = "$binary" ] || fail "volto.prev is not the binary from before the update"
+          grep -qxF "$mark" /etc/systemd/system/volto.service.prev || fail "volto.service.prev has no mark of this step"
+          [ "$(sha256sum </etc/systemd/system/volto.service.prev)" = "$unit" ] ||
+            fail "volto.service.prev is not the unit from before the update"
+          for file in /usr/local/bin/volto.new /etc/systemd/system/volto.service.new; do
+            [ ! -e "$file" ] || fail "$file is left behind"
+          done
+          [ "$(sha256sum </usr/local/sbin/volto-deploy)" = "$copy" ] || fail "the failed run replaced the timer's copy"
+          # put_back restarted the service on the restored files: it is active, under a main PID
+          # other than the killed one, and that process runs OLD's binary.
+          [ "$(systemctl is-active volto || true)" = active ] || fail "volto is not active after the rollback"
+          now_pid="$(systemctl show -p MainPID --value volto)"
+          [ "$now_pid" != 0 ] && [ "$now_pid" != "$pid" ] && [ "$now_pid" != "$killed" ] ||
+            fail "volto was not restarted after the kill: main PID $now_pid, was $pid before the run and $killed under $NEW"
+          [ "$(sudo cat "/proc/$now_pid/exe" | sha256sum)" = "$binary" ] || fail "main PID $now_pid does not run $OLD's binary"
+          timer="$(systemctl is-active volto-deploy.timer || true)/$(systemctl is-enabled volto-deploy.timer || true)"
+          [ "$timer" = inactive/enabled ] || fail "volto-deploy.timer is $timer and not inactive/enabled"
+          echo "health check: $NEW started and was killed 1 s later, deploy.sh rolled back with status 1 and its own line, $OLD restored with the unit of this step's mark, both .prev files kept with the same mark, volto active under main PID $now_pid on $OLD's binary, the timer still stopped and enabled"
 
       - name: The same update succeeds when NEW can start
         run: |
@@ -580,10 +776,14 @@ jobs:
           fail() { echo "::error::$*" >&2; exit 1; }
           old="${OLD#v}"
           new="${NEW#v}"
-          sudo rm /etc/systemd/system/volto.service.d/only-old.conf
+          sudo rm /etc/systemd/system/volto.service.d/kill-new.conf /usr/local/sbin/volto-ci-kill-new
           sudo systemctl daemon-reload
           cmp -s script/deploy.sh /usr/local/sbin/volto-deploy || fail "the timer's copy is not this checkout's script"
+          # The mark the step before put on the installed unit, which the two rollbacks kept.
+          mark='# marked by the deployed job before the update that dies after its start'
+          grep -qxF "$mark" /etc/systemd/system/volto.service || fail "the installed unit has no mark before the update"
           binary="$(sha256sum </usr/local/bin/volto)"
+          marked="$(sha256sum </etc/systemd/system/volto.service)"
           pid="$(systemctl show -p MainPID --value volto)"
           exited="$(systemctl show -p ExecMainExitTimestampMonotonic --value volto-deploy.service)"
           since="$(date +%s)"
@@ -617,6 +817,16 @@ jobs:
           kept="$(/usr/local/bin/volto.prev --version | awk '{ print $2 }')"
           [ "$kept" = "$old" ] && [ "$(sha256sum </usr/local/bin/volto.prev)" = "$binary" ] ||
             fail "volto.prev reports $kept and is not the binary from before the update"
+          # The update wrote NEW's unit over the marked one and kept the marked one as .prev.
+          ! grep -qF '# marked by the deployed job' /etc/systemd/system/volto.service ||
+            fail "the unit still carries a mark: the update did not write $NEW's unit"
+          released_unit="$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/$RELEASES_REPO/$NEW/script/masque.service" |
+            sha256sum)" || fail "could not fetch script/masque.service of $NEW"
+          [ "$(sha256sum </etc/systemd/system/volto.service)" = "$released_unit" ] ||
+            fail "the unit is not the one $NEW carries"
+          grep -qxF "$mark" /etc/systemd/system/volto.service.prev || fail "volto.service.prev has no mark"
+          [ "$(sha256sum </etc/systemd/system/volto.service.prev)" = "$marked" ] ||
+            fail "volto.service.prev is not the unit from before the update"
           # A run that installed a signed release installs that release's copy of the script.
           released="$(curl -fsSL --retry 3 "https://raw.githubusercontent.com/$RELEASES_REPO/$NEW/script/deploy.sh" |
             sha256sum)" || fail "could not fetch script/deploy.sh of $NEW"
@@ -626,7 +836,9 @@ jobs:
             state="$(systemctl show -p LoadState --value "$unit")"
             [ "$state" = loaded ] || fail "systemd does not load $unit: LoadState=$state"
           done
-          echo "update: $OLD -> $NEW by the timer's service running this checkout's script, status 0, volto active under main PID $now_pid (was $pid), volto.prev reports $old, the timer's copy is the one $NEW carries"
+          timer="$(systemctl is-active volto-deploy.timer || true)/$(systemctl is-enabled volto-deploy.timer || true)"
+          [ "$timer" = inactive/enabled ] || fail "volto-deploy.timer is $timer and not inactive/enabled"
+          echo "update: $OLD -> $NEW by the timer's service running this checkout's script, status 0, volto active under main PID $now_pid (was $pid), the unit is the one $NEW carries with no mark, volto.prev reports $old, volto.service.prev is the marked unit, the timer's copy is the one $NEW carries, the timer still stopped and enabled"
 
       # By hand from the checkout and without --tag, so the script looks up the latest release as
       # the timer does, and finds it installed.
@@ -647,7 +859,9 @@ jobs:
           [ "$(systemctl show -p MainPID --value volto)" = "$pid" ] || fail "the run restarted volto"
           # A run from a file puts that file in the timer's place, as the step after the install showed.
           cmp -s script/deploy.sh /usr/local/sbin/volto-deploy || fail "the timer's copy is not this checkout's script"
-          echo "nothing to do: $NEW is the latest release and installed, binary and main PID $pid unchanged, the timer's copy is this checkout's script again"
+          timer="$(systemctl is-active volto-deploy.timer || true)/$(systemctl is-enabled volto-deploy.timer || true)"
+          [ "$timer" = inactive/enabled ] || fail "volto-deploy.timer is $timer and not inactive/enabled"
+          echo "nothing to do: $NEW is the latest release and installed, binary and main PID $pid unchanged, the timer's copy is this checkout's script again, the timer still stopped and enabled"
 
       - name: What the host shows after a failure
         if: failure()

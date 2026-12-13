@@ -17,7 +17,8 @@
 #   0. The install with every first-install option makes the ECH key, the
 #      ML-DSA pair and the config with their owner and modes, and the report
 #      reads the ML-DSA fingerprint with the host's openssl. `systemd-analyze
-#      verify` prints no line that names the installed unit.
+#      verify` prints no line that names the installed unit, and does print one
+#      for a copy of it with a directive systemd does not know.
 #   1. `systemctl restart` returns 0, the service is active, and the UDP port
 #      is bound at the moment it returns.
 #   2. With NOTIFY_SOCKET unset by a drop-in, the start fails at the start
@@ -33,7 +34,8 @@
 #      NOTIFY_SOCKET and no WATCHDOG_USEC.
 #   7. The timer units that script/deploy.sh writes: `systemd-analyze verify`
 #      prints no line that names them, apart from the one for their ExecStart=
-#      path, which this runner does not have. With Type=oneshot put back it
+#      path, which this runner does not have, and the same filter keeps the
+#      line for a directive systemd does not know. With Type=oneshot put back it
 #      reports the refusal on systemd 255 and older, which shows that the check
 #      would have caught the unit of 2.5.0 and 2.6.0. Then the service, with a
 #      stand-in for the script and a short RestartSec from a drop-in: systemd
@@ -131,13 +133,37 @@ grep -qF '  # ml_dsa_certificate_sha256 = "' <<<"$report" ||
 # Here, before any drop-in, so the unit judged is the tracked one as the
 # installer wrote it. `verify` exits 0 on a directive it does not know and
 # only prints a line, so any line that names the unit fails. Lines about the
-# runner's own units are left out: systemd 259 prints some for them.
-verified="$(systemd-analyze verify "/etc/systemd/system/$UNIT.service" 2>&1 || true)"
+# runner's own units are left out: systemd 259 prints some for them. The exit
+# status is printed and not judged, since it does not say which unit a fault is
+# in.
+verified_status=0
+verified="$(systemd-analyze verify "/etc/systemd/system/$UNIT.service" 2>&1)" || verified_status=$?
 printf '%s\n' "$verified"
-named="$(grep -E "(^|/)$UNIT\.service[: ]" <<<"$verified" || true)"
+echo "systemd-analyze verify exited with status $verified_status"
+named_pattern="(^|/)$UNIT\.service[: ]"
+named="$(grep -E "$named_pattern" <<<"$verified" || true)"
 [ -z "$named" ] ||
     fail "systemd $SYSTEMD_VERSION: systemd-analyze verify prints these lines for $UNIT.service: $named"
 echo "systemd $SYSTEMD_VERSION: systemd-analyze verify prints no line for $UNIT.service"
+# The check above passes on silence, which a verify that never loaded the unit would also give.
+# The control is the installed unit with one directive no systemd knows, verified the same way,
+# and the same pattern must catch the line that names that directive. systemd prints that line
+# on every version, so the control speaks on every runner. The control keeps the unit's name, so
+# the pattern is the same string and not one rewritten for another name. It sits in a directory
+# of its own, which verify searches first and the manager never reads.
+verify_control_dir="$(mktemp -d)"
+awk '{ print } $0 == "[Service]" { print "VoltoVerifyControl=yes" }' \
+    "/etc/systemd/system/$UNIT.service" >"$verify_control_dir/$UNIT.service"
+grep -qx 'VoltoVerifyControl=yes' "$verify_control_dir/$UNIT.service" ||
+    fail "the control has no unknown directive: the installed unit has no [Service] line"
+control="$(systemd-analyze verify "$verify_control_dir/$UNIT.service" 2>&1 || true)"
+caught="$(grep -E "$named_pattern" <<<"$control" | grep -F VoltoVerifyControl || true)"
+if [ -z "$caught" ]; then
+    printf '%s\n' "$control"
+    fail "systemd $SYSTEMD_VERSION: the pattern catches no line about the unknown directive of the control, so the check above proves nothing here"
+fi
+echo "systemd $SYSTEMD_VERSION: the control with an unknown directive is caught: $(head -n 1 <<<"$caught")"
+rm -rf "$verify_control_dir"
 
 echo "==> 1. systemctl restart returns once the listener is bound"
 sudo systemctl restart "$UNIT" || fail "systemctl restart failed"
@@ -264,7 +290,25 @@ named="$(grep -F 'volto-deploy' <<<"$verified" | grep -vxF "$missing_path" || tr
 [ -z "$named" ] ||
     fail "systemd $SYSTEMD_VERSION: systemd-analyze verify prints these lines for the timer's units: $named"
 echo "systemd $SYSTEMD_VERSION: systemd-analyze verify prints no line for the timer's units but the one for the missing $exec_start"
-# The control: the same service with Type=oneshot, the type of 2.5.0 and 2.6.0.
+# The first control, for every version: the same two units, the service with one directive no
+# systemd knows, through the same filter, which must keep the line that names that directive. It
+# shows that verify loaded the service and that the line left out by its whole text does not hide
+# a real one.
+unknown_dir="$(mktemp -d)"
+awk '{ print } $0 == "[Service]" { print "VoltoVerifyControl=yes" }' \
+    <<<"$timer_service" >"$unknown_dir/volto-deploy.service"
+printf '%s\n' "$timer_unit" >"$unknown_dir/volto-deploy.timer"
+grep -qx 'VoltoVerifyControl=yes' "$unknown_dir/volto-deploy.service" ||
+    fail "the control has no unknown directive: the timer service has no [Service] line"
+control="$(systemd-analyze verify "$unknown_dir/volto-deploy.service" "$unknown_dir/volto-deploy.timer" 2>&1 || true)"
+caught="$(grep -F 'volto-deploy' <<<"$control" | grep -vxF "$missing_path" | grep -F VoltoVerifyControl || true)"
+if [ -z "$caught" ]; then
+    printf '%s\n' "$control"
+    fail "systemd $SYSTEMD_VERSION: the filter keeps no line about the unknown directive of the control, so the check above proves nothing here"
+fi
+echo "systemd $SYSTEMD_VERSION: the timer control with an unknown directive is caught: $(head -n 1 <<<"$caught")"
+rm -rf "$unknown_dir"
+# The second control: the same service with Type=oneshot, the type of 2.5.0 and 2.6.0.
 # systemd 255 and older refuse it, and the check above must see that refusal.
 printf '%s\n' "${timer_service/Type=exec/Type=oneshot}" >"$control_dir/volto-deploy.service"
 grep -qx 'Type=oneshot' "$control_dir/volto-deploy.service" ||
