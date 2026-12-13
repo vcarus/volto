@@ -37,7 +37,7 @@
 mod tests;
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -170,7 +170,7 @@ impl Default for Log {
 
 /// The server's address, as `server.address` gives it.
 pub(crate) enum Address {
-    /// An IP address and a port, used as they are.
+    /// An IP address and a port. An IPv4-mapped address is held as the IPv4 address it carries.
     Ip(SocketAddr),
     /// A host name and a port. Every connection attempt asks Surge, through the program at `cli`,
     /// for the name's address and for the interface to send through.
@@ -191,7 +191,7 @@ impl Address {
     }
 }
 
-/// As the file wrote it.
+/// As the file wrote it, with an IPv4-mapped address in its IPv4 form.
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -401,9 +401,15 @@ fn fec_ceiling(server: &Server) -> Result<Option<Ceiling>> {
 
 /// `server.address` as an IP address and a port, or as a host name and a port. A host name takes
 /// the program of `surge` with it.
+///
+/// An IPv4-mapped address becomes the IPv4 address it carries, with its port. The plain socket for
+/// an IPv6 address takes IPv6 only, so it would receive nothing from the server.
 fn parse_address(text: &str, surge: Surge) -> Result<Address> {
-    if let Ok(address) = text.parse() {
-        return Ok(Address::Ip(address));
+    if let Ok(address) = text.parse::<SocketAddr>() {
+        return Ok(Address::Ip(match address.ip().to_canonical() {
+            IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
+            IpAddr::V6(_) => address,
+        }));
     }
     let (name, port) = text
         .rsplit_once(':')

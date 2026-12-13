@@ -141,6 +141,23 @@ fn file_at(address: &str, extra: &str) -> String {
     file("", extra).replace("192.0.2.1:443", address)
 }
 
+/// An IPv4-mapped address is the IPv4 address it carries, with its port. A real IPv6 address keeps
+/// its scope.
+#[test]
+fn a_mapped_server_address_is_its_ipv4_address() {
+    for (written, held) in [
+        ("[::ffff:192.0.2.1]:8443", "192.0.2.1:8443"),
+        ("[2001:db8::1]:443", "[2001:db8::1]:443"),
+        ("[fe80::1%7]:443", "[fe80::1%7]:443"),
+    ] {
+        let config = parse(&file_at(written, "")).expect("a valid file");
+        let Address::Ip(address) = config.server else {
+            panic!("{written} is read as an address");
+        };
+        assert_eq!(address, held.parse().expect("an address"), "{written}");
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_host_name_is_a_server_address() {

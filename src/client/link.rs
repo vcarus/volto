@@ -43,9 +43,8 @@ use crate::tls::HandshakeData;
 /// How long an attempt may take: the questions to Surge for a name, and the QUIC and HTTP/3
 /// handshakes.
 ///
-/// A request that finds no connection waits this long at most before its SOCKS5 client is told the
-/// server cannot be reached: it runs one attempt, or it waits for the attempt in flight and takes
-/// that attempt's result (`Link::connection`).
+/// A request that finds no connection runs at most one attempt of its own, after the attempts ahead
+/// of it, and runs none when one of those fails: it takes that failure (`Link::connection`).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wait after a failed attempt before the next one, unless a path event has come since the

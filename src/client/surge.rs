@@ -61,14 +61,14 @@ async fn run(cli: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// The address `bauta` connects to, from what `dns lookup` printed, or `None` when Surge listed no
-/// address.
+/// address. An IPv4-mapped address becomes the IPv4 address it carries, as in `server.address`.
 fn first_address(text: &str) -> Result<Option<IpAddr>> {
     let v4 = addresses::<Ipv4Addr>(text, "A")?;
     let v6 = addresses::<Ipv6Addr>(text, "AAAA")?;
     Ok(v4
         .first()
         .map(|&a| a.into())
-        .or(v6.first().map(|&a| a.into())))
+        .or(v6.first().map(Ipv6Addr::to_canonical)))
 }
 
 /// The addresses on the line `record: `, which lists them separated by `, `, or says `(none)`.
@@ -161,6 +161,17 @@ mod tests {
             first_address(&v6).expect("an answer"),
             Some("2001:db8::10".parse().expect("an address"))
         );
+    }
+
+    /// A mapped address on the `AAAA` line is the IPv4 address it carries, so the route asks for
+    /// the primary IPv4 interface.
+    #[test]
+    fn a_mapped_address_is_its_ipv4_address() {
+        let mapped = TWO_V4
+            .replace("AAAA: (none)", "AAAA: ::ffff:192.0.2.10")
+            .replace("A: 192.0.2.10, 192.0.2.11", "A: (none)");
+        let address = first_address(&mapped).expect("an answer");
+        assert_eq!(address, Some("192.0.2.10".parse().expect("an address")));
     }
 
     /// Surge answers a name it has no address for with a failure on stderr, so `(none)` on both

@@ -90,7 +90,7 @@ enum Phase {
 }
 
 /// The channel to the supervisor. A send never blocks, and fails only once the supervisor has
-/// ended, when nobody needs the report.
+/// fallen back or ended, when nobody needs the report.
 type Reports = mpsc::UnboundedSender<(FlowId, Report)>;
 
 /// A target for the supervisor, and where its answer goes.
@@ -280,6 +280,8 @@ impl Supervisor {
             }
         };
         drop(self);
+        // The flows quinn still holds go on reporting, and nothing reads a report from here on.
+        drop(inbox);
         while let Some((target, answer)) = retargets.recv().await {
             let _ = answer.send(fallen.retarget(target));
         }

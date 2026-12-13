@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -164,6 +164,99 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
     tell(&mut supervisor, next, Report::Event(Event::Waiting(None)));
     let candidate = supervisor.candidate.as_ref().expect("a candidate");
     assert_eq!(candidate.shared.target, held);
+}
+
+// ---------------------------------------------------------------------------
+// The fallback
+// ---------------------------------------------------------------------------
+
+/// `[::1]` on `SERVER`'s port: a target of the other family, so that a plain socket opened for any
+/// target but this one has the wrong family.
+fn on_ipv6() -> Target {
+    Target {
+        remote: SocketAddr::new(Ipv6Addr::LOCALHOST.into(), SERVER.port()),
+        interface: None,
+    }
+}
+
+/// Whether `client` is on a plain IPv6 socket: a flow's local address is a real one, or port 0
+/// before the flow is ready.
+fn on_a_plain_ipv6_socket(client: &quicapi::Endpoint) -> bool {
+    let local = client.local_addr().unwrap();
+    local.is_ipv6() && local.ip().is_unspecified() && local.port() != 0
+}
+
+/// The fallback opens a plain socket for the current flow's target, and returns the state after it.
+#[tokio::test]
+async fn the_fallback_opens_a_plain_socket_for_the_current_target() {
+    let client = client();
+    let (reports, _inbox) = mpsc::unbounded_channel();
+    let first = Target {
+        remote: SERVER,
+        interface: None,
+    };
+    let mut supervisor = Supervisor::new(&under(&client), first, reports, Arc::default()).unwrap();
+    supervisor.retarget(on_ipv6()).unwrap();
+
+    let fallen = supervisor
+        .act(Action::FallBack {
+            failed: decide::FAILED_FLOWS,
+        })
+        .expect("the state after the fallback");
+    assert!(fallen.fallen_back.load(Ordering::Relaxed));
+    assert!(fallen.bound == Some(Binding::of(on_ipv6())));
+    assert!(on_a_plain_ipv6_socket(&client), "{:?}", client.local_addr());
+}
+
+/// The run loop leaves for the state after the fallback at the failed flow that completes the
+/// count, and from then on that state answers each target.
+///
+/// The run loop gives `Decide` the system's clock, which a paused clock does not move, so the waits
+/// between failed flows cannot pass in the loop. The failures before the last one are told to the
+/// state directly, each followed by a tick past its wait, and the last one reaches the loop through
+/// its inbox.
+#[tokio::test]
+async fn the_last_failed_flow_moves_the_run_loop_to_the_fallen_state() {
+    let client = client();
+    let (reports, inbox) = mpsc::unbounded_channel();
+    let first = Target {
+        remote: SERVER,
+        interface: None,
+    };
+    let mut supervisor =
+        Supervisor::new(&under(&client), first, reports.clone(), Arc::default()).unwrap();
+    let fallen_back = supervisor.fallen_back.clone();
+    let mut failing = FIRST_FLOW;
+    let mut now = Instant::now();
+    for _ in 1..decide::FAILED_FLOWS {
+        let mut actions = supervisor
+            .decide
+            .report(failing, Report::Broken("test"), now);
+        now += decide::RETRY_MAX;
+        actions.extend(supervisor.decide.tick(now));
+        for action in actions {
+            if let Action::Open { id, .. } = action {
+                failing = id;
+            }
+            assert!(supervisor.act(action).is_none(), "no fallback yet");
+        }
+    }
+    let (targets, retargets) = mpsc::unbounded_channel();
+    let running = tokio::spawn(supervisor.run(inbox, retargets));
+
+    reports.send((failing, Report::Broken("test"))).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fallen_back.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fallback");
+    let (answer, answered) = oneshot::channel();
+    targets.send((on_ipv6(), answer)).unwrap();
+    answered.await.unwrap().expect("the socket for the target");
+    assert!(on_a_plain_ipv6_socket(&client), "{:?}", client.local_addr());
+    running.abort();
 }
 
 /// A fallback whose plain socket cannot be opened leaves the endpoint marked as on

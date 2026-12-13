@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -228,6 +228,25 @@ async fn an_unreachable_server_is_a_socks5_failure() {
 
     let (_socket, reply) = connect_to(bauta.addr, target).await;
     assert_ne!(reply, SUCCEEDED);
+}
+
+/// A server given as an IPv4-mapped IPv6 address is reached on the plain socket, which the fallback
+/// from Network.framework uses too.
+#[tokio::test]
+async fn a_mapped_server_address_is_reached_on_the_socket() {
+    let server = TestServer::start().await;
+    let target = spawn_echo_target().await;
+    let mapped = SocketAddr::new(
+        Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+        server.addr.port(),
+    );
+    let text = config_text_on(mapped, &server.ca, "unused", "127.0.0.1:0", Some("socket"));
+    let bauta = start_bauta_with(TempDir::new("bauta-mapped"), &text).await;
+
+    let (mut socket, reply) = connect_to(bauta.addr, target).await;
+    assert_eq!(reply, SUCCEEDED);
+    assert_eq!(echo(&mut socket, b"mapped").await, b"mapped");
+    finish(&mut socket).await;
 }
 
 /// A stand-in for `surge-cli` in `dir` that runs `body`, after it has written its arguments to the
