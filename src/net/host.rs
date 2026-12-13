@@ -12,7 +12,8 @@ use tokio::net::UdpSocket;
 ///
 /// One `bind(2)` of a new UDP socket at port 0, dropped on the way out. There is no interface
 /// enumeration in `std` to ask instead. On Linux the bind takes no ephemeral port ([`no_port`]), so
-/// a host whose UDP port range is in use still gets an answer.
+/// a host whose UDP port range is in use still gets an answer. A kernel that refuses the option
+/// leaves the bind to take a port, as on macOS.
 ///
 /// The `SocketAddr` rather than the `IpAddr` is what keeps an IPv6 scope ID: binding a link-local
 /// address without the scope that selects its interface fails even when the host holds the address,
@@ -37,16 +38,17 @@ fn probe(address: SocketAddr) -> io::Result<socket2::Socket> {
         socket2::Type::DGRAM,
         None,
     )?;
-    no_port(&socket)?;
+    no_port(&socket);
     socket.bind(&address.into())?;
     Ok(socket)
 }
 
-/// What the probe's bind says about the address: the host holds it, cannot hold it, or the error
-/// when it says neither.
+/// What the probe's `socket(2)` and bind say about the address: the host holds it, cannot hold it,
+/// or the error when they say neither.
 ///
 /// Only an error about the address itself answers `false`: no interface of this host carries it, or
-/// this host cannot reach it at all, so a dial to it reaches nothing of this host.
+/// this host cannot reach it at all, so a dial to it reaches nothing of this host. Of the four
+/// below, `socket(2)` can answer `EAFNOSUPPORT`, and the other three are the bind's.
 ///
 /// * `EADDRNOTAVAIL`: no interface carries the address. Linux and macOS both answer it.
 /// * `EAFNOSUPPORT`: the kernel has no such address family, which Linux answers to `socket(2)` when
@@ -84,21 +86,22 @@ fn bind_answer(bound: io::Result<()>) -> io::Result<bool> {
 /// Linux's `__inet_bind` and `__inet6_bind` both call `get_port` for port 0 only when the bit is
 /// clear, and a UDP socket of either family sets it through `ip_setsockopt`, IPv6 by way of
 /// `ipv6_setsockopt`. The address check comes before, so the answer is unchanged.
+///
+/// A refusal of the option (`ENOPROTOOPT` from a kernel or an emulator without it, `EPERM` from a
+/// filter) says nothing about the address, so it is dropped here and the bind answers alone. The
+/// bind then takes a port, and a port range in use answers `EADDRINUSE`, which is unknown.
 #[cfg(target_os = "linux")]
-fn no_port(socket: &socket2::Socket) -> io::Result<()> {
-    nix::sys::socket::setsockopt(
+fn no_port(socket: &socket2::Socket) {
+    let _ = nix::sys::socket::setsockopt(
         socket,
         nix::sys::socket::sockopt::IpBindAddressNoPort,
         &true,
-    )
-    .map_err(io::Error::from)
+    );
 }
 
 /// No such option outside Linux: the bind takes a port.
 #[cfg(not(target_os = "linux"))]
-fn no_port(_socket: &socket2::Socket) -> io::Result<()> {
-    Ok(())
-}
+fn no_port(_socket: &socket2::Socket) {}
 
 /// The process's `RLIMIT_NOFILE`, soft limit first and hard limit second.
 ///

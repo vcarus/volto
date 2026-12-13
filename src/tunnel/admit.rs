@@ -264,7 +264,10 @@ pub(crate) async fn admit_target(
             refuse_because(stream, ProxyError::DestinationIpProhibited).await;
             None
         }
-        Judged::Unknown => {
+        Judged::Unknown(resolve) => {
+            // A failed connect, as a dial that ran out of descriptors is. Nothing was dialled, so
+            // the wait is the lookup.
+            ctx.failed_setups.connect(resolve);
             refuse_because(stream, ProxyError::ProxyInternalError).await;
             None
         }
@@ -377,8 +380,8 @@ pub(super) enum Judged {
     /// No address passed the policy. These are all of them, of both families.
     Prohibited(Vec<std::net::SocketAddr>),
     /// No address is left to dial, and the own-address probe had no answer for one the policy
-    /// allowed.
-    Unknown,
+    /// allowed. The lookup took this long.
+    Unknown(Duration),
 }
 
 /// Resolves a target and applies `usable`, the destination policy, to what it resolved to.
@@ -435,7 +438,7 @@ pub(super) async fn judge(
             resolve,
         })
     } else if unknown {
-        Judged::Unknown
+        Judged::Unknown(resolve)
     } else if policy::is_dns_blackhole(&addresses) {
         Judged::Blackhole(addresses)
     } else {
@@ -863,7 +866,7 @@ mod tests {
 
             let case = format!("{v4_answer:?} then {v6_answer:?}: {judged:?}");
             match (expected, judged) {
-                (None, Judged::Unknown) => {}
+                (None, Judged::Unknown(_)) => {}
                 (Some(addresses), Judged::Admitted(admitted)) => {
                     assert_eq!(admitted.addresses, addresses, "{case}");
                 }

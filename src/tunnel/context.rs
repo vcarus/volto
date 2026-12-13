@@ -328,14 +328,18 @@ impl Context {
 }
 
 /// The tunnel setups of one connection that failed because the name did not resolve or the target
-/// could not be reached: those answered with a 502, a 503 or a 504, those answered with a 500
-/// because this host had no socket left to dial with (`status::is_local_exhaustion`), and the TCP
-/// connects that failed after an early 200 and ended in a reset of the stream (D135).
+/// could not be dialled: those answered with a 502, a 503 or a 504, those answered with a 500
+/// because this host had no socket left to dial with (`status::is_local_exhaustion`) or could not
+/// tell whether it holds an address the policy allowed, with no other left to dial
+/// ([`super::admit::Judged::Unknown`]), and the TCP connects that failed after an early 200 and
+/// ended in a reset of the stream (D135).
 ///
 /// Such a setup prints at debug only, as every refusal does, because a peer can provoke as many as
-/// it likes (D97). These counts are what the production level keeps of them, and they cost one
-/// line: the connection's closing line prints them once. A setup the policy refused, or one refused
-/// at the tunnel limit, is not counted here.
+/// it likes (D97). The one exception is the WARN of an address the own-address probe had no answer
+/// for, which is sampled per connection for that reason ([`Context::unknown_probes`]). These counts
+/// are what the production level keeps of them, and they cost one line: the connection's closing
+/// line prints them once. A setup the policy refused, or one refused at the tunnel limit, is not
+/// counted here.
 #[derive(Debug, Default)]
 pub(crate) struct FailedSetups {
     resolves: AtomicU64,
@@ -350,8 +354,8 @@ impl FailedSetups {
         self.wait(waited);
     }
 
-    /// Counts a target none of whose addresses could be reached. `waited` is the lookup plus the
-    /// walk over the addresses.
+    /// Counts a target none of whose addresses was reached. `waited` is the lookup plus the walk
+    /// over the addresses, when there was one.
     pub(crate) fn connect(&self, waited: Duration) {
         self.connects.fetch_add(1, Ordering::Relaxed);
         self.wait(waited);

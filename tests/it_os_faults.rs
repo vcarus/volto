@@ -18,6 +18,9 @@
 //! * **The answer says whose fault it was.** A local exhaustion is `proxy_internal_error` (RFC 9209
 //!   §2.3.30, "an internal error unrelated to the origin") and names no `next-hop`, rather than
 //!   telling the client a healthy destination is down and echoing its address — D89.
+//! * **A target this host cannot probe gets the same answer.** A non-loopback target is dialled
+//!   only once a probe socket shows this host does not hold the address. Without that socket the
+//!   answer is the same 500, and the closing line counts it with the other failed connects.
 //! * **RFC 9298 §3.1's order does not bend under it.** A CONNECT-UDP session whose socket cannot be
 //!   opened is refused before any 2xx, not accepted and then silently black-holed.
 //! * **A refused tunnel gives its slot back.** `max_targets_per_conn` is set far below the number
@@ -76,6 +79,10 @@ const SLOTS: u32 = 6;
 /// Four times the free slots, so a slot that a refused tunnel failed to give back fails the run at
 /// the fifth refusal rather than at some unreachable scale.
 const REFUSALS: usize = 16;
+
+/// A target the own-address check probes, as it probes no loopback one: RFC 5737's TEST-NET-1,
+/// which `allow_private_networks` lets through the policy.
+const PROBED_TARGET: &str = "192.0.2.1:9";
 
 /// Unresolvable targets driven at the connection in the DNS storm.
 const DNS_STORM: usize = 12;
@@ -323,6 +330,14 @@ async fn refusals_under_the_clamp(run: &mut Run) -> Refused {
     assert_local_failure(&udp_refusal, "CONNECT-UDP under EMFILE");
     assert!(elapsed < REFUSAL_BOUND, "the refusal took {elapsed:?}");
 
+    // A target the own-address check has to probe, which needs a socket of its own, so this host
+    // cannot tell whether it holds the address.
+    let started = Instant::now();
+    let probe_refusal = respond_to(&mut run.client, connect_request(PROBED_TARGET)).await;
+    let elapsed = started.elapsed();
+    assert_local_failure(&probe_refusal, "CONNECT to a probed target under EMFILE");
+    assert!(elapsed < REFUSAL_BOUND, "the refusal took {elapsed:?}");
+
     // The tunnels already running are untouched, in both directions.
     echoes(&mut run.live_tcp, b"during").await;
     assert_eq!(
@@ -462,7 +477,8 @@ async fn a_dns_storm_beside_the_live_tunnels(run: &mut Run) {
 /// outlived its refused session would deliver this into a queue nobody reads and count nothing.
 ///
 /// One datagram, and the run sends no other droppable one, so the closing line has to say exactly
-/// one. Takes the run, because it ends the connection.
+/// one. The same line counts each refusal under the clamp as a failed connect. Takes the run,
+/// because it ends the connection.
 async fn the_refused_session_routes_nowhere(run: Run, refused: Refused) {
     let orphan = run.log.mark();
     send_udp_payload(&run.client.quic, refused.qsid, b"orphan");
@@ -502,5 +518,11 @@ async fn the_refused_session_routes_nowhere(run: Run, refused: Refused) {
         numeric_field(&line, "dropped_datagrams"),
         1,
         "the Quarter Stream ID of a refused session must route nowhere; line was:\n{line}"
+    );
+    // The TCP, CONNECT-UDP and probed-target refusals, and the slot refusals.
+    assert_eq!(
+        numeric_field(&line, "failed_connects"),
+        3 + REFUSALS as u64,
+        "every refusal under the clamp is a failed connect; line was:\n{line}"
     );
 }

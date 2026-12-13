@@ -237,10 +237,9 @@ fn lookup_error(error: dns_lookup::LookupError) -> io::Error {
 /// Our own bound. The C library's is the only other one: musl stops at 48 addresses for a name
 /// (`MAXADDRS` in its `lookup.h`), and glibc has no limit, so an answer that came over TCP can
 /// carry thousands. Each address kept costs a tunnel up to two `bind(2)` probes of the own-address
-/// check on a worker thread. A TCP walk starts one address every
-/// [`CONNECT_ATTEMPT_DELAY`](crate::tunnel::CONNECT_ATTEMPT_DELAY) while none fails, so the
-/// default budget of five seconds starts at most 20. Sixteen of each family, 32 in all, is more
-/// than that, and bounds the probes at 64 per name.
+/// check on a worker thread, so sixteen of each family, 32 in all, bound the probes at 64 per name.
+/// The case this gives up: a name whose first 16 addresses of a family all fail fast is not walked
+/// to its 17th.
 const MAX_ADDRESSES_PER_FAMILY: usize = 16;
 
 /// The addresses of an answer, in the resolver's order, each once, with `port` set, and at most
