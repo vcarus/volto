@@ -467,12 +467,13 @@ pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 9 * 1024 * 1024;
 ///   session and its HTTP/3 tasks and buffers among it: 49 KiB measured on the server as a whole,
 ///   quinn's state at that moment included, 12.3 MiB.
 /// * Its streams, [`INITIAL_BIDI_STREAMS`] request streams and [`MAX_PEER_UNI_STREAMS`]
-///   unidirectional ones. A request stream left idle holds about 6 KiB, most of it the task that
-///   serves it, whose future is 6064 bytes; one whose request was refused and whose answer waits
-///   for stream credit holds about 12.5 KiB, the request dropped before the wait. A unidirectional
-///   stream holds under 1 KiB, a task whose future is 696 bytes. At the larger figure that is about
-///   216 KiB, 54 MiB. One STREAM frame on the highest stream identifier opens them all, and so does
-///   a RESET_STREAM, which is not charged.
+///   unidirectional ones. A request stream left idle holds about 1 KiB, its task's future 632
+///   bytes. What a request becomes after it authenticates is boxed, so it is not in that future
+///   (`conn::handle_request`). One whose request was refused and whose answer waits for stream
+///   credit holds about 4.5 KiB, the request dropped before the wait and the write boxed. A
+///   unidirectional stream holds about 1.3 KiB, a task whose future is 696 bytes. At the larger
+///   figure that is about 93 KiB, 23.2 MiB. One STREAM frame on the highest stream identifier
+///   opens them all, and so does a RESET_STREAM, which is not charged.
 /// * Early HTTP Datagrams waiting for a session, `EARLY_DATAGRAMS` of at most 1472 bytes: about
 ///   11.5 KiB, 2.9 MiB.
 /// * The HTTP/3 frame buffers: at most twice the stream bytes received and at most 17 frames of
@@ -493,8 +494,8 @@ pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 9 * 1024 * 1024;
 ///   about 44.3 MB in quinn. Counted in bytes alone, ten STREAM pieces in each datagram held 15.5
 ///   bytes for each byte, DATAGRAM frames that nothing read 19.5, and the records of replies 20.
 ///
-/// That is at most about 221 MB on the macOS allocator and 232 MB on mimalloc, of which the terms
-/// that do not grow with the count are about 121 MB. Measured on quinn-proto 0.11.19 and on a
+/// That is at most about 189 MB on the macOS allocator and 200 MB on mimalloc, of which the terms
+/// that do not grow with the count are about 89 MB. Measured on quinn-proto 0.11.19 and on a
 /// release build (D151, D153).
 ///
 /// What arrives within one interval of the check comes on top, and only measurement says how much
@@ -505,7 +506,7 @@ pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 9 * 1024 * 1024;
 /// connection's whole burst arrived before its check, a count of 25.6 MB at its close, 2.7 times
 /// the budget, and quinn, which merges a reassembly buffer when it holds 2048 pieces, held one
 /// connection's burst at 2.5 MB. The process's footprint peaked at 103 MB, 87 MB above that of 256
-/// connections that only completed their handshake. So the sum with that burst on top is about 308
+/// connections that only completed their handshake. So the sum with that burst on top is about 276
 /// MB on the macOS allocator, a measured figure and not a bound.
 ///
 /// The process holds more beside this sum. In structures it has once and not per connection: the
@@ -582,10 +583,9 @@ pub const UNAUTHENTICATED_RECEIVE_FLOOR: u64 = 128 * 1024;
 /// queue that doubles. The figures differ by kind, and 256 covers the largest of them with one
 /// constant. The charge covers what quinn holds for a frame. What the rest of the process holds for
 /// a stream that a frame opens is more, and the stream limits bound it (see
-/// [`UNAUTHENTICATED_RECEIVE_TOTAL`]): about 6 KiB for a request stream, most of it the task that
-/// serves it, and under 1 KiB for a unidirectional one. quinn counts a frame in `frame_rx` as it
-/// decodes it, before it handles it, so a frame whose data quinn holds already, or drops, is
-/// charged too.
+/// [`UNAUTHENTICATED_RECEIVE_TOTAL`]): about 1 KiB for a request stream, and about 1.3 KiB for a
+/// unidirectional one. quinn counts a frame in `frame_rx` as it decodes it, before it handles it,
+/// so a frame whose data quinn holds already, or drops, is charged too.
 ///
 /// A client sends a few such frames before its first request authenticates: `bauta` sends 8 to 10,
 /// for a count of 24.9 to 27.0 KB, 28.8 to 32.0 KB with the ML-DSA chain, against

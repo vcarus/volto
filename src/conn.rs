@@ -10,6 +10,7 @@
 //! The accept loop is also where graceful shutdown is observed: see [`handle`] for the GOAWAY and
 //! drain sequence.
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -221,6 +222,8 @@ pub(crate) async fn handle(
                     let pending = context.quota.enter();
                     let context = Arc::clone(&context);
                     let fec = fec.clone();
+                    // `the_request_task_stays_small` measures this future; a wrapper added here
+                    // would escape it.
                     requests.spawn(handle_request(resolver, context, fec, pending));
                 }
                 NextRequest::Failed(error) => break Err(error),
@@ -406,14 +409,82 @@ async fn next_request(
 ///
 /// `pending` is held for the task's life, so the drain counts a request whose headers are still
 /// arriving (see [`Pending`]); a flow lets go of it.
-async fn handle_request(
+///
+/// # The size of the task
+///
+/// A peer that has not authenticated may hold [`crate::quic::INITIAL_BIDI_STREAMS`] of these tasks
+/// on each connection, each one waiting for its headers or for its refusal to be taken, for up to
+/// one idle timeout. So the task's future holds inline only what the wait for the headers needs,
+/// and the rest is boxed. What a request becomes once it has passed [`authenticate`] is in
+/// [`serve`], allocated once for each request that passed and never for one that did not. A
+/// refusal's write is in [`refuse`], allocated only while a refusal is written. With both inline
+/// the future was 6,064 bytes in a release build. `the_request_task_stays_small` holds the size
+/// now.
+///
+/// Not an `async fn`, so the arguments are kept once, in the future
+/// [`h3api::Resolver::resolve_then`] returns, which says why that matters. The checks between the
+/// two stages run in [`judge`], which is synchronous, so the request and the stream are kept in no
+/// state of the future.
+fn handle_request(
     resolver: h3api::Resolver,
     context: Arc<Context>,
     fec: Option<Arc<Fec>>,
     pending: Pending,
-) {
-    let Some((req, mut stream)) = resolve(resolver).await else {
-        return;
+) -> impl Future<Output = ()> {
+    resolver.resolve_then(move |resolved| {
+        // A request that needs nothing more gets `None`, so it allocates nothing.
+        let next: Option<Stage> = match judge(resolved, &context) {
+            // In the order an `async fn` with these arguments drops them.
+            Next::Done => {
+                drop(pending);
+                drop(fec);
+                drop(context);
+                None
+            }
+            Next::Refuse(stream, status, fields) => Some(Box::pin(refuse(
+                context, fec, pending, stream, status, fields,
+            ))),
+            Next::Serve(req, stream) => Some(Box::pin(serve(context, fec, pending, req, stream))),
+        };
+        async move {
+            if let Some(next) = next {
+                next.await;
+            }
+        }
+    })
+}
+
+/// A boxed stage of a request task: its tunnel or flow, or its refusal's write.
+type Stage = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// What becomes of a request once its headers have been read.
+enum Next {
+    /// Nothing more: the stream has already been dealt with, or must not be answered.
+    Done,
+    /// The request has been dropped, and the stream is answered with this status and these fields.
+    Refuse(h3api::Stream, Status, h3api::Fields),
+    /// The request passed [`authenticate`].
+    Serve(Request, h3api::Stream),
+}
+
+/// Reads the outcome of a request's headers: the checks on the message, then the credentials.
+///
+/// Synchronous, so the request and the stream it borrows are not kept in [`handle_request`]'s
+/// future.
+fn judge(
+    resolved: Result<(Request, h3api::Stream), h3api::StreamError>,
+    context: &Context,
+) -> Next {
+    // `Resolver::resolve` bounds this wait at one idle timeout and resets the stream with
+    // H3_REQUEST_INCOMPLETE on expiry (D76).
+    let (req, stream) = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // Malformed headers, a client reset mid-headers, and similar. The resolver has already
+            // reset the stream for us.
+            debug!(%error, "failed to resolve request");
+            return Next::Done;
+        }
     };
     let stream_id = stream.id();
     log_request(&req, stream_id);
@@ -425,25 +496,51 @@ async fn handle_request(
     if let Some(refusal) = refused_as_a_message(&req) {
         refusal.log(stream_id);
         drop(req);
-        tunnel::refuse(&mut stream, Status::BAD_REQUEST).await;
-        return;
+        return Next::Refuse(stream, Status::BAD_REQUEST, h3api::Fields::new());
     }
 
-    match authenticate(&req, &context, &stream) {
-        Verdict::Pass => {}
+    match authenticate(&req, context, &stream) {
+        Verdict::Pass => Next::Serve(req, stream),
         Verdict::Refuse => {
             drop(req);
-            tunnel::refuse_with(
-                &mut stream,
+            Next::Refuse(
+                stream,
                 Status::PROXY_AUTHENTICATION_REQUIRED,
                 auth::challenge_fields(),
             )
-            .await;
-            return;
         }
-        Verdict::Closed => return,
+        Verdict::Closed => Next::Done,
     }
+}
 
+/// Writes a refusal [`judge`] decided, with [`tunnel::refuse_with`].
+///
+/// It holds the task's `pending` until the write ends, as the task did when the write was inline,
+/// so the drain still counts the request. The arguments are in the order of [`serve`]'s, for the
+/// same reason.
+async fn refuse(
+    _context: Arc<Context>,
+    _fec: Option<Arc<Fec>>,
+    _pending: Pending,
+    mut stream: h3api::Stream,
+    status: Status,
+    fields: h3api::Fields,
+) {
+    tunnel::refuse_with(&mut stream, status, fields).await;
+}
+
+/// Serves a request that has passed [`authenticate`], until its tunnel or its flow ends.
+///
+/// The arguments are in the order in which [`handle_request`] declared them before this was split
+/// from it, so an abort drops them in the same order: the stream, the request, `pending`, `fec`,
+/// then the context.
+async fn serve(
+    context: Arc<Context>,
+    fec: Option<Arc<Fec>>,
+    pending: Pending,
+    req: Request,
+    mut stream: h3api::Stream,
+) {
     if let Some(fec) = fec
         && fec.takes(&req, &context).await
     {
@@ -466,21 +563,6 @@ async fn handle_request(
     match wanted {
         Tunnel::Tcp(authority) => tunnel::tcp::run(authority, stream, &context).await,
         Tunnel::Udp => udp::run(&req, stream, &context).await,
-    }
-}
-
-/// Reads a request's headers, or `None` when the stream has already been dealt with.
-async fn resolve(resolver: h3api::Resolver) -> Option<(Request, h3api::Stream)> {
-    // `Resolver::resolve` bounds this wait at one idle timeout and resets the stream with
-    // H3_REQUEST_INCOMPLETE on expiry (D76).
-    match resolver.resolve().await {
-        Ok(resolved) => Some(resolved),
-        Err(error) => {
-            // Malformed headers, a client reset mid-headers, and similar. The resolver has already
-            // reset the stream for us.
-            debug!(%error, "failed to resolve request");
-            None
-        }
     }
 }
 

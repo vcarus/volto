@@ -102,81 +102,124 @@ impl Resolver {
     /// sources. Everything else falls through to the bare reset `answer` gives it,
     /// H3_EXCESSIVE_LOAD from `frame::MAX_SKIPPED_FRAMES` included. An escalated violation is
     /// connection-class, and the test on that arm is then false.
-    pub async fn resolve(self) -> Result<(Request, Stream), StreamError> {
+    ///
+    /// # The size of the wait
+    ///
+    /// A peer that has not authenticated can keep a request stream in this wait for one idle
+    /// timeout, on every request stream it may open, so the future is kept small: see
+    /// [`Self::resolve_then`], which this is.
+    pub fn resolve(self) -> impl Future<Output = Result<(Request, Stream), StreamError>> {
+        self.resolve_then(std::future::ready)
+    }
+
+    /// [`Self::resolve`], and then the future `then` makes of its outcome, in one future.
+    ///
+    /// For a caller that keeps a task for each request stream. A caller that awaited
+    /// [`Self::resolve`] in an `async fn` of its own would keep the resolver twice in its future:
+    /// once as its argument, and once inside the future it awaits, because an `async fn` keeps its
+    /// argument beside the place the argument is moved to. Here the resolver is taken apart before
+    /// the future is built, and the future holds each part once. The 431 write is boxed, so its
+    /// state is allocated only for a request that draws one. What `then` returns shares its place
+    /// in the future with the wait for the headers, so a caller keeps it small by boxing what it
+    /// does not need inline.
+    pub fn resolve_then<F, Then>(self, then: F) -> impl Future<Output = Then::Output>
+    where
+        F: FnOnce(Result<(Request, Stream), StreamError>) -> Then,
+        Then: Future,
+    {
         let Self {
             handle,
             mut send,
             mut frames,
         } = self;
+        async move {
+            let resolved = match tokio::time::timeout(handle.idle, read_request(&mut frames)).await
+            {
+                Ok(read) => {
+                    let writer = Writer::new(&handle, send);
+                    let mut stream = Stream {
+                        handle,
+                        writer,
+                        frames,
+                    };
 
-        let read = match tokio::time::timeout(handle.idle, read_request(&mut frames)).await {
-            Ok(read) => read,
+                    match read {
+                        Ok(request) => Ok((request, stream)),
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+                        //# A server that receives a larger header section than it is
+                        //# willing to handle can send an HTTP 431 (Request Header
+                        //# Fields Too Large) status code ([RFC6585]).
+                        //
+                        // "A header section too large" above says which violations get the 431 and
+                        // why the stop comes before the write.
+                        Err(frame::Error::Protocol(violation))
+                            if violation.is_field_section_too_large() =>
+                        {
+                            Err(Box::pin(answer_too_large(stream, violation)).await)
+                        }
 
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
-            //# H3_REQUEST_INCOMPLETE (0x010d):  The client's stream terminated
-            //# without containing a fully formed request.
-            //
-            // The stream has not terminated but stalled, which no code in §8.1 names. The answer is
-            // the same either way: the request will not be served because it never finished
-            // arriving. `read_request` uses the same code when the stream does end early.
-            Err(_elapsed) => {
-                let violation = Violation::stream(
-                    Code::H3_REQUEST_INCOMPLETE,
-                    "the request headers did not arrive within one idle timeout",
-                );
-                let _ = send.reset(varint(violation.code()));
-                frames.stop(violation.code());
-                return Err(StreamError::Local(violation));
-            }
-        };
-
-        let writer = Writer::new(&handle, send);
-        let mut stream = Stream {
-            handle,
-            writer,
-            frames,
-        };
-
-        match read {
-            Ok(request) => Ok((request, stream)),
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-            //# A server that receives a larger header section than it is
-            //# willing to handle can send an HTTP 431 (Request Header
-            //# Fields Too Large) status code ([RFC6585]).
-            //
-            // "A header section too large" above says which violations get the 431 and why the stop
-            // comes before the write.
-            Err(frame::Error::Protocol(violation)) if violation.is_field_section_too_large() => {
-                stream.stop_receiving(violation.code());
-
-                // Bounded and, when the bound lapses, abandoned with a reset;
-                // [`Stream::respond_within`] says why.
-                if stream
-                    .respond_within(Status::REQUEST_HEADER_FIELDS_TOO_LARGE, Fields::new())
-                    .await
-                    .is_ok()
-                {
-                    let _ = stream.finish();
+                        //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+                        //# Malformed requests or responses that are detected MUST be
+                        //# treated as a stream error of type H3_MESSAGE_ERROR.
+                        //
+                        // The response side is reset as well as the request side stopped: this
+                        // request will never be answered, and a peer left waiting for a response
+                        // that is not coming learns nothing.
+                        Err(error) => Err(answer(
+                            &stream.handle,
+                            &mut stream.frames,
+                            Some(&mut stream.writer.send),
+                            error,
+                        )),
+                    }
                 }
 
-                Err(StreamError::Local(violation))
-            }
-
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
-            //# Malformed requests or responses that are detected MUST be
-            //# treated as a stream error of type H3_MESSAGE_ERROR.
-            //
-            // The response side is reset as well as the request side stopped: this request will
-            // never be answered, and a peer left waiting for a response that is not coming learns
-            // nothing.
-            Err(error) => Err(answer(
-                &stream.handle,
-                &mut stream.frames,
-                Some(&mut stream.writer.send),
-                error,
-            )),
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
+                //# H3_REQUEST_INCOMPLETE (0x010d):  The client's stream terminated
+                //# without containing a fully formed request.
+                //
+                // The stream has not terminated but stalled, which no code in §8.1 names. The
+                // answer is the same either way: the request will not be served because it never
+                // finished arriving. `read_request` uses the same code when the stream does end
+                // early.
+                Err(_elapsed) => {
+                    let violation = Violation::stream(
+                        Code::H3_REQUEST_INCOMPLETE,
+                        "the request headers did not arrive within one idle timeout",
+                    );
+                    let _ = send.reset(varint(violation.code()));
+                    frames.stop(violation.code());
+                    // Dropped before `then` runs, in the order a return here dropped them.
+                    drop(frames);
+                    drop(send);
+                    drop(handle);
+                    Err(StreamError::Local(violation))
+                }
+            };
+            then(resolved).await
         }
     }
+}
+
+/// Answers a header section too large with a 431, as [`Resolver::resolve`]'s "A header section too
+/// large" describes, and reports `violation` as the stream's error.
+///
+/// A function of its own, boxed by its caller, that takes the stream: the future that waits for
+/// the headers then holds none of this write's state.
+async fn answer_too_large(mut stream: Stream, violation: Violation) -> StreamError {
+    stream.stop_receiving(violation.code());
+
+    // Bounded and, when the bound lapses, abandoned with a reset; [`Stream::respond_within`] says
+    // why.
+    if stream
+        .respond_within(Status::REQUEST_HEADER_FIELDS_TOO_LARGE, Fields::new())
+        .await
+        .is_ok()
+    {
+        let _ = stream.finish();
+    }
+
+    StreamError::Local(violation)
 }
 
 /// Answers a frame-layer failure and reports it as a stream error.

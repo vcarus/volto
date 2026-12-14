@@ -556,3 +556,44 @@ async fn a_request_for_a_flow_when_every_number_is_taken_gets_503() {
     assert_eq!(echoed, b"still here");
     assert!(quic.close_reason().is_none(), "the connection goes on");
 }
+
+/// The most bytes the future of a request task may take inline.
+///
+/// Our bound. A peer that has not authenticated may hold `INITIAL_BIDI_STREAMS` request tasks on
+/// each connection, each for up to one idle timeout, so this size counts once for each of them on
+/// every connection, in the worst case `quic::unauthenticated` sums (D153). With the stage after
+/// authentication and the refusal write inline the future was 6,064 bytes in a release build and
+/// 6,072 in a test build. Split as it is now, it is 632 bytes in both on the dev host. What is left
+/// is the wait for the headers itself: the resolver's parts, the header read and its timer.
+///
+/// The test runs in the test build only. The release figure, 632 bytes, was read once from a
+/// temporary print of `size_of_val` at the spawn in `conn::handle`, in a release build that is not
+/// kept. Before the split the two builds differed by 8 bytes.
+const HANDLE_REQUEST_FUTURE_BOUND: usize = 768;
+
+/// The future of a request task stays small until its request has authenticated. Fails if what
+/// follows the headers is put back inline in `handle_request`: the stage after authentication, the
+/// refusal write, or a request or stream kept across a wait.
+#[tokio::test]
+async fn the_request_task_stays_small() {
+    let (client, mut connection, context) = connected().await;
+    let _request = client
+        .h3
+        .connect("example.test:443", &h3api::Fields::new())
+        .await
+        .expect("send a request");
+    let resolver = tokio::time::timeout(PROMPTLY, connection.accept())
+        .await
+        .expect("the request arrives")
+        .expect("a request stream");
+    let context = Arc::new(context);
+    let pending = context.quota.enter();
+
+    // The future the accept loop spawns, built and dropped without a poll.
+    let task = handle_request(resolver, Arc::clone(&context), None, pending);
+    let size = std::mem::size_of_val(&task);
+    assert!(
+        size <= HANDLE_REQUEST_FUTURE_BOUND,
+        "the future of a request task is {size} bytes, over {HANDLE_REQUEST_FUTURE_BOUND}"
+    );
+}
