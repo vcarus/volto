@@ -4,9 +4,10 @@
 use super::*;
 
 /// The installer's new options, as an operator would pass them to `deploy.sh`.
-const NEW_OPTIONS: [&str; 7] = [
+const NEW_OPTIONS: [&str; 8] = [
     "--ml-dsa",
     "--obfuscation-key",
+    "--fec",
     "--sni-gate",
     "--require-ech",
     "--ech-public-name",
@@ -29,7 +30,7 @@ fn a_dry_run_names_the_options_the_installer_would_get() {
         stdout_of(&output),
         "dry-run: would install v0.2.4 (missing: config unit)\n\
          dry-run: install-selfsigned.sh would get: --sni volto.test --ml-dsa --obfuscation-key \
-         --sni-gate --require-ech --ech-public-name public.example --interactive\n"
+         --fec --sni-gate --require-ech --ech-public-name public.example --interactive\n"
     );
 }
 
@@ -130,6 +131,7 @@ fn an_option_the_releases_installer_does_not_know_is_refused_before_anything_is_
     for option in [
         "--ml-dsa",
         "--obfuscation-key",
+        "--fec",
         "--sni-gate",
         "--require-ech",
         "--interactive",
@@ -184,6 +186,64 @@ fn an_option_the_releases_installer_does_not_know_is_refused_before_anything_is_
     assert!(
         host.calls("installer")
             .ends_with(" -s volto.test --ech-public-name public.example\n"),
+        "{}",
+        host.calls("installer")
+    );
+}
+
+/// The installer of v2.7.0 knows `--obfuscation-key` and not `--fec`, and its usage text has
+/// descriptions beside the options. `--fec` with `--obfuscation-key` is refused by name, before the
+/// installer runs and before anything is installed, and `--obfuscation-key` alone goes through.
+#[test]
+fn fec_is_refused_with_an_installer_that_knows_the_key_option_only() {
+    let host = Host::new("v2.7.0-installer-fec", Service::ComesUp);
+    host.publish_with_installer(
+        UNSIGNED_TAG,
+        Candidate::LoadsTheConfig,
+        0o755,
+        "x86_64-unknown-linux-musl",
+        Installer::V2_7_0,
+    );
+
+    let (output, written) = first_install(
+        &host,
+        &["--sni", "volto.test", "--obfuscation-key", "--fec"],
+        "",
+    );
+
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{}", stdout_of(&output));
+    assert!(
+        stderr.contains(&format!(
+            "the installer in {UNSIGNED_TAG} does not know --fec, so nothing was installed"
+        )),
+        "{stderr}"
+    );
+    assert_eq!(host.calls("installer"), "", "the installer must not run");
+    assert_eq!(written, "", "nothing may be asked");
+    assert!(!host.bin().exists() && !host.unit().exists());
+    assert_eq!(host.calls("systemctl"), "");
+
+    let host = Host::new("v2.7.0-installer-key", Service::ComesUp);
+    host.publish_with_installer(
+        UNSIGNED_TAG,
+        Candidate::LoadsTheConfig,
+        0o755,
+        "x86_64-unknown-linux-musl",
+        Installer::V2_7_0,
+    );
+    let output = host.run(&[
+        "--allow-unsigned",
+        "--tag",
+        UNSIGNED_TAG,
+        "-s",
+        "volto.test",
+        "--obfuscation-key",
+    ]);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert!(
+        host.calls("installer")
+            .ends_with(" -s volto.test --obfuscation-key\n"),
         "{}",
         host.calls("installer")
     );

@@ -1,4 +1,5 @@
-//! The first-install options `--ml-dsa`, `--obfuscation-key`, `--sni-gate` and `--require-ech`:
+//! The first-install options `--ml-dsa`, `--obfuscation-key`, `--fec`, `--sni-gate` and
+//! `--require-ech`:
 //! the keys each writes, the binary's verdict on the result, the files a first install makes, the
 //! report a `bauta` client reads its values from, and the refusals before anything is written.
 
@@ -14,6 +15,7 @@ const ALL_OPTIONS: &[&str] = &[
     "--sni-gate",
     "--ml-dsa",
     "--obfuscation-key",
+    "--fec",
 ];
 
 /// Whether `config` has the line `line`, whole.
@@ -116,15 +118,17 @@ fn each_option_writes_its_key_and_the_binary_loads_the_result() {
     ];
     let gate = ["expected_sni = [\"volto.test\"]"];
     let require = ["require_ech = true", "ech_key = \"/etc/volto/ech.pem\""];
-    let cases: [(&[&str], Vec<&str>); 5] = [
+    let fec = ["fec = true"];
+    let cases: [(&[&str], Vec<&str>); 6] = [
         (&["--ml-dsa"], ml_dsa.to_vec()),
         (&["--obfuscation-key"], vec![]),
+        (&["--obfuscation-key", "--fec"], fec.to_vec()),
         (&["--sni", "volto.test", "--sni-gate"], gate.to_vec()),
         (
             &["--ech-public-name", ECH_PUBLIC_NAME, "--require-ech"],
             require.to_vec(),
         ),
-        (ALL_OPTIONS, [&ml_dsa[..], &gate, &require].concat()),
+        (ALL_OPTIONS, [&ml_dsa[..], &gate, &require, &fec].concat()),
     ];
     let root = root_with_every_key("options-check");
     for (args, lines) in cases {
@@ -164,6 +168,7 @@ fn each_option_writes_its_key_and_the_binary_loads_the_result() {
         "#ml_dsa_cert = \"/etc/volto/ml-dsa-cert.pem\"",
         "#ml_dsa_key = \"/etc/volto/ml-dsa-key.pem\"",
         "#obfuscation_key = \"replace-me-with-the-output-of-openssl-rand\"",
+        "#fec = false",
         "#expected_sni = []",
         "#require_ech = false",
     ] {
@@ -188,6 +193,7 @@ fn the_environment_gives_the_same_choices() {
     let on = run(&[
         ("ML_DSA", "1"),
         ("OBFUSCATION_KEY", "1"),
+        ("FEC", "1"),
         ("SNI_GATE", "1"),
         ("REQUIRE_ECH", "1"),
     ]);
@@ -197,6 +203,7 @@ fn the_environment_gives_the_same_choices() {
         "ml_dsa_cert = \"/etc/volto/ml-dsa-cert.pem\"",
         "expected_sni = [\"volto.internal\"]",
         "require_ech = true",
+        "fec = true",
     ] {
         assert!(has_line(&config, line), "no line {line:?}:\n{config}");
     }
@@ -205,6 +212,7 @@ fn the_environment_gives_the_same_choices() {
     let off = run(&[
         ("ML_DSA", "0"),
         ("OBFUSCATION_KEY", "0"),
+        ("FEC", "0"),
         ("SNI_GATE", "0"),
         ("REQUIRE_ECH", "0"),
     ]);
@@ -213,6 +221,7 @@ fn the_environment_gives_the_same_choices() {
     for line in [
         "#ml_dsa_cert = \"/etc/volto/ml-dsa-cert.pem\"",
         "#obfuscation_key = \"replace-me-with-the-output-of-openssl-rand\"",
+        "#fec = false",
         "#expected_sni = []",
         "#require_ech = false",
     ] {
@@ -296,10 +305,12 @@ fn a_first_install_with_every_option_prints_what_bauta_needs() {
         format!("ml_dsa_key = \"{}\"", dir.join("ml-dsa-key.pem").display()),
         "expected_sni = [\"volto.test\"]".to_owned(),
         "require_ech = true".to_owned(),
+        "fec = true".to_owned(),
     ] {
         assert!(has_line(&config, &line), "no line {line:?}:\n{config}");
     }
     let key = obfuscation_key_of(&config).expect("the config must hold the key");
+    assert_fec_summary(&stdout, true);
 
     let classical = fingerprint_hex(&dir.join("cert.pem"));
     let ml_dsa = fingerprint_hex(&dir.join("ml-dsa-cert.pem"));
@@ -322,6 +333,7 @@ fn a_first_install_with_every_option_prints_what_bauta_needs() {
             dir.join("ech.pem").display()
         ),
         format!("  obfuscation_key = \"{pointer}\""),
+        "  fec = true".to_owned(),
         "  username = \"alice\"".to_owned(),
         format!("  password = \"{pointer}\""),
         "  listen = \"127.0.0.1:1080\"".to_owned(),
@@ -421,6 +433,7 @@ fn on_a_terminal_the_bauta_file_carries_every_value() {
             "address",
             "certificate_sha256",
             "ech_config",
+            "fec",
             "obfuscation_key",
             "sni"
         ],
@@ -585,6 +598,9 @@ fn the_options_on_a_configured_host_write_nothing_and_say_what_to_do() {
         "--obfuscation-key writes nothing on a host that has a config.",
         "openssl rand -base64 32",
         "systemctl restart volto (a reload does not change the key)",
+        "--fec writes nothing on a host that has a config.",
+        "set fec = true under [server] in ",
+        "systemctl restart volto (a reload does not change fec)",
     ] {
         assert!(
             stdout.contains(expected),
@@ -595,4 +611,244 @@ fn the_options_on_a_configured_host_write_nothing_and_say_what_to_do() {
         !stdout.contains("  [server]"),
         "a config without an obfuscation key gives no bauta file: {stdout}"
     );
+}
+
+/// The summary line of the report for forward error correction, and the line after it.
+const FEC_SUMMARY: &str = "fec:         on, for a bauta that holds the obfuscation key and sets fec = true (docs/configuration.md, Forward error correction)";
+
+/// Asserts that the report `stdout` says that forward error correction is on, when `on`, or says
+/// nothing of it. The cost the report gives is one sentence of docs/configuration.md, word for
+/// word, so the report states no cost that the reference does not.
+fn assert_fec_summary(stdout: &str, on: bool) {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let at = lines.iter().position(|line| *line == FEC_SUMMARY);
+    if !on {
+        assert!(
+            at.is_none() && !lines.iter().any(|line| line.starts_with("fec:")),
+            "the report must not say that FEC is on:\n{stdout}"
+        );
+        return;
+    }
+    let at = at.unwrap_or_else(|| panic!("the report must say that FEC is on:\n{stdout}"));
+    let cost = lines
+        .get(at + 1)
+        .map(|line| line.trim_start())
+        .unwrap_or_default();
+    let reference = fs::read_to_string(repo_root().join("docs/configuration.md"))
+        .expect("docs/configuration.md must be readable");
+    assert!(
+        cost.ends_with('.') && reference.contains(&format!(" {cost} ")),
+        "the cost line {cost:?} must be a sentence of docs/configuration.md, word for word"
+    );
+}
+
+/// `--fec` without an obfuscation key is a config the binary refuses, so the installer refuses the
+/// combination first, from the option and from the environment, and says what to add. Nothing is
+/// written.
+#[test]
+fn fec_without_an_obfuscation_key_is_refused_before_anything_is_written() {
+    for args in [&["--fec"][..], &["--fec", "--check-config"][..]] {
+        let (ok, config, stderr) = print_config(args);
+        assert!(
+            !ok && config.is_empty() && stderr.contains("so add --obfuscation-key"),
+            "{args:?}: the refusal must say what to add: {stderr}"
+        );
+    }
+
+    let root = host_root("options-fec");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    for (args, environment) in [(&["--fec"][..], None), (&[][..], Some("1"))] {
+        let mut command = installer(&installer_script());
+        command
+            .args([
+                "--binary",
+                real_binary().to_str().expect("a UTF-8 path to the binary"),
+            ])
+            .args(args)
+            .env("VOLTO_INSTALL_ROOT", &root)
+            .env("PATH", path_with_stubs(&stubs));
+        if let Some(value) = environment {
+            command.env("FEC", value);
+        }
+        let output = run_within_deadline(&mut command);
+
+        assert!(!output.status.success(), "{}", stdout_of(&output));
+        assert!(
+            stderr_of(&output).contains("--fec needs --obfuscation-key"),
+            "{}",
+            stderr_of(&output)
+        );
+        assert_eq!(conf_dir_entries(&root), Vec::<String>::new());
+    }
+}
+
+/// A valid obfuscation key for a planted config. No test reads it back.
+const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+/// A configured host whose `[server]` table has `extra` after the certificate pair.
+fn configured_root_with(name: &str, extra: &str) -> Scratch {
+    let root = configured_root(name, "");
+    let path = root.join("etc/volto/config.toml");
+    let text = fs::read_to_string(&path).expect("the planted config");
+    let at = text
+        .find("\n[auth]")
+        .expect("the planted config has [auth]");
+    fs::write(&path, format!("{}\n{extra}{}", &text[..at], &text[at..]))
+        .expect("the planted config must be writable");
+    root
+}
+
+/// On a host that has a config, `--fec` follows the rule of the other first-install options: the
+/// config is never rewritten. A config without `fec = true` gets the steps by hand, which restart
+/// the service, since a reload does not change `fec`. A config that sets it gets no step. Every run
+/// prints the `bauta` file and the summary from what the config holds, with `--fec` or without it.
+/// Without a key in the config or `--obfuscation-key` beside it, `--fec` is refused before
+/// anything changes.
+#[test]
+fn fec_on_a_configured_host_writes_nothing_and_follows_the_config() {
+    let keyed = format!("obfuscation_key = \"{KEY}\"\n");
+    let on = format!("{keyed}fec = true\n");
+    let steps = "--fec writes nothing on a host that has a config.";
+    for (name, extra, args, has_steps, fec_on) in [
+        ("options-fec-on", on.as_str(), &["--fec"][..], false, true),
+        ("options-fec-on-plain", on.as_str(), &[][..], false, true),
+        (
+            "options-fec-off",
+            keyed.as_str(),
+            &["--fec"][..],
+            true,
+            false,
+        ),
+        (
+            "options-fec-off-plain",
+            keyed.as_str(),
+            &[][..],
+            false,
+            false,
+        ),
+    ] {
+        let root = configured_root_with(name, extra);
+        let stubs = plant_root_stubs(&root, 0, "active");
+        let config_path = root.join("etc/volto/config.toml");
+        let before = fs::read(&config_path).expect("the planted config");
+        let entries = conf_dir_entries(&root);
+
+        let output = run_full_install_with_stubs(&root, &stubs, args);
+
+        let stdout = stdout_of(&output);
+        assert!(output.status.success(), "{name}: {}", stderr_of(&output));
+        assert_eq!(fs::read(&config_path).ok(), Some(before), "{name}");
+        assert_eq!(
+            conf_dir_entries(&root),
+            entries,
+            "{name}: no file may appear"
+        );
+        assert_eq!(stdout.contains(steps), has_steps, "{name}: {stdout}");
+        if has_steps {
+            for expected in [
+                "set fec = true under [server] in ",
+                "systemctl restart volto (a reload does not change fec)",
+            ] {
+                assert!(stdout.contains(expected), "{name}: {expected:?}: {stdout}");
+            }
+        }
+        assert_eq!(
+            stdout.contains("sets fec = true already, so there is nothing to add"),
+            fec_on && !args.is_empty(),
+            "{name}: {stdout}"
+        );
+        let block = bauta_block(&stdout);
+        assert_eq!(
+            block.lines().any(|line| line == "  fec = true"),
+            fec_on,
+            "{name}: {block}"
+        );
+        toml::from_str::<toml::Table>(&block)
+            .unwrap_or_else(|error| panic!("{name}: the bauta block must be TOML: {error}"));
+        assert_fec_summary(&stdout, fec_on);
+    }
+
+    let root = configured_root_with("options-fec-no-key", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let config_path = root.join("etc/volto/config.toml");
+    let before = fs::read(&config_path).expect("the planted config");
+    let output = run_full_install_with_stubs(&root, &stubs, &["--fec"]);
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "{}", stdout_of(&output));
+    assert!(
+        stderr.contains("--fec needs an obfuscation key")
+            && stderr.contains("found none in ")
+            && stderr.contains("that it can read")
+            && stderr.contains("obfuscation_key = \"...\" at the start of its line")
+            && stderr.contains("add --obfuscation-key"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&config_path).ok(), Some(before));
+    assert!(
+        !stdout_of(&output).contains("==> installing"),
+        "the refusal must come before the run changes anything: {}",
+        stdout_of(&output)
+    );
+}
+
+/// The kept config's `fec` is read from an uncommented `fec = true` alone, a comment after the
+/// value included: a commented `#fec = true` and `fec = false` leave the `bauta` file and the
+/// summary without FEC, and `fec = true` with a comment after it puts FEC in both.
+#[test]
+fn a_kept_config_turns_fec_on_only_with_an_uncommented_true() {
+    let keyed = format!("obfuscation_key = \"{KEY}\"\n");
+    for (name, line, on) in [
+        ("options-fec-commented", "#fec = true\n", false),
+        ("options-fec-false", "fec = false\n", false),
+        ("options-fec-trailing", "fec = true  # on for bauta\n", true),
+    ] {
+        let root = configured_root_with(name, &format!("{keyed}{line}"));
+        let stubs = plant_root_stubs(&root, 0, "active");
+
+        let output = run_full_install_with_stubs(&root, &stubs, &[]);
+
+        let stdout = stdout_of(&output);
+        assert!(output.status.success(), "{name}: {}", stderr_of(&output));
+        let block = bauta_block(&stdout);
+        assert_eq!(
+            block.lines().any(|printed| printed == "  fec = true"),
+            on,
+            "{name}: {block}"
+        );
+        assert_fec_summary(&stdout, on);
+    }
+}
+
+/// `--fec` beside `--obfuscation-key` on a host whose config holds no key is not refused: the key
+/// the steps add is the one `fec` needs. Both sets of steps are printed, and the config is not
+/// changed.
+#[test]
+fn fec_with_the_key_option_on_a_configured_host_without_a_key_prints_both_steps() {
+    let root = configured_root_with("options-fec-both-steps", "");
+    let stubs = plant_root_stubs(&root, 0, "active");
+    let config_path = root.join("etc/volto/config.toml");
+    let before = fs::read(&config_path).expect("the planted config");
+    let entries = conf_dir_entries(&root);
+
+    let output = run_full_install_with_stubs(&root, &stubs, &["--fec", "--obfuscation-key"]);
+
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    assert_eq!(fs::read(&config_path).ok(), Some(before));
+    assert_eq!(conf_dir_entries(&root), entries, "no file may appear");
+    for expected in [
+        "--obfuscation-key writes nothing on a host that has a config.",
+        "systemctl restart volto (a reload does not change the key)",
+        "--fec writes nothing on a host that has a config.",
+        "set fec = true under [server] in ",
+        "systemctl restart volto (a reload does not change fec)",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "the run must print {expected:?}: {stdout}"
+        );
+    }
 }

@@ -105,13 +105,15 @@ jobs:
     # The suite never starts the server under systemd, and the x86_64 smoke
     # step above runs the binary outside any sandbox. This job installs the
     # release binary with `script/install-selfsigned.sh`, which installs
-    # `script/masque.service`, and then checks three things no cargo test can:
+    # `script/masque.service`, and then checks four things no cargo test can:
     # systemd accepts every directive of the unit, the process runs with the
-    # sandbox the unit sets, and tunnels work from inside that sandbox,
-    # where `/proc` holds processes only and the system call filter is on.
-    # The aarch64 half runs on an arm runner, so the claim that AWS-LC finds
-    # the CPU's features there without `/proc/cpuinfo` is tested and not read
-    # from its source.
+    # sandbox the unit sets, tunnels work from inside that sandbox, where
+    # `/proc` holds processes only and the system call filter is on, and a
+    # real install with --obfuscation-key and --fec starts the server with
+    # forward error correction on: the config, the server's start line and the
+    # printed bauta file all have it. The aarch64 half runs on an arm runner,
+    # so the claim that AWS-LC finds the CPU's features there without
+    # `/proc/cpuinfo` is tested and not read from its source.
     #
     # On the same host it then runs what tests/it_installer/ and tests/it_deploy/ check with a
     # stand-in for systemctl under a temporary root: `script/deploy.sh --enable-timer`, the load
@@ -163,9 +165,37 @@ jobs:
           if sudo sh -c 'command -v ufw' >/dev/null; then sudo ufw status; else echo "ufw is not installed"; fi
           chmod +x volto
           ./volto --version
+          # With --obfuscation-key and --fec, so the config the binary checked and the service started
+          # on turns forward error correction on. The aioquic drive below runs on the config that a
+          # later step writes, which has neither key.
           sudo env PASSWORD="$VOLTO_PASSWORD" script/install-selfsigned.sh \
-            --binary ./volto --sni "$VOLTO_SNI" --port "${VOLTO_ADDR##*:}" --username "$VOLTO_USER"
+            --binary ./volto --sni "$VOLTO_SNI" --port "${VOLTO_ADDR##*:}" --username "$VOLTO_USER" \
+            --obfuscation-key --fec | tee "$RUNNER_TEMP/first-install.txt"
           systemctl is-active volto
+
+      - name: The install with --fec turns it on, and the bauta file asks for it
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          report="$(cat "$RUNNER_TEMP/first-install.txt")"
+          grep -qxF '  the generated config loads on this volto' <<<"$report" ||
+            fail "the installer did not report that the binary loads the generated config"
+          sudo grep -qx 'fec = true' /etc/volto/config.toml || fail "the config has no line fec = true"
+          sudo grep -qE '^obfuscation_key = "[A-Za-z0-9+/]{43}="$' /etc/volto/config.toml ||
+            fail "the config has no generated obfuscation key"
+          grep -qxF '  fec = true' <<<"$report" || fail "the printed bauta file has no line fec = true"
+          grep -q '^fec: *on, ' <<<"$report" || fail "the report does not say that FEC is on"
+          # The service reports ready before it writes its start line, so the journal is read until
+          # the line is there, for 10 s at most.
+          start=""
+          for _ in $(seq 1 50); do
+            start="$(sudo journalctl -u volto --no-pager -o cat | grep -F 'accepting QUIC connections' | tail -n 1 || true)"
+            [ -z "$start" ] || break
+            sleep 0.2
+          done
+          printf '%s\n' "$start"
+          grep -qF ' obfuscation=true fec=true' <<<"$start" ||
+            fail "the server's start line does not say obfuscation=true fec=true"
 
       # The installer has no --enable-timer: deploy.sh writes the timer's units. On a bare host
       # deploy.sh would install the latest release in place of the job's binary, so it runs here on

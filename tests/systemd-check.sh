@@ -106,7 +106,7 @@ echo "==> installing $BINARY with script/install-selfsigned.sh and every first-i
 # SNI gate and require_ech change none of them.
 report="$(sudo env PASSWORD=systemd-check-not-a-secret script/install-selfsigned.sh \
     --binary "$BINARY" --sni localhost --port "$PORT" --username check \
-    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key)"
+    --ech-public-name public.example --require-ech --sni-gate --ml-dsa --obfuscation-key --fec)"
 printf '%s\n' "$report"
 active || fail "the service is not active after the install"
 
@@ -119,7 +119,7 @@ done
 config="$(sudo cat /etc/volto/config.toml)"
 for line in 'ech_key = "/etc/volto/ech.pem"' 'ml_dsa_cert = "/etc/volto/ml-dsa-cert.pem"' \
     'ml_dsa_key = "/etc/volto/ml-dsa-key.pem"' 'expected_sni = ["localhost"]' \
-    'require_ech = true'; do
+    'require_ech = true' 'fec = true'; do
     grep -qxF "$line" <<<"$config" || fail "the config has no line $line"
 done
 grep -qE '^obfuscation_key = "[A-Za-z0-9+/]{43}="$' <<<"$config" ||
@@ -130,6 +130,7 @@ grep -qE '^ml-dsa cert: (sha256|SHA256) Fingerprint=([0-9A-F]{2}:){31}[0-9A-F]{2
     fail "the report has no ML-DSA fingerprint"
 grep -qF '  # ml_dsa_certificate_sha256 = "' <<<"$report" ||
     fail "the report has no bauta file with the ML-DSA pin"
+grep -qxF '  fec = true' <<<"$report" || fail "the report has no bauta file with fec = true"
 # Here, before any drop-in, so the unit judged is the tracked one as the
 # installer wrote it. `verify` exits 0 on a directive it does not know and
 # only prints a line, so any line that names the unit fails. Lines about the

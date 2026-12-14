@@ -56,9 +56,9 @@ fn installer_script() -> PathBuf {
 /// reads from its environment.
 ///
 /// The installer takes `BINARY`, `SNI`, `PORT`, `USERNAME`, `PASSWORD`, `ECH_PUBLIC_NAME`, `ML_DSA`,
-/// `OBFUSCATION_KEY`, `SNI_GATE` and `REQUIRE_ECH` from the environment, `VOLTO_INSTALL_ROOT`
-/// relocates it and `VOLTO_TTY` replaces its terminal, so a shell that exports one of them would
-/// change every run. A caller sets what it means.
+/// `OBFUSCATION_KEY`, `FEC`, `SNI_GATE` and `REQUIRE_ECH` from the environment,
+/// `VOLTO_INSTALL_ROOT` relocates it and `VOLTO_TTY` replaces its terminal, so a shell that exports
+/// one of them would change every run. A caller sets what it means.
 fn installer(script: &Path) -> Command {
     let mut command = Command::new(real_tool("bash"));
     command.arg(script);
@@ -79,6 +79,7 @@ fn in_the_checkout_without_installer_variables(command: &mut Command) {
         "ECH_PUBLIC_NAME",
         "ML_DSA",
         "OBFUSCATION_KEY",
+        "FEC",
         "SNI_GATE",
         "REQUIRE_ECH",
         "VOLTO_INSTALL_ROOT",
@@ -379,6 +380,7 @@ fn the_script_documents_itself() {
         "--sni-gate",
         "--ml-dsa",
         "--obfuscation-key",
+        "--fec",
         "--interactive",
         "Re-running is safe",
         "sing-box outbound",

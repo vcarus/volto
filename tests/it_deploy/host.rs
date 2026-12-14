@@ -66,6 +66,8 @@ pub(crate) enum Installer {
     /// With the options of the installer in release v2.3.1, the last one before `--ml-dsa`,
     /// `--obfuscation-key`, `--sni-gate`, `--require-ech` and `--interactive`.
     V2_3_1,
+    /// With the options of the installer in release v2.7.0, the last one before `--fec`.
+    V2_7_0,
 }
 
 /// How the stand-in server answers a request for one file, in place of serving it.
@@ -82,6 +84,25 @@ pub(crate) enum Answer {
 const V2_3_1_INSTALLER_OPTIONS: &str = "  -b, --binary PATH\n  -s, --sni NAME\n  -p, --port PORT\n  \
      -u, --username NAME\n  -w, --password PASS\n  -e, --ech-public-name NAME\n  -f, --force\n      \
      --replace-binary\n      --print-config\n      --check-config\n  -h, --help";
+
+/// The option lines of the usage text of `script/install-selfsigned.sh` in release v2.7.0, each with
+/// the first line of its description. The installer knows `--obfuscation-key` there and not `--fec`.
+const V2_7_0_INSTALLER_OPTIONS: &str = r"  -b, --binary PATH    volto binary to install   (default: ./target/release/volto)
+  -s, --sni NAME       certificate name and SNI; a host name: letters,
+  -p, --port PORT      UDP port to listen on     (default: 443, and on a host
+  -u, --username NAME  proxy username            (default: surge)
+  -w, --password PASS  proxy password            (default: generated)
+  -e, --ech-public-name NAME
+      --require-ech    also drop every handshake without ECH on a first install:
+      --sni-gate       also turn on the SNI gate on a first install: write
+      --ml-dsa         also generate an ML-DSA certificate for the certificate
+      --obfuscation-key
+  -i, --interactive    on a first install, ask for every choice that neither
+  -f, --force          regenerate the certificate even if one exists, under
+      --replace-binary on a host that already has /etc/volto/config.toml,
+      --print-config   print the config that would be generated, then exit
+      --check-config   generate the config this run would install and ask the
+  -h, --help           show this help";
 
 /// A host for a run of the real install path of `script/deploy.sh`.
 ///
@@ -403,6 +424,7 @@ impl Host {
                 repo_root().join("script/install-selfsigned.sh").display()
             ),
             Installer::V2_3_1 => format!("printf '%s\\n' '{V2_3_1_INSTALLER_OPTIONS}'; exit 0"),
+            Installer::V2_7_0 => format!("printf '%s\\n' '{V2_7_0_INSTALLER_OPTIONS}'; exit 0"),
         };
         write_executable(
             &unpacked.join("script/install-selfsigned.sh"),

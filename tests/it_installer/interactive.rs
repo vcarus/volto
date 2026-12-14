@@ -11,7 +11,7 @@
 use super::*;
 
 /// The question each choice is asked with, in the order they are asked.
-const QUESTIONS: [&str; 10] = [
+const QUESTIONS: [&str; 11] = [
     "Certificate name (SNI) [",
     "UDP port [",
     "Username [",
@@ -21,8 +21,19 @@ const QUESTIONS: [&str; 10] = [
     "Turn on the SNI gate? [",
     "Generate an ML-DSA certificate? [",
     "Generate an obfuscation key? [",
+    "Turn on forward error correction? [",
     "Install with these choices? [",
 ];
+
+/// The questions a run asks when no ECH and no obfuscation key were chosen: every one but the two
+/// that follow from those choices.
+fn questions_without_ech_or_key() -> Vec<&'static str> {
+    let mut expected = QUESTIONS.to_vec();
+    expected.retain(|question| {
+        *question != "Require ECH? [" && *question != "Turn on forward error correction? ["
+    });
+    expected
+}
 
 /// Writes `answers` into the file the run takes for its terminal, runs a full install with
 /// `--interactive`, `args` and `environment` under `root`, and returns the run and what it wrote to
@@ -102,7 +113,7 @@ fn every_answer_is_taken_as_the_option_would_be() {
         &real_binary(),
         &[],
         &[],
-        "volto.test\n4433\nalice\ncorrect-horse-battery\npublic.example\nyes\ny\nYes\nYES\n\n",
+        "volto.test\n4433\nalice\ncorrect-horse-battery\npublic.example\nyes\ny\nYes\nYES\ny\n\n",
     );
 
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
@@ -116,6 +127,7 @@ fn every_answer_is_taken_as_the_option_would_be() {
         "  ECH public name:  public.example",
         "  require ECH:      yes",
         "  ML-DSA pair:      yes",
+        "  FEC:              yes",
     ] {
         assert!(
             written.lines().any(|printed| printed == line),
@@ -134,7 +146,12 @@ fn every_answer_is_taken_as_the_option_would_be() {
     );
     assert!(parsed.security.require_ech);
     assert_eq!(parsed.security.expected_sni, ["volto.test"]);
-    for prefix in ["ml_dsa_cert = ", "ml_dsa_key = ", "obfuscation_key = "] {
+    for prefix in [
+        "ml_dsa_cert = ",
+        "ml_dsa_key = ",
+        "obfuscation_key = ",
+        "fec = true",
+    ] {
         assert!(
             config.lines().any(|line| line.starts_with(prefix)),
             "no {prefix:?} line:\n{config}"
@@ -143,15 +160,18 @@ fn every_answer_is_taken_as_the_option_would_be() {
 }
 
 /// Enter on every question installs exactly the config a run with no options installs, apart from
-/// the generated password. `Require ECH?` is not asked, because no ECH was chosen.
+/// the generated password. `Require ECH?` is not asked, because no ECH was chosen, and the FEC
+/// question is not asked, because no obfuscation key was.
 #[test]
 fn enter_on_every_question_is_the_run_without_options() {
     let root = host_root("interactive-enter");
     let (output, written) = run_interactive(&root, &real_binary(), &[], &[], &"\n".repeat(9));
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
-    let mut expected = QUESTIONS.to_vec();
-    expected.retain(|question| *question != "Require ECH? [");
-    assert_eq!(questions_asked(&written), expected, "{written}");
+    assert_eq!(
+        questions_asked(&written),
+        questions_without_ech_or_key(),
+        "{written}"
+    );
 
     let plain = host_root("interactive-plain");
     let stubs = plant_root_stubs(&plain, 0, "active");
@@ -323,6 +343,94 @@ fn an_answer_that_the_other_choices_rule_out_is_asked_again() {
     );
 }
 
+/// `--fec` given beside `--interactive` makes a no to the obfuscation key question one the run
+/// refuses, with the reason the option gives without the key, and the FEC question is not asked.
+/// With `FEC=0` in the environment a yes to the key does not bring the FEC question either.
+#[test]
+fn fec_given_rules_out_no_obfuscation_key_and_is_not_asked() {
+    let given = ["--sni", "volto.test", "-u", "alice", "-w", "hunter2"];
+    let root = host_root("interactive-fec");
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &[&given[..], &["--fec"]].concat(),
+        &[],
+        "\n\n\n\nno\nyes\n\n",
+    );
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    let reason = refusal(&["--fec"]);
+    assert!(
+        written.contains(&format!("Generate an obfuscation key? [no]: {reason}\n")),
+        "{reason:?}:\n{written}"
+    );
+    assert!(
+        !written.contains("Turn on forward error correction? ["),
+        "{written}"
+    );
+    assert!(
+        written
+            .lines()
+            .any(|line| line == "  FEC:              yes"),
+        "{written}"
+    );
+    let config = installed_config(&root);
+    assert!(config.lines().any(|line| line == "fec = true"), "{config}");
+
+    let root = host_root("interactive-fec-off");
+    let (output, written) = run_interactive(
+        &root,
+        &real_binary(),
+        &given,
+        &[("FEC", "0")],
+        "\n\n\n\nyes\n\n",
+    );
+    assert!(output.status.success(), "{written}{}", stderr_of(&output));
+    assert!(
+        !written.contains("Turn on forward error correction? ["),
+        "{written}"
+    );
+    let config = installed_config(&root);
+    assert!(
+        config.lines().any(|line| line == "#fec = false")
+            && config
+                .lines()
+                .any(|line| line.starts_with("obfuscation_key = ")),
+        "{config}"
+    );
+}
+
+/// `--fec` or `FEC=1` beside `--interactive` with `OBFUSCATION_KEY=0` is a run no answer can make
+/// installable, since the key question is not asked. It is refused before the first question, with
+/// the reason the options get, and nothing is written.
+#[test]
+fn fec_with_the_key_turned_off_is_refused_before_any_question() {
+    let reason = refusal(&["--fec"]);
+    for (name, args, environment) in [
+        (
+            "interactive-fec-key-off",
+            &["--fec"][..],
+            &[("OBFUSCATION_KEY", "0")][..],
+        ),
+        (
+            "interactive-fec-env-key-off",
+            &[][..],
+            &[("FEC", "1"), ("OBFUSCATION_KEY", "0")][..],
+        ),
+    ] {
+        let root = host_root(name);
+        let (output, written) = run_interactive(&root, &real_binary(), args, environment, "");
+
+        let stderr = stderr_of(&output);
+        assert!(!output.status.success(), "{name}: {}", stdout_of(&output));
+        assert!(stderr.contains(&reason), "{name}: {reason:?}: {stderr}");
+        assert!(
+            QUESTIONS.iter().all(|question| !written.contains(question)),
+            "{name}: no question may be asked:\n{written}"
+        );
+        assert_eq!(conf_dir_entries(&root), Vec::<String>::new(), "{name}");
+    }
+}
+
 /// The word in brackets that names a default and is no value of its own, `generated` for the
 /// password and `none` for the ECH public name, is the default when it is typed, as Enter is: the
 /// password is generated, not set to the word, and no ECH is set up. With `--require-ech` a typed
@@ -340,9 +448,11 @@ fn the_word_shown_as_a_default_means_the_default() {
     );
 
     assert!(output.status.success(), "{written}{}", stderr_of(&output));
-    let mut expected = QUESTIONS.to_vec();
-    expected.retain(|question| *question != "Require ECH? [");
-    assert_eq!(questions_asked(&written), expected, "{written}");
+    assert_eq!(
+        questions_asked(&written),
+        questions_without_ech_or_key(),
+        "{written}"
+    );
     for line in ["  password:         generated", "  ECH public name:  none"] {
         assert!(
             written.lines().any(|printed| printed == line),

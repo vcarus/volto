@@ -62,6 +62,7 @@ ECH_PUBLIC_NAME="${ECH_PUBLIC_NAME:-}"
 # as no, so each is tested as `= 1`.
 ML_DSA="${ML_DSA:-}"
 OBFUSCATION_KEY="${OBFUSCATION_KEY:-}"
+FEC="${FEC:-}"
 SNI_GATE="${SNI_GATE:-}"
 REQUIRE_ECH="${REQUIRE_ECH:-}"
 # The key --obfuscation-key generates, once it has been generated.
@@ -148,6 +149,13 @@ Options:
                        write it as obfuscation_key under [server]. The report
                        prints a bauta configuration file with the key, since
                        bauta is the one client that uses it
+      --fec            also turn on forward error correction on a first
+                       install: write fec = true under [server], so a bauta
+                       that holds the obfuscation key can ask for it. The
+                       printed bauta configuration file then has fec = true,
+                       and the report says what it costs. Needs
+                       --obfuscation-key, because volto refuses fec without
+                       an obfuscation key. Needs volto 2.5.0 or newer
   -i, --interactive    on a first install, ask for every choice that neither
                        the options nor the environment gave, show the choices,
                        and ask before anything is written. The questions go
@@ -172,12 +180,12 @@ Options:
   -h, --help           show this help
 
 Every option can also be given as an environment variable: BINARY, SNI, PORT,
-USERNAME, PASSWORD, ECH_PUBLIC_NAME, and ML_DSA, OBFUSCATION_KEY, SNI_GATE and
-REQUIRE_ECH as 1 for yes or 0 for no. A 0 is a choice given, so --interactive
-does not ask for it. VOLTO_INSTALL_ROOT prefixes every path this script
-installs into (/etc/volto, /etc/systemd/system, /usr/local/bin), and VOLTO_TTY
-names a file --interactive reads its answers from and appends its questions
-to in place of /dev/tty; both exist for the tests.
+USERNAME, PASSWORD, ECH_PUBLIC_NAME, and ML_DSA, OBFUSCATION_KEY, FEC, SNI_GATE
+and REQUIRE_ECH as 1 for yes or 0 for no. A 0 is a choice given, so
+--interactive does not ask for it. VOLTO_INSTALL_ROOT prefixes every path this
+script installs into (/etc/volto, /etc/systemd/system, /usr/local/bin), and
+VOLTO_TTY names a file --interactive reads its answers from and appends its
+questions to in place of /dev/tty; both exist for the tests.
 
 The username must not contain a colon (RFC 7617) and must be at most 32 bytes.
 That bound is volto's, not this script's -- the binary refuses a longer user-id
@@ -207,12 +215,15 @@ installed. --force regenerates the certificate only; it never rewrites
 config.toml, so edits you made there survive. Note that regenerating the
 certificate changes the fingerprint, so every client has to be updated.
 --replace-binary is the one way this script replaces an installed binary.
---ech-public-name, --require-ech, --sni-gate, --ml-dsa and --obfuscation-key
-write nothing on such a host either: the run prints the steps that add each to
-an existing config. Once the config names an ECH key, every run prints the
-policy line with its ech-config and the sing-box outbound with its ech object.
-Once it holds an obfuscation key, every run prints the bauta configuration
-file, with the ML-DSA pin when the config names an ML-DSA certificate.
+--ech-public-name, --require-ech, --sni-gate, --ml-dsa, --obfuscation-key and
+--fec write nothing on such a host either: the run prints the steps that add
+each to an existing config. --fec prints them only when the config does not
+set fec = true already, and there it needs --obfuscation-key only when the
+config holds no obfuscation key. Once the config names an ECH key, every run
+prints the policy line with its ech-config and the sing-box outbound with its
+ech object. Once it holds an obfuscation key, every run prints the bauta
+configuration file, with the ML-DSA pin when the config names an ML-DSA
+certificate, and with fec = true when the config sets it.
 USAGE
 }
 
@@ -455,6 +466,25 @@ check_require_ech() {
     return 1
 }
 
+# volto refuses fec without an obfuscation_key (docs/configuration.md), so the
+# combination is refused here, before anything is written, as --require-ech
+# is without --ech-public-name. --fec does not generate the key itself: the
+# key is a secret every bauta file then has to carry, and the run makes one
+# only when it is asked for one. On a host that has a config, --fec only
+# prints steps, and a key that config already holds is enough for them.
+# CONF_HAS_OBFUSCATION_KEY is 0 until the kept config has been read.
+CONF_HAS_OBFUSCATION_KEY=0
+FEC_WITHOUT_KEY="--fec needs --obfuscation-key: volto refuses fec without an obfuscation key, so add --obfuscation-key"
+check_fec() {
+    if [ "$FEC" != 1 ] || [ "$OBFUSCATION_KEY" = 1 ] || [ "$CONF_HAS_OBFUSCATION_KEY" -eq 1 ]; then
+        return 0
+    fi
+    PROBLEM="$FEC_WITHOUT_KEY"
+    [ "${HAD_CONFIG:-0}" -eq 0 ] ||
+        PROBLEM="--fec needs an obfuscation key, and this run found none in $CONF that it can read: it reads obfuscation_key = \"...\" at the start of its line, with the value in double quotes. volto refuses fec without a key, so add --obfuscation-key, which prints the steps that add one, or write the key in that form and run again"
+    return 1
+}
+
 # A first install with --ech-public-name has $BINARY generate the key, and one
 # with --ml-dsa the ML-DSA pair. A volto from before the subcommand cannot, and
 # is refused before the certificate is made. The help text is read for a flag
@@ -488,6 +518,7 @@ while [ $# -gt 0 ]; do
         --sni-gate)    SNI_GATE=1; shift ;;
         --ml-dsa)      ML_DSA=1; shift ;;
         --obfuscation-key) OBFUSCATION_KEY=1; shift ;;
+        --fec)         FEC=1; shift ;;
         -i|--interactive) INTERACTIVE=1; shift ;;
         -f|--force)    FORCE=1; shift ;;
         --replace-binary) REPLACE_BINARY=1; shift ;;
@@ -511,8 +542,8 @@ EXAMPLE_SRC="$SCRIPT_DIR/config.example.toml"
 # match a comment or the commented-out second user. Each first-install option
 # that is on turns the example's commented line of its key into the value it
 # sets: --ech-public-name `#ech_key`, --ml-dsa `#ml_dsa_cert` and
-# `#ml_dsa_key`, --obfuscation-key `#obfuscation_key`, --sni-gate
-# `#expected_sni` and --require-ech `#require_ech`.
+# `#ml_dsa_key`, --obfuscation-key `#obfuscation_key`, --fec `#fec`,
+# --sni-gate `#expected_sni` and --require-ech `#require_ech`.
 #
 # Shell builtins only, here and in verify_config: the password and the
 # obfuscation key must never be an argument of another program, because every
@@ -533,6 +564,7 @@ generate_config() {
             '#ml_dsa_key = '*) replace_if "$ML_DSA" "$line" "ml_dsa_key = \"$ML_DSA_KEY\"" ;;
             '#obfuscation_key = '*)
                 replace_if "$OBFUSCATION_KEY" "$line" "obfuscation_key = \"$OBFUSCATION_VALUE\"" ;;
+            '#fec = '*) replace_if "$FEC" "$line" "fec = true" ;;
             '#expected_sni = '*) replace_if "$SNI_GATE" "$line" "expected_sni = [\"$SNI\"]" ;;
             '#require_ech = '*) replace_if "$REQUIRE_ECH" "$line" "require_ech = true" ;;
             *) printf '%s\n' "$line" ;;
@@ -568,6 +600,8 @@ verify_config() {
         die "failed to set ml_dsa_cert and ml_dsa_key in the config"
     [ "$OBFUSCATION_KEY" != 1 ] || [[ "$text" == *$'\n'"obfuscation_key = \"$OBFUSCATION_VALUE\""$'\n'* ]] ||
         die "failed to set obfuscation_key in the config"
+    [ "$FEC" != 1 ] || [[ "$text" == *$'\n'"fec = true"$'\n'* ]] ||
+        die "failed to set fec in the config"
     [ "$SNI_GATE" != 1 ] || [[ "$text" == *$'\n'"expected_sni = [\"$SNI\"]"$'\n'* ]] ||
         die "failed to set expected_sni in the config"
     [ "$REQUIRE_ECH" != 1 ] || [[ "$text" == *$'\n'"require_ech = true"$'\n'* ]] ||
@@ -796,12 +830,18 @@ require check_port "$PORT"
 [ "$ECH_GIVEN" -eq 0 ] || require check_ech_public_name "$ECH_PUBLIC_NAME"
 require check_username "$USERNAME"
 require check_password "$PASSWORD"
-for choice in ML_DSA OBFUSCATION_KEY SNI_GATE REQUIRE_ECH; do
+for choice in ML_DSA OBFUSCATION_KEY FEC SNI_GATE REQUIRE_ECH; do
     require check_choice "$choice"
 done
 # An interactive run may still be given the ECH public name, so it makes this
 # check once its questions are answered.
 [ "$INTERACTIVE" -eq 1 ] || require check_require_ech
+# --fec is checked here only for the two flags below, which generate a new
+# config. An install run makes the check once it knows whether the host has a
+# config, because a key that config holds is enough there.
+if [ "$PRINT_CONFIG" -eq 1 ] || [ "$CHECK_CONFIG" -eq 1 ]; then
+    require check_fec
+fi
 
 # A new obfuscation key, base64 of exactly 32 random bytes, which is what the
 # server takes (docs/configuration.md#obfuscation). Into OBFUSCATION_VALUE
@@ -880,7 +920,13 @@ fi
 # Sets CONF_VALUE to the quoted value of the key $1 on the first line of the
 # config that sets it, or to nothing, read the way the user line is. A
 # commented line starts with `#` and does not match, and a key whose name ends
-# in $1, such as `ech_previous_key` for `ech_key`, does not either.
+# in $1, such as `ech_previous_key` for `ech_key`, does not either. The one
+# form read is the bare key at the start of its line and a value in double
+# quotes, which is the form config.example.toml and this script write. Three
+# spellings TOML also takes read as no value, and are left so: a value in
+# single quotes, a literal string; a quoted key, such as "ech_key"; and a
+# dotted key, such as server.ech_key above the tables. An escape in the value
+# is kept as written, not decoded.
 conf_string() {
     local line pattern="^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\""
     CONF_VALUE=""
@@ -899,6 +945,37 @@ if [ "$HAD_CONFIG" -eq 1 ] && [ "$PORT_GIVEN" -eq 0 ]; then
     PORT="${CONF_VALUE##*:}"
     check_port "$PORT" || die "the listen line of $CONF gives no port this run" \
         "can read -- pass the port it listens on with --port"
+fi
+
+# Sets CONF_VALUE to true or false, the value of the key $1 on the first line
+# of the config that sets it to one of the two, or to nothing. A commented
+# line does not match, and a key whose name only starts or ends with $1 does
+# not either. A comment after the value is allowed. The one form read is the
+# bare key at the start of its line, which is the form config.example.toml and
+# this script write. Two spellings TOML also takes read as no value, and are
+# left so: a quoted key, such as "fec" = true, and a dotted key, such as
+# server.fec = true above the tables. The table is not checked: volto refuses
+# a key in a table that does not have it, so a config it loads has the key in
+# its own table only.
+conf_bool() {
+    local line pattern="^[[:space:]]*$1[[:space:]]*=[[:space:]]*(true|false)[[:space:]]*(#.*)?$"
+    CONF_VALUE=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ $pattern ]]; then
+            CONF_VALUE="${BASH_REMATCH[1]}"
+            return 0
+        fi
+    done <"$CONF" || true
+}
+
+# What a kept config says for --fec: CONF_FEC is 1 when it sets fec = true,
+# and CONF_HAS_OBFUSCATION_KEY is 1 when it holds an obfuscation key.
+CONF_FEC=0
+if [ "$HAD_CONFIG" -eq 1 ]; then
+    conf_bool fec
+    [ "$CONF_VALUE" != true ] || CONF_FEC=1
+    conf_string obfuscation_key
+    [ -z "$CONF_VALUE" ] || CONF_HAS_OBFUSCATION_KEY=1
 fi
 
 # Whether this run keeps the certificate pair, decided once: the name below and
@@ -1270,8 +1347,13 @@ ask_choices() {
     fi
     if [ -z "$OBFUSCATION_KEY" ]; then
         until ask "Make a key that keeps bauta's datagrams from looking like QUIC. Only bauta uses it." \
-            "Generate an obfuscation key?" no && check_yes_no "$ANSWER"; do show_problem; done
+            "Generate an obfuscation key?" no && check_obfuscation_answer "$ANSWER"; do show_problem; done
         OBFUSCATION_KEY="$ANSWER"
+    fi
+    if [ "$OBFUSCATION_KEY" = 1 ] && [ -z "$FEC" ]; then
+        until ask "Let a bauta that holds the key ask for forward error correction, which sends repair datagrams from which lost ones are rebuilt." \
+            "Turn on forward error correction?" no && check_yes_no "$ANSWER"; do show_problem; done
+        FEC="$ANSWER"
     fi
 
     {
@@ -1290,6 +1372,7 @@ ask_choices() {
         note "SNI gate:         $(yes_no "$SNI_GATE")"
         note "ML-DSA pair:      $(yes_no "$ML_DSA")"
         note "obfuscation key:  $(yes_no "$OBFUSCATION_KEY")"
+        note "FEC:              $(yes_no "$FEC")"
     } >&4
     until ask "" "Install with these choices?" yes && check_yes_no "$ANSWER"; do show_problem; done
     [ "$ANSWER" -eq 1 ] || die "nothing was installed: the choices were not confirmed"
@@ -1312,6 +1395,24 @@ check_ml_dsa_answer() {
     [ "$ANSWER" -eq 0 ] || check_ml_dsa_keygen
 }
 
+# The answer to the obfuscation key question: a no, which --fec given beside
+# --interactive refuses, or a yes.
+check_obfuscation_answer() {
+    check_yes_no "$1" || return 1
+    [ "$ANSWER" -eq 1 ] || [ "$FEC" != 1 ] || {
+        PROBLEM="$FEC_WITHOUT_KEY"
+        return 1
+    }
+}
+
+# --fec needs an obfuscation key. The check is made here, before any question,
+# unless an answer can still give the key: on an interactive first install
+# that was given no choice for the key, the key question is asked, and its
+# answer is checked as it is given (check_obfuscation_answer).
+if [ "$INTERACTIVE" -eq 0 ] || [ "$HAD_CONFIG" -eq 1 ] || [ -n "$OBFUSCATION_KEY" ]; then
+    require check_fec
+fi
+
 # The questions come here: after the checks that need no answer, so a run that
 # would be refused is refused before anything is asked, and before anything is
 # written. The configuration is written on a first install only, so a host
@@ -1332,6 +1433,7 @@ fi
 # After the questions, so an answered run is checked the way a run with the
 # same options is.
 require check_require_ech
+require check_fec
 if [ "$HAD_CONFIG" -eq 0 ]; then
     [ "$ECH_GIVEN" -eq 0 ] || require check_ech_keygen
     [ "$ML_DSA" != 1 ] || require check_ml_dsa_keygen
@@ -1690,6 +1792,16 @@ if [ -f "$CONF" ]; then
             "systemctl restart $SERVICE_NAME (a reload does not change the key)"
         note "then run this script again: it prints the bauta configuration file with the key"
     fi
+    # fec is read at startup only, as the obfuscation key is, so the steps
+    # restart the service. A config that sets it already needs no step.
+    if [ "$FEC" = 1 ] && [ "$CONF_FEC" -eq 1 ]; then
+        note "--fec: $CONF sets fec = true already, so there is nothing to add"
+    elif [ "$FEC" = 1 ]; then
+        by_hand --fec "turn on forward error correction for a bauta that asks for it" \
+            "set fec = true under [server] in $CONF (it needs obfuscation_key)" \
+            "systemctl restart $SERVICE_NAME (a reload does not change fec)"
+        note "then run this script again: it prints the bauta configuration file with fec = true"
+    fi
 else
     [ -n "$PASSWORD" ] || PASSWORD="$(openssl rand -base64 18)"
     [ "$OBFUSCATION_KEY" != 1 ] || generate_obfuscation_key
@@ -1971,6 +2083,12 @@ fi
 conf_string obfuscation_key
 conf_obfuscation_key="$CONF_VALUE"
 
+# Whether the config turns forward error correction on, for the summary and
+# the bauta file. The summary's second line is a sentence of
+# docs/configuration.md, Forward error correction, word for word.
+conf_bool fec
+conf_fec="$CONF_VALUE"
+
 echo
 echo "==> done"
 echo "service:     $SERVICE_NAME is $status  (journalctl -u $SERVICE_NAME -f)"
@@ -1982,6 +2100,10 @@ case "$NAME_OFF_CERT" in
     2) echo "             $CERT could not be read, so this run cannot say whether it carries this name." ;;
 esac
 [ -z "$ml_dsa_fingerprint" ] || echo "ml-dsa cert: $ml_dsa_fingerprint"
+if [ "$conf_fec" = true ]; then
+    echo "fec:         on, for a bauta that holds the obfuscation key and sets fec = true (docs/configuration.md, Forward error correction)"
+    echo "             The server sends repairs only for the bursts that open within its ceiling: a bucket per connection, no deeper than 16 MB and refilled at no more than 4 MB/s, that every datagram of the protected flow drains, and that a burst's repairs drain by the bytes they take beyond the burst's own datagrams."
+fi
 echo
 echo "Surge policy line (replace the address if this host is behind a relay):"
 echo
@@ -2072,6 +2194,8 @@ if [ -n "$conf_obfuscation_key" ]; then
         echo "  # ml_dsa_certificate_sha256 = \"${ml_dsa_fingerprint#*=}\""
     [ -z "$conf_ech_key" ] || echo "  ech_config = \"$ech_list\""
     echo "  obfuscation_key = \"$shown_obfuscation_key\""
+    # bauta's repair ceiling keys are left out, so it takes their defaults.
+    [ "$conf_fec" != true ] || echo "  fec = true"
     echo
     echo "  [auth]"
     echo "  username = \"$shown_username\""
