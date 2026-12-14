@@ -1,6 +1,7 @@
 //! A UDP forwarder between one client and a server, which records every datagram it carries in both
-//! directions, can lose some of them once, and can lose everything the server sends, or carry it at
-//! no more than one datagram per interval, for as long as a test asks it to.
+//! directions, can lose some of them once, and can lose everything the server sends or everything
+//! the client sends, or carry what the server sends at no more than one datagram per interval, for
+//! as long as a test asks it to.
 //!
 //! A [`super::udp_relay`] with a hook that records and loses. The client sends to
 //! [`Forwarder::addr`]. The relay sends what it gets there to the server from the same socket, and
@@ -41,6 +42,8 @@ pub enum Loss {
     FirstToServer,
     /// Every datagram from the server within [`FLIGHT`] of its first: the server's first flight.
     FirstFlightToClient,
+    /// Every datagram from the server after its first, until this long after the first.
+    AfterFirstToClient(Duration),
 }
 
 /// How long after its first datagram an endpoint's first flight has been sent. quinn sends a flight
@@ -48,8 +51,20 @@ pub enum Loss {
 /// RTT estimate of 333 ms.
 const FLIGHT: Duration = Duration::from_millis(100);
 
-/// Every datagram the forwarder read, with the way it went.
-type Record = Arc<Mutex<Vec<(Direction, Vec<u8>)>>>;
+/// Every datagram the forwarder read, with the way it went, when it was read, and whether it was
+/// carried.
+type Record = Arc<Mutex<Vec<Recorded>>>;
+
+/// One datagram the forwarder read.
+#[derive(Debug, Clone)]
+pub struct Recorded {
+    pub direction: Direction,
+    pub datagram: Vec<u8>,
+    /// When the forwarder read it.
+    pub at: Instant,
+    /// Whether the forwarder carried it, at once or later, rather than lost it.
+    pub carried: bool,
+}
 
 /// A running forwarder, stopped when dropped.
 pub struct Forwarder {
@@ -61,6 +76,8 @@ pub struct Forwarder {
     record: Record,
     /// Whether every datagram from the server is lost; see [`Forwarder::cut_to_client`].
     cut: Arc<AtomicBool>,
+    /// Whether every datagram from the client is lost; see [`Forwarder::cut_to_server`].
+    cut_to_server: Arc<AtomicBool>,
     /// The least time in microseconds between two datagrams from the server as they are carried, or
     /// 0 for no such limit; see [`Forwarder::slow_to_client`].
     gap_micros: Arc<AtomicU64>,
@@ -80,37 +97,51 @@ impl Forwarder {
     pub async fn start(server: SocketAddr, loss: Loss) -> Self {
         let record: Record = Arc::new(Mutex::new(Vec::new()));
         let cut = Arc::new(AtomicBool::new(false));
+        let cut_to_server = Arc::new(AtomicBool::new(false));
         let gap_micros = Arc::new(AtomicU64::new(0));
         let longest_hold_micros = Arc::new(AtomicU64::new(0));
         let relay = udp_relay(server, {
             let record = record.clone();
             let cut = cut.clone();
+            let cut_to_server = cut_to_server.clone();
             let gap_micros = gap_micros.clone();
             let longest_hold_micros = longest_hold_micros.clone();
             let mut first_to_client: Option<Instant> = None;
             // When the last datagram held back by `slow_to_client` is carried.
             let mut last_release: Option<Instant> = None;
             let mut sent_to_server = 0_usize;
+            let mut sent_to_client = 0_usize;
             move |leg, datagram| {
                 let direction = match leg {
                     Leg::FromClient => Direction::ToServer,
                     Leg::FromServer => Direction::ToClient,
                 };
-                record
-                    .lock()
-                    .expect("the record")
-                    .push((direction, datagram.to_vec()));
                 let lost = match leg {
                     Leg::FromClient => {
                         sent_to_server += 1;
-                        loss == Loss::FirstToServer && sent_to_server == 1
+                        (loss == Loss::FirstToServer && sent_to_server == 1)
+                            || cut_to_server.load(Ordering::Relaxed)
                     }
                     Leg::FromServer => {
                         let first = *first_to_client.get_or_insert_with(Instant::now);
+                        sent_to_client += 1;
+                        let after_first = match loss {
+                            Loss::AfterFirstToClient(lasting) => {
+                                sent_to_client > 1 && first.elapsed() < lasting
+                            }
+                            _ => false,
+                        };
                         (loss == Loss::FirstFlightToClient && first.elapsed() < FLIGHT)
+                            || after_first
                             || cut.load(Ordering::Relaxed)
                     }
                 };
+                record.lock().expect("the record").push(Recorded {
+                    direction,
+                    datagram: datagram.to_vec(),
+                    at: Instant::now(),
+                    carried: !lost,
+                });
                 let gap = Duration::from_micros(gap_micros.load(Ordering::Relaxed));
                 if lost {
                     Relayed::Drop
@@ -132,6 +163,7 @@ impl Forwarder {
             server_side: relay.addr,
             record,
             cut,
+            cut_to_server,
             gap_micros,
             longest_hold_micros,
             task: relay.task,
@@ -145,6 +177,12 @@ impl Forwarder {
     /// server sends it again once the cut is lifted.
     pub fn cut_to_client(&self, cut: bool) {
         self.cut.store(cut, Ordering::Relaxed);
+    }
+
+    /// Loses every datagram from the client while `cut` is set, on top of what the [`Loss`] names.
+    /// With [`Forwarder::cut_to_client`] as well, the path is dead both ways.
+    pub fn cut_to_server(&self, cut: bool) {
+        self.cut_to_server.store(cut, Ordering::Relaxed);
     }
 
     /// Carries the datagrams from the server at no more than one per `gap`, in order, holding back
@@ -163,8 +201,19 @@ impl Forwarder {
         Duration::from_micros(self.longest_hold_micros.load(Ordering::Relaxed))
     }
 
-    /// Every datagram so far, in the order the forwarder read them.
+    /// Every datagram so far, in the order the forwarder read them, with the way it went.
     pub fn recorded(&self) -> Vec<(Direction, Vec<u8>)> {
+        self.record
+            .lock()
+            .expect("the record")
+            .iter()
+            .map(|recorded| (recorded.direction, recorded.datagram.clone()))
+            .collect()
+    }
+
+    /// Every datagram so far, in the order the forwarder read them, with when it was read and
+    /// whether it was carried.
+    pub fn recorded_in_full(&self) -> Vec<Recorded> {
         self.record.lock().expect("the record").clone()
     }
 

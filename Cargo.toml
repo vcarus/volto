@@ -165,11 +165,15 @@ anyhow = "1"
 # It also supplies the errno values `tunnel` matches on (`rustix::io::Errno`) to
 # tell a per-target failure from a process-wide one, so `src/` names `libc`
 # nowhere.
+#
+# `time` is `clock_gettime`, with which `bauta` reads a clock that counts the
+# time the machine sleeps (`src/quic/clocks.rs`).
 rustix = { version = "1", default-features = false, features = [
     "net",
     "process",
     "std",
     "system",
+    "time",
 ] }
 
 # SO_RCVBUF/SO_SNDBUF on the endpoint's UDP socket (D56). Already in the tree via

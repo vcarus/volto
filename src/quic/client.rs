@@ -5,15 +5,17 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use tokio::sync::watch;
 
+use super::clocks::{Clocks, SystemClocks};
 use super::fec::Flows;
 #[cfg(target_os = "macos")]
 use super::nw;
+use super::received::{self, Received};
 use super::socket::SocketBuffers;
 use super::{obfuscation, transport, unbatch};
 use crate::quicapi;
@@ -34,11 +36,32 @@ use crate::quicapi;
 /// the configuration, and builds nothing here.
 pub(crate) fn client_endpoint(
     server: Option<SocketAddr>,
+    tls: quicapi::ClientConfig,
+    datapath: Datapath,
+    obfuscation: Option<&crate::config::ObfuscationKey>,
+    fec: bool,
+    initial_rtt: Duration,
+) -> Result<ClientEndpoint> {
+    client_endpoint_reading(
+        server,
+        tls,
+        datapath,
+        obfuscation,
+        fec,
+        initial_rtt,
+        SystemClocks::shared(),
+    )
+}
+
+/// [`client_endpoint`], whose sockets read `clocks` ([`ClientEndpoint::received`]).
+pub(crate) fn client_endpoint_reading(
+    server: Option<SocketAddr>,
     mut tls: quicapi::ClientConfig,
     datapath: Datapath,
     obfuscation: Option<&crate::config::ObfuscationKey>,
     fec: bool,
     initial_rtt: Duration,
+    clocks: Arc<dyn Clocks>,
 ) -> Result<ClientEndpoint> {
     let bound = Binding {
         ipv6: server.is_some_and(|server| server.is_ipv6()),
@@ -52,7 +75,7 @@ pub(crate) fn client_endpoint(
         .as_ref()
         .filter(|_| fec)
         .map(|keys| Flows::new(keys.clone(), largest));
-    let sockets = ClientSockets::new(keys, flows)?;
+    let sockets = ClientSockets::new(keys, flows, clocks)?;
     let fec = sockets.flows.is_some();
     let config = endpoint_config(sockets.keys.as_deref(), fec)?;
     let socket = sockets.open(bound)?;
@@ -68,7 +91,7 @@ pub(crate) fn client_endpoint(
     }
     endpoint.set_default_client_config(tls);
     let under = Under { endpoint, sockets };
-    let path_events = Arc::default();
+    let path_events = watch::Sender::new(0);
     let carrier = match datapath {
         Datapath::Socket => Carrier::Socket(std::sync::Mutex::new(bound)),
         #[cfg(target_os = "macos")]
@@ -127,36 +150,44 @@ pub(crate) struct ClientSockets {
     /// The one table of flows every socket's layer shares, so a connection keeps its flow when it
     /// moves to another socket.
     flows: Option<Flows>,
+    /// What every socket's outermost layer records: see [`ClientEndpoint::received`].
+    received: Received,
 }
 
 impl ClientSockets {
     /// On quinn's runtime, masking under `keys` if there are any, and protecting the flows of
-    /// `flows` under the mask if there are.
-    pub(super) fn new(keys: Option<Arc<obfuscation::Keys>>, flows: Option<Flows>) -> Result<Self> {
+    /// `flows` under the mask if there are, with the readings of the outermost layer from `clocks`.
+    pub(super) fn new(
+        keys: Option<Arc<obfuscation::Keys>>,
+        flows: Option<Flows>,
+        clocks: Arc<dyn Clocks>,
+    ) -> Result<Self> {
         let runtime = quicapi::default_runtime()
             .ok_or_else(|| anyhow!("no async runtime is available for the QUIC endpoint"))?;
         Ok(Self {
             runtime,
             keys,
             flows,
+            received: Received::new(clocks),
         })
     }
 
     /// `socket` with the layer of `unbatch` over it if it joins datagrams, then masked if the
-    /// client masks, and protected under the mask if it protects.
+    /// client masks, and protected under the mask if it protects, then recorded by `received`.
     pub(super) fn wrap(
         &self,
         socket: Arc<dyn quicapi::AsyncUdpSocket>,
     ) -> Arc<dyn quicapi::AsyncUdpSocket> {
         let socket = unbatch::unbatched(socket);
-        match &self.keys {
+        let socket: Arc<dyn quicapi::AsyncUdpSocket> = match &self.keys {
             None => socket,
             Some(keys) => Arc::new(obfuscation::Obfuscated::client(
                 socket,
                 keys.clone(),
                 self.flows.clone(),
             )),
-        }
+        };
+        received::recorded(socket, self.received.clone())
     }
 
     /// A new [`client_socket`] bound as `binding` says, on the runtime, masked if the client masks.
@@ -201,7 +232,7 @@ pub(crate) struct ClientEndpoint {
     pub(super) under: Under,
     carrier: Carrier,
     /// Advanced by the Network.framework supervisor (`nw`): see [`ClientEndpoint::path_events`].
-    path_events: Arc<AtomicU64>,
+    path_events: watch::Sender<u64>,
 }
 
 /// What carries a client endpoint's packets, as built.
@@ -259,13 +290,34 @@ impl ClientEndpoint {
     /// that it is ready or viable. The count never moves on a plain socket, which includes the
     /// socket after a fallback.
     pub(crate) fn path_events(&self) -> u64 {
-        self.path_events.load(Ordering::Relaxed)
+        *self.path_events.borrow()
+    }
+
+    /// A receiver that wakes on each path event, for a task that acts on one when it comes.
+    pub(crate) fn path_event_receiver(&self) -> watch::Receiver<u64> {
+        self.path_events.subscribe()
     }
 
     /// The count behind [`ClientEndpoint::path_events`], for a test to advance.
     #[cfg(test)]
-    pub(crate) fn path_event_counter(&self) -> Arc<AtomicU64> {
+    pub(crate) fn path_event_counter(&self) -> watch::Sender<u64> {
         self.path_events.clone()
+    }
+
+    /// How many datagrams in QUIC's long header form the endpoint has received, over every socket
+    /// it has had. A server sends that form only before its 1-RTT keys, so an attempt that reads
+    /// the same count at its start and later has received no datagram from the server.
+    ///
+    /// Each datagram is counted as quinn receives it, over the mask: the client's mask unmasks
+    /// every datagram it receives, so a masked server's handshake datagrams count.
+    pub(crate) fn handshake_datagrams(&self) -> u64 {
+        self.under.sockets.received.long_headers()
+    }
+
+    /// What the outermost layer of every socket under the endpoint records (`received`), with the
+    /// clocks it reads.
+    pub(crate) fn received(&self) -> &Received {
+        &self.under.sockets.received
     }
 }
 
@@ -368,6 +420,66 @@ pub(crate) fn interface_index(name: &str) -> Result<NonZeroU32> {
 mod tests {
     use super::*;
 
+    /// The outermost layer reads each datagram as quinn does, over the mask: a masked server's
+    /// long header counts, though its first byte on the wire has the first bit clear.
+    #[tokio::test]
+    async fn the_received_layer_counts_over_the_mask() {
+        let keys = Arc::new(obfuscation::Keys::derive(
+            &[7; crate::config::OBFUSCATION_KEY_LEN],
+        ));
+        let sockets = ClientSockets::new(Some(keys.clone()), None, SystemClocks::shared())
+            .expect("the sockets");
+        let socket = sockets
+            .open(Binding {
+                ipv6: false,
+                interface: None,
+            })
+            .expect("a socket");
+        let mut plain = vec![0x55; 64];
+        plain[..5].copy_from_slice(&[0xc0, 0, 0, 0, 1]);
+        let body = plain.len() - 16;
+        // A tail whose keystream starts with the first bit set. The keystream of a long header is
+        // what unmasking zeros under that tail gives, and XORed onto the body it masks it.
+        let masked = (0..=u8::MAX)
+            .find_map(|seed| {
+                let mut stream = vec![0; plain.len()];
+                stream[body..].fill(seed);
+                keys.unmask(&mut stream);
+                (stream[0] & 0x80 != 0).then(|| {
+                    let mut masked = stream.clone();
+                    for (byte, plain) in masked[..body].iter_mut().zip(&plain) {
+                        *byte ^= plain;
+                    }
+                    masked
+                })
+            })
+            .expect("a tail");
+        assert_eq!(masked[0] & 0x80, 0, "the first bit is clear on the wire");
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").expect("a sender");
+        let port = quicapi::AsyncUdpSocket::local_addr(&*socket)
+            .expect("the socket's address")
+            .port();
+        let to = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        sender.send_to(&masked, to).expect("send");
+        let mut buffer = vec![0; 2048];
+        let mut metas = [quicapi::udp::RecvMeta::default()];
+        let entries = tokio::time::timeout(
+            Duration::from_secs(10),
+            std::future::poll_fn(|cx| {
+                let mut buffers = [std::io::IoSliceMut::new(&mut buffer)];
+                quicapi::AsyncUdpSocket::poll_recv(&*socket, cx, &mut buffers, &mut metas)
+            }),
+        )
+        .await
+        .expect("the datagram arrives")
+        .expect("a receive");
+        assert_eq!(entries, 1);
+        assert_eq!(buffer[..body], plain[..body], "unmasked");
+        assert_eq!(sockets.received.long_headers(), 1);
+        assert!(sockets.received.stamps().0.is_none());
+    }
+
     /// Without `fec` a client sends what it did before the layer existed: an initial MTU of 1200
     /// and a search up to 1436. With it the bound is 14 bytes smaller, and the initial MTU stays at
     /// QUIC's floor.
@@ -438,13 +550,13 @@ mod plain_retarget {
             under: Under {
                 endpoint: quicapi::Endpoint::client("0.0.0.0:0".parse().expect("an address"))
                     .expect("an endpoint"),
-                sockets: ClientSockets::new(None, None).expect("a runtime"),
+                sockets: ClientSockets::new(None, None, SystemClocks::shared()).expect("a runtime"),
             },
             carrier: Carrier::Socket(std::sync::Mutex::new(Binding {
                 ipv6: false,
                 interface: None,
             })),
-            path_events: Arc::default(),
+            path_events: watch::Sender::new(0),
         };
         let (lo0, other) = (index("lo0"), another_interface());
         let v4 = |last| SocketAddr::from(([127, 0, 0, last], 443));

@@ -51,8 +51,17 @@ pub(crate) async fn loopback_pair(
 pub(crate) fn loopback_configs(
     transport: quicapi::TransportConfig,
 ) -> (quicapi::ServerConfig, quicapi::ClientConfig) {
-    let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .expect("generate a self-signed certificate");
+    loopback_configs_named(transport, vec!["localhost".to_owned()])
+}
+
+/// [`loopback_configs`] on a certificate for `names`. A long list makes the server's handshake
+/// flight span more datagrams.
+pub(crate) fn loopback_configs_named(
+    transport: quicapi::TransportConfig,
+    names: Vec<String>,
+) -> (quicapi::ServerConfig, quicapi::ClientConfig) {
+    let issued =
+        rcgen::generate_simple_self_signed(names).expect("generate a self-signed certificate");
     let certificate = issued.cert.der().clone();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(issued.signing_key.serialize_der().into());
 

@@ -41,8 +41,10 @@
 //! as well.
 //!
 //! The supervisor also counts each report that a flow is ready or viable as a path event of the
-//! endpoint (`ClientEndpoint::path_events`), except the reports with which a flow a retarget opened
-//! begins. A path event ends the link's wait after a failed connection attempt.
+//! endpoint (`ClientEndpoint::path_events`), except the reports with which the first flow, or a
+//! flow a retarget opened, begins. A path event ends the link's wait after a failed connection
+//! attempt, and during an attempt it has the link send one more first flight. The count is a watch
+//! channel, so the attempt learns of the event when it comes, without polling.
 //!
 //! * [`socket`]: the socket over one flow.
 //! * [`decide`]: the supervisor's decisions.
@@ -52,12 +54,12 @@ mod socket;
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use anyhow::{Context as _, anyhow};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 use volto_nwflow::Event;
@@ -101,7 +103,7 @@ type Retarget = (Target, oneshot::Sender<anyhow::Result<()>>);
 pub(crate) struct Flows {
     under: Under,
     /// The endpoint's count of path events, which the supervisor advances.
-    path_events: Arc<AtomicU64>,
+    path_events: watch::Sender<u64>,
     supervised: Mutex<Option<Supervised>>,
 }
 
@@ -111,7 +113,7 @@ impl Flows {
     /// [`Flows::retarget`] names an address. The supervisor advances `path_events`.
     pub(crate) fn new(
         under: &Under,
-        path_events: &Arc<AtomicU64>,
+        path_events: &watch::Sender<u64>,
         server: Option<SocketAddr>,
     ) -> io::Result<Self> {
         let supervised = server
@@ -191,7 +193,7 @@ impl Drop for Supervised {
 /// then on and advances `path_events`.
 fn supervise(
     under: &Under,
-    path_events: &Arc<AtomicU64>,
+    path_events: &watch::Sender<u64>,
     target: Target,
 ) -> io::Result<Supervised> {
     let (reports, inbox) = mpsc::unbounded_channel();
@@ -225,7 +227,7 @@ struct Supervisor {
     /// Set once the endpoint is on a plain socket for good.
     fallen_back: Arc<AtomicBool>,
     /// The endpoint's count of path events (`ClientEndpoint::path_events`).
-    path_events: Arc<AtomicU64>,
+    path_events: watch::Sender<u64>,
 }
 
 impl Supervisor {
@@ -234,7 +236,7 @@ impl Supervisor {
         under: &Under,
         target: Target,
         reports: Reports,
-        path_events: Arc<AtomicU64>,
+        path_events: watch::Sender<u64>,
     ) -> io::Result<Self> {
         let first = NwSocket::open(target, FIRST_FLOW, reports.clone())?;
         under.flow(&first)?;
@@ -261,7 +263,7 @@ impl Supervisor {
             let actions = tokio::select! {
                 Some((id, report)) = inbox.recv() => {
                     if self.decide.path_event(id, &report) {
-                        self.path_events.fetch_add(1, Ordering::Relaxed);
+                        self.path_events.send_modify(|count| *count += 1);
                     }
                     self.decide.report(id, report, Instant::now())
                 }

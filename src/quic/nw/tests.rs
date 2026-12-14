@@ -17,7 +17,8 @@ const SERVER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443
 fn under(endpoint: &quicapi::Endpoint) -> Under {
     Under {
         endpoint: endpoint.clone(),
-        sockets: ClientSockets::new(None, None).unwrap(),
+        sockets: ClientSockets::new(None, None, crate::quic::clocks::SystemClocks::shared())
+            .unwrap(),
     }
 }
 
@@ -50,8 +51,13 @@ async fn a_rebind_moves_an_open_stream_to_a_second_flow() {
         remote: address,
         interface: None,
     };
-    let supervisor =
-        Supervisor::new(&under(&client), target, reports.clone(), Arc::default()).unwrap();
+    let supervisor = Supervisor::new(
+        &under(&client),
+        target,
+        reports.clone(),
+        watch::Sender::new(0),
+    )
+    .unwrap();
     let (_targets, retargets) = mpsc::unbounded_channel();
     let supervisor = tokio::spawn(supervisor.run(inbox, retargets));
 
@@ -133,7 +139,7 @@ async fn a_retarget_replaces_the_flow_once_and_later_candidates_follow_it() {
     };
     let first = at(4443, None);
     let mut supervisor =
-        Supervisor::new(&under(&client()), first, reports, Arc::default()).unwrap();
+        Supervisor::new(&under(&client()), first, reports, watch::Sender::new(0)).unwrap();
 
     supervisor.retarget(first).unwrap();
     assert_eq!(current(&supervisor), (FIRST_FLOW, first));
@@ -195,7 +201,8 @@ async fn the_fallback_opens_a_plain_socket_for_the_current_target() {
         remote: SERVER,
         interface: None,
     };
-    let mut supervisor = Supervisor::new(&under(&client), first, reports, Arc::default()).unwrap();
+    let mut supervisor =
+        Supervisor::new(&under(&client), first, reports, watch::Sender::new(0)).unwrap();
     supervisor.retarget(on_ipv6()).unwrap();
 
     let fallen = supervisor
@@ -223,8 +230,13 @@ async fn the_last_failed_flow_moves_the_run_loop_to_the_fallen_state() {
         remote: SERVER,
         interface: None,
     };
-    let mut supervisor =
-        Supervisor::new(&under(&client), first, reports.clone(), Arc::default()).unwrap();
+    let mut supervisor = Supervisor::new(
+        &under(&client),
+        first,
+        reports.clone(),
+        watch::Sender::new(0),
+    )
+    .unwrap();
     let fallen_back = supervisor.fallen_back.clone();
     let mut failing = FIRST_FLOW;
     let mut now = Instant::now();

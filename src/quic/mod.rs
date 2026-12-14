@@ -4,12 +4,14 @@
 
 mod cid;
 mod client;
+pub(crate) mod clocks;
 mod close;
 mod drivers;
 pub(crate) mod fec;
 #[cfg(target_os = "macos")]
 mod nw;
 mod obfuscation;
+mod received;
 mod reload;
 mod roster;
 mod server;
@@ -18,12 +20,15 @@ mod transport;
 mod unauthenticated;
 mod unbatch;
 
+#[cfg(test)]
+pub(crate) use client::client_endpoint_reading;
 pub(crate) use client::{ClientEndpoint, Datapath, Target, client_endpoint, interface_index};
 pub(crate) use close::client_ending;
 #[doc(hidden)]
 pub use fec::{FecFlow, FecReceiving, FecRoom, fec_messages};
 #[doc(hidden)]
 pub use obfuscation::Unmasking;
+pub(crate) use received::{Gap, Received};
 pub use reload::ReloadHandle;
 pub use server::Server;
 pub use socket::FD_HEADROOM;

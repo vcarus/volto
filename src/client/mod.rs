@@ -8,6 +8,8 @@
 //! * `handshake`: one SOCKS5 connection, up to its command.
 //! * `link`: the QUIC connection to the server, and its replacement.
 //! * `quiet`: when the tunnels last relayed anything, for the stop at a quiet moment.
+//! * `sleep`: the rule that closes a connection the machine slept through, on the readings of
+//!   `crate::quic::clocks`.
 //! * `surge`: what the client asks Surge when the server's address is a name.
 //! * `tcp`: one tunnel.
 //! * `udp`: one UDP association.
@@ -17,6 +19,7 @@ pub mod config;
 mod handshake;
 mod link;
 mod quiet;
+mod sleep;
 #[doc(hidden)]
 pub mod socks5;
 mod surge;
@@ -43,7 +46,7 @@ use quiet::Activity;
 ///
 /// It moves independently of the crate's version, which is the server's. It is never sent to the
 /// server.
-pub const VERSION: &str = "0.6.1";
+pub const VERSION: &str = "0.6.2";
 
 /// The pause after a failed accept, so that a listener out of file descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);

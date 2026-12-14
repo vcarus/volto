@@ -16,6 +16,16 @@
 //! key, until the clocks agree, and affects nothing else. A second reading, in that file or in
 //! another, fails this test like any other.
 //!
+//! The client reads two clocks with `clock_gettime` that are not the wall clock, to tell how long
+//! the machine slept (`quic/clocks.rs`): `CLOCK_MONOTONIC` on macOS and `CLOCK_BOOTTIME` on Linux.
+//! The time slept is their advance past `Instant`, and no date is read. Neither is set to a date.
+//! `CLOCK_BOOTTIME` follows only the frequency adjustments of time synchronisation, and macOS's
+//! clock_gettime(3) contrasts `CLOCK_MONOTONIC` with a raw clock "unaffected by frequency or time
+//! adjustments", so `CLOCK_MONOTONIC` may follow them. A forward step of 30 s or more reads as a
+//! sleep of the client's idle timeout, and costs the open connection one close. [`SLEEP`] names
+//! both readings by their file and their code, each allowed once there, as the one reading of the
+//! wall clock is in its file.
+//!
 //! `SystemTime::now()` is the natural thing to reach for when a log line, a metric or a cache wants
 //! a date, and the mistake is not the reaching — it is that the value then gets compared to another
 //! one and becomes a decision.
@@ -59,6 +69,17 @@ use scripts::{code_lines, read_text, rust_files, source_root};
 const READING: (&str, &str) = (
     "quic/obfuscation.rs",
     "let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);",
+);
+
+/// The two readings of a clock that counts the machine's sleep, in the file, relative to `src/`,
+/// where each is allowed once. They name `clock_gettime`, and no wall clock. The module
+/// documentation says why they are there.
+const SLEEP: (&str, [&str; 2]) = (
+    "quic/clocks.rs",
+    [
+        "let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);",
+        "let now = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);",
+    ],
 );
 
 /// The identifiers that would put a wall-clock reading into this crate.
@@ -133,17 +154,23 @@ fn names(code: &str, entry: &str) -> bool {
 }
 
 /// Every line of `text`, the file at `relative` under `src/`, that names a [`WALL_CLOCK`] entry, as
-/// `src/<file>:<line>: <entry>`. The first line in the file of [`READING`] that is its code is not
-/// one.
+/// `src/<file>:<line>: <entry>`. In the file of [`READING`], the first line that is its code is not
+/// one, and in the file of [`SLEEP`], the first line that is each of its readings.
 fn offences(relative: &Path, text: &str) -> Vec<String> {
-    let mut allowed = relative == Path::new(READING.0);
+    let mut allowed = Vec::new();
+    if relative == Path::new(READING.0) {
+        allowed.push(READING.1);
+    }
+    if relative == Path::new(SLEEP.0) {
+        allowed.extend(SLEEP.1);
+    }
     let mut offences = Vec::new();
     for (number, code) in code_lines(text).into_iter().enumerate() {
         let Some(code) = code else {
             continue;
         };
-        if allowed && code.trim() == READING.1 {
-            allowed = false;
+        if let Some(at) = allowed.iter().position(|line| code.trim() == *line) {
+            allowed.remove(at);
             continue;
         }
         for identifier in WALL_CLOCK {
@@ -216,6 +243,34 @@ fn the_one_allowed_reading_is_allowed_once_and_only_in_its_file() {
             &format!("{line}    let later = std::time::SystemTime::now();\n")
         ),
         [format!("src/{file}:2: SystemTime")]
+    );
+}
+
+/// Each reading of a clock that counts the machine's sleep passes once in its file, and nowhere
+/// else, and the same call for the wall clock fails in that file.
+#[test]
+fn the_sleep_readings_are_allowed_once_and_only_in_their_file() {
+    let (file, readings) = SLEEP;
+    let both = format!("    {}\n    {}\n", readings[0], readings[1]);
+    assert_eq!(offences(Path::new(file), &both), Vec::<String>::new());
+    assert_eq!(
+        offences(
+            Path::new("client/link.rs"),
+            &format!("    {}\n", readings[0])
+        ),
+        ["src/client/link.rs:1: clock_gettime"]
+    );
+    assert_eq!(
+        offences(Path::new(file), &format!("{both}    {}\n", readings[1])),
+        [format!("src/{file}:3: clock_gettime")]
+    );
+    let wall = readings[0].replace("Monotonic", "Realtime");
+    assert_eq!(
+        offences(Path::new(file), &format!("    {wall}\n")),
+        [
+            format!("src/{file}:1: clock_gettime"),
+            format!("src/{file}:1: Realtime")
+        ]
     );
 }
 

@@ -173,7 +173,8 @@ const CLIENT_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(64 * 1024 * 10
 /// its own keep-alive is what refreshes it. Three intervals fit in [`CLIENT_IDLE_TIMEOUT`], so the
 /// interval is below half the idle timeout, as the server's pairing is: one lost keep-alive does
 /// not end the connection.
-const CLIENT_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+pub(super) const CLIENT_KEEP_ALIVE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(10);
 
 /// The idle timeout a client advertises, and the bound of its HTTP/3 waits.
 ///

@@ -14,8 +14,8 @@ use std::time::Duration;
 use bytes::BytesMut;
 use common::bauta::{
     Bauta, DATAPATHS, OBFUSCATION_KEY, UDP_HEADER, associate, client_socket, config_text,
-    config_text_on, obfuscation, start_bauta, start_bauta_at, start_bauta_on, start_bauta_with,
-    tcp_connect, udp_datagram, unmasked, with_obfuscation,
+    config_text_on, greet, obfuscation, start_bauta, start_bauta_at, start_bauta_on,
+    start_bauta_with, tcp_connect, udp_datagram, unmasked, with_obfuscation,
 };
 use common::forwarder::{Direction, Forwarder, Loss};
 use common::rawstream::{H3_NO_ERROR, application_close};
@@ -384,6 +384,29 @@ async fn a_handshake_completes_when_a_first_datagram_is_lost() {
     }
 }
 
+/// Opens a SOCKS5 `CONNECT` through `bauta` to `target`, an IPv4 address, and echoes `payload`
+/// through it. Whether both worked, within [`TIMEOUT`].
+async fn echo_once(bauta: &Bauta, target: SocketAddr, payload: &[u8]) -> bool {
+    let SocketAddr::V4(target) = target else {
+        panic!("an IPv4 target");
+    };
+    let echoed = async {
+        let mut socket = greet(bauta.addr).await;
+        let mut request = vec![5, 1, 0, 1];
+        request.extend_from_slice(&target.ip().octets());
+        request.extend_from_slice(&target.port().to_be_bytes());
+        socket.write_all(&request).await.ok()?;
+        let mut reply = [0; 10];
+        socket.read_exact(&mut reply).await.ok()?;
+        (reply[..2] == [5, 0]).then_some(())?;
+        socket.write_all(payload).await.ok()?;
+        let mut back = vec![0; payload.len()];
+        socket.read_exact(&mut back).await.ok()?;
+        (back == payload).then_some(())
+    };
+    matches!(tokio::time::timeout(TIMEOUT, echoed).await, Ok(Some(())))
+}
+
 /// Whether `datagram` starts with a QUIC version 1 Retry packet: the first byte of a long header of
 /// type 3 (RFC 9000 section 17.2.5), and version 1.
 fn is_retry(datagram: &[u8]) -> bool {
@@ -399,6 +422,24 @@ fn is_retry(datagram: &[u8]) -> bool {
 /// sees no Retry, the server logs no request to validate, and `bauta` takes the slot of the plain
 /// newcomer, which never authenticated. The server's first answer to `bauta` is its handshake
 /// flight, at least 1200 bytes, where a Retry carries no padding.
+///
+/// On a loaded machine `bauta` may hear nothing from the server for 1.8 s and send a second first
+/// flight (`client::link`). That flight is a masked first datagram too, and evicts the first
+/// flight's connection, which has not authenticated: each flight of the attempt evicts once, and
+/// none is asked for a Retry.
+///
+/// The window: the first flight's handshake can complete at `bauta` while the second flight's
+/// first datagram is in flight, or has just evicted it at the server. `bauta` then hands out the
+/// first flight's connection, and the server's close reaches it within one round trip, before or
+/// just after the tunnel's CONNECT. The tunnel fails, and the test waits for `bauta`'s end line of
+/// that connection and asks once more, which opens a new connection. The evictions before that
+/// second request are the first attempt's flights. The second attempt's flights evict only while
+/// the server still counts the connections `bauta` closed, so they evict at most once each.
+///
+/// So the test excludes the window once. It does not exclude a second attempt that meets the same
+/// window: then the second request fails too, and so does the test. A Retry asked of the masked
+/// `bauta` fails it in either attempt: no line may ask an unvalidated address after the mark, and
+/// the first answer to `bauta` must be 1200 bytes or more, which a Retry is not.
 #[tokio::test]
 async fn a_full_server_asks_a_plain_newcomer_for_a_retry_and_not_a_masked_bauta() {
     let log = SharedBuffer::shared("volto=debug");
@@ -424,18 +465,45 @@ async fn a_full_server_asks_a_plain_newcomer_for_a_retry_and_not_a_masked_bauta(
     );
 
     let masked = Forwarder::start(server.addr, Loss::Nothing).await;
+    let server_is = format!("server={}", masked.addr);
+    let target = spawn_echo_target().await;
     let mark = log.mark();
     let bauta = masked_bauta_via(&server, &masked).await;
-    let mut tunnel = tcp_connect(&bauta, spawn_echo_target().await).await;
-    echo_through(&mut tunnel, b"in the plain newcomer's slot").await;
+    let first = echo_once(&bauta, target, b"in the plain newcomer's slot").await;
+    let again = log.mark();
+    if !first {
+        until("bauta writes the end of its first connection", || {
+            !log.lines_since(mark, &["the connection to the server ended", &server_is])
+                .is_empty()
+        })
+        .await;
+        assert!(
+            echo_once(&bauta, target, b"in the plain newcomer's slot").await,
+            "the second request gets a new connection"
+        );
+    }
     let asked = log.own_lines_since(mark, masked.server_side, &["asking an unvalidated address"]);
     assert!(asked.is_empty(), "{asked:?}");
-    let evicted = log.own_lines_since(
-        mark,
-        masked.server_side,
-        &["evicting the oldest connection"],
-    );
-    assert_eq!(evicted.len(), 1, "{evicted:?}");
+    let evicted = |since| {
+        log.own_lines_since(
+            since,
+            masked.server_side,
+            &["evicting the oldest connection"],
+        )
+        .len()
+    };
+    let connected = log.lines_since(mark, &["connected to the server", &server_is]);
+    assert_eq!(connected.len(), if first { 1 } else { 2 }, "{connected:?}");
+    let flights = |line: &str| {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix("flights="))
+            .and_then(|flights| flights.parse::<usize>().ok())
+            .expect("the connected line gives its flights")
+    };
+    assert_eq!(evicted(mark) - evicted(again), flights(&connected[0]));
+    if !first {
+        assert!(evicted(again) <= flights(&connected[1]), "{connected:?}");
+    }
     let (_, answer) = masked
         .recorded()
         .into_iter()

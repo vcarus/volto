@@ -54,19 +54,19 @@ fn fell_back(actions: &[Action]) -> bool {
 }
 
 /// A ready report and a viable one are each a path event, also from a flow the state does not know.
-/// A report that the flow is not viable, that it waits, or that a better path exists is not.
+/// A report that the flow is not viable, that it waits, or that a better path exists is not. The
+/// first flow's own first ready and viable reports are not either, until it has been not viable.
 #[test]
 fn a_ready_or_viable_report_is_a_path_event() {
     let mut decide = Decide::new(Instant::now());
     let unknown = FIRST_FLOW + 1;
+    let ready = || Event::Ready(path("lo0", "127.0.0.1:5000"));
     for (id, event, counts) in [
-        (
-            FIRST_FLOW,
-            Event::Ready(path("lo0", "127.0.0.1:5000")),
-            true,
-        ),
-        (FIRST_FLOW, Event::Viable(true), true),
+        (FIRST_FLOW, ready(), false),
+        (FIRST_FLOW, Event::Viable(true), false),
         (FIRST_FLOW, Event::Viable(false), false),
+        (FIRST_FLOW, ready(), true),
+        (FIRST_FLOW, Event::Viable(true), true),
         (FIRST_FLOW, Event::Waiting(None), false),
         (FIRST_FLOW, Event::BetterPath(true), false),
         (unknown, Event::Viable(true), true),

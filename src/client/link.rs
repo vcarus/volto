@@ -21,22 +21,43 @@
 //! When the server's address is a host name, each attempt first asks Surge for the name's address
 //! and the interface to send through, and has the endpoint send there. For an IP address each
 //! attempt names that address, which moves the endpoint only after a failed fallback (`quic::nw`).
+//!
+//! An attempt sends one QUIC first flight, and more on two occasions, up to [`MAX_FLIGHTS`] in all.
+//! While no datagram has come back from the server, it sends another at each of
+//! [`SILENT_FLIGHTS_AT`]. On a path event it sends another, at most [`EVENT_FLIGHTS`] times and
+//! [`EVENT_FLIGHT_SPACING`] after the flight before. Each flight is a whole new QUIC connection
+//! attempt, like the first, and a separate connection at the server. The first flight whose
+//! handshake completes ends the attempt with its connection, and the others are closed. A flight
+//! whose handshake fails is dropped while another is in progress, and the attempt fails with the
+//! error of the last flight to fail.
+//!
+//! An attempt sends at most [`MAX_FLIGHTS`] first flights and lasts at most [`HANDSHAKE_TIMEOUT`]
+//! of awake time. When the machine has slept for [`ATTEMPT_SLEEP`] or longer since the attempt
+//! began, the attempt fails at its next look at the clocks after the wake, its flights are closed,
+//! a flight that completed on datagrams held through the sleep among them, and the requests waiting
+//! behind it are refused. No sleep gives an attempt more time or more flights.
+//!
+//! A connection whose silence of the idle timeout had 10 s of sleep in it is closed
+//! (`sleep::SleepRule`), and nothing is opened then: the next request opens the next connection.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{debug, error, info};
 
 use super::as_client::AsClient;
 use super::config::Address;
+use super::sleep::{Silence, SleepRule};
 use super::{surge, udp};
 use crate::h3api::{self, ClientConnection, Code, Fields};
 use crate::logfmt::or_dash;
+use crate::quic::clocks::{MEASURABLE_SLEEP, Reading};
 use crate::quic::fec::{self, Ceiling};
 use crate::quic::{ClientEndpoint, Target};
 use crate::quicapi;
@@ -50,12 +71,101 @@ use crate::tls::HandshakeData;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The wait after a failed attempt before the next one, unless a path event has come since the
-/// failed attempt began ([`ClientEndpoint::path_events`]): then the next attempt starts at once.
+/// failed attempt began ([`ClientEndpoint::path_events`]), or the machine has slept since it
+/// began: then the next attempt starts at once.
 const FIRST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// The longest wait between attempts. Each failure doubles the wait up to this. A success resets
-/// it, and so does a path event.
+/// it, and so do a path event and a sleep.
 const LAST_RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// When an attempt sends another first flight, counted from its first flight, if it has received
+/// no datagram from the server by then ([`ClientEndpoint::handshake_datagrams`]).
+///
+/// With the default `initial_rtt_ms` of 333, quinn sends a first flight again at about 1, 3 and 7
+/// s after it: its probe timeout starts near 1 s and doubles each time. A path that was dead when
+/// the attempt began and returns between two of those is otherwise used only at the next. Each
+/// offset sits between two of them: 1.8 s between 1 and 3 s, and 5.5 s between 3 and 7 s.
+///
+/// On a path that stays dead for the whole attempt, quinn sends each of the three flights again on
+/// its own schedule: the first at 0, 1, 3 and 7 s, the second at 1.8, 2.8, 4.8 and 8.8 s, and the
+/// third at 5.5, 6.5 and 8.5 s. That is about 11 sends of a first flight in the 10 s of the
+/// attempt, where one flight made 4, each of at least two datagrams of 1200 bytes, and one padded
+/// CONNECTION_CLOSE for each flight closed at the end.
+///
+/// Measured on the plain socket datapath with a loopback forwarder that lost every datagram for
+/// the first d seconds of the attempt: the seconds from the return to the connection, without
+/// these flights and with them, and the flights of the attempt that connected (2026-12-14, load
+/// averages 15 to 6 and 8 to 4). At 8 s the attempt without them ran out of its 10 s, and the 50
+/// requests that had waited for it were refused. At 12 s the first attempt ran out of its 10 s with
+/// them or without, and so were its 50 requests.
+///
+/// | d (s) | without | with | flights sent |
+/// |---|---|---|---|
+/// | 0.5 | 0.62 | 0.62 | 1 |
+/// | 1 | 0.21 | 0.12 | 1 |
+/// | 2 | 1.12 | 0.92 | 2 |
+/// | 3 | 4.11 | 0.12 | 2 |
+/// | 5 | 2.11 | 0.62 | 3 |
+/// | 8 | 2.12, after a failed attempt | 0.62 | 3 |
+/// | 12 | 1.18, after a failed attempt | 0.99, after a failed attempt | 2 |
+///
+/// While nothing has come back, no server holds state for the flights that are lost, and a flight
+/// that arrives costs the server one accept. After a datagram has come back the path works, and a
+/// second flight would only add a second handshake on the server.
+const SILENT_FLIGHTS_AT: [Duration; 2] = [Duration::from_millis(1800), Duration::from_millis(5500)];
+
+/// The most first flights an attempt sends on path events ([`ClientEndpoint::path_events`]). A
+/// path event on the Network.framework datapath says that a flow is ready or viable again, so a
+/// flight sent at once takes the path that has just come back. None come on a plain socket.
+const EVENT_FLIGHTS: usize = 2;
+
+/// The least time from one flight of an attempt to a flight sent on a path event. A flow reports
+/// ready and viable in two reports when its path comes back, and one flight serves both. An event
+/// inside the spacing has the flight sent when the spacing ends.
+const EVENT_FLIGHT_SPACING: Duration = Duration::from_millis(500);
+
+/// The most first flights one attempt sends: the first, the two of [`SILENT_FLIGHTS_AT`], and one
+/// of the [`EVENT_FLIGHTS`]; or the first and three of the others in any mix.
+const MAX_FLIGHTS: usize = 4;
+
+/// How often the task that writes a connection's end applies the sleep rule ([`SleepRule`]),
+/// whether requests come or not: the keep-alive's interval. A timer on tokio's clock does not run
+/// while the machine sleeps, so after a wake the check comes within this much awake time. A
+/// request applies the rule at once.
+const SLEEP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The time slept since an attempt began after which the attempt fails.
+///
+/// The server ends a handshake in progress once it has heard nothing for the idle timeout the two
+/// ends agree on. quinn takes the client's transport parameters from its first Initial, so that is
+/// at most the client's [`crate::quic::CLIENT_IDLE_TIMEOUT`] of 30 s, and less on a server whose
+/// `max_idle_timeout` is lower. During an attempt the client sends a few seconds apart at most:
+/// quinn resends a first flight at its probe timeouts, about 1, 3 and 7 s after it, and on a dead
+/// path the flights of [`SILENT_FLIGHTS_AT`] come between those. So a sleep under 20 s most likely
+/// leaves the server holding the flights it received. The 20 s is 30 s less the attempt's
+/// [`HANDSHAKE_TIMEOUT`] of 10 s: a margin of our choosing, wider than the gaps between sends.
+///
+/// After a longer sleep the server may have dropped every flight, and every probe timeout of
+/// quinn's flights stood still for the sleep. The SOCKS5 clients of the requests waiting behind the
+/// attempt have most likely given up during the sleep, so the attempt fails, and they are refused.
+/// Their connection, opened after the wake, would only carry requests that nobody waits for. The
+/// wait after the failure holds no request back, because the machine slept since the attempt began
+/// ([`FIRST_RETRY_DELAY`]): the next request starts an attempt at once.
+///
+/// The sleep counts from the attempt's start, the reading [`Retry`] keeps, before the lookup, so
+/// shorter sleeps add up. The attempt's [`HANDSHAKE_TIMEOUT`] runs on tokio's clock, which stops
+/// during a sleep. The attempt looks at the clocks when its flights begin, at each event of its
+/// flights, a completed handshake included, and at least every [`ATTEMPT_CLOCK_CHECK`] of awake
+/// time. So an attempt lasts at most 10 s of awake time and under 20 s of sleep, plus at most
+/// [`ATTEMPT_CLOCK_CHECK`] of awake time after the wake that reaches 20 s. A sleep during the
+/// lookup is seen before the first flight is sent, and a sleep during the HTTP/3 step, which waits
+/// for nothing from the server, is not looked for.
+const ATTEMPT_SLEEP: Duration = crate::quic::CLIENT_IDLE_TIMEOUT.saturating_sub(HANDSHAKE_TIMEOUT);
+
+/// How often an attempt reads the clocks for [`ATTEMPT_SLEEP`] when nothing else wakes it. After a
+/// wake during its flights, the attempt fails within this much awake time.
+const ATTEMPT_CLOCK_CHECK: Duration = Duration::from_secs(1);
 
 /// The connection to the server.
 pub(super) struct Link {
@@ -90,10 +200,10 @@ struct State {
     /// has happened, and the connection may also have ended; [`ClientConnection::takes_requests`]
     /// says whether it takes one.
     current: Option<Arc<ClientConnection>>,
-    /// After a failed attempt: when the next may start, the wait that came before it, and the
-    /// endpoint's count of path events when the failed attempt began. The wait holds only while
-    /// that count has not moved, because a failure says nothing about a path that came after it.
-    retry: Option<(Instant, Duration, u64)>,
+    /// The sleep rule of `current`.
+    rule: Option<Arc<SleepRule>>,
+    /// The wait after a failed attempt.
+    retry: Option<Retry>,
     /// The reason of the last failure that was logged. A failure with the same reason is not logged
     /// again until an attempt succeeds.
     logged: Option<String>,
@@ -112,6 +222,21 @@ impl State {
         }
         None
     }
+}
+
+/// The wait after a failed attempt. It holds only while the endpoint's count of path events has
+/// not moved and the machine has not slept since the attempt began, because a failure says nothing
+/// about a path that came after it.
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    /// When the next attempt may start.
+    at: Instant,
+    /// The wait that came before it.
+    delay: Duration,
+    /// The endpoint's count of path events when the failed attempt began.
+    path_events: u64,
+    /// The clocks when the failed attempt began.
+    began: Reading,
 }
 
 /// What asks the link for a connection.
@@ -173,9 +298,10 @@ impl Step {
 }
 
 /// How far an attempt has come, read when it fails or runs out of time.
-#[derive(Default)]
 struct Progress {
     step: Step,
+    /// The first flights the attempt has sent.
+    flights: usize,
     /// The QUIC connection, once the QUIC handshake has completed.
     quic: Option<quicapi::Connection>,
 }
@@ -184,9 +310,92 @@ struct Progress {
 struct Failed {
     error: anyhow::Error,
     step: Step,
+    /// The first flights the attempt sent.
+    flights: usize,
     /// What the attempt's QUIC connection received from the server: datagrams and bytes. `None`
     /// before the QUIC handshake completed, since quinn gives no counts for a handshake in progress.
     received: Option<(u64, u64)>,
+}
+
+/// Where a first flight of an attempt has got to.
+enum Flight {
+    /// The server's answer has been read: its TLS ServerHello and the extensions after it.
+    Answered(quicapi::Connecting),
+    /// The QUIC handshake has ended.
+    Done(Result<quicapi::Connection, quicapi::ConnectionError>),
+}
+
+/// When an attempt sends its first flights after the first, by the rules of the module
+/// documentation.
+#[derive(Debug)]
+struct Flights {
+    /// When the first flight was sent.
+    started: Instant,
+    /// When the last flight was sent.
+    last: Instant,
+    /// The flights sent.
+    sent: usize,
+    /// The offsets of [`SILENT_FLIGHTS_AT`] that have passed.
+    passed: usize,
+    /// The flights sent on path events.
+    on_events: usize,
+    /// Whether a path event waits for the spacing to end.
+    waiting: bool,
+}
+
+impl Flights {
+    /// The plan of an attempt whose first flight was sent at `now`.
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            last: now,
+            sent: 1,
+            passed: 0,
+            on_events: 0,
+            waiting: false,
+        }
+    }
+
+    /// When the next offset of [`SILENT_FLIGHTS_AT`] passes, while one is left and a flight may
+    /// still be sent.
+    fn next_offset(&self) -> Option<Instant> {
+        let offset = SILENT_FLIGHTS_AT.get(self.passed)?;
+        (self.sent < MAX_FLIGHTS).then(|| self.started + *offset)
+    }
+
+    /// The next offset has passed. Whether to send a flight: only when the attempt has received
+    /// nothing, as `silent` says.
+    fn offset_passed(&mut self, silent: bool) -> bool {
+        self.passed += 1;
+        silent && self.sent < MAX_FLIGHTS
+    }
+
+    /// Whether a path event may lead to a flight.
+    fn takes_events(&self) -> bool {
+        !self.waiting && self.on_events < EVENT_FLIGHTS && self.sent < MAX_FLIGHTS
+    }
+
+    /// A path event has come.
+    fn event(&mut self) {
+        self.waiting = true;
+    }
+
+    /// When the flight of a path event is sent: at once, or when the spacing after the last flight
+    /// ends.
+    fn event_flight_at(&self) -> Option<Instant> {
+        self.waiting.then(|| self.last + EVENT_FLIGHT_SPACING)
+    }
+
+    /// A flight was sent at `now`, on a path event when `on_event`. It goes on the path as it is
+    /// now, so a path event that waits is served by it.
+    fn sent(&mut self, now: Instant, on_event: bool) {
+        self.sent += 1;
+        self.last = now;
+        if on_event {
+            self.on_events += 1;
+        }
+        self.waiting = false;
+    }
 }
 
 impl Link {
@@ -237,11 +446,11 @@ impl Link {
     /// A connection that takes new requests, opened now if there is none.
     ///
     /// `None` when no connection could be opened, or when the last attempt failed, the wait after
-    /// it has not passed and no path event has come since that attempt began. The failure is
-    /// logged here.
+    /// it has not passed, and neither a path event nor a sleep has come since that attempt began.
+    /// The failure is logged here.
     ///
-    /// The count of path events is read before the attempt, not at its failure, because the event
-    /// may come while the attempt is in flight.
+    /// The count of path events and the clocks are read before the attempt, not at its failure,
+    /// because the event or the sleep may come while the attempt is in flight.
     ///
     /// A request that waited for the lock while an attempt failed takes that failure and starts no
     /// attempt, whatever the path did. Only a request that arrives after the failure may use a path
@@ -268,6 +477,9 @@ impl Link {
         let mut state = self.state.lock().await;
         if let Some(current) = &state.current
             && current.takes_requests()
+            // A connection the machine slept through is closed here, and the request goes on to an
+            // attempt.
+            && !state.rule.as_ref().is_some_and(|rule| rule.check())
         {
             return Some(current.clone());
         }
@@ -275,19 +487,27 @@ impl Link {
             return state.refuse(asker);
         }
         let path_events = self.endpoint.path_events();
-        state.retry = state.retry.filter(|&(_, _, seen)| seen == path_events);
-        if state.retry.is_some_and(|(at, ..)| Instant::now() < at) {
+        let now = self.endpoint.received().now();
+        state.retry = state.retry.filter(|retry| {
+            retry.path_events == path_events && retry.began.slept_until(now) < MEASURABLE_SLEEP
+        });
+        if state.retry.is_some_and(|retry| Instant::now() < retry.at) {
             return state.refuse(asker);
         }
 
-        match self.open(state.outage).await {
+        match self.open(state.outage, now).await {
             Ok(connection) => {
-                self.log_end(&connection);
+                let rule = Arc::new(SleepRule::new(
+                    self.endpoint.received().clone(),
+                    connection.quic().clone(),
+                ));
+                self.log_end(&connection, rule.clone());
                 self.release_after_goaway(&connection);
                 let connection = Arc::new(connection);
                 self.protect(&connection);
                 *state = State {
                     current: Some(connection.clone()),
+                    rule: Some(rule),
                     ..State::default()
                 };
                 Some(connection)
@@ -297,10 +517,15 @@ impl Link {
                 // Surge's first request comes about half a second after the start, inside the
                 // first wait, so a failure at the start leaves it to make its own attempt.
                 if asker == Asker::Request {
-                    let delay = state.retry.map_or(FIRST_RETRY_DELAY, |(_, last, _)| {
-                        (last * 2).min(LAST_RETRY_DELAY)
+                    let delay = state.retry.map_or(FIRST_RETRY_DELAY, |retry| {
+                        (retry.delay * 2).min(LAST_RETRY_DELAY)
                     });
-                    state.retry = Some((Instant::now() + delay, delay, path_events));
+                    state.retry = Some(Retry {
+                        at: Instant::now() + delay,
+                        delay,
+                        path_events,
+                        began: now,
+                    });
                 }
                 state
                     .outage
@@ -319,6 +544,7 @@ impl Link {
                         server = %self.server,
                         reason = %reason,
                         step = %failed.step.name(),
+                        flights = failed.flights,
                         rx_datagrams,
                         rx_bytes,
                         "cannot connect to the server; further failures are logged only when \
@@ -371,6 +597,7 @@ impl Link {
                 .is_some_and(|current| !current.takes_requests())
             {
                 state.current = None;
+                state.rule = None;
             }
         });
     }
@@ -380,25 +607,45 @@ impl Link {
     /// connection: the datagrams and bytes it sent and received, the packets it declared lost, the
     /// smoothed round trip time, and the ACK frames it sent and received.
     ///
+    /// Until then the task applies `rule` every [`SLEEP_CHECK_INTERVAL`]; a close by the rule opens
+    /// nothing. When the rule closed the connection, the reason is `slept`, with the whole seconds
+    /// slept during the silence in `slept_s`, and there is no code.
+    ///
     /// The counts are quinn's, so they count the QUIC datagrams and not what the layers under quinn
     /// add or send of their own: the trailers and the repairs of forward error correction are not
     /// in them.
     ///
     /// The task holds a handle of the QUIC connection and not `connection`, so it keeps nothing
     /// open: the drop of `connection` closes the QUIC connection whatever handles remain.
-    fn log_end(&self, connection: &ClientConnection) {
+    fn log_end(&self, connection: &ClientConnection, rule: Arc<SleepRule>) {
         let quic = connection.quic().clone();
         let goaway = connection.goaway();
         let server = self.server.to_string();
         let opened = Instant::now();
         tokio::spawn(async move {
-            let (reason, code) = crate::quic::client_ending(quic.closed().await);
+            let closed = quic.closed();
+            tokio::pin!(closed);
+            let error = loop {
+                tokio::select! {
+                    biased;
+                    error = &mut closed => break error,
+                    () = tokio::time::sleep(SLEEP_CHECK_INTERVAL) => {
+                        rule.check();
+                    }
+                }
+            };
+            let slept = rule.closed().map(Silence::slept);
+            let (reason, code) = match slept {
+                Some(_) => ("slept", None),
+                None => crate::quic::client_ending(error),
+            };
             let stats = quic.stats();
             info!(
                 log_id = "i5hynbmv",
                 %server,
                 reason,
                 code,
+                slept_s = slept.map(|slept| slept.as_secs()),
                 age_s = opened.elapsed().as_secs(),
                 goaway = goaway.borrow().is_some(),
                 tx_datagrams = stats.udp_tx.datagrams,
@@ -428,12 +675,21 @@ impl Link {
         }
     }
 
-    /// Runs one attempt within [`HANDSHAKE_TIMEOUT`], after the run of failures `outage`, if any.
-    /// A failure says the step it stopped in and what the server's datagrams had brought by then.
-    async fn open(&self, outage: Option<Outage>) -> Result<ClientConnection, Failed> {
-        let progress = std::sync::Mutex::new(Progress::default());
+    /// Runs one attempt within [`HANDSHAKE_TIMEOUT`], after the run of failures `outage`, if any,
+    /// from the clocks `began` read as it began. A failure says the step it stopped in and what the
+    /// server's datagrams had brought by then.
+    async fn open(
+        &self,
+        outage: Option<Outage>,
+        began: Reading,
+    ) -> Result<ClientConnection, Failed> {
+        let progress = std::sync::Mutex::new(Progress {
+            step: Step::default(),
+            flights: 0,
+            quic: None,
+        });
         let attempt =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.attempt(&progress, outage)).await;
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, self.attempt(&progress, outage, began)).await;
         let error = match attempt {
             Ok(Ok(connection)) => return Ok(connection),
             Ok(Err(error)) => error,
@@ -451,6 +707,7 @@ impl Link {
         Err(Failed {
             error,
             step: progress.step,
+            flights: progress.flights,
             received,
         })
     }
@@ -462,6 +719,7 @@ impl Link {
         &self,
         progress: &std::sync::Mutex<Progress>,
         outage: Option<Outage>,
+        began: Reading,
     ) -> Result<ClientConnection> {
         let progress = || progress.lock().unwrap_or_else(PoisonError::into_inner);
         let (remote, route) = match &self.server {
@@ -486,15 +744,12 @@ impl Link {
         }
         let started = Instant::now();
         progress().step = Step::Answer;
-        let mut connecting = self.endpoint.connect(remote, &self.sni)?;
-        // Ready once the server's answer has been read, or once the handshake has failed, whose
-        // error the handshake's own result gives below.
-        let _ = connecting.handshake_data().await;
-        progress().step = Step::Handshake;
-        let quic = connecting.await?;
-        *progress() = Progress {
-            step: Step::Http3,
-            quic: Some(quic.clone()),
+        let quic = self.flights(remote, &progress, began).await?;
+        let flights = {
+            let mut progress = progress();
+            progress.step = Step::Http3;
+            progress.quic = Some(quic.clone());
+            progress.flights
         };
         let handshake = quic
             .handshake_data()
@@ -521,12 +776,108 @@ impl Link {
             ech = handshake.as_ref().is_some_and(|data| data.ech_accepted),
             group = %or_dash(handshake.as_ref().and_then(|data| data.group)),
             signature = %or_dash(handshake.and_then(|data| data.signature)),
+            flights,
             failed_attempts,
             refused_requests,
             failing_for_s,
             "connected to the server"
         );
         Ok(connection)
+    }
+
+    /// The QUIC handshake of an attempt to `remote`: its first flights, as the module documentation
+    /// says, until one of them completes, the last in progress fails, or the machine has slept for
+    /// [`ATTEMPT_SLEEP`] since the attempt began, at `began`. It records in `progress` the step it
+    /// is in and the flights it has sent. The other flights are closed before it returns, and so
+    /// they are when the attempt is dropped at its deadline: each is a task of a set that aborts its
+    /// tasks when it is dropped, and quinn closes a connection whose handle is dropped.
+    async fn flights<'p>(
+        &self,
+        remote: SocketAddr,
+        progress: &impl Fn() -> MutexGuard<'p, Progress>,
+        began: Reading,
+    ) -> Result<quicapi::Connection> {
+        let received = self.endpoint.received();
+        // [`ATTEMPT_SLEEP`] says why the attempt fails.
+        let slept = || began.slept_until(received.now()) >= ATTEMPT_SLEEP;
+        let failed_by_sleep = || anyhow::anyhow!("the machine slept during the attempt");
+        let mut events = self.endpoint.path_event_receiver();
+        let mut flights = JoinSet::new();
+        if slept() {
+            return Err(failed_by_sleep());
+        }
+        let heard = self.endpoint.handshake_datagrams();
+        events.mark_unchanged();
+        self.send_flight(&mut flights, remote)?;
+        let mut plan = Flights::new(Instant::now());
+        progress().flights = 1;
+        let ended = loop {
+            if slept() {
+                break Err(failed_by_sleep());
+            }
+            let offset = plan.next_offset();
+            let event_flight = plan.event_flight_at();
+            let on_event = tokio::select! {
+                biased;
+                joined = flights.join_next() => {
+                    let failed = match joined.context("no flight of the attempt is left")? {
+                        Ok(Flight::Answered(connecting)) => {
+                            progress().step = Step::Handshake;
+                            flights.spawn(async move { Flight::Done(connecting.await) });
+                            continue;
+                        }
+                        // A handshake that completed on datagrams held through such a sleep is one
+                        // the server has most likely dropped. Its connection is closed with the
+                        // other flights: dropping its only handle closes it.
+                        Ok(Flight::Done(Ok(_))) if slept() => break Err(failed_by_sleep()),
+                        Ok(Flight::Done(Ok(quic))) => break Ok(quic),
+                        Ok(Flight::Done(Err(error))) => anyhow::Error::from(error),
+                        Err(error) => anyhow::Error::from(error),
+                    };
+                    if flights.is_empty() {
+                        break Err(failed);
+                    }
+                    continue;
+                }
+                changed = events.changed(), if plan.takes_events() => {
+                    // The sender lives as long as the endpoint, which outlives the attempt.
+                    if changed.is_ok() {
+                        plan.event();
+                    }
+                    continue;
+                }
+                // Wakes the loop, whose top reads the clocks.
+                () = tokio::time::sleep(ATTEMPT_CLOCK_CHECK) => continue,
+                () = sleep_until_some(event_flight), if event_flight.is_some() => true,
+                () = sleep_until_some(offset), if offset.is_some() => {
+                    let silent = self.endpoint.handshake_datagrams() == heard;
+                    if !plan.offset_passed(silent) {
+                        continue;
+                    }
+                    false
+                }
+            };
+            self.send_flight(&mut flights, remote)?;
+            plan.sent(Instant::now(), on_event);
+            // The flight goes on the path as it is now, so an event before it needs no other.
+            events.mark_unchanged();
+            progress().flights = plan.sent;
+        };
+        flights.shutdown().await;
+        ended
+    }
+
+    /// Sends a first flight to `remote`: starts a QUIC connection attempt, in a task of `flights`
+    /// that ends when the server's answer has been read.
+    fn send_flight(&self, flights: &mut JoinSet<Flight>, remote: SocketAddr) -> Result<()> {
+        let mut connecting = self.endpoint.connect(remote, &self.sni)?;
+        flights.spawn(async move {
+            // Ready once the server's answer has been read, or once the handshake has failed,
+            // whose error the handshake's own result then gives.
+            let _ = connecting.handshake_data().await;
+            Flight::Answered(connecting)
+        });
+        Ok(())
     }
 
     /// Closes every connection the link has opened with H3_NO_ERROR: the current one, and any that
@@ -548,207 +899,12 @@ impl Link {
     }
 }
 
-#[cfg(test)]
-pub(super) mod tests {
-    use std::collections::HashSet;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
-    use super::*;
-    use crate::quic::Datapath;
-    use crate::quicapi;
-
-    /// A link on the socket datapath to the server at `server` on loopback, whose certificate `tls`
-    /// trusts, with no credentials and no forward error correction.
-    pub(in crate::client) fn loopback_link(server: SocketAddr, tls: quicapi::ClientConfig) -> Link {
-        let endpoint = crate::quic::client_endpoint(
-            Some(server),
-            tls,
-            Datapath::Socket,
-            None,
-            false,
-            crate::config::Limits::default().initial_rtt(),
-        )
-        .expect("the client's endpoint");
-        Link::new(
-            endpoint,
-            Address::Ip(server),
-            "localhost".to_owned(),
-            Fields::new(),
-            None,
-        )
-    }
-
-    /// A link to a server on loopback that refuses every connection, the number of attempts the
-    /// server has refused, and the endpoint's count of path events. With `event_during`, the server
-    /// advances that count before each refusal, so while the attempt is in flight.
-    fn refused_link(event_during: bool) -> (Link, Arc<AtomicUsize>, Arc<AtomicU64>) {
-        let (server_config, client_config) =
-            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-        let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
-            .expect("the server's endpoint");
-        let link = loopback_link(
-            server.local_addr().expect("the server's address"),
-            client_config,
-        );
-        let path_events = link.endpoint.path_event_counter();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        refuse(
-            server,
-            attempts.clone(),
-            event_during.then(|| path_events.clone()),
-        );
-        (link, attempts, path_events)
-    }
-
-    /// Refuses every connection `server` receives, and counts each attempt in `attempts`. With
-    /// `path_events`, advances that count before each refusal.
-    fn refuse(
-        server: quicapi::Endpoint,
-        attempts: Arc<AtomicUsize>,
-        path_events: Option<Arc<AtomicU64>>,
-    ) {
-        tokio::spawn(async move {
-            let mut seen = HashSet::new();
-            while let Some(incoming) = server.accept().await {
-                // An attempt's first flight may take two datagrams, each its own `Incoming`.
-                if seen.insert(incoming.orig_dst_cid()) {
-                    if let Some(path_events) = &path_events {
-                        path_events.fetch_add(1, Ordering::Relaxed);
-                    }
-                    attempts.fetch_add(1, Ordering::Relaxed);
-                }
-                incoming.refuse();
-            }
-        });
-    }
-
-    /// A request inside the wait after a failed attempt starts no attempt. After a path event the
-    /// next request starts one at once, and its failure starts the waits again from the first.
-    #[tokio::test]
-    async fn a_path_event_after_a_failed_attempt_voids_the_wait() {
-        let (link, attempts, path_events) = refused_link(false);
-        let attempts = || attempts.load(Ordering::Relaxed);
-        assert!(link.connection().await.is_none());
-        assert_eq!(attempts(), 1);
-        assert!(link.connection().await.is_none());
-        assert_eq!(attempts(), 1, "no attempt inside the wait");
-
-        path_events.fetch_add(1, Ordering::Relaxed);
-        assert!(link.connection().await.is_none());
-        assert_eq!(attempts(), 2, "an attempt at once after the path event");
-        assert!(link.connection().await.is_none());
-        assert_eq!(attempts(), 2, "the new wait holds");
-
-        tokio::time::sleep(FIRST_RETRY_DELAY).await;
-        assert!(link.connection().await.is_none());
-        assert_eq!(attempts(), 3, "the new wait is the first one");
-    }
-
-    /// A path event while the attempt is in flight voids the wait after its failure: the event says
-    /// the attempt ran on a path that is no longer the present one.
-    #[tokio::test]
-    async fn a_path_event_during_a_failed_attempt_voids_its_wait() {
-        let (link, attempts, _) = refused_link(true);
-        assert!(link.connection().await.is_none());
-        assert!(link.connection().await.is_none());
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-    }
-
-    /// Requests that wait behind a failing attempt take its failure, even when a path event came
-    /// during it: they start no attempts of their own, one after another.
-    #[tokio::test]
-    async fn requests_waiting_through_a_failed_attempt_take_its_failure() {
-        let (link, attempts, _) = refused_link(true);
-        let results = tokio::join!(
-            link.connection(),
-            link.connection(),
-            link.connection(),
-            link.connection(),
-        );
-        assert!(results.0.is_none() && results.1.is_none());
-        assert!(results.2.is_none() && results.3.is_none());
-        assert_eq!(
-            attempts.load(Ordering::Relaxed),
-            1,
-            "one attempt for four requests that arrived together"
-        );
-    }
-
-    /// On Network.framework, when Surge answers each attempt with another address, a request inside
-    /// the wait after a failed attempt starts no attempt. Each attempt's retarget opens a flow that
-    /// is ready during the attempt, and that ready state is no path event.
-    ///
-    /// The first attempt opens the endpoint's first flow, whose ready state is a path event, so the
-    /// second request starts an attempt at once. From the second failure on, the wait holds.
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn the_flow_an_attempt_opens_to_a_new_address_keeps_the_wait() {
-        use std::net::Ipv6Addr;
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let (server_config, client_config) =
-            crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
-        let v4 = quicapi::Endpoint::server(server_config.clone(), "127.0.0.1:0".parse().unwrap())
-            .expect("the server's IPv4 endpoint");
-        let port = v4.local_addr().expect("the server's address").port();
-        let v6 = quicapi::Endpoint::server(server_config, (Ipv6Addr::LOCALHOST, port).into())
-            .expect("the server's IPv6 endpoint, on the same port");
-        let attempts = Arc::new(AtomicUsize::new(0));
-        refuse(v4, attempts.clone(), None);
-        refuse(v6, attempts.clone(), None);
-
-        // Odd attempts get 127.0.0.1 and even ones ::1, by the lines the script has written.
-        let dir = std::env::temp_dir().join(format!("bauta-link-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a directory for the script");
-        std::fs::write(dir.join("asked"), "").expect("an empty record");
-        let cli = dir.join("surge-cli");
-        let script = r#"#!/bin/sh
-asked="$(dirname "$0")/asked"
-echo "$*" >> "$asked"
-case "$*" in
-  "dns lookup example.test")
-    if [ $(( $(wc -l < "$asked") / 2 % 2 )) -eq 0 ]; then
-      printf 'Domain: example.test\nA: 127.0.0.1\nAAAA: (none)\n'
-    else
-      printf 'Domain: example.test\nA: (none)\nAAAA: ::1\n'
-    fi ;;
-  "dump summary")
-    printf 'Network Configuration:\n  Primary IPv4 interface: lo0\n'
-    printf '  Primary IPv6 interface: lo0\n' ;;
-  *) exit 1 ;;
-esac
-"#;
-        std::fs::write(&cli, script).expect("write the script");
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
-            .expect("make the script executable");
-
-        let endpoint = crate::quic::client_endpoint(
-            None,
-            client_config,
-            Datapath::NetworkFramework,
-            None,
-            false,
-            crate::config::Limits::default().initial_rtt(),
-        )
-        .expect("the client's endpoint");
-        let link = Link::new(
-            endpoint,
-            Address::Name {
-                name: "example.test".to_owned(),
-                port,
-                cli,
-            },
-            "localhost".to_owned(),
-            Fields::new(),
-            None,
-        );
-        for (request, expected) in [(1, 1), (2, 2), (3, 2), (4, 2)] {
-            assert!(link.connection().await.is_none());
-            assert_eq!(
-                attempts.load(Ordering::Relaxed),
-                expected,
-                "attempts after request {request}"
-            );
-        }
+/// Waits until `at`, which the caller has checked is `Some`.
+async fn sleep_until_some(at: Option<Instant>) {
+    if let Some(at) = at {
+        tokio::time::sleep_until(at).await;
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests;

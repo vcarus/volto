@@ -119,7 +119,8 @@ pub(super) struct Decide {
     retry: Duration,
     /// No candidate is opened before this.
     retry_at: Option<Instant>,
-    /// The flow the last retarget opened, while it has been usable since it opened.
+    /// The first flow, or the flow the last retarget opened, while it has been usable since it
+    /// opened.
     retargeted: Option<FlowId>,
 }
 
@@ -134,7 +135,9 @@ impl Decide {
             failed_in_row: 0,
             retry: RETRY_FIRST,
             retry_at: None,
-            retargeted: None,
+            // The first flow opens with the endpoint or with its first retarget, so its first ready
+            // and viable reports follow from that and not from a change of the path.
+            retargeted: Some(FIRST_FLOW),
         }
     }
 
@@ -156,10 +159,12 @@ impl Decide {
     /// Whether flow `id`'s `report` is a path event (`ClientEndpoint::path_events`): a report that
     /// the flow is ready or viable, from any flow, one this state ignores too.
     ///
-    /// The exception is the flow the last retarget opened, until it has waited or been not viable.
-    /// The link retargets inside its attempt, so the ready and viable reports with which the flow
-    /// opens follow from the attempt and not from a change of the path. Counted, they would void
-    /// the wait after every attempt that Surge sends to a new address.
+    /// The exception is the first flow and the flow the last retarget opened, until it has waited
+    /// or been not viable. The link retargets inside its attempt, so the ready and viable reports
+    /// with which the flow opens follow from the attempt and not from a change of the path.
+    /// Counted, they would void the wait after every attempt that Surge sends to a new address, and
+    /// have every first attempt send a second first flight. The first flow opens with the endpoint,
+    /// as the first attempt begins, or with the first retarget.
     pub(super) fn path_event(&mut self, id: FlowId, report: &Report) -> bool {
         let Report::Event(event) = report else {
             return false;
