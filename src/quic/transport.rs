@@ -253,7 +253,16 @@ fn congestion_factory(
 /// peer can make the process hold.
 ///
 /// 16 MiB against the 2 MiB per-stream window: eight simultaneously saturated tunnels still get
-/// their full stream windows, while the worst case stops being a function of `max_streams_bidi`.
+/// their full stream windows, while the stream data a connection may have sent and not had read
+/// stops being a function of `max_streams_bidi`.
+///
+/// It is the connection's receive credit, which decides how the tunnels of one connection share
+/// what it may send, and not a bound on what an authenticated connection makes the process hold.
+/// quinn counts offsets against it and not the memory the data keeps: a piece held at a gap keeps
+/// its datagram and an entry of about 96 bytes, and 1024 streams of one-byte pieces at gaps, some
+/// 4 MiB of offsets, would hold about 200 to 270 MB, a figure computed from quinn-proto 0.11.19 and
+/// not measured. An authenticated connection also holds its send buffers, relay blocks and UDP
+/// sessions, which `docs/configuration.md` gives figures for.
 pub const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
 
 /// Aggregate flow-control window a connection is accepted with, in bytes, until a request on it
@@ -301,14 +310,16 @@ pub const INITIAL_CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(1024 * 10
 /// sizes its own side far higher: its ClientHello advertises `initial_max_stream_data_bidi_local` =
 /// 12 MiB per stream.
 ///
-/// Not a memory decision. [`CONNECTION_RECEIVE_WINDOW`] is the real bound: the invariant is that
-/// (the sum of the highest offsets received) minus (the bytes read) stays within it. So a larger
-/// per-stream window cannot raise the per-connection worst case, which is 16 MiB. What this value
-/// actually decides is how few simultaneously saturated tunnels it takes to spend the whole
-/// connection's credit (16 MiB / 2 MiB = 8). That is a fairness property rather than a memory one,
-/// and 8:1 is still far more conservative than the 1.33:1 the peer itself runs (16 MiB of
-/// `initial_max_data` against 12 MiB per stream). The per-tunnel ceiling in the download direction
-/// is whatever the client advertises to us and is not settable here.
+/// Not a memory decision. [`CONNECTION_RECEIVE_WINDOW`] is the bound on stream data: the invariant
+/// is that (the sum of the highest offsets received) minus (the bytes read) stays within it. So a
+/// larger per-stream window cannot raise the stream data a connection holds unread, which is at
+/// most 16 MiB. That is a credit, not a bound on memory; [`CONNECTION_RECEIVE_WINDOW`] says what an
+/// authenticated connection can hold beyond it. What this value actually decides is how few
+/// simultaneously saturated tunnels it takes to spend the whole connection's credit (16 MiB / 2 MiB
+/// = 8). That is a fairness property rather than a memory one, and 8:1 is still far more
+/// conservative than the 1.33:1 the peer itself runs (16 MiB of `initial_max_data` against 12 MiB
+/// per stream). The per-tunnel ceiling in the download direction is whatever the client advertises
+/// to us and is not settable here.
 pub const STREAM_RECEIVE_WINDOW: VarInt = VarInt::from_u32(2 * 1024 * 1024);
 
 /// quinn's own default per-stream receive window, in bytes.

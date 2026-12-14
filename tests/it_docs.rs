@@ -550,6 +550,18 @@ fn crate_constants() -> BTreeMap<&'static str, (u64, Dimension)> {
             ),
         ),
         (
+            "UNACCEPTED_CONNECTIONS",
+            (volto::quic::UNACCEPTED_CONNECTIONS as u64, Dimension::Count),
+        ),
+        (
+            "UNACCEPTED_BUFFER",
+            (volto::quic::UNACCEPTED_BUFFER, Dimension::Bytes),
+        ),
+        (
+            "UNACCEPTED_BUFFER_TOTAL",
+            (volto::quic::UNACCEPTED_BUFFER_TOTAL, Dimension::Bytes),
+        ),
+        (
             "UNAUTHENTICATED_RECEIVE_BUDGET",
             (
                 volto::quic::UNAUTHENTICATED_RECEIVE_BUDGET,

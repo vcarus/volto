@@ -654,7 +654,9 @@ impl Server {
                     %remote,
                     "evicted before its QUIC handshake completed: the server is full"
                 ),
-                Some(remote) => log_connection_closed(remote, &quic, closed, &counts),
+                Some(remote) => {
+                    log_connection_closed(remote, &quic, closed, &counts, gate.received_at_first())
+                }
             }
         }
     }

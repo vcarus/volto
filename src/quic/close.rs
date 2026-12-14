@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use tracing::{info, warn};
 
 use super::fec;
+use super::unauthenticated::Received;
 use crate::quicapi;
 use crate::{conn, h3api};
 
@@ -154,16 +155,25 @@ impl CloseReason {
 /// stopped it.
 ///
 /// The two lines share 14 fields: 11 transport and count fields and 3 failed-setup counts
-/// ([`tunnel::FailedSetups`]). They differ in the value of `log_id` and in `reason` against
-/// `error`, so an operator can grep one journal for both. Under `bbr` the controller's readings
-/// come first, on a DEBUG line of their own ([`crate::congestion::Record::log_at_close`]). Each
-/// statement spells its field list out, because `it_log_lines` reads log statements out of the
-/// source text and does not see through a wrapper. So a field added to one list has to be added to
-/// the other by hand. `it_close_log` fails unless the WARN line carries the INFO line's fields in
-/// the same order.
+/// ([`tunnel::FailedSetups`]). Two groups of fields follow them only when they have a value: the
+/// receive count at the first authentication, and the counts of forward error correction. They
+/// differ in the value of `log_id` and in `reason` against `error`, so an operator can grep one
+/// journal for both. Under `bbr` the controller's readings come first, on a DEBUG line of their own
+/// ([`crate::congestion::Record::log_at_close`]). Each statement spells its field list out, because
+/// `it_log_lines` reads log statements out of the source text and does not see through a wrapper.
+/// So a field added to one list has to be added to the other by hand. `it_close_log` fails unless
+/// the WARN line carries the INFO line's fields in the same order.
 ///
 /// `closed` is graded from the error *value* rather than from `Connection::close_reason()`, for the
 /// reason [`graded`] gives.
+///
+/// `at_first` is what the connection had received when its first request authenticated
+/// (`AuthGate::received_at_first`). Its four fields are written only for a connection on which a
+/// request authenticated: tracing writes no field for `None`, so a connection that never
+/// authenticated has the line it had before the fields existed. This line carries them because it
+/// is the one INFO line every connection that authenticated writes: authentication needs a
+/// completed handshake, and every connection with a completed handshake ends on this line or on its
+/// WARN twin. The line written at the handshake comes before any request.
 ///
 /// Each field is described for operators in `docs/configuration.md`.
 pub(super) fn log_connection_closed(
@@ -171,6 +181,7 @@ pub(super) fn log_connection_closed(
     quic: &quicapi::Connection,
     closed: Result<CloseReason, h3api::ConnectionError>,
     counts: &conn::Counts,
+    at_first: Option<Received>,
 ) {
     let tunnels = counts.tunnels.load(Ordering::Relaxed);
     let (failed_resolves, failed_connects, failed_setup_ms) = counts.failed_setups.read();
@@ -194,6 +205,12 @@ pub(super) fn log_connection_closed(
     let fec_repairs_received = fec_field(|c| c.repairs_received);
     let fec_asked = fec_field(|c| u64::from(c.asked));
     let fec_asked_most = fec_field(|c| u64::from(c.asked_most));
+    // The receive count at the first authentication and its three readings, in the unit of the
+    // receive budget, for judging `UNAUTHENTICATED_RECEIVE_FLOOR` against real clients.
+    let auth_count = at_first.map(Received::count);
+    let auth_rx_bytes = at_first.map(|r| r.bytes);
+    let auth_rx_datagrams = at_first.map(|r| r.datagrams);
+    let auth_rx_frames = at_first.map(|r| r.frames);
 
     // One snapshot for every transport field below, so they all describe the same instant. It is
     // also the only read of them, so the counters cost nothing while the connection runs.
@@ -230,6 +247,10 @@ pub(super) fn log_connection_closed(
                 failed_resolves,
                 failed_connects,
                 failed_setup_ms,
+                auth_count,
+                auth_rx_bytes,
+                auth_rx_datagrams,
+                auth_rx_frames,
                 fec_sent,
                 fec_protected,
                 fec_over,
@@ -265,6 +286,10 @@ pub(super) fn log_connection_closed(
                 failed_resolves,
                 failed_connects,
                 failed_setup_ms,
+                auth_count,
+                auth_rx_bytes,
+                auth_rx_datagrams,
+                auth_rx_frames,
                 fec_sent,
                 fec_protected,
                 fec_over,

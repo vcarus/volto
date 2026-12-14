@@ -63,6 +63,16 @@ pub fn server_endpoint(
     alpn: &[&str],
     transport: quicapi::TransportConfig,
 ) -> (quicapi::Endpoint, CertificateDer<'static>) {
+    server_endpoint_with(alpn, transport, |_| {})
+}
+
+/// [`server_endpoint`], with `configure` given the server configuration before the bind, for a
+/// test that needs one of quinn's server settings that volto sets from a constant.
+pub fn server_endpoint_with(
+    alpn: &[&str],
+    transport: quicapi::TransportConfig,
+    configure: impl FnOnce(&mut quicapi::ServerConfig),
+) -> (quicapi::Endpoint, CertificateDer<'static>) {
     let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
         .expect("generate a self-signed certificate");
     let certificate = issued.cert.der().clone();
@@ -81,6 +91,7 @@ pub fn server_endpoint(
         quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("quic tls"),
     ));
     config.transport_config(Arc::new(transport));
+    configure(&mut config);
     let endpoint = quicapi::Endpoint::server(config, "127.0.0.1:0".parse().expect("bind address"))
         .expect("bind the server endpoint");
 

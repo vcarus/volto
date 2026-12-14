@@ -857,3 +857,40 @@ mod stack {
         }
     }
 }
+
+/// The server's quinn configuration carries our limits on what quinn holds for connection attempts
+/// the accept loop has not taken, and quinn's defaults, which the constants' comments quote, are
+/// still the ones quoted.
+///
+/// quinn's `ServerConfig` has no getters, but its `Debug` prints these three fields.
+#[tokio::test]
+async fn quinns_limits_before_the_accept_are_ours() {
+    use crate::quic::{UNACCEPTED_BUFFER, UNACCEPTED_BUFFER_TOTAL, UNACCEPTED_CONNECTIONS};
+
+    let bound = bound_server("");
+    let ours = format!("{:?}", bound.server.live().quic);
+    let (default, _) = crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+    let default = format!("{default:?}");
+    for (field, value, quinns) in [
+        (
+            "max_incoming",
+            u64::try_from(UNACCEPTED_CONNECTIONS).expect("a count that fits"),
+            65_536,
+        ),
+        ("incoming_buffer_size", UNACCEPTED_BUFFER, 10 << 20),
+        (
+            "incoming_buffer_size_total",
+            UNACCEPTED_BUFFER_TOTAL,
+            100 << 20,
+        ),
+    ] {
+        assert!(
+            ours.contains(&format!("{field}: {value},")),
+            "the server sets {field} to {value}: {ours}"
+        );
+        assert!(
+            default.contains(&format!("{field}: {quinns},")),
+            "quinn's default {field} is no longer the {quinns} our comment quotes: {default}"
+        );
+    }
+}

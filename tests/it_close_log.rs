@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::rawstream::{STREAM_PUSH, open_uni_stream};
+use common::rawstream::{STREAM_PUSH, authenticate, open_uni_stream};
 use common::{
     ALLOW_PRIVATE, H3Client, IMPATIENT, RFC_ORDER, STOP_TIMEOUT, SharedBuffer, TIMEOUT, TestServer,
     closed_address, connect_quic, connect_request, echoes, field_names, field_text, numeric_field,
@@ -55,6 +55,11 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         assert!(
             line.contains("tunnels=0"),
             "a connection that opened no tunnel must report none; line was:\n{line}"
+        );
+        // No request authenticated on it, so the line has no count at the first authentication.
+        assert!(
+            !line.contains(" auth_"),
+            "a connection that never authenticated writes no auth_ field; line was:\n{line}"
         );
     }
 
@@ -145,6 +150,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
                 "no setup failed on this connection; line was:\n{line}"
             );
         }
+        received_at_first_authentication(&line);
     }
 
     // 2b. A connection whose tunnel setups failed says how many and for how
@@ -239,6 +245,24 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             line.contains("H3_STREAM_CREATION_ERROR") && line.contains("push stream"),
             "the line must carry the violation the connection was closed for; line was:\n{line}"
         );
+    }
+
+    // 5b. The same violation after a request authenticated. The WARN line carries what the
+    //     connection had received when it authenticated, as the INFO line does.
+    {
+        let mark = buffer.mark();
+        let (_endpoint, connection) = connect_quic(&server).await;
+        authenticate(&connection, None).await;
+        let _push = open_uni_stream(&connection, STREAM_PUSH, &[]).await;
+
+        let line = buffer
+            .wait_for_line(mark, &[" WARN ", "connection closed with error"])
+            .await;
+        assert!(
+            line.contains("H3_STREAM_CREATION_ERROR"),
+            "the line must carry the violation the connection was closed for; line was:\n{line}"
+        );
+        received_at_first_authentication(&line);
     }
 
     // 6. A connection that had inbound datagrams dropped — an unknown Context ID, a truncated one,
@@ -422,34 +446,55 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         }
     }
 
-    // Exactly two closes were worth a warning: the peer reporting a problem and the peer causing
-    // one.
+    // Exactly three closes were worth a warning: the peer reporting a problem and the peer causing
+    // one, before and after a request authenticated.
     let warnings: Vec<&str> = logged
         .lines()
         .filter(|line| line.contains("connection closed with error"))
         .collect();
     assert_eq!(
         warnings.len(),
-        2,
-        "only the non-zero application close and the protocol violation may warn; \
+        3,
+        "only the non-zero application close and the two protocol violations may warn; \
          log was:\n{logged}"
     );
 
     // The two statements of `log_connection_closed` each spell their fields out, so this is what
     // holds them equal: the WARN line carries the INFO line's fields in the same order, with
-    // `error` where the INFO line has `reason`.
-    let reference: Vec<&str> = field_names(closes[0])
-        .into_iter()
-        .map(|name| if name == "reason" { "error" } else { name })
-        .collect();
+    // `error` where the INFO line has `reason`. A connection on which a request authenticated
+    // carries the four `auth_` fields on either line, so each WARN line is held to an INFO line of
+    // its own kind: scenario 1's, which never authenticated, or the first that did.
+    let as_warning = |line: &str| -> Vec<String> {
+        field_names(line)
+            .into_iter()
+            .map(|name| if name == "reason" { "error" } else { name }.to_owned())
+            .collect()
+    };
+    let authenticated = closes
+        .iter()
+        .find(|line| line.contains(" auth_count="))
+        .expect("an INFO close line of a connection that authenticated");
     for line in &warnings {
+        let reference = if line.contains(" auth_count=") {
+            authenticated
+        } else {
+            &closes[0]
+        };
+        let names: Vec<String> = field_names(line).into_iter().map(str::to_owned).collect();
         assert_eq!(
-            field_names(line),
-            reference,
-            "a WARN close line must carry the INFO line's fields; lines were:\n{}\n{line}",
-            closes[0]
+            names,
+            as_warning(reference),
+            "a WARN close line must carry the INFO line's fields; lines were:\n{reference}\n{line}",
         );
     }
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|line| line.contains(" auth_count="))
+            .count(),
+        1,
+        "only scenario 5b's warning follows an authenticated request; log was:\n{logged}"
+    );
     // The fields of the INFO line, in order, which the WARN line shares. The controller's readings
     // are not among them.
     assert_eq!(
@@ -471,6 +516,46 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             "no record line for remote={remote} before its close line:\n{line}"
         );
     }
+}
+
+/// Checks the count a connection's closing `line` gives for the moment its first request
+/// authenticated: a real handshake and one CONNECT of this suite's client.
+///
+/// The count is the receive budget's, so it is the bytes plus the two charges, and the code says
+/// what a client counts then. From below: quinn does not put the datagram a connection is accepted
+/// on in its received counts, and this client's ClientHello, which carries an ML-KEM key share,
+/// fills a second Initial datagram of at least 1200 bytes. That datagram and the one that carries
+/// the client's Finished are at least two datagrams. Their CRYPTO frames and the STREAM frame of
+/// the request are at least three frames. From above: `UNAUTHENTICATED_RECEIVE_FLOOR` is set so
+/// that no client reaches it before its first request authenticates. And each connection this is
+/// asked of received more after its first request authenticated, the echo of scenario 2 or the
+/// stream of scenario 5b, so the bytes are strictly fewer than what it received by its end: a
+/// reading taken at the close would equal them.
+fn received_at_first_authentication(line: &str) {
+    let count = numeric_field(line, "auth_count");
+    let bytes = numeric_field(line, "auth_rx_bytes");
+    let datagrams = numeric_field(line, "auth_rx_datagrams");
+    let frames = numeric_field(line, "auth_rx_frames");
+    assert_eq!(
+        count,
+        bytes
+            + datagrams * volto::quic::UNAUTHENTICATED_DATAGRAM_CHARGE
+            + frames * volto::quic::UNAUTHENTICATED_FRAME_CHARGE,
+        "the count is the bytes and the two charges; line was:\n{line}"
+    );
+    assert!(
+        bytes >= 1200 && datagrams >= 2 && frames >= 3,
+        "a handshake and a request were counted; line was:\n{line}"
+    );
+    assert!(
+        count < volto::quic::UNAUTHENTICATED_RECEIVE_FLOOR,
+        "a client is under the floor when its first request authenticates; line was:\n{line}"
+    );
+    assert!(
+        bytes < numeric_field(line, "rx_bytes"),
+        "the count was read when the first request authenticated, not at the close; \
+         line was:\n{line}"
+    );
 }
 
 /// The fields of the INFO close line `8ro19wv6`, in the order it writes them.

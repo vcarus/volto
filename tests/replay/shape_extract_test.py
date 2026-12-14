@@ -247,7 +247,10 @@ class FixtureLinesAreTheSourceLines(unittest.TestCase):
     The `fec_` fields of a close line are the counts of the connection's flow
     of forward error correction. The server writes all of them for a connection
     that had a flow and none for one that had not, so a fixture line carries
-    all or none.
+    all or none. The `auth_` fields of a close line are what the connection had
+    received when its first request authenticated. The server writes all of
+    them for a connection on which a request authenticated and none for one on
+    which none did, so a fixture line carries all or none of them too.
     """
 
     def test_every_fixture_line_matches_its_statement(self):
@@ -258,8 +261,9 @@ class FixtureLinesAreTheSourceLines(unittest.TestCase):
                 message, fields = shape_extract.split_fields(match.group("rest"))
                 log_id = shape_extract.unquote(fields["log_id"])
                 level, target, text, names = statement(log_id)
-                if not any(name.startswith("fec_") for name in fields):
-                    names = [name for name in names if not name.startswith("fec_")]
+                for group in ("fec_", "auth_"):
+                    if not any(name.startswith(group) for name in fields):
+                        names = [name for name in names if not name.startswith(group)]
                 with self.subTest(log_id=log_id):
                     self.assertEqual(
                         (match.group("level"), match.group("target"), message, list(fields)),

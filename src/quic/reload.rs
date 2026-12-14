@@ -18,6 +18,7 @@ use crate::{tls, tunnel};
 use super::Server;
 use super::socket::{SocketBuffer, warn_if_fd_budget_is_tight};
 use super::transport::transport_config;
+use super::{UNACCEPTED_BUFFER, UNACCEPTED_BUFFER_TOTAL, UNACCEPTED_CONNECTIONS};
 
 /// Builds the generation `config` makes: the quinn server configuration (TLS identity plus
 /// transport parameters) beside the configuration with its credentials and destination rules.
@@ -47,6 +48,11 @@ pub(super) fn server_config(config: &Arc<Config>) -> Result<Built> {
     );
     let mut quic = quicapi::ServerConfig::with_crypto(Arc::new(crypto));
     quic.transport_config(Arc::new(transport_config(&config.limits)?));
+    // What quinn holds for connection attempts the accept loop has not taken; each constant says
+    // why its value is ours and not quinn's default.
+    quic.max_incoming(UNACCEPTED_CONNECTIONS)
+        .incoming_buffer_size(UNACCEPTED_BUFFER)
+        .incoming_buffer_size_total(UNACCEPTED_BUFFER_TOTAL);
     let live = Arc::new(Live {
         generation: Arc::new(tunnel::Generation::new(config.clone())),
         quic: Arc::new(quic),

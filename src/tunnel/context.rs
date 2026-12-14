@@ -334,12 +334,13 @@ impl Context {
     /// transition to authenticated is the only thing that names one of them the first. Every later
     /// success takes the same path and grants nothing, which is what it means for the allowance to
     /// be a property of the connection rather than of the request. An evicted gate grants nothing
-    /// and clears nothing, because the request it belongs to must not proceed.
+    /// and clears nothing, because the request it belongs to must not proceed. On that first
+    /// transition the gate also keeps what the connection had received, for its closing line.
     ///
     /// Done before the failure counters below rather than after, so this holds no lock of ours
     /// while it takes quinn's.
     pub(crate) fn mark_authenticated(&self, username: Option<&str>) -> bool {
-        match self.authenticated.mark() {
+        match self.authenticated.mark_on(&self.quic) {
             MarkOutcome::First => {
                 crate::quic::admit_configured_streams(&self.quic, self.max_streams_bidi);
             }

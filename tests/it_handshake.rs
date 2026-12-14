@@ -33,7 +33,7 @@ use common::{
     ALLOW_PRIVATE, CLIENT_IDLE, H3Client, IMPATIENT, Leg, Offer, Relayed, TIMEOUT, TestServer,
     auth_section, basic_credentials, client_endpoint, client_endpoint_with_transport, echoes,
     endpoint_from, finish_connect, open_tcp_tunnel, open_tcp_tunnel_as, roots_of, rustls_client,
-    silent_peer, spawn_echo_target, udp_relay,
+    server_endpoint_with, silent_peer, spawn_echo_target, udp_relay,
 };
 use rustls::NamedGroup;
 use rustls::client::{
@@ -1818,4 +1818,209 @@ fn initial_token_length(datagram: &[u8]) -> Option<u64> {
 fn is_retry(datagram: &[u8]) -> bool {
     matches!(datagram.first(), Some(first) if first & 0xf0 == 0xf0)
         && matches!(datagram.get(1..5), Some([0x00, 0x00, 0x00, 0x01]))
+}
+
+/// A burst of handshakes whose first flights take two datagrams each is accepted and authenticated
+/// with no packet lost, so quinn's limits on what it holds for connection attempts the accept loop
+/// has not taken (`UNACCEPTED_BUFFER`, `UNACCEPTED_BUFFER_TOTAL`, `UNACCEPTED_CONNECTIONS`) are not
+/// set so low that they drop a datagram of an honest flight.
+///
+/// Each client's ClientHello carries an ML-KEM key share, so its first flight is two Initial
+/// datagrams. The SNI gate is on without an ECH key, so it judges each first datagram on its own
+/// and holds nothing. Each client sends through a relay of its own, which counts what it carries,
+/// and the accept loop starts only once the relays have carried every datagram of every flight.
+/// So quinn holds every attempt and the second datagram of each until the loop takes them. The
+/// test fails if the flights have not gone out within a bound, rather than pass while quinn held
+/// less. A datagram quinn dropped is one the client declares lost once its later packets are
+/// acknowledged, and sends again: on the loopback nothing else loses a packet. The initial RTT of
+/// 2 s keeps every client from sending its flight again before the loop starts.
+///
+/// 48 attempts and about 58 KB are far under the three limits. So this catches a limit set far too
+/// low: under one datagram for an attempt, under about 58 KB in all, or under 48 attempts. It does
+/// not test the margins of the limits, nor what quinn does at one, which
+/// `quinn_drops_a_first_initial_past_max_incoming_without_an_answer` holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_first_flights_is_accepted_and_authenticated_with_no_packet_lost() {
+    const CLIENTS: usize = 48;
+    const FLIGHT: usize = 2;
+    // The gate on, and the default policy, which refuses the loopback target `authenticate` names.
+    let mut server = TestServer::bind_with("[security]\nexpected_sni = [\"localhost\"]\n").await;
+
+    let carried = Arc::new(AtomicUsize::new(0));
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..CLIENTS {
+        let counted = carried.clone();
+        let relay = udp_relay(server.addr, move |leg, _| {
+            if leg == Leg::FromClient {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Relayed::Forward
+        })
+        .await;
+        let ca = server.ca.clone();
+        burst.spawn(async move {
+            let mut transport = quicapi::TransportConfig::default();
+            transport.initial_rtt(Duration::from_secs(2));
+            let endpoint = client_endpoint_with_transport(&ca, &["h3"], transport);
+            let connection = finish_connect(&endpoint, relay.addr)
+                .await
+                .expect("the handshake");
+            authenticate(&connection, None).await;
+            (endpoint, connection, relay)
+        });
+    }
+    // Every flight is carried within this on the loopback, well before any probe timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while carried.load(Ordering::SeqCst) < CLIENTS * FLIGHT {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the relays carried {} datagrams of the {} in {CLIENTS} first flights before the \
+             accept loop was to start",
+            carried.load(Ordering::SeqCst),
+            CLIENTS * FLIGHT,
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The relays send each datagram once they have counted it; this is time for quinn's endpoint
+    // to read the last ones.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.serve();
+
+    let mut done = Vec::new();
+    while let Some(client) = burst.join_next().await {
+        done.push(client.expect("a client of the burst"));
+    }
+    assert_eq!(done.len(), CLIENTS);
+    for (_, connection, _) in &done {
+        let stats = connection.stats();
+        assert_eq!(
+            stats.path.lost_packets, 0,
+            "a client lost a packet of its handshake, so the server dropped a datagram of its \
+             first flight: {stats:?}"
+        );
+    }
+}
+
+/// quinn drops a first Initial that arrives while it holds `max_incoming` attempts, and sends
+/// nothing to its sender. `UNACCEPTED_CONNECTIONS` rests on this: passing it must draw no packet to
+/// an address that has proved nothing (D106). quinn's documentation calls such an attempt refused,
+/// so this pins what its code does, across quinn's updates.
+///
+/// The endpoint is quinn's own, because the server sets `max_incoming` from a constant. It holds at
+/// most one attempt. Two clients' first flights are caught whole at a socket the clients take for
+/// the server, and sent to the endpoint from one raw socket, the first client's before the
+/// second's. Then the accept loop starts: it accepts an attempt and refuses any other. The first
+/// client's attempt is accepted, and its answer to the raw socket is the control that this socket
+/// sees what the endpoint sends. Nothing may come to the second client's Source Connection ID: an
+/// endpoint that queued the attempt and refused it, or that answered at the limit, fails here.
+#[tokio::test]
+async fn quinn_drops_a_first_initial_past_max_incoming_without_an_answer() {
+    let (server, ca) =
+        server_endpoint_with(&["h3"], quicapi::TransportConfig::default(), |config| {
+            config.max_incoming(1);
+        });
+    let server_addr = server.local_addr().expect("the endpoint's address");
+
+    // The clients wait 60 s before they send anything again.
+    let catcher = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind the catching socket");
+    let mut transport = quicapi::TransportConfig::default();
+    transport.initial_rtt(Duration::from_secs(20));
+    let client = client_endpoint_with_transport(&ca, &["h3"], transport);
+    let catching = catcher.local_addr().expect("the catching socket's address");
+    let _first = client
+        .connect(catching, "localhost")
+        .expect("start the first handshake");
+    let _second = client
+        .connect(catching, "localhost")
+        .expect("start the second handshake");
+
+    // Each flight is one or two datagrams; both are on the loopback well within the quiet period.
+    let mut flights: Vec<Flight> = Vec::new();
+    let mut buffer = vec![0u8; 2048];
+    while let Ok(Ok((read, _))) =
+        tokio::time::timeout(Duration::from_millis(300), catcher.recv_from(&mut buffer)).await
+    {
+        let datagram = buffer[..read].to_vec();
+        let (destination, source) = long_header_ids(&datagram).expect("a long-header Initial");
+        match flights
+            .iter_mut()
+            .find(|flight| flight.destination == destination)
+        {
+            Some(flight) => flight.datagrams.push(datagram),
+            None => flights.push(Flight {
+                destination,
+                source,
+                datagrams: vec![datagram],
+            }),
+        }
+    }
+    assert_eq!(flights.len(), 2, "two first flights were caught");
+
+    let raw = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind the raw socket");
+    for flight in &flights {
+        for datagram in &flight.datagrams {
+            raw.send_to(datagram, server_addr)
+                .await
+                .expect("send a datagram of a first flight");
+        }
+    }
+    // Time for the endpoint to read all of them before the accept loop starts.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let accept_loop = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        while let Some(incoming) = server.accept().await {
+            if accepted.is_empty() {
+                accepted.push(incoming.accept().expect("accept the first attempt"));
+            } else {
+                incoming.refuse();
+            }
+        }
+    });
+
+    let (first_source, second_source) = (&flights[0].source, &flights[1].source);
+    let mut answered_first = false;
+    while let Ok(Ok((read, _))) =
+        tokio::time::timeout(Duration::from_secs(1), raw.recv_from(&mut buffer)).await
+    {
+        let Some((destination, _)) = long_header_ids(&buffer[..read]) else {
+            continue;
+        };
+        assert_ne!(
+            &destination, second_source,
+            "the endpoint sent a packet to the attempt past `max_incoming`"
+        );
+        answered_first |= &destination == first_source;
+    }
+    assert!(
+        answered_first,
+        "the accepted attempt was answered, so this socket sees what the endpoint sends"
+    );
+    accept_loop.abort();
+}
+
+/// One client's first flight as it was caught: the connection IDs of its long header and its
+/// datagrams.
+struct Flight {
+    destination: Vec<u8>,
+    source: Vec<u8>,
+    datagrams: Vec<Vec<u8>>,
+}
+
+/// The Destination and Source Connection IDs of a datagram that starts with a version 1 long
+/// header.
+fn long_header_ids(datagram: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if datagram.first()? & 0x80 == 0 || datagram.get(1..5)? != [0, 0, 0, 1] {
+        return None;
+    }
+    let dcid_len = usize::from(*datagram.get(5)?);
+    let dcid = datagram.get(6..6 + dcid_len)?.to_vec();
+    let scid_len = usize::from(*datagram.get(6 + dcid_len)?);
+    let scid = datagram
+        .get(7 + dcid_len..7 + dcid_len + scid_len)?
+        .to_vec();
+    Some((dcid, scid))
 }

@@ -5,8 +5,8 @@
 //! each STREAM, CRYPTO and DATAGRAM frame among them, because what quinn holds for such a
 //! connection follows its datagrams and frames as much as its bytes.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -56,6 +56,10 @@ struct Cell {
     /// so a connection evicted before its task has run is still ended by it rather than missing the
     /// signal.
     evicted: Notify,
+    /// What the connection had received when its first request authenticated, read by
+    /// [`AuthGate::mark_on`] on the transition and kept for the closing line. Empty on a connection
+    /// on which no request authenticated.
+    at_first: OnceLock<Received>,
 }
 
 /// Nothing has passed through this gate yet.
@@ -93,6 +97,7 @@ impl AuthGate {
                 counted: AtomicU64::new(0),
             },
             evicted: Notify::new(),
+            at_first: OnceLock::new(),
         }))
     }
 
@@ -140,6 +145,34 @@ impl AuthGate {
         }
     }
 
+    /// [`AuthGate::mark`] for a request on the connection `quic`. On `First` it also reads what the
+    /// connection has received, once and with the function the receive budget uses, and keeps it
+    /// for the closing line ([`AuthGate::received_at_first`]).
+    ///
+    /// The count is read after the transition, so it holds everything the budget could have
+    /// counted. A datagram that quinn processes in the moment between the two is in it too, which
+    /// can only raise the figure.
+    ///
+    /// The connection's closing line can be written between the transition and the stored reading.
+    /// `conn::handle` does not wait for its request tasks: it returns, drops their set, and the
+    /// connection's own task writes the line, while a request task on another worker can be between
+    /// the two. The window is one `stats()` call. A line written in it lacks the four `auth_`
+    /// fields of a connection that did authenticate. No lock is taken for it.
+    pub(crate) fn mark_on(&self, quic: &quicapi::Connection) -> MarkOutcome {
+        let outcome = self.mark();
+        if outcome == MarkOutcome::First {
+            // Only the call that won the transition gets here, so the cell is empty.
+            let _ = self.0.at_first.set(Received::of(&quic.stats()));
+        }
+        outcome
+    }
+
+    /// What the connection had received when its first request authenticated, or `None` if no
+    /// request on it has.
+    pub(super) fn received_at_first(&self) -> Option<Received> {
+        self.0.at_first.get().copied()
+    }
+
     /// Claims the connection for eviction and, if this call won, ends it through
     /// [`AuthGate::evicted`]. `true` if this call won.
     ///
@@ -175,7 +208,7 @@ impl AuthGate {
     /// counts of every such connection together are more than [`UNAUTHENTICATED_RECEIVE_TOTAL`],
     /// and returns once it has. Once a request has authenticated it never returns and reads nothing.
     ///
-    /// A connection's count is the bytes of the UDP datagrams quinn routed to it,
+    /// A connection's count is the bytes of the UDP datagrams quinn processed for it,
     /// [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for each of them and [`UNAUTHENTICATED_FRAME_CHARGE`]
     /// for each STREAM, CRYPTO and DATAGRAM frame quinn decoded from them, read from one `stats()`
     /// call. It is read on an interval because no event of this crate sees every datagram: one
@@ -251,21 +284,49 @@ impl AuthGate {
 /// received, [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for each of those datagrams, and
 /// [`UNAUTHENTICATED_FRAME_CHARGE`] for each STREAM, CRYPTO and DATAGRAM frame among them.
 fn unauthenticated_count(stats: &quicapi::ConnectionStats) -> u64 {
-    let frames = stats
-        .frame_rx
-        .stream
-        .saturating_add(stats.frame_rx.crypto)
-        .saturating_add(stats.frame_rx.datagram);
-    stats
-        .udp_rx
-        .bytes
-        .saturating_add(
-            stats
-                .udp_rx
-                .datagrams
-                .saturating_mul(UNAUTHENTICATED_DATAGRAM_CHARGE),
-        )
-        .saturating_add(frames.saturating_mul(UNAUTHENTICATED_FRAME_CHARGE))
+    Received::of(stats).count()
+}
+
+/// The three readings of quinn's counters that the receive count is made of, from one `stats()`
+/// call.
+///
+/// quinn counts a datagram in `udp_rx` when the connection processes it. The datagram the
+/// connection was accepted on is not in `udp_rx`, because quinn processes it inside the accept on
+/// another path (quinn-proto 0.11.19 `Connection::handle_first_packet`); its frames are counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Received {
+    /// The bytes of the UDP datagrams.
+    pub(super) bytes: u64,
+    /// The UDP datagrams.
+    pub(super) datagrams: u64,
+    /// The STREAM, CRYPTO and DATAGRAM frames among them.
+    pub(super) frames: u64,
+}
+
+impl Received {
+    /// The readings in `stats`.
+    fn of(stats: &quicapi::ConnectionStats) -> Self {
+        Self {
+            bytes: stats.udp_rx.bytes,
+            datagrams: stats.udp_rx.datagrams,
+            frames: stats
+                .frame_rx
+                .stream
+                .saturating_add(stats.frame_rx.crypto)
+                .saturating_add(stats.frame_rx.datagram),
+        }
+    }
+
+    /// The receive count: the bytes, [`UNAUTHENTICATED_DATAGRAM_CHARGE`] for each datagram and
+    /// [`UNAUTHENTICATED_FRAME_CHARGE`] for each frame.
+    pub(super) fn count(self) -> u64 {
+        self.bytes
+            .saturating_add(
+                self.datagrams
+                    .saturating_mul(UNAUTHENTICATED_DATAGRAM_CHARGE),
+            )
+            .saturating_add(self.frames.saturating_mul(UNAUTHENTICATED_FRAME_CHARGE))
+    }
 }
 
 /// The counts the receive check last read on every live connection of one endpoint that has not
@@ -322,14 +383,19 @@ const RECEIVE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// What quinn keeps for a connection is a slice of a datagram routed to it, each datagram in an
 /// allocation of its own (`unbatch`), with an entry for each piece of data it holds and for each
-/// DATAGRAM frame it queues. quinn counts every datagram it routes to a connection, whole, in the
-/// connection's received bytes: one it cannot decrypt, one whose data it holds already, and the
-/// packets coalesced behind the first. Its flow control counts stream data by offset and not the
-/// datagrams and entries the data keeps alive, and its DATAGRAM queue counts each frame as its
-/// length and 32 bytes, and it keeps a record of each packet it sends until the peer acknowledges
-/// it. So this count, not a receive window, bounds what quinn holds of what a peer that has proved
-/// nothing sent. What the rest of the process holds for such a peer is bounded per
-/// connection instead, by the stream limits and the HTTP/3 caps, and
+/// DATAGRAM frame it queues. quinn counts a datagram, whole, in the connection's received bytes
+/// when it processes the datagram for the connection: one it cannot decrypt, one whose data it
+/// holds already, and the packets coalesced behind the first. It does not count a datagram when its
+/// endpoint routes it. A datagram routed to an accepted connection waits in a channel from the
+/// endpoint to the connection's task, which has no bound, and is counted when that task processes
+/// it; this count does not see what waits there. A datagram buffered for the attempt before the
+/// accept is counted inside the accept call, on the accept loop's task. The datagram a connection
+/// is accepted on is processed inside the accept too, and is not counted in its bytes. Its flow
+/// control counts stream data by offset and not the datagrams and entries the data keeps alive, and
+/// its DATAGRAM queue counts each frame as its length and 32 bytes, and it keeps a record of each
+/// packet it sends until the peer acknowledges it. So this count, not a receive window, bounds what
+/// quinn holds of what a peer that has proved nothing sent. What the rest of the process holds for
+/// such a peer is bounded per connection instead, by the stream limits and the HTTP/3 caps, and
 /// [`UNAUTHENTICATED_RECEIVE_TOTAL`] adds every term. A connection past this budget is closed from
 /// its accept until its first request passes the credentials check (`AuthGate::over_budget`); an
 /// authenticated connection is never counted. A connection can pass it by what arrives in one
@@ -350,12 +416,14 @@ const RECEIVE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// The HTTP/3 caps bound what a client can have outstanding at one moment before its first request
 /// authenticates, not what it sends: what is read frees room under them, and retransmissions,
-/// padded acknowledgements and path MTU probes are in none of them. Real clients count about 25 to
-/// 32 KB when their first request authenticates ([`UNAUTHENTICATED_RECEIVE_FLOOR`]). Our rule for
-/// the value: what the caps admit at one moment, counted, with a fifth on top as the least margin,
-/// then rounded up to a whole MiB, so the margin it leaves is the figure given last. The caps admit
-/// the handshake flights, a few KB; a SETTINGS frame of at most `MAX_FIELD_SECTION_SIZE`, 64 KiB;
-/// the HEADERS of the first requests within `HEADERS_BUFFER_BUDGET`, 1 MiB; stream data within
+/// padded acknowledgements and path MTU probes are in none of them. When their first request
+/// authenticates, clients have counted 9.6 to 33.1 KB on the dev host's loopback with a debug build
+/// of the server, and a `bauta` 24.9 to 32.0 KB with a release build (D153);
+/// [`UNAUTHENTICATED_RECEIVE_FLOOR`] gives each client's range. Our rule for the value: what the
+/// caps admit at one moment, counted, with a fifth on top as the least margin, then rounded up to a
+/// whole MiB, so the margin it leaves is the figure given last. The caps admit the handshake
+/// flights, a few KB; a SETTINGS frame of at most `MAX_FIELD_SECTION_SIZE`, 64 KiB; the HEADERS of
+/// the first requests within `HEADERS_BUFFER_BUDGET`, 1 MiB; stream data within
 /// [`INITIAL_CONNECTION_RECEIVE_WINDOW`], 1 MiB; and HTTP Datagrams within
 /// `DATAGRAM_RECEIVE_BUFFER`, 1.25 MB. That is 3,412,688 bytes. Carried in frames of about 1.2 KB,
 /// each in a datagram of its own, the 2,162,688 bytes of stream data are about 1800 STREAM frames
@@ -443,14 +511,17 @@ pub const UNAUTHENTICATED_RECEIVE_BUDGET: u64 = 9 * 1024 * 1024;
 /// The process holds more beside this sum. In structures it has once and not per connection: the
 /// gate's hold of first flights, about 6 MiB; the ECH replay record, 34 MiB, and 42.5 MiB for the
 /// moment its map grows; the set of tails of the datagram mask, about 352 KiB, only with the mask's
-/// key set; quinn's token log, at most 10 MiB; and quinn's buffers for datagrams of connections not
-/// yet accepted, at quinn's defaults 10 MiB for one and 100 MiB for all, which last only until the
-/// accept loop takes each connection. The first four are bounds from our code and quinn's, the last
-/// a bound from quinn's defaults. And per connection, outside the terms above: the state of a
-/// handshake in progress, quinn's own flight of 13 to 16 KB kept until the Handshake space is
-/// discarded and AWS-LC's state, which was not measured, on a connection that has none of the
-/// stream and HTTP/3 terms yet, which are larger; and after a migration one previous path, with a
-/// copy of its congestion controller, a small constant.
+/// key set; quinn's token log, at most 10 MiB; and quinn's buffers for the datagrams of connection
+/// attempts the accept loop has not taken, [`UNACCEPTED_BUFFER`] for one and
+/// [`UNACCEPTED_BUFFER_TOTAL`] for all, 2 MiB counted by length, which with quinn's record of each
+/// datagram can hold about 32 MB of heap as measured and 62 MB as computed, beside the first
+/// datagram and the Initial keys of each of at most [`UNACCEPTED_CONNECTIONS`] attempts. Those last
+/// only until the accept loop takes each attempt. The first four are bounds from our code and
+/// quinn's, the last a bound from our limits on quinn's buffers. And per connection, outside the
+/// terms above: the state of a handshake in progress, quinn's own flight of 13 to 16 KB kept until
+/// the Handshake space is discarded and AWS-LC's state, which was not measured, on a connection
+/// that has none of the stream and HTTP/3 terms yet, which are larger; and after a migration one
+/// previous path, with a copy of its congestion controller, a small constant.
 ///
 /// What quinn still holds of a connection that has ended is not in the sum. For one that never
 /// authenticated it is gone [`UNAUTHENTICATED_CLOSING_PERIOD`] after the connection's task ended.
@@ -464,9 +535,14 @@ pub const UNAUTHENTICATED_RECEIVE_TOTAL: u64 = 16 * 1024 * 1024;
 /// that moment, on a fresh connection of a release build of `bauta` started for one request: 8525
 /// to 8585 bytes in 14 to 16 datagrams with 5 STREAM and 3 CRYPTO frames, a count of 24.9 to 27.0
 /// KB; with the ML-DSA chain, 10890 to 11040 bytes in 15 to 18 datagrams with 5 STREAM and 5 CRYPTO
-/// frames, a count of 28.8 to 32.0 KB. A client sends its first request in its first flight after
-/// the handshake, which its initial congestion window limits to some ten datagrams (RFC 9002 §7.2),
-/// but ten datagrams can carry many charged frames, so the window does not bound the count.
+/// frames, a count of 28.8 to 32.0 KB. On the dev host's loopback, with a debug build of the server
+/// and the first request sent at the end of the handshake: `bauta` 11.2 to 12.2 KB with an ECDSA
+/// pin and 16.1 to 20.5 KB with the ML-DSA pin; masque-go 11.0 to 14.4 KB, median 13.3, over 27
+/// connections; aioquic 9.6 to 33.1 KB, median 12.8, over 63; and sing-box 9.7 to 14.7 KB, median
+/// 11.5, over 20. Each closing line gives the count as `auth_count=`. A client sends its first
+/// request in its first flight after the handshake, which its initial congestion window limits to
+/// some ten datagrams (RFC 9002 §7.2), but ten datagrams can carry many charged frames, so the
+/// window does not bound the count.
 ///
 /// Why 128 KiB. The floor was 64 KiB when the count was bytes alone, about 54 datagrams of 1200
 /// bytes. The two charges changed the unit, and a client that loses packets in its handshake sends
@@ -593,6 +669,113 @@ pub const UNAUTHENTICATED_DATAGRAM_CHARGE: u64 = 1024;
 /// bound cuts.
 pub const UNAUTHENTICATED_CLOSING_PERIOD: Duration = Duration::from_secs(3);
 
+/// How many connection attempts quinn may hold that the accept loop has not taken yet, quinn's
+/// `max_incoming`.
+///
+/// quinn makes an attempt of each first Initial of 1200 bytes or more that the gate passes and
+/// whose header it can read, and holds it until the accept loop takes it. While this many are held,
+/// quinn drops a new first Initial without sending anything (quinn-proto 0.11.19
+/// `Endpoint::handle_first_packet`), so passing the limit draws no packet to an address that has
+/// proved nothing (D106). `it_handshake` holds quinn to that. The client sends its first flight
+/// again at its probe timeout, and the gate passes it again: its replay record admits a flight sent
+/// again from the same address.
+///
+/// Each attempt holds its first datagram, its Initial keys and quinn's records of it, outside
+/// [`UNACCEPTED_BUFFER`] and [`UNACCEPTED_BUFFER_TOTAL`]. The first datagram is at most 1472 bytes
+/// because the endpoint keeps quinn's default `max_udp_payload_size` of 1472, which sizes quinn's
+/// receive buffers, one datagram to a buffer. On a socket that joins datagrams the layer of
+/// `quic/unbatch.rs` keeps that so: it hands quinn one datagram per buffer, cut to the buffer's
+/// size. Measured on the dev host with a counting allocator: 400 attempts of one first datagram of
+/// 1200 bytes each, held back from the accept loop, held 2,493 bytes of heap and 4.5 allocations
+/// each. With first datagrams of 1472 bytes that is about 2.8 KB, and about 11 MB at this limit,
+/// computed from the measured figure. quinn's queue of attempts keeps the capacity a burst gave it
+/// after the accept loop has taken the attempts, and so do its two indexes of them: about 1.5 MB at
+/// this limit for the queue, 4096 times the 376 bytes of quinn-proto's `Incoming`, computed.
+///
+/// The accept loop takes each attempt as soon as quinn hands it over and accepts it before it takes
+/// the next, so an attempt waits only behind the ones ahead of it. On one CPU the loop accepted
+/// 2,500 to 5,000 attempts a second (D154), so 4096 attempts are 0.8 to 1.6 s of accepts, about one
+/// probe timeout of a client at the default initial RTT of 333 ms.
+///
+/// When first flights arrive faster than the loop accepts them, the attempts fill this limit, in
+/// about a second when they arrive at twice the accept rate. From then on quinn drops every new
+/// first Initial without an answer, an honest client's too, for as long as the flood lasts. A
+/// newcomer then gets in on a try with a chance of about the accept rate over the arrival rate, and
+/// once in it waits 0.8 to 1.6 s for its accept. At the connection cap, `Server::admit` answers an
+/// attempt with a Retry, a refusal or an eviction, and it sees only the attempts quinn has made. So
+/// while this many attempts wait, those answers become drops too, for a client that returns with a
+/// Retry token as well.
+///
+/// quinn's default is 65,536. That many attempts hold some 65,536 first datagrams outside the two
+/// buffer limits, about 25 MB of queue that stays after a burst, and the last of them waits 13 to
+/// 26 s, past the resends of its client. A `max_connections` above 4096 lets the clients of a full
+/// server, all connecting again at once after a restart, pass this limit; those past it send their
+/// first flight again. Our own value.
+pub const UNACCEPTED_CONNECTIONS: usize = 4096;
+
+/// What quinn may hold of the datagrams that arrive for one connection attempt before the accept
+/// loop takes it, in bytes, quinn's `incoming_buffer_size`.
+///
+/// Before the accept, quinn routes an Initial or 0-RTT packet that carries the attempt's original
+/// Destination Connection ID to the attempt, and keeps the datagram until the accept hands it to
+/// the connection. A datagram that would take the attempt past this, or all attempts past
+/// [`UNACCEPTED_BUFFER_TOTAL`], is dropped without an answer (quinn-proto 0.11.19
+/// `Endpoint::handle`), and the client sends its data again at its probe timeout, when it reaches
+/// the connection. The first datagram of an attempt is not counted here.
+///
+/// What a client sends before the accept is the rest of its first flight. The largest ClientHello
+/// libssl reads is `hello::MAX_INITIAL_FLIGHT`, 16 KiB of CRYPTO data, which takes about 15 Initial
+/// datagrams of 1200 bytes. With room for that flight sent once more, 30 datagrams of at most 1472
+/// bytes are 44,160 bytes. 64 KiB is the next power of two, and it is also the most the gate's hold
+/// counts for one flight (`gate::HOLD_FLIGHT_BYTES`). Measured at the accept on the loopback of the
+/// dev host: a `bauta` with the ML-DSA pin had buffered at most three datagrams, 3600 bytes, and
+/// with an ECDSA pin none; masque-go, aioquic and sing-box at most one datagram of 1200 to 1350
+/// bytes. quinn's default is 10 MiB. Our own value.
+pub const UNACCEPTED_BUFFER: u64 = 64 * 1024;
+
+/// What quinn may hold of the datagrams that arrive for all connection attempts the accept loop has
+/// not taken, in bytes, quinn's `incoming_buffer_size_total`.
+///
+/// quinn counts a datagram here by its length, which is not what the datagram costs. Each datagram
+/// buffered for an attempt also takes a record in a vector of the attempt, a
+/// `DatagramConnectionEvent` of quinn-proto 0.11.19, at most 208 bytes, the size of the
+/// `ConnectionEvent` that wraps it on a 64-bit target. The vector grows by doubling, so it can have
+/// room for twice the records it holds.
+///
+/// Measured on the dev host with a counting allocator: one attempt, held back from the accept loop,
+/// was sent 64 KiB of 28-byte 0-RTT datagrams, the shortest that reach an attempt whose original
+/// Destination Connection ID has the 20 bytes quinn's client chooses. The heap grew by 432 bytes
+/// and two allocations for each datagram, 15.4 times the bytes this limit counts: the datagram, the
+/// vector's room for 4,096 records spread over 2,340, and a second allocation of 40 bytes. A second
+/// 64 KiB sent to the same attempt added nothing, so [`UNACCEPTED_BUFFER`] held. At that rate 2 MiB
+/// of such datagrams, 74,898 of them, hold about 32 MB of heap.
+///
+/// The worst case is computed and not measured. A client may choose an original Destination
+/// Connection ID of 8 bytes, which makes the datagram 16 bytes, and send 2,049 of them to each of
+/// 64 attempts, so that each vector has room for 4,096 records. Each datagram then holds about 472
+/// bytes, about 29 times its length, and the 131,072 datagrams of 2 MiB hold about 62 MB. At 4 MiB
+/// the two figures would be about 65 MB and 124 MB, and at 16 MiB about 260 MB and 495 MB.
+///
+/// The value is set by memory: 15 to 29 times what it counts, against a need that is small and has
+/// a ceiling. The most an attempt had buffered when it was accepted, measured, was the rest of the
+/// first flight of a `bauta` with the ML-DSA pin, three datagrams of 1200 bytes, 3,600 bytes
+/// ([`UNACCEPTED_BUFFER`]). The most honest attempts wait at once when every client of a full
+/// server connects together, as after a restart: at the default `max_connections` of 256 that is
+/// 256 times 3,600 bytes, about 0.92 MB. 2 MiB is a little more than twice that. Past it, a
+/// datagram is dropped without an answer as at [`UNACCEPTED_BUFFER`], and the client sends it
+/// again. So a `max_connections` above about 580 lets a restart's burst of such flights pass this
+/// limit, and each client whose trailing datagram is dropped waits one retransmission.
+///
+/// Each accept frees what its attempt had buffered, so a peer has to send to keep the limit full.
+/// Spread over the [`UNACCEPTED_CONNECTIONS`] attempts, 2 MiB is 512 bytes for each, and at the
+/// 2,500 to 5,000 accepts a second measured on one CPU (D154) the accepts free 1.3 to 2.6 MB a
+/// second. A peer refills that with 10 to 21 Mbit/s of small datagrams, beside the first flights
+/// that keep the attempts waiting. While it does, an honest client whose trailing datagram finds
+/// the limit full waits one retransmission of that datagram. quinn's default of 100 MiB would take
+/// about 50 times that refill. Our own value.
+pub const UNACCEPTED_BUFFER_TOTAL: u64 = 2 * 1024 * 1024;
+
+const _: () = assert!(UNACCEPTED_BUFFER <= UNACCEPTED_BUFFER_TOTAL);
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_FLOOR < UNAUTHENTICATED_RECEIVE_BUDGET);
 const _: () = assert!(UNAUTHENTICATED_RECEIVE_BUDGET < UNAUTHENTICATED_RECEIVE_TOTAL);
 
