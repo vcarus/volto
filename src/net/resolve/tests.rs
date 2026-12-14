@@ -656,13 +656,19 @@ async fn resolves_localhost() {
 /// local resolver.
 ///
 /// A plain nonexistent name is unusable as a test: resolvers that hijack NXDOMAIN, Surge among them
-/// with its fake-IP range, make it succeed. A name longer than the 255 octets DNS allows is
-/// rejected by the stub resolver before any query goes out, on every platform.
+/// with its fake-IP range, make it succeed. A name with a label longer than the 63 octets DNS
+/// allows is refused by the C library before any query goes out, on macOS, glibc and musl. The
+/// name is the one the integration tests' `unresolvable_host` gives, short enough for
+/// `tunnel::parse_host`, so a request that names it reaches this lookup.
 #[tokio::test]
 async fn a_name_too_long_for_dns_fails_to_resolve() {
-    let label = "a".repeat(60);
-    let host = vec![label; 5].join(".") + ".invalid";
-    assert!(host.len() > 255, "{} octets", host.len());
+    let host = "a".repeat(64) + ".invalid";
+    assert!(
+        host.len() <= crate::tunnel::MAX_HOST_LEN,
+        "{} octets",
+        host.len()
+    );
+    assert!(crate::tunnel::parse_host(&host).is_ok());
 
     let error = real_resolver()
         .lookup(&host, 443)

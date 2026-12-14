@@ -14,8 +14,8 @@ use common::rawstream::{
 };
 use common::{
     ALLOW_PRIVATE, H3Client, IMPATIENT, TIMEOUT, TestServer, closed_udp_address,
-    connect_udp_request, counted_at_least, open_udp_session, open_udp_session_to, respond_to,
-    send_udp_payload, spawn_bursting_udp_target, spawn_flooding_udp_target,
+    connect_udp_request, counted_at_least, open_udp_session, open_udp_session_to, proxy_status,
+    respond_to, send_udp_payload, spawn_bursting_udp_target, spawn_flooding_udp_target,
     spawn_pushing_udp_target, spawn_silent_udp_target, spawn_tagged_udp_target,
     spawn_udp_echo_target, spawn_udp_target, udp_round_trip,
 };
@@ -670,6 +670,32 @@ async fn refuses_a_path_that_is_not_the_connect_udp_template() {
     let response = respond_to(&mut client, request).await;
 
     assert_eq!(response.status, Status::BAD_REQUEST);
+}
+
+/// A host longer than any DNS name or address is refused with 400 as a malformed template, and
+/// the session's setup never starts: no lookup, so no `Proxy-Status`, which every refusal of the
+/// setup carries (`tunnel::MAX_HOST_LEN`).
+#[tokio::test]
+async fn refuses_a_host_longer_than_any_name_in_the_template() {
+    let server = TestServer::start().await;
+    let mut client = H3Client::connect(&server).await;
+
+    let response = respond_to(
+        &mut client,
+        connect_udp_request(server.addr, &"a".repeat(256), 53),
+    )
+    .await;
+
+    assert_eq!(
+        response.status,
+        Status::BAD_REQUEST,
+        "a 256-byte host names nothing, and is refused as malformed"
+    );
+    assert_eq!(
+        proxy_status(&response),
+        None,
+        "the refusal came from the session's setup, not from the host rule"
+    );
 }
 
 #[tokio::test]

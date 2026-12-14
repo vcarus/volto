@@ -1778,6 +1778,60 @@ async fn refuses_an_authority_with_a_stray_bracket() {
     ends_with_no_body(&mut stream, "the 400 for a stray bracket").await;
 }
 
+/// A host longer than any DNS name or address is refused with 400 as a malformed target, and the
+/// tunnel's setup never starts: no lookup, so no `Proxy-Status`, which every refusal of the setup
+/// carries. A 256-byte host in an authority short enough to pass the route is judged by the host
+/// rule both routes share (`tunnel::MAX_HOST_LEN`).
+#[tokio::test]
+async fn refuses_a_host_longer_than_any_name() {
+    let server = TestServer::start().await;
+    let mut client = H3Client::connect(&server).await;
+
+    let authority = format!("{}:443", "a".repeat(256));
+    let (response, mut stream) = send_and_respond(&mut client, connect_request(&authority)).await;
+
+    assert_eq!(
+        response.status,
+        Status::BAD_REQUEST,
+        "a 256-byte host names nothing, and is refused as malformed"
+    );
+    assert_eq!(
+        proxy_status(&response),
+        None,
+        "the refusal came from the tunnel's setup, not from the host rule"
+    );
+    ends_with_no_body(&mut stream, "the 400 for a host longer than any name").await;
+}
+
+/// An authority longer than any target's is refused with 400 before the request takes a tunnel
+/// slot, so the request keeps nothing and opens nothing: on a connection whose one slot is taken,
+/// it is answered 400 and not with the 503 of the tunnel limit (`tcp::MAX_AUTHORITY_LEN`).
+#[tokio::test]
+async fn refuses_an_authority_longer_than_any_target_before_its_slot() {
+    let server = TestServer::start_with(&format!(
+        "[limits]\nmax_targets_per_conn = 1\n{ALLOW_PRIVATE}"
+    ))
+    .await;
+    let target = spawn_echo_target().await;
+    let mut client = H3Client::connect(&server).await;
+    let _holds_the_slot = open_tcp_tunnel(&mut client, &target.to_string()).await;
+
+    let authority = format!("{}:443", "a".repeat(300));
+    let (response, mut stream) = send_and_respond(&mut client, connect_request(&authority)).await;
+
+    assert_eq!(
+        response.status,
+        Status::BAD_REQUEST,
+        "an authority no target can have is refused before the tunnel limit is reached"
+    );
+    assert_eq!(proxy_status(&response), None);
+    ends_with_no_body(
+        &mut stream,
+        "the 400 for an authority longer than any target",
+    )
+    .await;
+}
+
 /// RFC 9114 §4.2: "any message containing connection-specific fields MUST be treated as malformed".
 /// The answer is a 400 rather than a reset, which RFC 9114 §4.1.2 allows.
 ///

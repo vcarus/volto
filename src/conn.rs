@@ -404,8 +404,8 @@ async fn next_request(
 ///
 /// Four phases, in this order, and each may answer the request and end it: the checks on the
 /// message, the credentials, the route, and the connection's tunnel quota. The tunnel the route
-/// names runs once the slot is taken. A request for forward error correction that `fec` takes
-/// leaves before the route ([`Fec::takes`]).
+/// names runs once the slot is taken. A request for forward error correction leaves before the
+/// route, and [`flow`] serves it if `fec` takes it.
 ///
 /// `pending` is held for the task's life, so the drain counts a request whose headers are still
 /// arriving (see [`Pending`]); a flow lets go of it.
@@ -415,16 +415,28 @@ async fn next_request(
 /// A peer that has not authenticated may hold [`crate::quic::INITIAL_BIDI_STREAMS`] of these tasks
 /// on each connection, each one waiting for its headers or for its refusal to be taken, for up to
 /// one idle timeout. So the task's future holds inline only what the wait for the headers needs,
-/// and the rest is boxed. What a request becomes once it has passed [`authenticate`] is in
-/// [`serve`], allocated once for each request that passed and never for one that did not. A
-/// refusal's write is in [`refuse`], allocated only while a refusal is written. With both inline
-/// the future was 6,064 bytes in a release build. `the_request_task_stays_small` holds the size
-/// now.
+/// and the rest is boxed. A tunnel is in [`serve`] and a flow in [`flow`], allocated only for a
+/// request that passed [`authenticate`] and that the route and the tunnel quota accepted. A
+/// refusal's write is in [`refuse`], allocated only while a refusal is written, whether it came
+/// before the credentials check or after it. With all of it inline the future was 6,064 bytes in
+/// a release build. `the_request_task_stays_small` holds the size now.
 ///
 /// Not an `async fn`, so the arguments are kept once, in the future
 /// [`h3api::Resolver::resolve_then`] returns, which says why that matters. The checks between the
 /// two stages run in [`judge`], which is synchronous, so the request and the stream are kept in no
 /// state of the future.
+///
+/// # The request is dropped before any answer
+///
+/// [`judge`] decides every answer that needs the request before the first write, and drops the
+/// request. The answers decided later need none of it: a flow's, after the peer's SETTINGS, and
+/// those of a tunnel's setup, from the target in [`Tunnel`]. No stage holds the request: a refusal
+/// keeps its status and fields, a tunnel keeps its [`Tunnel`], and a flow keeps nothing of it. Each
+/// answer's write waits up to one idle timeout on a peer that grants no stream credit. A decoded
+/// request of one-byte fields at the field-section limit is about 125 KB allocated on macOS (about
+/// 70 KB of requested bytes in `tests/it_bounds.rs`), so requests held across their writes cost
+/// about 137 MB on a connection that used its 1024 streams for parked 200s and 503s. D153 says the
+/// same for the 400 and the 407.
 fn handle_request(
     resolver: h3api::Resolver,
     context: Arc<Context>,
@@ -441,10 +453,13 @@ fn handle_request(
                 drop(context);
                 None
             }
-            Next::Refuse(stream, status, fields) => Some(Box::pin(refuse(
-                context, fec, pending, stream, status, fields,
+            Next::Refuse(slot, stream, status, fields) => Some(Box::pin(refuse(
+                context, fec, pending, slot, stream, status, fields,
             ))),
-            Next::Serve(req, stream) => Some(Box::pin(serve(context, fec, pending, req, stream))),
+            Next::Flow(stream) => Some(Box::pin(flow(context, fec, pending, stream))),
+            Next::Tunnel(slot, target, stream) => {
+                Some(Box::pin(serve(context, fec, pending, slot, target, stream)))
+            }
         };
         async move {
             if let Some(next) = next {
@@ -457,17 +472,21 @@ fn handle_request(
 /// A boxed stage of a request task: its tunnel or flow, or its refusal's write.
 type Stage = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// What becomes of a request once its headers have been read.
+/// What becomes of a request once its headers have been read. None of them holds the request.
 enum Next {
     /// Nothing more: the stream has already been dealt with, or must not be answered.
     Done,
-    /// The request has been dropped, and the stream is answered with this status and these fields.
-    Refuse(h3api::Stream, Status, h3api::Fields),
-    /// The request passed [`authenticate`].
-    Serve(Request, h3api::Stream),
+    /// The stream is answered with this status and these fields. The slot is held until the
+    /// answer's write ends, for a refusal that comes after the slot was taken.
+    Refuse(Option<tunnel::Slot>, h3api::Stream, Status, h3api::Fields),
+    /// The request asked for forward error correction; [`flow`] decides what it gets.
+    Flow(h3api::Stream),
+    /// The request has a tunnel slot, and its tunnel runs.
+    Tunnel(tunnel::Slot, Tunnel, h3api::Stream),
 }
 
-/// Reads the outcome of a request's headers: the checks on the message, then the credentials.
+/// Reads the outcome of a request's headers: the checks on the message, the credentials, and for
+/// a request that passed them, [`admit`]. It drops the request before it returns.
 ///
 /// Synchronous, so the request and the stream it borrows are not kept in [`handle_request`]'s
 /// future.
@@ -491,19 +510,21 @@ fn judge(
 
     // A refusal is decided, the request dropped, and only then the answer written. The write waits
     // up to one idle timeout on a peer that grants no stream credit. A decoded request of one-byte
-    // indexed fields held about 145 KiB, each field a vector entry and two allocations, so 16 held
-    // across their writes kept about 2.3 MB on a connection that had proved nothing (D153).
+    // indexed fields, each field a vector entry and two allocations, is the 125 KB that
+    // `handle_request` gives, so 16 held across their writes kept about 2 MB on a connection that
+    // had proved nothing (D153).
     if let Some(refusal) = refused_as_a_message(&req) {
         refusal.log(stream_id);
         drop(req);
-        return Next::Refuse(stream, Status::BAD_REQUEST, h3api::Fields::new());
+        return Next::Refuse(None, stream, Status::BAD_REQUEST, h3api::Fields::new());
     }
 
     match authenticate(&req, context, &stream) {
-        Verdict::Pass => Next::Serve(req, stream),
+        Verdict::Pass => admit(req, stream, context),
         Verdict::Refuse => {
             drop(req);
             Next::Refuse(
+                None,
                 stream,
                 Status::PROXY_AUTHENTICATION_REQUIRED,
                 auth::challenge_fields(),
@@ -511,6 +532,53 @@ fn judge(
         }
         Verdict::Closed => Next::Done,
     }
+}
+
+/// Decides what a request that passed [`authenticate`] gets: a flow, a refusal from the route or
+/// the tunnel quota, or a tunnel. It writes nothing, and the request is dropped when it returns.
+///
+/// Each check logs its line here, in the order the checks run, and the stage it chooses writes the
+/// answer. So the lines and the answers come in the order they came when each check wrote its own
+/// answer.
+fn admit(mut req: Request, stream: h3api::Stream, context: &Context) -> Next {
+    // Whether the peer's SETTINGS offer forward error correction is read after they arrive, which
+    // may take a while. The request itself is not needed for that.
+    if Fec::asks(&req) {
+        return Next::Flow(stream);
+    }
+
+    let stream_id = stream.id();
+
+    // Before the slot: a request that names no tunnel this server serves is answered without one,
+    // so it is not counted in `tunnels` (D72) and the tunnel limit does not decide its answer.
+    let wanted = match route(&mut req, stream_id) {
+        Ok(wanted) => wanted,
+        Err(status) => return Next::Refuse(None, stream, status, h3api::Fields::new()),
+    };
+
+    // One slot per request, held until this task ends however it ends.
+    let Some(slot) = take_slot(context, stream_id) else {
+        let error = ProxyError::ConnectionLimitReached;
+        return Next::Refuse(None, stream, error.recommended_status(), error.fields());
+    };
+
+    let target = match wanted {
+        Wanted::Tcp(authority) => Tunnel::Tcp(authority),
+        // After the slot, as when the session's setup judged it: a malformed CONNECT-UDP request
+        // at the tunnel limit is answered 503, and its 400 holds the slot until it is written.
+        Wanted::Udp => match udp::target(&req, stream_id) {
+            Some((host, port)) => Tunnel::Udp(host, port),
+            None => {
+                return Next::Refuse(
+                    Some(slot),
+                    stream,
+                    Status::BAD_REQUEST,
+                    h3api::Fields::new(),
+                );
+            }
+        },
+    };
+    Next::Tunnel(slot, target, stream)
 }
 
 /// Writes a refusal [`judge`] decided, with [`tunnel::refuse_with`].
@@ -522,6 +590,7 @@ async fn refuse(
     _context: Arc<Context>,
     _fec: Option<Arc<Fec>>,
     _pending: Pending,
+    _slot: Option<tunnel::Slot>,
     mut stream: h3api::Stream,
     status: Status,
     fields: h3api::Fields,
@@ -529,40 +598,44 @@ async fn refuse(
     tunnel::refuse_with(&mut stream, status, fields).await;
 }
 
-/// Serves a request that has passed [`authenticate`], until its tunnel or its flow ends.
-///
-/// The arguments are in the order in which [`handle_request`] declared them before this was split
-/// from it, so an abort drops them in the same order: the stream, the request, `pending`, `fec`,
-/// then the context.
-async fn serve(
+/// Serves a request for forward error correction until its flow ends, or refuses it with 501 as a
+/// request for any other unknown protocol when the connection does not take it (D139).
+async fn flow(
     context: Arc<Context>,
     fec: Option<Arc<Fec>>,
     pending: Pending,
-    req: Request,
     mut stream: h3api::Stream,
 ) {
     if let Some(fec) = fec
-        && fec.takes(&req, &context).await
+        && Fec::takes(&context).await
     {
         drop(pending);
         fec.serve(stream, &context).await;
         return;
     }
 
-    // Before the slot: a request that names no tunnel this server serves is answered without one,
-    // so it is not counted in `tunnels` (D72) and the tunnel limit does not decide its answer.
-    let Some(wanted) = route(&req, &mut stream).await else {
-        return;
-    };
+    // The 501 `route` gives a `:protocol` this server does not implement, which this one is when
+    // the connection does not take it.
+    unsupported_protocol(stream.id(), fec::PROTOCOL);
+    tunnel::refuse(&mut stream, Status::NOT_IMPLEMENTED).await;
+}
 
-    // One slot per request, held until this task ends however it ends.
-    let Some(_slot) = take_slot(&context, &mut stream).await else {
-        return;
-    };
-
-    match wanted {
-        Tunnel::Tcp(authority) => tunnel::tcp::run(authority, stream, &context).await,
-        Tunnel::Udp => udp::run(&req, stream, &context).await,
+/// Runs a tunnel until it ends.
+///
+/// The arguments are in the order in which [`handle_request`] declared them before this was split
+/// from it, so an abort drops them in the same order: the stream, the slot, `pending`, `fec`, then
+/// the context.
+async fn serve(
+    context: Arc<Context>,
+    _fec: Option<Arc<Fec>>,
+    _pending: Pending,
+    _slot: tunnel::Slot,
+    target: Tunnel,
+    stream: h3api::Stream,
+) {
+    match target {
+        Tunnel::Tcp(authority) => tunnel::tcp::run(&authority, stream, &context).await,
+        Tunnel::Udp(host, port) => udp::run(host, port, stream, &context).await,
     }
 }
 
@@ -732,16 +805,18 @@ struct Fec {
 }
 
 impl Fec {
-    /// Whether `req` is a request for forward error correction from a peer whose SETTINGS offer it.
-    /// Every other request takes the route it took before the key existed, so a request for the
-    /// protocol from any other peer is refused as an unknown protocol (D139).
+    /// Whether `req` is a request for forward error correction: a CONNECT with its `:protocol`.
+    fn asks(req: &Request) -> bool {
+        req.method == h3api::Method::Connect && req.protocol.as_deref() == Some(fec::PROTOCOL)
+    }
+
+    /// Whether a connection with `fec` on takes a request that [`Fec::asks`]: whether the peer's
+    /// SETTINGS offer it. Every other request takes the route it took before the key existed, so a
+    /// request for the protocol from any other peer is refused as an unknown protocol (D139).
     ///
     /// The peer's SETTINGS are waited for within their bound, as a UDP session waits (D119): `bauta`
     /// sends this request only after reading the server's, which follow its own.
-    async fn takes(&self, req: &h3api::Request, context: &Context) -> bool {
-        if req.method != h3api::Method::Connect || req.protocol.as_deref() != Some(fec::PROTOCOL) {
-            return false;
-        }
+    async fn takes(context: &Context) -> bool {
         context.peer_settings.read().await;
         context.peer_settings.fec()
     }
@@ -795,15 +870,15 @@ impl Drop for Open<'_> {
     }
 }
 
-/// Takes one of the connection's tunnel slots, or refuses the request when it has none left.
+/// Takes one of the connection's tunnel slots, or logs the refusal and returns `None` when it has
+/// none left. The caller answers 503 with `ProxyError::ConnectionLimitReached`.
 ///
 /// Taken before any socket is opened, so the limit bounds file descriptors rather than trailing
 /// them.
-async fn take_slot(context: &Context, stream: &mut h3api::Stream) -> Option<tunnel::Slot> {
+fn take_slot(context: &Context, stream_id: u64) -> Option<tunnel::Slot> {
     let Some(slot) = context.quota.acquire() else {
         // Sampled (`crate::logfmt::Sampler`): a connection at its limit answers every further
         // request this way, one HEADERS frame apiece.
-        let stream_id = stream.id();
         let live = context.quota.live();
         match context.limit_refusals.record() {
             Some(refusals) => warn!(
@@ -822,7 +897,6 @@ async fn take_slot(context: &Context, stream: &mut h3api::Stream) -> Option<tunn
                 "connection is at its tunnel limit"
             ),
         }
-        tunnel::refuse_because(stream, ProxyError::ConnectionLimitReached).await;
         return None;
     };
 
@@ -833,21 +907,39 @@ async fn take_slot(context: &Context, stream: &mut h3api::Stream) -> Option<tunn
 }
 
 /// A tunnel this server serves, as a request's method and `:protocol` name it.
-enum Tunnel<'a> {
+enum Wanted {
     /// A TCP tunnel to this `:authority` (RFC 9114 §4.4).
-    Tcp(&'a str),
-    /// A CONNECT-UDP tunnel (RFC 9298).
+    Tcp(Box<str>),
+    /// A CONNECT-UDP tunnel (RFC 9298), whose target is read from the request after the slot.
     Udp,
 }
 
-/// The tunnel an authenticated request's method and `:protocol` name, or `None` once the request
-/// has been answered because they name none this server serves.
-async fn route<'a>(req: &'a Request, stream: &mut h3api::Stream) -> Option<Tunnel<'a>> {
-    let stream_id = stream.id();
+/// What a tunnel keeps of its request, which is dropped before the tunnel's first write.
+enum Tunnel {
+    /// A TCP tunnel to this `:authority`, which its setup parses and its log lines name. It is kept
+    /// for the tunnel's life, and it is at most `tcp::MAX_AUTHORITY_LEN` = 263 bytes, because
+    /// [`route`] refuses a longer one. Its setup holds a copy of the host beside it until the setup
+    /// ends.
+    Tcp(Box<str>),
+    /// A CONNECT-UDP tunnel to this host and port, as `udp::parse_target` read them from the
+    /// request's `:path`. The host is at most `tunnel::MAX_HOST_LEN` = 255 bytes, which
+    /// `udp::target` holds it to, and the setup consumes it: the session keeps none of it.
+    Udp(String, u16),
+}
 
+/// The tunnel an authenticated request's method and `:protocol` name, or the status it is refused
+/// with, once the line of that refusal is logged: they name none this server serves, or a TCP
+/// tunnel's `:authority` is longer than any target's. A TCP tunnel takes the request's
+/// `:authority`.
+fn route(req: &mut Request, stream_id: u64) -> Result<Wanted, Status> {
     match tunnel::route(req) {
-        Route::Tcp => match req.authority.as_deref() {
-            Some(authority) => Some(Tunnel::Tcp(authority)),
+        Route::Tcp => match req.authority.take() {
+            // Before the slot, so that an authority no target can have is kept nowhere: its 400
+            // is written with the request already dropped.
+            Some(authority) if tunnel::tcp::too_long(&authority, stream_id) => {
+                Err(Status::BAD_REQUEST)
+            }
+            Some(authority) => Ok(Wanted::Tcp(authority)),
             None => {
                 // Unreachable: RFC 9114 §4.4 makes a CONNECT request whose `:authority` is missing
                 // malformed, the codec rejects it before `handle_request` is reached, and
@@ -855,21 +947,13 @@ async fn route<'a>(req: &'a Request, stream: &mut h3api::Stream) -> Option<Tunne
                 // rather than asserted, for the reason `udp::run` gives its own unreachable arm: a
                 // panic would take the connection down over a request nobody can send.
                 debug!(stream_id, "CONNECT request without :authority");
-                tunnel::refuse(stream, Status::BAD_REQUEST).await;
-                None
+                Err(Status::BAD_REQUEST)
             }
         },
-        Route::ConnectUdp => Some(Tunnel::Udp),
+        Route::ConnectUdp => Ok(Wanted::Udp),
         Route::UnsupportedProtocol(protocol) => {
-            debug!(
-                stream_id,
-                // A token, cut by `bounded` and still escaped as a `str`, so neither the token
-                // check nor the escaping is relied on alone.
-                protocol = bounded(protocol).as_ref(),
-                "unsupported :protocol"
-            );
-            tunnel::refuse(stream, Status::NOT_IMPLEMENTED).await;
-            None
+            unsupported_protocol(stream_id, protocol);
+            Err(Status::NOT_IMPLEMENTED)
         }
         Route::NotConnect => {
             debug!(
@@ -877,10 +961,20 @@ async fn route<'a>(req: &'a Request, stream: &mut h3api::Stream) -> Option<Tunne
                 method = %req.method,
                 "not a CONNECT request; this server only proxies"
             );
-            tunnel::refuse(stream, Status::NOT_IMPLEMENTED).await;
-            None
+            Err(Status::NOT_IMPLEMENTED)
         }
     }
+}
+
+/// Logs a request whose `:protocol` this server does not implement, before its 501.
+fn unsupported_protocol(stream_id: u64, protocol: &str) {
+    debug!(
+        stream_id,
+        // A token, cut by `bounded` and still escaped as a `str`, so neither the token check nor
+        // the escaping is relied on alone.
+        protocol = bounded(protocol).as_ref(),
+        "unsupported :protocol"
+    );
 }
 
 /// Logs every inbound request at DEBUG, with credentials redacted.

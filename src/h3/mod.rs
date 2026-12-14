@@ -92,8 +92,9 @@ use crate::quicapi;
 ///
 /// The unit is the size formula of RFC 9114 §4.2.2: name plus value plus 32 bytes for each field.
 ///
-/// What a decoded section costs and how long a tunnel keeps it is in D99
-/// (`tests/it_bounds.rs::a_tunnel_holds_its_requests_field_section_for_its_whole_life` weighs it).
+/// What a decoded section costs is in D99. The request task drops the section before the request's
+/// answer is written, and a tunnel keeps only its target
+/// (`tests/it_bounds.rs::a_tunnel_holds_none_of_its_requests_field_section` weighs it).
 pub const MAX_FIELD_SECTION_SIZE: u64 = 64 * 1024;
 
 /// Most encoded frame payload one connection may hold buffered at once, in bytes (D77).

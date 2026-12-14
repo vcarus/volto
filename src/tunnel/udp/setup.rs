@@ -1,11 +1,11 @@
 //! The setup of a CONNECT-UDP session: from the request to a connected target socket and a 200, or
 //! to a refusal.
 //!
-//! [`establish`] checks the message ([`validate`]) and the URI template ([`parse_target`]), claims
-//! the stream's datagrams, admits the target, opens a socket on the first address with a route and
-//! answers the 200. It hands the socket and the claim to [`super::session::Session`]. What the
-//! setup held, the host, the address lists and the other family's lookup, is dropped before the
-//! session starts.
+//! [`target`] checks the message ([`validate`]) and the URI template ([`parse_target`]), so that
+//! the request can be dropped before any answer is written. [`establish`] claims the stream's
+//! datagrams, admits the target, opens a socket on the first address with a route and answers the
+//! 200. It hands the socket and the claim to [`super::session::Session`]. What the setup held, the
+//! host, the address lists and the other family's lookup, is dropped before the session starts.
 
 use percent_encoding::percent_decode_str;
 use tokio::net::UdpSocket;
@@ -19,8 +19,29 @@ use crate::tunnel::Context;
 /// Path prefix of the RFC 9298 §2 default URI template.
 pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 
-/// Validates the request, claims its datagrams, admits the target, opens the socket and answers the
-/// 200, or answers the refusal and returns `None`.
+/// The host and port of a CONNECT-UDP request, or `None` once the reason it is malformed is
+/// logged. The caller answers that with 400.
+///
+/// Synchronous, and it keeps nothing of the request but the two values, so the caller can drop the
+/// request before any answer is written.
+pub(crate) fn target(req: &Request, stream_id: u64) -> Option<(String, u16)> {
+    let path = req.path.as_deref().unwrap_or_default();
+    match validate(req).and_then(|()| parse_target(path, req.query.as_deref())) {
+        Ok(target) => Some(target),
+        Err(reason) => {
+            debug!(
+                stream_id,
+                path = crate::logfmt::bounded(path).as_ref(),
+                reason,
+                "malformed connect-udp request"
+            );
+            None
+        }
+    }
+}
+
+/// Claims the stream's datagrams, admits the target [`target`] read, opens the socket and answers
+/// the 200, or answers the refusal and returns `None`.
 ///
 /// A step of its own so that what the setup holds (the host, the address lists, the other family's
 /// lookup) is dropped before the session starts. `dial` opens the socket to one address:
@@ -38,7 +59,8 @@ pub const WELL_KNOWN_PREFIX: &str = "/.well-known/masque/udp/";
 /// resolution order (D134). The address of the last attempt travels with the error, for the
 /// RFC 9209 `next-hop` parameter.
 pub(super) async fn establish<D, F>(
-    req: &Request,
+    host: String,
+    port: u16,
     stream: &mut Stream,
     ctx: &Context,
     dial: D,
@@ -50,16 +72,6 @@ where
     let stream_id = stream.id();
     // The start of what the established line reports as `setup_ms`.
     let started = tokio::time::Instant::now();
-
-    let path = req.path.as_deref().unwrap_or_default();
-    let (host, port) = match validate(req).and_then(|()| parse_target(path, req.query.as_deref())) {
-        Ok(target) => target,
-        Err(reason) => {
-            debug!(stream_id, path, reason, "malformed connect-udp request");
-            tunnel::refuse(stream, Status::BAD_REQUEST).await;
-            return None;
-        }
-    };
 
     // Claimed before resolution, so the packets a client may send at once (RFC 9298 §5: "A client
     // MAY optimistically start sending UDP packets in HTTP Datagrams before receiving the response

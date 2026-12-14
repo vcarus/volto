@@ -43,7 +43,7 @@
 //! * `budget.rs`: the two per-connection budgets the sessions share, the unanswered-packet
 //!   allowance and the bound on the room in quinn's datagram queue.
 
-use crate::h3api::{Request, Stream};
+use crate::h3api::Stream;
 use crate::tunnel::Context;
 
 mod block;
@@ -55,12 +55,20 @@ mod setup;
 pub use block::RECV_BLOCK_SIZE;
 use session::Session;
 use setup::establish;
+pub(crate) use setup::target;
 pub use setup::{WELL_KNOWN_PREFIX, parse_target, validate};
 
-/// Establishes a UDP tunnel for a `connect-udp` request and runs it.
-pub(crate) async fn run(req: &Request, mut stream: Stream, ctx: &Context) {
-    let Some((socket, inbound)) =
-        establish(req, &mut stream, ctx, crate::net::connected_udp_socket).await
+/// Establishes a UDP tunnel to `host` and `port`, which [`target`] read from a `connect-udp`
+/// request, and runs it.
+pub(crate) async fn run(host: String, port: u16, mut stream: Stream, ctx: &Context) {
+    let Some((socket, inbound)) = establish(
+        host,
+        port,
+        &mut stream,
+        ctx,
+        crate::net::connected_udp_socket,
+    )
+    .await
     else {
         return;
     };

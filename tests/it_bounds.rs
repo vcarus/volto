@@ -27,7 +27,8 @@ mod common;
 mod alloc;
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -36,10 +37,10 @@ use common::rawstream::{
     status_of,
 };
 use common::{
-    ClientStream, H3Client, TIMEOUT, TestServer, auth_section, basic_credentials,
-    client_endpoint_with_transport, close_and_drain, connect_quic, connect_request, finish_connect,
-    open_tcp_tunnel, open_udp_session, send_and_respond, spawn_echo_target, spawn_udp_echo_target,
-    udp_round_trip,
+    ALLOW_PRIVATE, ClientStream, H3Client, RFC_ORDER, TIMEOUT, TestServer, auth_section,
+    basic_credentials, client_endpoint_with_transport, close_and_drain, connect_quic,
+    connect_request, finish_connect, open_tcp_tunnel, open_udp_session, send_and_respond,
+    spawn_echo_target, spawn_udp_echo_target, udp_round_trip,
 };
 use volto::h3api::{FieldValue, Request, Status};
 use volto::quicapi;
@@ -184,7 +185,7 @@ async fn settle(settled: impl Fn(i64) -> bool) {
 }
 
 // ---------------------------------------------------------------------------
-// A request's field section, held for the whole life of its tunnel
+// A request's field section, dropped before its tunnel runs
 // ---------------------------------------------------------------------------
 
 /// Octets in the one padded field value of the widest request.
@@ -205,19 +206,13 @@ const PADDING_VALUE: usize = 65000;
 /// phase is quick.
 const TUNNELS: usize = 64;
 
-/// Live bytes one tunnel's held request may cost, at the widest field section this server accepts.
+/// Live bytes a tunnel opened by the widest request may hold beyond one opened by a bare CONNECT.
 ///
-/// The measured figure on the dev host is 66933 bytes. That is roughly the advertised 64 KiB
-/// section size over again, which is no accident -- RFC 9114 §4.2.2's 32-byte-per-field charge
-/// exists to model exactly the per-field cost of a `Fields`, a vector of 32-byte entries with an
-/// allocation per name.
-///
-/// The ceiling is 128 KiB: well above the measurement, so an allocator or a container that pads
-/// differently does not make this flap, and low enough that a field section held in some *third*
-/// form as well -- the decoded `Vec<Field>` kept alongside the `Fields` it was moved into, say --
-/// fails it. A frame decoder that also kept its payload buffer is such a third form, and against it
-/// this measures 157531 bytes per tunnel.
-const HELD_PER_TUNNEL_CEILING: i64 = 128 * 1024;
+/// The decoded field section is about 65 KiB at the widest request, and that is what this ceiling
+/// keeps out: `conn::handle_request` drops the request before the 200 is written and keeps only its
+/// `:authority`, which is the same in both phases. The ceiling also fails a frame decoder that kept
+/// its payload buffer, which is about 65 KB more per tunnel at [`PADDING_VALUE`].
+const HELD_PER_TUNNEL_CEILING: i64 = 16 * 1024;
 
 /// A CONNECT request as wide as the advertised field-section limit allows.
 fn padded_connect_request(authority: &str) -> Request {
@@ -227,14 +222,13 @@ fn padded_connect_request(authority: &str) -> Request {
     request
 }
 
-/// A tunnel holds its request's decoded field section for as long as it lives.
+/// A tunnel holds none of its request's decoded field section.
 ///
-/// The ledger entry this pins, and the reason it is worth pinning: a decoded request is not
-/// released once the request has been routed. `conn::handle_request` keeps it for the whole life of
-/// the tunnel it opened, so what a field section costs is multiplied not by how many requests are
-/// being *parsed* -- which is what the D77 buffering budget bounds, and it bounds the *encoded*
-/// bytes at 1 MiB per connection -- but by `max_targets_per_conn` tunnels times `max_connections`
-/// connections, for as long as those tunnels carry traffic.
+/// The ledger entry this pins, and the reason it is worth pinning: a request kept for the whole
+/// life of the tunnel it opened multiplies what a field section costs not by how many requests are
+/// being *parsed*, which is what the D77 buffering budget bounds at 1 MiB of *encoded* bytes per
+/// connection, but by `max_targets_per_conn` tunnels times `max_connections` connections, for as
+/// long as those tunnels carry traffic. `conn::handle_request` keeps only the `:authority`.
 ///
 /// Two phases against one server, so everything but the field section cancels: the same number of
 /// tunnels to the same target over an equivalent connection, once with a bare CONNECT and once with
@@ -245,20 +239,22 @@ fn padded_connect_request(authority: &str) -> Request {
 ///
 /// On the dev host (macOS, debug build), 64 tunnels per phase:
 ///
-/// | phase | live bytes with the tunnels open |
-/// |---|---|
-/// | bare CONNECT | 1.90 MiB |
-/// | one 65000-octet field value | 5.98 MiB |
+/// | phase | live bytes with the tunnels open, request kept | request dropped |
+/// |---|---|---|
+/// | bare CONNECT | 2.09 MiB | 2.06 MiB |
+/// | one 65000-octet field value | 6.17 MiB | 2.17 MiB |
 ///
-/// which is about 65 KiB per tunnel for the field section alone, from a request of about 65 KB on
-/// the wire. The wire size is the second thing this weighs: see [`PADDING_VALUE`].
+/// With the request kept, that was 66,960 bytes per tunnel for the field section alone, from a
+/// request of about 65 KB on the wire; with it dropped, 1,887. The wire size is the second thing
+/// this weighs: see [`PADDING_VALUE`].
 #[test]
-fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
+fn a_tunnel_holds_none_of_its_requests_field_section() {
     on_the_scales(async {
         let server = TestServer::start().await;
         let target = spawn_echo_target().await.to_string();
 
         let mut plain_client = H3Client::connect(&server).await;
+        let plain_sent_before = plain_client.quic.stats().udp_tx.bytes;
         let (_plain_tunnels, plain_held) = while_holding(async {
             let mut tunnels = Vec::with_capacity(TUNNELS);
             for _ in 0..TUNNELS {
@@ -267,8 +263,10 @@ fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
             tunnels
         })
         .await;
+        let plain_sent = plain_client.quic.stats().udp_tx.bytes - plain_sent_before;
 
         let mut padded_client = H3Client::connect(&server).await;
+        let padded_sent_before = padded_client.quic.stats().udp_tx.bytes;
         let (_padded_tunnels, padded_held) = while_holding(async {
             let mut tunnels = Vec::with_capacity(TUNNELS);
             for index in 0..TUNNELS {
@@ -285,24 +283,31 @@ fn a_tunnel_holds_its_requests_field_section_for_its_whole_life() {
         })
         .await;
 
-        let per_tunnel = (padded_held - plain_held) / TUNNELS as i64;
+        let padded_sent = padded_client.quic.stats().udp_tx.bytes - padded_sent_before;
 
-        // The floor is what keeps this about anything at all: a server that did not keep the
-        // section would pass the ceiling trivially, and so would a phase that failed to open its
-        // tunnels. A quarter of the ~65 KiB measured per tunnel is clear of any noise between two
-        // otherwise identical phases.
-        assert!(
-            per_tunnel > 16 * 1024,
-            "padded tunnels held only {per_tunnel} bytes more each than bare ones \
-         ({padded_held} against {plain_held} for {TUNNELS} tunnels): the field \
-         section is not reaching the tunnel at all, so this measures nothing"
+        let per_tunnel = (padded_held - plain_held) / TUNNELS as i64;
+        eprintln!(
+            "live with the tunnels open: bare {plain_held} bytes, padded {padded_held} bytes, \
+             {per_tunnel} more per padded tunnel; sent: bare {plain_sent} bytes, padded \
+             {padded_sent} bytes"
         );
 
+        // The padding went out: the padded phase sent at least the padding of every request more
+        // than the bare one. Each request is one HEADERS frame whose length counts the padding, and
+        // the server answers only once it has read the whole frame, so every 200 of that phase
+        // came after the server had read its padding. A ceiling met here is not met by a request
+        // that lost its padding on the way.
+        assert!(
+            padded_sent >= plain_sent + (TUNNELS * PADDING_VALUE) as u64,
+            "the padded phase sent {padded_sent} bytes against {plain_sent} for the bare one, \
+             less than the {TUNNELS} x {PADDING_VALUE} bytes of padding more: the padding did not \
+             go out"
+        );
         assert!(
             per_tunnel < HELD_PER_TUNNEL_CEILING,
-            "each tunnel holds {per_tunnel} bytes of decoded request for its whole \
-         life, past the {HELD_PER_TUNNEL_CEILING} this server accounts for \
-         ({padded_held} against {plain_held} for {TUNNELS} tunnels)"
+            "each tunnel opened by the widest request holds {per_tunnel} bytes more than one \
+             opened by a bare CONNECT, past the {HELD_PER_TUNNEL_CEILING} of a tunnel that has \
+             dropped its request ({padded_held} against {plain_held} for {TUNNELS} tunnels)"
         );
     });
 }
@@ -320,8 +325,17 @@ const AGE_FIELDS: usize = 1780;
 /// The decoded request is some 70 KB of requested bytes at [`AGE_FIELDS`], and that is what this
 /// ceiling keeps out: the order in `conn::handle_request` reaches the verdict, drops the request
 /// and only then writes the answer. What a refusal still holds is its stream and the answer it is
-/// writing, a few KB.
-const HELD_PER_REFUSAL_CEILING: i64 = 24 * 1024;
+/// writing. Measured on the dev host (macOS, debug build): 4,500 to 5,000 bytes for a 400, a 407,
+/// a 501 and a 503. The ceiling is 12 KiB: about 2.5 times that, so a different allocator or a
+/// slightly larger stream does not make it flap, and a sixth of the request held fails it.
+const HELD_PER_REFUSAL_CEILING: i64 = 12 * 1024;
+
+/// Live bytes one request whose 200 waits may leave on the scales.
+///
+/// More than a refusal holds, because its tunnel has connected: the target socket and the tunnel's
+/// task are on the scales too. Measured on the dev host (macOS, debug build): about 9,800 bytes.
+/// The ceiling is 16 KiB, about 1.7 times that, which a quarter of the request held fails.
+const HELD_PER_PARKED_200_CEILING: i64 = 16 * 1024;
 
 /// The connection receive window of a peer that takes no answer: the 21 bytes the server's three
 /// unidirectional streams open with (the 19-byte SETTINGS preface and the two QPACK stream types).
@@ -330,14 +344,69 @@ const HELD_PER_REFUSAL_CEILING: i64 = 24 * 1024;
 /// preface the same window has to admit.
 const DEAF_CONNECTION_WINDOW: u32 = 21;
 
-/// A HEADERS frame of a CONNECT with [`AGE_FIELDS`] `age: 0` fields after `extra`.
-fn many_fielded_request(extra: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let head = [
-        (b":method".as_slice(), b"CONNECT".as_slice()),
-        (b":authority", b"localhost:443"),
-    ];
+/// The pseudo-header fields of a classic CONNECT to `authority`.
+fn connect_head(authority: &str) -> Vec<(&[u8], &[u8])> {
+    vec![
+        (b":method", b"CONNECT"),
+        (b":authority", authority.as_bytes()),
+    ]
+}
+
+/// A HEADERS frame of `head`, then `extra`, then [`AGE_FIELDS`] `age: 0` fields.
+fn many_fielded_request(head: &[(&[u8], &[u8])], extra: &[(&[u8], &[u8])]) -> Vec<u8> {
     let ages = std::iter::repeat_n((b"age".as_slice(), b"0".as_slice()), AGE_FIELDS);
-    headers_frame(head.into_iter().chain(extra.iter().copied()).chain(ages))
+    headers_frame(
+        head.iter()
+            .copied()
+            .chain(extra.iter().copied())
+            .chain(ages),
+    )
+}
+
+/// A connection of a peer that takes no answer: it grants [`DEAF_CONNECTION_WINDOW`].
+async fn deaf_peer(server: &TestServer) -> (quicapi::Endpoint, quicapi::Connection) {
+    let mut transport = quicapi::TransportConfig::default();
+    transport.receive_window(DEAF_CONNECTION_WINDOW.into());
+    let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
+    let connection = finish_connect(&endpoint, server.addr)
+        .await
+        .expect("the handshake");
+    (endpoint, connection)
+}
+
+/// Opens `count` request streams on `connection` and sends each a [`many_fielded_request`].
+async fn send_many_fielded(
+    connection: &quicapi::Connection,
+    count: usize,
+    head: &[(&[u8], &[u8])],
+    extra: &[(&[u8], &[u8])],
+) -> Vec<(quicapi::SendStream, quicapi::RecvStream)> {
+    let mut streams = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
+        send.write_all(&many_fielded_request(head, extra))
+            .await
+            .expect("send a request");
+        streams.push((send, recv));
+    }
+    streams
+}
+
+/// Waits until the server has stopped each of `streams` with H3_NO_ERROR, which it does just before
+/// it writes a refusal.
+async fn wait_for_refusals(streams: &[(quicapi::SendStream, quicapi::RecvStream)]) {
+    for (index, (send, _)) in streams.iter().enumerate() {
+        let stopped = tokio::time::timeout(TIMEOUT, send.stopped())
+            .await
+            .unwrap_or_else(|_| panic!("request {index} was never refused"));
+        // The stop a refusal sends before its answer. A request the server refused before it was
+        // decoded, which holds nothing, is stopped with another code or reset.
+        assert_eq!(
+            stopped.ok().flatten().map(|code| code.into_inner()),
+            Some(H3_NO_ERROR),
+            "request {index} was not stopped the way a refusal stops it"
+        );
+    }
 }
 
 /// A peer that takes no answer, the request streams it opened, and what was left live per request
@@ -349,48 +418,58 @@ struct Refused {
     per_request: i64,
 }
 
+/// The pseudo-header fields of an extended CONNECT whose `:protocol` this server does not
+/// implement, which is refused with 501 after the credentials check and before any tunnel slot.
+const UNKNOWN_PROTOCOL: [(&[u8], &[u8]); 5] = [
+    (b":method", b"CONNECT"),
+    (b":protocol", b"x-unknown"),
+    (b":scheme", b"https"),
+    (b":authority", b"localhost:443"),
+    (b":path", b"/"),
+];
+
+/// Sends one request refused with 501 on `connection` and waits for its refusal, outside any
+/// window.
+///
+/// On a server with no users the first request to pass the credentials check raises the
+/// connection's request-stream allowance to the configured one, and quinn reserves a slot for each
+/// stream of it at that moment. That is the connection's cost, paid once, and a window that
+/// weighs the requests after it must not count it.
+async fn first_request_passed(
+    connection: &quicapi::Connection,
+) -> Vec<(quicapi::SendStream, quicapi::RecvStream)> {
+    let primer = send_many_fielded(connection, 1, &UNKNOWN_PROTOCOL, &[]).await;
+    wait_for_refusals(&primer).await;
+    primer
+}
+
 /// Sends `count` requests that `extra` completes on a connection of a peer that takes no answer,
 /// waits until the server has stopped each stream with H3_NO_ERROR, which it does just before it
 /// writes a refusal, and returns what was left live per request. Each request is encoded inside the
-/// window, so the client's copies cancel out.
+/// window, so the client's copies cancel out. With `primed`, [`first_request_passed`] runs first.
 async fn refused_and_waiting(
     server: &TestServer,
+    primed: bool,
     count: usize,
+    head: &[(&[u8], &[u8])],
     extra: &[(&[u8], &[u8])],
 ) -> Refused {
-    let mut transport = quicapi::TransportConfig::default();
-    transport.receive_window(DEAF_CONNECTION_WINDOW.into());
-    let endpoint = client_endpoint_with_transport(&server.ca, &["h3"], transport);
-    let connection = finish_connect(&endpoint, server.addr)
-        .await
-        .expect("the handshake");
+    let (endpoint, connection) = deaf_peer(server).await;
+    let primer = if primed {
+        first_request_passed(&connection).await
+    } else {
+        Vec::new()
+    };
 
-    let (streams, held) = while_holding(async {
-        let mut streams = Vec::with_capacity(count);
-        for _ in 0..count {
-            let (mut send, recv) = connection.open_bi().await.expect("open a request stream");
-            send.write_all(&many_fielded_request(extra))
-                .await
-                .expect("send a request");
-            streams.push((send, recv));
-        }
-        for (index, (send, _)) in streams.iter().enumerate() {
-            let stopped = tokio::time::timeout(TIMEOUT, send.stopped())
-                .await
-                .unwrap_or_else(|_| panic!("request {index} was never refused"));
-            // The stop a refusal sends before its answer. A request the server refused before it
-            // was decoded, which holds nothing, is stopped with another code or reset.
-            assert_eq!(
-                stopped.ok().flatten().map(|code| code.into_inner()),
-                Some(H3_NO_ERROR),
-                "request {index} was not stopped the way a refusal stops it"
-            );
-        }
+    let (mut streams, held) = while_holding(async {
+        let streams = send_many_fielded(&connection, count, head, extra).await;
+        wait_for_refusals(&streams).await;
         // The client's copies of what it sent are freed once they are acknowledged.
         settle(|live| live < count as i64 * HELD_PER_REFUSAL_CEILING).await;
         streams
     })
     .await;
+    streams.extend(primer);
     Refused {
         _endpoint: endpoint,
         connection,
@@ -458,7 +537,14 @@ fn a_refused_request_is_dropped_before_its_answer_waits() {
         // A connection-specific field: 400 before any credential is read, on every request stream
         // the handshake allows.
         let server_400 = TestServer::start_with(&auth).await;
-        let mut refused_400 = refused_and_waiting(&server_400, 16, &[(b"keep-alive", b"x")]).await;
+        let mut refused_400 = refused_and_waiting(
+            &server_400,
+            false,
+            16,
+            &connect_head("localhost:443"),
+            &[(b"keep-alive", b"x")],
+        )
+        .await;
         let per_400 = refused_400.per_request;
 
         // Wrong credentials: 407, four times, which the default `max_auth_failures` of 5 allows
@@ -467,7 +553,9 @@ fn a_refused_request_is_dropped_before_its_answer_waits() {
         let credentials = basic_credentials("user", "wrong");
         let mut refused_407 = refused_and_waiting(
             &server_407,
+            false,
             4,
+            &connect_head("localhost:443"),
             &[(b"proxy-authorization", credentials.as_bytes())],
         )
         .await;
@@ -484,6 +572,164 @@ fn a_refused_request_is_dropped_before_its_answer_waits() {
         assert!(
             per_407 < HELD_PER_REFUSAL_CEILING,
             "each request refused with 407 left {per_407} bytes live while its answer waited, \
+             past the {HELD_PER_REFUSAL_CEILING} of a refusal that has dropped its request"
+        );
+    });
+}
+
+/// The tunnel slots of the server in [`a_request_is_dropped_before_its_200_or_503_waits`], and the
+/// requests each of its two phases sends.
+const PARKED: usize = 16;
+
+/// A TCP target that accepts every connection and holds it, and the count of what it accepted.
+async fn counting_target() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the target");
+    let addr = listener.local_addr().expect("the target's address");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        let mut held = Vec::with_capacity(PARKED);
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+            counted.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    (addr, accepted)
+}
+
+/// A request that has passed the credentials check is dropped before its 200 is written, and one
+/// refused at the tunnel limit before its 503 is written. A peer that grants no window to take
+/// either answer holds no decoded request on the server for the idle timeout the write may wait.
+///
+/// One server with [`PARKED`] tunnel slots and the 200 after the connect (`answer_before_connect =
+/// false`), and one connection of a peer that takes no answer. The first phase sends [`PARKED`]
+/// requests to a target that accepts them: each takes a slot, its target accepts, and its 200
+/// waits. The count of accepts is the sign that every request has reached its 200. The second
+/// phase sends [`PARKED`] more, and each is refused at the tunnel limit while the first phase's
+/// tunnels hold every slot. The first phase's tunnels stay open across the second reading, so
+/// nothing they hold or free falls inside the second window. The connection's first request passes
+/// before either window ([`first_request_passed`]).
+///
+/// Measured on the dev host (macOS, debug build): with the request held across the write, about
+/// 82,800 bytes were left live for each parked 200 and 82,100 for each parked 503; with the request
+/// dropped first, about 9,800 and 4,600. A parked 200 holds more than a 503 because its tunnel has
+/// connected: the target socket and the tunnel's task are on the scales too.
+#[test]
+fn a_request_is_dropped_before_its_200_or_503_waits() {
+    on_the_scales(async {
+        let server = TestServer::start_with(&format!(
+            "[limits]\nmax_targets_per_conn = {PARKED}\n{RFC_ORDER}{ALLOW_PRIVATE}"
+        ))
+        .await;
+        let (target, accepted) = counting_target().await;
+        let authority = target.to_string();
+        let head = connect_head(&authority);
+        let (endpoint, connection) = deaf_peer(&server).await;
+        let primer = first_request_passed(&connection).await;
+
+        let (mut streams, held_200) = while_holding(async {
+            let streams = send_many_fielded(&connection, PARKED, &head, &[]).await;
+            let deadline = Instant::now() + TIMEOUT;
+            while accepted.load(Ordering::Relaxed) < PARKED && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                accepted.load(Ordering::Relaxed),
+                PARKED,
+                "the target did not accept every tunnel"
+            );
+            // The client's copies of what it sent are freed once they are acknowledged.
+            settle(|live| live < PARKED as i64 * HELD_PER_PARKED_200_CEILING).await;
+            streams
+        })
+        .await;
+
+        let (refused, held_503) = while_holding(async {
+            let streams = send_many_fielded(&connection, PARKED, &head, &[]).await;
+            wait_for_refusals(&streams).await;
+            settle(|live| live < PARKED as i64 * HELD_PER_REFUSAL_CEILING).await;
+            streams
+        })
+        .await;
+        streams.extend(refused);
+        streams.extend(primer);
+
+        let per_200 = held_200 / PARKED as i64;
+        let per_503 = held_503 / PARKED as i64;
+        eprintln!("left live per parked answer: 200 {per_200} bytes, 503 {per_503} bytes");
+
+        Refused {
+            _endpoint: endpoint,
+            connection,
+            streams,
+            per_request: 0,
+        }
+        .assert_the_answers_waited("200 or 503")
+        .await;
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            PARKED,
+            "a request past the tunnel limit reached the target"
+        );
+        assert!(
+            per_200 < HELD_PER_PARKED_200_CEILING,
+            "each request whose 200 waited left {per_200} bytes live, past the \
+             {HELD_PER_PARKED_200_CEILING} of an answer that has dropped its request"
+        );
+        assert!(
+            per_503 < HELD_PER_REFUSAL_CEILING,
+            "each request refused at the tunnel limit left {per_503} bytes live while its 503 \
+             waited, past the {HELD_PER_REFUSAL_CEILING} of an answer that has dropped its request"
+        );
+    });
+}
+
+/// A request refused with 501 for a `:protocol` this server does not implement, and a CONNECT-UDP
+/// request refused with 400 for a `:path` that is not the template, are dropped before their
+/// answers are written.
+///
+/// The 501 comes before the request takes a tunnel slot. The 400 comes after, and its write holds
+/// the slot. Each path has a server of its own, as in
+/// [`a_refused_request_is_dropped_before_its_answer_waits`].
+///
+/// The connection's first request passes outside the window ([`first_request_passed`]).
+///
+/// Measured on the dev host (macOS, debug build): with the request held across the write, about
+/// 82,100 bytes were left live for each 501 and 82,000 for each 400; with this order, about 4,600
+/// and 4,500.
+#[test]
+fn a_request_refused_by_its_route_or_its_template_is_dropped_before_its_answer_waits() {
+    on_the_scales(async {
+        let server_501 = TestServer::start().await;
+        let mut refused_501 =
+            refused_and_waiting(&server_501, true, 16, &UNKNOWN_PROTOCOL, &[]).await;
+        let per_501 = refused_501.per_request;
+
+        let server_400 = TestServer::start().await;
+        let not_the_template: [(&[u8], &[u8]); 5] = [
+            (b":method", b"CONNECT"),
+            (b":protocol", b"connect-udp"),
+            (b":scheme", b"https"),
+            (b":authority", b"localhost:443"),
+            (b":path", b"/not-the-template/"),
+        ];
+        let mut refused_400 =
+            refused_and_waiting(&server_400, true, 16, &not_the_template, &[]).await;
+        let per_400 = refused_400.per_request;
+        eprintln!("left live per refused request: 501 {per_501} bytes, 400 {per_400} bytes");
+
+        refused_501.assert_the_answers_waited("501").await;
+        refused_400.assert_the_answers_waited("400").await;
+        assert!(
+            per_501 < HELD_PER_REFUSAL_CEILING,
+            "each request refused with 501 left {per_501} bytes live while its answer waited, \
+             past the {HELD_PER_REFUSAL_CEILING} of a refusal that has dropped its request"
+        );
+        assert!(
+            per_400 < HELD_PER_REFUSAL_CEILING,
+            "each malformed CONNECT-UDP request left {per_400} bytes live while its 400 waited, \
              past the {HELD_PER_REFUSAL_CEILING} of a refusal that has dropped its request"
         );
     });

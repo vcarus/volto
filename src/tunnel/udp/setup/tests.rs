@@ -116,9 +116,10 @@ async fn the_other_familys_address_the_policy_refuses_is_not_dialled() {
     );
     let mut request = connect_udp_request();
     request.path = Some("/.well-known/masque/udp/example.test/443/".into());
+    let (host, port) = target(&request, stream.id()).expect("a well-formed request");
     let dialled = std::cell::RefCell::new(Vec::new());
 
-    let session = establish(&request, &mut stream, &ctx, |address| {
+    let session = establish(host, port, &mut stream, &ctx, |address| {
         dialled.borrow_mut().push(address);
         std::future::ready(Err::<UdpSocket, _>(std::io::Error::from(
             std::io::ErrorKind::NetworkUnreachable,

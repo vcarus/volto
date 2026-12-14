@@ -109,6 +109,16 @@ pub(crate) fn parse_port(text: &str) -> Result<u16, &'static str> {
     }
 }
 
+/// The longest host a target may name, in bytes, without the brackets of an IPv6 literal.
+///
+/// Our rule. A DNS name is at most 255 octets, and an address literal is far shorter, so a longer
+/// host can name nothing: `getaddrinfo` refuses it without a query. RFC 3986 §3.2.2 asks the same
+/// of a URI's producer: "URI producers should use names that conform to the DNS syntax, even when
+/// use of DNS is not immediately apparent, and should limit these names to no more than 255
+/// characters in length." Refused as malformed, such a request costs no lookup, and the tunnel's
+/// setup never keeps a host of the field section's size.
+pub(crate) const MAX_HOST_LEN: usize = 255;
+
 /// Judges a host the way both routes must, and gives back the host to dial.
 ///
 /// `host` is what the route has cut out of its own syntax: the part of a CONNECT authority before
@@ -155,6 +165,7 @@ pub(crate) fn parse_port(text: &str) -> Result<u16, &'static str> {
 ///   the template route decodes once, as RFC 9298 §3.1 asks ("decodes their percent-encoding").
 ///   Neither RFC says what a "%" still in the host after that stands for, so both routes refuse it
 ///   rather than guess.
+/// * **At most [`MAX_HOST_LEN`] bytes.** Our rule, and that constant says why.
 ///
 /// A trailing dot is a reg-name character and stays: RFC 3986 §3.2.2 says the rightmost label of a
 /// fully qualified name "may be followed by a single "."". What the name resolves to, and whether
@@ -173,6 +184,9 @@ pub(crate) fn parse_host(host: &str) -> Result<&str, &'static str> {
     };
     if literal.is_empty() {
         return Err("empty host");
+    }
+    if literal.len() > MAX_HOST_LEN {
+        return Err("host is longer than any name or address");
     }
 
     if bracketed || literal.contains(':') {
@@ -251,6 +265,27 @@ mod tests {
                 .append(name, FieldValue::from_static("anything"));
             assert_eq!(connection_specific_field(&request), Some(name), "{name}");
         }
+    }
+
+    /// A host of [`MAX_HOST_LEN`] bytes is accepted on both routes and one byte more is refused on
+    /// both, and the longest authority that can name a target is `tcp::MAX_AUTHORITY_LEN` long.
+    #[test]
+    fn a_host_is_at_most_max_host_len_bytes_on_both_routes() {
+        let longest = "a".repeat(MAX_HOST_LEN);
+        let over = "a".repeat(MAX_HOST_LEN + 1);
+        let template = |host: &str| format!("{}{host}/53/", udp::WELL_KNOWN_PREFIX);
+
+        assert_eq!(parse_host(&longest), Ok(longest.as_str()));
+        assert!(parse_host(&over).is_err());
+        assert!(tcp::split_authority(&format!("{longest}:65535")).is_ok());
+        assert!(tcp::split_authority(&format!("{over}:1")).is_err());
+        assert!(udp::parse_target(&template(&longest), None).is_ok());
+        assert!(udp::parse_target(&template(&over), None).is_err());
+        assert_eq!(
+            format!("[{longest}]:65535").len(),
+            tcp::MAX_AUTHORITY_LEN,
+            "a host of the longest length in brackets, with the longest port"
+        );
     }
 
     /// Every host shape, spelled once for each route, gets one answer from both parsers: the same

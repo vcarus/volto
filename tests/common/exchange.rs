@@ -19,12 +19,14 @@ pub fn connect_request(authority: &str) -> Request {
 
 /// A hostname no resolver anywhere can answer for.
 ///
-/// Five 60-octet labels and `.invalid`: 5*60 + 4 dots + 8 = 312 octets, past the 255 DNS allows, so
-/// the stub resolver refuses it locally and no NXDOMAIN-hijacking resolver can answer it (D16).
-/// `volto::net`'s unit test uses the same name.
+/// One 64-octet label and `.invalid`: 64 + 8 = 72 octets. A DNS label is at most 63 octets, so the
+/// C library refuses the name with `EAI_NONAME` before it sends a query (seen on macOS, glibc and
+/// musl), and no NXDOMAIN-hijacking resolver can answer it (D16). At 72 octets it is under
+/// `MAX_HOST_LEN`, so the server takes it as a host and the request reaches the lookup. A name
+/// over 255 octets is refused as malformed before any lookup. `volto::net`'s unit test uses the
+/// same name.
 pub fn unresolvable_host() -> String {
-    let label = "a".repeat(60);
-    vec![label; 5].join(".") + ".invalid"
+    "a".repeat(64) + ".invalid"
 }
 
 /// A field value from text a test authored.

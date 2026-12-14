@@ -356,8 +356,8 @@ async fn a_failed_setup_carries_the_times_the_client_waited() {
     assert_eq!(numeric_field(&unreachable, "attempts"), 1, "{unreachable}");
 
     // A name of this test's own, so the line found is not the other record test's: as
-    // `unresolvable_host`, too long for any resolver to be asked.
-    let unresolvable = vec!["b".repeat(60); 5].join(".") + ".invalid";
+    // `unresolvable_host`, a label too long for any resolver to be asked.
+    let unresolvable = "b".repeat(64) + ".invalid";
     let response = respond_to(&mut client, connect_request(&format!("{unresolvable}:443"))).await;
     assert_eq!(response.status, Status::BAD_GATEWAY);
     let unresolved = buffer

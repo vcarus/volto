@@ -88,7 +88,12 @@ where
     let (host, port) = match split_authority(authority) {
         Ok(target) => target,
         Err(reason) => {
-            debug!(stream_id, authority, reason, "malformed CONNECT authority");
+            debug!(
+                stream_id,
+                authority = crate::logfmt::bounded(authority).as_ref(),
+                reason,
+                "malformed CONNECT authority"
+            );
             tunnel::refuse(stream, Status::BAD_REQUEST).await;
             return None;
         }
@@ -306,6 +311,29 @@ fn end_after_the_200(stream: &mut Stream, failure: &tunnel::Unreachable) {
 /// The debug line for one address that failed to accept, or that was still in flight when the
 /// connect budget ended. Other addresses may be in flight beside it, or start after it (D128).
 const CONNECT_FAILED: &str = "target address unreachable";
+
+/// The longest `:authority` that can name a target, in bytes: a host of [`tunnel::MAX_HOST_LEN`]
+/// bytes in brackets, the colon, and a port of five digits, the most `tunnel::parse_port` takes.
+///
+/// A longer authority is refused before its request takes a tunnel slot ([`too_long`]), so a
+/// tunnel never keeps more of its request than this.
+pub(crate) const MAX_AUTHORITY_LEN: usize = tunnel::MAX_HOST_LEN + "[]".len() + ":".len() + 5;
+
+/// Whether `authority` is longer than [`MAX_AUTHORITY_LEN`], once the line of a malformed authority
+/// is logged for it. The caller answers 400, as [`establish`] answers every other malformed
+/// authority.
+pub(crate) fn too_long(authority: &str, stream_id: u64) -> bool {
+    if authority.len() <= MAX_AUTHORITY_LEN {
+        return false;
+    }
+    debug!(
+        stream_id,
+        authority = crate::logfmt::bounded(authority).as_ref(),
+        reason = "authority is longer than any target",
+        "malformed CONNECT authority"
+    );
+    true
+}
 
 /// Splits a CONNECT `:authority` into host and port.
 ///

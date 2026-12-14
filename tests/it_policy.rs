@@ -725,9 +725,9 @@ async fn udp_ports_123_and_53_are_reachable_by_default() {
 /// A name that cannot be resolved is the proxy's problem to report, not the client's fault: 502
 /// with `dns_error`, not 400 (decision D9).
 ///
-/// The name `common::unresolvable_host` builds, which is longer than the 255 octets DNS permits, so
-/// the stub resolver rejects it locally. Why a merely nonexistent name would not do is written on
-/// that helper (D16).
+/// The name `common::unresolvable_host` builds, whose label is longer than the 63 octets DNS
+/// permits, so the C library rejects it locally. Why a merely nonexistent name would not do is
+/// written on that helper (D16).
 #[tokio::test]
 async fn an_unresolvable_target_is_a_bad_gateway() {
     let server = TestServer::start_with(ALLOW_PRIVATE).await;
