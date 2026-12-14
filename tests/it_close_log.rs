@@ -121,7 +121,7 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
         assert_eq!(
             field_names(record),
             RECORD_FIELDS,
-            "the record line carries `remote` and the nine readings in order: {record}"
+            "the record line carries `remote` and the ten readings in order: {record}"
         );
         // A tunnel that echoes seven bytes never has more to send than its window lets out, so no
         // time is counted, at the floor or above it. The values are numbers under `bbr`, the
@@ -142,6 +142,10 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
                 "a mean over no time has no value; line was:\n{record}"
             );
         }
+        // The count of samples set aside is a number, which `numeric_field` checks. Its value is
+        // not asserted: the client's close, which acknowledges the echo, can come later than the
+        // rule's limit when the host is busy, and then one sample is set aside.
+        numeric_field(record, RECORD_FIELDS[10]);
         // Every setup on this connection succeeded.
         for field in ["failed_resolves", "failed_connects", "failed_setup_ms"] {
             assert_eq!(
@@ -579,8 +583,9 @@ const CLOSE_FIELDS: [&str; 16] = [
 ];
 
 /// The fields of the DEBUG line `controller record at close`, in order: `remote`, the four counts,
-/// then the five readings that are means or a highest value.
-const RECORD_FIELDS: [&str; 10] = [
+/// then the five readings that are means or a highest value, then the samples that were no reading
+/// after a silence.
+const RECORD_FIELDS: [&str; 11] = [
     "remote",
     "window_limited_ms",
     "window_floor_ms",
@@ -591,4 +596,5 @@ const RECORD_FIELDS: [&str; 10] = [
     "base_loss_mean_ppm",
     "base_loss_peak_ppm",
     "gain_mean_permille",
+    "silence_samples",
 ];

@@ -371,6 +371,33 @@ impl Sim {
     /// before the frame. Then come `Controller::on_end_acks`, with in-flight data after the
     /// acknowledged packets and before the lost ones, the RTT update, and `detect_lost_packets`.
     pub(super) fn ack_batch(&mut self, now: u64) {
+        if let Some(o) = self.sc.outage.filter(|o| o.both && !o.in_probe) {
+            let (from, to) = (nanos(o.at), nanos(o.at + o.length));
+            if now >= from && now < to {
+                // The ACKs of the span are lost; the receiver's first ACK after it covers them.
+                let release = self.batch_time(to + self.sc.path_rtt(to) / 2);
+                for entry in self.sender.pending.iter_mut() {
+                    if entry.1 > now {
+                        break;
+                    }
+                    entry.1 = release;
+                }
+                return;
+            }
+        }
+        if self.sc.ack_loss > 0.0
+            && to_f64(mix(self.sc.seed ^ now.wrapping_mul(0x9E37_79B9)) % 1_000_000) / 1e6
+                < self.sc.ack_loss
+        {
+            let next = self.batch_time(now + 1);
+            for entry in self.sender.pending.iter_mut() {
+                if entry.1 > now {
+                    break;
+                }
+                entry.1 = next;
+            }
+            return;
+        }
         let at = self.at(now);
         let srtt = self.sender.rtt.get();
         let mut largest = None;

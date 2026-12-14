@@ -277,6 +277,12 @@ impl Sim {
 pub(super) fn run(name: &str, sc: Scenario, series: bool) -> Report {
     let r = Sim::new(sc).run();
     let mode = if sc.before { "before" } else { "after" };
+    if r.record.silence_samples > 0 {
+        println!(
+            "{name} {mode} seed {}: samples after a silence {}",
+            sc.seed, r.record.silence_samples
+        );
+    }
     // A run that stopped before the measurement span has no means.
     let f = |x: f64, places: usize| {
         if r.span_empty {

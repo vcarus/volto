@@ -68,7 +68,7 @@ mod test_support;
 use base_loss::Closed;
 use base_loss::{BaseLoss, READING_PACKETS};
 use gain::{Gain, WINDOW_PACKETS};
-use min_rtt::{LowSamples, Probe};
+use min_rtt::{Arrivals, LowSamples, Probe};
 use rate::{DeliveryRate, Sample};
 use record::Counted;
 pub(crate) use record::Record;
@@ -154,6 +154,7 @@ impl ControllerFactory for BbrConfig {
             gain: Gain::default(),
             base: BaseLoss::default(),
             probe_due: false,
+            acks: Arrivals::default(),
             repeat: false,
             confirm: None,
             #[cfg(test)]
@@ -207,6 +208,8 @@ pub(crate) struct Bbr {
     /// `repeat`, and when `confirm` runs out. The rules of these three fields are in the [`probes`]
     /// documentation (D117).
     probe_due: bool,
+    /// When the latest ACK batches arrived, for the rule on a sample after a silence (`min_rtt.rs`).
+    acks: Arrivals,
     /// Whether the early probe repeats: set with `probe_due` at the end of a startup. Cleared once
     /// a reading is kept, when a probe closes short having counted under a quarter of
     /// [`READING_PACKETS`] or with its carry under [`base_loss::EARLY_PROBE_PPM`] lost, and when a
@@ -274,6 +277,7 @@ impl Bbr {
         // app-limited and its low samples do not lower the estimate.
         let probing = self.probe.is_some();
         self.rate.on_ack(sent, bytes, app_limited || probing);
+        self.acks.on_ack(now, srtt, rtt);
         self.on_rtt_sample(now, rtt, app_limited);
     }
 

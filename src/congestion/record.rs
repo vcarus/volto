@@ -62,6 +62,9 @@ pub(crate) struct Record {
     /// The sum over counted intervals of the steady gain in per mille times the interval in
     /// microseconds.
     pub(super) gain: u128,
+    /// The RTT samples that waited out a silence and were no reading (`min_rtt.rs`). Counted for
+    /// every sample, not per interval.
+    pub(super) silence_samples: u64,
 }
 
 /// One sample interval that [`Record`]'s rule lets in.
@@ -92,9 +95,10 @@ impl Record {
     ///
     /// `remote` is the `remote` of the connection's close line, which the caller writes after this
     /// one, so a reader joins the two on it. The four counts are numbers; the five readings that
-    /// are means or a highest value print `-` when no interval was counted. The macro asks the
-    /// filter before it evaluates a field, so under a filter that hides the line nothing here is
-    /// computed or formatted.
+    /// are means or a highest value print `-` when no interval was counted. The last field counts
+    /// the samples that were no reading after a silence. The macro asks the filter before it
+    /// evaluates a field, so under a filter that hides the line nothing here is computed or
+    /// formatted.
     pub(crate) fn log_at_close(&self, remote: SocketAddr) {
         use crate::logfmt::or_dash;
 
@@ -109,6 +113,7 @@ impl Record {
             base_loss_mean_ppm = %or_dash(self.base_loss_mean()),
             base_loss_peak_ppm = %or_dash(self.base_loss_highest()),
             gain_mean_permille = %or_dash(self.gain_mean()),
+            silence_samples = self.silence_samples,
             "controller record at close"
         );
     }

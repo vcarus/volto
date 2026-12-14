@@ -54,6 +54,10 @@ pub(super) struct Outage {
     /// Whether it starts at the first moment from `at` on at which a probe holds its window, so
     /// that it falls into a base-loss reading.
     pub(super) in_probe: bool,
+    /// Whether the ACKs die too: an ACK that would reach the sender in the span is lost, and the
+    /// packets it covers are acknowledged by the receiver's first ACK after the span, which it
+    /// sends at the span's end with data of its own. Only with `in_probe` unset.
+    pub(super) both: bool,
 }
 
 /// One simulated run.
@@ -83,6 +87,9 @@ pub(super) struct Scenario {
     /// expires and no probe starts. On a real path the samples differ by microseconds and the probe
     /// starts every 10 s.
     pub(super) ack_jitter: Duration,
+    /// The share of ACK batches the reverse direction drops, by an amount fixed per batch and seed.
+    /// The receiver's next ACK covers the packets of a dropped one.
+    pub(super) ack_loss: f64,
     pub(super) loss_rule: LossRule,
     /// A steady gain in per mille that the test sets again after every ACK batch, or `None` to
     /// leave the gain to the controller.
@@ -161,6 +168,7 @@ impl Scenario {
             client_window: None,
             handshake: None,
             idle: None,
+            ack_loss: 0.0,
             resumed_transfer: None,
             rtt_steps: &[],
             drop_packets: &[],

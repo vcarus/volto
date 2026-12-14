@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use super::path::{Handshake, Scenario};
+use super::path::{Handshake, Outage, Scenario};
 use super::report::{Report, both, nanos, run, seconds_of, series, to_f64};
 use super::sim::Sim;
 use super::{SEEDS, V4_EPISODES};
@@ -482,4 +482,173 @@ fn a_run_depends_only_on_its_scenario() {
             .map(|s| (s.sent, s.delivered, s.lost))
             .collect::<Vec<_>>()
     );
+}
+
+/// An outage of `length` seconds in both directions from 12 s, on a path of 30 ms behind a queue of
+/// `mbps` and `depth` bytes, run for 40 s after it. From `step_ms`, the path's RTT is that from the
+/// outage's end on.
+fn outage(mbps: f64, depth: f64, length: u64, step_ms: Option<u64>, seed: u64) -> Scenario {
+    let mut sc = Scenario::new(30, 0.0, seed).queue(mbps, depth);
+    sc.seconds = 52 + length;
+    sc.warmup = 0;
+    sc.outage = Some(Outage {
+        at: Duration::from_secs(12),
+        length: Duration::from_secs(length),
+        in_probe: false,
+        both: true,
+    });
+    if let Some(ms) = step_ms {
+        sc.rtt_steps = Box::leak(vec![(12 + length, Duration::from_millis(ms))].into_boxed_slice());
+    }
+    sc
+}
+
+/// How long after `from` seconds the sender first sent half of what `mbps` carries in a span of 100
+/// ms, in seconds.
+fn back_after(r: &Report, from: u64, mbps: f64) -> Option<f64> {
+    let half = mbps * 1e6 / 8.0 / 1436.0 / 10.0 / 2.0;
+    r.spans[usize::try_from(from * 10).unwrap_or(usize::MAX)..]
+        .iter()
+        .position(|s| f64::from(s.0) >= half.max(2.0))
+        .map(|i| to_f64(u64::try_from(i).unwrap_or(u64::MAX)) / 10.0)
+}
+
+/// Outages of 2 to 30 s in both directions at 13 and 1 Mbit/s. The first ACK after the outage
+/// acknowledges packets sent before it, and their samples are no reading, so the probe that is
+/// due after 10 s starts on a later batch, once quinn has declared the packets of the outage lost.
+/// Before, the probe started on that first ACK with the lost packets still counted in flight, and
+/// nothing was sent until the probe timeout fired: 13.8 s after an outage of 15 s at 13 Mbit/s,
+/// 15.3 s at 1 Mbit/s, and at 1 Mbit/s after 30 s not within the run.
+#[test]
+fn an_outage_in_both_directions_does_not_hold_the_sender_after_it() {
+    for (mbps, depth) in [(13.0, 50e3), (1.0, 20e3)] {
+        for length in [2, 5, 15, 30] {
+            for seed in SEEDS {
+                let sc = outage(mbps, depth, length, None, seed);
+                let r = run(&format!("outage {length} s at {mbps} Mbit/s"), sc, false);
+                let back = back_after(&r, 12 + length, mbps);
+                println!(
+                    "OUTAGE {length} s at {mbps} Mbit/s seed {seed}: half rate after {back:?} s, \
+                     samples after the silence {}, probes {:?}",
+                    r.record.silence_samples, r.probes
+                );
+                assert!(
+                    back.is_some_and(|b| b < 2.0),
+                    "{length} s at {mbps} Mbit/s seed {seed}: half rate after {back:?} s"
+                );
+            }
+        }
+    }
+}
+
+/// An outage of 15 s at whose end the path's RTT rises from 30 to 200 ms, and the same rise
+/// without an outage. The first batch after the outage is no reading; the next is, and the probe
+/// it starts takes the new minimum within 2 s of the outage's end. Before, the probe started on the
+/// first batch and held the sender, and the new minimum came 15 s after the outage. The rise alone
+/// is larger than the smoothed RTT plus the time between batches, so its first batch is no reading
+/// too, which costs one batch. When the rise alone brings the new minimum depends on where the
+/// minimum's 10 s lifetime falls, so it is printed and not compared.
+#[test]
+fn a_path_slower_after_an_outage_is_measured_soon() {
+    let taken = |r: &Report, from: u64| {
+        r.min_rtt_changes
+            .iter()
+            .find(|c| c.0 >= to_f64(from) && c.1 >= 190.0)
+            .map(|c| c.0 - to_f64(from))
+    };
+    for seed in SEEDS {
+        let r = run(
+            "outage, then 200 ms",
+            outage(13.0, 50e3, 15, Some(200), seed),
+            false,
+        );
+        let after_outage = taken(&r, 27);
+        let mut sc = outage(13.0, 50e3, 15, Some(200), seed);
+        sc.outage = None;
+        let r = run("200 ms from 27 s", sc, false);
+        let after_rise = taken(&r, 27);
+        println!(
+            "SLOWER seed {seed}: new minimum after the outage {after_outage:?} s, after the rise \
+             alone {after_rise:?} s, samples after a silence in the rise alone {}",
+            r.record.silence_samples
+        );
+        assert!(
+            after_outage.is_some_and(|t| t < 2.0),
+            "seed {seed}: after the outage {after_outage:?}"
+        );
+        assert!(
+            r.record.silence_samples <= 2,
+            "seed {seed}: the rise alone {:?}",
+            r.record
+        );
+    }
+}
+
+/// The cases in which the rule must read nothing as a silence. A sender idle for 20 s: the packets
+/// it sends after the idle span were sent after the silence began, so their samples are readings.
+/// ACKs 25 ms apart behind a queue of 5 ms:
+/// every sample is above the minimum by more than the gap before it, which a test on the sample's
+/// excess would read as a silence. A reverse direction that drops 30 percent of the ACK batches
+/// when they are 2 ms apart: no run of lost batches spans the smoothed RTT.
+#[test]
+fn an_idle_sender_sparse_acks_and_lost_acks_are_no_silence() {
+    for seed in SEEDS {
+        let mut idle = Scenario::new(30, 0.0, seed).queue(13.0, 50e3);
+        idle.seconds = 50;
+        idle.idle = Some((Duration::from_secs(10), Duration::from_secs(30)));
+        let mut sparse_13 = Scenario::new(30, 0.0, seed).queue(13.0, 8125.0);
+        sparse_13.ack_batch = Duration::from_millis(25);
+        let mut sparse_150 = Scenario::new(30, 0.0, seed).queue(150.0, 93_750.0);
+        sparse_150.ack_batch = Duration::from_millis(25);
+        let mut lost_13 = Scenario::new(30, 0.0, seed).queue(13.0, 50e3);
+        lost_13.ack_loss = 0.3;
+        let mut lost_150 = Scenario::new(30, 0.0, seed).queue(150.0, 300e3);
+        lost_150.ack_loss = 0.3;
+        for (name, sc) in [
+            ("idle 20 s", idle),
+            ("ACKs 25 ms apart at 13 Mbit/s", sparse_13),
+            ("ACKs 25 ms apart at 150 Mbit/s", sparse_150),
+            ("30 percent of the ACKs lost at 13 Mbit/s", lost_13),
+            ("30 percent of the ACKs lost at 150 Mbit/s", lost_150),
+        ] {
+            let r = run(name, sc, false);
+            assert_eq!(
+                r.record.silence_samples, 0,
+                "{name} seed {seed}: {:?}",
+                r.record
+            );
+        }
+    }
+}
+
+/// ACK batches 25 ms apart behind a queue of 5 ms, with 30 percent of them lost. Two lost in a row
+/// span more than the limit, so the rule sets aside thousands of samples in a run of 60 s. Those
+/// samples measure the lost ACKs, and the later packets of the same batch are readings, so the
+/// probes still start and the rate holds. Measured with the rule switched off, the probe starts and
+/// the rates were the same to the last digit.
+#[test]
+fn lost_acks_25_ms_apart_set_samples_aside_and_change_nothing() {
+    for (mbps, depth, least) in [(13.0, 8125.0, 6.0), (150.0, 93_750.0, 25.0)] {
+        for seed in SEEDS {
+            let mut sc = Scenario::new(30, 0.0, seed).queue(mbps, depth);
+            sc.ack_batch = Duration::from_millis(25);
+            sc.ack_loss = 0.3;
+            let name = format!("30 percent of the ACKs lost, 25 ms apart, at {mbps} Mbit/s");
+            let r = run(&name, sc, false);
+            let later: Vec<&f64> = r.probes.iter().filter(|&&t| t >= 10.0).collect();
+            assert!(
+                r.record.silence_samples > 0,
+                "{name} seed {seed}: the rule set nothing aside"
+            );
+            assert!(
+                later.len() >= 2,
+                "{name} seed {seed}: probes after 10 s {later:?}"
+            );
+            assert!(
+                r.delivered_end >= least,
+                "{name} seed {seed}: the last 10 s delivered {:.2} Mbit/s",
+                r.delivered_end
+            );
+        }
+    }
 }
