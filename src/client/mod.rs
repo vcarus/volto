@@ -43,7 +43,7 @@ use quiet::Activity;
 ///
 /// It moves independently of the crate's version, which is the server's. It is never sent to the
 /// server.
-pub const VERSION: &str = "0.6.0";
+pub const VERSION: &str = "0.6.1";
 
 /// The pause after a failed accept, so that a listener out of file descriptors does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
