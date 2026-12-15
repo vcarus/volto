@@ -9,9 +9,10 @@
 # registry: cross runs `docker build` on the runner and then uses the result.
 #
 # The context is the Dockerfiles' own directory, so `docker build` is not sent
-# the whole repository. Keep the tag at the `cross-version` that
-# `.github/actions/release-build/action.yml` pins for release.yml and cross.yml;
-# `tests/it_release_assets/release.rs` checks the form of each pin.
+# the whole repository. Keep the tag at the `CROSS_VERSION` that
+# `.github/actions/release-build/action.yml` installs for release.yml and
+# cross.yml; `tests/it_release_assets/release.rs` checks the form of each pin
+# and that the two versions agree.
 
 [target.x86_64-unknown-linux-musl]
 dockerfile = { file = ".github/cross/x86_64-unknown-linux-musl.Dockerfile", context = ".github/cross" }

@@ -9,8 +9,10 @@ env:
 
 # Only the job that creates the release gets to write, and only to releases and
 # to attestations (see below). It leaves a draft; publishing is done off GitHub.
-# Actions are pinned to full commit SHAs, as in ci.yml, because this workflow
-# holds the token that could replace a published archive.
+# Actions are pinned to full commit SHAs, as in ci.yml, because the `release`
+# job holds the token that could replace a published archive and the `build`
+# jobs make what goes into it. The release build action names no action and
+# restores no cache; its header says what it fetches instead.
 permissions:
   contents: read
 

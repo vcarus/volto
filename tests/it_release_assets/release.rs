@@ -17,11 +17,13 @@ const RELEASE_BUILD_USES: &str = "uses: ./.github/actions/release-build";
 /// A green cross build is only evidence about the release build if it *is* the release build.
 ///
 /// The `build` jobs of release.yml and cross.yml each call [`RELEASE_BUILD`] once, with their
-/// matrix target, and neither workflow names the cross-build action itself, so neither can build
-/// the binary another way. In release.yml the call comes before the `Package` step, and in
-/// cross.yml before the upload the `installed` job installs from. The build is the same for every
-/// target, so it is evidence about a target only while cross.yml builds that target too. cross.yml
-/// runs when the action changes, and Dependabot watches the action it pins.
+/// matrix target, and neither workflow runs a build command or a cross-build action itself, so
+/// neither can build the binary another way. In release.yml the call comes before the `Package`
+/// step, and in cross.yml before the upload the `installed` job installs from. The build is the
+/// same for every target, so it is evidence about a target only while cross.yml builds that target
+/// too. cross.yml runs when the action changes. The action names no other action
+/// ([`the_release_build_restores_no_cache_and_fetches_cross_by_digest`]), so Dependabot has nothing
+/// to watch in its directory, and .github/dependabot.yml does not list it.
 #[test]
 fn release_yml_and_cross_yml_run_the_same_release_build() {
     for (name, after) in [
@@ -97,12 +99,18 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
             path.display()
         );
 
+        let own_builds: Vec<String> = workflow_code(name)
+            .into_iter()
+            .filter(|line| {
+                ["cross build", "cargo build", "actions-rust-cross"]
+                    .iter()
+                    .any(|needle| line.contains(needle))
+            })
+            .collect();
         assert!(
-            !workflow_code(name)
-                .iter()
-                .any(|line| line.contains("houseabsolute/actions-rust-cross")),
-            "{} names the cross-build action itself; the release build is the \
-             one in .github/actions/{RELEASE_BUILD}",
+            own_builds.is_empty(),
+            "{} builds the binary itself, and the release build is the one in \
+             .github/actions/{RELEASE_BUILD}: {own_builds:?}",
             path.display()
         );
     }
@@ -128,10 +136,29 @@ fn release_yml_and_cross_yml_run_the_same_release_build() {
 
     let dependabot = dependabot_code();
     assert!(
-        dependabot.contains(&format!("- \"/.github/actions/{RELEASE_BUILD}\"")),
-        ".github/dependabot.yml does not watch /.github/actions/{RELEASE_BUILD}, so \
-         the action it pins would never be updated"
+        !dependabot.contains(&format!("- \"/.github/actions/{RELEASE_BUILD}\"")),
+        ".github/dependabot.yml watches /.github/actions/{RELEASE_BUILD}, which names \
+         no action"
     );
+}
+
+/// The steps of [`RELEASE_BUILD`], by name, in order. A step added anywhere, for instance one between
+/// the check of the `cross` download and the build that runs it, fails
+/// [`the_release_build_restores_no_cache_and_fetches_cross_by_digest`] until it is named here.
+const RELEASE_BUILD_STEPS: [&str; 5] = [
+    "Install the stable Rust toolchain",
+    "Install cross",
+    "Build with cross",
+    "The built binary runs",
+    "The built binary is stripped",
+];
+
+/// The step of [`RELEASE_BUILD`] that runs the build, by its one command line.
+fn cross_build_step(steps: &[Vec<String>]) -> usize {
+    steps
+        .iter()
+        .position(|step| step.iter().any(|line| line.contains("cross\" build ")))
+        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs `cross build`"))
 }
 
 /// No failure in the release build, or in the two workflows that call it, is let through.
@@ -161,8 +188,9 @@ fn no_failure_in_the_release_build_is_let_through() {
 /// A green cross build is not evidence that the released binary runs.
 ///
 /// [`RELEASE_BUILD`] runs the built binary, after the build, with `--version` and with
-/// `--check-config` on a minimal planted configuration. The build step cross-builds the committed
-/// lockfile in release mode for the target it is given, from an action pinned to a commit.
+/// `--check-config` on a minimal planted configuration. The build step runs `cross` on the committed
+/// lockfile in release mode for the target it is given, and nothing else: no `if:` and no failure
+/// let through.
 ///
 /// The run is gated to `x86_64-unknown-linux-musl` because the aarch64 artifact cannot execute on
 /// the x86_64 runner. The aarch64 artifact is still covered by the strip assertion and by the
@@ -171,34 +199,30 @@ fn no_failure_in_the_release_build_is_let_through() {
 #[test]
 fn the_released_binary_is_executed_before_publishing() {
     let steps = composite_steps(RELEASE_BUILD);
-    let build = steps
-        .iter()
-        .position(|step| {
-            step_uses(step)
-                .is_some_and(|uses| uses.starts_with("houseabsolute/actions-rust-cross@"))
-        })
-        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs actions-rust-cross"));
-    let pin = step_uses(&steps[build])
-        .and_then(|uses| uses.split_once('@'))
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .unwrap_or_default();
-    assert!(
-        pin.len() == 40 && pin.chars().all(|c| c.is_ascii_hexdigit()),
-        "the {RELEASE_BUILD} action pins actions-rust-cross to {pin:?}, not to a commit"
-    );
-    for needle in [
-        "command: build",
-        "target: ${{ inputs.target }}",
-        "args: \"--locked --release\"",
-        "force-use-cross: true",
-        // The `cross` program that drives the pinned image, by version.
-        "cross-version: v0.2.5",
-    ] {
+    let build = cross_build_step(&steps);
+    let text = steps[build].join("\n");
+    for needle in ["shell: bash", "TARGET: ${{ inputs.target }}"] {
         assert!(
             steps[build].iter().any(|line| line == needle),
-            "the build step of the {RELEASE_BUILD} action no longer carries `{needle}`"
+            "the build step of the {RELEASE_BUILD} action no longer carries \
+             `{needle}`:\n{text}"
         );
     }
+    assert!(
+        !steps[build].iter().any(|line| line.starts_with("if:")),
+        "the build step of the {RELEASE_BUILD} action runs under a condition:\n{text}"
+    );
+    assert_eq!(
+        run_block(&steps[build]),
+        [
+            "set -euo pipefail".to_owned(),
+            // The `cross` that the install step checked against its digest.
+            "\"$RUNNER_TEMP/cross-bin/cross\" build --locked --release --target \"$TARGET\""
+                .to_owned()
+        ],
+        "the build step of the {RELEASE_BUILD} action runs more or other than the \
+         release build:\n{text}"
+    );
 
     let smoke = steps
         .iter()
@@ -263,13 +287,7 @@ fn the_released_binary_is_executed_before_publishing() {
 #[test]
 fn the_release_build_checks_that_the_binary_is_stripped() {
     let steps = composite_steps(RELEASE_BUILD);
-    let build = steps
-        .iter()
-        .position(|step| {
-            step_uses(step)
-                .is_some_and(|uses| uses.starts_with("houseabsolute/actions-rust-cross@"))
-        })
-        .unwrap_or_else(|| panic!("the {RELEASE_BUILD} action no longer runs actions-rust-cross"));
+    let build = cross_build_step(&steps);
     let strip = steps
         .iter()
         .position(|step| step.iter().any(|line| line.contains("readelf -S")))
@@ -401,6 +419,219 @@ fn the_release_build_checks_that_the_binary_is_stripped() {
             "{} runs readelf itself; the strip check is the one in \
              .github/actions/{RELEASE_BUILD}",
             path.display()
+        );
+    }
+}
+
+/// The release build restores no cache and fetches nothing by a reference that can move.
+///
+/// An Actions cache entry can be written by any job that runs in the scope a release reads, so a
+/// build that restored one would carry bytes that no step of the tagged run produced, and neither
+/// the attestation nor the signature would show it. So [`RELEASE_BUILD`] names no cache, and
+/// neither does release.yml or the `build` job of cross.yml. The action names no other action, since
+/// an action pinned to a commit can still restore a cache of its own, and every `uses:` of
+/// release.yml and of the `build` job of cross.yml is pinned to a full commit SHA. The action's
+/// steps are the ones [`RELEASE_BUILD_STEPS`] names, in that order. `cross` comes from its release
+/// by version and is checked against a digest written in the action before it is unpacked, and the
+/// build runs that copy. No line pipes a download into a shell, with or without `sudo` or a line
+/// break after the pipe, or runs one with `sh -c "$(curl ...)"`. The version of `cross` is the tag of
+/// the build images in `.github/cross/`, since a cross version goes with the images of the same
+/// version.
+#[test]
+fn the_release_build_restores_no_cache_and_fetches_cross_by_digest() {
+    let relative = format!(".github/actions/{RELEASE_BUILD}/action.yml");
+    let code = yaml_code(&relative);
+    let uses_of = |line: &str| {
+        let line = line.trim();
+        line.strip_prefix("- uses: ")
+            .or_else(|| line.strip_prefix("uses: "))
+            .map(str::to_owned)
+    };
+
+    let named: Vec<String> = code
+        .iter()
+        .filter_map(|line| uses_of(line.as_str()))
+        .collect();
+    assert!(
+        named.is_empty(),
+        "{relative} names an action, which can restore a cache or fetch by a ref of its own: \
+         {named:?}"
+    );
+
+    let callers = workflow_code("release.yml")
+        .into_iter()
+        .map(|line| ("release.yml", line))
+        .chain(
+            job_lines("cross.yml", "build")
+                .into_iter()
+                .map(|line| ("the `build` job of cross.yml", line)),
+        );
+    for (file, line) in callers {
+        let Some(uses) = uses_of(line.as_str()) else {
+            continue;
+        };
+        if uses.starts_with("./") {
+            continue;
+        }
+        let pin = uses
+            .split_once('@')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_default();
+        assert!(
+            pin.len() == 40 && pin.chars().all(|c| c.is_ascii_hexdigit()),
+            "{file} names `{uses}`, which is not pinned to a full commit SHA"
+        );
+    }
+
+    let names: Vec<String> = composite_steps(RELEASE_BUILD)
+        .iter()
+        .map(|step| {
+            step[0]
+                .strip_prefix("- name: ")
+                .unwrap_or_else(|| panic!("a step of {relative} opens without its name: {step:#?}"))
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        names, RELEASE_BUILD_STEPS,
+        "the steps of {relative} are not the ones RELEASE_BUILD_STEPS names, in that order"
+    );
+
+    let cached: Vec<String> = code
+        .iter()
+        .chain(workflow_code("release.yml").iter())
+        .chain(job_lines("cross.yml", "build").iter())
+        .filter(|line| line.to_ascii_lowercase().contains("cache"))
+        .map(|line| line.trim().to_owned())
+        .collect();
+    assert!(
+        cached.is_empty(),
+        "the release build names a cache, in {relative}, release.yml or the `build` job \
+         of cross.yml: {cached:?}"
+    );
+
+    // A line that ends in a pipe is read together with the next one, so a shell on the next line
+    // is seen. `sudo` before the shell is skipped.
+    let mut joined: Vec<String> = Vec::new();
+    for line in &code {
+        let line = line.trim();
+        match joined.last_mut() {
+            Some(last) if last.ends_with('|') => {
+                last.push(' ');
+                last.push_str(line);
+            }
+            _ => joined.push(line.to_owned()),
+        }
+    }
+    let piped: Vec<&String> = joined
+        .iter()
+        .filter(|line| {
+            let into_a_shell = line.split('|').skip(1).any(|command| {
+                let mut words = command
+                    .split_whitespace()
+                    .skip_while(|word| *word == "sudo");
+                matches!(words.next(), Some("sh" | "bash"))
+            });
+            let as_an_argument = ["sh -c \"$(curl", "sh -c \"$(wget", "<(curl", "<(wget"]
+                .iter()
+                .any(|form| line.contains(form));
+            into_a_shell || as_an_argument
+        })
+        .collect();
+    assert!(
+        piped.is_empty(),
+        "{relative} runs a download as a script: {piped:?}"
+    );
+
+    let steps = composite_steps(RELEASE_BUILD);
+    let install = steps
+        .iter()
+        .position(|step| step.iter().any(|line| line.starts_with("CROSS_SHA256: ")))
+        .unwrap_or_else(|| panic!("{relative} no longer pins `cross` by digest"));
+    let step = &steps[install];
+    let text = step.join("\n");
+    let value = |key: &str| {
+        step.iter()
+            .find_map(|line| line.strip_prefix(&format!("{key}: ")))
+            .unwrap_or_else(|| panic!("the install step of {relative} sets no {key}:\n{text}"))
+            .to_owned()
+    };
+    let version = value("CROSS_VERSION");
+    let digest = value("CROSS_SHA256");
+    assert!(
+        version.strip_prefix('v').is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        }),
+        "{relative} names the cross version {version:?}, which is not a release tag"
+    );
+    assert!(
+        digest.len() == 64
+            && digest
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "{relative} carries a malformed digest for cross: {digest:?}"
+    );
+
+    // Download, check, unpack, in this order, under `set -euo pipefail`, into the directory the
+    // build step runs `cross` from.
+    let run = run_block(step);
+    assert_eq!(
+        run.first().map(String::as_str),
+        Some("set -euo pipefail"),
+        "the install step of {relative} must stop on the first failure:\n{text}"
+    );
+    let at = |what: &str, matches: &dyn Fn(&str) -> bool| {
+        run.iter()
+            .position(|line| matches(line.as_str()))
+            .unwrap_or_else(|| panic!("the install step of {relative} no longer {what}:\n{text}"))
+    };
+    let directory = at("unpacks into $RUNNER_TEMP/cross-bin", &|line| {
+        line == "dir=\"$RUNNER_TEMP/cross-bin\""
+    });
+    let download = at(
+        "downloads cross from its release, five retries at most",
+        &|line| {
+            line.starts_with(
+                "curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o \"$tarball\" ",
+            ) && line.ends_with(
+                "\"https://github.com/cross-rs/cross/releases/download/${CROSS_VERSION}/\
+                 cross-x86_64-unknown-linux-musl.tar.gz\"",
+            )
+        },
+    );
+    let check = at("checks the download against CROSS_SHA256", &|line| {
+        line == "echo \"${CROSS_SHA256}  ${tarball}\" | sha256sum --check --strict -"
+    });
+    let unpack = at("unpacks cross", &|line| {
+        line == "tar xzf \"$tarball\" -C \"$dir\" cross"
+    });
+    assert!(
+        directory < unpack && download < check && check < unpack,
+        "the install step of {relative} does not download, check and unpack cross in that \
+         order:\n{text}"
+    );
+    assert!(
+        install < cross_build_step(&steps),
+        "{relative} builds before it installs cross"
+    );
+
+    for target in matrix_targets("release.yml") {
+        let dockerfile = format!(".github/cross/{target}.Dockerfile");
+        let prefix = format!("FROM ghcr.io/cross-rs/{target}:");
+        let tag = read_text(&repo_root().join(&dockerfile))
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.split_once('@'))
+                    .map(|(tag, _)| tag.to_owned())
+            })
+            .unwrap_or_else(|| panic!("{dockerfile} names no tagged image of cross"));
+        assert_eq!(
+            format!("v{tag}"),
+            version,
+            "{dockerfile} builds from cross's image {tag} and {relative} installs cross \
+             {version}; move the two together"
         );
     }
 }

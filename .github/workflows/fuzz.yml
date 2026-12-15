@@ -17,11 +17,15 @@ name: Fuzz
 # most targets the failing input is uploaded and libFuzzer prints it. For the
 # targets in `WITHHELD` below it is neither uploaded nor printed: they cover
 # code that runs before authentication, where a failing input can be a
-# datagram that stops a deployed server or `bauta`, and their corpus is in
-# the Actions cache, which is not public, so a finding can rest on days of
-# runs that a reader cannot repeat at once. fuzz/withhold-input.awk filters
-# their output: the panic location and the stack trace stay in the log, the
-# panic message and everything from libFuzzer's `MS:` line on do not.
+# datagram that stops a deployed server or `bauta`. Their corpus is in the
+# Actions cache, and it is not secret: a pull request's run, from a fork too,
+# can restore it and upload it. The save runs only after a green fuzz step, so
+# the input that a run finds failing does not enter the corpus at that run.
+# The corpus can still hold an input that a later change on `main` makes fail,
+# and whoever holds the corpus can replay it against `main`.
+# fuzz/withhold-input.awk filters their output: the panic location and the
+# stack trace stay in the log, the panic message and everything from
+# libFuzzer's `MS:` line on do not.
 # Reproducing such a finding means running the target locally
 # (fuzz/README.md) from the trace.
 on:

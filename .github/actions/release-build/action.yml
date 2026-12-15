@@ -3,8 +3,20 @@ description: Cross-build the static musl release binary for one target, and run 
 
 # The build release.yml publishes, in one place. The `build` jobs of
 # release.yml and cross.yml both call this action after checkout, with their
-# matrix target, so a green cross.yml run on a pull request is evidence about
-# the release build itself and not about a copy of it.
+# matrix target, so they run the same commands on the same kind of input. A
+# green cross.yml run on a pull request is therefore evidence about the
+# release build itself and not about a copy of it. The two runs differ in the
+# commit they build and in the day they install the stable toolchain on.
+#
+# The build restores no Actions cache and saves none, and it names no other
+# action. The compiler and cargo are the runner image's stable toolchain;
+# rustup replaces them in the run only when a newer stable has been released
+# since the image was built. Everything else is fetched in the run: the
+# target's standard library by rustup (and `rust-src` by `cross`), each
+# checked against the channel's manifest, `cross` by version and digest, the
+# build image by digest (Cross.toml), and the crates by the checksums in
+# Cargo.lock. No byte of the released binary comes from another workflow run.
+# bauta-release.yml builds cold in the same way.
 #
 # Static musl binaries, so a release runs on any glibc vintage. Since D115
 # AWS-LC needs a musl C and C++ toolchain, cmake and libclang for both
@@ -21,28 +33,80 @@ inputs:
 runs:
   using: composite
   steps:
-    # `force-use-cross: true` builds both targets inside a `cross` image. The
-    # server's TLS (D115) builds AWS-LC's libssl, which is C++, through cmake
-    # and generates its bindings with bindgen. The `cross` images carry
-    # cmake, libclang, a musl C++ compiler and the bindgen sysroot for each
-    # target. The runner does not: the action would otherwise build the
-    # x86_64 target on the runner with musl-gcc, where no musl C++ compiler
-    # exists and bindgen finds no C headers for a musl target.
-    # `Cross.toml` names each target's image by tag and digest.
+    # The release is built with the newest stable toolchain. The runner image
+    # carries rustup and a stable toolchain. This step brings that toolchain
+    # up to the newest stable, which downloads nothing when the image's is
+    # current, and adds the target's standard library. rustup checks each
+    # component it downloads against the digest in the channel's manifest.
+    # `cross` mounts this toolchain into the image, so it is the compiler of
+    # the release.
+    #
+    # A tag run that fails cannot be repaired by moving the tag, so the
+    # install is tried up to five times, 30 s apart. rustup's release server
+    # can answer with a checksum failure for some minutes while a Rust
+    # release is being published.
+    - name: Install the stable Rust toolchain
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        for attempt in 1 2 3 4 5; do
+          rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update && break
+          [ "$attempt" -lt 5 ] ||
+            { echo "::error::rustup could not install the stable toolchain for ${TARGET} in 5 attempts" >&2; exit 1; }
+          echo "rustup failed on attempt ${attempt} of 5; trying again in 30 s" >&2
+          sleep 30
+        done
+        rustup default stable
+        rustc --version --verbose
+
+    # The `cross` program, by version and by the digest of the exact asset,
+    # as ci.yml pins cargo-deny: a release asset can be replaced in place.
+    # The version matches the image tag in the FROM lines of `.github/cross/`.
+    # Dependabot moves those lines and does not read these two, so a new
+    # cross version changes all three together, by hand: the version here,
+    # the digest of the new `cross-x86_64-unknown-linux-musl.tar.gz` (download
+    # it once and run `sha256sum`), and the image tag and digest of both
+    # Dockerfiles. cross publishes no build for an arm64 Linux host, and
+    # both callers run on x86_64, so the step refuses any other runner.
+    # The download is tried up to six times, for the reason the step above
+    # gives. The digest is checked once, on the file the last attempt left,
+    # before anything is unpacked or run.
+    - name: Install cross
+      shell: bash
+      env:
+        CROSS_VERSION: v0.2.5
+        CROSS_SHA256: a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588
+      run: |
+        set -euo pipefail
+        [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ARCH" = X64 ] ||
+          { echo "::error::cross ${CROSS_VERSION} is pinned for an x86_64 Linux runner, and this runner is ${RUNNER_OS} ${RUNNER_ARCH}" >&2; exit 1; }
+        dir="$RUNNER_TEMP/cross-bin"
+        tarball="$RUNNER_TEMP/cross-x86_64-unknown-linux-musl.tar.gz"
+        curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$tarball" \
+          "https://github.com/cross-rs/cross/releases/download/${CROSS_VERSION}/cross-x86_64-unknown-linux-musl.tar.gz"
+        echo "${CROSS_SHA256}  ${tarball}" | sha256sum --check --strict -
+        mkdir -p "$dir"
+        tar xzf "$tarball" -C "$dir" cross
+        "$dir/cross" --version
+
+    # cross builds both targets inside a `cross` image. The server's TLS
+    # (D115) builds AWS-LC's libssl, which is C++, through cmake and
+    # generates its bindings with bindgen. The `cross` images carry cmake,
+    # libclang, a musl C++ compiler and the bindgen sysroot for each target.
+    # The runner does not have them. cross reads `Cross.toml` at the root of
+    # the checkout, which is the working directory here, and that file names
+    # each target's image by tag and digest.
     # What strips the binary is `strip = true` in `[profile.release]` of
     # Cargo.toml, and a readelf check after the build proves that it ran.
-    - uses: houseabsolute/actions-rust-cross@21b0f18dc621b25bfae556ff2791fca4173121e8 # v1.0.8
-      with:
-        command: build
-        target: ${{ inputs.target }}
-        args: "--locked --release"
-        force-use-cross: true
-        # The `cross` program itself. Without this the action installs
-        # whatever release is the latest on the day of the build, so the
-        # tool that drives the pinned image could change under a release.
-        # It matches the image tag in `.github/cross/`; Dependabot does
-        # not read this line, so move the two together by hand.
-        cross-version: v0.2.5
+    - name: Build with cross
+      shell: bash
+      env:
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -euo pipefail
+        "$RUNNER_TEMP/cross-bin/cross" build --locked --release --target "$TARGET"
 
     # A green build is not evidence that the binary runs. The aarch64 binary
     # cannot execute on the x86_64 runner, so only the x86_64 one is run.

@@ -42,11 +42,12 @@ updates:
   # Dependabot updates the SHA and the comment together.
   # `/` is the workflows; the other entries are the composite actions they
   # share, each of which pins an action of its own and is not found under `/`.
+  # The release build action names no action, and `cross`, which it installs
+  # by digest, is moved by hand (its comment says how).
   - package-ecosystem: github-actions
     directories:
       - "/"
       - "/.github/actions/cmake-libclang"
-      - "/.github/actions/release-build"
     schedule:
       interval: weekly
 
