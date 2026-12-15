@@ -217,6 +217,22 @@ pub fn roots_of(ca: &CertificateDer<'static>) -> rustls::RootCertStore {
     roots
 }
 
+/// Sends a key share for the first group alone. rustls did that until 0.23.49, which sends one
+/// post-quantum and one classical share by default, and the tests that draw a HelloRetryRequest
+/// rest on it: a first group the server does not take, with no share for the group it does.
+#[derive(Debug)]
+struct FirstGroupOnly;
+
+impl rustls::client::KeyShareSelector for FirstGroupOnly {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        rustls::client::KeyShareSelection::new().with(0)
+    }
+}
+
 /// A rustls client configuration on aws-lc-rs: TLS 1.3, offering `offer`, with the key exchange
 /// `groups` in that order (the provider's own list when `None`), trusting `roots` and offering
 /// `alpn`.
@@ -242,6 +258,9 @@ pub fn rustls_client(
     };
     let mut config = builder.with_root_certificates(roots).with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
+    if groups.is_some() {
+        config.kx_selector = &FirstGroupOnly;
+    }
     config
 }
 

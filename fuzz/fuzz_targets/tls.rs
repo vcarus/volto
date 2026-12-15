@@ -106,11 +106,28 @@ fn retry_groups() -> Vec<&'static dyn SupportedKxGroup> {
     vec![kx_group::X25519, kx_group::X25519MLKEM768]
 }
 
+/// Sends a key share for the first group alone. rustls did that until 0.23.49, which sends one
+/// post-quantum and one classical share by default, and the tests that draw a HelloRetryRequest
+/// rest on it: a first group the server does not take, with no share for the group it does.
+#[derive(Debug)]
+struct FirstGroupOnly;
+
+impl rustls::client::KeyShareSelector for FirstGroupOnly {
+    fn select_key_shares(
+        &self,
+        _hint: Option<usize>,
+        _supported: &[&'static dyn SupportedKxGroup],
+    ) -> rustls::client::KeyShareSelection {
+        rustls::client::KeyShareSelection::new().with(0)
+    }
+}
+
 fn client_config(
     ech: Option<&[u8]>,
     groups: Option<Vec<&'static dyn SupportedKxGroup>>,
 ) -> Arc<rustls::ClientConfig> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    let named = groups.is_some();
     if let Some(groups) = groups {
         provider.kx_groups = groups;
     }
@@ -139,6 +156,9 @@ fn client_config(
         )))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h3".to_vec()];
+    if named {
+        config.kx_selector = &FirstGroupOnly;
+    }
     Arc::new(config)
 }
 
