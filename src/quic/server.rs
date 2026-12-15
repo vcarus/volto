@@ -262,13 +262,14 @@ impl Server {
             .context("failed to read the local address of the QUIC endpoint")
     }
 
-    /// A reader of how many connections the endpoint still holds, for the tests.
+    /// A reader of how many connections the endpoint still holds.
     ///
     /// This is quinn's `Endpoint::open_connections`: a connection counts from its first packet
     /// until quinn has drained it and removed its connection IDs from the endpoint's index. So a
     /// count of zero says that a packet of a finished connection no longer reaches it. The reader
     /// holds a clone of the endpoint, so it can be taken before the server moves into its task.
-    /// Nothing in the crate calls it.
+    /// The tests read the count. The binary's watchdog keep-alive calls it for the endpoint's lock,
+    /// which the read takes (`volto::systemd::with_keep_alive`).
     #[doc(hidden)]
     pub fn open_connections(&self) -> impl Fn() -> usize + Send + Sync + 'static {
         let endpoint = self.endpoint.clone();

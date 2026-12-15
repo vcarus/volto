@@ -142,7 +142,14 @@ enum Command {
 /// `SyslogLevel=`, whose default is info, so `journalctl -p warning` would not show why a start
 /// failed. The subscriber's priority prefix (`volto::subscriber`) cannot help here: a configuration
 /// error happens before the subscriber exists, and nothing else on this path goes through it.
+///
+/// A panic's message has the same problem, so the first thing `main` does is install a hook that
+/// writes it through the same writer at ERROR (`volto::systemd::install_panic_hook`).
 fn main() -> ExitCode {
+    volto::systemd::install_panic_hook(
+        std::env::var_os(volto::systemd::JOURNAL_STREAM).as_deref(),
+        std::env::var_os("RUST_BACKTRACE").as_deref(),
+    );
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -196,14 +203,11 @@ fn start() -> Result<()> {
     let runtime = volto::shutdown::runtime(config.limits.max_connections)
         .context("failed to build the async runtime")?;
 
-    let served = runtime.block_on(run(path, config));
-
-    // Deliberately not an implicit drop: tokio's `Runtime::drop` waits without limit for blocking
-    // tasks that have started, and a name lookup is one of those (D90).
-    // `volto::shutdown::stop_runtime` gives the bound and why.
-    volto::shutdown::stop_runtime(runtime);
-
-    served
+    // The runtime is stopped by `volto::shutdown::stop_runtime`, never by an implicit drop: tokio's
+    // `Runtime::drop` waits without limit for blocking tasks that have started, and a name lookup
+    // is one of those (D90). `block_on_then_stop` makes that stop also when `run` panics, and then
+    // lets the panic go on to exit status 101; `volto::shutdown` gives the bound and why.
+    volto::shutdown::block_on_then_stop(runtime, run(path, config))
 }
 
 /// Runs one of the subcommands.
@@ -350,12 +354,15 @@ async fn run(path: PathBuf, config: Config) -> Result<()> {
         watchdog_pid: std::env::var_os("WATCHDOG_PID"),
     });
     if let Some(notifier) = &notifier {
-        notifier.ready();
+        notifier.ready().await;
     }
 
     // The keep-alive is polled in this future, beside the accept loop, and not in a task of its
-    // own: `with_keep_alive` says why that is the design.
-    let stopped = volto::systemd::with_keep_alive(notifier.as_ref(), server.run()).await;
+    // own, and it reads the endpoint before each message: `with_keep_alive` says why that is the
+    // design.
+    let stopped =
+        volto::systemd::with_keep_alive(notifier.as_ref(), server.open_connections(), server.run())
+            .await;
 
     served(stopped)
 }

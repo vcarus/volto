@@ -148,7 +148,7 @@ fn readiness_reaches_a_socket_file_as_one_datagram() {
     let path = dir.socket();
     let receiver = UnixDatagram::bind(&path).expect("bind the receiver");
     let notifier = Notifier::connect(&notifying_to(&path)).expect("the socket is reachable");
-    notifier.ready();
+    runtime().block_on(notifier.ready());
     assert_eq!(next_message(&receiver), READY);
 }
 
@@ -168,7 +168,7 @@ fn readiness_reaches_an_abstract_socket() {
         ..Environment::default()
     };
     let notifier = Notifier::connect(&environment).expect("the socket is reachable");
-    notifier.ready();
+    runtime().block_on(notifier.ready());
     assert_eq!(next_message(&receiver), READY);
 }
 
@@ -179,6 +179,108 @@ fn a_socket_nobody_listens_on_turns_notifications_off() {
     let dir = SocketDir::new("absent");
     let path = dir.socket();
     assert!(Notifier::connect(&notifying_to(&path)).is_none());
+}
+
+/// What the filler of a full queue sends: a message `sd_notify(3)` does not define.
+const FILLER: &[u8] = b"VOLTO_TEST_FILLER=1";
+
+/// Fills the queue of the socket `notifier` sends to, until a send fails the way a full queue
+/// fails, and returns how many fillers it holds.
+fn fill_the_queue(notifier: &Notifier) -> usize {
+    let mut sent = 0;
+    loop {
+        match notifier.send(FILLER) {
+            Ok(()) => sent += 1,
+            Err(error) if queue_full(&error) => return sent,
+            Err(error) => panic!("filling the queue failed another way: {error}"),
+        }
+    }
+}
+
+/// The patience leaves the rest of the start most of the shipped unit's `TimeoutStartSec`.
+#[test]
+fn readiness_waits_a_third_of_the_start_timeout_at_most() {
+    let timeout = Duration::from_secs(crate::shutdown::tests::shipped_unit_value(
+        "TimeoutStartSec",
+    ));
+    assert!(
+        READY_PATIENCE * 3 <= timeout,
+        "READY_PATIENCE is {READY_PATIENCE:?}, more than a third of TimeoutStartSec={timeout:?}"
+    );
+    assert!(READY_RETRY < READY_PATIENCE);
+}
+
+/// A full queue is waited out: the receiver reads nothing until the first attempt at `READY=1` has
+/// found the queue full, then reads everything, and `READY=1` arrives after the fillers.
+#[test]
+fn readiness_is_sent_once_a_full_queue_has_room() {
+    const READ_AFTER: Duration = Duration::from_millis(300);
+
+    let dir = SocketDir::new("full");
+    let receiver = UnixDatagram::bind(dir.socket()).expect("bind the receiver");
+    let notifier =
+        Notifier::connect(&notifying_to(&dir.socket())).expect("the socket is reachable");
+    let fillers = fill_the_queue(&notifier);
+
+    let began = Instant::now();
+    let reader = std::thread::spawn(move || {
+        std::thread::sleep(READ_AFTER);
+        let mut read = Vec::new();
+        loop {
+            let message = next_message(&receiver);
+            let done = message == READY;
+            read.push(message);
+            if done {
+                return read;
+            }
+        }
+    });
+    let sent = runtime().block_on(notifier.send_ready(READY_PATIENCE));
+    let took = began.elapsed();
+    let read = reader.join().expect("the reading thread");
+
+    sent.expect("READY=1 is sent once the queue has room");
+    assert!(
+        took >= READ_AFTER,
+        "the send returned after {took:?}, before the receiver read anything"
+    );
+    assert_eq!(read.len(), fillers + 1, "every filler, then READY=1");
+    assert!(read[..fillers].iter().all(|message| message == FILLER));
+    assert_eq!(read[fillers], READY);
+}
+
+/// A queue that never gets room is given up on within the patience, and the failure is the one
+/// WARN line it was before the retry.
+#[test]
+fn readiness_gives_up_on_a_queue_that_stays_full() {
+    const PATIENCE: Duration = Duration::from_millis(300);
+
+    let dir = SocketDir::new("stuck");
+    let _receiver = UnixDatagram::bind(dir.socket()).expect("bind the receiver");
+    let notifier =
+        Notifier::connect(&notifying_to(&dir.socket())).expect("the socket is reachable");
+    fill_the_queue(&notifier);
+
+    let began = Instant::now();
+    let sent = runtime().block_on(notifier.send_ready(PATIENCE));
+    let took = began.elapsed();
+    let error = sent.expect_err("a queue that stays full is given up on");
+    assert!(queue_full(&error), "the error is the full queue's: {error}");
+    assert!(
+        took >= PATIENCE && took < PATIENCE + Duration::from_secs(2),
+        "the attempts lasted {took:?} for a patience of {PATIENCE:?}"
+    );
+
+    let logged = crate::logfmt::captured("warn", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("build the runtime")
+            .block_on(notifier.ready_within(PATIENCE));
+    });
+    assert_eq!(logged.lines().count(), 1, "one line: {logged}");
+    assert!(logged.contains("WARN"), "{logged}");
+    assert!(logged.contains("kyd7134y"), "{logged}");
 }
 
 /// `WATCHDOG_USEC` for the stall tests: a keep-alive every 50 ms.
@@ -317,7 +419,7 @@ fn assert_stalled(arrivals: &[Arrival], began: Instant, ended: Instant) {
 fn keep_alives_stop_while_every_worker_is_blocked() {
     let arrivals = Arrivals::listen("workers");
     let notifier = notifier(&arrivals.path);
-    let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), async {
+    let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), || (), async {
         tokio::time::sleep(SETTLED).await;
         let marks = Arc::new(Mutex::new(Vec::new()));
         let blocked: Vec<_> = (0..WORKERS)
@@ -352,7 +454,7 @@ fn keep_alives_stop_while_every_worker_is_blocked() {
 fn keep_alives_stop_while_the_accept_loop_is_blocked() {
     let arrivals = Arrivals::listen("main");
     let notifier = notifier(&arrivals.path);
-    let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), async {
+    let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), || (), async {
         tokio::time::sleep(SETTLED).await;
         let began = Instant::now();
         std::thread::sleep(STALL);
@@ -361,6 +463,79 @@ fn keep_alives_stop_while_the_accept_loop_is_blocked() {
         (began, ended)
     }));
     assert_stalled(&arrivals.finish(), began, ended);
+}
+
+/// Case C: with the endpoint's lock held, no keep-alive is sent, though every worker and the accept
+/// loop's thread are free.
+///
+/// A mutex held by a thread of the test stands in for quinn's endpoint lock, held by a driver
+/// stopped inside its poll, and the read is a lock of it. Without the read before each keep-alive
+/// they go on through the stall, and the test fails on keep-alives inside it.
+#[test]
+fn keep_alives_stop_while_the_endpoint_lock_is_held() {
+    let arrivals = Arrivals::listen("endpoint");
+    let notifier = notifier(&arrivals.path);
+    let endpoint = Arc::new(Mutex::new(()));
+    let read = {
+        let endpoint = endpoint.clone();
+        move || drop(endpoint.lock().unwrap_or_else(PoisonError::into_inner))
+    };
+    let (began, ended) = runtime().block_on(with_keep_alive(Some(&notifier), read, async {
+        tokio::time::sleep(SETTLED).await;
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let driver = std::thread::spawn({
+            let endpoint = endpoint.clone();
+            move || {
+                let _guard = endpoint.lock().unwrap_or_else(PoisonError::into_inner);
+                let began = Instant::now();
+                let _ = held.send(began);
+                std::thread::sleep(STALL);
+                (began, Instant::now())
+            }
+        });
+        let _ = holding.await;
+        // The stall ends for this future when the read lets go of it, after the lock is freed.
+        tokio::time::sleep(SETTLED + STALL).await;
+        driver.join().expect("the thread that holds the lock")
+    }));
+    assert_stalled(&arrivals.finish(), began, ended);
+}
+
+/// The read comes before every keep-alive, one read for each.
+#[tokio::test(start_paused = true)]
+async fn the_endpoint_is_read_before_each_keep_alive() {
+    let dir = SocketDir::new("reads");
+    let receiver = UnixDatagram::bind(dir.socket()).expect("bind the receiver");
+    receiver
+        .set_nonblocking(true)
+        .expect("set the receiver non-blocking");
+    let notifier = notifier(&dir.socket());
+    let period = notifier.heartbeat.expect("a heartbeat");
+    let reads = AtomicU64::new(0);
+    // Each read checks that every keep-alive sent so far had its own read before it.
+    let read = || {
+        let before = reads.fetch_add(1, Ordering::Relaxed);
+        let sent = keep_alives_waiting(&receiver);
+        assert_eq!(
+            sent,
+            usize::from(before > 0),
+            "one keep-alive per earlier read"
+        );
+    };
+    with_keep_alive(Some(&notifier), read, async {
+        tokio::time::sleep(period * 3 + Duration::from_millis(1)).await;
+    })
+    .await;
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        4,
+        "reads in the first three periods"
+    );
+    assert_eq!(
+        keep_alives_waiting(&receiver),
+        1,
+        "the keep-alive after the last read"
+    );
 }
 
 /// The keep-alives waiting on `socket`, read without blocking.
@@ -388,7 +563,7 @@ async fn keep_alives_start_at_once_and_repeat() {
         .expect("set the receiver non-blocking");
     let notifier = notifier(&dir.socket());
     let period = notifier.heartbeat.expect("a heartbeat");
-    let (first, later) = with_keep_alive(Some(&notifier), async {
+    let (first, later) = with_keep_alive(Some(&notifier), || (), async {
         tokio::time::sleep(Duration::from_millis(1)).await;
         let first = keep_alives_waiting(&receiver);
         tokio::time::sleep(period * 3).await;
@@ -404,7 +579,7 @@ async fn keep_alives_start_at_once_and_repeat() {
 fn without_a_watchdog_no_keep_alive_is_sent() {
     let arrivals = Arrivals::listen("quiet");
     let notifier = Notifier::connect(&notifying_to(&arrivals.path)).expect("reachable");
-    let answer = runtime().block_on(with_keep_alive(Some(&notifier), async {
+    let answer = runtime().block_on(with_keep_alive(Some(&notifier), || (), async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         42
     }));
@@ -429,4 +604,97 @@ fn the_journal_is_detected_from_the_environment() {
     assert!(!logs_to_journal(None));
     // Set but empty is not a journal either.
     assert!(!logs_to_journal(Some(OsStr::new(""))));
+}
+
+/// `RUST_BACKTRACE` is read as the standard library's own hook reads it.
+#[test]
+fn rust_backtrace_chooses_the_backtrace_as_the_default_hook_does() {
+    let cases = [
+        (None, PanicBacktrace::Off),
+        (Some("0"), PanicBacktrace::Off),
+        (Some("1"), PanicBacktrace::Short),
+        (Some(""), PanicBacktrace::Short),
+        (Some("short"), PanicBacktrace::Short),
+        (Some("full"), PanicBacktrace::Full),
+    ];
+    for (value, expected) in cases {
+        assert_eq!(
+            PanicBacktrace::from_variable(value.map(OsStr::new)),
+            expected,
+            "RUST_BACKTRACE={value:?}"
+        );
+    }
+}
+
+/// The variable that makes [`a_panic_is_written_at_error_on_every_line`] the child process that
+/// installs the hook and panics. Its value is the child's `RUST_BACKTRACE`, empty for none.
+const PANIC_CHILD: &str = "VOLTO_TEST_PANIC_CHILD";
+
+/// The name of the thread that panics in the child.
+const PANICKING_THREAD: &str = "volto-test-panicking";
+
+/// A panic's message reaches stderr with the priority prefix of ERROR on every line, and says
+/// `panicked`, with and without a backtrace.
+///
+/// The hook is process-wide, so it is installed in a child process: this test binary run again,
+/// with only this test selected and [`PANIC_CHILD`] set. The child installs the hook the way
+/// `main` does, under a journal, and a named thread of it panics with a message of two lines.
+/// libtest captures what `eprint!` writes, but the hook writes to stderr itself, so the child's
+/// stderr holds the hook's text alone. Without the hook the default's lines have no prefix.
+#[test]
+fn a_panic_is_written_at_error_on_every_line() {
+    if let Some(backtrace) = std::env::var_os(PANIC_CHILD) {
+        let backtrace = (!backtrace.is_empty()).then_some(backtrace.as_os_str());
+        install_panic_hook(Some(OsStr::new("8:12345")), backtrace);
+        let panicked = std::thread::Builder::new()
+            .name(PANICKING_THREAD.into())
+            .spawn(|| panic!("the first line\nthe second line"))
+            .expect("spawn the thread that panics")
+            .join();
+        assert!(panicked.is_err(), "the thread panicked");
+        return;
+    }
+
+    let (_, module) = module_path!()
+        .split_once("::")
+        .expect("a module below the crate");
+    let name = format!("{module}::a_panic_is_written_at_error_on_every_line");
+    for rust_backtrace in ["", "1"] {
+        let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .env(PANIC_CHILD, rust_backtrace)
+            .env_remove("RUST_BACKTRACE")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .output()
+            .expect("run the child");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the child failed with RUST_BACKTRACE={rust_backtrace:?}: {stderr}"
+        );
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert!(
+            lines.iter().all(|line| line.starts_with("<3>")),
+            "every line carries the prefix of ERROR: {stderr}"
+        );
+        let first = format!("<3>thread '{PANICKING_THREAD}' panicked at src/systemd/tests.rs:");
+        assert!(lines[0].starts_with(&first), "{stderr}");
+        assert_eq!(
+            lines[1..3],
+            ["<3>the first line", "<3>the second line"],
+            "{stderr}"
+        );
+        if rust_backtrace.is_empty() {
+            assert_eq!(
+                lines.len(),
+                3,
+                "no backtrace when none is asked for: {stderr}"
+            );
+        } else {
+            assert!(
+                lines.len() > 4 && lines[3] == "<3>stack backtrace:",
+                "a backtrace follows when RUST_BACKTRACE=1: {stderr}"
+            );
+        }
+    }
 }

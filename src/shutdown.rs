@@ -70,6 +70,26 @@ pub fn stop_runtime(runtime: tokio::runtime::Runtime) {
     runtime.shutdown_timeout(EXIT_SLACK);
 }
 
+/// Runs `future` to its end on `runtime`, then stops the runtime with [`stop_runtime`], also when
+/// `future` panics.
+///
+/// Without the catch, a panic in `future` unwinds out of `block_on`, and the runtime is dropped on
+/// the way out of the caller, which waits without limit for the blocking tasks [`stop_runtime`]
+/// exists to bound. After the stop the panic is resumed, so it leaves this function as it would
+/// have without the catch: the destructors of the callers run, the standard library ends the
+/// process with status 101, and the panic hook is not called a second time. `resume_unwind` was
+/// chosen over `std::process::exit(101)` for that reason, since the status stays the standard
+/// library's own and nothing on the way out is skipped.
+///
+/// `AssertUnwindSafe` is sound here because nothing reads the future or the runtime after the
+/// panic, apart from the stop.
+pub fn block_on_then_stop<F: Future>(runtime: tokio::runtime::Runtime, future: F) -> F::Output {
+    let output =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(future)));
+    stop_runtime(runtime);
+    output.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 /// Fires the shutdown signal. Cheap to clone; any clone can fire it.
 ///
 /// A `watch::Sender` is itself a handle that clones, and the receivers' wait fails only when every
@@ -193,6 +213,46 @@ pub(crate) mod tests {
                 .await
                 .is_err(),
             "a dropped trigger must not be mistaken for a shutdown"
+        );
+    }
+
+    /// A panic in the future still stops the runtime within the slack, and leaves as a panic.
+    ///
+    /// A blocking task sleeps far longer than the bound, as a `getaddrinfo` on a black-holed
+    /// nameserver does. Dropping the runtime would wait for it, so without the catch in
+    /// [`block_on_then_stop`] this call takes [`BLOCKED_FOR`] and fails the time check.
+    #[test]
+    fn a_panic_in_the_future_still_stops_the_runtime_within_the_slack() {
+        const BLOCKED_FOR: Duration = Duration::from_secs(20);
+        const MESSAGE: &str = "the main future panicked";
+
+        let began = std::time::Instant::now();
+        let outcome = std::panic::catch_unwind(|| {
+            block_on_then_stop(runtime(1).expect("build the runtime"), async {
+                let (started, running) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
+                    std::thread::sleep(BLOCKED_FOR);
+                });
+                running.await.expect("the blocking task starts");
+                panic!("{MESSAGE}");
+            })
+        });
+        let took = began.elapsed();
+
+        let panic = outcome.expect_err("the panic leaves the function");
+        let text = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        assert_eq!(
+            text,
+            Some(MESSAGE),
+            "the panic that leaves is the future's own"
+        );
+        assert!(
+            took < EXIT_SLACK + Duration::from_secs(4),
+            "the stop took {took:?}, not the slack of {EXIT_SLACK:?} and scheduling"
         );
     }
 
