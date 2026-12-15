@@ -28,6 +28,14 @@
 //!   while the minimum RTT is measured again and the base loss is read.
 //! - A recovery (`recovery.rs`), beside the other states: after a loss, in-flight data is held for
 //!   a round trip.
+//! - A silence (`silence.rs`), beside the other states: while the window has been full for a second
+//!   (or two smoothed RTTs) and no ACK has arrived, one packet is let past it every 1.0 to 1.5 s,
+//!   and never sooner than that time after the last one, at most 20 until the next ACK batch. So
+//!   after an outage of up to about 20 s with data queued, quinn's probe timeout, which doubles at
+//!   each expiry, does not decide when the peer hears from the sender again. A silence that begins
+//!   with nothing queued, the last window of a transfer already in flight, still waits for it,
+//!   because quinn reads the window only when it has data to send. `[limits] silence_sends = false`
+//!   turns this off.
 //!
 //! # Invariants
 //!
@@ -40,7 +48,7 @@
 //! - The window is computed when one of its inputs changes and stored, because quinn reads it
 //!   before every packet it sends. The inputs are the estimate, the minimum RTT, the probe, the
 //!   startup with its slow-start limit, the steady gain, the base loss, the recovery window and the
-//!   MTU.
+//!   MTU. Only a reading that takes a ticket during a silence gets more than the stored window.
 //! - What the connection's record line reports at its end is counted in `record.rs`.
 //!
 //! Lab measurements are in `docs/configuration.md`.
@@ -60,6 +68,7 @@ mod probes;
 mod rate;
 mod record;
 mod recovery;
+mod silence;
 mod startup;
 #[cfg(test)]
 mod test_support;
@@ -73,6 +82,8 @@ use rate::{DeliveryRate, Sample};
 use record::Counted;
 pub(crate) use record::Record;
 use recovery::Recovery;
+use silence::Silence;
+use silence::Watch;
 use startup::Startup;
 
 /// The window a connection starts with, and the floor of the window outside a probe and a recovery:
@@ -133,12 +144,28 @@ const _: () = assert!(
     "a threshold over two round trips is not what the window covers"
 );
 
+/// What the `bbr` controller of `quic`'s current path shares with the task of [`watch_silence`];
+/// `None` under another controller. quinn hands out a copy of the controller, and the copy holds the
+/// same [`Watch`].
+fn watch_of(quic: &crate::quicapi::Connection) -> Option<Arc<Watch>> {
+    let controller = quic.congestion_state().into_any().downcast::<Bbr>().ok()?;
+    Some(controller.watch())
+}
+
+/// The task of `silence.rs` for `quic`, which looks at the controller of the connection's current
+/// path each time; `wake` wakes quinn's driver. Runs until it is dropped; under a controller other
+/// than `bbr`, which `src/conn.rs` does not spawn it for, it would end at its first look, 1.0 to
+/// 1.5 s after it starts.
+pub(crate) async fn watch_silence(quic: crate::quicapi::Connection, wake: impl Fn()) {
+    silence::run(|| watch_of(&quic), wake).await;
+}
+
 /// Builds [`Bbr`] controllers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BbrConfig;
 
 impl ControllerFactory for BbrConfig {
-    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
         Box::new(Bbr {
             rate: DeliveryRate::default(),
             startup: Startup::default(),
@@ -167,6 +194,7 @@ impl ControllerFactory for BbrConfig {
             record: Record::default(),
             flight: 0,
             unsent: None,
+            silence: Silence::new(now),
         })
     }
 }
@@ -244,12 +272,19 @@ pub(crate) struct Bbr {
     /// that batch. At zero, the next send is the first after an idle period, or an ACK-only packet
     /// sent in it, which [`DeliveryRate::resume`] tells apart.
     unsent: Option<u64>,
+    /// The send past the window during a silence, and the in-flight data it is counted from.
+    silence: Silence,
 }
 
 impl Bbr {
     /// What the controller has counted for the record line its connection ends with.
     pub(crate) fn record(&self) -> Record {
         self.record
+    }
+
+    /// The state the connection's task shares with this controller, for [`watch_silence`].
+    pub(crate) fn watch(&self) -> Arc<Watch> {
+        self.silence.watch()
     }
 
     /// The part of [`Controller::on_ack`] that is ours, split out because [`RttEstimator`] has no
@@ -428,9 +463,13 @@ impl Bbr {
 impl Controller for Bbr {
     /// quinn calls this once per datagram batch, after its packets count as in flight (quinn-proto
     /// `src/connection/mod.rs`, `Connection::poll_transmit`).
-    fn on_sent(&mut self, _now: Instant, _bytes: u64, _last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, bytes: u64, _last_packet_number: u64) {
         if self.unsent.take() == Some(0) {
             self.rate.resume();
+        }
+        if self.silence.on_sent(now, bytes, self.window, self.mtu) {
+            self.record.silence_sends = self.record.silence_sends.saturating_add(1);
+            tracing::debug!(bytes, "a send past the window after a silence");
         }
     }
 
@@ -472,11 +511,13 @@ impl Controller for Bbr {
         if let Some(sample) = &sample {
             self.trace(sample, in_flight);
         }
+        self.silence
+            .on_end_acks(now, in_flight, self.srtt, self.window, self.mtu);
     }
 
     fn on_congestion_event(
         &mut self,
-        _now: Instant,
+        now: Instant,
         sent: Instant,
         _is_persistent_congestion: bool,
         lost_bytes: u64,
@@ -489,15 +530,17 @@ impl Controller for Bbr {
         self.startup.on_loss(lost_bytes);
         self.base.on_loss(sent, lost_bytes);
         self.lost = self.lost.saturating_add(lost_bytes);
+        self.silence.on_lost(now, lost_bytes, self.window, self.mtu);
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = new_mtu.into();
         self.refresh();
+        self.silence.on_window(self.window, self.mtu);
     }
 
     fn window(&self) -> u64 {
-        self.window
+        self.silence.window(self.window)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {

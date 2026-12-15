@@ -8,6 +8,7 @@ use super::sim::Sim;
 use super::{SEEDS, V4_EPISODES};
 use crate::congestion::INITIAL_WINDOW;
 use crate::congestion::min_rtt::MIN_RTT_LIFETIME;
+use crate::congestion::silence::{INTERVAL, SENDS_PER_SILENCE};
 
 /// The connection window Surge advertises, 16 MiB. A run without a rate limit ends when the window
 /// reaches it.
@@ -560,6 +561,10 @@ fn an_outage_in_both_directions_does_not_hold_the_sender_after_it() {
 /// 107 packets and 154 kB in flight against a window of 26 kB, until quinn declared the first of
 /// them lost 2.9 s after the outage. Half the rate came back 4.1 to 4.3 s after an outage of 15 s
 /// and 8.2 to 8.8 s after one of 30 s at 13 Mbit/s, and 14.5 to 30.4 s at 1 Mbit/s.
+///
+/// With the task of `silence` and the probe ended by its round trip, half the rate came back 0.3 to
+/// 0.4 s after an outage of 15 s and 0.6 to 0.7 s after one of 30 s at 13 Mbit/s, and at once at 1
+/// Mbit/s. Without the task it came back 0.4 to 0.5 and 1.0 s after them at 13 Mbit/s.
 #[test]
 fn an_outage_that_lets_an_early_probe_timeout_pair_through_does_not_hold_the_sender_after_it() {
     for (mbps, depth) in [(13.0, 50e3), (1.0, 20e3)] {
@@ -579,8 +584,13 @@ fn an_outage_that_lets_an_early_probe_timeout_pair_through_does_not_hold_the_sen
                     "{length} s at {mbps} Mbit/s seed {seed}: no packet got through the outage"
                 );
                 let back = back_after(&r, 12 + length, mbps);
+                println!(
+                    "PAIR {length} s at {mbps} Mbit/s seed {seed}: half rate after {back:?} s, \
+                     sends past the window {}",
+                    r.record.silence_sends
+                );
                 assert!(
-                    back.is_some_and(|b| b < 2.0),
+                    back.is_some_and(|b| b <= 0.9),
                     "{length} s at {mbps} Mbit/s, a pair through, seed {seed}: half rate after \
                      {back:?} s"
                 );
@@ -593,8 +603,8 @@ fn an_outage_that_lets_an_early_probe_timeout_pair_through_does_not_hold_the_sen
 /// after the outage starts at the second batch after it, and quinn's smoothed RTT then holds an
 /// eighth of the outage. A probe timed by it held the window at half for 1.7 s after 15 s and 3.3 s
 /// after 30 s, and the full rate came back only when it ended. Ended by its round trip, the probe
-/// lasts 200 ms or more as the ACKs come, and the full rate comes back 0.4 to 1.0 s after the
-/// outage. These cells are where the probe's length was most of the wait for the full rate, about
+/// lasts 200 ms or more as the ACKs come, and with the task of `silence` the full rate came back 0.3
+/// to 0.8 s after the outage. These cells are where the probe's length was most of the wait for the full rate, about
 /// 70 percent, and no recovery after a loss held the sender. What is left is quinn's pacer, which
 /// paces at the inflated smoothed RTT. A probe of a fixed 200 ms passes this test too; the unit
 /// tests of `min_rtt` hold the round trip.
@@ -611,12 +621,182 @@ fn a_probe_after_an_outage_does_not_last_the_smoothed_rtt() {
                     false,
                 );
                 let full = share_after(&r, 12 + length, 13.0, 0.9);
+                println!(
+                    "PROBE {length} s at {rtt} ms seed {seed}: full rate after {full:?} s, sends \
+                     past the window {}",
+                    r.record.silence_sends
+                );
                 assert!(
                     full.is_some_and(|t| t <= 1.5),
                     "{length} s at {rtt} ms seed {seed}: the full rate after {full:?} s"
                 );
             }
         }
+    }
+}
+
+/// An outage of `tenths` tenths of a second on the path to the receiver alone, from 12 s, on a path
+/// of 60 ms behind a queue of `mbps` and `depth` bytes, run for 30 s after it. The ACKs of what the
+/// path carried before it come back, and none comes after them until a packet sent after the
+/// outage reaches the receiver.
+fn downlink_outage(mbps: f64, depth: f64, tenths: u64, seed: u64) -> Scenario {
+    let mut sc = Scenario::new(60, 0.0, seed).queue(mbps, depth);
+    sc.seconds = 42 + tenths.div_ceil(10);
+    sc.warmup = 0;
+    sc.outage = Some(Outage {
+        at: Duration::from_secs(12),
+        length: Duration::from_millis(tenths * 100),
+        in_probe: false,
+        both: false,
+        pass: None,
+    });
+    sc
+}
+
+/// The first 100 ms span from `from` tenths of a second on in which `enough` holds of the packets
+/// sent, as seconds after `from`.
+fn span_after(r: &Report, from: u64, enough: impl Fn(u32) -> bool) -> Option<f64> {
+    r.spans[usize::try_from(from).unwrap_or(usize::MAX)..]
+        .iter()
+        .position(|s| enough(s.0))
+        .map(|i| to_f64(u64::try_from(i).unwrap_or(u64::MAX)) / 10.0)
+}
+
+/// Outages of 3.5 to 25 s on the path to the receiver alone, at 13 and 26 Mbit/s, the lab's `out*`
+/// cells at the simulator's rates. Without the task of `silence.rs` nothing is sent after the
+/// outage until quinn's probe timeout expires, and its period doubles at each expiry, so the wait
+/// depends on where the outage's end falls between two expiries: half the rate came back 0.2 to
+/// 14.9 s after the end over these runs. With the task, one packet goes past the full window a
+/// second after the last ACK and then one per 1.5 s, the task's longest wait, which the simulator
+/// takes every time. The first packet after the outage went out within 1.0 s of its end and half the
+/// rate came back within 1.4 s, in every run. The sends past the window are one per second of the
+/// outage at most.
+#[test]
+fn a_full_window_sends_within_the_longest_wait_of_the_end_of_an_outage() {
+    let mut worst_without: f64 = 0.0;
+    for (mbps, depth) in [(13.0, 50e3), (26.0, 50e3)] {
+        for tenths in [35, 70, 150, 250] {
+            for seed in SEEDS {
+                let end = 120 + tenths;
+                let half = mbps * 1e6 / 8.0 / 1436.0 / 10.0 / 2.0;
+                let name = format!("downlink outage {tenths} tenths at {mbps} Mbit/s");
+                let r = run(&name, downlink_outage(mbps, depth, tenths, seed), false);
+                let first = span_after(&r, end, |sent| sent > 0);
+                let back = span_after(&r, end, |sent| f64::from(sent) >= half);
+                println!(
+                    "SILENCE {name} seed {seed}: first send after {first:?} s, half rate after \
+                     {back:?} s, sends past the window {}, probe timeouts {}",
+                    r.record.silence_sends, r.timeouts
+                );
+                assert!(
+                    first.is_some_and(|f| f <= 1.5),
+                    "{name} seed {seed}: first send after {first:?} s"
+                );
+                assert!(
+                    back.is_some_and(|b| b <= 2.5),
+                    "{name} seed {seed}: half rate after {back:?} s"
+                );
+                assert!(
+                    r.record.silence_sends <= tenths / 10 + 1,
+                    "{name} seed {seed}: {} sends past the window",
+                    r.record.silence_sends
+                );
+                let mut sc = downlink_outage(mbps, depth, tenths, seed);
+                sc.watch = false;
+                let r = run(&format!("{name} without the task"), sc, false);
+                let first = span_after(&r, end, |sent| sent > 0);
+                let back = span_after(&r, end, |sent| f64::from(sent) >= half);
+                println!(
+                    "SILENCE {name} seed {seed} without the task: first send after {first:?} s, \
+                     half rate after {back:?} s, probe timeouts {}",
+                    r.timeouts
+                );
+                assert_eq!(r.record.silence_sends, 0);
+                worst_without = worst_without.max(back.unwrap_or(f64::INFINITY));
+            }
+        }
+    }
+    // Whether an expiry falls soon after the outage's end is a matter of chance, so the cells
+    // without the task are judged together.
+    assert!(
+        worst_without > 4.0,
+        "without the task the longest wait for half the rate was {worst_without} s"
+    );
+}
+
+/// A peer that is gone without a close: the path to it drops everything from 12 s to the end of a
+/// run of 60 s, as an idle timeout of 48 s would. The sender lets one packet past its window a
+/// second after the last ACK and then one per 1.5 s, the task's longest wait, until the 20th about
+/// 29.5 s into the silence. While the rule sends, quinn's probe timeout stops expiring once its
+/// period is longer than the wait; after the 20th send it expires again. It expired once between
+/// the first send and the 20th, and three times after the 20th, 1.6, 4.9 and 11.3 to 11.4 s later.
+#[test]
+fn a_peer_gone_without_a_close_gets_twenty_packets_and_then_quinns_probes() {
+    for seed in SEEDS {
+        let mut sc = downlink_outage(26.0, 50e3, 480, seed);
+        sc.seconds = 60;
+        let r = run("peer gone", sc, false);
+        let last = r.silence_sends_at.last().copied().unwrap_or(f64::INFINITY);
+        let after: Vec<f64> = r
+            .timeouts_at
+            .iter()
+            .filter(|&&t| t > last)
+            .map(|t| t - last)
+            .collect();
+        let during = r
+            .timeouts_at
+            .iter()
+            .filter(|&&t| r.silence_sends_at.first().is_some_and(|&f| t > f) && t < last)
+            .count();
+        println!(
+            "SILENCE peer gone seed {seed}: sends past the window {}, the last at {last:.1} s, \
+             probe timeouts {} ({during} between the first and the last send, after the last at \
+             {after:.1?} s)",
+            r.record.silence_sends, r.timeouts
+        );
+        assert_eq!(
+            r.record.silence_sends, SENDS_PER_SILENCE,
+            "seed {seed}: sends past the window in 48 s"
+        );
+        assert!(
+            after.len() >= 3 && after[0] <= 2.0,
+            "seed {seed}: probe timeouts {after:.1?} s after the last send past the window"
+        );
+    }
+}
+
+/// An outage on the path to the receiver alone that ends after the 20th send past the window, with
+/// the task's shortest wait, 1.0 s, so that the 20th send comes soonest, about 20 s into the
+/// silence. quinn's probe timeout, whose expiries the sends had held off, takes over. An outage of
+/// 24 s from 12 s: the 20th send at 32.1 s, quinn's expiries at 33.9 to 34.0 s and 37.7 s, the
+/// first packet after the outage 1.6 to 1.7 s after its end and half the rate 1.9 to 2.0 s after it.
+#[test]
+fn an_outage_that_outlasts_the_sends_past_the_window_ends_at_quinns_next_expiry() {
+    for seed in SEEDS {
+        let tenths = 240;
+        let end = 120 + tenths;
+        let half = 13.0 * 1e6 / 8.0 / 1436.0 / 10.0 / 2.0;
+        let mut sc = downlink_outage(13.0, 50e3, tenths, seed);
+        sc.wait = INTERVAL;
+        let r = run("outage past the sends", sc, false);
+        let first = span_after(&r, end, |sent| sent > 0);
+        let back = span_after(&r, end, |sent| f64::from(sent) >= half);
+        let last = r.silence_sends_at.last().copied().unwrap_or(f64::INFINITY);
+        println!(
+            "SILENCE outage past the sends seed {seed}: sends past the window {}, the last at \
+             {last:.1} s, probe timeouts at {:.1?} s, first send after {first:?} s, half rate \
+             after {back:?} s",
+            r.record.silence_sends, r.timeouts_at
+        );
+        assert_eq!(r.record.silence_sends, SENDS_PER_SILENCE, "seed {seed}");
+        assert!(
+            last < to_f64(end) / 10.0,
+            "seed {seed}: the last send at {last} s"
+        );
+        assert!(
+            back.is_some_and(|b| b <= 4.0),
+            "seed {seed}: half rate after {back:?} s"
+        );
     }
 }
 

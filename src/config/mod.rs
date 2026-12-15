@@ -474,6 +474,12 @@ pub struct Limits {
     /// QUIC congestion controller. Defaults to `bbr`, volto's own controller; see
     /// [`CongestionControl`].
     pub(crate) congestion_control: CongestionControl,
+    /// Whether the `bbr` controller lets a packet past its full window now and then while no ACK
+    /// arrives, so that the client hears from the server soon after an outage ends. `true` by
+    /// default. `false` spawns no task for it, and the server keeps to RFC 9002's rule on the
+    /// congestion window, under which only quinn's probes go past it. See `congestion::silence`.
+    /// No effect under another controller.
+    pub(crate) silence_sends: bool,
     /// Milliseconds of round-trip time assumed before the first measurement.
     ///
     /// Seeds the handshake retransmission timers; see [`DEFAULT_INITIAL_RTT_MS`] for the trade-off
@@ -696,6 +702,7 @@ impl Default for Limits {
             mtu_discovery: true,
             mtu_upper_bound: None,
             congestion_control: CongestionControl::Bbr,
+            silence_sends: true,
             initial_rtt_ms: DEFAULT_INITIAL_RTT_MS,
             socket_recv_buffer: DEFAULT_SOCKET_RECV_BUFFER,
             socket_send_buffer: DEFAULT_SOCKET_SEND_BUFFER,

@@ -65,6 +65,9 @@ pub(crate) struct Record {
     /// The RTT samples that waited out a silence and were no reading (`min_rtt.rs`). Counted for
     /// every sample, not per interval.
     pub(super) silence_samples: u64,
+    /// The sends that went past the window because it had been full with no ACK for a second or
+    /// more (`silence.rs`). Counted for every send, not per interval.
+    pub(super) silence_sends: u64,
 }
 
 /// One sample interval that [`Record`]'s rule lets in.
@@ -95,10 +98,10 @@ impl Record {
     ///
     /// `remote` is the `remote` of the connection's close line, which the caller writes after this
     /// one, so a reader joins the two on it. The four counts are numbers; the five readings that
-    /// are means or a highest value print `-` when no interval was counted. The last field counts
-    /// the samples that were no reading after a silence. The macro asks the filter before it
-    /// evaluates a field, so under a filter that hides the line nothing here is computed or
-    /// formatted.
+    /// are means or a highest value print `-` when no interval was counted. The last two fields
+    /// count the samples that were no reading after a silence and the sends past the window during
+    /// one. The macro asks the filter before it evaluates a field, so under a filter that hides the
+    /// line nothing here is computed or formatted.
     pub(crate) fn log_at_close(&self, remote: SocketAddr) {
         use crate::logfmt::or_dash;
 
@@ -114,6 +117,7 @@ impl Record {
             base_loss_peak_ppm = %or_dash(self.base_loss_highest()),
             gain_mean_permille = %or_dash(self.gain_mean()),
             silence_samples = self.silence_samples,
+            silence_sends = self.silence_sends,
             "controller record at close"
         );
     }

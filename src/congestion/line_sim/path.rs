@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::copied::LossRule;
 use super::report::{nanos, to_f64, to_u64};
+use crate::congestion::silence::LONGEST_WAIT;
 
 /// A token bucket without a queue: a packet that finds too few tokens is dropped.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +143,12 @@ pub(super) struct Scenario {
     /// that many times longer, as loss that follows time and not packets would be at that many
     /// times the recorded rate.
     pub(super) trace_stretch: usize,
+    /// Whether the connection's task of `silence.rs` runs, as it does on the server: only a look
+    /// that finds the silence due wakes the sender. On by default.
+    pub(super) watch: bool,
+    /// The task's wait after a look that found the silence due: the longest, 1.5 s, by default, or
+    /// the shortest, 1.0 s, for a silence whose last send comes soonest.
+    pub(super) wait: Duration,
     pub(super) seed: u64,
 }
 
@@ -179,6 +186,8 @@ impl Scenario {
             trace: None,
             trace_start: 0,
             trace_stretch: 1,
+            watch: true,
+            wait: LONGEST_WAIT,
             seed,
         }
     }

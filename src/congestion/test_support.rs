@@ -10,10 +10,12 @@ use crate::quicapi::congestion::{Controller, ControllerFactory};
 /// The sample interval in these tests: one smoothed RTT.
 pub(super) const SRTT: Duration = Duration::from_millis(100);
 
-/// The controller the default factory builds at `mtu`.
+/// The controller the default factory builds at `mtu`. It is built a minute before now, so that
+/// every time a test hands it, which starts from `Instant::now()`, is after its build, as in quinn.
 pub(super) fn build(mtu: u16) -> Bbr {
+    let now = Instant::now();
     *Arc::new(BbrConfig)
-        .build(Instant::now(), mtu)
+        .build(now.checked_sub(Duration::from_secs(60)).unwrap_or(now), mtu)
         .into_any()
         .downcast::<Bbr>()
         .expect("the factory builds a Bbr")

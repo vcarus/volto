@@ -60,7 +60,7 @@ use crate::varint::{VARINT_MAX_LEN, len_u64, put_varint, varint_len};
 use super::error::{Code, ConnectionError};
 use super::frame;
 pub use super::handle::PeerSettings;
-use super::handle::{Established, Role};
+use super::handle::{Established, Handle, Role};
 pub use super::router::{
     DatagramReceiver, EARLY_DATAGRAM_HOLD, EARLY_DATAGRAMS, INBOUND_QUEUE_DEPTH,
 };
@@ -97,6 +97,17 @@ const REQUEST_STREAM_STEP: u64 = 4;
 /// does not wait at all, so a peer that never sends SETTINGS pays the wait once per connection and
 /// not once per session.
 pub const PEER_SETTINGS_WAIT: Duration = Duration::from_millis(333);
+
+/// Wakes the task that drives one connection's QUIC state; see [`Connection::driver_waker`].
+pub struct DriverWaker(Handle);
+
+impl DriverWaker {
+    /// Makes quinn run the connection's driver once, which reads the congestion window. Nothing
+    /// the peer can see is queued by the call.
+    pub fn wake(&self) {
+        super::answers::wake_driver(&self.0);
+    }
+}
 
 /// An accepted HTTP/3 connection.
 pub struct Connection {
@@ -177,6 +188,13 @@ impl Connection {
     /// reason the module documentation gives.
     pub(crate) fn peer_settings(&self) -> PeerSettings {
         self.core.peer_settings()
+    }
+
+    /// A handle that wakes the task driving this connection's QUIC state, for the congestion
+    /// controller's watch of a silence (`congestion::silence`). It holds the connection open no
+    /// longer than its holder does.
+    pub fn driver_waker(&self) -> DriverWaker {
+        DriverWaker(self.core.handle.clone())
     }
 
     /// Waits for the next request stream.

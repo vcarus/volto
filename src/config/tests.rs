@@ -43,6 +43,8 @@ fn defaults_are_applied() {
     assert_eq!(cfg.limits.socket_send_buffer, 2 * 1024 * 1024);
     // BBR by default: the point of the proxy is lossy long-haul paths.
     assert_eq!(cfg.limits.congestion_control, CongestionControl::Bbr);
+    // Sends past a full window during a silence by default; `false` is RFC 9002's behaviour.
+    assert!(cfg.limits.silence_sends);
     // IPv4 first by default, which is not what the resolver would have ordered on a dual-stack host
     // (decision D58).
     assert_eq!(
@@ -313,6 +315,16 @@ fn the_ip_family_preference_is_selectable() {
     }
 }
 
+/// `false` keeps RFC 9002's rule on the congestion window, and both values are valid.
+#[test]
+fn silence_sends_can_be_turned_off() {
+    for (value, expected) in [("false", false), ("true", true)] {
+        let cfg = parse(&format!("[limits]\nsilence_sends = {value}"));
+        assert_eq!(cfg.limits.silence_sends, expected, "{value}");
+        assert_valid_apart_from_certs(&cfg, value);
+    }
+}
+
 /// `false` selects the order of RFC 9114 §4.4, and both values are valid.
 #[test]
 fn answer_before_connect_can_be_turned_off() {
@@ -532,6 +544,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
         mtu_discovery,
         mtu_upper_bound,
         congestion_control,
+        silence_sends,
         initial_rtt_ms,
         socket_recv_buffer,
         socket_send_buffer,
@@ -549,6 +562,7 @@ fn the_example_documents_every_key_and_pins_every_default() {
     assert_eq!(keep_alive_interval, limits.keep_alive_interval);
     assert_eq!(mtu_discovery, limits.mtu_discovery);
     assert_eq!(congestion_control, limits.congestion_control);
+    assert_eq!(silence_sends, limits.silence_sends);
     assert_eq!(socket_recv_buffer, limits.socket_recv_buffer);
     assert_eq!(socket_send_buffer, limits.socket_send_buffer);
 
@@ -785,6 +799,7 @@ fn a_config_from_an_older_release_still_loads_with_defaults_for_what_it_lacks() 
     assert!(cfg.security.expected_sni.is_empty());
     assert!(!cfg.security.require_ech);
     assert!(cfg.limits.answer_before_connect);
+    assert!(cfg.limits.silence_sends);
     assert_eq!(cfg.server.ech_key, None);
     assert_eq!(cfg.server.ech_previous_key, None);
     assert_eq!(cfg.limits.mtu_upper_bound, None);
@@ -899,6 +914,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
                 IpFamilyPreference::System,
             ]),
             any::<bool>(),
+            any::<bool>(),
         ),
     )
         .prop_map(
@@ -922,6 +938,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
                     congestion_control,
                     ip_family_preference,
                     answer_before_connect,
+                    silence_sends,
                 ),
             )| Limits {
                 udp_session_timeout,
@@ -937,6 +954,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
                 mtu_discovery,
                 mtu_upper_bound: mtu_upper_bound.map(narrow_u16),
                 congestion_control,
+                silence_sends,
                 initial_rtt_ms,
                 socket_recv_buffer: usize::try_from(socket_recv_buffer).unwrap_or(usize::MAX),
                 socket_send_buffer: usize::try_from(socket_send_buffer).unwrap_or(usize::MAX),
@@ -947,7 +965,7 @@ pub(crate) fn any_limits() -> impl Strategy<Value = Limits> {
 /// [`Limits`] that [`Config::validate`] accepts.
 ///
 /// [`any_limits`] folded into the accepted space rather than filtered down to it: a filter would
-/// reject essentially every case, since a value is only legal when all sixteen of its independently
+/// reject essentially every case, since a value is only legal when all seventeen of its independently
 /// generated fields are, while clamping maps the whole invalid region onto the boundaries — which
 /// is where a transport parameter is most likely to be the one that cannot be built. The folding is
 /// a second statement of the ranges `validate` enforces, so the property that uses it checks that

@@ -46,7 +46,7 @@ pub(crate) use crate::h3::client::ExtendedConnect;
 pub use crate::h3::client::{
     ClientConnection, ConnectResponse, PendingResponse, refused_after_goaway,
 };
-pub use crate::h3::connection::{Connection, DatagramReceiver, PeerSettings};
+pub use crate::h3::connection::{Connection, DatagramReceiver, DriverWaker, PeerSettings};
 pub use crate::h3::error::{Code, ConnectionError, StreamError, Violation};
 pub use crate::h3::frame::{DATA_HEADER_ROOM, READ_AHEAD_CHUNKS};
 pub(crate) use crate::h3::message::CONNECTION_SPECIFIC_FIELDS;

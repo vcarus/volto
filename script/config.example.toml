@@ -272,6 +272,16 @@ mtu_upper_bound = 1436
 # Default: "bbr"
 #congestion_control = "bbr"
 
+# While the bbr window has been full for a second and no acknowledgement has
+# arrived, let one packet past it every 1.0 to 1.5 s, at most 20 until the next
+# acknowledgement, so that the client hears from the server soon after an
+# outage. false keeps RFC 9002's rule, under which only the probe timeout,
+# which doubles at each expiry, sends past the window. No effect under cubic
+# or newreno.
+# docs/configuration.md#notes-that-matter-in-practice
+# Default: true
+#silence_sends = true
+
 # Round-trip time assumed before the first measurement, in milliseconds.
 #
 # Seeds the handshake retransmission timers: until the first ACK arrives there

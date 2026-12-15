@@ -49,8 +49,8 @@ fn the_record_line_can_be_turned_on_without_the_sample_lines() {
         records[0]
             .rsplit(' ')
             .next()
-            .is_some_and(|field| field == "silence_samples=0"),
-        "the line ends with the count of samples after a silence: {}",
+            .is_some_and(|field| field == "silence_sends=0"),
+        "the line ends with the count of sends past the window during a silence: {}",
         records[0]
     );
     assert!(

@@ -78,6 +78,8 @@ pub(super) struct Sender {
     pub(super) last_sent: u64,
     /// Whether the last transmit stopped at the client window.
     pub(super) app_limited: bool,
+    /// When the task of `silence.rs` last found the silence due.
+    pub(super) last_tick: Option<u64>,
 }
 
 impl Sim {
@@ -117,9 +119,12 @@ impl Sim {
                 pto_packets: 0,
                 last_sent: 0,
                 app_limited: false,
+                last_tick: None,
             },
             obs: Observations {
                 timeouts: 0,
+                timeouts_at: Vec::new(),
+                silence_sends_at: Vec::new(),
                 startup_end: None,
                 startup_end_estimate: 0,
                 startup_lost: 0,
@@ -155,7 +160,8 @@ impl Sim {
 
     /// Adds the controller's state from the clock to `to` to the per-second integrals.
     fn advance(&mut self, to: u64) {
-        let window = self.c.window();
+        // The stored window: a reading through `Controller::window` would take a ticket.
+        let window = self.c.window;
         let estimate = to_f64(self.c.rate.max().unwrap_or(0)) * 8.0 / 1e6;
         let floor = if self.c.cap == Some(INITIAL_WINDOW) {
             1.0
@@ -214,12 +220,12 @@ impl Sim {
     /// delay. A packet the probe timeout lets out skips the window check and the pacer, as
     /// quinn-proto 0.11.19 does: in `Connection::poll_transmit` both checks sit inside
     /// `loss_probes == 0`, although a comment there says that loss probes should be paced. It still
-    /// takes the pacer's tokens.
+    /// takes the pacer's tokens. The window is read where quinn reads it, once for the window check
+    /// and once more for the pacer, because a reading during a silence takes a ticket.
     fn transmit(&mut self, now: u64) {
         self.sender.pacing_at = None;
         let size = u64::from(self.sc.packet);
         loop {
-            let window = self.c.window();
             let probe = self.sender.pto_packets > 0;
             // quinn finds no stream data to send before it checks the window, and reports that as
             // app-limited.
@@ -253,15 +259,18 @@ impl Sim {
                 return;
             }
             self.sender.app_limited = false;
-            if !probe && self.sender.in_flight + size >= window {
+            if !probe && self.sender.in_flight + size >= self.c.window() {
                 return;
             }
             let at = self.at(now);
             if !probe
-                && let Some(wake) =
-                    self.sender
-                        .pacer
-                        .delay(self.sender.rtt.get(), size, self.sc.packet, window, at)
+                && let Some(wake) = self.sender.pacer.delay(
+                    self.sender.rtt.get(),
+                    size,
+                    self.sc.packet,
+                    self.c.window(),
+                    at,
+                )
             {
                 let wake = nanos(wake.saturating_duration_since(self.t0));
                 self.sender.pacing_at = Some(wake.max(now + 1));
@@ -284,7 +293,11 @@ impl Sim {
             }
             self.sender.in_flight += size;
             // quinn calls it once per datagram batch, after the batch's packets count as in flight.
+            let sends = self.c.record.silence_sends;
             self.c.on_sent(self.at(now), size, packet.number);
+            if self.c.record.silence_sends > sends {
+                self.obs.silence_sends_at.push(now);
+            }
             self.sender.last_sent = now;
             if let Some(s) = self.obs.second(now) {
                 s.sent += size;
@@ -536,6 +549,23 @@ impl Sim {
         )
     }
 
+    /// The next wake of the task of `silence.rs` that finds the silence due: when it is due, and
+    /// not before the scenario's wait after the last such wake. The task draws its wait at random;
+    /// the simulator stays deterministic and takes the longest wait, or the shortest when the
+    /// scenario asks for it. `None` without the task or while the window is not full. The wakes in
+    /// between find nothing and wake nothing, so they are left out.
+    fn tick_at(&self) -> Option<u64> {
+        if !self.sc.watch {
+            return None;
+        }
+        let due = nanos(self.c.watch().due()?.saturating_duration_since(self.t0));
+        Some(
+            self.sender
+                .last_tick
+                .map_or(due, |last| due.max(last + nanos(self.sc.wait))),
+        )
+    }
+
     /// Notes what changed in the controller at `now`: the end of the first startup, a new base-loss
     /// reading, and the start of an outage.
     fn observe(&mut self, now: u64) {
@@ -601,6 +631,7 @@ impl Sim {
                 self.sender.loss_time,
                 self.sender.pacing_at,
                 self.pto_at(),
+                self.tick_at(),
             ]
             .into_iter()
             .flatten()
@@ -625,14 +656,20 @@ impl Sim {
             if self.pto_at().is_some_and(|t| t <= next) {
                 self.sender.pto_count += 1;
                 self.obs.timeouts += 1;
+                self.obs.timeouts_at.push(next);
                 self.sender.pto_packets += 2;
+            }
+            // The task's wake runs quinn's `poll_transmit`, which `transmit` below is.
+            if self.tick_at().is_some_and(|t| t <= next) {
+                self.sender.last_tick = Some(next);
+                self.c.watch().tick(self.at(next));
             }
             self.observe(next);
             self.transmit(next);
             if self
                 .sc
                 .stop_window
-                .is_some_and(|stop| self.c.window() >= stop)
+                .is_some_and(|stop| self.c.window >= stop)
             {
                 self.obs.stopped = Some(next);
                 break;

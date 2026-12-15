@@ -89,6 +89,20 @@ impl Answering {
     }
 }
 
+/// Wakes the task that drives the QUIC connection of `handle`, and changes nothing else.
+///
+/// quinn's `Connection::set_send_window` stores the value and wakes the driver, and setting the
+/// value the window already has changes nothing in quinn. The value is the one [`Answering`] keeps,
+/// read under the same lock, so a wake cannot undo a raise or a lowering. The closure returns
+/// `false`, so the receivers of the count are not notified.
+pub(super) fn wake_driver(handle: &Handle) {
+    handle.shared.answers.count.send_if_modified(|count| {
+        let room = if *count > 0 { ANSWER_ROOM } else { 0 };
+        handle.quic.set_send_window(handle.send_window + room);
+        false
+    });
+}
+
 impl Drop for Answering {
     /// Counts one answer fewer, and puts the send window back if it was the last one.
     ///

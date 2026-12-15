@@ -73,6 +73,10 @@ pub(super) struct Report {
     pub(super) resumed_transfer: Option<f64>,
     /// How many times the probe timeout fired.
     pub(super) timeouts: u32,
+    /// When each probe timeout fired, in seconds.
+    pub(super) timeouts_at: Vec<f64>,
+    /// When each send past the window during a silence went out, in seconds.
+    pub(super) silence_sends_at: Vec<f64>,
     /// Packets sent during the outage that reached the receiver.
     pub(super) passed: u64,
     /// The share of 100 ms spans with packets sent in which the path's drop stages dropped none,
@@ -265,6 +269,20 @@ impl Sim {
             resumed: self.obs.resumed.map(|bytes| to_f64(bytes) / 1e6),
             resumed_transfer: self.obs.resumed_transferred.map(seconds_of),
             timeouts: self.obs.timeouts,
+            timeouts_at: self
+                .obs
+                .timeouts_at
+                .iter()
+                .copied()
+                .map(seconds_of)
+                .collect(),
+            silence_sends_at: self
+                .obs
+                .silence_sends_at
+                .iter()
+                .copied()
+                .map(seconds_of)
+                .collect(),
             passed: self.obs.passed,
             clean_spans: to_f64(u64::try_from(clean).unwrap_or(0))
                 / to_f64(u64::try_from(used.len()).unwrap_or(0)).max(1.0),
@@ -284,6 +302,12 @@ pub(super) fn run(name: &str, sc: Scenario, series: bool) -> Report {
         println!(
             "{name} {mode} seed {}: samples after a silence {}",
             sc.seed, r.record.silence_samples
+        );
+    }
+    if r.record.silence_sends > 0 {
+        println!(
+            "{name} {mode} seed {}: sends past the window during a silence {}",
+            sc.seed, r.record.silence_sends
         );
     }
     // A run that stopped before the measurement span has no means.
@@ -422,6 +446,9 @@ pub(super) fn series() -> bool {
 /// What a run observes of the controller and the path, for its report.
 pub(super) struct Observations {
     pub(super) timeouts: u32,
+    /// When each probe timeout fired, and when each send past the window went out.
+    pub(super) timeouts_at: Vec<u64>,
+    pub(super) silence_sends_at: Vec<u64>,
     pub(super) startup_end: Option<u64>,
     pub(super) startup_end_estimate: u64,
     pub(super) startup_lost: u64,

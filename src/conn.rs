@@ -174,6 +174,21 @@ pub(crate) async fn handle(
     )
     .await?;
 
+    // The task that wakes quinn's driver while the window has been full with no ACK, so that the
+    // controller can let a packet past it (`congestion::silence`). Only under `bbr`, the one
+    // controller that has the rule, and unless `silence_sends` is off. It looks at the controller
+    // of the connection's current path each time. Declared after the connection, so it is ended
+    // first; dropping the set ends it, and nothing else does.
+    let mut watcher = JoinSet::new();
+    let limits = &shares.generation.config.limits;
+    if limits.silence_sends && limits.congestion_control == crate::config::CongestionControl::Bbr {
+        let waker = connection.driver_waker();
+        watcher.spawn(crate::congestion::watch_silence(
+            for_context.clone(),
+            move || waker.wake(),
+        ));
+    }
+
     // The view of the peer's SETTINGS handed to the context is the connection's own state rather
     // than a copy of it; `h3api::Connection::peer_settings` says why.
     let context = Arc::new(Context::new(
