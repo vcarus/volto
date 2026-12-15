@@ -7,9 +7,12 @@
 //! statement is not whether it is useful but how many of it one connection can buy, and with how
 //! few bytes.
 //!
-//! Everything here runs at `volto=info`, which is the shipped default
-//! (`script/config.example.toml`, `docs/configuration.md`): DEBUG is invisible in production, so a
-//! line only counts if it reaches this filter.
+//! The shipped default is `info` (`script/config.example.toml`, `docs/configuration.md`), which
+//! passes INFO and above from every crate. The scenarios of the first test run at `volto=info`, so
+//! they see this server's own lines at the shipped level and nothing of another crate's: DEBUG is
+//! invisible in production, so a line only counts if it reaches this filter. The last two tests
+//! install the server's own subscriber (`volto::subscriber::level_subscriber`) at `info`, so they
+//! see every crate's lines as the journal does, and ask what one peer can make a dependency write.
 //!
 //! One target is raised past it. Volume is a level question and escaping is not: the rule that peer
 //! bytes are bounded and escaped where they enter a value holds at every level, and the operator
@@ -17,24 +20,28 @@
 //! line a peer can reach before it has done anything at all is `volto::quic`'s handshake failure,
 //! so that module alone is watched at DEBUG here.
 //!
-//! One `#[tokio::test]`, for the reason `SharedBuffer::shared` gives; each scenario reads after its
-//! own mark.
+//! The scenarios of this server's own lines are one `#[tokio::test]`, for the reason
+//! `SharedBuffer::shared` gives; each scenario reads after its own mark. The two tests of a
+//! dependency's line each install a subscriber of their own for their own thread, on a
+//! current-thread runtime, so the server they start writes to it.
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use common::{
-    ALLOW_PRIVATE, H3Client, STOP_TIMEOUT, SharedBuffer, TIMEOUT, TestServer, auth_section,
-    authorize, authorized_connect, basic_credentials, close_and_drain, closed_udp_address,
-    connect_request, connect_udp_request, endpoint_from, field_text, numeric_field,
-    open_tcp_tunnel, respond_to, spawn_echo_target,
+    ALLOW_PRIVATE, H3Client, Leg, Relayed, STOP_TIMEOUT, SharedBuffer, TIMEOUT, TestServer,
+    auth_section, authorize, authorized_connect, basic_credentials, client_endpoint,
+    close_and_drain, closed_udp_address, connect_request, connect_udp_request, endpoint_from,
+    field_text, maybe_field, nameless_crypto, numeric_field, open_tcp_tunnel, respond_to,
+    spawn_echo_target, udp_relay,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use volto::h3api::Status;
-use volto::quicapi;
+use volto::quicapi::{self, ConnectionId};
 
 /// Loopback, which the default policy refuses: what an SSRF probe looks like from here, and the
 /// cheapest production-level line a peer can buy.
@@ -495,4 +502,225 @@ async fn a_udp_session_costs_exactly_one_line(buffer: &SharedBuffer) {
         "the one line a session costs is its access-log line:\n{}",
         session_lines.join("\n")
     );
+}
+
+/// What quinn-proto 0.11.19 writes at WARN, once for each decrypted Initial of a connection still
+/// in its handshake whose token differs from the token of the connection's first Initial
+/// (`connection/mod.rs`, the server side of `handle_packet`). The packet is then dropped.
+const INVALID_TOKEN: &str = "discarding Initial with invalid retry token";
+
+/// Initials with a wrong token per probe. A power of two, so the last one is one the doubling
+/// schedule writes and its count can be asserted.
+const BAD_INITIALS: usize = 256;
+
+/// Initials in one datagram: one datagram of the probe carries this many WARNs before the fix.
+const INITIALS_PER_DATAGRAM: usize = 16;
+
+/// At the shipped `info`, a dependency's WARN that a peer buys with one small Initial is written
+/// at its 1st, 2nd, 4th ... occurrence, and each line written says how many there were.
+///
+/// The peer is the audit's (F1): it sends one first flight, never a Handshake packet, so the
+/// server's connection stays in its handshake, and then Initials of 49 bytes under the first
+/// flight's keys, to the server's connection ID, with a token. Before the sampling each of them
+/// was one WARN line, so the journal's allowance of a service was a few hundred kilobytes of a
+/// peer's traffic.
+#[tokio::test]
+async fn a_dependency_line_a_peer_buys_per_packet_is_sampled() {
+    let lines = invalid_token_lines("info", |lines| {
+        lines
+            .iter()
+            .any(|line| maybe_field(line, "occurrences") == Some("256"))
+    })
+    .await;
+
+    let schedule = usize::try_from(BAD_INITIALS.ilog2()).expect("a small count") + 1;
+    let counts: Vec<u64> = lines
+        .iter()
+        .map(|line| numeric_field(line, "occurrences"))
+        .collect();
+    let expected: Vec<u64> = (0..schedule).map(|power| 1 << power).collect();
+    assert_eq!(
+        counts,
+        expected,
+        "{BAD_INITIALS} Initials with a wrong token bought {} WARN lines, where the doubling \
+         schedule allows {schedule}, each with its count:\n{}",
+        lines.len(),
+        lines.join("\n")
+    );
+}
+
+/// The control of the probe above, and the rule for an operator diagnosing the dependency: with
+/// its target named at DEBUG, every one of its WARNs is written, without a count.
+///
+/// This is what the probe above measured before the sampling: one line for each Initial. A probe
+/// that wrote no line at all would pass the test above by writing nothing; this one shows each
+/// packet reaches the line.
+#[tokio::test]
+async fn a_dependency_named_at_debug_writes_every_line() {
+    let lines = invalid_token_lines("info,quinn_proto=debug", |lines| {
+        lines.len() >= BAD_INITIALS
+    })
+    .await;
+
+    assert_eq!(
+        lines.len(),
+        BAD_INITIALS,
+        "an operator who asked for the dependency's DEBUG lines gets each of its WARNs:\n{}",
+        lines.join("\n")
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|line| maybe_field(line, "occurrences").is_none()),
+        "a line written whole carries no count:\n{}",
+        lines.join("\n")
+    );
+}
+
+/// Runs the F1 peer against a server whose lines go to the subscriber the server installs at
+/// `level`, and returns the [`INVALID_TOKEN`] lines once `done` holds for them, or after
+/// [`TIMEOUT`].
+///
+/// The client is a real one behind a relay that carries its datagrams to the server and drops
+/// every datagram back, so the server receives a complete first flight and the client never
+/// learns enough to send a Handshake packet. The first datagram each way gives the client's first
+/// Destination Connection ID, which keys every client Initial (RFC 9001 §5.2), and the server's
+/// connection ID. The Initials with a token are then sent from the relay's socket, the address the
+/// server has for the client.
+async fn invalid_token_lines(level: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    keep_two_dispatchers();
+    let buffer = SharedBuffer::default();
+    let (subscriber, _filter) =
+        volto::subscriber::level_subscriber(level, buffer.clone()).expect("the level is valid");
+    // This thread's default for the rest of the test. The runtime is current-thread, so the
+    // server's tasks, quinn's endpoint and connection drivers among them, run here too.
+    let _default = tracing::subscriber::set_default(subscriber);
+
+    let server = TestServer::start_with(ALLOW_PRIVATE).await;
+    let firsts: Arc<Mutex<[Option<Vec<u8>>; 2]>> = Arc::default();
+    let relay = udp_relay(server.addr, {
+        let firsts = firsts.clone();
+        move |leg, datagram| {
+            let mut firsts = firsts.lock().expect("lock");
+            let (slot, fate) = match leg {
+                Leg::FromClient => (0, Relayed::Forward),
+                Leg::FromServer => (1, Relayed::Drop),
+            };
+            firsts[slot].get_or_insert_with(|| datagram.to_vec());
+            fate
+        }
+    })
+    .await;
+
+    let endpoint = client_endpoint(&server.ca, &["h3"]);
+    let _connecting = endpoint
+        .connect(relay.addr, "localhost")
+        .expect("the client starts its handshake");
+    let deadline = Instant::now() + TIMEOUT;
+    let [client_first, server_first] = loop {
+        if let [Some(client), Some(server)] = &*firsts.lock().expect("lock") {
+            break [client.clone(), server.clone()];
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server did not answer the first flight"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    relay.task.abort();
+
+    let (original, client_cid) = long_header_ids(&client_first);
+    let (_, server_cid) = long_header_ids(&server_first);
+    let crypto = nameless_crypto();
+    let keys = crypto
+        .initial_keys(QUIC_V1, &ConnectionId::new(original))
+        .expect("Initial keys for QUIC v1");
+
+    let numbers: Vec<u16> = (0..BAD_INITIALS)
+        .map(|index| 1000 + u16::try_from(index).expect("a few hundred packets"))
+        .collect();
+    for chunk in numbers.chunks(INITIALS_PER_DATAGRAM) {
+        let datagram: Vec<u8> = chunk
+            .iter()
+            .flat_map(|&number| tokened_initial(&keys, server_cid, client_cid, number))
+            .collect();
+        relay
+            .socket
+            .send_to(&datagram, server.addr)
+            .await
+            .expect("send the Initials");
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let lines = buffer.lines_since(0, &[" WARN ", INVALID_TOKEN]);
+        if done(&lines) {
+            // Long enough for a line the server writes after the one awaited to land, which a
+            // count asserted on would miss.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            return buffer.lines_since(0, &[" WARN ", INVALID_TOKEN]);
+        }
+        if Instant::now() >= deadline {
+            return lines;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// The QUIC version this server speaks.
+const QUIC_V1: u32 = 0x0000_0001;
+
+/// The Destination and Source Connection IDs of the long-header packet `datagram` starts with
+/// (RFC 9000 §17.2), which header protection leaves in the clear.
+fn long_header_ids(datagram: &[u8]) -> (&[u8], &[u8]) {
+    let dcid_len = usize::from(datagram[5]);
+    let dcid = &datagram[6..6 + dcid_len];
+    let scid_len = usize::from(datagram[6 + dcid_len]);
+    let scid = &datagram[7 + dcid_len..7 + dcid_len + scid_len];
+    (dcid, scid)
+}
+
+/// A client Initial to `dcid` from `scid` with a one-byte token, packet number `number` in two
+/// bytes, and a PING frame padded to the four bytes header protection needs, sealed with `keys`:
+/// 49 bytes with eight-byte connection IDs.
+fn tokened_initial(keys: &quicapi::crypto::Keys, dcid: &[u8], scid: &[u8], number: u16) -> Vec<u8> {
+    /// Packet number length 2, encoded as 1 in the two low bits of the first byte.
+    const FIRST_BYTE: u8 = 0xc1;
+    const PAYLOAD: usize = 4;
+    let tag = keys.packet.remote.tag_len();
+
+    let mut packet = vec![FIRST_BYTE];
+    packet.extend_from_slice(&QUIC_V1.to_be_bytes());
+    packet.push(u8::try_from(dcid.len()).expect("a legal connection id"));
+    packet.extend_from_slice(dcid);
+    packet.push(u8::try_from(scid.len()).expect("a legal connection id"));
+    packet.extend_from_slice(scid);
+    packet.extend_from_slice(&[1, 0x5a]); // a one-byte token
+    let length = u16::try_from(2 + PAYLOAD + tag).expect("a short packet");
+    packet.extend_from_slice(&(0x4000 | length).to_be_bytes());
+    let number_offset = packet.len();
+    packet.extend_from_slice(&number.to_be_bytes());
+    let header_len = packet.len();
+    packet.push(0x01); // PING
+    packet.resize(header_len + PAYLOAD + tag, 0); // PADDING, then room for the tag
+
+    keys.packet
+        .remote
+        .encrypt(u64::from(number), &mut packet, header_len);
+    keys.header.remote.encrypt(number_offset, &mut packet);
+    packet
+}
+
+/// Keeps two dispatchers registered for the life of the process, so that a line another thread
+/// reaches first is not lost to a thread's own subscriber.
+///
+/// tracing caches, per line, whether any subscriber wants it. While at most one dispatcher is
+/// registered, tracing-core 0.1.36 takes that answer from the default of the thread that reaches
+/// the line first (`Rebuilder::JustOne` in its `callsite.rs`), without a lock. With two or more
+/// registered, it asks every registered dispatcher, under the lock a new one registers with.
+fn keep_two_dispatchers() {
+    static KEPT: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+    KEPT.get_or_init(|| {
+        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+    });
 }

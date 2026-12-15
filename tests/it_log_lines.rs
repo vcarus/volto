@@ -31,10 +31,18 @@
 //!
 //! # What is in scope
 //!
-//! `info!`, `warn!` and `error!`, because the shipped filter is `volto=info`
+//! `info!`, `warn!` and `error!`, because the shipped filter is `info`
 //! (`script/config.example.toml`, `docs/configuration.md`) and those are the three levels that
 //! survive it. `debug!` and `trace!` are out: an operator has to turn them on, and D97 deliberately
-//! left the per-packet debug lines unsampled. `error!` is in even though nothing a peer does
+//! left the per-packet debug lines unsampled.
+//!
+//! The shipped `info` passes those three levels from every crate, not only from this one, and this
+//! table holds only `src/`. A dependency's line at INFO, WARN or ERROR is bounded by one rule
+//! instead of a row each: the subscriber (`src/subscriber/third_party.rs`) writes it at the 1st,
+//! 2nd, 4th ... occurrence of its call site in the process, with `occurrences=` giving the count,
+//! unless the filter in force shows that crate at DEBUG. `it_log_amplification` drives the
+//! dependency line a peer could buy one per packet (D97, audit 33 F1) and counts what reaches the
+//! journal. `error!` is in even though nothing a peer does
 //! reaches one today — the point of the gate is that the first one to be reachable is a decision
 //! rather than an accident.
 //!
@@ -152,7 +160,7 @@ struct Accounted {
     file: &'static str,
     /// The level it writes at: the macro's name, or the `Level::` argument of an `event!`.
     ///
-    /// The level decides whether the shipped `volto=info` filter keeps the line and which journald
+    /// The level decides whether the shipped `info` filter keeps the line and which journald
     /// priority files it, so `journalctl -p` and an alert read it.
     /// [`every_entry_names_its_statements_file_and_message`] holds it to the source, and
     /// [`every_level_a_page_states_beside_a_log_id_is_the_level_it_is_written_at`] holds the pages
@@ -2004,7 +2012,7 @@ fn every_entry_names_its_statements_file_and_message() {
         if entry.level != statement.level {
             wrong.push(format!(
                 "{}: `level` is {:?} in the table, and src/{}:{} writes it at {:?}. The \
-                 level decides whether the shipped `volto=info` filter keeps the line and \
+                 level decides whether the shipped `info` filter keeps the line and \
                  the journald priority it is filed under, so `journalctl -p` and an alert \
                  on it read a different set of lines. If the change is meant, copy it into \
                  the row and name it in the release notes; if not, restore the macro",

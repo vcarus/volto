@@ -1,11 +1,13 @@
 //! The tracing subscriber: the filter `RUST_LOG` or `log.level` chooses, its replacement on a
-//! reload, and the syslog priority prefix for the journal.
+//! reload, the syslog priority prefix for the journal, and the sampling of other crates' lines
+//! (`third_party`).
 //!
 //! Both binaries install it, so `volto` and `bauta` write the same format.
 
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::IsTerminal as _;
+use std::sync::Arc;
 
 use crate::config::{FilterRefusal, level_filter};
 use crate::systemd::{JOURNAL_STREAM, logs_to_journal, syslog_prefix};
@@ -14,9 +16,15 @@ use tracing::{Event, Subscriber, warn};
 #[cfg(unix)]
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::{Format, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+use third_party::{CountedFields, Sampled, ThirdPartyLines};
+
+mod third_party;
 
 /// Installs the tracing subscriber.
 ///
@@ -29,55 +37,45 @@ use tracing_subscriber::registry::LookupSpan;
 /// fails the way a refused configuration does.
 ///
 /// Under systemd each line additionally carries a syslog priority prefix; see `JournalPriority`.
-/// Off the journal, colour is used only on a terminal; see `use_colour`.
+/// Off the journal, colour is used only on a terminal; see `use_colour`. Either way a line of
+/// another crate at INFO or above is sampled; see `third_party`.
 ///
 /// The filter is installed so that it can be replaced, and the means to replace it is returned for
 /// the server's `SIGHUP` handler, which applies a reloaded `log.level` with it. A `RUST_LOG` that
 /// chose the filter here keeps it for the life of the process.
 pub fn init_tracing(level: &str) -> Result<LogFilter> {
     let chosen = chosen_filter(std::env::var_os("RUST_LOG").as_deref(), level)?;
+    let ignored = chosen.ignored.clone();
 
-    // A log line that cannot be written is dropped and nothing is said about it.
-    // tracing-subscriber's default reports the failed write with `eprintln!`, which panics when
-    // stderr cannot be written either, and the panic ends the task that logged. Under systemd both
-    // streams are the one journal connection, so they fail together. The main future would end the
-    // process at its next line, and the signal watcher would end before it fires the shutdown
-    // trigger, which leaves a server that ignores `SIGTERM`.
-    let builder = tracing_subscriber::fmt()
-        .with_env_filter(chosen.filter)
-        .log_internal_errors(false);
-
-    // `with_filter_reloading` comes last in each branch, because the handle's type names the whole
-    // subscriber, the event format included. The closure is what lets one type leave this function
-    // from both.
-    let replace: ReplaceFilter = if logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref()) {
-        let builder = builder
-            // The journal stores whatever bytes arrive, and the default ANSI detection only
-            // consults NO_COLOR. Without this, colour escapes end up inside journald and the
-            // forwarded syslog files.
-            .with_ansi(false)
-            .event_format(JournalPriority(
-                tracing_subscriber::fmt::format::Format::default(),
-            ))
-            .with_filter_reloading();
-        let handle = builder.reload_handle();
-        builder.init();
-        Box::new(move |filter| handle.reload(filter))
+    // Each branch installs its own subscriber, because the event format is part of its type.
+    let log_filter = if logs_to_journal(std::env::var_os(JOURNAL_STREAM).as_deref()) {
+        // The journal stores whatever bytes arrive, and the default ANSI detection only consults
+        // NO_COLOR. Without `false`, colour escapes end up inside journald and the forwarded syslog
+        // files.
+        let (subscriber, log_filter) = assembled(
+            chosen,
+            level,
+            JournalPriority(Format::default()),
+            false,
+            std::io::stdout,
+        );
+        subscriber.init();
+        log_filter
     } else {
         // The builder writes to stdout, so that is the stream asked.
         let ansi = use_colour(
             std::io::stdout().is_terminal(),
             std::env::var_os("NO_COLOR").as_deref(),
         );
-        let builder = builder.with_ansi(ansi).with_filter_reloading();
-        let handle = builder.reload_handle();
-        builder.init();
-        Box::new(move |filter| handle.reload(filter))
+        let (subscriber, log_filter) =
+            assembled(chosen, level, Format::default(), ansi, std::io::stdout);
+        subscriber.init();
+        log_filter
     };
 
     // After `init`, or the line goes nowhere. `log.level` has already been validated by
     // `Config::validate`, so `level` is the level in force.
-    if let Some(error) = chosen.ignored {
+    if let Some(error) = ignored {
         warn!(
             log_id = "c3n8kq2w",
             %error,
@@ -87,7 +85,71 @@ pub fn init_tracing(level: &str) -> Result<LogFilter> {
         );
     }
 
-    Ok(LogFilter::new(replace, chosen.rust_log, level))
+    Ok(log_filter)
+}
+
+/// The subscriber [`init_tracing`] installs when `log.level` chooses the filter and the journal
+/// does not read the output, writing to `writer` without colour and not installed.
+///
+/// For a test that has to see what the server writes under a given `log.level`, every crate's
+/// lines included, through the code the server installs. A `RUST_LOG` in the test's environment is
+/// not read.
+#[doc(hidden)]
+pub fn level_subscriber<W>(
+    level: &str,
+    writer: W,
+) -> Result<(impl Subscriber + Send + Sync + use<W>, LogFilter)>
+where
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let chosen = chosen_filter(None, level)?;
+    Ok(assembled(chosen, level, Format::default(), false, writer))
+}
+
+/// The subscriber over `chosen`, with `format` writing each line to `writer`, and the
+/// [`LogFilter`] that replaces its filter.
+///
+/// A line that cannot be written is dropped and nothing is said about it. tracing-subscriber's
+/// default reports the failed write with `eprintln!`, which panics when stderr cannot be written either,
+/// and the panic ends the task that logged. Under systemd both streams are the one journal
+/// connection, so they fail together. The main future would end the process at its next line, and
+/// the signal watcher would end before it fires the shutdown trigger, which leaves a server that
+/// ignores `SIGTERM`.
+fn assembled<E, W>(
+    chosen: ChosenFilter,
+    level: &str,
+    format: E,
+    ansi: bool,
+    writer: W,
+) -> (impl Subscriber + Send + Sync + use<E, W>, LogFilter)
+where
+    E: FormatEvent<tracing_subscriber::Registry, CountedFields> + Send + Sync + 'static,
+    W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let in_force = chosen
+        .rust_log
+        .clone()
+        .unwrap_or_else(|| crate::config::normalise_filter(level));
+    let third_party = Arc::new(ThirdPartyLines::new(&in_force));
+
+    // `with_filter_reloading` comes last, because the handle's type names the whole subscriber,
+    // the event format included. The closure is what lets one type leave this function for every
+    // format.
+    let builder = tracing_subscriber::fmt()
+        .fmt_fields(CountedFields::default())
+        .with_env_filter(chosen.filter)
+        .log_internal_errors(false)
+        .with_ansi(ansi)
+        .with_writer(writer)
+        .event_format(Sampled::new(format, third_party.clone()))
+        .with_filter_reloading();
+    let handle = builder.reload_handle();
+    let replace: ReplaceFilter = Box::new(move |filter| handle.reload(filter));
+
+    (
+        builder.finish(),
+        LogFilter::new(replace, chosen.rust_log, level, third_party),
+    )
 }
 
 /// Replaces the filter of the subscriber [`init_tracing`] installed.
@@ -115,15 +177,24 @@ pub struct LogFilter {
     /// of the filter in force. When it is set, this is the value a change is judged against, so
     /// that a changed level is reported once and not at every reload.
     level: String,
+    /// The sampling of other crates' lines, told of each filter that replaces the one in force.
+    /// Its counts are kept across the replacement.
+    third_party: Arc<ThirdPartyLines>,
 }
 
 #[cfg(unix)]
 impl LogFilter {
-    fn new(replace: ReplaceFilter, rust_log: Option<String>, level: &str) -> Self {
+    fn new(
+        replace: ReplaceFilter,
+        rust_log: Option<String>,
+        level: &str,
+        third_party: Arc<ThirdPartyLines>,
+    ) -> Self {
         Self {
             replace,
             rust_log,
             level: crate::config::normalise_filter(level),
+            third_party,
         }
     }
 
@@ -163,6 +234,7 @@ impl LogFilter {
             .and_then(|filter| (self.replace)(filter).context("the filter could not be replaced"));
         match replaced {
             Ok(()) => {
+                self.third_party.follow(&level);
                 let previous = std::mem::replace(&mut self.level, level);
                 info!(
                     log_id = "retzfd0c",
@@ -187,7 +259,12 @@ pub struct LogFilter;
 
 #[cfg(not(unix))]
 impl LogFilter {
-    fn new(_replace: ReplaceFilter, _rust_log: Option<String>, _level: &str) -> Self {
+    fn new(
+        _replace: ReplaceFilter,
+        _rust_log: Option<String>,
+        _level: &str,
+        _third_party: Arc<ThirdPartyLines>,
+    ) -> Self {
         Self
     }
 }

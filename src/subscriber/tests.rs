@@ -206,9 +206,8 @@ fn an_accepted_filter_with_spaces_enables_this_servers_lines() {
 /// the filter of and the buffer that subscriber writes to. `rust_log` stands in for a `RUST_LOG`
 /// that chose the filter.
 ///
-/// Not the global subscriber: this binary's tests share a process. The reload layer sits over the
-/// registry as `with_filter_reloading` puts it over the formatter, so the filter judges every line,
-/// this test's own included.
+/// The subscriber [`init_tracing`] installs off the journal, made by the same function, and not
+/// the global one: this binary's tests share a process.
 #[cfg(unix)]
 fn reloadable(
     level: &str,
@@ -218,21 +217,11 @@ fn reloadable(
     impl Subscriber + Send + Sync + use<>,
     SharedBuffer,
 ) {
-    use tracing_subscriber::layer::SubscriberExt as _;
-
-    let start = match rust_log {
-        Some(text) => EnvFilter::try_new(text).expect("a RUST_LOG that parses"),
-        None => level_filter(level).expect("a level that parses"),
-    };
-    let (layer, handle) = tracing_subscriber::reload::Layer::new(start);
+    let chosen = chosen_filter(rust_log.map(OsStr::new), level).expect("a filter that parses");
+    assert_eq!(chosen.ignored, None, "the filter is the one asked for");
     let buffer = SharedBuffer::default();
-    let subscriber = tracing_subscriber::registry().with(layer).with(
-        tracing_subscriber::fmt::layer()
-            .with_ansi(false)
-            .with_writer(buffer.clone()),
-    );
-    let replace: ReplaceFilter = Box::new(move |filter| handle.reload(filter));
-    let log_filter = LogFilter::new(replace, rust_log.map(str::to_owned), level);
+    let (subscriber, log_filter) =
+        assembled(chosen, level, Format::default(), false, buffer.clone());
     (log_filter, subscriber, buffer)
 }
 
@@ -430,4 +419,126 @@ fn colour_needs_a_terminal_and_no_no_color() {
     assert!(!use_colour(false, None));
     assert!(!use_colour(false, Some(OsStr::new(""))));
     assert!(!use_colour(false, Some(OsStr::new("1"))));
+}
+
+/// What `body` wrote under the subscriber [`init_tracing`] installs at `info`, as lines.
+fn lines_at_info(body: impl FnOnce()) -> Vec<String> {
+    let buffer = SharedBuffer::default();
+    let (subscriber, _) = level_subscriber("info", buffer.clone()).expect("info is a level");
+    crate::logfmt::with_subscriber(subscriber, body);
+    buffer.contents().lines().map(str::to_owned).collect()
+}
+
+/// A line of another crate at INFO and above is written at its 1st, 2nd, 4th ... occurrence, with
+/// the count so far as its last field. One of ours and a DEBUG line are not sampled.
+#[test]
+fn a_third_party_line_is_written_as_its_count_doubles() {
+    let lines = lines_at_info(|| {
+        for _ in 0..64 {
+            warn!(target: "dependency::module", "a dependency's warning");
+            info!(target: "volto::subscriber", "one of ours");
+        }
+    });
+
+    let theirs: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("a dependency's warning"))
+        .collect();
+    let counts: Vec<&str> = theirs
+        .iter()
+        .map(|line| {
+            line.rsplit_once(" occurrences=")
+                .map(|(_, count)| count)
+                .unwrap_or_else(|| panic!("the count ends the line: {line}"))
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        ["1", "2", "4", "8", "16", "32", "64"],
+        "{theirs:#?}"
+    );
+    assert!(theirs.iter().all(|line| line.contains(" WARN ")));
+
+    let ours = lines.iter().filter(|line| line.contains("one of ours"));
+    assert!(
+        ours.clone().all(|line| !line.contains("occurrences=")),
+        "{lines:#?}"
+    );
+    assert_eq!(ours.count(), 64, "our own lines are not sampled here");
+}
+
+/// Each call site has a sampler of its own, and ERROR and INFO are sampled as WARN is.
+#[test]
+fn each_third_party_call_site_is_counted_apart() {
+    let lines = lines_at_info(|| {
+        for _ in 0..4 {
+            tracing::error!(target: "dependency", "an error");
+            info!(target: "dependency", "a note");
+            info!(target: "dependency", "another note");
+        }
+    });
+
+    for message in ["an error", "a note", "another note"] {
+        let written: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains(&format!("{message} occurrences=")))
+            .collect();
+        assert_eq!(written.len(), 3, "1, 2 and 4 of {message:?}: {lines:#?}");
+    }
+}
+
+/// The counts survive a reload, and a filter that shows the crate at DEBUG writes its lines whole,
+/// its warnings among them, while counting them.
+#[cfg(unix)]
+#[test]
+fn a_reload_keeps_the_counts_and_debug_on_the_crate_writes_every_line() {
+    fn warn_once() {
+        warn!(target: "dependency::module", "a dependency's warning");
+    }
+    fn debug_once() {
+        tracing::debug!(target: "dependency::module", "a dependency's note");
+    }
+
+    let (mut log_filter, subscriber, buffer) = reloadable("info", None);
+    let theirs = || {
+        buffer
+            .contents()
+            .lines()
+            .filter(|line| line.contains("a dependency's"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    crate::logfmt::with_subscriber(subscriber, || {
+        // Occurrences 1 to 3: the first two are written.
+        for _ in 0..3 {
+            warn_once();
+            debug_once();
+        }
+        assert_eq!(theirs().len(), 2, "{:#?}", theirs());
+
+        // Occurrences 4 to 6, each written whole, and each DEBUG line with them.
+        log_filter.apply("info,dependency=debug");
+        for _ in 0..3 {
+            warn_once();
+            debug_once();
+        }
+        let seen = theirs();
+        assert_eq!(seen.len(), 2 + 6, "{seen:#?}");
+        assert!(
+            seen[2..].iter().all(|line| !line.contains("occurrences=")),
+            "{seen:#?}"
+        );
+
+        // Back to sampling: occurrence 7 is not written, and 8 is, with the count kept across both
+        // reloads.
+        log_filter.apply("warn");
+        warn_once();
+        warn_once();
+        let seen = theirs();
+        assert_eq!(seen.len(), 9, "{seen:#?}");
+        assert!(
+            seen[8].ends_with("a dependency's warning occurrences=8"),
+            "{seen:#?}"
+        );
+    });
 }

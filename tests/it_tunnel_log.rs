@@ -48,8 +48,8 @@ use volto::quicapi;
 /// the only thing `is_dns_blackhole` accepts.
 const BLACKHOLED: &str = "0.0.0.0:443";
 
-/// The filter every test in this binary installs: the shipped `volto=info` with the tunnel records
-/// turned on (D127).
+/// The filter every test in this binary installs: our own lines at `info` (the shipped filter is
+/// `info` for every crate) with the tunnel records turned on (D127).
 const FILTER: &str = "volto=info,volto::tunnel=debug";
 
 #[tokio::test]

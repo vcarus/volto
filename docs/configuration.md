@@ -327,6 +327,8 @@ One refusal is deliberately quieter than its neighbours, in the log and on the w
 
 That policy-refusal line, the warning a request refused for reaching `max_targets_per_conn` writes, and the warning `could not tell whether this host holds a target address` are reported on a doubling schedule per connection: the 1st, 2nd, 4th, 8th and so on, each carrying the running total (`refusals=` on the first two, `unknown=` on the third), and the ones in between at DEBUG. Each is a line a client can provoke as fast as it can open request streams, the third while the host runs short, and journald's rate limiting counts lines, so one line per request would let a peer decide how much of the journal is left to record anything else in, including the lines about it. A scan of every port on a host is 16 lines rather than 65535, the first arrives as promptly as it ever did, and the last one says how large the scan was to within a factor of two.
 
+A line from a dependency at `info`, `warn` or `error`, such as a quinn warning a peer can provoke with every packet, is written at the 1st, 2nd, 4th, 8th and so on occurrence of the statement that writes it, counted since the process started, and each line written ends with `occurrences=` giving the count so far. A filter that shows that dependency at `debug` or `trace`, such as `debug` or `info,quinn_proto=trace`, writes all of its lines whole, its warnings included.
+
 ### Lines for an investigation
 
 Some lines exist to answer a question about the server's internals, not to tell an operator what happened. They are written at `debug`, each under a named target, so the default level leaves them out. Turn one on in the file and apply it with `SIGHUP`:
