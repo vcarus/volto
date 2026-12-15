@@ -8,7 +8,8 @@ mod common;
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -950,8 +951,9 @@ async fn the_association_outlives_a_refused_reply() {
 ///
 /// The server is the crate's HTTP/3 server half on a bare QUIC endpoint, as in the GOAWAY test
 /// of `it_bauta_tcp`: volto closes a drained connection itself, so only a server that waits shows
-/// whether the client closes. This one answers the one request 200 and echoes its datagrams. It
-/// sends GOAWAY before the first echo, then echoes the second datagram, then waits.
+/// whether the client closes. This one answers the one request 200 and echoes its payloads, which
+/// come as a DATAGRAM capsule on the stream before the 200 and as a datagram after it. It sends
+/// GOAWAY before the first echo, then echoes the second payload, then waits.
 #[tokio::test]
 async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
     let (endpoint, ca) = common::h3_server_endpoint();
@@ -964,11 +966,25 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
             .await
             .expect("the 200");
         let quarter_stream_id = datagram::quarter_stream_id(stream.id());
+        let (writer, mut reader) = stream.split();
+        let mut decoder = volto::capsule::CapsuleDecoder::new();
         for round in 0..2 {
-            let payload = tokio::time::timeout(TIMEOUT, inbound.recv())
-                .await
-                .expect("a datagram must arrive")
-                .expect("the claim is held");
+            let payload = tokio::time::timeout(TIMEOUT, async {
+                loop {
+                    if let Some(payload) = common::next_udp_payload(&mut decoder) {
+                        break payload;
+                    }
+                    tokio::select! {
+                        payload = inbound.recv() => break payload.expect("the claim is held"),
+                        data = reader.recv_data() => match data {
+                            Ok(Some(data)) => decoder.push(data),
+                            ended => panic!("the client ended the stream: {ended:?}"),
+                        },
+                    }
+                }
+            })
+            .await
+            .expect("a payload must arrive");
             if round == 0 {
                 connection.shutdown().await.expect("the GOAWAY");
             }
@@ -977,7 +993,7 @@ async fn after_goaway_a_flow_goes_on_and_its_end_closes_the_connection() {
         }
         // The endpoint and the connection stay alive until the client closes.
         let (code, _reason) = application_close(&quic, TIMEOUT).await;
-        drop((stream, connection, endpoint));
+        drop((writer, reader, connection, endpoint));
         code
     });
 
@@ -1109,5 +1125,287 @@ async fn a_reply_larger_than_the_default_send_buffer_reaches_the_client() {
             payload.len()
         );
     }
+    server.abort();
+}
+
+/// Many flows opened at once, each with one payload sent before the server can answer: every first
+/// payload reaches its target, and the server's close line counts no drop of the two kinds a flow's
+/// start can lose a payload to.
+///
+/// Before the fix (a26), `bauta` sent a flow's first payload as a QUIC datagram beside its request.
+/// The server holds such a datagram only until its request claims the stream, at most
+/// `EARLY_DATAGRAMS` of them per connection, and only while no later request has claimed first. With
+/// flows opening together, some first payloads arrived when the hold was full or below a later
+/// claim, and were dropped. Measured on loopback: 5 to 8 percent of first payloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_first_payload_of_flows_opened_together_reaches_its_target() {
+    const FLOWS: usize = 30;
+    const ROUNDS: usize = 3;
+    let log = SharedBuffer::shared("volto=debug");
+    let server = TestServer::start().await;
+    // The server sees `bauta` at the relay's address, which names its close line.
+    let relay = common::udp_relay(server.addr, |_, _| common::Relayed::Forward).await;
+    let mark = log.mark();
+    let mut bauta = start_bauta_at(relay.addr, &server.ca, "unused").await;
+    let (control, association) = associate(&bauta).await;
+    let socket = client_socket().await;
+
+    // One exchange first, so the flows below open on a connection that is up.
+    let warm = spawn_udp_echo_target().await;
+    send(&socket, association, warm, b"warm").await;
+    assert_eq!(receive(&socket, association).await.0, warm);
+
+    let mut arrivals = Vec::new();
+    for _ in 0..ROUNDS {
+        let mut targets = Vec::new();
+        for _ in 0..FLOWS {
+            let arrived = Arc::new(AtomicU64::new(0));
+            let counter = arrived.clone();
+            targets.push(
+                spawn_udp_target(move |_| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    None
+                })
+                .await,
+            );
+            arrivals.push(arrived);
+        }
+        for target in targets {
+            send(&socket, association, target, b"first").await;
+        }
+    }
+
+    // A payload that was dropped never arrives, so the wait is bounded and then judged.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let arrived = || {
+        arrivals
+            .iter()
+            .filter(|count| count.load(Ordering::Relaxed) == 1)
+            .count()
+    };
+    while arrived() < arrivals.len() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        arrived(),
+        FLOWS * ROUNDS,
+        "every first payload reaches its target, once"
+    );
+
+    drop(control);
+    bauta.stop();
+    bauta.ends().await;
+    let line = log
+        .wait_for_own_line(mark, relay.addr, &["connection closed"])
+        .await;
+    assert_eq!(numeric_field(&line, "dropped_early"), 0, "{line}");
+    assert_eq!(numeric_field(&line, "dropped_unclaimed"), 0, "{line}");
+}
+
+/// A refusal, or a reset, that comes while a flow's first payload waits for the stream's credit is
+/// recorded as it was when that payload went as a QUIC datagram: the refused target is not asked
+/// again within the flow timeout, and the reset one is asked again after `RETRY_AFTER`, 5 s.
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint whose stream receive window
+/// is 400 bytes, so the capsule of a 1200-byte payload cannot be written whole after the request.
+/// The server reads the request, waits, and then answers the first target 403 and stops reading,
+/// so the waiting write fails, and resets the second's stream without an answer, so only the
+/// response tells the flow. A flow that only waited on its write fails this test at the reset.
+#[tokio::test]
+async fn an_answer_while_a_first_payload_waits_for_credit_is_recorded_as_before() {
+    let refused = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53));
+    let reset = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 53));
+    let mut transport = volto::quicapi::TransportConfig::default();
+    transport.stream_receive_window(volto::quicapi::VarInt::from_u32(400));
+    let (endpoint, ca) = common::server_endpoint(&["h3"], transport);
+    let addr = endpoint.local_addr().expect("the server's address");
+    let asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let server = tokio::spawn({
+        let asked = asked.clone();
+        async move {
+            let quic = endpoint
+                .accept()
+                .await
+                .expect("a connection")
+                .await
+                .expect("the QUIC handshake");
+            let mut connection = volto::h3api::Connection::handshake(
+                quic.clone(),
+                TIMEOUT,
+                volto::quic::SEND_WINDOW,
+                Arc::default(),
+                false,
+            )
+            .await
+            .expect("the HTTP/3 handshake");
+            let mut requests = tokio::task::JoinSet::new();
+            while let Ok(resolver) = connection.accept().await {
+                let asked = asked.clone();
+                requests.spawn(async move {
+                    let (request, mut stream) = resolver.resolve().await.expect("a request");
+                    let path = request.path.as_deref().unwrap_or_default().to_owned();
+                    asked.lock().expect("the record").push(path.clone());
+                    // The capsule behind the request waits for credit meanwhile.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if path.contains("192.0.2.1") {
+                        let _ = stream
+                            .respond_within(Status::FORBIDDEN, Fields::default())
+                            .await;
+                        let (mut writer, reader) = stream.split();
+                        let _ = writer.finish();
+                        // quinn stops a receiving half that is dropped unfinished, so the write
+                        // waiting for credit fails, and the flow must still record the 403.
+                        drop(reader);
+                        tokio::time::sleep(TIMEOUT).await;
+                    } else {
+                        let (mut writer, _reader) = stream.split();
+                        writer.reset(Code::H3_REQUEST_REJECTED);
+                        tokio::time::sleep(TIMEOUT).await;
+                    }
+                });
+            }
+            drop((connection, quic, endpoint));
+        }
+    });
+
+    let mut bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    let count = |target: &str| {
+        asked
+            .lock()
+            .expect("the record")
+            .iter()
+            .filter(|path| path.contains(target))
+            .count()
+    };
+
+    send(&socket, relay, refused, &[1; 1200]).await;
+    send(&socket, relay, reset, &[2; 1200]).await;
+    until("both requests arrive", || {
+        count("192.0.2.1") == 1 && count("192.0.2.2") == 1
+    })
+    .await;
+    // Both targets are sent to every 250 ms. The reset one is asked again once `RETRY_AFTER`, 5 s,
+    // has passed from its reset, which came 300 ms after its request; the bound leaves 5 s more for
+    // a loaded machine.
+    let asked = tokio::time::Instant::now();
+    let within = Duration::from_secs(10);
+    while count("192.0.2.2") < 2 {
+        assert!(
+            asked.elapsed() < within,
+            "the reset target is asked again within {within:?} of its first request"
+        );
+        send(&socket, relay, refused, &[3; 1200]).await;
+        send(&socket, relay, reset, &[4; 1200]).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    send(&socket, relay, refused, &[3; 1200]).await;
+    tokio::time::sleep(SILENCE).await;
+    assert_eq!(count("192.0.2.1"), 1, "a refused target is not asked again");
+
+    drop(control);
+    bauta.stop();
+    bauta.ends().await;
+    server.abort();
+}
+
+/// A 2xx that comes while a flow's first payload waits for the stream's credit opens the tunnel,
+/// and the write goes on: that payload reaches the server once, as a DATAGRAM capsule, and the
+/// payloads queued behind it go as QUIC datagrams, each once.
+///
+/// The server is the crate's HTTP/3 server half on a bare QUIC endpoint whose stream receive window
+/// is 400 bytes, so the capsule of the 1200-byte first payload cannot be written whole after the
+/// request. The server answers 200 at once and reads the stream only 300 ms later, so the 200
+/// reaches the client while that write waits. It records each payload with the path it came by.
+#[tokio::test]
+async fn a_2xx_while_a_first_payload_waits_for_credit_opens_the_tunnel_and_the_write_goes_on() {
+    let target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 3), 53));
+    let mut transport = volto::quicapi::TransportConfig::default();
+    transport.stream_receive_window(volto::quicapi::VarInt::from_u32(400));
+    let (endpoint, ca) = common::server_endpoint(&["h3"], transport);
+    let addr = endpoint.local_addr().expect("the server's address");
+    let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        let quic = endpoint
+            .accept()
+            .await
+            .expect("a connection")
+            .await
+            .expect("the QUIC handshake");
+        let mut connection = volto::h3api::Connection::handshake(
+            quic.clone(),
+            TIMEOUT,
+            volto::quic::SEND_WINDOW,
+            Arc::default(),
+            false,
+        )
+        .await
+        .expect("the HTTP/3 handshake");
+        let resolver = connection.accept().await.expect("a request stream");
+        let (_request, mut stream) = resolver.resolve().await.expect("a request");
+        let mut inbound = stream.datagrams().expect("the first claim");
+        stream
+            .respond_within(Status::OK, Fields::default())
+            .await
+            .expect("the 200");
+        let (writer, mut reader) = stream.split();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut decoder = volto::capsule::CapsuleDecoder::new();
+        loop {
+            while let Some(payload) = common::next_udp_payload(&mut decoder) {
+                let _ = arrived.send(("capsule", payload.to_vec()));
+            }
+            tokio::select! {
+                payload = inbound.recv() => match payload {
+                    Some(payload) => {
+                        let _ = arrived.send(("datagram", payload.to_vec()));
+                    }
+                    None => break,
+                },
+                data = reader.recv_data() => match data {
+                    Ok(Some(data)) => decoder.push(data),
+                    _ => break,
+                },
+            }
+        }
+        drop((writer, reader, connection, quic, endpoint));
+    });
+
+    let mut bauta = start_bauta_at(addr, &ca, "unused").await;
+    let (control, relay) = associate(&bauta).await;
+    let socket = client_socket().await;
+    let first = vec![1; 1200];
+    send(&socket, relay, target, &first).await;
+    send(&socket, relay, target, b"second").await;
+    send(&socket, relay, target, b"third").await;
+
+    let mut got = Vec::new();
+    while got.len() < 3 {
+        let arrival = tokio::time::timeout(TIMEOUT, arrivals.recv())
+            .await
+            .expect("every payload reaches the server")
+            .expect("the server is recording");
+        got.push(arrival);
+    }
+    // A payload that came twice would come now.
+    tokio::time::sleep(SILENCE).await;
+    while let Ok(arrival) = arrivals.try_recv() {
+        got.push(arrival);
+    }
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("capsule", first),
+            ("datagram", b"second".to_vec()),
+            ("datagram", b"third".to_vec()),
+        ],
+        "the first payload once as a capsule, the two behind it once each as datagrams"
+    );
+
+    drop(control);
+    bauta.stop();
+    bauta.ends().await;
     server.abort();
 }

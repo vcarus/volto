@@ -323,6 +323,30 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             4,
             "four datagrams were dropped on this connection; line was:\n{line}"
         );
+        // The kinds: the two held for ids no session claimed are let go with the connection, and
+        // the unknown and the truncated Context ID are the peer's. The five sum to the total.
+        let kinds = [
+            ("dropped_early", 2),
+            ("dropped_unclaimed", 0),
+            ("dropped_ended", 0),
+            ("dropped_queue_full", 0),
+            ("dropped_other", 2),
+        ];
+        for (field, count) in kinds {
+            assert_eq!(
+                numeric_field(&line, field),
+                count,
+                "{field}; line was:\n{line}"
+            );
+        }
+        assert_eq!(
+            kinds
+                .iter()
+                .map(|(field, _)| numeric_field(&line, field))
+                .sum::<u64>(),
+            numeric_field(&line, "dropped_datagrams"),
+            "the kinds sum to the total; line was:\n{line}"
+        );
     }
 
     // 7. The peer moves to a new address mid-connection, and the closing line reports both:
@@ -441,6 +465,11 @@ async fn close_logs_are_graded_by_how_the_connection_ended() {
             "remote=",
             "tunnels=",
             "dropped_datagrams=",
+            "dropped_early=",
+            "dropped_unclaimed=",
+            "dropped_ended=",
+            "dropped_queue_full=",
+            "dropped_other=",
             "tx_bytes=",
             "rx_bytes=",
             "sent_packets=",
@@ -569,7 +598,7 @@ fn received_at_first_authentication(line: &str) {
 }
 
 /// The fields of the INFO close line `8ro19wv6`, in the order it writes them.
-const CLOSE_FIELDS: [&str; 16] = [
+const CLOSE_FIELDS: [&str; 21] = [
     "log_id",
     "remote",
     "remote_now",
@@ -579,6 +608,11 @@ const CLOSE_FIELDS: [&str; 16] = [
     "mtu_black_holes",
     "tunnels",
     "dropped_datagrams",
+    "dropped_early",
+    "dropped_unclaimed",
+    "dropped_ended",
+    "dropped_queue_full",
+    "dropped_other",
     "tx_bytes",
     "rx_bytes",
     "sent_packets",

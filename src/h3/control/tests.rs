@@ -1,5 +1,7 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::super::router::DatagramDrops;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -555,7 +557,7 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
     .await
     .expect("every datagram must reach the server");
 
-    let routed = Arc::new(AtomicU64::new(0));
+    let routed = Arc::new(DatagramDrops::default());
     let handle = Handle::for_tests_counting(server.clone(), routed.clone());
 
     // Inside a task of its own, so the poll runs with a whole budget, as the spawned
@@ -565,12 +567,12 @@ async fn one_poll_of_the_datagram_loop_routes_at_most_one_budget() {
 
         let first =
             std::future::poll_fn(|cx| std::task::Poll::Ready(routing.as_mut().poll(cx))).await;
-        let after_first = routed.load(Ordering::Relaxed);
+        let after_first = routed.read().total();
         // A new poll of this task starts with a new budget.
         tokio::task::yield_now().await;
         let second =
             std::future::poll_fn(|cx| std::task::Poll::Ready(routing.as_mut().poll(cx))).await;
-        let after_second = routed.load(Ordering::Relaxed);
+        let after_second = routed.read().total();
         (first, after_first, second, after_second)
     })
     .await
@@ -640,7 +642,7 @@ async fn both_tasks_end_when_the_peer_closes_the_connection() {
             ours,
             PATIENCE,
             10_000_000,
-            Arc::new(AtomicU64::new(0)),
+            Arc::new(DatagramDrops::default()),
             role,
             false,
             tokio::time::Instant::now(),
@@ -722,7 +724,7 @@ async fn a_refused_datagram_closes_the_connection_from_the_datagram_task() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
     let (client, server) = crate::quic::tests::default_loopback_pair().await;
-    let routed = Arc::new(AtomicU64::new(0));
+    let routed = Arc::new(DatagramDrops::default());
     let established = Established::start(
         server,
         PATIENCE,
@@ -750,7 +752,7 @@ async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
     });
 
     tokio::time::timeout(PATIENCE, async {
-        while routed.load(Ordering::Relaxed) == 0 {
+        while routed.read().total() == 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -773,9 +775,9 @@ async fn a_unidirectional_stream_is_served_while_datagrams_keep_arriving() {
     .await
     .expect("the SETTINGS must be read while datagrams arrive");
 
-    let during = routed.load(Ordering::Relaxed);
+    let during = routed.read().total();
     tokio::time::timeout(PATIENCE, async {
-        while routed.load(Ordering::Relaxed) == during {
+        while routed.read().total() == during {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })

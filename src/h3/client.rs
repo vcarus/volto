@@ -3,7 +3,6 @@
 //! Datagrams may be sent before it.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -39,7 +38,7 @@ impl ClientConnection {
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
-        dropped_datagrams: Arc<AtomicU64>,
+        dropped_datagrams: Arc<super::router::DatagramDrops>,
         fec: bool,
     ) -> Result<Self, ConnectionError> {
         let settings_wait_until = tokio::time::Instant::now() + within;

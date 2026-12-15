@@ -305,7 +305,7 @@ async fn unknown_ids_are_dropped_and_the_session_survives() {
         "neither may reach a session"
     );
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         2,
         "both drops are counted for the closing line"
     );
@@ -315,11 +315,7 @@ async fn unknown_ids_are_dropped_and_the_session_survives() {
         recv_within(&mut inbound).await.as_deref(),
         Some(b"still here".as_slice())
     );
-    assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
-        2,
-        "a delivery is not a drop"
-    );
+    assert_eq!(router.drops.read().total(), 2, "a delivery is not a drop");
 }
 
 /// RFC 9298 §5 lets a client send UDP payloads before the response arrives, and lets the proxy
@@ -383,7 +379,7 @@ async fn the_early_buffer_is_bounded_and_the_overflow_is_dropped() {
         "the queue must stop accepting at its depth rather than grow"
     );
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         1,
         "the overflow is the one drop this connection saw, and it is counted"
     );
@@ -409,7 +405,7 @@ async fn a_datagram_that_arrives_before_its_session_is_delivered_in_order() {
     assert_eq!(inbound.try_recv().as_deref(), Some(b"later".as_slice()));
     assert_eq!(inbound.try_recv(), None, "each one once");
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         0,
         "a delivered datagram is not a drop"
     );
@@ -419,7 +415,7 @@ async fn a_datagram_that_arrives_before_its_session_is_delivered_in_order() {
     );
 }
 
-/// The hold keeps [`EARLY_DATAGRAMS`] and drops the newcomer past that, counted as unroutable,
+/// The hold keeps [`EARLY_DATAGRAMS`] and drops the newcomer past that, counted as early,
 /// rather than evicting one it already has.
 #[test]
 fn the_hold_is_bounded_in_count_and_drops_the_newcomer() {
@@ -437,7 +433,7 @@ fn the_hold_is_bounded_in_count_and_drops_the_newcomer() {
 
     assert_eq!(router.lock().early.len(), EARLY_DATAGRAMS);
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         1,
         "the newcomer is dropped and counted"
     );
@@ -486,7 +482,7 @@ fn the_hold_is_bounded_in_time() {
     router.deliver_at(datagram(5, 0, b"stale"), || start);
     router.deliver_at(datagram(5, 0, b"fresh"), || start + just_inside);
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         0,
         "neither has been held for the whole hold time yet"
     );
@@ -501,7 +497,7 @@ fn the_hold_is_bounded_in_time() {
     );
     assert_eq!(inbound.try_recv(), None);
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         1,
         "the expired one is counted as a drop"
     );
@@ -528,7 +524,7 @@ fn a_full_hold_makes_room_only_by_expiry() {
     );
     assert_eq!(early[0].quarter_stream_id, 6);
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         u64::try_from(EARLY_DATAGRAMS).expect("small"),
         "each expired datagram is counted"
     );
@@ -548,7 +544,7 @@ fn a_datagram_for_a_stream_already_past_its_claim_is_not_held() {
     router.deliver(datagram(2, 0, b"never claimed"));
 
     assert!(router.lock().early.is_empty(), "neither may be held");
-    assert_eq!(router.dropped_datagrams.load(Ordering::Relaxed), 2);
+    assert_eq!(router.drops.read().total(), 2);
 
     // Above the mark, the hold applies again.
     router.deliver(datagram(5, 0, b"next request"));
@@ -564,7 +560,7 @@ fn an_unknown_context_id_is_never_held() {
     router.deliver(datagram(5, 9, b"unknown context"));
 
     assert!(router.lock().early.is_empty());
-    assert_eq!(router.dropped_datagrams.load(Ordering::Relaxed), 1);
+    assert_eq!(router.drops.read().total(), 1);
 
     let mut inbound = router.register_datagrams(5).expect("a free id");
     assert_eq!(inbound.try_recv(), None, "nothing was held for the claim");
@@ -590,7 +586,7 @@ fn a_held_datagram_reaches_only_its_own_session() {
     assert_eq!(six.try_recv(), None);
     assert_eq!(seven.try_recv(), None);
     assert!(router.lock().early.is_empty());
-    assert_eq!(router.dropped_datagrams.load(Ordering::Relaxed), 0);
+    assert_eq!(router.drops.read().total(), 0);
 }
 
 /// A held datagram is a copy, so the hold never keeps quinn's receive batch alive for the hold
@@ -624,14 +620,14 @@ fn closing_the_connection_empties_the_hold() {
     router.close_routes();
     assert!(router.lock().early.is_empty());
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         2,
         "what was held is counted before the closing line reads the count"
     );
 
     router.deliver(datagram(7, 0, b"after the close"));
     assert!(router.lock().early.is_empty(), "nothing is held after");
-    assert_eq!(router.dropped_datagrams.load(Ordering::Relaxed), 3);
+    assert_eq!(router.drops.read().total(), 3);
 }
 
 /// Arbitrary interleavings of datagrams, claims, releases and clock steps, against the three bounds
@@ -739,7 +735,7 @@ fn any_interleaving_keeps_the_hold_bounded_and_routes_nothing_astray() {
         router.close_routes();
         prop_assert!(router.lock().early.is_empty());
         prop_assert_eq!(
-            received + router.dropped_datagrams.load(Ordering::Relaxed),
+            received + router.drops.read().total(),
             sent,
             "every datagram is delivered or counted, once"
         );
@@ -755,7 +751,7 @@ fn a_drop_shape_is_reported_on_a_doubling_schedule_and_counted_every_time() {
     let router = Router::default();
     let mut reports: Vec<u64> = Vec::new();
     for _ in 0..8 {
-        router.count_drop(DropKind::Unroutable, |drops| reports.push(drops));
+        router.count_drop(DropKind::Ended, |drops| reports.push(drops));
     }
     assert_eq!(
         reports,
@@ -764,11 +760,134 @@ fn a_drop_shape_is_reported_on_a_doubling_schedule_and_counted_every_time() {
              say how far the count has got"
     );
     assert_eq!(
-        router.dropped_datagrams.load(Ordering::Relaxed),
+        router.drops.read().total(),
         8,
         "every drop is counted, reported or not"
     );
     // A different shape keeps its own schedule, from its own first drop.
     router.count_drop(DropKind::QueueFull, |drops| reports.push(drops));
     assert_eq!(reports, vec![1, 2, 4, 8, 1], "each shape speaks for itself");
+}
+
+/// Each way of dropping adds to its own count, and the five counts sum to the total the closing
+/// line carries as `dropped_datagrams`.
+#[tokio::test]
+async fn each_drop_is_counted_under_its_kind_and_the_kinds_sum_to_the_total() {
+    let router = Arc::new(Router::default());
+    let start = Instant::now();
+
+    // Unclaimed: request 2 claims before request 1, whose datagram then falls below the mark.
+    let _two = router.register_datagrams(2).expect("a free id");
+    router.deliver(datagram(1, 0, b"overtaken"));
+    let mut one = router.register_datagrams(1).expect("a free id");
+    assert_eq!(one.try_recv(), None, "the overtaken datagram is gone");
+
+    // Ended: request 1's session has ended.
+    drop(one);
+    router.deliver(datagram(1, 0, b"late"));
+
+    // Queue full: one more than the queue holds.
+    let _three = router.register_datagrams(3).expect("a free id");
+    for _ in 0..=INBOUND_QUEUE_DEPTH {
+        router.deliver(datagram(3, 0, b"burst"));
+    }
+
+    // Early: the hold refuses one past its size, lets the rest go when their time is up, and the
+    // newcomer that expired them goes with the connection.
+    let held = u64::try_from(EARLY_DATAGRAMS).expect("small");
+    for id in 4..4 + held + 1 {
+        router.deliver_at(datagram(id, 0, b"early"), || start);
+    }
+    router.deliver_at(datagram(100, 0, b"later"), || start + EARLY_DATAGRAM_HOLD);
+    router.close_routes();
+
+    // Other: an unknown Context ID, and a datagram cut short of its Context ID.
+    router.deliver(datagram(3, 9, b"unknown context"));
+    route_datagram(&router, Bytes::from_static(&[0x03, 0x40])).expect("a stream-level drop");
+
+    let counts = router.drops.read();
+    assert_eq!(
+        counts,
+        DropCounts {
+            early: held + 2,
+            unclaimed: 1,
+            ended: 1,
+            queue_full: 1,
+            other: 2,
+        }
+    );
+    assert_eq!(
+        counts.total(),
+        counts.early + counts.unclaimed + counts.ended + counts.queue_full + counts.other
+    );
+    assert_eq!(counts.total(), 15);
+}
+
+/// After the connection is dropped, a datagram with no session is counted as ended, whatever its
+/// id: the request it names can no longer claim.
+#[tokio::test]
+async fn a_datagram_after_the_close_is_counted_as_ended() {
+    let router = Arc::new(Router::default());
+    let _two = router.register_datagrams(2).expect("a free id");
+    router.close_routes();
+    router.deliver(datagram(1, 0, b"below"));
+    router.deliver(datagram(7, 0, b"above"));
+    assert_eq!(
+        router.drops.read(),
+        DropCounts {
+            ended: 2,
+            ..DropCounts::default()
+        }
+    );
+}
+
+/// The window of claimed ids follows the mark: an id the mark passed long ago is counted as ended,
+/// an id within the window that never claimed as unclaimed, and a slot reused by a later id does
+/// not carry the claim of the id it held before.
+#[tokio::test]
+async fn the_claimed_window_follows_the_mark() {
+    let router = Arc::new(Router::default());
+    drop(router.register_datagrams(1).expect("a free id"));
+    // The mark moves past 1 + CLAIMED_WINDOW, onto the slot id 1 used.
+    let _far = router
+        .register_datagrams(1 + 2 * CLAIMED_WINDOW)
+        .expect("a free id");
+
+    // Id 1 is below the window: counted as ended, as a session that ended long ago.
+    router.deliver(datagram(1, 0, b"old"));
+    // Id 1 + CLAIMED_WINDOW + 1 is inside the window and never claimed. Its slot is the one id 2
+    // would use, and nothing claimed there.
+    router.deliver(datagram(2 + CLAIMED_WINDOW, 0, b"never claimed"));
+    // Another id inside the window that never claimed.
+    router.deliver(datagram(
+        1 + CLAIMED_WINDOW + CLAIMED_WINDOW / 2,
+        0,
+        b"mid window",
+    ));
+    assert_eq!(
+        router.drops.read(),
+        DropCounts {
+            unclaimed: 2,
+            ended: 1,
+            ..DropCounts::default()
+        }
+    );
+
+    // A claim below the mark is remembered, and its session's end makes its datagrams ended.
+    let below = 2 * CLAIMED_WINDOW - 2;
+    drop(router.register_datagrams(below).expect("a free id"));
+    router.deliver(datagram(below, 0, b"after its end"));
+    assert_eq!(router.drops.read().ended, 2);
+
+    // The mark moves by less than the window, past `below + CLAIMED_WINDOW`, which shares the slot
+    // of `below`. That id never claimed, so it must not read as claimed.
+    let _next = router
+        .register_datagrams(3 * CLAIMED_WINDOW - 1)
+        .expect("a free id");
+    router.deliver(datagram(
+        below + CLAIMED_WINDOW,
+        0,
+        b"same slot, never claimed",
+    ));
+    assert_eq!(router.drops.read().unclaimed, 3);
 }

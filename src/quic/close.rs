@@ -185,7 +185,14 @@ pub(super) fn log_connection_closed(
 ) {
     let tunnels = counts.tunnels.load(Ordering::Relaxed);
     let (failed_resolves, failed_connects, failed_setup_ms) = counts.failed_setups.read();
-    let dropped_datagrams = counts.dropped_datagrams.load(Ordering::Relaxed);
+    // The total first, where it has always been, and then its five kinds, which sum to it.
+    let drops = counts.dropped_datagrams.read();
+    let dropped_datagrams = drops.total();
+    let dropped_early = drops.early;
+    let dropped_unclaimed = drops.unclaimed;
+    let dropped_ended = drops.ended;
+    let dropped_queue_full = drops.queue_full;
+    let dropped_other = drops.other;
     // The counts of the connection's last flow of forward error correction. Every field is `None`
     // without a flow, and tracing writes no field for `None`, so a connection without one has the
     // line it had before the layer existed.
@@ -240,6 +247,11 @@ pub(super) fn log_connection_closed(
                 mtu_black_holes = path.black_holes_detected,
                 tunnels,
                 dropped_datagrams,
+                dropped_early,
+                dropped_unclaimed,
+                dropped_ended,
+                dropped_queue_full,
+                dropped_other,
                 tx_bytes = stats.udp_tx.bytes,
                 rx_bytes = stats.udp_rx.bytes,
                 sent_packets = path.sent_packets,
@@ -279,6 +291,11 @@ pub(super) fn log_connection_closed(
                 mtu_black_holes = path.black_holes_detected,
                 tunnels,
                 dropped_datagrams,
+                dropped_early,
+                dropped_unclaimed,
+                dropped_ended,
+                dropped_queue_full,
+                dropped_other,
                 tx_bytes = stats.udp_tx.bytes,
                 rx_bytes = stats.udp_rx.bytes,
                 sent_packets = path.sent_packets,

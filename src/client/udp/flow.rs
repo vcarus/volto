@@ -1,10 +1,33 @@
 //! One flow: the datagrams of one target, carried as one CONNECT-UDP request.
 //!
-//! A payload goes out in a QUIC datagram when it fits in one, and otherwise as a DATAGRAM capsule
-//! on the request stream, which is how the server sends a payload when it has no datagram path.
-//! Both may go before the response. What the server sends comes back as datagrams and, after a 2xx,
-//! as capsules on the stream, which are read as the server reads a client's.
+//! Until the response has come, every payload goes out as a DATAGRAM capsule on the request stream,
+//! behind the request. After a 2xx a payload goes out in a QUIC datagram when it fits in one, and
+//! otherwise as a capsule, which is how the server sends a payload when it has no datagram path.
+//! What the server sends comes back as datagrams and, after a 2xx, as capsules on the stream, which
+//! are read as the server reads a client's.
+//!
+//! # Before the response
+//!
+//! A payload sent before the response is an HTTP Datagram, which RFC 9298 §5 allows, and a DATAGRAM
+//! capsule carries one under the same rules as a QUIC datagram (RFC 9297 §3.5). Both sentences are
+//! quoted at [`Flow::send_before_response`].
+//!
+//! The capsule rather than the QUIC datagram is our choice. A QUIC datagram that reaches the server
+//! before the request has claimed its stream is held only briefly and only a few at a time, and is
+//! dropped when a later request has claimed first: 5 to 8 percent of first payloads were lost on
+//! loopback with flows opening together. A capsule travels on the stream behind the request, so
+//! the server reads it once the request's session starts, and a lost packet is sent again.
+//!
+//! The capsules of one flow reach the target in the order they were sent, as the datagrams that
+//! reached the server's hold did before. Only the change of path at the 2xx can reorder: a payload
+//! sent as a datagram right after the 2xx may reach the target before a capsule sent just before
+//! it, when the capsule's packet was lost and sent again, or when both reach the server's session
+//! at the same moment. A capsule that is late in this way is one a QUIC datagram could have lost.
+//!
+//! While a capsule waits for the stream's flow-control credit, the response is still read
+//! ([`Flow::send_before_response`]), so a refusal that comes meanwhile is recorded as a refusal.
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,7 +42,7 @@ use crate::client::link::Link;
 use crate::client::socks5::Address;
 use crate::datagram::UdpPayloadBuf;
 use crate::h3api::{
-    Code, ExtendedConnect, FieldValue, Fields, Reader, Status, StreamError, Writer,
+    Code, ConnectResponse, ExtendedConnect, FieldValue, Fields, Reader, Status, StreamError, Writer,
 };
 use crate::tunnel::udp::WELL_KNOWN_PREFIX;
 
@@ -208,34 +231,23 @@ pub(super) async fn run(
                     let _ = flow.writer.finish();
                     return Outcome::Ended;
                 };
-                //= https://www.rfc-editor.org/rfc/rfc9298#section-5
-                //# A client MAY optimistically start sending UDP packets in HTTP
-                //# Datagrams before receiving the response to its UDP proxying request.
-                if let Err(payload) = outbound.send(payload)
+                // "Before the response" in the module documentation says why a capsule.
+                if tunnel.is_none() {
+                    if let Some(ended) = flow
+                        .send_before_response(payload.payload(), response.as_mut(), &mut tunnel)
+                        .await
+                    {
+                        return ended;
+                    }
+                } else if let Err(payload) = outbound.send(payload)
                     && !flow.send_capsule(payload.payload()).await
                 {
                     return cut_off(&tunnel);
                 }
             }
-            answered = &mut response, if tunnel.is_none() => match answered {
-                Ok(answered) => {
-                    let opens = opens_tunnel(&answered.status, &answered.fields);
-                    match answered.tunnel {
-                        Some(reader) if opens => tunnel = Some(reader),
-                        // A response that fails the check aborts the request as a refusal does.
-                        refused => {
-                            if let Some(mut reader) = refused {
-                                reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
-                            }
-                            flow.writer.reset(Code::H3_REQUEST_CANCELLED);
-                            return refusal(&answered.status);
-                        }
-                    }
-                }
-                Err(_) => {
-                    flow.writer.reset(Code::H3_REQUEST_CANCELLED);
-                    return Outcome::Failed;
-                }
+            answered = &mut response, if tunnel.is_none() => match answer(answered) {
+                Answer::Opens(reader) => tunnel = Some(reader),
+                Answer::Refused(reader, outcome) => return flow.abort(reader, outcome),
             },
             Some(payload) = inbound.recv() => {
                 if !flow.reply(payload).await {
@@ -253,6 +265,40 @@ pub(super) async fn run(
     }
 }
 
+/// What a response means for the flow.
+enum Answer {
+    /// A 2xx that starts the Capsule Protocol: the tunnel's receiving half.
+    Opens(Reader),
+    /// Anything else, with the receiving half when the response left one, and how the flow ends.
+    Refused(Option<Reader>, Outcome),
+}
+
+/// Reads `answered`, the response or the failure to get one, without writing anything.
+fn answer(answered: Result<ConnectResponse, StreamError>) -> Answer {
+    match answered {
+        Ok(answered) => {
+            let opens = opens_tunnel(&answered.status, &answered.fields);
+            match answered.tunnel {
+                Some(reader) if opens => Answer::Opens(reader),
+                // A response that fails the check aborts the request as a refusal does.
+                refused => Answer::Refused(refused, refusal(&answered.status)),
+            }
+        }
+        Err(_) => Answer::Refused(None, Outcome::Failed),
+    }
+}
+
+/// How a capsule write before the response ended.
+enum Before {
+    /// The capsule is written.
+    Written,
+    /// The write failed, or did not finish within [`FLOW_TIMEOUT`].
+    Failed { timed_out: bool },
+    /// The response came while the capsule waited, and it opens no tunnel. Its receiving half, if
+    /// it left one, is already stopped.
+    Refused(Outcome),
+}
+
 /// The parts of a flow its loop writes to.
 struct Flow {
     target: Arc<Address>,
@@ -263,6 +309,90 @@ struct Flow {
 }
 
 impl Flow {
+    /// Ends the request after a response that opens no tunnel, and returns `outcome`.
+    fn abort(&mut self, refused: Option<Reader>, outcome: Outcome) -> Outcome {
+        if let Some(mut reader) = refused {
+            reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
+        }
+        self.writer.reset(Code::H3_REQUEST_CANCELLED);
+        outcome
+    }
+
+    /// Sends `payload` as a DATAGRAM capsule on the request stream before the response has come,
+    /// and reads the response while the write waits. `None` means the flow goes on; `tunnel` is
+    /// then set if a 2xx came during the write.
+    ///
+    /// The write waits on the server's flow control, bounded by [`FLOW_TIMEOUT`] as
+    /// [`Self::send_capsule`] bounds it. A response that refuses the request ends the wait: the
+    /// write is abandoned, and the reset that follows makes a truncated frame legal (see
+    /// `Writer::send_data_in_place`). A 2xx during the wait is kept and the write goes on.
+    ///
+    /// A write that fails before the response, as when the server refuses and stops reading the
+    /// stream, is judged by the response: it is read, within the bound
+    /// `PendingResponse::response` keeps, so a refusal is recorded as a refusal and not as a
+    /// failure of the stream.
+    //= https://www.rfc-editor.org/rfc/rfc9298#section-5
+    //# A client MAY optimistically start sending UDP packets in HTTP
+    //# Datagrams before receiving the response to its UDP proxying request.
+    //
+    //= https://www.rfc-editor.org/rfc/rfc9297#section-3.5
+    //# HTTP Datagrams sent using the DATAGRAM Capsule have the same
+    //# semantics as those sent in QUIC DATAGRAM frames.  In particular, the
+    //# restrictions on when it is allowed to send an HTTP Datagram and how
+    //# to process them (from Section 2.1) also apply to HTTP Datagrams sent
+    //# and received using the DATAGRAM Capsule.
+    async fn send_before_response<R>(
+        &mut self,
+        payload: &[u8],
+        mut response: Pin<&mut R>,
+        tunnel: &mut Option<Reader>,
+    ) -> Option<Outcome>
+    where
+        R: Future<Output = Result<ConnectResponse, StreamError>>,
+    {
+        let block = capsule::udp_payload_block(payload);
+        let before = {
+            let write = tokio::time::timeout(FLOW_TIMEOUT, self.writer.send_data_in_place(block));
+            tokio::pin!(write);
+            loop {
+                tokio::select! {
+                    // The response first, so one that came with the write's failure is read.
+                    biased;
+                    answered = response.as_mut(), if tunnel.is_none() => match answer(answered) {
+                        Answer::Opens(reader) => *tunnel = Some(reader),
+                        Answer::Refused(reader, outcome) => {
+                            if let Some(mut reader) = reader {
+                                reader.stop_receiving(Code::H3_REQUEST_CANCELLED);
+                            }
+                            break Before::Refused(outcome);
+                        }
+                    },
+                    written = &mut write => break match written {
+                        Ok(Ok(())) => Before::Written,
+                        Ok(Err(_)) => Before::Failed { timed_out: false },
+                        Err(_elapsed) => Before::Failed { timed_out: true },
+                    },
+                }
+            }
+        };
+        match before {
+            Before::Written => None,
+            Before::Refused(outcome) => Some(self.abort(None, outcome)),
+            Before::Failed { timed_out } => {
+                if timed_out {
+                    self.writer.reset(Code::H3_REQUEST_CANCELLED);
+                }
+                if tunnel.is_some() {
+                    return Some(Outcome::Ended);
+                }
+                Some(match answer(response.await) {
+                    Answer::Opens(_) => Outcome::Ended,
+                    Answer::Refused(reader, outcome) => self.abort(reader, outcome),
+                })
+            }
+        }
+    }
+
     /// Sends `payload` as a DATAGRAM capsule on the request stream, and says whether the flow goes
     /// on.
     ///

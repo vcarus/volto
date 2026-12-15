@@ -2,7 +2,7 @@
 //! handle every stream and task holds ([`Handle`]), the view of the peer's SETTINGS
 //! ([`PeerSettings`]), and the handshake both halves run ([`Handle::start`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use super::control::serve_stream;
 use super::control::{route_datagrams, serve_peer, stop_requested};
 use super::error::{Code, ConnectionError, Violation};
 use super::frame::{self, BufferBudget};
-use super::router::{DatagramReceiver, Router};
+use super::router::{DatagramDrops, DatagramReceiver, Router};
 use super::settings::Settings;
 use super::varint;
 
@@ -330,7 +330,7 @@ impl Handle {
     /// the tests of the datagram loop.
     pub(super) fn for_tests_counting(
         quic: quicapi::Connection,
-        dropped_datagrams: Arc<AtomicU64>,
+        dropped_datagrams: Arc<DatagramDrops>,
     ) -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -497,7 +497,7 @@ impl Handle {
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
-        dropped_datagrams: Arc<AtomicU64>,
+        dropped_datagrams: Arc<DatagramDrops>,
         role: Role,
         fec: bool,
     ) -> Result<(Self, [quicapi::SendStream; 3]), ConnectionError> {
@@ -581,7 +581,7 @@ impl Established {
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
-        dropped_datagrams: Arc<AtomicU64>,
+        dropped_datagrams: Arc<DatagramDrops>,
         role: Role,
         fec: bool,
         settings_wait_until: tokio::time::Instant,

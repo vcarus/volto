@@ -36,8 +36,8 @@ pub(crate) struct Counts {
     pub(crate) tunnels: Arc<AtomicU64>,
     /// Tunnel setups that failed at the lookup or at the target.
     pub(crate) failed_setups: Arc<tunnel::FailedSetups>,
-    /// Inbound HTTP Datagrams the connection's router dropped.
-    pub(crate) dropped_datagrams: Arc<AtomicU64>,
+    /// Inbound HTTP Datagrams the connection's router dropped, by kind.
+    pub(crate) dropped_datagrams: Arc<h3api::DatagramDrops>,
     /// The counts of the connection's last flow of forward error correction, if it had one.
     pub(crate) fec: Arc<Mutex<Option<Tally>>>,
 }

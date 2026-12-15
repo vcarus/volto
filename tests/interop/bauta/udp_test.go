@@ -14,10 +14,12 @@ import (
 )
 
 // resend is how long exchange waits for a reply before it sends again.
-// quic-go drops an HTTP Datagram that arrives before it has taken in the
-// request stream, so the first datagrams to a new target can be lost. A reply
-// on loopback comes far sooner, so a datagram is sent again only when it was
-// lost.
+// `bauta` sends every payload to a new target as a DATAGRAM capsule on the
+// request stream until the judge's 200 has arrived, and masque-go v0.6.0
+// discards every capsule it reads. So the first payload to a new target never
+// comes back, and the one sent again after the 200 goes as a QUIC datagram. A
+// reply on loopback comes far sooner than resend, so a payload is sent again
+// only when it was lost.
 const resend = time.Second
 
 // echoUDP binds a loopback UDP socket that sends each datagram back to its
@@ -128,13 +130,20 @@ func TestUDPFlowsDoNotCross(t *testing.T) {
 	}
 }
 
-// Several datagrams sent at once to a new target all go out before the judge
-// has answered. quic-go drops those that arrive before it has taken in the
-// request stream, and queues up to 32 after that until masque-go reads them,
-// so how many reach the target is not certain, and the case logs it. What
-// comes back is some of the payloads sent, each once, and the flow then
+// Several payloads sent at once to a new target all go out before the judge
+// has answered, so `bauta` sends each as a DATAGRAM capsule on the request
+// stream, and masque-go discards each one it reads (see
+// TestUDPPayloadInACapsuleIsDiscardedAndTheFlowGoesOn for the log line). Every
+// early payload is accounted for: it came back once, or the judge discarded a
+// capsule for it. A payload can come back only if it left after the 200, which
+// on loopback is not expected, and the case logs how many did. The flow then
 // carries a datagram on the same request.
-func TestUDPEarlyDatagramsComeBackAtMostOnce(t *testing.T) {
+func TestUDPEarlyPayloadsGoAsCapsulesAndComeBackAtMostOnce(t *testing.T) {
+	logged := &lockedBuffer{}
+	previous := log.Writer()
+	log.SetOutput(logged)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
 	j := startJudge(t)
 	target := echoUDP(t)
 	a := associate(t, startBauta(t, j.config()))
@@ -153,17 +162,21 @@ func TestUDPEarlyDatagramsComeBackAtMostOnce(t *testing.T) {
 		}
 		delete(sent, string(payload))
 	}
-	t.Logf("%d of %d early datagrams came back", len(before), early)
+	t.Logf("%d of %d early payloads came back", len(before), early)
 	if n := j.udpRequests.Load(); n != 1 {
 		t.Fatalf("the judge served %d CONNECT-UDP requests, want 1", n)
 	}
+	// The first send of "after" may be a discarded capsule too, so this is at
+	// least, not exactly.
+	discarded := early - len(before)
+	waitForDiscards(t, logged, discarded)
 }
 
 // masque-go answers 200 for a loopback port where nothing listens, because
 // connecting a UDP socket sends nothing. Datagrams to that port draw no reply,
-// and another target in the same association works. The first datagram to
-// that port can be dropped as early, so a second one goes after the echo has
-// answered once.
+// and another target in the same association works. The first payload to that
+// port goes before the 200 as a capsule, which masque-go discards, so a second
+// one goes after the echo has answered once.
 func TestUDPUnreachableTargetLeavesTheAssociationWorking(t *testing.T) {
 	j := startJudge(t)
 	target := echoUDP(t)
@@ -207,17 +220,20 @@ func TestUDPAssociationEndsWithItsTCPConnection(t *testing.T) {
 
 // A payload of 1500 bytes does not fit in a QUIC datagram, because the
 // judge's quic-go announces a maximum UDP payload of 1452 bytes, so `bauta`
-// sends it as a DATAGRAM capsule on the request stream. masque-go's proxy
-// reads every capsule a client sends and discards it. So the payload draws no
-// reply, and the request goes on: a small datagram to the same target then
-// comes back.
+// sends it as a DATAGRAM capsule on the request stream even after the 200.
+// masque-go's proxy reads every capsule a client sends and discards it. So the
+// payload draws no reply, and the request goes on: a small datagram to the
+// same target then comes back.
 //
 // masque-go v0.6.0 writes "skipping capsule of type %d" to the standard logger
 // for each capsule it discards, and that line is what shows the payload
-// reached the judge as a capsule. The capsule travels on the stream and the
-// small payload in a datagram, so their order is not fixed and the log is
-// polled. The logger is the package's, which is safe to redirect because the
-// tests here do not run in parallel.
+// reached the judge as a capsule. The flow is opened first by an exchange,
+// whose first send goes before the 200 as a capsule and is discarded too; its
+// line is written before the resend a second later comes back, so the large
+// payload's line is the one after the count read then. The capsule travels on
+// the stream and the small payload in a datagram, so their order is not fixed
+// and the log is polled. The logger is the package's, which is safe to
+// redirect because the tests here do not run in parallel.
 func TestUDPPayloadInACapsuleIsDiscardedAndTheFlowGoesOn(t *testing.T) {
 	logged := &lockedBuffer{}
 	previous := log.Writer()
@@ -228,6 +244,8 @@ func TestUDPPayloadInACapsuleIsDiscardedAndTheFlowGoesOn(t *testing.T) {
 	target := echoUDP(t)
 	a := associate(t, startBauta(t, j.config()))
 
+	a.exchange(t, target, []byte("open"))
+	opened := discards(logged)
 	a.send(t, target, random(1500))
 	if before := a.exchange(t, target, []byte("small")); len(before) != 0 {
 		t.Fatalf("%d payloads came back before the small one, want none", len(before))
@@ -235,9 +253,22 @@ func TestUDPPayloadInACapsuleIsDiscardedAndTheFlowGoesOn(t *testing.T) {
 	if n := j.udpRequests.Load(); n != 1 {
 		t.Fatalf("the judge served %d CONNECT-UDP requests, want 1", n)
 	}
-	for end := time.Now().Add(timeout); !strings.Contains(logged.String(), "skipping capsule of type 0"); {
+	waitForDiscards(t, logged, opened+1)
+}
+
+// discards is how many DATAGRAM capsules masque-go has logged as discarded.
+func discards(logged *lockedBuffer) int {
+	return strings.Count(logged.String(), "skipping capsule of type 0")
+}
+
+// waitForDiscards waits until masque-go has logged at least want discarded
+// DATAGRAM capsules. The judge reads the request stream on its own, so the
+// lines can come after the replies the test waited for.
+func waitForDiscards(t *testing.T, logged *lockedBuffer, want int) {
+	t.Helper()
+	for end := time.Now().Add(timeout); discards(logged) < want; {
 		if time.Now().After(end) {
-			t.Fatalf("the judge never read a DATAGRAM capsule from bauta; masque-go logged:\n%s", logged.String())
+			t.Fatalf("the judge discarded %d DATAGRAM capsules from bauta, want at least %d; masque-go logged:\n%s", discards(logged), want, logged.String())
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

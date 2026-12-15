@@ -21,19 +21,92 @@ use crate::datagram;
 
 use super::error::{Code, Violation};
 
-/// Which way an inbound HTTP Datagram was dropped, and so which of [`Router`]'s four samplers keeps
-/// its schedule.
+/// Which way an inbound HTTP Datagram was dropped, and so which of [`Router`]'s samplers keeps its
+/// schedule and which count of [`DatagramDrops`] it adds to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropKind {
     /// A Context ID this server has no extension for (RFC 9298 §5).
     UnknownContext,
-    /// A Quarter Stream ID no session claims, including a held datagram whose session never claimed
-    /// it in time.
-    Unroutable,
+    /// A datagram the full hold refused, or one held for a session that did not claim it in time:
+    /// expired, or let go with the connection.
+    Early,
+    /// A Quarter Stream ID at or below the mark that no session has claimed (see
+    /// [`Routes::highest_claimed`]): a request a later stream's claim overtook, or one that never
+    /// claims.
+    Unclaimed,
+    /// A Quarter Stream ID whose session had claimed it and ended, one further below the mark than
+    /// [`CLAIMED_WINDOW`], or any datagram with no session once the connection has been dropped.
+    Ended,
     /// A session whose inbound queue was full.
     QueueFull,
     /// A datagram cut short of its Context ID.
     Malformed,
+}
+
+/// The inbound HTTP Datagrams one connection dropped, by kind, for the closing line in
+/// [`crate::quic`].
+///
+/// The five counts sum to the total the line has always carried as `dropped_datagrams`. Each is
+/// `Relaxed`: each is a single read-modify-write ordered against nothing else, and the line reads
+/// them after the connection has ended.
+#[derive(Debug, Default)]
+pub struct DatagramDrops {
+    early: AtomicU64,
+    unclaimed: AtomicU64,
+    ended: AtomicU64,
+    queue_full: AtomicU64,
+    other: AtomicU64,
+}
+
+/// What [`DatagramDrops::read`] read: the dropped datagrams of one connection, by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DropCounts {
+    /// Held for a session that did not claim them in time: the hold was full, the hold time
+    /// passed, or the connection ended. A payload sent at the start of a flow, or one for a
+    /// request that never claims.
+    pub early: u64,
+    /// For a request that had not claimed its stream when a later request had claimed its own.
+    /// Also a payload sent at the start of a flow, or one for a request that never claims.
+    pub unclaimed: u64,
+    /// For a session that had ended, a CONNECT-UDP request refused after its claim, an id more
+    /// than 4096 below the highest claimed, or after the connection ended. Traffic in flight at a
+    /// session's close lands here.
+    pub ended: u64,
+    /// For a session whose inbound queue was full.
+    pub queue_full: u64,
+    /// With a Context ID this server does not know, or cut short of its Context ID.
+    pub other: u64,
+}
+
+impl DropCounts {
+    /// Every dropped datagram, of every kind.
+    pub fn total(&self) -> u64 {
+        self.early + self.unclaimed + self.ended + self.queue_full + self.other
+    }
+}
+
+impl DatagramDrops {
+    /// The counts as they stand.
+    pub fn read(&self) -> DropCounts {
+        DropCounts {
+            early: self.early.load(Ordering::Relaxed),
+            unclaimed: self.unclaimed.load(Ordering::Relaxed),
+            ended: self.ended.load(Ordering::Relaxed),
+            queue_full: self.queue_full.load(Ordering::Relaxed),
+            other: self.other.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The count `kind` adds to.
+    fn of(&self, kind: DropKind) -> &AtomicU64 {
+        match kind {
+            DropKind::Early => &self.early,
+            DropKind::Unclaimed => &self.unclaimed,
+            DropKind::Ended => &self.ended,
+            DropKind::QueueFull => &self.queue_full,
+            DropKind::UnknownContext | DropKind::Malformed => &self.other,
+        }
+    }
 }
 
 /// One connection's routing of inbound HTTP Datagrams: the routing table, the hold, and the count
@@ -50,9 +123,8 @@ pub(super) struct Router {
     /// a claim cannot happen between the router's lookup and its hold, which would leave the held
     /// datagram behind the claim that should have taken it.
     routes: Mutex<Routes>,
-    /// Inbound HTTP Datagrams dropped instead of delivered, every [`DropKind`] at once. A datagram
-    /// held for a session that never claimed it counts as [`DropKind::Unroutable`], when it is let
-    /// go.
+    /// Inbound HTTP Datagrams dropped instead of delivered, by kind. A datagram held for a session
+    /// that never claimed it counts as [`DropKind::Early`], when it is let go.
     ///
     /// RFC 9298 §5 and RFC 9297 §2.1 ask for silent drops, so this counter is the only trace they
     /// leave in production. It is read once, by the closing line in [`crate::quic`], which is
@@ -62,26 +134,25 @@ pub(super) struct Router {
     /// line's `tunnels` counter is, and the line reads the count without this struct.
     ///
     /// [`Connection::handshake`]: super::connection::Connection::handshake
-    dropped_datagrams: Arc<AtomicU64>,
+    drops: Arc<DatagramDrops>,
     /// How often each way of dropping has been reported, on a doubling schedule.
     ///
     /// One [`crate::logfmt::Sampler`] per [`DropKind`], so a flood of one shape cannot silence the
-    /// first report of another.
-    ///
-    /// The closing line's `dropped_datagrams` is still the total across all four. These bound the
-    /// debug lines, not the count.
+    /// first report of another. These bound the debug lines, not the counts.
     unknown_context_drops: crate::logfmt::Sampler,
-    unroutable_drops: crate::logfmt::Sampler,
+    early_drops: crate::logfmt::Sampler,
+    unclaimed_drops: crate::logfmt::Sampler,
+    ended_drops: crate::logfmt::Sampler,
     queue_full_drops: crate::logfmt::Sampler,
     malformed_drops: crate::logfmt::Sampler,
 }
 
 impl Router {
     /// A router with nothing claimed and nothing held, which counts the datagrams it drops in
-    /// `dropped_datagrams`.
-    pub(super) fn new(dropped_datagrams: Arc<AtomicU64>) -> Self {
+    /// `drops`.
+    pub(super) fn new(drops: Arc<DatagramDrops>) -> Self {
         Self {
-            dropped_datagrams,
+            drops,
             ..Self::default()
         }
     }
@@ -210,14 +281,30 @@ impl Router {
                         expired,
                     )
                 }
-                None => (Routed::Unroutable, Vec::new()),
+                None => (routes.unroutable(quarter_stream_id), Vec::new()),
             }
         };
 
         self.count_expired(expired);
         match routed {
             Routed::Queued | Routed::Held => {}
-            Routed::Unroutable => self.count_unroutable(quarter_stream_id),
+            Routed::HoldFull => self.count_early(quarter_stream_id),
+            Routed::Unclaimed => self.count_drop(DropKind::Unclaimed, |drops| {
+                debug!(
+                    quarter_stream_id,
+                    drops,
+                    "dropping datagrams for requests a later request's claim overtook, or that \
+                     never claim; further ones are logged as the count doubles"
+                )
+            }),
+            Routed::Ended => self.count_drop(DropKind::Ended, |drops| {
+                debug!(
+                    quarter_stream_id,
+                    drops,
+                    "dropping datagrams for sessions that have ended; further ones are logged as \
+                     the count doubles"
+                )
+            }),
             // Never block the router on one slow session: dropping a UDP packet is legitimate,
             // stalling every other session is not.
             Routed::QueueFull => self.count_drop(DropKind::QueueFull, |drops| {
@@ -231,45 +318,45 @@ impl Router {
         }
     }
 
-    /// Counts one dropped datagram, and lets its shape say so on the doubling schedule.
+    /// Counts one dropped datagram under its kind, and lets its kind say so on the doubling
+    /// schedule.
     ///
-    /// The count is for the closing line in [`crate::quic`]. The reports are for a debug log, and
-    /// each carries the running total of its own shape. Everything is `Relaxed` because nothing is
+    /// The counts are for the closing line in [`crate::quic`]. The reports are for a debug log, and
+    /// each carries the running total of its own kind. Everything is `Relaxed` because nothing is
     /// published through either atomic: each is a single read-modify-write ordered against nothing
     /// else.
     fn count_drop(&self, kind: DropKind, report: impl FnOnce(u64)) {
         let sampler = match kind {
             DropKind::UnknownContext => &self.unknown_context_drops,
-            DropKind::Unroutable => &self.unroutable_drops,
+            DropKind::Early => &self.early_drops,
+            DropKind::Unclaimed => &self.unclaimed_drops,
+            DropKind::Ended => &self.ended_drops,
             DropKind::QueueFull => &self.queue_full_drops,
             DropKind::Malformed => &self.malformed_drops,
         };
         if let Some(drops) = sampler.record() {
             report(drops);
         }
-        self.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
+        self.drops.of(kind).fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts one datagram for a Quarter Stream ID no session claims.
-    fn count_unroutable(&self, quarter_stream_id: u64) {
-        self.count_drop(DropKind::Unroutable, |drops| {
+    /// Counts one datagram the hold refused or let go.
+    fn count_early(&self, quarter_stream_id: u64) {
+        self.count_drop(DropKind::Early, |drops| {
             debug!(
                 quarter_stream_id,
                 drops,
-                "dropping datagrams for sessions that do not exist; further ones are \
-                 logged as the count doubles"
+                "dropping datagrams held for sessions that did not claim them in time; further \
+                 ones are logged as the count doubles"
             )
         });
     }
 
     /// Counts the held datagrams that were let go unclaimed, expired or dropped with the
     /// connection, after the lock that took them out of the hold is released.
-    ///
-    /// Each is a datagram whose session never claimed it, so each is the unroutable drop it would
-    /// have been without the hold, only later.
     fn count_expired(&self, expired: impl IntoIterator<Item = Early>) {
         for early in expired {
-            self.count_unroutable(early.quarter_stream_id);
+            self.count_early(early.quarter_stream_id);
         }
     }
 
@@ -307,8 +394,12 @@ enum Routed {
     QueueFull,
     /// It is in the hold, waiting for its session to claim it.
     Held,
-    /// No session claims it and none can still come to: dropped.
-    Unroutable,
+    /// Its session could still claim it, but the hold was full: dropped.
+    HoldFull,
+    /// At or below the mark, for a Quarter Stream ID no session has claimed: dropped.
+    Unclaimed,
+    /// For a session that has ended, or after the connection was dropped: dropped.
+    Ended,
 }
 
 /// HTTP Datagrams held per connection for sessions that have not claimed their Quarter Stream ID
@@ -391,8 +482,80 @@ struct Routes {
     /// refused request above the mark is held, then dropped when its hold time ends, rather than
     /// dropped at once.
     highest_claimed: Option<u64>,
+    /// Which Quarter Stream IDs of the last [`CLAIMED_WINDOW`] at or below the mark have been
+    /// claimed, for the count of a datagram dropped there: [`Routes::unroutable`].
+    claimed_window: ClaimedWindow,
     /// Set when the connection is dropped; nothing is held after that.
     closed: bool,
+}
+
+/// How many Quarter Stream IDs at and below the mark [`ClaimedWindow`] remembers.
+///
+/// Our figure, for the count alone: what it decides is which field a dropped datagram adds to,
+/// never whether it is delivered. A request overtaken by later claims is one of the requests open
+/// at the same time, and those are a few hundred at most (`limits.max_streams_bidi`). A datagram
+/// for an id further below than this is counted as ended. The bits are 512 bytes, allocated with
+/// the first claim, so only on a connection that has authenticated a CONNECT-UDP request.
+const CLAIMED_WINDOW: u64 = 4096;
+
+/// The words of 64 bits that hold [`CLAIMED_WINDOW`] bits.
+const CLAIMED_WORDS: usize = 64;
+const _: () = assert!(CLAIMED_WINDOW == 64 * 64 && CLAIMED_WORDS == 64);
+
+/// A bit for each Quarter Stream ID from `mark - CLAIMED_WINDOW + 1` to the mark: set when that id
+/// was claimed.
+///
+/// Indexed by the id modulo [`CLAIMED_WINDOW`]. As the mark moves up, the bits of the ids it
+/// passes are cleared, since each slot held an id that has just left the window.
+#[derive(Default)]
+struct ClaimedWindow {
+    bits: Option<Box<[u64; CLAIMED_WORDS]>>,
+}
+
+impl ClaimedWindow {
+    /// The word and the bit of `quarter_stream_id`.
+    fn slot(quarter_stream_id: u64) -> (usize, u64) {
+        let index = quarter_stream_id % CLAIMED_WINDOW;
+        let word = usize::try_from(index / 64).expect("below CLAIMED_WORDS, so it fits");
+        (word, 1 << (index % 64))
+    }
+
+    /// Records the claim of `quarter_stream_id`, made when the mark was `before` and is now
+    /// `after`.
+    fn claimed(&mut self, quarter_stream_id: u64, before: Option<u64>, after: u64) {
+        let bits = self
+            .bits
+            .get_or_insert_with(|| Box::new([0; CLAIMED_WORDS]));
+        // The ids the mark passed: none for a claim below it.
+        let first = before.map_or(0, |before| before + 1);
+        if first <= after {
+            if after - first >= CLAIMED_WINDOW - 1 {
+                bits.fill(0);
+            } else {
+                for id in first..=after {
+                    let (word, bit) = Self::slot(id);
+                    bits[word] &= !bit;
+                }
+            }
+        }
+        if after - quarter_stream_id < CLAIMED_WINDOW {
+            let (word, bit) = Self::slot(quarter_stream_id);
+            bits[word] |= bit;
+        }
+    }
+
+    /// Whether `quarter_stream_id`, at or below the mark `mark`, was claimed, as far as the window
+    /// remembers. An id below the window counts as claimed.
+    fn was_claimed(&self, quarter_stream_id: u64, mark: u64) -> bool {
+        let Some(bits) = &self.bits else {
+            return false;
+        };
+        if mark - quarter_stream_id >= CLAIMED_WINDOW {
+            return true;
+        }
+        let (word, bit) = Self::slot(quarter_stream_id);
+        bits[word] & bit != 0
+    }
 }
 
 /// One datagram in the hold.
@@ -415,8 +578,29 @@ impl Routes {
 
     /// Records a claim, which moves the mark.
     fn claimed(&mut self, quarter_stream_id: u64) {
+        let before = self.highest_claimed;
         // `None` orders below every `Some`.
-        self.highest_claimed = self.highest_claimed.max(Some(quarter_stream_id));
+        let after = before
+            .max(Some(quarter_stream_id))
+            .unwrap_or(quarter_stream_id);
+        self.highest_claimed = Some(after);
+        self.claimed_window
+            .claimed(quarter_stream_id, before, after);
+    }
+
+    /// What becomes of a datagram for `quarter_stream_id` that no session claims and that may not
+    /// be held: which kind of drop it is.
+    fn unroutable(&self, quarter_stream_id: u64) -> Routed {
+        match self.highest_claimed {
+            Some(mark)
+                if !self.closed
+                    && quarter_stream_id <= mark
+                    && !self.claimed_window.was_claimed(quarter_stream_id, mark) =>
+            {
+                Routed::Unclaimed
+            }
+            _ => Routed::Ended,
+        }
     }
 
     /// Takes out every held datagram that has been held for [`EARLY_DATAGRAM_HOLD`] or longer, for
@@ -434,7 +618,7 @@ impl Routes {
     /// Holds a copy of `payload`, or reports that the hold is full.
     fn hold(&mut self, quarter_stream_id: u64, payload: &Bytes, now: Instant) -> Routed {
         if self.early.len() >= EARLY_DATAGRAMS {
-            return Routed::Unroutable;
+            return Routed::HoldFull;
         }
         self.early.push_back(Early {
             quarter_stream_id,

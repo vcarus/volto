@@ -493,12 +493,13 @@ async fn the_refused_session_routes_nowhere(run: Run, refused: Refused) {
     // The count alone cannot say why the datagram was dropped. An entry left behind by the refused
     // session, whose receiver is gone, fails its send and is counted as a full queue, so the
     // closing line would say one either way. This DEBUG line is written only for a Quarter Stream
-    // ID that has no entry at all.
+    // ID that has no entry at all and whose stream did claim: a session that has ended, which is
+    // what a request refused after its claim is to the router.
     run.log
         .wait_for_line(
             orphan,
             &[
-                "dropping datagrams for sessions that do not exist",
+                "dropping datagrams for sessions that have ended",
                 &format!("quarter_stream_id={} ", refused.qsid),
             ],
         )

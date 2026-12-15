@@ -206,7 +206,8 @@ func (j *judge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // proxyUDP serves a CONNECT-UDP request with masque-go's proxy. The proxy
 // answers 200 once it has a UDP socket for the target, and returns once the
-// request stream has ended.
+// request stream has ended. The writer it gets sends that 200 at once (see
+// statusFlusher).
 func (j *judge) proxyUDP(w http.ResponseWriter, r *http.Request) {
 	j.udpRequests.Add(1)
 	j.udpOpen.Add(1)
@@ -217,7 +218,26 @@ func (j *judge) proxyUDP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(err.(*masque.ProxyRequestParseError).HTTPStatus)
 		return
 	}
-	_ = j.proxy.Proxy(w, parsed)
+	_ = j.proxy.Proxy(statusFlusher{w}, parsed)
+}
+
+// statusFlusher passes masque-go's proxy the judge's response writer, and
+// sends the status as soon as the proxy sets it. quic-go v0.66.0 keeps a final
+// status in its buffer until the first write or flush, and masque-go v0.6.0
+// does neither while it proxies, so without this the 200 would reach the
+// client only when the request ends. `bauta` sends its payloads as DATAGRAM
+// capsules until the 200 has come, and masque-go discards every capsule, so
+// without the 200 no payload would reach a target.
+type statusFlusher struct{ http.ResponseWriter }
+
+func (w statusFlusher) WriteHeader(status int) {
+	w.ResponseWriter.WriteHeader(status)
+	w.ResponseWriter.(http.Flusher).Flush()
+}
+
+// HTTPStream gives masque-go the request stream, as the writer it wraps does.
+func (w statusFlusher) HTTPStream() *http3.Stream {
+	return w.ResponseWriter.(http3.HTTPStreamer).HTTPStream()
 }
 
 // relay copies both directions until both have ended. The end of one

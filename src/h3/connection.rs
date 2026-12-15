@@ -48,7 +48,6 @@
 //! recorded when the connection is closed and read back by [`Connection::accept`].
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -62,7 +61,8 @@ use super::frame;
 pub use super::handle::PeerSettings;
 use super::handle::{Established, Handle, Role};
 pub use super::router::{
-    DatagramReceiver, EARLY_DATAGRAM_HOLD, EARLY_DATAGRAMS, INBOUND_QUEUE_DEPTH,
+    DatagramDrops, DatagramReceiver, DropCounts, EARLY_DATAGRAM_HOLD, EARLY_DATAGRAMS,
+    INBOUND_QUEUE_DEPTH,
 };
 use super::stream::Resolver;
 use super::varint;
@@ -142,9 +142,9 @@ impl Connection {
     /// not end the wait.
     ///
     /// `dropped_datagrams` is where this connection counts every inbound HTTP Datagram it drops
-    /// rather than delivers. The caller supplies it and keeps a clone, because the count is read
-    /// for the connection's closing log line, which is written after everything constructed here is
-    /// gone.
+    /// rather than delivers, by kind. The caller supplies it and keeps a clone, because the counts
+    /// are read for the connection's closing log line, which is written after everything
+    /// constructed here is gone.
     ///
     /// `send_window` is the send window the transport gave the connection. It is the value the
     /// window returns to after an answer has been written in the room above it (D136).
@@ -155,7 +155,7 @@ impl Connection {
         quic: quicapi::Connection,
         within: Duration,
         send_window: u64,
-        dropped_datagrams: Arc<AtomicU64>,
+        dropped_datagrams: Arc<DatagramDrops>,
         fec: bool,
     ) -> Result<Self, ConnectionError> {
         // The peer's SETTINGS are due from here on: its handshake was over before this endpoint's
