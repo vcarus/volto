@@ -95,7 +95,7 @@ rustls-webpki = { version = "0.103", default-features = false, features = [
 # since 2026-11-20. After a `cargo update`, read bindgen's syn edge in the
 # lock diff; if it went back to syn 2 while `prettyplease` stayed on 0.3, run
 # `cargo update -p prettyplease --precise 0.2.37`.
-aws-lc-sys = { version = "0.47", default-features = false, features = ["ssl"] }
+aws-lc-sys = { version = "0.48", default-features = false, features = ["ssl"] }
 # Packet protection, header protection and the Initial and Retry keys of the
 # provider (`src/tls/awslc/keys.rs`) are safe code over aws-lc-rs's AEAD, HKDF
 # and QUIC header protection, the same primitives rustls's QUIC keys use. Already
