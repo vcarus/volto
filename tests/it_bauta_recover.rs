@@ -2,8 +2,8 @@
 //! an attempt sends after its first, seen at a UDP forwarder between `bauta` and the server.
 //!
 //! Each test runs `bauta` on the plain socket datapath, which reports no path event, so every flight
-//! after the first comes from the offsets of `SILENT_FLIGHTS_AT` in `client/link.rs`. No test masks,
-//! so the forwarder reads each long header in the clear. A flight is told by its Source
+//! after the first comes from the offsets of `SILENT_FLIGHTS_AT` in `client/link/flights.rs`. No
+//! test masks, so the forwarder reads each long header in the clear. A flight is told by its Source
 //! Connection ID, which the client chooses for each connection and puts in every long header of it,
 //! and the server's answer to a flight carries that ID as its Destination Connection ID.
 

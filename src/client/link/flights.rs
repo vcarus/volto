@@ -1,5 +1,8 @@
 //! The QUIC handshake of an attempt: the first flights it sends, and its looks at the clocks for a
-//! sleep. It needs the endpoint and the SNI, and nothing else of the link.
+//! sleep. Of the link it takes the endpoint and the SNI, and of the link's state nothing: the
+//! caller holds the lock, the count of failures and the wait after a failure. It records how far it
+//! has come in the attempt's [`Progress`] and [`Step`], and derives [`ATTEMPT_SLEEP`] from
+//! [`HANDSHAKE_TIMEOUT`].
 //!
 //! An attempt sends one QUIC first flight, and more on two occasions, up to [`MAX_FLIGHTS`] in all.
 //! While no datagram has come back from the server, it sends another at each of
@@ -108,8 +111,12 @@ pub(super) const ATTEMPT_CLOCK_CHECK: Duration = Duration::from_secs(1);
 
 /// Where a first flight of an attempt has got to.
 enum Flight {
-    /// The server's answer has been read: its TLS ServerHello and the extensions after it.
-    Answered(quicapi::Connecting),
+    /// The server's answer has been read, its TLS ServerHello and the extensions after it, when
+    /// `answered`; otherwise the handshake has failed before any of it was read.
+    Ready {
+        connecting: quicapi::Connecting,
+        answered: bool,
+    },
     /// The QUIC handshake has ended.
     Done(Result<quicapi::Connection, quicapi::ConnectionError>),
 }
@@ -224,8 +231,15 @@ pub(super) async fn quic_handshake<'p>(
             biased;
             joined = flights.join_next() => {
                 let failed = match joined.context("no flight of the attempt is left")? {
-                    Ok(Flight::Answered(connecting)) => {
-                        progress().step = Step::Handshake;
+                    Ok(Flight::Ready {
+                        connecting,
+                        answered,
+                    }) => {
+                        // The step is the furthest any flight of the attempt has reached, so once
+                        // the server has answered one flight it stays, whichever flight fails last.
+                        if answered {
+                            progress().step = Step::Handshake;
+                        }
                         flights.spawn(async move { Flight::Done(connecting.await) });
                         continue;
                     }
@@ -271,7 +285,8 @@ pub(super) async fn quic_handshake<'p>(
 }
 
 /// Sends a first flight to `remote` on `endpoint`, with `sni`: starts a QUIC connection attempt,
-/// in a task of `flights` that ends when the server's answer has been read.
+/// in a task of `flights` that ends when the server's answer has been read or the handshake has
+/// failed.
 fn send_flight(
     endpoint: &ClientEndpoint,
     sni: &str,
@@ -280,10 +295,20 @@ fn send_flight(
 ) -> Result<()> {
     let mut connecting = endpoint.connect(remote, sni)?;
     flights.spawn(async move {
-        // Ready once the server's answer has been read, or once the handshake has failed,
-        // whose error the handshake's own result then gives.
-        let _ = connecting.handshake_data().await;
-        Flight::Answered(connecting)
+        // Ready once the server's answer has been read, or once the handshake has failed, whose
+        // error the handshake's own result then gives. quinn returns the handshake data once the
+        // session has it, after the answer, and the error otherwise. A transport error is this
+        // end's refusal of what it read from the server, so the answer was read: the session has
+        // no handshake data when the refusal comes in the same read as the answer, as a refused
+        // certificate does when it arrives in one datagram with the ServerHello.
+        let answered = matches!(
+            connecting.handshake_data().await,
+            Ok(_) | Err(quicapi::ConnectionError::TransportError(_))
+        );
+        Flight::Ready {
+            connecting,
+            answered,
+        }
     });
     Ok(())
 }

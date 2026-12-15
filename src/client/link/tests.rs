@@ -923,3 +923,76 @@ fn the_lines_give_the_flights_and_the_sleep() {
     let failed = line("cannot connect to the server");
     assert!(has(&failed, "flights=1"), "{failed}");
 }
+
+/// The line `cannot connect to the server` of the first attempt of the link `make` builds, on a
+/// runtime of its own, which also runs the server `make` starts.
+fn failure_line(make: impl FnOnce() -> Link) -> String {
+    let logged = crate::logfmt::captured("volto=info", || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let link = make();
+                assert!(link.connection().await.is_none(), "the attempt fails");
+            });
+    });
+    logged
+        .lines()
+        .find(|line| line.contains("cannot connect to the server"))
+        .unwrap_or_else(|| panic!("a failure line in:\n{logged}"))
+        .to_owned()
+}
+
+/// Whether `line` has the field `field`, quotes aside.
+fn has_field(line: &str, field: &str) -> bool {
+    line.split_whitespace()
+        .any(|word| word.replace('"', "") == field)
+}
+
+/// A server that refuses the connection before its ServerHello leaves the attempt in the step
+/// `answer`, with a reason that names the refusal: nothing of the server's answer was read.
+#[test]
+fn a_refusal_before_the_answer_stops_in_the_answer_step() {
+    let line = failure_line(|| refused_link(false).0);
+    assert!(has_field(&line, "step=answer"), "{line}");
+    assert!(line.contains("refused"), "{line}");
+}
+
+/// A server whose answer was read and whose certificate the client then refuses leaves the attempt
+/// in the step `handshake`, with a reason that names the certificate. The default certificate comes
+/// in one read with the ServerHello, so the client's TLS session fails before it has any handshake
+/// data. A certificate that names 200 more hosts comes in datagrams after the answer.
+#[test]
+fn a_refused_certificate_stops_in_the_handshake_step() {
+    for more in [0, 200] {
+        let line = failure_line(|| {
+            let names = std::iter::once("localhost".to_owned())
+                .chain((0..more).map(|name| format!("name-{name}.localhost")))
+                .collect();
+            let (server_config, _) = crate::quic::tests::loopback_configs_named(
+                quicapi::TransportConfig::default(),
+                names,
+            );
+            // A client that trusts another certificate.
+            let (_, client_config) =
+                crate::quic::tests::loopback_configs(quicapi::TransportConfig::default());
+            let server = quicapi::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+                .expect("the server's endpoint");
+            let address = server.local_addr().expect("the server's address");
+            tokio::spawn(async move {
+                while let Some(incoming) = server.accept().await {
+                    tokio::spawn(async move {
+                        let _ = incoming.await;
+                    });
+                }
+            });
+            loopback_link(address, client_config)
+        });
+        assert!(
+            has_field(&line, "step=handshake"),
+            "{more} more names: {line}"
+        );
+        assert!(line.contains("certificate"), "{more} more names: {line}");
+    }
+}

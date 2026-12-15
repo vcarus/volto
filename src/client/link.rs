@@ -323,9 +323,11 @@ impl Link {
 
     /// Runs the first attempt, as [`Link::connection`] does for a request, so that the first
     /// request finds the connection open or waits for this attempt as for any other. Its failure
-    /// is logged and counted as any failure is, and it refuses no request. It starts no wait before
-    /// the next attempt: a request that arrives after it makes an attempt of its own at once, as the
-    /// first request would if this attempt had not been made.
+    /// is logged and counted as any failure is, and the requests that waited behind it take that
+    /// failure: they are refused and counted in the run of failures. The start itself is no request
+    /// and is not counted. It starts no wait before the next attempt: a request that arrives after
+    /// it makes an attempt of its own at once, as the first request would if this attempt had not
+    /// been made.
     pub(super) async fn open_at_start(&self) {
         let _ = self.connect(Asker::Start).await;
     }
